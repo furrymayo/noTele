@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# THROWAWAY spike benchmark (card P0-C). Reproduces every number in
+# docs/STATUS.md "Stack spike" for one host. Data goes OUTSIDE the repo.
+#
+#   SPIKE_DATA=/some/dir HOST="label" bash spike/bench.sh [--gst] [--cuda]
+#
+# Needs: cargo (toolchain from rust-toolchain.toml), ffmpeg CLI with
+# prores_ks + ffv1, uv (for the model generator), a GPU adapter for wgpu
+# (Metal, Vulkan, or Mesa lavapipe). --gst needs GStreamer >= 1.24 dev files
+# plus gst-libav. --cuda needs an NVIDIA driver with CUDA 13 / TensorRT libs.
+set -euo pipefail
+cd "$(dirname "$0")"
+: "${SPIKE_DATA:?set SPIKE_DATA to a scratch directory outside the repo}"
+HOST=${HOST:-unlabelled host}
+FRAMES=${FRAMES:-600}
+FEATURES=()
+GST=0
+CUDA=0
+for a in "$@"; do
+  case "$a" in
+    --gst) GST=1; FEATURES+=(gst);;
+    --cuda) CUDA=1; FEATURES+=(cuda);;
+    *) echo "unknown arg $a" >&2; exit 2;;
+  esac
+done
+mkdir -p "$SPIKE_DATA/reports"
+FEAT=$(IFS=,; echo "${FEATURES[*]:-}")
+cargo build --release --locked ${FEAT:+--features "$FEAT"}
+BIN="${CARGO_TARGET_DIR:-target}/release/notele-spike"
+R="$SPIKE_DATA/reports"
+log() { echo; echo "### $*"; }
+
+log "model (generated, checksum-verified)"
+bash model/fetch-model.sh "$SPIKE_DATA/spike-unet-s.onnx"
+MODEL="$SPIKE_DATA/spike-unet-s.onnx"
+
+log "adapter"; "$BIN" info | tee "$R/info.txt"
+
+log "gen: synthetic 1080p59.94 ProRes 422 HQ, $FRAMES frames"
+"$BIN" gen --out "$SPIKE_DATA/field-prores.mov" --frames "$FRAMES" --codec prores | tee "$R/gen-prores.txt"
+
+log "run A: ffmpeg I/O, ProRes in/out, no model, with bit-exact verify"
+"$BIN" run --in "$SPIKE_DATA/field-prores.mov" --out "$SPIKE_DATA/out-A.mov" --verify --host "$HOST" --report "$R/A.md"
+
+log "run B: ffmpeg I/O, ProRes, model serial (CPU EP, 4 threads)"
+"$BIN" run --in "$SPIKE_DATA/field-prores.mov" --out "$SPIKE_DATA/out-B.mov" --model "$MODEL" --model-mode serial --ep cpu --threads 4 --host "$HOST" --report "$R/B.md"
+
+log "run C: ffmpeg I/O, ProRes, model async (CPU EP, 4 threads)"
+"$BIN" run --in "$SPIKE_DATA/field-prores.mov" --out "$SPIKE_DATA/out-C.mov" --model "$MODEL" --model-mode async --ep cpu --threads 4 --host "$HOST" --report "$R/C.md"
+
+log "model alone (CPU EP, 4 and 8 threads, 200 runs)"
+"$BIN" model-bench --model "$MODEL" --ep cpu --threads 4 --frames 200 --host "$HOST" | tee "$R/model-cpu4.txt"
+"$BIN" model-bench --model "$MODEL" --ep cpu --threads 8 --frames 200 --host "$HOST" | tee "$R/model-cpu8.txt"
+
+if [ "$CUDA" = 1 ]; then
+  for ep in cuda tensorrt; do
+    log "model alone ($ep EP) and run D-$ep (model serial)"
+    "$BIN" model-bench --model "$MODEL" --ep "$ep" --frames 200 --host "$HOST" | tee "$R/model-$ep.txt"
+    "$BIN" run --in "$SPIKE_DATA/field-prores.mov" --out "$SPIKE_DATA/out-D-$ep.mov" --model "$MODEL" --model-mode serial --ep "$ep" --host "$HOST" --report "$R/D-$ep.md"
+  done
+fi
+
+if [ "$GST" = 1 ]; then
+  log "run E: GStreamer I/O (decodebin in, avenc_prores_ks + qtmux out), no model"
+  "$BIN" run --io gst --in "$SPIKE_DATA/field-prores.mov" --out "$SPIKE_DATA/out-E.mov" --verify --host "$HOST" --report "$R/E.md"
+fi
+
+log "contact sheet"
+bash contact-sheet.sh "$SPIKE_DATA/out-A.mov" "$SPIKE_DATA/contact-sheet.png"
+echo "reports in $R"
