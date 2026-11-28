@@ -15,7 +15,7 @@ The first deliverable is one feature at broadcast quality: a virtual **down-and-
 
 Everything after that (field-tied telestration, player effects, 3D replays, data graphics, more sports) runs on the same engine. Treat the line as the first graphic of a general engine, never as a special case.
 
-Owner, operator and acceptance tester: **Caleb**, a broadcast engineer in a university athletics department. He is technical (broadcast, Linux, networking). Write to him at that level.
+Owner, operator and acceptance tester: **Caleb**, a broadcast engineer. He is technical (broadcast, Linux, networking). Write to him at that level.
 
 ## 2. Rules that never bend
 
