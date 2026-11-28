@@ -57,7 +57,7 @@ CI (GitHub's `ubuntu-latest`, x86_64) adds Linux, x86_64 and Vulkan through lava
 
 - Workflow: `.github/workflows/ci.yml`, job "fmt + clippy + test (lavapipe)" on `ubuntu-latest`, triggered on every push (D-003).
 - Off-Actions gate: `bash scripts/ci-local.sh` runs the identical steps on any Linux host; on macOS it runs the Rust steps and warns that it is not CI-equivalent.
-- Outcome on PR #1: pending first run.
+- Outcome on PR #1: the first run (head 0f6dff4, 2026-11-28) **started and passed**: 7 steps, conclusion success, 24 s. The log shows Linux x86_64 (`7.0.0-1020-azure`), rustc 1.100.1, lavapipe as the only Vulkan device (`llvmpipe (LLVM 21.1.8, 256 bits)`), hygiene OK, 9 of 9 tests passed, `ci-local: PASS`. No billing block on the public repo (D-001, D-003).
 
 ## Blocked and what was tried
 
