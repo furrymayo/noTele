@@ -6,12 +6,12 @@
 //!   `f64` reference within 0.05 px, and tessellated outlines stay within
 //!   0.02 px of the true draped, distorted projection;
 //! - `T-SYNLINE.analytic`: GPU-drawn stripes against their analytic `f64`
-//!   edges, sampled every 8 px, max 0.1 px. This is the stand-in for
-//!   T-SYNLINE proper, which compares against the synthetic generator's
-//!   rendering on `SYN-P1` and waits for cards M1-04 and M1-05.
+//!   edges, sampled every 8 px, max 0.1 px. Supplementary to T-SYNLINE
+//!   proper (`eval synline`, card M1-05), which compares against the
+//!   synthetic generator's rendering on `SYN-P1` (D-024).
 //!
 //! Poses come from `notele_core::conformance::random_camera` (the T-CONV
-//! maths generator); `SYN-P1` poses replace them when M1-05 lands.
+//! maths generator).
 //!
 //! With CI evidence the adapter must be a CPU (software) device, so a host
 //! GPU can never produce a CI pass.
@@ -232,7 +232,7 @@ fn synline_analytic(
     let dataset = format!("analytic-stripes-seed{}-n{}", s.seed, s.poses);
     let mut notes = notes.to_vec();
     notes.push(
-        "reference is the analytic f64 projection of the stripe edges; T-SYNLINE proper (generator rendering on SYN-P1) waits for M1-04/M1-05"
+        "reference is the analytic f64 projection of the stripe edges; supplementary to T-SYNLINE proper (eval synline against the generator on SYN-P1, D-024)"
             .into(),
     );
     crate::lint::finish_noted("T-SYNLINE.analytic", &violations, metrics, &dataset, notes)

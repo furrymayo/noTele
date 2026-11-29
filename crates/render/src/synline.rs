@@ -1,9 +1,11 @@
-//! The analytic stand-in for T-SYNLINE (docs/ACCEPTANCE.md T-SYNLINE) until
-//! the synthetic generator (M1-04) and `SYN-P1` (M1-05) exist.
+//! `T-SYNLINE.analytic`, a check supplementary to T-SYNLINE
+//! (docs/ACCEPTANCE.md T-SYNLINE, docs/DECISIONS.md D-024).
 //!
-//! T-SYNLINE proper compares the GPU-drawn stripe with the same marking as
-//! the generator renders it. Here the reference is analytic: the `f64`
-//! projection (through `notele-core`) of the stripe's two draped edges.
+//! T-SYNLINE proper (`notele-tools eval synline`, card M1-05) compares the
+//! GPU-drawn stripe with the same marking as the synthetic generator renders
+//! it on `SYN-P1`. This check needs no generator: the reference is analytic,
+//! the `f64` projection (through `notele-core`) of the stripe's two draped
+//! edges, so it isolates the GPU drawing from the generator's rendering.
 //! For each random camera and surface a stripe is drawn across the field
 //! through the middle of the picture, read back, and probed every
 //! [`SAMPLE_SPACING_PX`] along its projected centre line:

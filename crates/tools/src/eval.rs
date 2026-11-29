@@ -46,11 +46,13 @@
 
 use crate::report::context::{Context, ProcessEnv};
 use crate::report::{Dataset, EvidenceClass, Metric, Op};
+use crate::synth::colour;
 use crate::synth::coverage::PaintSource;
 use crate::synth::measure::{
     self, Exclusions, FULL_COVERAGE, SAMPLE_SPACING_PX, Section, Stats, WindowMiss,
 };
-use crate::synth::raster::{Scene, Touch, Window};
+use crate::synth::raster::{self, Scene, Shading, Touch, Window};
+use crate::synth::sheet::{self, Tile};
 use crate::synth::shot::frame_time_s;
 use crate::synth::suite::{self, Manifest};
 use crate::synth::{clean_pass, load_sport, resolve_preset, truth};
@@ -77,7 +79,8 @@ pub const MIN_SAMPLES: u64 = 100;
 pub const RESULTS: &str = "eval-synline.json";
 
 pub const USAGE: &str = "\
-eval synline <SYN-P1 dir | MANIFEST.json> [--clip <sub-suite/name>]... [--threads <n>]";
+eval synline <SYN-P1 dir | MANIFEST.json> [--clip <sub-suite/name>]... [--threads <n>]
+             [--contact-sheet <file.ppm>]";
 
 pub fn main(args: &[String]) -> Result<bool, String> {
     match args.first().map(String::as_str) {
@@ -91,12 +94,14 @@ struct Args {
     path: PathBuf,
     clips: Vec<String>,
     threads: usize,
+    contact_sheet: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut path = None;
     let mut clips = Vec::new();
     let mut threads = 0usize;
+    let mut contact_sheet = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -105,6 +110,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .ok_or("eval synline: --clip needs a value")?
                     .clone(),
             ),
+            "--contact-sheet" => {
+                let v = it
+                    .next()
+                    .ok_or("eval synline: --contact-sheet needs a value")?;
+                contact_sheet = Some(PathBuf::from(v));
+            }
             "--threads" => {
                 let v = it.next().ok_or("eval synline: --threads needs a value")?;
                 threads = v
@@ -126,6 +137,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         path,
         clips,
         threads,
+        contact_sheet,
     })
 }
 
@@ -342,9 +354,10 @@ fn eval_clip(
     clip: &Value,
     sports: &mut BTreeMap<&'static str, SportDefinition>,
     threads: usize,
+    sheet_frame: Option<u32>,
     integrity: &mut Integrity,
     log: &mut dyn Write,
-) -> Result<Tally, String> {
+) -> Result<(Tally, Option<Tile>), String> {
     let id = clip["id"].as_str().unwrap_or_default().to_owned();
     let mut t = Tally {
         clips: 1,
@@ -396,6 +409,7 @@ fn eval_clip(
     let (w, h) = (i64::from(raster.width), i64::from(raster.height));
     let (yt, yp) = measure::clean_codes();
     let scale = 1.0 / (yp - yt);
+    let mut tile = None;
 
     for n in 0..d.frames {
         t.frames += 1;
@@ -447,6 +461,11 @@ fn eval_clip(
             }
             Err(e) => return Err(format!("{id} frame {n}: draw: {e}")),
         };
+        if sheet_frame == Some(n) {
+            let full = raster::render_frame(&scene, n, Shading::Full, window, threads)?;
+            let pic = colour::to_planar(&full.rgb, raster.width, raster.height, None);
+            tile = Some(sheet_tile(&pic, &layer));
+        }
         let y = &planar.y;
         let gen_px = |u: i64, v: i64| -> Option<f64> {
             if u < 0 || v < 0 || u >= w || v >= h {
@@ -500,7 +519,48 @@ fn eval_clip(
         t.excluded.off_raster,
         t.excluded.off_radius,
     );
-    Ok(t)
+    Ok((t, tile))
+}
+
+/// Colour of the GPU-drawn stripes on the contact sheet.
+const DRAWN_RGB: [f64; 3] = [1.0, 0.1, 0.1];
+
+/// A contact-sheet tile: the generator's full picture of the frame, box
+/// filtered to the tile size, with the GPU-drawn stripes over it in red at
+/// 70 % of their alpha.
+fn sheet_tile(pic: &colour::Planar, layer: &Layer) -> Tile {
+    let (w, h) = (pic.width as usize, pic.height as usize);
+    let (sx, sy) = (w / sheet::TILE_W, h / sheet::TILE_H);
+    let inv = 1.0 / (sx * sy) as f64;
+    let mut rgb = vec![[0u8; 3]; sheet::TILE_W * sheet::TILE_H];
+    for ty in 0..sheet::TILE_H {
+        for tx in 0..sheet::TILE_W {
+            let mut acc = [0.0; 3];
+            let mut a = 0.0;
+            for dy in 0..sy {
+                for dx in 0..sx {
+                    let (x, y) = (tx * sx + dx, ty * sy + dy);
+                    let c = colour::display_rgb(
+                        f64::from(pic.y[y * w + x]),
+                        f64::from(pic.cb[y * (w / 2) + x / 2]),
+                        f64::from(pic.cr[y * (w / 2) + x / 2]),
+                    );
+                    for (s, v) in acc.iter_mut().zip(c) {
+                        *s += v;
+                    }
+                    a += f64::from(layer.alpha(x as i64, y as i64).unwrap_or(0.0));
+                }
+            }
+            let a = (a * inv * 0.7).clamp(0.0, 1.0);
+            let mut px = [0u8; 3];
+            for ((p, s), d) in px.iter_mut().zip(acc).zip(DRAWN_RGB) {
+                let v = s * inv * (1.0 - a) + d * a;
+                *p = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            rgb[ty * sheet::TILE_W + tx] = px;
+        }
+    }
+    Tile { rgb }
 }
 
 fn stats_json(s: &Stats) -> Value {
@@ -554,23 +614,33 @@ fn synline_main(args: &[String]) -> Result<bool, String> {
     let mut integrity = Integrity::default();
     let mut by_sub: BTreeMap<String, Tally> = BTreeMap::new();
     let mut clips_json = Vec::new();
+    // One tile per sub-suite: the middle frame of its first clip.
+    let mut tiles: Vec<Option<Tile>> = vec![None; sheet::TILES];
     let t0 = std::time::Instant::now();
     for clip in m.clips() {
         let id = clip["id"].as_str().unwrap_or_default();
         if !a.clips.is_empty() && !a.clips.iter().any(|c| c == id) {
             continue;
         }
-        let t = eval_clip(
+        let sub = clip["sub_suite"].as_str().unwrap_or_default().to_owned();
+        let slot = suite::SUB_SUITES.iter().position(|s| *s == sub);
+        let sheet_frame = slot
+            .filter(|k| a.contact_sheet.is_some() && tiles[*k].is_none())
+            .map(|_| clip["frames"].as_u64().map_or(0, |f| (f / 2) as u32));
+        let (t, tile) = eval_clip(
             &gpu,
             &mut renderer,
             &m,
             clip,
             &mut sports,
             a.threads,
+            sheet_frame,
             &mut integrity,
             &mut log,
         )?;
-        let sub = clip["sub_suite"].as_str().unwrap_or_default().to_owned();
+        if let (Some(k), Some(tile)) = (slot, tile) {
+            tiles[k] = Some(tile);
+        }
         clips_json.push(json!({ "id": id, "sub_suite": sub, "result": tally_json(&t) }));
         by_sub.entry(sub).or_default().merge(&t);
     }
@@ -760,6 +830,14 @@ fn synline_main(args: &[String]) -> Result<bool, String> {
     let text = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
     std::fs::write(&out, text + "\n").map_err(|e| format!("{}: {e}", out.display()))?;
     println!("eval synline: results {}", out.display());
+    if let Some(p) = &a.contact_sheet {
+        sheet::write_ppm(p, &tiles).map_err(|e| format!("{}: {e}", p.display()))?;
+        println!(
+            "eval synline: contact sheet {} (tiles in order {})",
+            p.display(),
+            suite::SUB_SUITES.join(", ")
+        );
+    }
     let report = ctx.report(TEST_ID, Some(dataset), metrics, notes)?;
     Ok(ctx.finish(&report)? && violations.is_empty())
 }
@@ -791,7 +869,7 @@ mod tests {
         let cam = notele_core::conformance::random_camera(
             &mut notele_core::conformance::SplitMix64::new(3),
         );
-        let c = 0.5 * f64::from(cam.raster.width);
+        let c = (0.5 * f64::from(cam.raster.width)).floor();
         let s = Section {
             axis: Axis::Row(i64::from(cam.raster.height / 2)),
             ..sec(c)
@@ -806,18 +884,20 @@ mod tests {
         compare_section(&s, &cam, &gen_at, &shifted, &|_| false, &mut t);
         assert!((t.wide.max - 0.08).abs() < 1e-9, "{}", t.wide.max);
         // A thin line: no fully covered pixel; measured by centroid on both
-        // sides and counted as thin.
-        let thin = |i: i64| Some(boxcov(i, c + 0.2, c + 0.7));
-        let thin_shift = |i: i64| Some(boxcov(i, c + 0.25, c + 0.75));
+        // sides and counted as thin. Over two pixels the centroids are
+        // 960.5 + 0.3/0.7 and 961.0 (box coverage 0.4/0.3, then 0.35/0.35).
+        let thin = |i: i64| Some(boxcov(i, c + 0.6, c + 1.3));
+        let thin_shift = |i: i64| Some(boxcov(i, c + 0.65, c + 1.35));
         let s2 = Section {
-            half_w: 0.25,
-            truth: c + 0.45,
+            half_w: 0.35,
+            truth: c + 0.95,
             ..s
         };
         let mut t = Tally::default();
         compare_section(&s2, &cam, &thin, &thin_shift, &|_| false, &mut t);
         assert_eq!((t.wide.count, t.thin.count), (0, 1));
-        assert!((t.thin.max - 0.05).abs() < 1e-9, "{}", t.thin.max);
+        let want = 0.5 - 0.3 / 0.7;
+        assert!((t.thin.max - want).abs() < 1e-9, "{}", t.thin.max);
         // Another paint in the window: left out, counted.
         let mut t = Tally::default();
         compare_section(&s, &cam, &gen_at, &gen_at, &|_| true, &mut t);

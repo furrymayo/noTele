@@ -14,7 +14,9 @@
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
-#      render-check (T-CONV GPU part, T-SYNLINE analytic), the T-HYGIENE report
+#      render-check (T-CONV GPU part, T-SYNLINE.analytic), the reduced
+#      SYN-P1 set (synth suite --set ci, synth verify, one clip regenerated)
+#      and T-SYNLINE on it (eval synline), the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
@@ -136,6 +138,25 @@ for g in lint-crates lint-types lint-sport lint-licences conv render-check; do
   echo "--- $g"
   tools "$g" || gates_rc=1
 done
+# T-SYNLINE (card M1-05, D-024): the reduced SYN-P1 set, generated fresh on
+# this host (checksums are host-scoped, D-022 e: never compared with another
+# host's), verified against its own manifest, one clip re-rendered and
+# compared byte for byte, then the GPU-drawn stripes against the generator's
+# rendering. T-FILEIO inside `synth suite` is NOT RUN without the FFmpeg CLI.
+echo "--- SYN-P1 reduced set + T-SYNLINE (synth suite --set ci, synth verify, eval synline)"
+syn_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/synth/SYN-P1-ci-$NOTELE_RUN"
+rm -rf "$syn_dir"
+syn_t0=$(date +%s)
+if tools synth suite SYN-P1 --set ci --out "$syn_dir" \
+  && tools synth verify "$syn_dir/MANIFEST.json" \
+  && tools synth verify "$syn_dir/MANIFEST.json" --regenerate --clip SYN-STATIC/ncaa-static-crown-s1101; then
+  tools eval synline "$syn_dir" || gates_rc=1
+else
+  echo "SYN-P1 reduced set: generation or verification failed; T-SYNLINE not run" >&2
+  gates_rc=1
+fi
+echo "SYN-P1 reduced set + T-SYNLINE: $(( $(date +%s) - syn_t0 )) s"
+rm -rf "$syn_dir"
 echo "--- T-HYGIENE"
 tools report emit --test T-HYGIENE \
   --metric "exit_status=$hygiene_rc" --threshold "exit_status==0" \

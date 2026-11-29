@@ -1,6 +1,6 @@
 //! `notele-tools synth suite` and `synth verify`: the Phase 1 synthetic
 //! suite `SYN-P1` (docs/PLAN.md M1-05, docs/ACCEPTANCE.md §1,
-//! docs/DECISIONS.md D-023).
+//! docs/DECISIONS.md D-024).
 //!
 //! One command renders every sub-suite from edited [`ShotSpec`]s:
 //!
@@ -771,7 +771,7 @@ fn clip_args(d: &ClipDef, out: PathBuf, threads: usize) -> Args {
         preset: d.preset.to_owned(),
         seed: d.seed,
         frames: d.frames,
-        options: d.options.clone(),
+        options: d.options,
         threads,
         contact_sheet: None,
     }
