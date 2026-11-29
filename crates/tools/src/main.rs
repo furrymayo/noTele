@@ -4,8 +4,9 @@
 //! `lint-types`, `lint-sport`, `lint-licences`) and the JSON test-report
 //! harness (`report emit`, `report verify`), docs/SPEC.md §16, §17.3, docs/ACCEPTANCE.md §1.
 //! Card M1-02: `conv`, the T-CONV maths checks.
+//! Card M1-03: `sport check`, the sport-data file gate (docs/SPEC.md §9.3).
 //! Not implemented yet: the synthetic generator, annotator and evaluation
-//! tools (docs/PLAN.md M1-03 onward); asking for them exits with status 2.
+//! tools (docs/PLAN.md M1-04 onward); asking for them exits with status 2.
 //!
 //! Exit status of every command: 0 = checked and clean (or `not-run` with
 //! clean values), 1 = the check found violations or a report failed,
@@ -15,6 +16,7 @@ mod conv;
 mod lint;
 mod report;
 mod rustsrc;
+mod sport;
 mod workspace;
 
 use std::process::ExitCode;
@@ -48,12 +50,16 @@ test reports (docs/ACCEPTANCE.md §1):
                    --strict   a not-run report is a problem too (CI)
   report registry
 
+sport data (docs/SPEC.md §9.3, docs/PLAN.md M1-03):
+  sport check <file>...   load and validate sport files; one `ok` line per
+                          valid file, every located error of an invalid one
+
 Every lint writes a report when a report directory is configured
 ($NOTELE_REPORTS, or $NOTELE_DATA/reports). Run id: $NOTELE_RUN.
 Evidence class: $NOTELE_EVIDENCE (developer|ci|target|hil); default ci on
 GitHub Actions, developer elsewhere.
 
-Not implemented yet (docs/PLAN.md M1-03 onward): synth, annotate, eval, sport.
+Not implemented yet (docs/PLAN.md M1-04 onward): synth, annotate, eval.
 ";
 
 fn main() -> ExitCode {
@@ -74,6 +80,7 @@ fn run(args: &[String]) -> u8 {
         "lint-licences" => lint::licences::main(rest),
         "conv" => conv::main(rest),
         "report" => report::cli::main(rest),
+        "sport" => sport::main(rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             return EXIT_OK;
@@ -107,6 +114,8 @@ mod tests {
     fn unknown_and_unimplemented_commands_are_errors_not_passes() {
         assert_eq!(run(&s(&[])), EXIT_ERROR);
         assert_eq!(run(&s(&["synth"])), EXIT_ERROR);
+        assert_eq!(run(&s(&["sport"])), EXIT_ERROR);
+        assert_eq!(run(&s(&["sport", "check"])), EXIT_ERROR);
         assert_eq!(run(&s(&["no-such-command"])), EXIT_ERROR);
     }
 

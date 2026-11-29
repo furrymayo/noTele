@@ -26,6 +26,9 @@ license = "MIT OR Apache-2.0"
 # it in THIRD_PARTY.md. Member crates use `foo.workspace = true`.
 [workspace.dependencies]
 serde_json = { version = "=1.0.154" }
+# Sport-data files (docs/SPEC.md §9.3), parse-only: no serde, no display.
+# Used by notele-core behind private types only (docs/SPEC.md §16).
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
