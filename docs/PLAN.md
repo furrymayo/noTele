@@ -73,9 +73,9 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M1-02, M1-03. Lane: eng. Caleb: —
 
 **M1-05 The Phase 1 synthetic suite `SYN-P1`**
-- Outcome: one command produces every sub-suite of docs/ACCEPTANCE.md §1 (`SYN-STATIC`, `SYN-MOTION`, `SYN-OCCL`, `SYN-GATEOFF`, `SYN-AMBIG`) with a manifest and checksums; a reduced CI set.
-- Accept: manifest lists every clip with its seed and ground truth; rerun reproduces checksums; CI set runs in under 5 min on `ubuntu-latest`.
-- Prove: `cargo run -p notele-tools --release -- synth suite SYN-P1 --out "$NOTELE_DATA/synth/SYN-P1"`; `cargo run -p notele-tools -- synth verify "$NOTELE_DATA/synth/SYN-P1/MANIFEST.json"`.
+- Outcome: one command produces every sub-suite of docs/ACCEPTANCE.md §1 (`SYN-STATIC`, `SYN-MOTION`, `SYN-OCCL`, `SYN-GATEOFF`, `SYN-AMBIG`) with a manifest and checksums; a reduced CI set. Also lands T-SYNLINE proper (`eval synline`), deferred here by M1-06 (D-024).
+- Accept: manifest lists every clip with its seed and ground truth; rerun reproduces checksums (on the generating host scope, D-022 e); CI set runs in under 5 min on `ubuntu-latest`; T-SYNLINE <= 0.1 px, CI evidence on the reduced set.
+- Prove: `cargo run -p notele-tools --release -- synth suite SYN-P1 --out "$NOTELE_DATA/synth/SYN-P1"`; `cargo run -p notele-tools -- synth verify "$NOTELE_DATA/synth/SYN-P1/MANIFEST.json"`; `cargo run -p notele-tools --release -- eval synline "$NOTELE_DATA/synth/SYN-P1"`.
 - Crates / SPEC: tools / ACCEPTANCE §1.
 - After: M1-04. Lane: eng. Caleb: —
 

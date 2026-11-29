@@ -39,6 +39,8 @@ pub enum Stream {
     NoiseCb = 19,
     /// Gaussian code noise, Cr plane.
     NoiseCr = 20,
+    /// Crowd texture cells on the surround (card M1-05).
+    Crowd = 21,
 }
 
 /// The hash of integer coordinates under a seed and stream.

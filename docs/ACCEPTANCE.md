@@ -20,8 +20,9 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 ### T-SYNLINE: true camera draws the line onto the rendered field (M1 done-when)
 
 - Metric: for every frame of `SYN-P1`, the distance in pixels between the centre line of a GPU-drawn stripe (projected with the ground-truth camera through `notele-core` projection) and the centre line of the same marking as rendered by the generator, sampled every 8 px along the stripe.
+- Method (D-024): the generator side is its clean pass of the frame, proved to be the suite's own rendering by its hash in `truth.jsonl`; each rendering's centre is the midpoint of its two edges recovered by area accounting about a fully covered pixel, so edge midpoint is compared with edge midpoint (the perspective term between edge midpoint and projected centre line does not enter). Thin samples (either rendering has no fully covered pixel in the window) use the coverage centroid on both sides, are **included** in the max and counted separately. Cross-sections touched by any other paint, near a stripe end, off the raster or beyond the valid radius are left out and counted. Reported per sub-suite: max, RMS, sample and thin counts, the generator's `unusable_px` and `fallback_px`.
 - Threshold: max <= **0.1 px** over all samples (brief §7 M1).
-- Evidence: CI (lavapipe). Built by M1-06. Gates M1.
+- Evidence: CI (lavapipe) on the reduced set (`synth suite SYN-P1 --set ci`); the full set at developer or target class. Built by M1-05 (`notele-tools eval synline`); M1-06's `T-SYNLINE.analytic` (drawn stripe against its analytic edges) stays as a supplementary check. Gates M1.
 
 ### T-CONV: one coordinate convention, one projection
 

@@ -262,7 +262,7 @@ fn reprojection_within_limit_on_a_rendered_region() {
             width: 1280,
             height: 720,
         };
-        let (_, m) = super::measure_clean(&scene, 2, w, 0).unwrap();
+        let (_, m, _) = super::measure_clean(&scene, 2, w, 0).unwrap();
         println!(
             "seed {seed}: n={} max={:.5} rms={:.5} excluded {:?} thin n={} max={:.4}",
             m.error_px.count,
@@ -297,7 +297,7 @@ fn every_preset_reprojects_within_limit() {
         let sport = preset(name);
         let (spec, field) = prepare(&sport, 7, 6, &Options::default());
         let scene = Scene::new(&spec, &field);
-        let (_, m) = super::measure_clean(&scene, 0, w, 0).unwrap();
+        let (_, m, _) = super::measure_clean(&scene, 0, w, 0).unwrap();
         println!(
             "{name}: n={} max={:.5} rms={:.5} centre-line max={:.5} excluded {:?}",
             m.error_px.count,

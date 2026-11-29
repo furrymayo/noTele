@@ -330,6 +330,11 @@ pub fn shot_json(s: &ShotSpec) -> Value {
         "shutter": shutter_json(&s.shutter),
         "turf": turf_json(&s.turf),
         "dressing": dressing_json(&s.dressing),
+        "mount_shift": s.mount_shift.map(|m| json!({
+            "t_s": m.t_s, "d_roll_rad": m.d_roll_rad, "d_pitch_rad": m.d_pitch_rad,
+        })),
+        "extender": s.extender.map(|e| json!({ "t_s": e.t_s, "factor": e.factor })),
+        "crowd": s.crowd.map(|c| json!({ "margin_m": c.margin_m, "cell_m": c.cell_m })),
     })
 }
 
@@ -426,16 +431,28 @@ pub fn visibility(scene: &Scene<'_>, clean: &FrameOut, matte: &[f64]) -> Vec<Vis
         .collect()
 }
 
-/// One `truth.jsonl` line.
-pub fn frame_json(full: &FrameOut, cam: &impl Projection, hash: u64, vis: &[Visibility]) -> Value {
+/// One `truth.jsonl` line. `mount` is the true mount of this frame (it
+/// differs from `clip.json`'s nominal mount after a mount shift, card
+/// M1-05); `hashes` are the full picture's and the clean pass's planar
+/// FNV-1a 64.
+pub fn frame_json(
+    full: &FrameOut,
+    cam: &impl Projection,
+    mount: &CameraMount,
+    hashes: [u64; 2],
+    vis: &[Visibility],
+) -> Value {
     let r = cam.rotation().m;
+    let [hash, clean_hash] = hashes;
     json!({
         "frame": full.frame,
         "t_s": full.t_s,
         "ptz": ptz_json(&full.ptz),
         "distortion": distortion_json(&full.distortion),
+        "mount": mount_json(mount),
         "centre": field_point(cam.centre()),
         "rotation_field_to_camera": [r[0], r[1], r[2]],
+        "clean_planar16_fnv1a64": format!("{clean_hash:016x}"),
         "subframes": full.subframes,
         "shutter_s": [full.shutter.0, full.shutter.1],
         "occluders": full.occluders.iter().map(occluder_state_json).collect::<Vec<_>>(),

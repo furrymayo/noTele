@@ -207,50 +207,69 @@ fn other_marking_touches(scene: &Scene<'_>, touches: &[Touch], pixel: u32, own: 
 }
 
 /// Which way a cross-section runs.
-#[derive(Clone, Copy)]
-enum Axis {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
     /// Along the row `j`: the window is in `u`.
     Row(i64),
     /// Along the column `i`: the window is in `v`.
     Col(i64),
 }
 
-/// Measures every stripe marking of the scene on the clean pass's Y'
-/// plane of `window` (`y_plane` is row-major over the window).
-pub fn measure_frame(
+impl Axis {
+    /// Pixel `(u, v)` of position `i` along the cross-section.
+    pub fn pixel(self, i: i64) -> (i64, i64) {
+        match self {
+            Axis::Row(j) => (i, j),
+            Axis::Col(c) => (c, i),
+        }
+    }
+}
+
+/// One cross-section of a stripe marking, before any pixel is read: where
+/// it is, which way it runs, and the analytic truth along it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Section {
+    /// Index of the marking in `FieldModel::markings` (= its paint index).
+    pub marking: usize,
+    pub axis: Axis,
+    /// `|n_u|` (row cut) or `|n_v|` (column cut) of the image line: an
+    /// error along the axis times this is the perpendicular error.
+    pub perp: f64,
+    /// Midpoint of the two projected edges' crossings of the pixel-centre
+    /// row (column), along the axis.
+    pub truth: f64,
+    /// The projected field centre line's crossing (informational).
+    pub centre_line_truth: f64,
+    /// Projected half width of the stripe here, px.
+    pub half_w: f64,
+}
+
+/// Every cross-section of every stripe marking, about every
+/// [`SAMPLE_SPACING_PX`] of image. Samples left out on geometry alone (off
+/// the raster, off the valid radius, near an end, no crossing) are counted
+/// in `excluded`; `stripes` counts the stripe markings visited.
+pub fn sections(
     scene: &Scene<'_>,
     cam: &CameraModel,
-    y_plane: &[u16],
     window: &Window,
-    touches: &[Touch],
-) -> Measurement {
-    let mut m = Measurement::default();
-    let (yt, yp) = clean_codes();
-    let scale = 1.0 / (yp - yt);
+    excluded: &mut Exclusions,
+    stripes: &mut u64,
+) -> Vec<Section> {
+    let mut out = Vec::new();
     let w = i64::from(window.width);
     let h = i64::from(window.height);
     let wx0 = i64::from(window.x0);
     let wy0 = i64::from(window.y0);
-    let code = |u: i64, v: i64| -> Option<f64> {
-        let x = u - wx0;
-        let y = v - wy0;
-        if x < 0 || y < 0 || x >= w || y >= h {
-            return None;
-        }
-        let idx = (y * w + x) as usize;
-        y_plane.get(idx).map(|&c| (f64::from(c) - yt) * scale)
-    };
-    let pixel_index = |u: i64, v: i64| -> u32 { ((v - wy0) * w + (u - wx0)) as u32 };
     let surface = &scene.spec.surface;
 
     for (k, marking) in scene.field.markings.iter().enumerate() {
         let MarkingGeometry::Stripe { a, b, width_m } = &marking.geometry else {
             continue;
         };
-        let Ok(own) = u16::try_from(k) else {
+        if u16::try_from(k).is_err() {
             continue;
-        };
-        m.stripes += 1;
+        }
+        *stripes += 1;
         let (a, b, width_m) = (*a, *b, *width_m);
         let seg = |u: f64| SurfacePoint::new(a.x + u * (b.x - a.x), a.y + u * (b.y - a.y));
         let proj = |u: f64| cam.project(surface.point(seg(u)));
@@ -285,7 +304,7 @@ pub fn measure_frame(
             // Unprojectable (behind the camera or beyond the valid radius)
             // or outside the window: not on the raster.
             let Some(p) = proj(u0) else {
-                m.excluded.off_raster += 1;
+                excluded.off_raster += 1;
                 continue;
             };
             if p.u < wx0 as f64
@@ -293,11 +312,11 @@ pub fn measure_frame(
                 || p.v < wy0 as f64
                 || p.v >= (wy0 + h) as f64
             {
-                m.excluded.off_raster += 1;
+                excluded.off_raster += 1;
                 continue;
             }
             let Some(t) = tangent(&proj, u0) else {
-                m.excluded.no_crossing += 1;
+                excluded.no_crossing += 1;
                 continue;
             };
             let axis = if t.1.abs() >= t.0.abs() {
@@ -315,11 +334,11 @@ pub fn measure_frame(
                 Axis::Col(_) => q.u,
             };
             let Some((u_star, p_star)) = solve_crossing(&proj, u0, target, &coord) else {
-                m.excluded.no_crossing += 1;
+                excluded.no_crossing += 1;
                 continue;
             };
             let Some(t) = tangent(&proj, u_star) else {
-                m.excluded.no_crossing += 1;
+                excluded.no_crossing += 1;
                 continue;
             };
             let tn = t.0.hypot(t.1);
@@ -344,7 +363,7 @@ pub fn measure_frame(
                 sp.y - nf.1 * 0.5 * width_m,
             )));
             let (Some(q1), Some(q2)) = (q1, q2) else {
-                m.excluded.off_radius += 1;
+                excluded.off_radius += 1;
                 continue;
             };
             let half_w = 0.5 * q1.distance(q2);
@@ -353,14 +372,14 @@ pub fn measure_frame(
                 .flatten()
                 .any(|e| e.distance(p_star) < half_w + 2.0);
             if near_end {
-                m.excluded.near_end += 1;
+                excluded.near_end += 1;
                 continue;
             }
             // The two edge lines' crossings of the same row (column): the
             // truth the measured edge midpoint is compared with.
             let mut edge_truth = [0.0; 2];
             let mut edges_ok = true;
-            for (k, side) in [1.0, -1.0].into_iter().enumerate() {
+            for (e, side) in [1.0, -1.0].into_iter().enumerate() {
                 let proj_edge = |u: f64| {
                     let c = seg(u);
                     cam.project(surface.point(SurfacePoint::new(
@@ -370,7 +389,7 @@ pub fn measure_frame(
                 };
                 match solve_crossing(&proj_edge, u_star, target, &coord) {
                     Some((_, pe)) => {
-                        edge_truth[k] = match axis {
+                        edge_truth[e] = match axis {
                             Axis::Row(_) => pe.u,
                             Axis::Col(_) => pe.v,
                         }
@@ -379,117 +398,197 @@ pub fn measure_frame(
                 }
             }
             if !edges_ok {
-                m.excluded.no_crossing += 1;
+                excluded.no_crossing += 1;
                 continue;
             }
-            let truth = 0.5 * (edge_truth[0] + edge_truth[1]);
-            // Window search along the axis.
-            let at = |i: i64| -> Option<f64> {
-                match axis {
-                    Axis::Row(j) => code(i, j),
-                    Axis::Col(c) => code(c, i),
-                }
-            };
-            let i_c = truth.floor() as i64;
-            let Some(c_centre) = at(i_c) else {
+            out.push(Section {
+                marking: k,
+                axis,
+                perp,
+                truth: 0.5 * (edge_truth[0] + edge_truth[1]),
+                centre_line_truth,
+                half_w,
+            });
+        }
+    }
+    out
+}
+
+/// Why a cross-section's pixel window could not be formed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMiss {
+    /// The window would leave the raster (or grow past its limit).
+    OffRaster,
+    /// The pixel under the truth has zero coverage.
+    ZeroCoverage,
+    /// A window end lies beyond the lens's valid radius.
+    OffRadius,
+}
+
+/// The pixel window `[l, r)` along `sec`'s axis: the run of pixels with
+/// coverage above zero through the pixel under the truth, plus two
+/// zero-coverage pixels at each end. `at(i)` is the coverage at position
+/// `i` along the axis (`None` off the raster).
+pub fn section_window(
+    sec: &Section,
+    cam: &CameraModel,
+    at: &dyn Fn(i64) -> Option<f64>,
+) -> Result<(i64, i64), WindowMiss> {
+    let i_c = sec.truth.floor() as i64;
+    let c_centre = at(i_c).ok_or(WindowMiss::OffRaster)?;
+    if c_centre <= 0.0 {
+        return Err(WindowMiss::ZeroCoverage);
+    }
+    let limit = (4.0 * sec.half_w + 24.0).ceil() as i64;
+    let mut lo = i_c;
+    let mut hit_edge = false;
+    while i_c - lo < limit {
+        match at(lo - 1) {
+            Some(c) if c > 0.0 => lo -= 1,
+            Some(_) => break,
+            None => {
+                hit_edge = true;
+                break;
+            }
+        }
+    }
+    let mut hi = i_c;
+    while hi - i_c < limit {
+        match at(hi + 1) {
+            Some(c) if c > 0.0 => hi += 1,
+            Some(_) => break,
+            None => {
+                hit_edge = true;
+                break;
+            }
+        }
+    }
+    if hit_edge || i_c - lo >= limit || hi - i_c >= limit {
+        return Err(WindowMiss::OffRaster);
+    }
+    let l = lo - 2;
+    let r = hi + 3; // exclusive
+    if (l..r).any(|i| at(i).is_none()) {
+        return Err(WindowMiss::OffRaster);
+    }
+    // Both window ends inside the valid radius.
+    let (e0, e1) = match sec.axis {
+        Axis::Row(j) => (
+            ImagePoint::new(l as f64, j as f64 + 0.5),
+            ImagePoint::new(r as f64, j as f64 + 0.5),
+        ),
+        Axis::Col(i) => (
+            ImagePoint::new(i as f64 + 0.5, l as f64),
+            ImagePoint::new(i as f64 + 0.5, r as f64),
+        ),
+    };
+    if cam.undistort(e0).is_none() || cam.undistort(e1).is_none() {
+        return Err(WindowMiss::OffRadius);
+    }
+    Ok((l, r))
+}
+
+/// A cross-section's centre from the coverages `cov` of the window
+/// starting at pixel `l`: the area-accounting edge midpoint about the fully
+/// covered pixel nearest `truth` (`Some((centre, true))`, a wide line),
+/// else the coverage centroid (`Some((centre, false))`, a thin line).
+/// `None` when the window holds no coverage.
+pub fn section_centre(cov: &[f64], l: i64, truth: f64) -> Option<(f64, bool)> {
+    let full = (0..cov.len())
+        .filter(|k| cov[*k] >= FULL_COVERAGE)
+        .min_by(|x, y| {
+            let dx = ((l + *x as i64) as f64 + 0.5 - truth).abs();
+            let dy = ((l + *y as i64) as f64 + 0.5 - truth).abs();
+            dx.total_cmp(&dy)
+        });
+    match full {
+        Some(k) => {
+            let (ea, eb) = edges_from_coverage(cov, l, l + k as i64);
+            Some((0.5 * (ea + eb), true))
+        }
+        None => {
+            let wsum: f64 = cov.iter().sum();
+            (wsum > 0.0).then(|| {
+                let first: f64 = cov
+                    .iter()
+                    .enumerate()
+                    .map(|(k, c)| c * ((l + k as i64) as f64 + 0.5))
+                    .sum();
+                (first / wsum, false)
+            })
+        }
+    }
+}
+
+/// Measures every stripe marking of the scene on the clean pass's Y'
+/// plane of `window` (`y_plane` is row-major over the window).
+pub fn measure_frame(
+    scene: &Scene<'_>,
+    cam: &CameraModel,
+    y_plane: &[u16],
+    window: &Window,
+    touches: &[Touch],
+) -> Measurement {
+    let mut m = Measurement::default();
+    let (yt, yp) = clean_codes();
+    let scale = 1.0 / (yp - yt);
+    let w = i64::from(window.width);
+    let h = i64::from(window.height);
+    let wx0 = i64::from(window.x0);
+    let wy0 = i64::from(window.y0);
+    let code = |u: i64, v: i64| -> Option<f64> {
+        let x = u - wx0;
+        let y = v - wy0;
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return None;
+        }
+        let idx = (y * w + x) as usize;
+        y_plane.get(idx).map(|&c| (f64::from(c) - yt) * scale)
+    };
+    let pixel_index = |u: i64, v: i64| -> u32 { ((v - wy0) * w + (u - wx0)) as u32 };
+
+    let secs = sections(scene, cam, window, &mut m.excluded, &mut m.stripes);
+    for sec in &secs {
+        let own = sec.marking as u16;
+        let at = |i: i64| {
+            let (u, v) = sec.axis.pixel(i);
+            code(u, v)
+        };
+        let (l, r) = match section_window(sec, cam, &at) {
+            Ok(lr) => lr,
+            Err(WindowMiss::OffRaster) => {
                 m.excluded.off_raster += 1;
                 continue;
-            };
-            if c_centre <= 0.0 {
+            }
+            Err(WindowMiss::ZeroCoverage) => {
                 m.excluded.zero_coverage += 1;
                 continue;
             }
-            let limit = (4.0 * half_w + 24.0).ceil() as i64;
-            let mut lo = i_c;
-            let mut hit_edge = false;
-            while i_c - lo < limit {
-                match at(lo - 1) {
-                    Some(c) if c > 0.0 => lo -= 1,
-                    Some(_) => break,
-                    None => {
-                        hit_edge = true;
-                        break;
-                    }
-                }
-            }
-            let mut hi = i_c;
-            while hi - i_c < limit {
-                match at(hi + 1) {
-                    Some(c) if c > 0.0 => hi += 1,
-                    Some(_) => break,
-                    None => {
-                        hit_edge = true;
-                        break;
-                    }
-                }
-            }
-            if hit_edge || i_c - lo >= limit || hi - i_c >= limit {
-                m.excluded.off_raster += 1;
-                continue;
-            }
-            let l = lo - 2;
-            let r = hi + 3; // exclusive
-            let cov: Option<Vec<f64>> = (l..r).map(at).collect();
-            let Some(cov) = cov else {
-                m.excluded.off_raster += 1;
-                continue;
-            };
-            // Both window ends inside the valid radius.
-            let (e0, e1) = match axis {
-                Axis::Row(j) => (
-                    ImagePoint::new(l as f64, j as f64 + 0.5),
-                    ImagePoint::new(r as f64, j as f64 + 0.5),
-                ),
-                Axis::Col(i) => (
-                    ImagePoint::new(i as f64 + 0.5, l as f64),
-                    ImagePoint::new(i as f64 + 0.5, r as f64),
-                ),
-            };
-            if cam.undistort(e0).is_none() || cam.undistort(e1).is_none() {
+            Err(WindowMiss::OffRadius) => {
                 m.excluded.off_radius += 1;
                 continue;
             }
-            // Another marking in the window?
-            let second = (l..r).any(|i| {
-                let px = match axis {
-                    Axis::Row(j) => pixel_index(i, j),
-                    Axis::Col(c) => pixel_index(c, i),
-                };
-                other_marking_touches(scene, touches, px, own)
-            });
-            if second {
-                m.excluded.second_marking += 1;
-                continue;
+        };
+        // Another marking in the window?
+        let second = (l..r).any(|i| {
+            let (u, v) = sec.axis.pixel(i);
+            other_marking_touches(scene, touches, pixel_index(u, v), own)
+        });
+        if second {
+            m.excluded.second_marking += 1;
+            continue;
+        }
+        let cov: Vec<f64> = (l..r).map(|i| at(i).unwrap_or(0.0)).collect();
+        match section_centre(&cov, l, sec.truth) {
+            None => m.excluded.zero_coverage += 1,
+            Some((centre, false)) => {
+                m.excluded.thin += 1;
+                m.thin_error_px.add(((centre - sec.truth) * sec.perp).abs());
             }
-            // A fully covered pixel nearest the truth.
-            let full = (l..r)
-                .filter(|i| cov[(i - l) as usize] >= FULL_COVERAGE)
-                .min_by(|x, y| {
-                    let dx = (*x as f64 + 0.5 - truth).abs();
-                    let dy = (*y as f64 + 0.5 - truth).abs();
-                    dx.total_cmp(&dy)
-                });
-            match full {
-                None => {
-                    m.excluded.thin += 1;
-                    let wsum: f64 = cov.iter().sum();
-                    if wsum > 0.0 {
-                        let centroid = cov
-                            .iter()
-                            .enumerate()
-                            .map(|(k, c)| c * ((l + k as i64) as f64 + 0.5))
-                            .sum::<f64>()
-                            / wsum;
-                        m.thin_error_px.add(((centroid - truth) * perp).abs());
-                    }
-                }
-                Some(k) => {
-                    let (ea, eb) = edges_from_coverage(&cov, l, k);
-                    let centre = 0.5 * (ea + eb);
-                    m.error_px.add(((centre - truth) * perp).abs());
-                    m.centre_line_px
-                        .add(((centre - centre_line_truth) * perp).abs());
-                }
+            Some((centre, true)) => {
+                m.error_px.add(((centre - sec.truth) * sec.perp).abs());
+                m.centre_line_px
+                    .add(((centre - sec.centre_line_truth) * sec.perp).abs());
             }
         }
     }

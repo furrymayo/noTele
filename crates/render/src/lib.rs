@@ -11,8 +11,8 @@
 //! - [`draw`]: the outline is uploaded camera-relative in `f32`, projected by
 //!   the one WGSL projection (`field.wgsl`), filled through the stencil and
 //!   anti-aliased analytically from the pixel distance to the outline;
-//! - [`agreement`] and [`synline`]: the T-CONV GPU part and the analytic
-//!   stand-in for T-SYNLINE.
+//! - [`agreement`] and [`synline`]: the T-CONV GPU part and
+//!   `T-SYNLINE.analytic`, supplementary to T-SYNLINE (D-024).
 //!
 //! Not here yet (other cards): texture-through, matte, gate and fades per
 //! pixel, the 96 x 72 tile layer and the Y'CbCr mix (SPEC §11.2, §11.3;

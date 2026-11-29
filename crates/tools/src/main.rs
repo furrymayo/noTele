@@ -4,19 +4,22 @@
 //! `lint-types`, `lint-sport`, `lint-licences`) and the JSON test-report
 //! harness (`report emit`, `report verify`), docs/SPEC.md §16, §17.3, docs/ACCEPTANCE.md §1.
 //! Card M1-02: `conv`, the T-CONV maths checks.
-//! Card M1-06: `render-check`, the GPU checks (T-CONV GPU part, T-SYNLINE
-//! analytic stand-in) and the field-graphics contact sheet.
+//! Card M1-06: `render-check`, the GPU checks (T-CONV GPU part, the
+//! supplementary `T-SYNLINE.analytic`) and the field-graphics contact sheet.
 //! Card M1-03: `sport check`, the sport-data file gate (docs/SPEC.md §9.3).
 //! Card M1-04: `synth`, the synthetic clip generator with ground truth
 //! (docs/DECISIONS.md D-022).
-//! Not implemented yet: the annotator and evaluation tools (docs/PLAN.md
-//! M1-05 onward); asking for them exits with status 2.
+//! Card M1-05: `synth suite` / `synth verify` (the `SYN-P1` suite) and
+//! `eval synline` (T-SYNLINE, docs/DECISIONS.md D-024).
+//! Not implemented yet: the annotator and the other evaluation tools
+//! (docs/PLAN.md M2 onward); asking for them exits with status 2.
 //!
 //! Exit status of every command: 0 = checked and clean (or `not-run` with
 //! clean values), 1 = the check found violations or a report failed,
 //! 2 = usage or internal error (nothing was judged).
 
 mod conv;
+mod eval;
 mod lint;
 mod render;
 mod report;
@@ -74,13 +77,26 @@ synthetic clips (docs/PLAN.md M1-04, docs/DECISIONS.md D-022):
                    render a clip (clip.mov v210 + ground truth + mattes),
                    then check reprojection (0.05 px) and T-FILEIO; exit 1 on
                    a failed check, 2 without ffprobe/ffmpeg
+  synth suite SYN-P1 --out <dir> [--set full|ci] [--only <sub-suite>] [--threads <n>]
+                   every SYN-P1 sub-suite (SYN-STATIC, SYN-MOTION, SYN-OCCL,
+                   SYN-GATEOFF, SYN-AMBIG) with MANIFEST.json and checksums;
+                   T-FILEIO NOT RUN without ffprobe/ffmpeg (docs/PLAN.md M1-05)
+  synth verify <dir>/MANIFEST.json [--regenerate] [--clip <sub-suite/name>]... [--threads <n>]
+                   files against the manifest; --regenerate re-renders and
+                   compares (only on the manifest's host scope)
+
+evaluation (docs/ACCEPTANCE.md):
+  eval synline <SYN-P1 dir> [--clip <sub-suite/name>]... [--threads <n>]
+                   GPU-drawn stripes vs the generator's rendering of the same
+                   markings, every frame, max 0.1 px (T-SYNLINE; needs a GPU
+                   adapter, lavapipe in CI)
 
 Every lint writes a report when a report directory is configured
 ($NOTELE_REPORTS, or $NOTELE_DATA/reports). Run id: $NOTELE_RUN.
 Evidence class: $NOTELE_EVIDENCE (developer|ci|target|hil); default ci on
 GitHub Actions, developer elsewhere.
 
-Not implemented yet (docs/PLAN.md M1-05 onward): synth suite, annotate, eval.
+Not implemented yet (docs/PLAN.md M2 onward): annotate, the other evals.
 ";
 
 fn main() -> ExitCode {
@@ -104,6 +120,7 @@ fn run(args: &[String]) -> u8 {
         "report" => report::cli::main(rest),
         "sport" => sport::main(rest),
         "synth" => synth::main(rest),
+        "eval" => eval::main(rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             return EXIT_OK;
