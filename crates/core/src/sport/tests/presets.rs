@@ -149,7 +149,7 @@ fn common_layout(d: &SportDefinition, l: &Layout) {
     assert_eq!(family_count(d, "numeral_far"), 9);
     for k in 0..9 {
         let x = (-40.0 + 10.0 * f64::from(k)) * YD;
-        let half_span = DIGIT_WIDTH + NUMERAL_GAP;
+        let half_span = DIGIT_WIDTH + NUMERAL_GAP / 2.0;
         let near = marking(d, &format!("numeral_near#{k}"));
         assert_eq!(near.class, MarkingClass::Glyph);
         assert_eq!(near.label, "numeral");
@@ -331,9 +331,9 @@ fn nfl_layout() {
     assert_eq!(pts.len(), 3);
     let x_line = -40.0 * YD;
     let numeral_top = -HALF_WIDTH + 12.0 * YD + 2.0 * YD;
-    // Base: 6 in goalward of the box's goalward edge (box half-span 4 ft + 1 ft),
+    // Base: 6 in goalward of the box's goalward edge (box half-span 4 ft + 6 in: two digits, one 1 ft gap),
     // 18 in long, starting 15 in below the top (toward the near sideline).
-    let base_x = x_line - (DIGIT_WIDTH + NUMERAL_GAP + 6.0 * IN);
+    let base_x = x_line - (DIGIT_WIDTH + NUMERAL_GAP / 2.0 + 6.0 * IN);
     let base_hi = numeral_top - 15.0 * IN;
     let base_lo = base_hi - 18.0 * IN;
     let apex = SurfacePoint {
@@ -372,7 +372,7 @@ fn nfl_layout() {
     let x_line = 40.0 * YD;
     assert_close(
         x0,
-        x_line + DIGIT_WIDTH + NUMERAL_GAP + 6.0 * IN,
+        x_line + DIGIT_WIDTH + NUMERAL_GAP / 2.0 + 6.0 * IN,
         "far arrow base x",
     );
     assert_close(

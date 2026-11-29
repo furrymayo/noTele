@@ -57,7 +57,7 @@ numeral_top = { value = "9 yd", basis = "documented", source = "ncaa-2026", rule
 numeral_height = { value = "6 ft", basis = "documented", source = "ncaa-2026", rule = "1-2-1-h", note = "maximum; the preset assumes full-size numerals" }
 digit_width = { value = "4 ft", basis = "documented", source = "ncaa-2026", rule = "1-2-1-h", note = "maximum width of one digit" }
 numeral_gap = { value = "1 ft", basis = "inferred", source = "ncaa-2026", rule = "not stated", note = "gap between the two digits; a placeholder for synthetic rendering, real numeral positions come from the venue survey (docs/SPEC.md §9.2)" }
-numeral_half_span = "digit_width + numeral_gap"
+numeral_half_span = "digit_width + numeral_gap / 2"
 numeral_near_edge = "numeral_top - numeral_height"
 numeral_far_edge = "numeral_top"
 # Presentation

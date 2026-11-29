@@ -301,7 +301,7 @@ Measured on the worker host (developer evidence, 2026-11-29, debug build unless 
 | Markings generated | NCAA 363 (10 families), NFL 381 (13), NFHS 83 (9), toy 13 (2) |
 | Literal constants with a basis | NCAA 18 (12 documented, 5 inferred, 1 choice), NFL 26 (19, 6, 1), NFHS 18 (13, 4, 1), toy 5 (all choice) |
 | `cargo test -p notele-core sport::` | 71 passed, 1 ignored (`fuzz_long`), 1.4 s; 52 of them in `sport/tests/` |
-| `cargo test -p notele-tools` | 65 passed (3 of them `sport check`) |
+| `cargo test -p notele-tools` | 66 passed (3 of them `sport check`) |
 | Located-error cases asserted (exact line, column, key, message) | 104 assertions over 18 tests in `sport/tests/errors.rs` |
 | Default fuzzing (every `cargo test`) | 2 000 well-typed expressions × 8 states (16 000 evaluations), 5 000 parse inputs, 1 200 preset mutations; 1.8 s together |
 | `fuzz_long`, release, `NOTELE_FUZZ_ITERS=5000000` | 5 000 000 expressions / 40 000 000 evaluations (12 673 371 non-finite, all reported, none panicked) in 62.1 s; 5 000 000 parse inputs (197 496 accepted) in 19.5 s; 200 000 preset mutations (32 141 still valid) in 26.0 s; 107.6 s total |

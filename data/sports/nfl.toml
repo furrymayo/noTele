@@ -58,7 +58,7 @@ numeral_bottom = { value = "12 yd", basis = "documented", source = "nfl-2026", r
 numeral_height = { value = "2 yd", basis = "inferred", source = "nfl-2026", rule = "1-2-4 item 1", note = "the rule gives the numerals' length as 2 yd; read as the glyph height" }
 digit_width = { value = "4 ft", basis = "inferred", source = "nfl-2026", rule = "1-2-4", note = "not stated in the rule; the NCAA value is used" }
 numeral_gap = { value = "1 ft", basis = "inferred", source = "nfl-2026", rule = "not stated", note = "gap between the two digits; a placeholder for synthetic rendering, real numeral positions come from the venue survey (docs/SPEC.md §9.2)" }
-numeral_half_span = "digit_width + numeral_gap"
+numeral_half_span = "digit_width + numeral_gap / 2"
 numeral_near_edge = "numeral_bottom"
 numeral_far_edge = "numeral_bottom + numeral_height"
 # Directional arrows (isosceles triangles next to every numeral but the 50)

@@ -56,7 +56,7 @@ numeral_top = { value = "9 yd", basis = "documented", source = "nfhs-2025", rule
 numeral_height = { value = "6 ft", basis = "documented", source = "nfhs-2025", rule = "1-2-3-f" }
 digit_width = { value = "4 ft", basis = "documented", source = "nfhs-2025", rule = "1-2-3-f" }
 numeral_gap = { value = "1 ft", basis = "inferred", source = "nfhs-2025", rule = "not stated", note = "gap between the two digits; a placeholder for synthetic rendering, real numeral positions come from the venue survey (docs/SPEC.md §9.2)" }
-numeral_half_span = "digit_width + numeral_gap"
+numeral_half_span = "digit_width + numeral_gap / 2"
 numeral_near_edge = "numeral_top - numeral_height"
 numeral_far_edge = "numeral_top"
 # Try mark
