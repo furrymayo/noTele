@@ -213,8 +213,8 @@ pub(crate) fn as_array<'a>(item: &'a Item, path: &str, sink: &mut Sink<'_>) -> O
 }
 
 /// One of a fixed set of words.
-pub(crate) fn as_choice<'a>(
-    item: &'a Item,
+pub(crate) fn as_choice(
+    item: &Item,
     path: &str,
     choices: &[&'static str],
     sink: &mut Sink<'_>,

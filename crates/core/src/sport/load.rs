@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use super::def::{
     ActionDef, AnchorComp, Comp, ConstDef, DerivedDef, FamilyDef, FamilyShape, GraphicTemplate,
-    PointComp, StateDecl, TemplateShape, VarDecl,
+    PointComp, StateDecl, StripeTemplate, TemplateShape, VarDecl,
 };
 use super::error::{LoadErrors, Sink, Span};
 use super::expr::check::{self, CheckFail, EnumDecl, NameKind, Names, Scope};
@@ -1178,7 +1178,11 @@ impl Loader<'_, '_> {
                     let width = self.length_opt(&mut t, "width", &scope);
                     match (a, b, width) {
                         (Some(a), Some(b), Some(width)) => {
-                            Some(TemplateShape::Stripe { a, b, width })
+                            Some(TemplateShape::Stripe(Box::new(StripeTemplate {
+                                a,
+                                b,
+                                width,
+                            })))
                         }
                         _ => None,
                     }

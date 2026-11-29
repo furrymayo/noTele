@@ -161,15 +161,16 @@ pub(crate) struct AnchorComp {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StripeTemplate {
+    pub a: PointComp,
+    pub b: PointComp,
+    pub width: Comp,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TemplateShape {
-    Stripe {
-        a: PointComp,
-        b: PointComp,
-        width: Comp,
-    },
-    Area {
-        vertices: Vec<PointComp>,
-    },
+    Stripe(Box<StripeTemplate>),
+    Area { vertices: Vec<PointComp> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

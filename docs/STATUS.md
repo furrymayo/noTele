@@ -283,6 +283,32 @@ The largest round-trip errors are on the venue-clamped crown and grid, which use
 - **Operator UI design approved** (D-020): docs/design/UI.md (rev 2) with its 14 mockup pages in `docs/design/img/`; M5-00 is done and M5-01 onward build to it.
 - **T-RTFILE names its output codec** (D-018), after the Framework 16 run above.
 
+## Sport-data format and football presets (card M1-03)
+
+What exists (`crates/core/src/sport/`, `data/sports/`, `notele-tools sport check`; docs/SPEC.md §9.2, §9.3; docs/DECISIONS.md D-021):
+
+- the TOML sport-file format (`format = "notele-sport"`, `schema_version = 1`), its loader and validator, with every independent problem reported as `origin:line:col: key: message`;
+- the typed, pure, total expression language (numbers, lengths, bools, enumerations; `if`, `min`, `max`, `clamp`) with names resolved at load and a non-finite result as the only runtime error;
+- the nominal layout: marking families evaluated into a `FieldModel` (markings with class, label, ordinal and geometry, polygons counter-clockwise, every point inside the extent);
+- game state, derived values, operator actions (simultaneous assignment, range-checked, state unchanged on error) and fail-closed rule graphics (`GraphicsBuild` with the omitted templates listed);
+- the presets `ncaa.toml`, `nfl.toml`, `nfhs.toml` (values cited by edition and rule number, each literal constant with its basis) and the toy sport `toy.toml` for T-ONE-ENGINE;
+- `notele-tools sport check <file>...` as the file-level gate.
+
+Measured on the worker host (developer evidence, 2026-11-29, debug build unless stated):
+
+| Value | Result |
+|---|---|
+| Markings generated | NCAA 363 (10 families), NFL 381 (13), NFHS 83 (9), toy 13 (2) |
+| Literal constants with a basis | NCAA 18 (12 documented, 5 inferred, 1 choice), NFL 26 (19, 6, 1), NFHS 18 (13, 4, 1), toy 5 (all choice) |
+| `cargo test -p notele-core sport::` | 71 passed, 1 ignored (`fuzz_long`), 1.4 s; 52 of them in `sport/tests/` |
+| `cargo test -p notele-tools` | 65 passed (3 of them `sport check`) |
+| Located-error cases asserted (exact line, column, key, message) | 104 assertions over 18 tests in `sport/tests/errors.rs` |
+| Default fuzzing (every `cargo test`) | 2 000 well-typed expressions × 8 states (16 000 evaluations), 5 000 parse inputs, 1 200 preset mutations; 1.8 s together |
+| `fuzz_long`, release, `NOTELE_FUZZ_ITERS=5000000` | 5 000 000 expressions / 40 000 000 evaluations (12 673 371 non-finite, all reported, none panicked) in 62.1 s; 5 000 000 parse inputs (197 496 accepted) in 19.5 s; 200 000 preset mutations (32 141 still valid) in 26.0 s; 107.6 s total |
+| `sport check data/sports/*.toml` | 4 files ok, exit 0; a broken copy exits 1 with located lines |
+
+Not done here: the venue file and survey corrections to the nominal layout (M2-03); drawing the toy sport's graphics through the render pipeline (the dynamic part of T-ONE-ENGINE, M1-06 and M5-02); the synthetic generator that consumes the presets (M1-04). The NFL arrow apex height is a written-out literal because the expression language has no square root (D-021).
+
 ## Open items for the Phase 0 gate (from this card)
 
 **Gate approved (Caleb, 2026-11-28; docs/DECISIONS.md D-015).** The bootstrap items below are resolved by D-015 (card M1-01): `scripts/bootstrap.sh` is out of draft and its tier 2 holds the spike's additions. The TensorRT runtime stays a hand-installed vendor runtime (tier 3), and the toolchain comes from rustup, not a package. The bench-box and D-012 items are still open.

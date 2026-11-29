@@ -8,7 +8,7 @@ Prefer MIT, Apache and BSD. Flag GPL, AGPL, non-commercial and "source-available
 
 ## Rust crates (linked into the build)
 
-Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencies]`). `Cargo.lock` also lists packages that are never compiled: `serde_json` declares `serde` under `[target."cfg(any())".dependencies]`, a target that never matches, so `serde`, `serde_derive`, `proc-macro2`, `quote`, `syn` and `unicode-ident` are locked but not built (`cargo tree -p notele-tools -e normal,build` shows only `serde_json`, `itoa`, `memchr`, `serde_core`, `zmij`). They are listed because T-LICENCE checks the whole lockfile.
+Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencies]`). `Cargo.lock` also lists packages that are never compiled: `serde_json` declares `serde` under `[target."cfg(any())".dependencies]`, a target that never matches, so `serde`, `serde_derive`, `proc-macro2`, `quote`, `syn` and `unicode-ident` are locked but not built (`cargo tree -p notele-tools -e normal,build` shows only `serde_json`, `itoa`, `memchr`, `serde_core`, `zmij`); `toml` is built with `default-features = false, features = ["std", "parse"]`, so its optional `indexmap` (with `equivalent`, `hashbrown`) and `toml_writer` are locked but not built (`cargo tree -p notele-core -e normal,build` shows `toml`, `serde_spanned`, `toml_datetime`, `toml_parser`, `winnow`). They are listed because T-LICENCE checks the whole lockfile.
 
 | Crate | Version | Licence | Maintenance status (checked 2026-11-29) | Why | Flag |
 |---|---|---|---|---|---|
@@ -23,6 +23,15 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | active (dtolnay) | in `Cargo.lock` only (via `proc-macro2`) | not compiled |
+| `toml` | =1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | `notele-core`: parses sport-data files (docs/SPEC.md §9.3, card M1-03); parse-only, no serde, used behind private types (SPEC §16) | — |
+| `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): the TOML lexer and parser | — |
+| `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): date-time values (the sport format rejects them) | — |
+| `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): byte spans of values, used for error positions; its serde feature is off | — |
+| `winnow` | 1.0.5 | MIT | active (winnow-rs) | transitive (`toml_parser`): parser combinators | — |
+| `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | in `Cargo.lock` only (`toml`'s optional `display` feature, off) | not compiled |
+| `indexmap` | 2.14.2 | Apache-2.0 OR MIT | active (indexmap-rs) | in `Cargo.lock` only (`toml`'s optional `preserve_order` feature, off) | not compiled |
+| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | active (indexmap-rs) | in `Cargo.lock` only (via `indexmap`) | not compiled |
+| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | active (rust-lang) | in `Cargo.lock` only (via `indexmap`) | not compiled |
 
 ## Native libraries and runtimes (system packages; the engine links none yet)
 

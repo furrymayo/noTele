@@ -138,6 +138,30 @@ Key values for the field model:
 
 All three books are copyrighted. NFHS prohibits Internet republication. We cite edition and rule numbers and do not reproduce text or diagrams.
 
+### Layout values used by the presets (card M1-03)
+
+The three presets in `data/sports/` restate these values in our own numbers; each constant's `basis` says whether the cited rule states it (D, documented) or it was read from a diagram, derived or chosen where the rule is silent (I, inferred). The readings come from the Phase 0 research report (2026-11-28); rule references are as given there. No rule text is reproduced. Inferred values are placeholders until the venue survey (M2-03).
+
+| Value | NCAA (source `ncaa-2026`) | NFL (source `nfl-2026`) | NFHS (source `nfhs-2025`) |
+|---|---|---|---|
+| Goal-line planes at x = ±50 yd | D, 2-12-2 | D, 1-1-1 | I, 1-1-2 (360 ft overall minus two 30 ft end zones; end-zone depth from the diagram, secondary) |
+| End-zone depth 10 yd | D, 2-12-3 | D, 1-1-1 | I, 1-1-2 diagram |
+| Half width 80 ft | I, Appendix D (diagram, secondary reading) | D, 1-1-1 | D, 1-1-2 |
+| Line width 4 in | D, 1-2-1-a | D, Field Markings note 2 | D, 1-2-3-c |
+| Goal-line width | 4 in, D, 1-2-1-a (4 or 8 in allowed; the preset uses 4) | 8 in, D, 1-2-3 and note 2 | 4 in, I, 1-2-3-c (no goal-line-specific width) |
+| Boundary (sideline, end line) width | 4 in, D, 1-2-1-a (minimum) | 6 ft, D, 1-1-2 (the solid white border, modelled as the boundary stripe) | 4 in, D, 1-2-3-c (minimum) |
+| Yard lines every 5 yd, x = -45..45 yd | span the full width (inset 0, I: no gap stated) | D, 1-2-1; stop 8 in short of the border | D, 1-2-3-b; begin and end 4 in from each sideline |
+| Goal-line stripe span across the field | as the yard lines | as the yard lines (I) | as the yard lines (I) |
+| Hash marks | inbound edge 60 ft from each sideline (D, 1-2-1-j and 2-12-7; the inbound-edge reading follows the NFL Field Markings note 10, which states the college value), 24 in along y (D, 1-2-1-j), 4 in wide (I), every yard 1..99 from the -x goal line except multiples of 5 (I), both sides | inbound edge 70 ft 9 in from each sideline (D, 1-2-2 and note 10), 2 ft along y by 4 in (D, note 10), every yard (D, 1-2-2 item 2) except multiples of 5 (I), both sides | 53 ft 4 in from each sideline (D, 1-2-3-e), the mark centred there (I), 24 in along x by 4 in, bisected by each 5-yd line (D, 1-2-3-e), both sides; no one-yard marks (I: none required) |
+| Sideline ticks (yard-line extensions) | 24 in along y from 4 in inside each sideline (D, 1-2-1-b), 4 in wide, every yard except multiples of 5 (I) | 2 ft along y from 8 in off the border (D, 1-2-2 item 2), 4 in wide, every yard except multiples of 5 (I) | omitted: optional (1-2-3-b note 1) |
+| Numerals every 10 yd, x = -40..40 yd, both sides | top 9 yd from the sideline, 6 ft tall, each digit at most 4 ft wide (D, 1-2-1-h) | bottom 12 yd from the sideline (D, 1-2-4 item 1), 2 yd tall (I: the rule's "length" read as the glyph height), digit width 4 ft (I: not stated) | top 9 yd, 6 ft by 4 ft (D, 1-2-3-f; numerals optional, the preset assumes a numbered field) |
+| Numeral box | one glyph marking per numeral (label `numeral`, ordinal = yards from the -x goal line, 10..90): a rectangle x = line ± (digit width + gap) by the documented y range; near-side numerals have their bottom toward the near sideline, the far side is mirrored. Gap 1 ft, I, "not stated": a placeholder for synthetic rendering, replaced by the venue survey. Same in all three. | | |
+| Directional arrows | omitted (placement not stated in 1-2-1-i) | triangle (D, Field Markings note 9): 18 in crossfield base parallel to y, two 36 in sides (apex height sqrt(36² − 9²) in ≈ 34.857 in, I), base starts 15 in below the numeral top toward the near sideline and lies 6 in goalward of the numeral box, apex toward the nearer goal line; every numeral but the 50; both sides | omitted (no geometry in the rules) |
+| Nine-yard marks | omitted: not required on a numbered field (1-2-1-k) | none | omitted: not required on a numbered field (1-2-3-f) |
+| Try mark | none (8-3-2-c is a snap spot, not a marking) | 1 yd along y centred on y = 0, centre 2 yd into the field from each goal-line plane, 4 in wide (D, 1-2-4 item 2; the centre reading is I) | 24 in along y (minimum, D, 1-2-3-k), 4 in wide, centred on y = 0, 3 yd from each goal-line plane (centre I) |
+
+Labels: `sideline`, `end_line`, `goal_line`, `yard_line`, `hash`, `sideline_tick`, `numeral`, `arrow`, `try_mark`. Classes: the lines are `line`; hashes, ticks and try marks `short_mark`; numerals and arrows `glyph`. Ordinals are yards from the -x goal line (yard lines 5..95, hashes and ticks 1..99, numerals and arrows 10..90); goal lines, end lines, sidelines and try marks are 0 (the -x or -y one) and 1. Marking counts: NCAA 363, NFL 381, NFHS 83.
+
 ## 6. Licence fit with MIT OR Apache-2.0
 - **Compatible:** all "adopt" crates above, MTL (BSD-3), libajantv2 (MIT), ONNX Runtime (MIT), SAM 2 (Apache-2.0).
 - **Compatible with conditions:**

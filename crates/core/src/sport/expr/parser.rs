@@ -13,9 +13,14 @@
 //!         | FUNC '(' expr (',' expr)* ')' | '(' expr ')'
 //! ```
 //!
-//! Nesting depth (parentheses, function arguments, `if` parts, prefix
-//! operators) is limited to [`MAX_DEPTH`]: the parser refuses deeper input
-//! before recursing further, so no input can exhaust the stack.
+//! Nesting is limited to [`MAX_DEPTH`] in two ways, both reported as
+//! "nested deeper than 32 levels": the parser's own recursion (parentheses,
+//! function arguments, `if` parts, prefix operators) is refused before it
+//! recurses further, and the height of the resulting tree (each chained
+//! operator adds a level, so `a + b + c` has height 2) is checked as the
+//! tree is built. Every accepted expression therefore has a bounded height
+//! and the checker, the evaluator and the tree's destructor cannot exhaust
+//! the stack either.
 
 use super::lexer::{Tok, Token, lex};
 use super::{Ast, BinOp, CmpOp, ExprError, Func, MAX_DEPTH, MAX_SOURCE_BYTES};
@@ -41,7 +46,7 @@ pub(crate) fn parse(src: &str) -> Result<Ast, ExprError> {
     }
     let toks = lex(src)?;
     let mut p = Parser { toks, pos: 0 };
-    let ast = p.expr(0)?;
+    let (ast, _) = p.expr(0)?;
     match p.peek() {
         Tok::End => Ok(ast),
         _ => Err(p.unexpected("end of expression")),
@@ -52,6 +57,9 @@ struct Parser<'s> {
     toks: Vec<Token<'s>>,
     pos: usize,
 }
+
+/// A parsed node and the height of its tree (leaves are 0).
+type Parsed = Result<(Ast, usize), ExprError>;
 
 impl<'s> Parser<'s> {
     fn peek(&self) -> &Tok<'s> {
@@ -116,78 +124,103 @@ impl<'s> Parser<'s> {
         }
     }
 
+    fn too_deep(&self, offset: usize) -> ExprError {
+        ExprError {
+            offset,
+            message: format!("expression nested deeper than {MAX_DEPTH} levels"),
+        }
+    }
+
+    /// Refuses to recurse past `MAX_DEPTH` (checked before recursing).
     fn check_depth(&self, depth: usize) -> Result<(), ExprError> {
         if depth > MAX_DEPTH {
-            return Err(ExprError {
-                offset: self.here(),
-                message: format!("expression nested deeper than {MAX_DEPTH} levels"),
-            });
+            return Err(self.too_deep(self.here()));
         }
         Ok(())
     }
 
-    fn expr(&mut self, depth: usize) -> Result<Ast, ExprError> {
+    /// Height of a node above children of the given heights, or an error at
+    /// `pos` when the tree would get too tall.
+    fn grow(&self, pos: usize, children: &[usize]) -> Result<usize, ExprError> {
+        let h = children.iter().copied().max().unwrap_or(0) + 1;
+        if h > MAX_DEPTH {
+            return Err(self.too_deep(pos));
+        }
+        Ok(h)
+    }
+
+    fn expr(&mut self, depth: usize) -> Parsed {
         self.check_depth(depth)?;
         if self.is_kw("if") {
             let pos = self.advance().start;
-            let cond = self.expr(depth + 1)?;
+            let (cond, hc) = self.expr(depth + 1)?;
             self.expect_kw("then")?;
-            let then = self.expr(depth + 1)?;
+            let (then, ht) = self.expr(depth + 1)?;
             self.expect_kw("else")?;
-            let els = self.expr(depth + 1)?;
-            return Ok(Ast::If {
-                cond: Box::new(cond),
-                then: Box::new(then),
-                els: Box::new(els),
-                pos,
-            });
+            let (els, he) = self.expr(depth + 1)?;
+            let h = self.grow(pos, &[hc, ht, he])?;
+            return Ok((
+                Ast::If {
+                    cond: Box::new(cond),
+                    then: Box::new(then),
+                    els: Box::new(els),
+                    pos,
+                },
+                h,
+            ));
         }
         self.or(depth)
     }
 
-    fn or(&mut self, depth: usize) -> Result<Ast, ExprError> {
-        let mut lhs = self.and(depth)?;
+    fn or(&mut self, depth: usize) -> Parsed {
+        let (mut lhs, mut h) = self.and(depth)?;
         while self.is_kw("or") {
             let pos = self.advance().start;
-            let rhs = self.and(depth)?;
+            let (rhs, hr) = self.and(depth)?;
+            h = self.grow(pos, &[h, hr])?;
             lhs = Ast::Or {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 pos,
             };
         }
-        Ok(lhs)
+        Ok((lhs, h))
     }
 
-    fn and(&mut self, depth: usize) -> Result<Ast, ExprError> {
-        let mut lhs = self.not(depth)?;
+    fn and(&mut self, depth: usize) -> Parsed {
+        let (mut lhs, mut h) = self.not(depth)?;
         while self.is_kw("and") {
             let pos = self.advance().start;
-            let rhs = self.not(depth)?;
+            let (rhs, hr) = self.not(depth)?;
+            h = self.grow(pos, &[h, hr])?;
             lhs = Ast::And {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 pos,
             };
         }
-        Ok(lhs)
+        Ok((lhs, h))
     }
 
-    fn not(&mut self, depth: usize) -> Result<Ast, ExprError> {
+    fn not(&mut self, depth: usize) -> Parsed {
         self.check_depth(depth)?;
         if self.is_kw("not") {
             let pos = self.advance().start;
-            let inner = self.not(depth + 1)?;
-            return Ok(Ast::Not {
-                inner: Box::new(inner),
-                pos,
-            });
+            let (inner, hi) = self.not(depth + 1)?;
+            let h = self.grow(pos, &[hi])?;
+            return Ok((
+                Ast::Not {
+                    inner: Box::new(inner),
+                    pos,
+                },
+                h,
+            ));
         }
         self.cmp(depth)
     }
 
-    fn cmp(&mut self, depth: usize) -> Result<Ast, ExprError> {
-        let lhs = self.sum(depth)?;
+    fn cmp(&mut self, depth: usize) -> Parsed {
+        let (lhs, hl) = self.sum(depth)?;
         let op = match self.peek() {
             Tok::Sym("==") => CmpOp::Eq,
             Tok::Sym("!=") => CmpOp::Ne,
@@ -195,34 +228,39 @@ impl<'s> Parser<'s> {
             Tok::Sym("<=") => CmpOp::Le,
             Tok::Sym(">") => CmpOp::Gt,
             Tok::Sym(">=") => CmpOp::Ge,
-            _ => return Ok(lhs),
+            _ => return Ok((lhs, hl)),
         };
         let pos = self.advance().start;
-        let rhs = self.sum(depth)?;
+        let (rhs, hr) = self.sum(depth)?;
         if matches!(self.peek(), Tok::Sym("==" | "!=" | "<" | "<=" | ">" | ">=")) {
             return Err(ExprError {
                 offset: self.here(),
                 message: "comparisons do not chain; use 'and' between two comparisons".to_owned(),
             });
         }
-        Ok(Ast::Compare {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-            pos,
-        })
+        let h = self.grow(pos, &[hl, hr])?;
+        Ok((
+            Ast::Compare {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                pos,
+            },
+            h,
+        ))
     }
 
-    fn sum(&mut self, depth: usize) -> Result<Ast, ExprError> {
-        let mut lhs = self.prod(depth)?;
+    fn sum(&mut self, depth: usize) -> Parsed {
+        let (mut lhs, mut h) = self.prod(depth)?;
         loop {
             let op = match self.peek() {
                 Tok::Sym("+") => BinOp::Add,
                 Tok::Sym("-") => BinOp::Sub,
-                _ => return Ok(lhs),
+                _ => return Ok((lhs, h)),
             };
             let pos = self.advance().start;
-            let rhs = self.prod(depth)?;
+            let (rhs, hr) = self.prod(depth)?;
+            h = self.grow(pos, &[h, hr])?;
             lhs = Ast::Binary {
                 op,
                 lhs: Box::new(lhs),
@@ -232,16 +270,17 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn prod(&mut self, depth: usize) -> Result<Ast, ExprError> {
-        let mut lhs = self.unary(depth)?;
+    fn prod(&mut self, depth: usize) -> Parsed {
+        let (mut lhs, mut h) = self.unary(depth)?;
         loop {
             let op = match self.peek() {
                 Tok::Sym("*") => BinOp::Mul,
                 Tok::Sym("/") => BinOp::Div,
-                _ => return Ok(lhs),
+                _ => return Ok((lhs, h)),
             };
             let pos = self.advance().start;
-            let rhs = self.unary(depth)?;
+            let (rhs, hr) = self.unary(depth)?;
+            h = self.grow(pos, &[h, hr])?;
             lhs = Ast::Binary {
                 op,
                 lhs: Box::new(lhs),
@@ -251,20 +290,24 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn unary(&mut self, depth: usize) -> Result<Ast, ExprError> {
+    fn unary(&mut self, depth: usize) -> Parsed {
         self.check_depth(depth)?;
         if self.is_sym("-") {
             let pos = self.advance().start;
-            let inner = self.unary(depth + 1)?;
-            return Ok(Ast::Neg {
-                inner: Box::new(inner),
-                pos,
-            });
+            let (inner, hi) = self.unary(depth + 1)?;
+            let h = self.grow(pos, &[hi])?;
+            return Ok((
+                Ast::Neg {
+                    inner: Box::new(inner),
+                    pos,
+                },
+                h,
+            ));
         }
         self.atom(depth)
     }
 
-    fn atom(&mut self, depth: usize) -> Result<Ast, ExprError> {
+    fn atom(&mut self, depth: usize) -> Parsed {
         let t = self.advance();
         match t.tok {
             Tok::Num(value) => {
@@ -276,20 +319,29 @@ impl<'s> Parser<'s> {
                     let ut = self.advance();
                     (u, ut.start)
                 });
-                Ok(Ast::Number {
-                    value,
-                    unit,
-                    pos: t.start,
-                })
+                Ok((
+                    Ast::Number {
+                        value,
+                        unit,
+                        pos: t.start,
+                    },
+                    0,
+                ))
             }
-            Tok::Ident("true") => Ok(Ast::Bool {
-                value: true,
-                pos: t.start,
-            }),
-            Tok::Ident("false") => Ok(Ast::Bool {
-                value: false,
-                pos: t.start,
-            }),
+            Tok::Ident("true") => Ok((
+                Ast::Bool {
+                    value: true,
+                    pos: t.start,
+                },
+                0,
+            )),
+            Tok::Ident("false") => Ok((
+                Ast::Bool {
+                    value: false,
+                    pos: t.start,
+                },
+                0,
+            )),
             Tok::Ident(f @ ("min" | "max" | "clamp")) => {
                 let func = match f {
                     "min" => Func::Min,
@@ -297,10 +349,16 @@ impl<'s> Parser<'s> {
                     _ => Func::Clamp,
                 };
                 self.expect_sym("(")?;
-                let mut args = vec![self.expr(depth + 1)?];
+                let mut args = Vec::new();
+                let mut heights = Vec::new();
+                let (a, h) = self.expr(depth + 1)?;
+                args.push(a);
+                heights.push(h);
                 while self.is_sym(",") {
                     self.advance();
-                    args.push(self.expr(depth + 1)?);
+                    let (a, h) = self.expr(depth + 1)?;
+                    args.push(a);
+                    heights.push(h);
                 }
                 self.expect_sym(")")?;
                 let want = func.arity();
@@ -310,11 +368,15 @@ impl<'s> Parser<'s> {
                         message: format!("{f} takes {want} arguments, found {}", args.len()),
                     });
                 }
-                Ok(Ast::Call {
-                    func,
-                    args,
-                    pos: t.start,
-                })
+                let h = self.grow(t.start, &heights)?;
+                Ok((
+                    Ast::Call {
+                        func,
+                        args,
+                        pos: t.start,
+                    },
+                    h,
+                ))
             }
             Tok::Ident(kw) if is_keyword(kw) => Err(ExprError {
                 offset: t.start,
@@ -325,22 +387,28 @@ impl<'s> Parser<'s> {
                     self.advance();
                     let v = self.advance();
                     return match v.tok {
-                        Tok::Ident(variant) if !is_keyword(variant) => Ok(Ast::Member {
-                            ty: name.to_owned(),
-                            pos: t.start,
-                            variant: variant.to_owned(),
-                            variant_pos: v.start,
-                        }),
+                        Tok::Ident(variant) if !is_keyword(variant) => Ok((
+                            Ast::Member {
+                                ty: name.to_owned(),
+                                pos: t.start,
+                                variant: variant.to_owned(),
+                                variant_pos: v.start,
+                            },
+                            0,
+                        )),
                         _ => Err(ExprError {
                             offset: v.start,
                             message: "expected a variant name after '.'".to_owned(),
                         }),
                     };
                 }
-                Ok(Ast::Name {
-                    name: name.to_owned(),
-                    pos: t.start,
-                })
+                Ok((
+                    Ast::Name {
+                        name: name.to_owned(),
+                        pos: t.start,
+                    },
+                    0,
+                ))
             }
             Tok::Sym("(") => {
                 let inner = self.expr(depth + 1)?;
@@ -450,12 +518,30 @@ mod tests {
         let nots = format!("{}x", "not ".repeat(33));
         assert!(parse(&nots).unwrap_err().message.contains("deeper"));
         assert!(parse(&format!("{}x", "-".repeat(32))).is_ok());
+        // Operator chains grow the tree one level per operator.
+        let chain = |n: usize| format!("1{}", " + 1".repeat(n));
+        assert!(parse(&chain(32)).is_ok());
+        let e = parse(&chain(33)).unwrap_err();
+        assert!(e.message.contains("deeper than 32"));
+        assert_eq!(e.offset, 2 + 4 * 32, "at the 33rd operator");
+        // Precedence levels add up: 17 products of three terms is height 18,
+        // 32 products is height 33.
+        let mixed = (0..17)
+            .map(|_| "1 * 1 * 1".to_owned())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        assert!(parse(&mixed).is_ok());
+        let tall = (0..32)
+            .map(|_| "1 * 1 * 1".to_owned())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        assert!(parse(&tall).unwrap_err().message.contains("deeper"));
     }
 
     #[test]
     fn length_limit() {
-        let ok = format!("1{}", " + 1".repeat(255)); // 1021 bytes
-        assert!(ok.len() <= MAX_SOURCE_BYTES);
+        let ok = format!("1{}", " ".repeat(1023)); // 1024 bytes
+        assert_eq!(ok.len(), MAX_SOURCE_BYTES);
         assert!(parse(&ok).is_ok());
         let bad = format!("{}1", " ".repeat(1024));
         assert_eq!(bad.len(), 1025);

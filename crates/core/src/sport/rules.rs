@@ -488,7 +488,8 @@ fn evaluate_template(
         },
     };
     let shape = match &g.shape {
-        TemplateShape::Stripe { a, b, width } => {
+        TemplateShape::Stripe(st) => {
+            let (a, b, width) = (&st.a, &st.b, &st.width);
             let w = ev(width, env)?;
             if w <= 0.0 {
                 return Err(format!("stripe width = {w} m is not > 0 ({})", width.key));

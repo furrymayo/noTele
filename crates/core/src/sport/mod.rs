@@ -402,6 +402,82 @@ impl SportDefinition {
     }
 }
 
+/// Test-only entry points that run a standalone expression through the real
+/// parser, checker and evaluator in the scope of derived values (constants,
+/// state and derived values visible).
+#[cfg(test)]
+impl SportDefinition {
+    /// `Err` is `(byte offset, message)` of the first syntax or type error.
+    pub(crate) fn compile_for_test(&self, src: &str) -> Result<def::Comp, (usize, String)> {
+        let mut names = expr::check::Names::with_loop_vars();
+        for (u, m) in &self.units {
+            let _ = names.declare(u, expr::check::NameKind::Unit(*m));
+        }
+        for (i, e) in self.enums.iter().enumerate() {
+            let _ = names.declare(&e.name, expr::check::NameKind::EnumType(i));
+        }
+        names.enums = self.enums.clone();
+        for (i, c) in self.constants.iter().enumerate() {
+            let _ = names.declare(&c.name, expr::check::NameKind::Const(i));
+            names.const_ty.push(Some(match &c.value {
+                Value::Number(_) => expr::Ty::Number,
+                Value::Length(_) => expr::Ty::Length,
+                Value::Bool(_) => expr::Ty::Bool,
+                Value::Enum(e) => {
+                    expr::Ty::Enum(self.enums.iter().position(|d| d.name == e.ty).unwrap_or(0))
+                }
+            }));
+        }
+        for (i, s) in self.state.iter().enumerate() {
+            let _ = names.declare(&s.var.name, expr::check::NameKind::State(i));
+            names.state_ty.push(Some(s.var.ty));
+        }
+        for (i, d) in self.derived.iter().enumerate() {
+            let _ = names.declare(&d.name, expr::check::NameKind::Derived(i));
+            names.derived_ty.push(Some(d.comp.ty));
+        }
+        let ast = expr::parser::parse(src).map_err(|e| (e.offset, e.message))?;
+        let scope = expr::check::Scope::rules(&names);
+        match expr::check::check(&ast, &scope, src) {
+            Ok(c) => Ok(def::Comp::from_compiled(
+                c,
+                "test",
+                src,
+                error::Span::default(),
+                false,
+            )),
+            Err(expr::check::CheckFail::At(o, m)) => Err((o, m)),
+            Err(expr::check::CheckFail::Poisoned) => Err((0, "poisoned".into())),
+        }
+    }
+
+    pub(crate) fn eval_for_test(
+        &self,
+        comp: &def::Comp,
+        state: &GameState,
+    ) -> Result<Value, EvalError> {
+        let values = self.state_vec(state).map_err(|_| EvalError::ForeignState)?;
+        let derived = self.eval_derived(&values);
+        let env = expr::eval::Env {
+            consts: &self.const_values,
+            state: &values,
+            derived: &derived,
+            ..expr::eval::Env::EMPTY
+        };
+        let v = expr::eval::eval(&comp.node, &env, &comp.key)?;
+        Ok(self.to_value(comp.ty, v))
+    }
+
+    pub(crate) fn ty_for_test(comp: &def::Comp) -> ValueType {
+        match comp.ty {
+            expr::Ty::Number => ValueType::Number,
+            expr::Ty::Length => ValueType::Length,
+            expr::Ty::Bool => ValueType::Bool,
+            expr::Ty::Enum(_) => ValueType::Enum(String::new()),
+        }
+    }
+}
+
 /// A runtime `f64` as a public value of type `ty`.
 pub(crate) fn value_of(enums: &[expr::check::EnumDecl], ty: expr::Ty, v: f64) -> Value {
     match ty {
