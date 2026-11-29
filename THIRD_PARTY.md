@@ -10,6 +10,8 @@ Prefer MIT, Apache and BSD. Flag GPL, AGPL, non-commercial and "source-available
 
 Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencies]`). `Cargo.lock` also lists packages that are never compiled: `serde_json` declares `serde` under `[target."cfg(any())".dependencies]`, a target that never matches, so `serde`, `serde_derive`, `proc-macro2`, `quote`, `syn` and `unicode-ident` are locked but not built (`cargo tree -p notele-tools -e normal,build` shows only `serde_json`, `itoa`, `memchr`, `serde_core`, `zmij`). They are listed because T-LICENCE checks the whole lockfile.
 
+`wgpu` (card M1-06, `notele-render`) is built with `default-features = false` and only the `std`, `metal`, `vulkan` and `wgsl` features: Metal for macOS development, Vulkan for Linux (Mesa lavapipe in CI, NVIDIA on the target). Its `Cargo.lock` entries for other targets (Windows, Android, web) and disabled features are flagged "not compiled on Linux or macOS"; the Flag column says where the rest are built, from `cargo tree --workspace -e normal,build --target <triple>` for `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`.
+
 | Crate | Version | Licence | Maintenance status (checked 2026-11-29) | Why | Flag |
 |---|---|---|---|---|---|
 | `serde_json` | =1.0.154 | MIT OR Apache-2.0 | active (serde-rs) | `notele-tools`: test reports (ACCEPTANCE §1) and `cargo metadata` parsing; used through `serde_json::Value` only, no derive | — |
@@ -23,6 +25,104 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | active (dtolnay) | in `Cargo.lock` only (via `proc-macro2`) | not compiled |
+| `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
+| `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `arrayvec` | 0.7.9 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `ash` | 0.38.0+1.3.281 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-hal`): Vulkan bindings (lavapipe in CI) | built on Linux only |
+| `autocfg` | 1.5.1 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `bit-set` | 0.10.0 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `bit-vec` | 0.9.1 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `bitflags` | 2.13.2 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `block2` | 0.6.2 | MIT | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `bumpalo` | 3.20.4 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `bytemuck_derive` | 1.12.1 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `cfg-if` | 1.0.5 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `cfg_aliases` | 0.2.2 | MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `codespan-reporting` | 0.13.1 | Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `crunchy` | 0.2.4 | MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `dispatch2` | 0.3.1 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `document-features` | 0.2.12 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `foldhash` | 0.2.0 | Zlib | transitive, not assessed | transitive (`wgpu`) | — |
+| `futures-core` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `futures-task` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `gpu-allocator` | 0.28.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-hal`): GPU memory allocation | built on Linux only |
+| `half` | 2.7.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-types`, `naga`): f16 | — |
+| `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
+| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `indexmap` | 2.14.2 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `js-sys` | 0.3.107 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `libloading` | 0.8.9 | ISC | transitive, not assessed | transitive (`wgpu`) | — |
+| `libm` | 0.2.16 | MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `litrs` | 1.1.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `lock_api` | 0.4.14 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `log` | 0.4.35 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `naga` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`wgpu`): WGSL front end and shader translation | — |
+| `naga-types` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`naga`) | — |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `objc2` | 0.6.5 | MIT | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `objc2-core-foundation` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `objc2-core-graphics` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `objc2-encode` | 4.1.0 | MIT | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `objc2-foundation` | 0.3.2 | MIT | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `objc2-io-surface` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `objc2-metal` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu-hal`): Metal bindings (macOS development) | built on macOS only |
+| `objc2-quartz-core` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `once_cell` | 1.21.4 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `ordered-float` | 5.5.1 | MIT | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
+| `parking_lot` | 0.12.5 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `parking_lot_core` | 0.9.12 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `pollster` | =1.0.3 | MIT OR Apache-2.0 | active (zesterer) | `notele-render`: blocks on wgpu's adapter/device futures (headless, no async runtime) | — |
+| `portable-atomic` | 1.15.0 | Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `portable-atomic-util` | 0.2.8 | Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `presser` | 0.3.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
+| `profiling` | 1.0.18 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | transitive, not assessed | transitive (`wgpu`) | — |
+| `raw-window-metal` | 1.1.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on macOS only |
+| `redox_syscall` | 0.5.18 | MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `renderdoc-sys` | 1.1.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
+| `rustc-hash` | 1.1.0 | Apache-2.0/MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `rustversion` | 1.0.23 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `slab` | 0.4.12 | MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `smallvec` | 1.16.6 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `spirv` | 0.4.0+sdk-1.4.341.0 | Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
+| `static_assertions` | 1.1.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `syn` | 2.0.119 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `thiserror` | 2.0.21 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `tokio` | 1.54.1 | MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `unicode-width` | 0.2.3 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `wasm-bindgen` | 0.2.130 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `wasm-bindgen-futures` | 0.4.80 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `wasm-bindgen-macro` | 0.2.130 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `wasm-bindgen-macro-support` | 0.2.130 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `wasm-bindgen-shared` | 0.2.130 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `web-sys` | 0.3.107 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `wgpu` | =30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | `notele-render`: GPU API (D-007); features `std`, `metal`, `vulkan`, `wgsl` only | — |
+| `wgpu-core` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`wgpu`): validation and resource tracking | — |
+| `wgpu-core-deps-apple` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`wgpu`) | built on macOS only |
+| `wgpu-core-deps-windows-linux-android` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`wgpu`) | built on Linux only |
+| `wgpu-hal` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`wgpu`): Metal and Vulkan backends | — |
+| `wgpu-naga-bridge` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`wgpu`) | — |
+| `wgpu-types` | 30.0.2 | MIT OR Apache-2.0 | active (gfx-rs) | transitive (`wgpu`): shared types | — |
+| `windows` | 0.62.2 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-core` | 0.62.2 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-implement` | 0.60.2 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-interface` | 0.59.3 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-link` | 0.2.1 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-result` | 0.4.1 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
 
 ## Native libraries and runtimes (system packages; the engine links none yet)
 
