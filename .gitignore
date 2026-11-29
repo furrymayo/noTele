@@ -2,8 +2,7 @@
 # footage, model weights or credentials in git). Policy: docs/DECISIONS.md D-004.
 
 # --- Build output -----------------------------------------------------------
-# The shared build cache lives OUTSIDE the repo (see AGENTS.md, "Build cache").
-# These lines only catch accidental in-tree builds.
+# Each worktree's ./target holds its build output (AGENTS.md, "Host builds").
 /target/
 **/target/
 *.profraw

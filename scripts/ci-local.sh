@@ -23,10 +23,12 @@
 #   --require-swrast  fail if the lavapipe Vulkan driver is not installed
 #                     (CI passes this; on a dev box it is a warning).
 #
-# Build cache: CARGO_TARGET_DIR defaults to one shared directory outside the
-# repo (AGENTS.md, "Build cache"). Override it by exporting CARGO_TARGET_DIR.
+# Build cache: the script leaves CARGO_TARGET_DIR alone (AGENTS.md, "Host
+# builds"; D-023). Unset, cargo builds into ./target, and on the shared Mac the
+# agents' cargo shim shares the dependency build per repo. Export it yourself
+# only for deliberate isolation.
 # Reports: NOTELE_REPORTS, else $NOTELE_DATA/reports, else
-# $CARGO_TARGET_DIR/notele-reports (outside the repo). One run id, NOTELE_RUN
+# ${CARGO_TARGET_DIR:-target}/notele-reports (git-ignored). One run id, NOTELE_RUN
 # (default <UTC>-<commit>), covers every report of the run. Evidence class:
 # NOTELE_EVIDENCE, else ci on GitHub Actions and developer elsewhere. The
 # process checks need CI evidence, so a developer run reports them `not-run`
@@ -45,15 +47,13 @@ for a in "$@"; do
 done
 
 cd "$(dirname "$0")/.."
-: "${CARGO_TARGET_DIR:=$HOME/.cache/notele-target}"
-export CARGO_TARGET_DIR
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
 
 if [ -z "${NOTELE_REPORTS:-}" ]; then
   if [ -n "${NOTELE_DATA:-}" ]; then
     NOTELE_REPORTS="$NOTELE_DATA/reports"
   else
-    NOTELE_REPORTS="$CARGO_TARGET_DIR/notele-reports"
+    NOTELE_REPORTS="${CARGO_TARGET_DIR:-$PWD/target}/notele-reports"
   fi
 fi
 : "${NOTELE_RUN:=$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=12 HEAD)}"
@@ -63,7 +63,7 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "host"
 echo "os: $(uname -srm)"
-echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-(unset: ./target)}"
 echo "NOTELE_RUN=$NOTELE_RUN"
 
 step "1/7 repository hygiene"

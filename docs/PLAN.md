@@ -8,7 +8,7 @@ Each card has one outcome. Fields:
 
 - **Outcome**: what exists when it is done.
 - **Accept**: acceptance criteria; test ids are in docs/ACCEPTANCE.md.
-- **Prove**: the exact commands the reviewer runs (they are part of the contract; the card creates them if they do not exist yet). All commands run from the card's worktree with the shared cache, `export CARGO_TARGET_DIR="$HOME/.cache/notele-target"`. `$NOTELE_DATA` is the data root outside git (footage, synthetic sets, models, reports).
+- **Prove**: the exact commands the reviewer runs (they are part of the contract; the card creates them if they do not exist yet). All commands run from the card's worktree, with `CARGO_TARGET_DIR` unset (AGENTS.md, "Host builds"; D-023). `$NOTELE_DATA` is the data root outside git (footage, synthetic sets, models, reports).
 - **Crates / SPEC**: the crates the card may change and the SPEC sections it implements. Changing a shared type in `notele-core` outside the card's SPEC sections needs a SPEC change in the same PR.
 - **After**: cards that must be merged first.
 - **Lane**: who does it. `eng` = the engineering profile (franky) with the model tier chosen per card; `design` = usopp (UI/UX); `review` = a cross-vendor cold review of the PR, arranged by the orchestrator. Every card is reviewed by a reviewer who runs the Prove commands (AGENTS.md "Merging").
