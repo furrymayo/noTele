@@ -53,6 +53,24 @@ Measured 2026-11-28 at about 20:17 ET by card P0-C2 with read-only commands (`un
 
 `scripts/ci-local.sh` has not been run on it (out of this card's scope).
 
+### Framework 16 (Caleb's dev machine, Linux x86_64 with an NVIDIA GPU)
+
+Taken from the spike run's preflight and `vulkaninfo` on 2026-11-29. A laptop: real NVIDIA GPU timings, laptop CPU. It is not the production target.
+
+| Item | Value |
+|---|---|
+| Machine | Framework 16 laptop |
+| OS / kernel | CachyOS (rolling, Arch-based), Linux 7.3.6-3-cachyos x86_64 |
+| CPU | AMD Ryzen AI 9 HX 370 (with integrated Radeon 890M) |
+| GPU | NVIDIA GeForce RTX 5070 Laptop GPU, 8151 MiB; also the integrated Radeon 890M (RADV) |
+| GPU driver | NVIDIA 620.73.04; **no CUDA 13 runtime libraries** (`libcublasLt.so.13` missing, so the CUDA EP fails to load); **TensorRT not installed** |
+| Vulkan | instance 1.4.363; NVIDIA apiVersion 1.4.357 (discrete), RADV Mesa 26.3.1 (integrated). wgpu picked the RTX 5070. |
+| RAM | 62 GiB |
+| Rust | rustc 1.100.1 (the pinned toolchain) |
+| GStreamer | 1.28.9 (`qtdemux`/`qtmux` present: run E ran) |
+| FFmpeg | n9.1 with `prores_ks` (installed by hand before the run; the first two preflights stopped on it, changing nothing) |
+| Not recorded | power profile and AC or battery state during the run (D-018 asks for them on every later timing run) |
+
 ### What this limits
 
 The worker host is not the target. The target is Linux x86_64 with an NVIDIA GPU, Vulkan through wgpu, and (later) a DeckLink SDI card.
@@ -77,7 +95,7 @@ CI (GitHub's `ubuntu-latest`, x86_64) adds Linux, x86_64 and Vulkan through lava
 
 ## Stack spike (card P0-C, brief §9.4)
 
-Throwaway code in `spike/` (its own Cargo workspace; run commands in `spike/README.md`; **removed from `main` by card M1-01**, still at tag `p0`). Decisions: `docs/DECISIONS.md` D-007 to D-012. Measured 2026-11-28, 18:40 to 18:55 ET, with `spike/bench.sh` (600 frames, 1080p59.94, 10-bit 4:2:2, ProRes 422 HQ in and out). **No row is target evidence**: the Linux + NVIDIA bench box was unreachable all evening (see "Blocked and what was tried").
+Throwaway code in `spike/` (its own Cargo workspace; run commands in `spike/README.md`; **removed from `main` by card M1-01**, still at tag `p0`). Decisions: `docs/DECISIONS.md` D-007 to D-012, and D-018 for the Framework 16 run. Measured 2026-11-28, 18:40 to 18:55 ET, with `spike/bench.sh` (600 frames, 1080p59.94, 10-bit 4:2:2, ProRes 422 HQ in and out). **No row in the first tables is target evidence**: the Linux + NVIDIA bench box was unreachable all evening (see "Blocked and what was tried"). The first real NVIDIA numbers are from the Framework 16 run below (2026-11-29).
 
 ### Hosts and evidence classes
 
@@ -87,6 +105,7 @@ Throwaway code in `spike/` (its own Cargo workspace; run commands in `spike/READ
 | Container | Ubuntu 24.04.5 in OrbStack on the same Mac: Linux **aarch64**, 16 vCPU; FFmpeg 6.1.1, GStreamer 1.24.2, Mesa 25.2.8 | wgpu Vulkan on **lavapipe** (llvmpipe, LLVM 20.1.2): the GPU is emulated on the CPU and competes with decode, encode and inference | developer evidence (Vulkan correctness; timings are CPU-bound) |
 | CI | GitHub `ubuntu-latest`, Linux x86_64 (job "spike fmt + clippy + test (lavapipe)") | wgpu Vulkan on lavapipe only | correctness only (unit tests), no timings |
 | Bench box | Linux x86_64 + NVIDIA (environment report above) | — | **not measured**: gate locks held for the whole 2 h window of card P0-C2 (20:16 to 22:16 ET) |
+| Framework 16 | Caleb's dev machine (environment report above): RTX 5070 Laptop, CachyOS, GStreamer 1.28.9, FFmpeg n9.1 | wgpu Vulkan on the RTX 5070 | **Linux + NVIDIA dev machine**: real GPU timings on a laptop CPU; not the production target. Run 2026-11-29 by Caleb from tag `p0` (`spike/bench.sh --gst` plus a CUDA pass), reports handed back |
 
 ### End to end (file in -> GPU line composite -> file out)
 
@@ -125,6 +144,8 @@ Upload, render and readback are wall times around blocking calls on the GPU thre
 | Mac | 8.51 / 8.85 ms | 8.71 ms | 9.22 ms | 9.23 ms |
 | Container | 19.32 / 19.38 ms | 11.72 ms | 21.59 ms | 55.32 ms (competes with lavapipe for CPU) |
 | Bench box CPU EP / CUDA EP / TensorRT EP | not measured (locks held, card P0-C2) | | | |
+| Framework 16 CPU EP | 20.09 / 25.52 ms | 17.13 ms | 34.09 ms | 74.12 ms (190 inferences; competes with decode and encode for CPU) |
+| Framework 16 CUDA EP / TensorRT EP | **did not run**: CUDA EP failed to load (`libcublasLt.so.13` missing; driver only, no CUDA 13 runtime); TensorRT not installed, so the TensorRT EP was skipped | | | |
 
 ### Correctness checks (pass on every host listed)
 
@@ -138,7 +159,49 @@ Upload, render and readback are wall times around blocking calls on the GPU thre
 
 - The composite itself is cheap: about 1 ms per frame on the Mac GPU. On the Mac the end-to-end rate is limited by CPU ProRes encode and decode, not the GPU.
 - A 5 GFLOP model on the CPU on the output path breaks real time in the container and costs a third of the Mac's headroom. Inference must run off the output path (D-008), which also kept every output frame flowing in run C.
-- Unmeasured, needs the bench box: everything on an NVIDIA GPU (Vulkan timings, CUDA/TensorRT inference, upload/readback over PCIe), real-time scheduling and jitter on Linux x86_64, SDI and NDI. The Mac's host timer is also known to be degraded at 59.94 Hz, so no frame-pacing number was taken anywhere.
+- Unmeasured, needs the bench box: everything on an NVIDIA GPU (Vulkan timings, CUDA/TensorRT inference, upload/readback over PCIe), real-time scheduling and jitter on Linux x86_64, SDI and NDI. The Mac's host timer is also known to be degraded at 59.94 Hz, so no frame-pacing number was taken anywhere. (2026-11-29: the Framework 16 run below gives the first NVIDIA Vulkan timings; CUDA/TensorRT inference, real-time scheduling, SDI and NDI are still unmeasured.)
+
+### Framework 16 run (dev machine, 2026-11-29)
+
+Evidence class: **Linux + NVIDIA dev machine**: real GPU timings, laptop CPU; not the production target. Source: the run's reports (A, B, C, E, gen, model alone, frame counts, `vulkaninfo`, run log), kept outside the repo with the other bench reports. Spike code from tag `p0`, same clip and settings as above (600 frames, 1080p59.94, 10-bit 4:2:2, ProRes 422 HQ in and out); adapter chosen by wgpu: the RTX 5070 on Vulkan (driver 620.73.04), not the integrated 890M. GPU init 156 to 185 ms.
+
+End to end (all runs CPU EP, 4 threads where a model runs):
+
+| Run | I/O | Model | Frames out | fps | x real time |
+|---|---|---|---|---|---|
+| gen (synthetic clip, GPU-rendered) | ffmpeg CLI | — | 600 | 41.5 | 0.69 (slower than real time) |
+| A | ffmpeg CLI | none | 600 | **44.3** | **0.74 (slower than real time)** |
+| B: model serial on the output path | ffmpeg CLI | CPU EP | 600 | 22.3 | 0.37 (slower than real time) |
+| C: model async, frames skipped when busy | ffmpeg CLI | CPU EP | 600 | 39.6 | 0.66 (slower than real time; model ran on 190 of 600 frames, 410 skipped) |
+| E | GStreamer | none | **600 of 600** | 47.5 | 0.79 (slower than real time) |
+
+Per stage, ms per frame, first 5 frames excluded (mean / p95 / max):
+
+| Stage | A (ffmpeg CLI) | E (GStreamer) |
+|---|---|---|
+| decode (decoder thread) | 10.34 / 20.89 / 64.47 | 3.87 / 7.86 / 12.20 |
+| upload | 4.32 / 7.97 / 12.76 | 7.43 / 13.67 / 18.54 |
+| render + composite | 0.77 / 1.96 / 7.60 | 1.00 / 2.29 / 8.39 |
+| readback | 4.24 / 6.70 / 8.51 | 3.66 / 6.20 / 11.69 |
+| GPU stages total | 9.33 / 15.04 / 20.06 | 12.10 / 20.62 / 24.99 |
+| wait for a free output buffer (encoder backpressure) | 11.77 / 56.81 / 195.88 | 7.65 / 53.97 / 313.14 |
+| encode (ProRes HQ, encoder thread) | **21.61 / 69.81 / 210.23** | **17.11 / 89.06 / 333.03** |
+
+The generator's encode was 23.13 / 90.31 / 336.47 ms against 0.95 ms render and 2.86 ms readback (means). In B the encoder kept up (5.59 ms mean, no backpressure) because serial inference (34.09 ms mean on the main thread) set the rate; in C, decode (13.17 ms) and encode (24.12 ms) slowed with the model thread competing for CPU.
+
+Correctness and file checks:
+
+- Bit-exact passthrough outside the layer in A and E: 0 luma and 0 chroma samples changed outside it over 10 checked frames; the layer covers 0.815 % of the frame and 166 913 luma samples changed inside it.
+- Every output file (the input clip and out-A, -B, -C, -E): 600 frames, 60000/1001, `yuv422p10le`, ProRes HQ, BT.709 tags, limited range.
+- **D-012 not reproduced on GStreamer 1.28.9**: run E wrote 600 of 600 frames (it lost the last frame on 1.24.2 in the container). The frame-count check stays at every file boundary (T-FILEIO).
+
+What it means (D-018):
+
+- The GPU work is small next to the encoder: GPU stages (upload, composite, readback, blocking wall times including synchronisation) average 9.33 ms in A and 12.10 ms in E, p95 15.04 and 20.62 ms. Whether they fit the SPEC §5.3 budgets is measured in M4-06, not here.
+- The limiter is the **file encoder** on the laptop CPU (ProRes HQ, `prores_ks`), not the GPU: encode p95 of 70 to 90 ms, and the GPU thread waits for free output buffers. The generator is encode-bound the same way. The Mac (above) encoded the same clip at 8.43 ms mean, so this is a property of this CPU (and possibly its power state, not recorded), not of the pipeline.
+- Live output has no ProRes encode (it goes to NDI or SDI), so this does not limit the live path. It does put **T-RTFILE** at risk on a laptop CPU if the test writes ProRes; D-018 changes how T-RTFILE is measured (M4-06).
+- CPU inference alone: 20.09 ms mean (4 threads) and 17.13 ms (8 threads), above the 16.68 ms frame: CPU-only analysis would run below frame rate here, as D-015 (a) expects.
+- Not measured: the CUDA and TensorRT EPs (the CUDA 13 runtime libraries and TensorRT are not installed: a hand install, tier 3, D-018); the frame pacing of a real-time run.
 
 ### I/O options (brief §9.4 item 4)
 
@@ -175,7 +238,7 @@ Written 2026-11-28 on branch `p0/docs` (stacked on `p0/spike`). All three are **
 
 1. **Root `AGENTS.md` not created by the bootstrap worker.** The agent runtime protects agent-instruction files: writing `AGENTS.md` needs an interactive approval, and this headless worker had none (the approval prompt timed out, which counts as "no"). Tried: (a) the normal file write, refused; (b) the same write by any other route is forbidden by that refusal, so it was not attempted. What was done instead: the full proposed content is in `docs/AGENTS.draft.md` on this PR. Needed: approval to move it to the root as `AGENTS.md`, done by an interactive session or by hand. **Resolved 2026-11-28:** Caleb approved; Rayleigh placed it as the root `AGENTS.md` from an interactive session and removed the draft.
 2. **Linux bench box environment report and `ci-local.sh` run.** Box busy, then unreachable (above). Alternatives used: CI on `ubuntu-latest` runs `scripts/ci-local.sh` on Linux x86_64 with lavapipe. **Environment report resolved 2026-11-28** by card P0-C2 (read-only, above); `ci-local.sh` on the box is still not run.
-3. **Stack-spike target measurement (cards P0-C, P0-C2).** Card P0-C2 (2026-11-28): the box was reachable again, but the other project's shared lock container and its main remote-gate lock were held at 20:16 ET with a queue of further gate runs behind them. 22 read-only polls, about every 5.5 min until 22:16 ET, found them held every time (new runs kept joining the queue), so per the rule no build or measurement ran and the box was left untouched; only the read-only environment report above was taken. Pre-flight from that report: for `--gst`, `gst-plugins-good` is missing (`qtdemux`/`qtmux`), so run E and the D-012 EOS frame count cannot run there yet; for `--cuda`, CUDA 13.5 and cuDNN 9 are present but TensorRT is not, so the TensorRT EP would fail to register (by design an error, not a CPU fallback); the pinned Rust 1.100.1 is not installed. Earlier (card P0-C): ssh to the bench box timed out at about 18:40 and again at 18:54 ET, so no lock check, build or measurement ran there. Alternatives used: (a) the Mac on wgpu Metal and (b) an Ubuntu 24.04 container with lavapipe, both labelled developer evidence, plus (c) the spike unit tests on CI x86_64 lavapipe for Vulkan correctness. Two ways to get target numbers: **(1)** when the box is awake and both gate locks are free, run `HOST="bench box" bash spike/bench.sh --gst --cuda` in one bounded session under the agent account (user-space cargo only; it needs GStreamer dev files + gst-libav, `libssl-dev`, ffmpeg with prores_ks, and the CUDA 13 / TensorRT runtime; anything missing goes on the `scripts/bootstrap.sh` list, not installed by the agent); **(2)** Caleb runs the same command on the dev machine (Framework 16 + RTX 5070) and pastes the reports directory back.
+3. **Stack-spike target measurement (cards P0-C, P0-C2).** Card P0-C2 (2026-11-28): the box was reachable again, but the other project's shared lock container and its main remote-gate lock were held at 20:16 ET with a queue of further gate runs behind them. 22 read-only polls, about every 5.5 min until 22:16 ET, found them held every time (new runs kept joining the queue), so per the rule no build or measurement ran and the box was left untouched; only the read-only environment report above was taken. Pre-flight from that report: for `--gst`, `gst-plugins-good` is missing (`qtdemux`/`qtmux`), so run E and the D-012 EOS frame count cannot run there yet; for `--cuda`, CUDA 13.5 and cuDNN 9 are present but TensorRT is not, so the TensorRT EP would fail to register (by design an error, not a CPU fallback); the pinned Rust 1.100.1 is not installed. Earlier (card P0-C): ssh to the bench box timed out at about 18:40 and again at 18:54 ET, so no lock check, build or measurement ran there. Alternatives used: (a) the Mac on wgpu Metal and (b) an Ubuntu 24.04 container with lavapipe, both labelled developer evidence, plus (c) the spike unit tests on CI x86_64 lavapipe for Vulkan correctness. Two ways to get target numbers: **(1)** when the box is awake and both gate locks are free, run `HOST="bench box" bash spike/bench.sh --gst --cuda` in one bounded session under the agent account (user-space cargo only; it needs GStreamer dev files + gst-libav, `libssl-dev`, ffmpeg with prores_ks, and the CUDA 13 / TensorRT runtime; anything missing goes on the `scripts/bootstrap.sh` list, not installed by the agent); **(2)** Caleb runs the same command on the dev machine (Framework 16 + RTX 5070) and pastes the reports directory back. **Option (2) done 2026-11-29** (Framework 16 run above, D-018); the CUDA pass failed to load its runtime libraries, and the bench box run is still open.
 
 ## Workspace gates and test reports (card M1-01)
 
@@ -194,14 +257,21 @@ Reports are JSON (`notele-report/1`), one per test per run, outside the repo (`$
 
 Measured on the worker host (developer evidence, 2026-11-29, `bash scripts/ci-local.sh`): 10 workspace crates, 11 third-party packages in `Cargo.lock` (the first: `serde_json` for `notele-tools`), 0 forbidden edges, 0 core public third-party types, 0 foreign geometry types, 0 sport terms, 0 licence findings, 5 reports, verify 0 problems, `ci-local: PASS`. CI result: see the PR.
 
+## Plan changes (2026-11-29, docs only)
+
+- **NDI first** (D-017, D-019): docs/PLAN.md M4 now runs file to file on the target (M4-06), the NDI backend (M4-07) and the initial live build from an NDI source (M4-08), then SDI on the DeckLink Duo 2 (M4-09, composited), the SDK shim if needed (M4-10), and the soak and M4 tag (M4-11). Old ids map in D-019. The NDI input is any sender on the network, chosen at run time (SPEC §12.3); 8-bit senders are widened to 10 bits at the input (SPEC §6.1). ACCEPTANCE gains T-NDI and NDI variants of T-LAT (by timestamp), T-INPUT, T-AV, T-VCORE and T-CRASH; the SDI tests are unchanged. M2-01 gains a recorder for clean clips from the selected NDI source.
+- **Operator UI design approved** (D-020): docs/design/UI.md (rev 2) with its 14 mockup pages in `docs/design/img/`; M5-00 is done and M5-01 onward build to it.
+- **T-RTFILE names its output codec** (D-018), after the Framework 16 run above.
+
 ## Open items for the Phase 0 gate (from this card)
 
 **Gate approved (Caleb, 2026-11-28; docs/DECISIONS.md D-015).** The bootstrap items below are resolved by D-015 (card M1-01): `scripts/bootstrap.sh` is out of draft and its tier 2 holds the spike's additions. The TensorRT runtime stays a hand-installed vendor runtime (tier 3), and the toolchain comes from rustup, not a package. The bench-box and D-012 items are still open.
 
 - Approve or amend the draft `scripts/bootstrap.sh` (package lists per distro, tier 2 candidates, FFmpeg licence flag) before `--apply` is enabled.
 - Bench-box environment report: done (card P0-C2, read-only).
-- Stack spike on the bench box or the dev machine (blocked item 3): still the only way to get target numbers for D-007/D-008. On the bench box it needs a window with no gate lock held and no gate run queued.
+- Stack spike on the bench box or the dev machine (blocked item 3): **done on the dev machine** (Framework 16, 2026-11-29, D-018): first real NVIDIA Vulkan timings; CUDA/TensorRT EPs still unmeasured (runtime libraries not installed). The bench box run is still open; it needs a window with no gate lock held and no gate run queued.
 - `scripts/bootstrap.sh` additions for Arch/CachyOS, found by card P0-C2 on the bench box: `gst-plugins-good` (`qtdemux`/`qtmux` for GStreamer `.mov` I/O); a TensorRT runtime (`libnvinfer`, not in the main repos) for the TensorRT EP; rustup toolchain 1.100.1.
 - `scripts/bootstrap.sh` additions found by the spike: `libssl-dev` (ort's build-time download), `gstreamer1.0-libav` (ProRes in GStreamer), `gstreamer1.0-tools` (`gst-inspect-1.0`), FFmpeg CLI with `prores_ks` for test tooling.
-- D-012: GStreamer lost the last frame at EOS on 1.24.2 (Linux); reproduce and fix before trusting GStreamer file I/O.
+- D-012: GStreamer lost the last frame at EOS on 1.24.2 (Linux); reproduce and fix before trusting GStreamer file I/O. **Not reproduced on 1.28.9** (Framework 16, run E: 600 of 600, D-018); the frame-count check stays, and M2-06 still carries the regression test for 1.24.2-era behaviour.
+- CUDA 13 runtime libraries (`libcublas`/`libcublasLt` 13) and TensorRT on the dev machine: hand install (tier 3, D-018), needed when M3-01 measures GPU inference.
 - P0-D: the gate questions are collected, each with a recommendation, in `docs/PLAN.md` "Open questions for Caleb".

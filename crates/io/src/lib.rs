@@ -2,8 +2,8 @@
 //!
 //! TRAITS ONLY. Card P0-D fixed these signatures; no device, file or network
 //! implementation exists yet and nothing here is a working feature. The file
-//! backend is card M2-06, SDI M4-07, NDI M4-09, ST 2110 a later phase
-//! (`docs/PLAN.md`). Vendor SDKs are never committed (AGENTS.md).
+//! backend is card M2-06, NDI M4-07, SDI M4-09, ST 2110 a later phase
+//! (`docs/PLAN.md`, D-017). Vendor SDKs are never committed (AGENTS.md).
 //!
 //! One frame = picture + the audio samples and ancillary packets that arrived
 //! with it. They travel together through the frame ring, so every one of them
@@ -70,7 +70,8 @@ pub struct Tick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceTiming {
     /// Frames the device must hold before a frame starts to leave the
-    /// connector. Measured, not assumed, for each device model (card M4-07).
+    /// connector. Measured, not assumed, for each device model (card M4-09
+    /// for SDI, card M4-07 for NDI).
     pub lead_frames: u32,
     /// `Some(true)` when the output is locked to an external reference,
     /// `None` when the device cannot tell (files, NDI).

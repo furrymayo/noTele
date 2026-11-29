@@ -11,6 +11,7 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
   - `REAL-ANN`: Caleb's clean camera clips under `testdata/real/` (outside git; manifest and checksums in git), with frames annotated by `notele-tools annotate` (M2-02): field points and the true line positions. Split into a tuning set and a held-out set fixed before M3 tuning starts; held-out results are the ones reported.
   - `REAL-GATEOFF`: annotated real segments that must gate off (crowd, tight no-marking, whip pans).
   - `HIL`: the production machine with its SDI hardware, run by Caleb with one command (`scripts/hil/*.sh`), writing a report he hands back.
+  - `NDI-LIVE`: a live NDI source selected at run time (SPEC §12.3), received on the Linux + NVIDIA machine. Results are target class, labelled "input: NDI, 8-bit source" when the sender is 8-bit (D-017), and say whether the picture was a field view (line-placement results count only on one, D-019).
 - **Counting frames.** "Graphic-frame" = one field graphic on one output frame. Rates are per graphic-frame unless stated.
 - **Repeatability.** Every target-class timing test runs at least 3 times; the report gives every run and the worst run decides.
 
@@ -90,12 +91,14 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 - Method (HIL): `scripts/hil/latency.sh` loops SDI out to SDI in with a frame-numbered test pattern from the engine's own generator, and measures connector-to-connector latency per frame for 10 minutes. With house reference connected and without.
 - Threshold: latency equals the configured `L` on **every** frame (constant, brief §6), and `L <= 5` frames. Report `L` and the measured device lead (which decides 4 or 5, SPEC §5.2).
 - File variant (target): in `RealTime` file mode, the output frame index equals input index + `L` for every frame (T-RTFILE covers it).
-- Evidence: HIL. Built by M4-07. Gates M4. Needs Caleb's hardware.
+- **NDI variant (target, timestamp; added by D-019):** `scripts/hil/ndi-latency.sh` receives a selected NDI source (`NDI-LIVE`) for 10 minutes and checks from the per-frame records that the output frame index equals input index + `L` on every frame, and reports the host latency (NDI receive timestamp to NDI send timestamp) per frame. Labelled "T-LAT (NDI, timestamp)": it is not connector-to-connector latency, and the sender's and receiver's own buffering and the network are outside it. It gates the initial live build (M4-08), never M4.
+- Evidence: HIL (SDI). Built by M4-09 (SDI) and M4-08 (NDI variant). Gates M4 (SDI). Needs Caleb's hardware.
 
 ### T-RTFILE: file to file faster than real time on the target
 
 - Method: `notele-tools bench rtfile` runs the full pipeline (video core, analysis, render, all processes) on a 10-minute `SYN-MOTION` clip and a 10-minute real clip in `RealTime` mode at 59.94, then in unthrottled mode.
 - Thresholds: unthrottled throughput >= **1.25x** real time (added: margin so real time is not on the edge); in `RealTime` mode zero output frames missed and per-stage p99 within the SPEC §5.3 budgets; analysis rate reported (no threshold; if it is below 59.94 the prediction share is reported). Per-stage mean, p95, p99, max in the report.
+- **Output codec (added by D-018).** The report names the output codec and how it is encoded (in-process or child process, encoder threads). The pass run writes a lossless or raw test output, so the check measures the engine and not a file encoder; the live output has no file encoder (SPEC §12.2). A ProRes output run is reported next to it, with no threshold. Reason: on the dev machine the spike's ProRes encode, not the GPU, kept file to file below real time (docs/STATUS.md, Framework 16).
 - Evidence: **target only** (Linux x86_64 + NVIDIA). Built by M4-06. Gates M4. Needs the bench box or the dev machine.
 
 ### T-LAYER: layer deadline behaviour
@@ -108,28 +111,29 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 
 - Method (HIL): `scripts/hil/soak.sh` runs SDI in to SDI out with tracking and graphics live on a looping real clip (from a playout source) for 4 hours, comparing the frame-numbered output against the input; logs device counters, layer misses and restarts. With house reference.
 - Threshold: **0** dropped and **0** repeated frames in 4 h (brief §6); latency constant over the run. Layer misses reported (no threshold here; T-LAYER covers behaviour).
-- Evidence: HIL. Built by M4-10. Gates M4. Needs Caleb's hardware and about 4 hours.
+- NDI: not soaked for M4 (no reference, so slips against the sender's clock are expected and counted, SPEC §5.1); a soak over NDI may be run and reported, never as T-SOAK's pass.
+- Evidence: HIL. Built by M4-11. Gates M4. Needs Caleb's hardware and about 4 hours.
 
 ## 5. Video survives a crash
 
 ### T-CRASH: kill anything except the video core
 
-- Method: in `RealTime` mode (file I/O on target; SDI on HIL), kill each non-video-core process with `SIGKILL`, and separately freeze it (`SIGSTOP`), 20 times each at random points: analysis, render, control, operator app, supervisor; also kill both GPU processes together (GPU-loss stand-in). All of it runs under the SPEC §3.3 systemd units (user units on the bench box, the installed system units on HIL), so a supervisor kill goes through systemd's restart path.
+- Method: in `RealTime` mode (file I/O on target; NDI input on target, `NDI-LIVE`; SDI on HIL), kill each non-video-core process with `SIGKILL`, and separately freeze it (`SIGSTOP`), 20 times each at random points: analysis, render, control, operator app, supervisor; also kill both GPU processes together (GPU-loss stand-in). All of it runs under the SPEC §3.3 systemd units (user units on the bench box, the installed system units on HIL), so a supervisor kill goes through systemd's restart path.
 - systemd cases, 20 times each: `systemctl restart notele-supervisor`; `systemctl stop notele-supervisor`, then `start` after 5 s; `SIGKILL` of the supervisor's main process.
 - Thresholds: output frame count, cadence and latency unchanged through every event (zero missed frames); no frame shows a stale or frozen layer; graphics are back (fully visible) within **2 s** of the kill for analysis and render (brief §7 M4); for control, graphics are unchanged throughout. Report restart time per process.
 - Added (SPEC §3.3, review finding F1): **`systemctl restart` of the supervisor leaves output ticking.** In every systemd case the video core's pid and `RunId` are unchanged (`systemctl show -p MainPID,NRestarts notele-video@<channel>` before and after) and the output thresholds above hold; graphics are back within 2 s of the supervisor's start (stop case) or of the event (restart and kill cases).
 - Static part (CI): the shipped unit files pass the SPEC §3.3 lint: no `PartOf=`, `BindsTo=`, `Requires=` or `Requisite=` from a video unit to the supervisor unit, only `Wants=`/`After=` from the supervisor to video units, `StartLimitIntervalSec=0` on both, and none of `PrivateDevices=`, `RemoveIPC=yes`, `DynamicUser=`.
-- Evidence: target (file), HIL (SDI); CI for the static part. Built by M4-05. Gates M4.
+- Evidence: target (file; NDI input, M4-08), HIL (SDI); CI for the static part. Built by M4-05. Gates M4.
 
 ### T-VCORE: video-core failure
 
-- Method (HIL): kill the video core; record what the output shows and for how many frames, and the time to clean output after restart; repeat in fill-and-key mode if that mode is chosen.
-- Threshold: reported values (no pass threshold in Phase 1: this is the documented single point of failure, SPEC §3.2); restart time feeds the RUNBOOK bypass section. Evidence: HIL. Built by M4-07.
+- Method (HIL): kill the video core; record what the output shows and for how many frames, and the time to clean output after restart; repeat in fill-and-key mode if that mode is chosen. NDI variant (target, `NDI-LIVE`): the same kill with an NDI input and output, recording what a downstream NDI receiver shows and the time until the restarted video core is receiving and sending again.
+- Threshold: reported values (no pass threshold in Phase 1: this is the documented single point of failure, SPEC §3.2); restart time feeds the RUNBOOK bypass section. Evidence: HIL (SDI), target (NDI variant). Built by M4-09 (SDI) and M4-08 (NDI variant).
 
 ### T-INPUT: input loss and wrong format
 
-- Method: remove and restore the input; feed a different format.
-- Threshold: output keeps ticking (black frames) with no gap; graphics cut on the first bad frame; tracking re-acquires after restore (T-REACQ applies). Evidence: target (simulated input loss in the file backend) and HIL. Built by M4-02 and M4-07.
+- Method: remove and restore the input; feed a different format. NDI variant (added by D-019): stop and restart the sender; switch the sender to another format (for example 1080i59.94 or 720p59.94); re-select another source on the running video core (SPEC §12.3); start without the NDI runtime.
+- Threshold: output keeps ticking (black frames) with no gap; graphics cut on the first bad frame; tracking re-acquires after restore (T-REACQ applies). NDI variant, also: the wrong format raises the alarm without a crash and recovers when the format returns; re-selection needs no video-core restart (pid and `RunId` unchanged); without the runtime the video core runs and reports "NDI unavailable". Evidence: target (simulated input loss in the file backend; NDI variant on `NDI-LIVE`) and HIL (SDI). Built by M4-02, M4-07 (NDI) and M4-09 (SDI).
 
 ### T-IPC: protocol and ring safety
 
@@ -155,7 +159,12 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 ### T-AV: audio and ancillary data with the same delay
 
 - Method: a test signal with a per-frame audio click and per-frame VANC and timecode packets; measure output offset relative to video.
-- Threshold: audio offset **0 samples**; every ancillary packet present on the same frame and line with the same payload; timecode continuous. Evidence: target (file, embedded in the frame ring), HIL (SDI embedded audio and VANC). Built by M4-02 and M4-07. Gates M4.
+- Threshold: audio offset **0 samples**; every ancillary packet present on the same frame and line with the same payload; timecode continuous. NDI variant: audio offset 0 samples; NDI carries no SMPTE ancillary data, so the report says "no ancillary data" instead of passing the ancillary checks (SPEC §6.4). Evidence: target (file, embedded in the frame ring; NDI variant on `NDI-LIVE`), HIL (SDI embedded audio and VANC). Built by M4-02, M4-07 (NDI) and M4-09 (SDI). Gates M4.
+
+### T-NDI: NDI backend contract (added by D-019)
+
+- Checks (SPEC §6.1, §12.3): discovery lists the senders the runtime finds, and a source given by hand (name or address) is received when discovery is blocked; an 8-bit 4:2:2 source is widened with `c10 = c8 * 4` (codes 16, 128, 235, 240 become 64, 512, 940, 960; every output sample under zero layer alpha equals the widened input, T-PASS); a 10-bit source passes unchanged; a frame-accurate loop through another NDI receiver or sender keeps frame count and order (T-FILEIO-style checks); the default build has no NDI dependency (feature off), and the `ndi` build without the runtime starts and reports "NDI unavailable".
+- Threshold: all pass. Evidence: developer or CI (widening and no-runtime cases, unit-tested with synthetic frames), target (`NDI-LIVE`: discovery, manual source, loop). Built by M4-07. Gates the initial live build (M4-08).
 
 ### T-MATTE: occlusion matte
 
@@ -216,11 +225,13 @@ This is arithmetic, not a measurement. Pixel targets do not bound field error by
 | T-IPC | M4-01 | M4 | CI | — |
 | T-LAYER | M4-04 | M4 | target | Linux + NVIDIA machine |
 | T-CRASH | M4-05 | M4 | target, HIL (unit-file lint: CI) | machine, hardware |
-| T-RTFILE | M4-06 | M4 | target | Linux + NVIDIA machine |
-| T-LAT | M4-07 | M4 | HIL | SDI hardware, run script |
-| T-VCORE | M4-07 | (reported) | HIL | SDI hardware |
-| T-INPUT | M4-02, M4-07 | M4 | target, HIL | SDI hardware |
-| T-AV | M4-02, M4-07 | M4 | target, HIL | SDI hardware |
-| T-SOAK | M4-10 | M4 | HIL | 4 h run on hardware |
+| T-RTFILE | M4-06 | M4 | target (output codec named, D-018) | Linux + NVIDIA machine |
+| T-NDI | M4-07 | initial live build (M4-08) | developer / CI / target | NDI source, NDI runtime |
+| T-LAT (NDI, timestamp) | M4-08 | initial live build (M4-08) | target | NDI source |
+| T-LAT | M4-09 | M4 | HIL | SDI hardware, run script |
+| T-VCORE | M4-08 (NDI), M4-09 (SDI) | (reported) | target (NDI), HIL (SDI) | NDI source; SDI hardware |
+| T-INPUT | M4-02, M4-07 (NDI), M4-09 (SDI) | M4 | target, HIL | NDI source; SDI hardware |
+| T-AV | M4-02, M4-07 (NDI), M4-09 (SDI) | M4 | target, HIL | NDI source; SDI hardware |
+| T-SOAK | M4-11 | M4 | HIL | 4 h run on hardware |
 | T-UI-HALF | M5-09 | M5 | target or HIL | recorded half, Caleb's run |
 | T-SETTINGS, T-DIAG | M6-01, M6-02 | M6 | CI | — |
