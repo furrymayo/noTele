@@ -468,6 +468,8 @@ pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
                 "crowd",
             )?;
             gate_off.push((all.0, all.1, "crowd: no field in view".into()));
+            // Nothing to reproject: judged on "no paint in view" instead.
+            check = Check::NoPaint;
         }
         Kind::NoMarking => {
             let xs = transverse_lines(&field, hw);
@@ -1268,6 +1270,15 @@ mod tests {
                 let view = footprint(&b.spec, 0, VIEW_COLS, VIEW_ROWS);
                 match d.kind {
                     Kind::NoMarking => assert!(paints_in_view(&scene, &view, 0.15).is_empty()),
+                    Kind::Crowd => assert!(paints_in_view(&scene, &view, 0.2).is_empty()),
+                    _ => {}
+                }
+                // A clip built to show no paint has no reprojection samples,
+                // so it must be judged by the no-paint expectation.
+                if matches!(d.kind, Kind::NoMarking | Kind::Crowd) {
+                    assert_eq!(b.expect.check, Check::NoPaint, "{}", d.id());
+                }
+                match d.kind {
                     Kind::Ambig => {
                         let rep = repeated_paints(&scene);
                         let hit = paints_in_view(&scene, &view, 0.15);
