@@ -8,7 +8,9 @@ pub mod colour;
 pub mod coverage;
 pub mod hash;
 pub mod raster;
+pub mod mov;
 pub mod shot;
+pub mod truth;
 
 pub fn main(_args: &[String]) -> Result<bool, String> {
     Err("synth: output and verification are not wired yet (card M1-04 in progress)".into())

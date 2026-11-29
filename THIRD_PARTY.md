@@ -14,7 +14,7 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 
 | Crate | Version | Licence | Maintenance status (checked 2026-11-29) | Why | Flag |
 |---|---|---|---|---|---|
-| `serde_json` | =1.0.154 | MIT OR Apache-2.0 | active (serde-rs) | `notele-tools`: test reports (ACCEPTANCE §1) and `cargo metadata` parsing; used through `serde_json::Value` only, no derive | — |
+| `serde_json` | =1.0.154 | MIT OR Apache-2.0 | active (serde-rs) | `notele-tools`: test reports (ACCEPTANCE §1), `cargo metadata` parsing and the synthetic generator's ground truth (D-022); used through `serde_json::Value` only, no derive; the `float_roundtrip` feature is on in `crates/tools` so every `f64` parses back to the exact value written (no extra crates) | — |
 | `serde_core` | 1.0.229 | MIT OR Apache-2.0 | active (serde-rs) | transitive (`serde_json`) | — |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 | active (dtolnay) | transitive (`serde_json`): integer formatting | — |
 | `memchr` | 2.8.3 | Unlicense OR MIT | active (BurntSushi) | transitive (`serde_json`): byte search | used under MIT |

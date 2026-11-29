@@ -9,7 +9,10 @@ license.workspace = true
 [dependencies]
 notele-core = { path = "../core" }
 notele-render = { path = "../render" }
-serde_json.workspace = true
+# float_roundtrip: the ground-truth reader must parse every f64 back to the
+# exact value the writer printed (docs/DECISIONS.md D-022); the default parser
+# can be off by one ulp. No extra crates.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true
