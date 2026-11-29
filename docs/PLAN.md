@@ -335,7 +335,7 @@ Headings only.
 
 ## Open questions for Caleb
 
-Each has a recommendation. Q1 to Q6 are the brief §10 list; Q7 onward came out of Phase 0.
+Each has a recommendation, except Q9, which Caleb has already answered. Q1 to Q6 are the brief §10 list; Q7 onward came out of Phase 0.
 
 **Q1. Production machine, GPU and SDI card; Linux dev and bench machine; GPU for workers.**
 The workers' host has no NVIDIA GPU and no Linux (docs/STATUS.md). The Linux + NVIDIA bench box was unreachable during Phase 0, so there are **no target numbers** for any timing in SPEC §5.3; everything measured so far is developer evidence. Recommendation: (a) confirm the dev and bench machine (brief assumption: Framework 16 with RTX 5070, Linux) and give the engineering lane a bounded way to run `scripts/bench/target.sh` on it, or agree that Caleb runs it and returns the report; this is needed before M4-06 and is useful as early as M3-01 (GPU inference time). (b) Production machine: a desktop Linux x86_64 box with a current NVIDIA GPU, CPU cores to spare for the real-time threads, and one SDI card. The GPU class is not yet evidenced: recommend deciding it from the M4-06 numbers on the dev machine's GPU, not before. (c) SDI card: if separate fill and key is wanted at 10-bit, the card must support 10-bit YUVA keying (in the research, DeckLink 8K Pro G2-class; Duo 2, Quad 2 and 4K Extreme 12G do not). If composited output only, a DeckLink card is fine; AJA (libajantv2, MIT, MIT/GPL driver) is the licence-cleanest alternative. Recommendation: DeckLink 8K Pro G2-class unless Caleb already has a card.
@@ -361,8 +361,8 @@ The spike found nothing that argues against Rust, wgpu, `ort` and GStreamer. Dep
 **Q8. Approve `scripts/bootstrap.sh`.**
 The draft lists tier-1 packages (build and CI) and tier-2 candidates (GStreamer dev files and `gstreamer1.0-libav`, `gstreamer1.0-tools`, `libssl-dev`, an FFmpeg CLI with `prores_ks` for tests). `--apply` is refused while it is a draft. Recommendation: approve tier 1 and the spike's tier-2 additions now; vendor runtimes (DeckLink, NDI, CUDA/TensorRT) stay "installed by hand" until the machine is chosen.
 
-**Q9. Repository visibility and CI.**
-The repo is public so GitHub Actions runs; a private repo hit an Actions billing block on another project. Making it private again needs paid Actions minutes or a self-hosted runner (which would be the bench box, which is also the timing machine). Recommendation: keep it public (D-001); the hygiene rules already treat it as public.
+**Q9. Repository visibility and CI.** **Answered: public** (Caleb, 2026-11-28; D-001).
+The repo is public so GitHub Actions runs on free public-repo minutes; the hygiene rules (AGENTS.md rule 9, `scripts/check-hygiene.sh`) treat it as public. Going private later would be a new DECISIONS entry and needs paid Actions minutes or a self-hosted runner. No action needed at the gate.
 
 **Q10. Operator UI toolkit.**
 Recommendation: egui/eframe on wgpu (D-010): same GPU stack as the engine, MIT OR Apache-2.0, video as a texture without a CPU copy. Touch is basic; if the operator surface must be touch-first, that is a design question for M5-00.

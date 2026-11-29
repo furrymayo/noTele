@@ -153,6 +153,7 @@ Written 2026-11-28 on branch `p0/docs` (stacked on `p0/spike`). All three are **
 - `docs/ACCEPTANCE.md`: every brief §6 target as a test with metric, method, dataset, threshold, evidence class and gating milestone. Kept the brief's numbers; added T-CONFCAL, T-MATTE thresholds and a 1.25x real-time margin, each marked as added.
 - Not measured, still: every timing budget on the target (no Linux + NVIDIA run yet, blocked item 3).
 - Left in place on purpose: `spike/` and its CI job. ci.yml says to delete them once SPEC exists; SPEC is not approved yet, so deletion is the first Phase 1 card (M1-01).
+- Phase 0 review fixes (card P0-D2, 2026-11-28, same branch): video core in its own systemd unit per channel so a supervisor restart leaves output ticking (SPEC §3.3, D-013); shared-GPU time-slicing risk named and measured in M4-06 (SPEC §5.5); 96 x 72 layer tiles aligned to v210 (SPEC §11.3); T-WRONG full suite raised to 1 000 000 synthetic graphic-frames with its statistical bound; T-CONFCAL tails matched to the gate's margin (SPEC §8.4, D-014); Q9 marked answered.
 
 ## Blocked and what was tried
 
