@@ -289,13 +289,13 @@ A frame with any bad item (bad style, non-field anchor, raster mismatch, lens no
 
 Checks (`notele-tools render-check`, run by `scripts/ci-local.sh`; GPU unit tests with `cargo test -p notele-render -- --ignored`):
 
-| Report | Check | Limit | Worker host, Metal (developer evidence, 2026-11-29) |
-|---|---|---|---|
-| `T-CONV.gpu` | GPU projection vs `f64` reference, 118 298 points over 2 000 random poses (flat and crown) | 0.05 px | max 3.1e-3 px, RMS 3.8e-4 px |
-| `T-CONV.gpu` | tessellated chord vs true draped, distorted projection, 1 616 566 samples | 0.02 px | max 1.0e-2 px |
-| `T-SYNLINE.analytic` | drawn stripe centre line vs the analytic `f64` projection of its edges, every 8 px, 3 606 samples over 23 poses | 0.1 px | max 1.7e-2 px, RMS 2.0e-3 px |
+| Report | Check | Limit | CI, lavapipe (run 46288689791) | Worker host, Metal (developer) |
+|---|---|---|---|---|
+| `T-CONV.gpu` | GPU projection vs `f64` reference, 118 298 points over 2 000 random poses (flat and crown) | 0.05 px | max 4.1e-3 px, RMS 4.3e-4 px | max 3.1e-3 px, RMS 3.8e-4 px |
+| `T-CONV.gpu` | tessellated chord vs true draped, distorted projection, about 1.6 M samples | 0.02 px | max 1.0e-2 px | max 1.0e-2 px |
+| `T-SYNLINE.analytic` | drawn stripe centre line vs the analytic `f64` projection of its edges, every 8 px, 3 606 samples over 23 poses (1 of 24 poses skipped: its picture-centre ray misses the surface or has no defined stripe scale) | 0.1 px | max 1.7e-2 px, RMS 2.0e-3 px | max 1.7e-2 px, RMS 2.0e-3 px |
 
-CI (lavapipe) numbers: see the PR.
+The CI column was measured on the branch before it merged `main` (M1-03, no render changes); the PR's final CI run re-measures it.
 
 **T-SYNLINE is pending M1-04/M1-05.** ACCEPTANCE T-SYNLINE compares the drawn stripe with the same marking as the synthetic generator renders it, on `SYN-P1`. Neither exists on `main` yet, so `T-SYNLINE.analytic` stands in: the reference is the analytic projection of the stripe edges, and poses come from `conformance::random_camera`, as for T-CONV maths (also the stand-in for `SYN-P1` poses in `T-CONV.gpu`). The card that lands the generator and suite adds `eval synline` and registers T-SYNLINE itself.
 
