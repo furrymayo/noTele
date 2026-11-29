@@ -163,12 +163,19 @@ impl PixelBox {
     }
 }
 
-/// Casts pixel rays through one camera with its rotation and projection
-/// centre computed once. The maths is `notele-core`'s (`undistort`,
-/// `Rotation::apply_transpose`, `FieldVector::normalised`), composed exactly
-/// as `CameraModel::pixel_ray` composes it, so the rays are bit-identical
-/// (a test checks this); only the per-call recomputation of the camera's
-/// rotation and centre is saved, which halves the cost of a ray.
+/// A cached evaluation of `notele-core`'s `Projection::pixel_ray`
+/// (SPEC §4.7), not a second projection. `CameraModel::pixel_ray`
+/// recomputes the camera's rotation and projection centre (several
+/// `sin`/`cos` and matrix products) on every call; this struct computes them
+/// once per subframe and then applies exactly the same core operations in
+/// the same order (`CameraModel::undistort`, `Rotation::apply_transpose` of
+/// `[x, y, 1]`, `FieldVector::normalised`), which halves the cost of a ray.
+/// What licenses it is the test
+/// `ray_caster_is_bit_identical_to_core_pixel_ray`: over several poses,
+/// strong barrel and pincushion distortion and pixels at the edge of the
+/// valid radius, every ray (origin, direction and validity) is bit-identical
+/// to `pixel_ray`. Any change to core's `pixel_ray` must be mirrored here,
+/// or that test fails.
 pub struct RayCaster {
     pub cam: CameraModel,
     rotation: Rotation,
@@ -938,6 +945,10 @@ mod tests {
     use crate::synth::shot::Options;
     use notele_core::geometry::FieldVector;
 
+    /// SPEC §4.7: the cached ray caster is `pixel_ray`, bit for bit, over
+    /// several poses (the shot's own, a wide shot with strong barrel, a
+    /// pincushion lens with a nodal offset and attitude), on a raster grid
+    /// and on points just inside and beyond the valid radius.
     #[test]
     fn ray_caster_is_bit_identical_to_core_pixel_ray() {
         let spec = ShotSpec::generate(
@@ -949,16 +960,55 @@ mod tests {
             },
             &Options::default(),
         );
-        let cam = spec.camera_at(0.1).unwrap();
-        let cast = RayCaster::new(cam.clone());
+        let base = spec.camera_at(0.1).unwrap();
+        let mut barrel = base.clone();
+        barrel.pose.ptz.focal_px = 1800.0;
+        barrel.pose.distortion = RadialDistortion {
+            k1: -0.25,
+            k2: 0.02,
+        };
+        barrel.max_valid_radius = barrel.pose.distortion.conditioned_radius().min(0.9);
+        let mut pincushion = base.clone();
+        pincushion.pose.ptz.focal_px = 2200.0;
+        pincushion.pose.ptz.tilt_rad = 0.6;
+        pincushion.pose.distortion = RadialDistortion { k1: 0.08, k2: 0.01 };
+        pincushion.mount.nodal_offset_m = 0.4;
+        pincushion.mount.attitude = notele_core::camera::MountAttitude {
+            roll_rad: 0.004,
+            pitch_rad: -0.003,
+        };
         let mut n = 0;
-        for j in 0..40 {
-            for i in 0..40 {
-                let p = ImagePoint::new(f64::from(i) * 49.3 + 0.37, f64::from(j) * 27.7 + 0.11);
+        let mut invalid = 0;
+        for cam in [base, barrel, pincushion] {
+            let cast = RayCaster::new(cam.clone());
+            let mut points: Vec<ImagePoint> = Vec::new();
+            for j in 0..40 {
+                for i in 0..40 {
+                    points.push(ImagePoint::new(
+                        f64::from(i) * 49.3 + 0.37,
+                        f64::from(j) * 27.7 + 0.11,
+                    ));
+                }
+            }
+            // Points on rays at the valid radius, just inside and beyond it.
+            let r_valid = cam.valid_radius();
+            let f = cam.pose.ptz.focal_px;
+            for k in 0..72 {
+                let t = f64::from(k) * std::f64::consts::TAU / 72.0;
+                for scale in [0.999, 0.99999, 1.0, 1.00001, 1.05] {
+                    let r = r_valid * scale;
+                    let d = cam.pose.distortion.distorted_radius(r);
+                    points.push(ImagePoint::new(
+                        cam.principal_point.u + f * d * t.cos(),
+                        cam.principal_point.v + f * d * t.sin(),
+                    ));
+                }
+            }
+            for p in points {
                 let a = cam.pixel_ray(p);
                 let b = cast.ray(p);
                 match (a, b) {
-                    (None, None) => {}
+                    (None, None) => invalid += 1,
                     (Some(a), Some(b)) => {
                         n += 1;
                         for (x, y) in a.origin.to_array().iter().zip(b.origin.to_array().iter()) {
@@ -977,7 +1027,11 @@ mod tests {
                 }
             }
         }
-        assert!(n > 1000);
+        assert!(n > 3000, "{n}");
+        assert!(
+            invalid > 100,
+            "{invalid} invalid points (beyond the valid radius expected)"
+        );
     }
 
     #[test]
