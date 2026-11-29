@@ -1,9 +1,9 @@
 //! `notele-render`: scene graph and GPU compositor.
 //!
 //! SKELETON ONLY. This crate has no functionality yet and nothing in it is done.
-//! TODO(docs/SPEC.md): the scene and anchor model (field, screen, tracked object)
-//! and the compositor contract are defined in `docs/SPEC.md` (card P0-D) before
-//! any code is written here.
+//! TODO(docs/SPEC.md §9, §11): the scene model is specified in `docs/SPEC.md`
+//! §9 (types in `notele-core::scene`) and the layer/compositor contract in §11;
+//! cards M1-06, M2-05 and M4-04 implement them.
 
 #[cfg(test)]
 mod tests {

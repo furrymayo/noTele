@@ -21,10 +21,20 @@ version = "0.0.0"
 [[package]]
 name = "notele-io"
 version = "0.0.0"
+dependencies = [
+ "notele-core",
+]
+
+[[package]]
+name = "notele-ipc"
+version = "0.0.0"
 
 [[package]]
 name = "notele-matte"
 version = "0.0.0"
+dependencies = [
+ "notele-core",
+]
 
 [[package]]
 name = "notele-render"
