@@ -22,6 +22,17 @@ pub fn finish(
     metrics: Vec<Metric>,
     dataset_id: &str,
 ) -> Result<bool, String> {
+    finish_noted(test_id, violations, metrics, dataset_id, Vec::new())
+}
+
+/// [`finish`] with extra report notes (for example the GPU adapter).
+pub fn finish_noted(
+    test_id: &str,
+    violations: &[String],
+    metrics: Vec<Metric>,
+    dataset_id: &str,
+    extra_notes: Vec<String>,
+) -> Result<bool, String> {
     for v in violations {
         eprintln!("{test_id}: {v}");
     }
@@ -30,11 +41,12 @@ pub fn finish(
         id: dataset_id.into(),
         checksum: ctx.git.tree.clone(),
     };
-    let notes = if ctx.git.dirty {
+    let mut notes = if ctx.git.dirty {
         vec!["working tree differs from the commit: the checksum is marked +dirty".into()]
     } else {
         vec![]
     };
+    notes.extend(extra_notes);
     let report = ctx.report(test_id, Some(dataset), metrics, notes)?;
     ctx.finish(&report)
 }

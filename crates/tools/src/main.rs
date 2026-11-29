@@ -4,6 +4,8 @@
 //! `lint-types`, `lint-sport`, `lint-licences`) and the JSON test-report
 //! harness (`report emit`, `report verify`), docs/SPEC.md §16, §17.3, docs/ACCEPTANCE.md §1.
 //! Card M1-02: `conv`, the T-CONV maths checks.
+//! Card M1-06: `render-check`, the GPU checks (T-CONV GPU part, T-SYNLINE
+//! analytic stand-in) and the field-graphics contact sheet.
 //! Not implemented yet: the synthetic generator, annotator and evaluation
 //! tools (docs/PLAN.md M1-03 onward); asking for them exits with status 2.
 //!
@@ -13,6 +15,7 @@
 
 mod conv;
 mod lint;
+mod render;
 mod report;
 mod rustsrc;
 mod workspace;
@@ -40,6 +43,12 @@ maths checks (docs/SPEC.md §4.6, §4.7):
   conv [--seed <n>] [--poses <n>]
                    projection, lens inverse and surface round trips over random
                    camera poses (T-CONV maths part; default seed 1, 20000 poses)
+
+GPU checks (docs/SPEC.md §4.8; needs a GPU adapter, lavapipe in CI):
+  render-check [--seed <n>] [--poses <n>] [--synline-poses <n>] [--contact-sheet <file.ppm>]
+                   GPU projection vs f64 reference and tessellation (T-CONV GPU part),
+                   drawn stripes vs analytic edges (T-SYNLINE analytic stand-in);
+                   default seed 1, 2000 + 24 poses
 
 test reports (docs/ACCEPTANCE.md §1):
   report emit --test <id> --metric <name>=<value> [--threshold '<name><=<value>'] ...
@@ -73,6 +82,7 @@ fn run(args: &[String]) -> u8 {
         "lint-sport" => lint::sport::main(rest),
         "lint-licences" => lint::licences::main(rest),
         "conv" => conv::main(rest),
+        "render-check" => render::main(rest),
         "report" => report::cli::main(rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");

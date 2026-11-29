@@ -63,6 +63,20 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools -- lint-sport",
     },
+    Registered {
+        id: "T-CONV.gpu",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- render-check",
+    },
+    // The analytic stand-in for T-SYNLINE; T-SYNLINE proper (against the
+    // generator on SYN-P1) is registered by the card that can run it.
+    Registered {
+        id: "T-SYNLINE.analytic",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- render-check",
+    },
 ];
 
 pub fn lookup(id: &str) -> Result<&'static Registered, String> {
