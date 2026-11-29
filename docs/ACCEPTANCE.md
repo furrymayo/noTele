@@ -136,6 +136,7 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 ### T-PASS: passthrough is bit-exact
 
 - Check: every sample under zero layer alpha equals the input sample, on every frame of every test run that writes output; with no graphics the whole output equals the input. Written samples stay within codes 4 to 1019.
+- Both frame layouts (SPEC §6.3): `Planar16` and `V210`. Added (SPEC §11.3, review finding F3): a **V210 tile-edge case** with graphics that cross tile column edges and soft edges ending exactly on them; every sample of every 6-pixel group outside the layer, including groups that touch a tile edge, is bit-exact, and the mixed samples equal the `Planar16` result for the same frame.
 - Threshold: 0 changed samples outside the layer (the spike's check, D-007, made permanent). Evidence: CI and every later class. Built by M2-05 (offline compositor), M4-02 (video core). Gates M2 and M4.
 
 ### T-FILEIO: frame-accurate file boundaries (D-012)

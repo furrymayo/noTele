@@ -271,7 +271,7 @@ One format in Phase 1: `VideoFormat::HD_1080P59_94_10BIT_422`: 1920 x 1080 progr
 | `V210` | SDI device buffers and the frame ring on SDI channels | three 10-bit samples per little-endian 32-bit word, Cb Y Cr Y order, 48 pixels per 128 bytes, rows padded to 128 bytes (5120 bytes per row at 1920) |
 | `Planar16` | files, GPU textures, the frame ring on file channels | three planes Y', Cb, Cr; one little-endian `u16` per sample holding the 10-bit code in the low bits; Y' plane 1920 x 1080, each chroma plane 960 x 1080; rows unpadded |
 
-The GPU unpacks `V210` to `Planar16`-equivalent textures and never packs back: the layer it produces has its own layout (§11.3).
+The GPU unpacks `V210` to `Planar16`-equivalent textures and never packs back: the layer it produces has its own layout (§11.3). Layer tiles are 96 pixels wide (§11.3), a multiple of the 48-pixel v210 block, so every tile column starts on a 256-byte boundary of a v210 row and the mixer never splits a 6-pixel group at a tile edge. Any change of tile width must keep it a multiple of 48 (`LAYER_TILE_WIDTH_PX`, unit-tested in `crates/core/src/video.rs`).
 
 ### 6.4 Audio, ancillary data and timecode
 
@@ -433,7 +433,10 @@ The render produces a **layer**: premultiplied fill and key for this frame, over
 
 ### 11.3 Layer format and mix
 
-- Tiles of 64 x 64 pixels (30 x 17 per frame; the bottom row is partial). Only tiles with non-zero alpha are read back and published; a tile mask says which.
+- Tiles of **96 x 72** pixels (`LAYER_TILE_WIDTH_PX`, `LAYER_TILE_HEIGHT_PX` in `crates/core/src/video.rs`): 20 x 15 = 300 tiles per 1080 frame, none partial. Only tiles with non-zero alpha are read back and published; a tile mask says which.
+- Why this size: the width is two v210 blocks (2 x 48 px = 256 bytes per row, §6.3), so on SDI channels the mixer reads and writes whole 6-pixel groups at every tile edge and never unpacks or repacks a partial group; 72 divides 1080, so there is no partial bottom row. (A 64-pixel tile would split a v210 group at two of every three tile edges.) The cost against 64 x 64 is about 1.7 times the area per tile, so a thin stripe reads back up to that much more; the §5.3 readback budget is checked with this size in M2-05 and M4-06.
+- Chroma alpha `A_c` (below) is computed on the GPU over the whole layer before it is cut into tiles, so a tile edge never changes it.
+- If tiles are read back with texture-to-buffer copies, wgpu requires 256-byte-aligned rows (`COPY_BYTES_PER_ROW_ALIGNMENT`); packing tiles into the layer buffer with a compute pass avoids that constraint. M2-05 chooses and records which.
 - Per pixel: alpha `A` (16-bit, 0 to 65535 for 0 to 1) at luma resolution; premultiplied luma excursion `P_Y = A * (Y'_g - 64)`; per chroma site, chroma alpha `A_c` = `[1 2 1] / 4` filter of luma alpha onto the co-sited position and `P_C = A_c * (C_g - 512)`.
 - Mix in the video core: `Y'_out = clamp(round(64 + (Y'_v - 64) * (1 - A) + P_Y), 4, 1019)`; `C_out = clamp(round(512 + (C_v - 512) * (1 - A_c) + P_C), 4, 1019)`. Where `A = 0` the input sample is copied, never recomputed, so passthrough is bit-exact (T-PASS).
 

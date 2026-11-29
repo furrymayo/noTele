@@ -123,8 +123,8 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M1-06. Lane: eng. Caleb: sign-off on the contact sheet.
 
 **M2-05 Offline compositor and layer**
-- Outcome: texture-through fill, matte x gate x fade alpha, 64 x 64 tile layer, Y'CbCr mix exactly as SPEC §11.3, in an offline file-to-file tool.
-- Accept: T-PASS; mix matches a CPU reference bit-exactly; contact sheet.
+- Outcome: texture-through fill, matte x gate x fade alpha, 96 x 72 tile layer (SPEC §11.3), Y'CbCr mix exactly as SPEC §11.3, in an offline file-to-file tool, on both frame layouts (`Planar16` and `V210`).
+- Accept: T-PASS on both layouts, including the V210 tile-edge case; mix matches a CPU reference bit-exactly; layer readback time at this tile size reported; contact sheet.
 - Prove: `cargo test -p notele-render compositor::`; `cargo run -p notele-tools --release -- composite --venue "$NOTELE_DATA/venues/v1.toml" --in <clip> --out <file>`.
 - Crates / SPEC: render / §6.2, §11.
 - After: M2-04. Lane: eng. Caleb: —

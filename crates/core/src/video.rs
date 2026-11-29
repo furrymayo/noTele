@@ -75,6 +75,24 @@ pub enum PixelLayout {
     Planar16,
 }
 
+/// v210 packing (SPEC §6.3): six pixels (6 Y', 3 Cb, 3 Cr) in four 32-bit
+/// words.
+pub const V210_PIXELS_PER_GROUP: u32 = 6;
+/// See [`V210_PIXELS_PER_GROUP`].
+pub const V210_BYTES_PER_GROUP: u32 = 16;
+/// v210 rows are padded to whole 128-byte blocks of 48 pixels (SPEC §6.3).
+pub const V210_PIXELS_PER_BLOCK: u32 = 48;
+/// See [`V210_PIXELS_PER_BLOCK`].
+pub const V210_BYTES_PER_BLOCK: u32 = 128;
+
+/// Layer tile width in pixels (SPEC §11.3). A multiple of
+/// [`V210_PIXELS_PER_BLOCK`], so every tile column starts on a v210 block
+/// boundary and the mixer never splits a 6-pixel group at a tile edge.
+pub const LAYER_TILE_WIDTH_PX: u32 = 96;
+/// Layer tile height in pixels (SPEC §11.3). Divides 1080, so the house
+/// raster has no partial tile row.
+pub const LAYER_TILE_HEIGHT_PX: u32 = 72;
+
 /// Embedded audio format (SPEC §6.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AudioFormat {
@@ -117,6 +135,34 @@ mod tests {
         assert_eq!((f.raster.width, f.raster.height), (1920, 1080));
         assert_eq!((f.rate.num, f.rate.den), (60_000, 1_001));
         assert_eq!(f.bit_depth, 10);
+    }
+
+    #[test]
+    fn layer_tiles_align_with_v210_and_cover_the_raster_exactly() {
+        // SPEC §6.3, §11.3: tile columns start on v210 block boundaries and
+        // the house raster divides into whole tiles (20 x 15).
+        let r = ImageSize::HD_1080;
+        assert_eq!(V210_PIXELS_PER_BLOCK % V210_PIXELS_PER_GROUP, 0);
+        assert_eq!(
+            V210_PIXELS_PER_BLOCK / V210_PIXELS_PER_GROUP * V210_BYTES_PER_GROUP,
+            V210_BYTES_PER_BLOCK
+        );
+        assert_eq!(LAYER_TILE_WIDTH_PX % V210_PIXELS_PER_BLOCK, 0);
+        assert_eq!(r.width % LAYER_TILE_WIDTH_PX, 0);
+        assert_eq!(r.height % LAYER_TILE_HEIGHT_PX, 0);
+        assert_eq!(
+            (
+                r.width / LAYER_TILE_WIDTH_PX,
+                r.height / LAYER_TILE_HEIGHT_PX
+            ),
+            (20, 15)
+        );
+        // One tile row in v210 is 256 bytes; a 1920 row is 5120 bytes.
+        let tile_row_bytes = LAYER_TILE_WIDTH_PX / V210_PIXELS_PER_BLOCK * V210_BYTES_PER_BLOCK;
+        let row_bytes = r.width.div_ceil(V210_PIXELS_PER_BLOCK) * V210_BYTES_PER_BLOCK;
+        assert_eq!((tile_row_bytes, row_bytes), (256, 5120));
+        // Chroma is 4:2:2: a tile edge must fall on an even luma sample.
+        assert_eq!(LAYER_TILE_WIDTH_PX % 2, 0);
     }
 
     #[test]
