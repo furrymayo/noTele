@@ -20,7 +20,7 @@ noTele is a real-time augmented-reality graphics and telestration engine for liv
 
 - **Orchestrator** plans, decomposes, links, assigns and checks gates. It does not implement.
 - **Cards** hold one outcome each: acceptance criteria, the exact commands that prove them, crates in scope, spec sections that apply. Workers cannot see sibling cards, so shared decisions go in the repo docs and are referenced from every card that depends on them.
-- **Workspaces.** Every code card works in a git worktree of this repo on its own branch. Never use a scratch workspace for code. Use the shared build cache below, never a per-worktree target directory.
+- **Workspaces.** Every code card works in a git worktree of this repo on its own branch. Never use a scratch workspace for code. Build as described under "Host builds" below.
 - **Merging.** `main` always builds. Changes land by reviewed pull request with CI green. The reviewer runs the commands and does not accept the summary. If two branches conflict, a third profile reconciles them. The reviewer merges a PR on a PASS review with CI green (D-016); milestone tags and phase gates are Caleb's call.
 - **Interfaces first.** No parallel implementation until Phase 0 has fixed the shared types and crate boundaries in `docs/SPEC.md`.
 - **Follow-up work** is a new card that references the finished one, not a reopened card.
@@ -40,15 +40,9 @@ noTele is a real-time augmented-reality graphics and telestration engine for liv
 - **Pin every third-party crate exactly** (`=x.y.z`) in `[workspace.dependencies]`, record it in `THIRD_PARTY.md`, and read that version's docs or source before using it. Never write against a crate API from memory.
 - Skeleton code carries a `TODO(docs/SPEC.md)` pointer and says "skeleton only". Nothing stubbed is called done.
 
-## Build cache
+## Host builds
 
-Use one shared target directory outside the repo for every worktree:
-
-```sh
-export CARGO_TARGET_DIR="$HOME/.cache/notele-target"
-```
-
-`scripts/ci-local.sh` defaults to it. If `sccache` is installed you may add `RUSTC_WRAPPER=sccache`; keep the one shared target directory either way. Never create a target directory per worktree or per card.
+Leave `CARGO_TARGET_DIR` unset for routine builds (D-023). On the shared Mac, the agents' cargo shim (first on their `PATH`) shares dependency builds per repo in a lane outside the repo, and your `./target` holds only final artifacts. Elsewhere each worktree builds into its own `./target`. Setting `CARGO_TARGET_DIR` opts out and makes a private 5–15 GB target; set it only on purpose for isolation (archived snapshots, build-identity probes) and say so on the card. Never point two worktrees at one `CARGO_TARGET_DIR`: cargo can then link one worktree's code into the other's binary. `scripts/ci-local.sh` leaves the variable alone.
 
 ## Gate commands
 

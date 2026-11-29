@@ -14,8 +14,7 @@ Needs: `git`, `rustup` (the compiler version is pinned by `rust-toolchain.toml` 
 ```sh
 git clone https://github.com/furrymayo/noTele.git
 cd noTele
-export CARGO_TARGET_DIR="$HOME/.cache/notele-target"   # one shared build cache
-cargo build --workspace
+cargo build --workspace     # builds into ./target (AGENTS.md, "Host builds")
 cargo test --workspace
 bash scripts/ci-local.sh     # the full CI gate: hygiene, fmt, clippy -D warnings, tests
 ```
