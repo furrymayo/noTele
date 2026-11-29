@@ -1,0 +1,298 @@
+# American football, NFHS (high school) layout (docs/SPEC.md §9.2, §9.3;
+# docs/RESEARCH.md §5).
+#
+# Dimensions are restated in our own numbers and cited by edition and rule
+# number; no rule text or diagram is reproduced. Each literal constant says
+# whether the rule states it (documented), it was read from a diagram or
+# derived (inferred), or it is our presentation choice (choice). Inferred
+# values are replaced by the venue survey (card M2-03).
+#
+# Frame (docs/SPEC.md §4.1): origin at the field centre, x along the length,
+# y across it, the reference sideline at y = -half_width. Goal-line planes at
+# x = +-goal_line_x, inside edges of the end lines at x = +-end_line_x, inside
+# edges of the sidelines at y = +-half_width. Boundary stripes are painted
+# outside the field; the goal-line stripe lies inside the end zone.
+#
+# Omitted on purpose: sideline yard-line extensions (optional, 1-2-3-b note 1),
+# directional arrows (allowed but no geometry is given, 1-2-3-f), nine-yard
+# marks (not required on a numbered field, 1-2-3-f), the restraining line
+# outside the field, logos and team, venue or league marks. Numerals are
+# optional in this code; the preset assumes a numbered field.
+
+format = "notele-sport"
+schema_version = 1
+id = "football-nfhs"
+name = "American football (NFHS layout)"
+description = "Nominal NFHS field layout and the down-and-distance rule graphics"
+
+[[source]]
+id = "nfhs-2025"
+edition = "NFHS Football Rules Book (2025-26)"
+url = "https://www.nfhs.org/"
+
+[units]
+yd = 0.9144
+ft = 0.3048
+in = 0.0254
+
+[constants]
+# Field of play
+goal_line_x = { value = "50 yd", basis = "inferred", source = "nfhs-2025", rule = "1-1-2", note = "the rule gives 360 ft overall; minus two 30 ft end zones (end-zone depth read from the diagram, secondary) leaves 100 yd between the goal lines" }
+end_zone_depth = { value = "10 yd", basis = "inferred", source = "nfhs-2025", rule = "1-1-2 diagram", note = "read from the field diagram (secondary)" }
+half_width = { value = "80 ft", basis = "documented", source = "nfhs-2025", rule = "1-1-2" }
+end_line_x = "goal_line_x + end_zone_depth"
+# Painted line widths
+line_width = { value = "4 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-c" }
+goal_line_width = { value = "4 in", basis = "inferred", source = "nfhs-2025", rule = "1-2-3-c", note = "no goal-line-specific width is stated; the general 4 in applies" }
+boundary_width = { value = "4 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-c", note = "minimum; sidelines and end lines may be wider" }
+yard_line_inset = { value = "4 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-b", note = "yard lines begin and end 4 in from each sideline" }
+# Hash marks: 24 in long along x, bisected by each five-yard line, centred
+# at hash_distance from the sideline
+hash_distance = { value = "53 ft + 4 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-e", note = "from the sideline; the rule does not say which edge, so the mark is centred there (inferred)" }
+hash_length = { value = "24 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-e", note = "along x; each five-yard line bisects the mark" }
+hash_width = { value = "4 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-e" }
+# Numerals (one box per numeral, not digit glyphs)
+numeral_top = { value = "9 yd", basis = "documented", source = "nfhs-2025", rule = "1-2-3-f", note = "from the sideline to the top of the numerals" }
+numeral_height = { value = "6 ft", basis = "documented", source = "nfhs-2025", rule = "1-2-3-f" }
+digit_width = { value = "4 ft", basis = "documented", source = "nfhs-2025", rule = "1-2-3-f" }
+numeral_gap = { value = "1 ft", basis = "inferred", source = "nfhs-2025", rule = "not stated", note = "gap between the two digits; a placeholder for synthetic rendering, real numeral positions come from the venue survey (docs/SPEC.md §9.2)" }
+numeral_half_span = "digit_width + numeral_gap"
+numeral_near_edge = "numeral_top - numeral_height"
+numeral_far_edge = "numeral_top"
+# Try mark
+try_distance = { value = "3 yd", basis = "documented", source = "nfhs-2025", rule = "1-2-3-k", note = "from the goal-line plane into the field; the centre of the mark is placed there (inferred)" }
+try_length = { value = "24 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-k", note = "minimum" }
+try_width = { value = "4 in", basis = "documented", source = "nfhs-2025", rule = "1-2-3-k" }
+# Presentation
+rule_stripe_width = { value = "6 in", basis = "choice", note = "on-air width of the rule graphics' stripes" }
+
+[frame]
+extent = { x_min = "-(end_line_x + boundary_width)", x_max = "end_line_x + boundary_width", y_min = "-(half_width + boundary_width)", y_max = "half_width + boundary_width" }
+
+# In the two-instance families below, (2 * i - 1) is -1 for i = 0 (the -x or
+# -y side, ordinal 0) and +1 for i = 1.
+
+[[family]]
+id = "sideline"
+label = "sideline"
+class = "line"
+count = 2
+shape = "stripe"
+a = { x = "-(end_line_x + boundary_width)", y = "(2 * i - 1) * (half_width + boundary_width / 2)" }
+b = { x = "end_line_x + boundary_width", y = "(2 * i - 1) * (half_width + boundary_width / 2)" }
+width = "boundary_width"
+
+[[family]]
+id = "end_line"
+label = "end_line"
+class = "line"
+count = 2
+shape = "stripe"
+a = { x = "(2 * i - 1) * (end_line_x + boundary_width / 2)", y = "-half_width" }
+b = { x = "(2 * i - 1) * (end_line_x + boundary_width / 2)", y = "half_width" }
+width = "boundary_width"
+
+[[family]]
+id = "goal_line"
+label = "goal_line"
+class = "line"
+count = 2
+shape = "stripe"
+a = { x = "(2 * i - 1) * (goal_line_x + goal_line_width / 2)", y = "-(half_width - yard_line_inset)" }
+b = { x = "(2 * i - 1) * (goal_line_x + goal_line_width / 2)", y = "half_width - yard_line_inset" }
+width = "goal_line_width"
+
+[[family]]
+id = "yard_line"
+label = "yard_line"
+class = "line"
+count = 19
+ordinal = "5 * (i + 1)"
+shape = "stripe"
+a = { x = "-goal_line_x + 5 * (i + 1) * 1 yd", y = "-(half_width - yard_line_inset)" }
+b = { x = "-goal_line_x + 5 * (i + 1) * 1 yd", y = "half_width - yard_line_inset" }
+width = "line_width"
+
+# Hash marks on each five-yard line, running along x and bisected by it.
+[[family]]
+id = "hash_near"
+label = "hash"
+class = "short_mark"
+count = 19
+ordinal = "5 * (i + 1)"
+shape = "stripe"
+a = { x = "-goal_line_x + 5 * (i + 1) * 1 yd - hash_length / 2", y = "-half_width + hash_distance" }
+b = { x = "-goal_line_x + 5 * (i + 1) * 1 yd + hash_length / 2", y = "-half_width + hash_distance" }
+width = "hash_width"
+
+[[family]]
+id = "hash_far"
+label = "hash"
+class = "short_mark"
+count = 19
+ordinal = "5 * (i + 1)"
+shape = "stripe"
+a = { x = "-goal_line_x + 5 * (i + 1) * 1 yd - hash_length / 2", y = "half_width - hash_distance" }
+b = { x = "-goal_line_x + 5 * (i + 1) * 1 yd + hash_length / 2", y = "half_width - hash_distance" }
+width = "hash_width"
+
+# Numerals every ten yards; the near-side numerals have their bottom toward
+# the near sideline, the far side is mirrored.
+[[family]]
+id = "numeral_near"
+label = "numeral"
+class = "glyph"
+count = 9
+ordinal = "10 * (i + 1)"
+shape = "rect"
+x_min = "-goal_line_x + 10 * (i + 1) * 1 yd - numeral_half_span"
+x_max = "-goal_line_x + 10 * (i + 1) * 1 yd + numeral_half_span"
+y_min = "-half_width + numeral_near_edge"
+y_max = "-half_width + numeral_far_edge"
+
+[[family]]
+id = "numeral_far"
+label = "numeral"
+class = "glyph"
+count = 9
+ordinal = "10 * (i + 1)"
+shape = "rect"
+x_min = "-goal_line_x + 10 * (i + 1) * 1 yd - numeral_half_span"
+x_max = "-goal_line_x + 10 * (i + 1) * 1 yd + numeral_half_span"
+y_min = "half_width - numeral_far_edge"
+y_max = "half_width - numeral_near_edge"
+
+[[family]]
+id = "try_mark"
+label = "try_mark"
+class = "short_mark"
+count = 2
+shape = "stripe"
+a = { x = "(2 * i - 1) * (goal_line_x - try_distance)", y = "-try_length / 2" }
+b = { x = "(2 * i - 1) * (goal_line_x - try_distance)", y = "try_length / 2" }
+width = "try_width"
+
+# ---- game rules (identical in every football preset; a test checks it) ----
+
+[enums]
+direction = ["plus_x", "minus_x"]
+
+[state.ball_spot]
+type = "length"
+min = "-50 yd"
+max = "50 yd"
+initial = "-25 yd"
+
+[state.line_to_gain]
+type = "length"
+min = "-50 yd"
+max = "50 yd"
+initial = "-15 yd"
+
+[state.down]
+type = "number"
+integer = true
+min = 1
+max = 4
+initial = 1
+
+[state.attack]
+type = "enum"
+enum = "direction"
+initial = "direction.plus_x"
+
+[derived]
+sign = "if attack == direction.plus_x then 1 else -1"
+goal_x = "sign * goal_line_x"
+to_goal = "sign * (goal_x - ball_spot)"
+distance = "sign * (line_to_gain - ball_spot)"
+goal_to_go = "sign * (line_to_gain - goal_x) >= 0 yd"
+fourth_down = "down == 4"
+red_zone = "to_goal <= 20 yd"
+red_zone_x = "goal_x - sign * 20 yd"
+
+[[graphic]]
+id = 1
+name = "line_of_scrimmage"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 6
+shape = "stripe"
+a = { x = "ball_spot", y = "-half_width" }
+b = { x = "ball_spot", y = "half_width" }
+width = "rule_stripe_width"
+colour = [0.10, 0.35, 0.95]
+opacity = 0.85
+texture_through = 0.3
+edge_px = 1.0
+
+[[graphic]]
+id = 2
+name = "line_to_gain"
+plane = "under_foreground"
+visible = "not goal_to_go"
+take_fade_frames = 6
+shape = "stripe"
+a = { x = "line_to_gain", y = "-half_width" }
+b = { x = "line_to_gain", y = "half_width" }
+width = "rule_stripe_width"
+colour = ["if fourth_down then 0.90 else 1.0", "if fourth_down then 0.10 else 0.85", "if fourth_down then 0.10 else 0.0"]
+opacity = 0.85
+texture_through = 0.3
+edge_px = 1.0
+
+[[graphic]]
+id = 3
+name = "red_zone_tint"
+plane = "under_foreground"
+visible = "red_zone"
+take_fade_frames = 6
+shape = "area"
+vertices = [
+  { x = "red_zone_x", y = "-half_width" },
+  { x = "goal_x", y = "-half_width" },
+  { x = "goal_x", y = "half_width" },
+  { x = "red_zone_x", y = "half_width" },
+]
+colour = [0.90, 0.10, 0.10]
+opacity = 0.25
+texture_through = 0.3
+edge_px = 1.0
+
+[[action]]
+name = "first_down"
+set = { down = 1, line_to_gain = "ball_spot + sign * min(10 yd, to_goal)" }
+
+[[action]]
+name = "next_down"
+require = "down < 4"
+set = { down = "down + 1" }
+
+[[action]]
+name = "set_down"
+params = { value = { type = "number", integer = true, min = 1, max = 4 } }
+set = { down = "value" }
+
+[[action]]
+name = "set_ball"
+params = { spot = { type = "length", min = "-50 yd", max = "50 yd" } }
+set = { ball_spot = "spot" }
+
+[[action]]
+name = "nudge_ball"
+params = { amount = { type = "length", min = "-10 yd", max = "10 yd" } }
+set = { ball_spot = "ball_spot + amount" }
+
+[[action]]
+name = "set_line"
+params = { spot = { type = "length", min = "-50 yd", max = "50 yd" } }
+set = { line_to_gain = "spot" }
+
+[[action]]
+name = "nudge_line"
+params = { amount = { type = "length", min = "-10 yd", max = "10 yd" } }
+set = { line_to_gain = "line_to_gain + amount" }
+
+[[action]]
+name = "flip_direction"
+set = { attack = "if attack == direction.plus_x then direction.minus_x else direction.plus_x" }

@@ -6,9 +6,11 @@
 //! attitude composition, the Brown-Conrady lens model with its Newton
 //! inverse, lens-profile interpolation in `ln(focal)`, the flat, crown and
 //! survey-grid surfaces with ray intersection, and the T-CONV maths checks
-//! ([`conformance`]). Everything else here is still TYPES AND SIGNATURES
+//! ([`conformance`]). Implemented (card M1-03, SPEC §9.3): [`sport`] loads,
+//! validates and evaluates sport-data files into markings, derived values
+//! and rule graphics. Everything else here is still TYPES AND SIGNATURES
 //! ONLY: no solver, filter, gate or scene logic exists yet and those types
-//! are not working features (`docs/PLAN.md` M1-03 onward).
+//! are not working features (`docs/PLAN.md` M1-04 onward).
 //!
 //! Normative source: `docs/SPEC.md` §4 (coordinates, lens, pose), §5 (time and
 //! latency), §6 (video format), §7 and §8 (pose estimates, confidence and
@@ -21,8 +23,9 @@
 //!   pixels (`_px`), time in frames or monotonic nanoseconds (`_ns`);
 //! - CPU geometry in `f64`; the GPU gets `f32` only at the upload boundary
 //!   (SPEC §4.8);
-//! - this crate has no third-party dependencies, so its types never leak a
-//!   maths library into another crate's public interface (SPEC §16).
+//! - this crate's public interface names no third-party type (SPEC §16): the
+//!   one third-party crate it uses, `toml`, stays inside the sport-data
+//!   loader behind private types (T-CRATES checks this).
 
 pub mod camera;
 pub mod conformance;
@@ -30,6 +33,7 @@ pub mod field;
 pub mod gate;
 pub mod geometry;
 pub mod scene;
+pub mod sport;
 pub mod time;
 pub mod tracking;
 pub mod video;

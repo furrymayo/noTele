@@ -1,0 +1,426 @@
+//! Sport definitions as data (docs/SPEC.md §9.2, §9.3; brief §2.6 "one
+//! engine"): the TOML sport-file format, its loader and validator, the typed
+//! pure expression language, and the runtime that turns game state into
+//! field markings, derived values and rule graphics.
+//!
+//! Nothing in this module names a sport. The football presets live in
+//! `data/sports/*.toml`; the toy sport for T-ONE-ENGINE is
+//! `data/sports/toy.toml`. Loading is [`SportDefinition::from_toml_str`];
+//! every problem in a file is reported as a [`LoadError`] with its line,
+//! column and TOML key.
+//!
+//! Implemented by card M1-03. The `toml` crate is used inside the loader
+//! only; no third-party type appears in a public item (docs/SPEC.md §16).
+
+mod def;
+mod error;
+mod expr;
+mod layout;
+mod load;
+mod reader;
+mod rules;
+mod tree;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+pub use error::{LoadError, LoadErrors};
+pub use expr::eval::EvalError;
+pub use rules::{ActionError, StateError};
+
+use crate::field::{FieldExtent, FieldModel, Marking, MarkingClass, SurfaceModel};
+use crate::scene::GraphicId;
+
+/// The schema version this build reads (`schema_version` in the file).
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// A rule book or other source a constant cites (`[[source]]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub id: String,
+    pub edition: String,
+    pub url: Option<String>,
+}
+
+/// Where a constant's value comes from (docs/SPEC.md §9.3 "basis").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Basis {
+    /// Stated by the cited rule.
+    Documented,
+    /// Read from a diagram, derived by arithmetic, or chosen where the rule
+    /// is silent; replaced by the venue survey where it matters.
+    Inferred,
+    /// A presentation or engineering choice, not a rule-book value.
+    Choice,
+}
+
+impl fmt::Display for Basis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Basis::Documented => "documented",
+            Basis::Inferred => "inferred",
+            Basis::Choice => "choice",
+        })
+    }
+}
+
+/// A rule reference: the source id and the rule number within it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Citation {
+    pub source: String,
+    pub rule: String,
+}
+
+/// One `[constants]` entry after evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstantInfo {
+    pub name: String,
+    pub value: Value,
+    /// `None` for a constant computed from other constants.
+    pub basis: Option<Basis>,
+    pub cite: Option<Citation>,
+    pub note: Option<String>,
+    /// References no other constant.
+    pub literal: bool,
+}
+
+/// One `[[family]]` and how many markings it produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyInfo {
+    pub id: String,
+    pub label: String,
+    pub class: MarkingClass,
+    pub markings: usize,
+}
+
+/// The type of a state variable, parameter or value.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ValueType {
+    Number,
+    Length,
+    Bool,
+    /// The enumeration's name.
+    Enum(String),
+}
+
+impl fmt::Display for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ValueType::Number => f.write_str("a number"),
+            ValueType::Length => f.write_str("a length"),
+            ValueType::Bool => f.write_str("a bool"),
+            ValueType::Enum(n) => write!(f, "enumeration {n}"),
+        }
+    }
+}
+
+/// A runtime value. Lengths are metres.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Number(f64),
+    Length(f64),
+    Bool(bool),
+    Enum(EnumValue),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Number(v) => write!(f, "{v}"),
+            Value::Length(v) => write!(f, "{v} m"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Enum(e) => write!(f, "{}.{}", e.ty, e.variant),
+        }
+    }
+}
+
+/// A variant of a sport's enumeration, by name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EnumValue {
+    pub ty: String,
+    pub variant: String,
+}
+
+/// A parameter of an action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamInfo {
+    pub name: String,
+    pub ty: ValueType,
+    pub integer: bool,
+    pub min: Option<Value>,
+    pub max: Option<Value>,
+}
+
+/// An operator action: a named state transition with typed parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: String,
+    pub params: Vec<ParamInfo>,
+}
+
+/// The game state: every state variable's value, in declaration order.
+/// Made only by [`SportDefinition::initial_state`], [`SportDefinition::with_value`]
+/// and [`SportDefinition::apply`], so it always satisfies the declarations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameState {
+    vars: Vec<(String, Value)>,
+}
+
+impl GameState {
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.vars.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    /// `(name, value)` pairs in declaration order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.vars.iter().map(|(n, v)| (n.as_str(), v))
+    }
+
+    pub fn len(&self) -> usize {
+        self.vars.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+}
+
+/// A graphic template that could not be evaluated for the current state. It
+/// is left out of the scene (fail closed, brief §2.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphicFailure {
+    pub id: GraphicId,
+    pub name: String,
+    pub message: String,
+}
+
+/// The rule graphics for one game state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphicsBuild {
+    /// Visible graphics, in template order, with `taken` set from the
+    /// caller's set.
+    pub graphics: Vec<crate::scene::Graphic>,
+    /// Templates omitted because an expression failed or a value was out of
+    /// range. Invisible templates are not failures.
+    pub failures: Vec<GraphicFailure>,
+}
+
+/// A loaded, validated sport file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SportDefinition {
+    id: String,
+    name: String,
+    description: Option<String>,
+    sources: Vec<Source>,
+    units: Vec<(String, f64)>,
+    enums: Vec<expr::check::EnumDecl>,
+    constants: Vec<ConstantInfo>,
+    const_values: Vec<f64>,
+    extent: FieldExtent,
+    families: Vec<FamilyInfo>,
+    markings: Vec<Marking>,
+    state: Vec<def::StateDecl>,
+    derived: Vec<def::DerivedDef>,
+    /// Derived indices in dependency order.
+    derived_order: Vec<usize>,
+    graphics: Vec<def::GraphicTemplate>,
+    actions: Vec<def::ActionDef>,
+}
+
+impl SportDefinition {
+    /// Parses and validates a sport file. `origin` (normally the file path)
+    /// is used only in error messages.
+    pub fn from_toml_str(origin: &str, text: &str) -> Result<SportDefinition, LoadErrors> {
+        load::load(origin, text)
+    }
+
+    /// A definition with nothing in it; only used where a value is needed
+    /// after errors made the real one unreachable.
+    pub(crate) fn empty() -> Self {
+        SportDefinition {
+            id: String::new(),
+            name: String::new(),
+            description: None,
+            sources: Vec::new(),
+            units: Vec::new(),
+            enums: Vec::new(),
+            constants: Vec::new(),
+            const_values: Vec::new(),
+            extent: FieldExtent {
+                x_min_m: 0.0,
+                x_max_m: 0.0,
+                y_min_m: 0.0,
+                y_max_m: 0.0,
+            },
+            families: Vec::new(),
+            markings: Vec::new(),
+            state: Vec::new(),
+            derived: Vec::new(),
+            derived_order: Vec::new(),
+            graphics: Vec::new(),
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// The `[[source]]` entries.
+    pub fn sources(&self) -> &[Source] {
+        &self.sources
+    }
+
+    /// `[units]`: name and metres per unit, in declaration order.
+    pub fn units(&self) -> &[(String, f64)] {
+        &self.units
+    }
+
+    /// Enumeration types: name and variants, in declaration order.
+    pub fn enums(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.enums
+            .iter()
+            .map(|e| (e.name.as_str(), e.variants.as_slice()))
+    }
+
+    /// Every constant with its evaluated value and citation.
+    pub fn constants(&self) -> &[ConstantInfo] {
+        &self.constants
+    }
+
+    /// The marking families, with how many markings each produced.
+    pub fn families(&self) -> &[FamilyInfo] {
+        &self.families
+    }
+
+    /// The nominal layout: every marking the families generate.
+    pub fn markings(&self) -> &[Marking] {
+        &self.markings
+    }
+
+    pub fn extent(&self) -> FieldExtent {
+        self.extent
+    }
+
+    /// The nominal `FieldModel`: the sport's layout on the given surface.
+    /// Venue corrections arrive with the venue file (card M2-03); `sport`
+    /// is [`id`](Self::id).
+    pub fn field_model(&self, surface: SurfaceModel, venue_revision: u64) -> FieldModel {
+        FieldModel {
+            sport: self.id.clone(),
+            venue_revision,
+            extent: self.extent,
+            surface,
+            markings: self.markings.clone(),
+        }
+    }
+
+    /// State variable names in declaration order.
+    pub fn state_names(&self) -> impl Iterator<Item = &str> {
+        self.state.iter().map(|d| d.var.name.as_str())
+    }
+
+    /// Every variable at its declared `initial`.
+    pub fn initial_state(&self) -> GameState {
+        self.make_state(&self.initial_values())
+    }
+
+    /// `state` with one variable replaced, after the type, range and
+    /// integer checks of its declaration.
+    pub fn with_value(
+        &self,
+        state: &GameState,
+        name: &str,
+        v: Value,
+    ) -> Result<GameState, StateError> {
+        self.set_value(state, name, v)
+    }
+
+    /// Derived value names in declaration order.
+    pub fn derived_names(&self) -> impl Iterator<Item = &str> {
+        self.derived.iter().map(|d| d.name.as_str())
+    }
+
+    /// Evaluates one derived value for `state`.
+    pub fn derived(&self, state: &GameState, name: &str) -> Result<Value, EvalError> {
+        self.derived_value(state, name)
+    }
+
+    /// The operator actions.
+    pub fn actions(&self) -> impl Iterator<Item = ActionInfo> + '_ {
+        self.actions.iter().map(|a| ActionInfo {
+            name: a.name.clone(),
+            params: a
+                .params
+                .iter()
+                .map(|p| ParamInfo {
+                    name: p.name.clone(),
+                    ty: self.value_type(p.ty),
+                    integer: p.integer,
+                    min: p.min.map(|v| self.to_value(p.ty, v)),
+                    max: p.max.map(|v| self.to_value(p.ty, v)),
+                })
+                .collect(),
+        })
+    }
+
+    /// Applies an action: parameters are checked, `require` is evaluated,
+    /// every right-hand side is evaluated against the old state and the
+    /// results are applied together after passing the declarations. On any
+    /// error the state is unchanged.
+    pub fn apply(
+        &self,
+        state: &GameState,
+        action: &str,
+        args: &[(&str, Value)],
+    ) -> Result<GameState, ActionError> {
+        self.apply_action(state, action, args)
+    }
+
+    /// The `[[graphic]]` templates: id and name.
+    pub fn graphic_templates(&self) -> impl Iterator<Item = (GraphicId, &str)> {
+        self.graphics.iter().map(|g| (g.id, g.name.as_str()))
+    }
+
+    /// The rule graphics for `state`. A template whose `visible` is false
+    /// is omitted; one whose expressions fail or whose style values are out
+    /// of range is omitted and listed in `failures`. `taken` marks the
+    /// graphics the operator has taken.
+    pub fn graphics(&self, state: &GameState, taken: &BTreeSet<GraphicId>) -> GraphicsBuild {
+        self.build_graphics(state, taken)
+    }
+}
+
+/// A runtime `f64` as a public value of type `ty`.
+pub(crate) fn value_of(enums: &[expr::check::EnumDecl], ty: expr::Ty, v: f64) -> Value {
+    match ty {
+        expr::Ty::Number => Value::Number(v),
+        expr::Ty::Length => Value::Length(v),
+        expr::Ty::Bool => Value::Bool(v != 0.0),
+        expr::Ty::Enum(i) => {
+            let decl = enums.get(i);
+            let idx = if v.is_finite() && v >= 0.0 {
+                v as usize
+            } else {
+                0
+            };
+            Value::Enum(EnumValue {
+                ty: decl.map_or_else(String::new, |d| d.name.clone()),
+                variant: decl
+                    .and_then(|d| d.variants.get(idx).cloned())
+                    .unwrap_or_default(),
+            })
+        }
+    }
+}
