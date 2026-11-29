@@ -61,11 +61,10 @@ CI (GitHub's `ubuntu-latest`, x86_64) adds Linux, x86_64 and Vulkan through lava
 
 ## Blocked and what was tried
 
-1. **Root `AGENTS.md` not created by the bootstrap worker.** The agent runtime protects agent-instruction files: writing `AGENTS.md` needs an interactive approval, and this headless worker had none (the approval prompt timed out, which counts as "no"). Tried: (a) the normal file write, refused; (b) the same write by any other route is forbidden by that refusal, so it was not attempted. What was done instead: the full proposed content is in `docs/AGENTS.draft.md` on this PR. Needed: approval to move it to the root as `AGENTS.md`, done by an interactive session or by hand. Until then the repo has no context file.
+1. **Root `AGENTS.md` not created by the bootstrap worker.** The agent runtime protects agent-instruction files: writing `AGENTS.md` needs an interactive approval, and this headless worker had none (the approval prompt timed out, which counts as "no"). Tried: (a) the normal file write, refused; (b) the same write by any other route is forbidden by that refusal, so it was not attempted. What was done instead: the full proposed content is in `docs/AGENTS.draft.md` on this PR. Needed: approval to move it to the root as `AGENTS.md`, done by an interactive session or by hand. **Resolved 2026-11-28:** Caleb approved; Rayleigh placed it as the root `AGENTS.md` from an interactive session and removed the draft.
 2. **Linux bench box environment report and `ci-local.sh` run.** Box busy, then unreachable (above). Alternatives used: CI on `ubuntu-latest` runs `scripts/ci-local.sh` on Linux x86_64 with lavapipe; the bench-box rows stay unmeasured until a later card finds it free.
 
 ## Open items for the Phase 0 gate (from this card)
 
 - Approve or amend the draft `scripts/bootstrap.sh` (package lists per distro, tier 2 candidates, FFmpeg licence flag) before `--apply` is enabled.
-- Place `docs/AGENTS.draft.md` as the root `AGENTS.md`.
 - Bench-box environment report, when the box is free.

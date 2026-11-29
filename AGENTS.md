@@ -1,9 +1,3 @@
-# DRAFT of the root AGENTS.md (pending approval)
-
-This file is the proposed content of the repo-root `AGENTS.md`. The headless bootstrap worker could not create `AGENTS.md` itself: writes to agent-instruction files need an interactive approval, and none was available (see `docs/STATUS.md`, "Blocked and what was tried"). Once approved, move this file to the repo root as `AGENTS.md` and delete this header down to the line below. Until then it is NOT a context file and governs nothing.
-
----
-
 # AGENTS.md: noTele
 
 This is the only context file in this repo. Do not add `CLAUDE.md`, `HERMES.md` or any other agent context file anywhere; `scripts/check-hygiene.sh` fails CI if one appears.
