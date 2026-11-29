@@ -277,6 +277,32 @@ Measured on the worker host (developer evidence, 2026-11-29), all limits from SP
 
 The largest round-trip errors are on the venue-clamped crown and grid, which use the generic march: it stops within 1e-11 m of the surface vertically, and a grazing ray turns that into a larger error along the surface. Flat and bare crown (closed form) stay at or below 3e-10 m over the 1 000 000-pose run.
 
+## GPU field-graphic drawing (card M1-06)
+
+`notele-render` now draws field-anchored `Stripe` and `Area` graphics (SPEC §9.1) on the GPU through `wgpu` 30.0.2 (D-007; Metal and Vulkan only). Per frame, offline (one call draws a frame and reads the layer back):
+
+1. CPU, `f64`, through `notele-core`'s one `Projection` (`crates/render/src/drape.rs`): the shape becomes a closed outline on the surface (flat, crown or survey grid), cut to 1 m pieces, clipped exactly (Sutherland-Hodgman; every half-space is linear in camera coordinates) to the near plane and to the cone through the convex hull of the undistorted raster boundary plus a margin, so nothing outside the lens's valid radius is ever projected, then each outline edge is subdivided until the chord is within 0.01 px of the true draped, distorted curve (SPEC §4.8 allows 0.02 px).
+2. Upload: vertices as `f32` vectors from the projection centre (camera-relative, subtracted in `f64`), rotation and lens per frame.
+3. GPU (`crates/render/src/field.wgsl`, one `project_rel` function for every stage): stencil fill (even-odd), per-edge distance in pixels (min blend), then a cover pass: coverage `0.5 +- d / edge_px`, clamped, so edges are anti-aliased analytically, independent of MSAA. Alpha = coverage x opacity x gain (gate x fade, caller's product); texture-through, matte and the Y'CbCr mix are M2-05.
+
+A frame with any bad item (bad style, non-field anchor, raster mismatch, lens not valid over the raster) draws nothing and returns the error.
+
+Checks (`notele-tools render-check`, run by `scripts/ci-local.sh`; GPU unit tests with `cargo test -p notele-render -- --ignored`):
+
+| Report | Check | Limit | Worker host, Metal (developer evidence, 2026-11-29) |
+|---|---|---|---|
+| `T-CONV.gpu` | GPU projection vs `f64` reference, 118 298 points over 2 000 random poses (flat and crown) | 0.05 px | max 3.1e-3 px, RMS 3.8e-4 px |
+| `T-CONV.gpu` | tessellated chord vs true draped, distorted projection, 1 616 566 samples | 0.02 px | max 1.0e-2 px |
+| `T-SYNLINE.analytic` | drawn stripe centre line vs the analytic `f64` projection of its edges, every 8 px, 3 606 samples over 23 poses | 0.1 px | max 1.7e-2 px, RMS 2.0e-3 px |
+
+CI (lavapipe) numbers: see the PR.
+
+**T-SYNLINE is pending M1-04/M1-05.** ACCEPTANCE T-SYNLINE compares the drawn stripe with the same marking as the synthetic generator renders it, on `SYN-P1`. Neither exists on `main` yet, so `T-SYNLINE.analytic` stands in: the reference is the analytic projection of the stripe edges, and poses come from `conformance::random_camera`, as for T-CONV maths (also the stand-in for `SYN-P1` poses in `T-CONV.gpu`). The card that lands the generator and suite adds `eval synline` and registers T-SYNLINE itself.
+
+Contact sheet (preview composites over a CPU-rendered synthetic field, RGB "over", not the SPEC §11.3 mix): `docs/img/m1-06-contact-sheet.png`, from `notele-tools render-check --contact-sheet <file.ppm>`.
+
+Limits of this card: stripes narrower than their edge ramp draw with peak coverage below 1 (both edges' ramps overlap), and the analytic check skips probe lines narrower than 4 px (counted in `thin_samples`, 0 in the run above). One draw reads back a full `Rgba16Float` layer; the live path (tile layer, M4-04) is not built here.
+
 ## Plan changes (2026-11-29, docs only)
 
 - **NDI first** (D-017, D-019): docs/PLAN.md M4 now runs file to file on the target (M4-06), the NDI backend (M4-07) and the initial live build from an NDI source (M4-08), then SDI on the DeckLink Duo 2 (M4-09, composited), the SDK shim if needed (M4-10), and the soak and M4 tag (M4-11). Old ids map in D-019. The NDI input is any sender on the network, chosen at run time (SPEC §12.3); 8-bit senders are widened to 10 bits at the input (SPEC §6.1). ACCEPTANCE gains T-NDI and NDI variants of T-LAT (by timestamp), T-INPUT, T-AV, T-VCORE and T-CRASH; the SDI tests are unchanged. M2-01 gains a recorder for clean clips from the selected NDI source.
