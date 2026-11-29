@@ -250,6 +250,14 @@ pub fn require_tools() -> Result<(), String> {
     Ok(())
 }
 
+/// Why `synth suite` reports T-FILEIO NOT RUN when the tools are missing.
+pub const NOT_RUN_REASON: &str = "ffprobe/ffmpeg not installed (bootstrap tier 2; CI installs tier 1 only, D-015; FFmpeg on the CI runner is an open decision, D-022)";
+
+/// Whether both tools exist (`synth suite` runs T-FILEIO only then).
+pub fn tools_present() -> bool {
+    require_tools().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

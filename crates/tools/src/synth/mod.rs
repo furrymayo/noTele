@@ -27,6 +27,7 @@ pub mod mov;
 pub mod raster;
 pub mod sheet;
 pub mod shot;
+pub mod suite;
 pub mod truth;
 
 #[cfg(test)]
@@ -266,13 +267,46 @@ pub struct Timing {
 pub struct RunResult {
     pub frames: u32,
     pub reprojection: measure::Measurement,
+    /// Whether the T-FILEIO checks ran (they need `ffprobe` and `ffmpeg`;
+    /// `synth suite` reports them NOT RUN where the tools are missing).
+    pub fileio_run: bool,
     pub probe_problems: Vec<String>,
     pub decode_problems: Vec<String>,
     pub fallback_px: u64,
     pub unusable_px: u64,
     pub subframes_total: u64,
+    /// Per paint id, the frames in which it covers at least
+    /// [`PAINT_PRESENT_PX`] pixels (occluders ignored).
+    pub paint_frames: std::collections::BTreeMap<String, u32>,
+    /// Per frame, how many paints cover at least [`PAINT_PRESENT_PX`].
+    pub paints_per_frame: Vec<u32>,
+    /// Per frame, [`centre_speed_px`].
+    pub centre_speed_px: Vec<f64>,
     pub timing: Timing,
     pub mov_bytes: u64,
+}
+
+/// A paint counts as present in a frame from this much coverage, px.
+pub const PAINT_PRESENT_PX: f64 = 0.5;
+
+/// Image speed at the picture centre between frame `n` and `n + 1`, px per
+/// frame: the surface point seen at the principal point in frame `n`,
+/// projected with frame `n + 1`'s camera. `INFINITY` when the centre ray
+/// misses the surface or leaves the picture.
+pub fn centre_speed_px(spec: &ShotSpec, n: u32) -> f64 {
+    use notele_core::camera::Projection;
+    use notele_core::field::Surface;
+    let (Some(c0), Some(c1)) = (
+        spec.camera_at(frame_time_s(n)),
+        spec.camera_at(frame_time_s(n + 1)),
+    ) else {
+        return f64::INFINITY;
+    };
+    let pp = spec.optics.principal_point;
+    c0.pixel_ray(pp)
+        .and_then(|r| spec.surface.intersect(&r))
+        .and_then(|p| c1.project(p))
+        .map_or(f64::INFINITY, |q| q.distance(pp))
 }
 
 impl RunResult {
@@ -286,6 +320,11 @@ impl RunResult {
 pub fn main(args: &[String]) -> Result<bool, String> {
     if args.is_empty() {
         return Err(format!("synth: no arguments\n{USAGE}"));
+    }
+    match args[0].as_str() {
+        "suite" => return suite::main_suite(&args[1..]),
+        "verify" => return suite::main_verify(&args[1..]),
+        _ => {}
     }
     let a = parse(args)?;
     fileio::require_tools()?;
@@ -302,13 +341,28 @@ pub fn run(
     sport: &SportDefinition,
     log: &mut dyn Write,
 ) -> Result<RunResult, String> {
+    let (spec, field) = prepare(sport, a.seed, a.frames, &a.options);
+    run_spec(a, preset_name, sport, &spec, &field, true, log)
+}
+
+/// [`run`] for a prepared shot (`synth suite` edits the generated
+/// [`ShotSpec`] before rendering). `fileio` false skips the T-FILEIO checks
+/// (reported NOT RUN in `summary.json`).
+pub fn run_spec(
+    a: &Args,
+    preset_name: &str,
+    sport: &SportDefinition,
+    spec: &ShotSpec,
+    field: &FieldModel,
+    fileio: bool,
+    log: &mut dyn Write,
+) -> Result<RunResult, String> {
     let t_start = Instant::now();
     let mut timing = Timing::default();
-    let (spec, field) = prepare(sport, a.seed, a.frames, &a.options);
     spec.optics
         .check()
         .map_err(|e| format!("synthetic optics fail LensProfile::check: {e}"))?;
-    let scene = Scene::new(&spec, &field);
+    let scene = Scene::new(spec, field);
     let raster = spec.raster;
     let window = Window::full(raster);
     let io = |e: std::io::Error, what: &str| format!("{what}: {e}");
@@ -335,6 +389,9 @@ pub fn run(
     let mut fallback_px = 0u64;
     let mut unusable_px = 0u64;
     let mut subframes_total = 0u64;
+    let mut paint_frames = std::collections::BTreeMap::new();
+    let mut paints_per_frame = Vec::with_capacity(a.frames as usize);
+    let mut centre_speed = Vec::with_capacity(a.frames as usize);
     let mut v210 = Vec::new();
 
     for n in 0..a.frames {
@@ -372,6 +429,15 @@ pub fn run(
             .camera_at(frame_time_s(n))
             .ok_or("frame camera unavailable")?;
         let vis = truth::visibility(&scene, &clean, &full.matte);
+        let mut painted = 0u32;
+        for v in &vis {
+            if v.coverage_px >= PAINT_PRESENT_PX {
+                *paint_frames.entry(v.id.clone()).or_insert(0) += 1;
+                painted += 1;
+            }
+        }
+        paints_per_frame.push(painted);
+        centre_speed.push(centre_speed_px(spec, n));
         let line = truth::frame_json(&full, &cam, hash, &vis);
         serde_json::to_writer(&mut truth_file, &line).map_err(|e| format!("truth.jsonl: {e}"))?;
         truth_file
@@ -404,19 +470,28 @@ pub fn run(
     let mov_bytes = writer.finish().map_err(|e| io(e, "clip.mov"))?;
 
     let t4 = Instant::now();
-    let probe = fileio::ffprobe(&mov_path)?;
-    let probe_problems = fileio::probe_problems(
-        &probe,
-        u64::from(a.frames),
-        u64::from(raster.width),
-        u64::from(raster.height),
-    );
-    let decode = fileio::decode_and_compare(
-        &mov_path,
-        &hashes,
-        colour::Planar::byte_len(raster.width, raster.height),
-    )?;
-    let decode_problems = decode.problems(u64::from(a.frames));
+    let (probe, decode) = if fileio {
+        let probe = fileio::ffprobe(&mov_path)?;
+        let decode = fileio::decode_and_compare(
+            &mov_path,
+            &hashes,
+            colour::Planar::byte_len(raster.width, raster.height),
+        )?;
+        (Some(probe), Some(decode))
+    } else {
+        (None, None)
+    };
+    let probe_problems = probe.as_ref().map_or_else(Vec::new, |p| {
+        fileio::probe_problems(
+            p,
+            u64::from(a.frames),
+            u64::from(raster.width),
+            u64::from(raster.height),
+        )
+    });
+    let decode_problems = decode
+        .as_ref()
+        .map_or_else(Vec::new, |d| d.problems(u64::from(a.frames)));
     timing.verify_s = t4.elapsed().as_secs_f64();
     timing.total_s = t_start.elapsed().as_secs_f64();
 
@@ -427,15 +502,19 @@ pub fn run(
     let result = RunResult {
         frames: a.frames,
         reprojection,
+        fileio_run: fileio,
         probe_problems,
         decode_problems,
         fallback_px,
         unusable_px,
         subframes_total,
+        paint_frames,
+        paints_per_frame,
+        centre_speed_px: centre_speed,
         timing,
         mov_bytes,
     };
-    let summary = summary_json(a, &result, &probe, &decode, &sizes(&a.out)?);
+    let summary = summary_json(a, &result, probe.as_ref(), decode.as_ref(), &sizes(&a.out)?);
     write_json(&a.out.join("summary.json"), &summary)?;
     report(log, &result);
     Ok(result)
@@ -493,11 +572,30 @@ fn stats_json(s: &measure::Stats) -> Value {
 fn summary_json(
     a: &Args,
     r: &RunResult,
-    probe: &fileio::Probe,
-    decode: &fileio::Decode,
+    probe: Option<&fileio::Probe>,
+    decode: Option<&fileio::Decode>,
     sizes: &Value,
 ) -> Value {
     let e = &r.reprojection.excluded;
+    let fileio = match (probe, decode) {
+        (Some(probe), Some(decode)) => {
+            let pass = r.probe_problems.is_empty() && r.decode_problems.is_empty();
+            json!({
+                "status": if pass { "PASS" } else { "FAIL" },
+                "pass": pass,
+                "ffprobe": probe.raw,
+                "ffprobe_problems": r.probe_problems,
+                "decode": {
+                    "frames_decoded": decode.frames_decoded,
+                    "hashes_matched": decode.matched,
+                    "mismatched_frames": decode.mismatched,
+                    "trailing_bytes": decode.trailing_bytes,
+                },
+                "decode_problems": r.decode_problems,
+            })
+        }
+        _ => json!({ "status": "NOT RUN", "reason": fileio::NOT_RUN_REASON }),
+    };
     json!({
         "format": "notele-synth-summary",
         "format_version": truth::FORMAT_VERSION,
@@ -535,18 +633,7 @@ fn summary_json(
             "thin_centroid_informational": stats_json(&r.reprojection.thin_error_px),
             "centre_line_informational": stats_json(&r.reprojection.centre_line_px),
         },
-        "fileio": {
-            "pass": r.probe_problems.is_empty() && r.decode_problems.is_empty(),
-            "ffprobe": probe.raw,
-            "ffprobe_problems": r.probe_problems,
-            "decode": {
-                "frames_decoded": decode.frames_decoded,
-                "hashes_matched": decode.matched,
-                "mismatched_frames": decode.mismatched,
-                "trailing_bytes": decode.trailing_bytes,
-            },
-            "decode_problems": r.decode_problems,
-        },
+        "fileio": fileio,
         "sizes": sizes,
     })
 }
@@ -582,6 +669,9 @@ fn report(log: &mut dyn Write, r: &RunResult) {
     }
     for p in &r.decode_problems {
         let _ = writeln!(log, "synth: T-FILEIO decode: {p}");
+    }
+    if !r.fileio_run {
+        let _ = writeln!(log, "synth: T-FILEIO NOT RUN: {}", fileio::NOT_RUN_REASON);
     }
     let t = &r.timing;
     let _ = writeln!(

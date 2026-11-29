@@ -330,6 +330,11 @@ pub fn shot_json(s: &ShotSpec) -> Value {
         "shutter": shutter_json(&s.shutter),
         "turf": turf_json(&s.turf),
         "dressing": dressing_json(&s.dressing),
+        "mount_shift": s.mount_shift.map(|m| json!({
+            "t_s": m.t_s, "d_roll_rad": m.d_roll_rad, "d_pitch_rad": m.d_pitch_rad,
+        })),
+        "extender": s.extender.map(|e| json!({ "t_s": e.t_s, "factor": e.factor })),
+        "crowd": s.crowd.map(|c| json!({ "margin_m": c.margin_m, "cell_m": c.cell_m })),
     })
 }
 

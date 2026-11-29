@@ -321,6 +321,38 @@ pub struct DressingSpec {
     pub numeral_stroke_fraction: f64,
 }
 
+/// A step change of the mount's attitude at `t_s` (card M1-05,
+/// `SYN-GATEOFF` "mount shift"): from `t_s` on, the true attitude is the
+/// nominal one plus these angles, while pan and tilt keep following the
+/// path as aimed from the nominal mount, so the picture jumps the way a
+/// knocked head does. The ground truth records the true mount per frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MountShift {
+    pub t_s: f64,
+    pub d_roll_rad: f64,
+    pub d_pitch_rad: f64,
+}
+
+/// A range extender switched in at `t_s` (card M1-05, `SYN-GATEOFF`
+/// "extender"): from `t_s` on, the focal length is `factor` times the
+/// path's, through a profile whose samples are the base optics' scaled by
+/// `factor` (same distortion coefficients in normalised coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extender {
+    pub t_s: f64,
+    pub factor: f64,
+}
+
+/// A generic crowd texture on the surround (card M1-05, `SYN-GATEOFF`
+/// "crowd"): beyond `margin_m` outside the field extent the surround is
+/// cells of `cell_m` with colours drawn from a fixed palette by the counter
+/// hash. Generic shapes only: no letters, no marks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrowdSpec {
+    pub margin_m: f64,
+    pub cell_m: f64,
+}
+
 /// Everything that defines a clip apart from the sport preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShotSpec {
@@ -338,6 +370,9 @@ pub struct ShotSpec {
     pub shutter: ShutterSpec,
     pub turf: TurfSpec,
     pub dressing: DressingSpec,
+    pub mount_shift: Option<MountShift>,
+    pub extender: Option<Extender>,
+    pub crowd: Option<CrowdSpec>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -533,12 +568,56 @@ impl ShotSpec {
             shutter,
             turf,
             dressing,
+            mount_shift: None,
+            extender: None,
+            crowd: None,
+        }
+    }
+
+    /// The true mount at `t_s`: the nominal mount, plus the mount shift
+    /// once it has happened.
+    pub fn mount_at(&self, t_s: f64) -> CameraMount {
+        let mut m = self.mount.clone();
+        if let Some(s) = self.mount_shift
+            && t_s >= s.t_s
+        {
+            m.attitude.roll_rad += s.d_roll_rad;
+            m.attitude.pitch_rad += s.d_pitch_rad;
+        }
+        m
+    }
+
+    /// The optics in use at `t_s`: the base optics, or the extended ones
+    /// once the extender is in.
+    pub fn optics_at(&self, t_s: f64) -> LensProfile {
+        match self.extender {
+            Some(e) if t_s >= e.t_s => {
+                let mut o = self.optics.clone();
+                for s in &mut o.samples {
+                    s.focal_px *= e.factor;
+                }
+                o.focal_range_px = (o.focal_range_px.0 * e.factor, o.focal_range_px.1 * e.factor);
+                o
+            }
+            _ => self.optics.clone(),
         }
     }
 
     /// Pan, tilt and focal at `t_s` (SPEC §4.5): the aim direction in the
-    /// head frame from the rotation centre to the aim point on the surface.
+    /// head frame from the rotation centre to the aim point on the surface,
+    /// aimed from the nominal mount, times the extender's factor once it is
+    /// in.
     pub fn ptz_at(&self, t_s: f64) -> Ptz {
+        let mut p = self.aimed_ptz_at(t_s);
+        if let Some(e) = self.extender
+            && t_s >= e.t_s
+        {
+            p.focal_px *= e.factor;
+        }
+        p
+    }
+
+    fn aimed_ptz_at(&self, t_s: f64) -> Ptz {
         let (aim, focal) = self.path.at(t_s);
         let target = self.surface.point(SurfacePoint::new(aim.x, aim.y));
         let v = self
@@ -555,9 +634,10 @@ impl ShotSpec {
         }
     }
 
-    /// The camera at `t_s` with the optics' distortion at that focal length.
+    /// The camera at `t_s` with the optics' distortion at that focal length
+    /// (the true mount and the optics in use at `t_s`).
     pub fn camera_at(&self, t_s: f64) -> Option<CameraModel> {
-        CameraModel::from_profile(self.mount.clone(), &self.optics, self.ptz_at(t_s))
+        CameraModel::from_profile(self.mount_at(t_s), &self.optics_at(t_s), self.ptz_at(t_s))
     }
 
     pub fn occluder_states_at(&self, t_s: f64) -> Vec<OccluderState> {

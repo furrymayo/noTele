@@ -639,6 +639,10 @@ fn shade_pixel(
                     let sp = notele_core::geometry::SurfacePoint::new(c.x, c.y);
                     if scene.field.extent.contains(sp) {
                         turf_colour(spec, c, footprint_m)
+                    } else if let Some(crowd) = spec.crowd
+                        && outside_by(&scene.field.extent, c) > crowd.margin_m
+                    {
+                        crowd_colour(spec.seed, crowd, c)
                     } else {
                         let n = hash::value_noise(
                             spec.seed,
@@ -752,6 +756,37 @@ fn shade_pixel(
         unusable,
         supersampled,
     }
+}
+
+/// How far `c` lies outside `extent` (Chebyshev distance; 0 inside).
+fn outside_by(extent: &notele_core::field::FieldExtent, c: Xy) -> f64 {
+    let dx = (extent.x_min_m - c.x).max(c.x - extent.x_max_m).max(0.0);
+    let dy = (extent.y_min_m - c.y).max(c.y - extent.y_max_m).max(0.0);
+    dx.max(dy)
+}
+
+/// Generic crowd colours (card M1-05): clothing-like solids.
+const CROWD_PALETTE: [[f64; 3]; 8] = [
+    [0.70, 0.12, 0.12],
+    [0.12, 0.18, 0.55],
+    [0.85, 0.85, 0.82],
+    [0.10, 0.10, 0.10],
+    [0.80, 0.65, 0.15],
+    [0.25, 0.45, 0.25],
+    [0.55, 0.40, 0.30],
+    [0.40, 0.40, 0.45],
+];
+
+/// The crowd texture at surface point `c`: one palette colour per cell,
+/// brightness varied, from the counter hash (D-022 e: a pure function of
+/// the seed and the cell).
+fn crowd_colour(seed: u64, crowd: super::shot::CrowdSpec, c: Xy) -> [f64; 3] {
+    let cell = crowd.cell_m.max(1e-3);
+    let (i, j) = ((c.x / cell).floor() as i64, (c.y / cell).floor() as i64);
+    let h = hash::hash(seed, Stream::Crowd as u64, &[i, j]);
+    let base = CROWD_PALETTE[(h % CROWD_PALETTE.len() as u64) as usize];
+    let f = 0.6 + 0.4 * hash::unit(hash::mix(h));
+    [base[0] * f, base[1] * f, base[2] * f]
 }
 
 /// Turf shading (D4.4): base green with low-frequency variation, mowing
