@@ -25,6 +25,7 @@ license = "MIT OR Apache-2.0"
 # Pin every third-party crate here with an exact version (`=x.y.z`) and record
 # it in THIRD_PARTY.md. Member crates use `foo.workspace = true`.
 [workspace.dependencies]
+serde_json = { version = "=1.0.154" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

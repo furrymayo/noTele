@@ -1,0 +1,98 @@
+//! The registry of implemented acceptance tests that write reports
+//! (docs/ACCEPTANCE.md §1). The required evidence class of a test lives here
+//! and only here: a report's `required` field must equal it, so a writer
+//! cannot lower its own bar. A test id that is not registered cannot write
+//! a report.
+//!
+//! Every entry with `in_ci` set must have a report from every
+//! `scripts/ci-local.sh` run; `report verify` fails the gate otherwise
+//! (T-REPORT). Cards that build a test from docs/ACCEPTANCE.md add its
+//! entry here in the same PR.
+
+use super::EvidenceClass::{self, Ci};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registered {
+    /// Test id from docs/ACCEPTANCE.md, with an optional `.part`.
+    pub id: &'static str,
+    /// Lowest evidence class that can pass it (SPEC §17.3).
+    pub required: EvidenceClass,
+    /// Runs on every CI push (`scripts/ci-local.sh`).
+    pub in_ci: bool,
+    /// The command that produces the report.
+    pub command: &'static str,
+}
+
+/// docs/ACCEPTANCE.md §9 requires CI evidence for every process check, so a
+/// run on a developer host records its values and reports `not-run`; the
+/// command still exits 1 when a value fails (`report::any_metric_fails`).
+pub const REGISTRY: &[Registered] = &[
+    Registered {
+        id: "T-HYGIENE",
+        required: Ci,
+        in_ci: true,
+        command: "bash scripts/check-hygiene.sh (reported by scripts/ci-local.sh)",
+    },
+    Registered {
+        id: "T-CRATES",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- lint-crates",
+    },
+    Registered {
+        id: "T-LICENCE",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- lint-licences",
+    },
+    Registered {
+        id: "T-CONV.static",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- lint-types",
+    },
+    Registered {
+        id: "T-ONE-ENGINE.lint-sport",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- lint-sport",
+    },
+];
+
+pub fn lookup(id: &str) -> Result<&'static Registered, String> {
+    REGISTRY.iter().find(|r| r.id == id).ok_or_else(|| {
+        format!("test id '{id}' is not registered in crates/tools/src/report/registry.rs")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_ids_are_valid_and_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for r in REGISTRY {
+            assert!(super::super::valid_test_id(r.id), "{}", r.id);
+            assert!(seen.insert(r.id), "duplicate {}", r.id);
+        }
+    }
+
+    #[test]
+    fn unregistered_ids_are_refused() {
+        assert!(lookup("T-CRATES").is_ok());
+        assert!(lookup("T-NOPE").is_err());
+    }
+
+    /// Every registered id exists in docs/ACCEPTANCE.md (the part before
+    /// any `.part`), so the registry cannot invent tests.
+    #[test]
+    fn registry_ids_exist_in_acceptance() {
+        let root = crate::workspace::root().unwrap();
+        let text = std::fs::read_to_string(root.join("docs/ACCEPTANCE.md")).unwrap();
+        for r in REGISTRY {
+            let main = r.id.split('.').next().unwrap();
+            assert!(text.contains(main), "{main} not in docs/ACCEPTANCE.md");
+        }
+    }
+}
