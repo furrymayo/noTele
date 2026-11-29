@@ -13,9 +13,17 @@
 //! pixel boundary `M` inside the fully covered interior, the row-averaged
 //! edges are exact from area accounting: `a = M - Σ_{L<=i<M} c_i`,
 //! `b = M + Σ_{M<=i<R} c_i`, measured centre `(a + b) / 2`. The truth is
-//! the image of the field centre line at that row (`v = j + 0.5`), found by
-//! solving for the parameter along the segment and projecting through
-//! `notele-core`. The error is the perpendicular distance.
+//! the midpoint of the two stripe **edge** lines' crossings of that row
+//! (`v = j + 0.5`), each found by solving for the parameter along the
+//! offset segment and projecting through `notele-core`. Measured and true
+//! quantities are then the same geometric thing (the midpoint of the two
+//! edges on this row), so no perspective term enters. The image of the
+//! field *centre* line at the row is also compared, as an informational
+//! number (`centre_line_px`): it carries the second-order perspective
+//! difference below, which is 0.23 px on a 6 ft boundary stripe seen 50 px
+//! wide and was the only cause of the NFL preset failing acceptance 1
+//! before this distinction was made (review round 1). The error is the
+//! perpendicular distance.
 //!
 //! Expected error budget, so the measured number can be judged plausible:
 //!
@@ -28,18 +36,21 @@
 //!   edge errors are a few 1e-3 px worst case and the centre error smaller
 //!   (the quantisation of the two edges is largely uncorrelated, and a
 //!   common bias cancels in the mean);
-//! - perspective: the row meets the two stripe edges and the centre line
-//!   at three points whose field positions are equally spaced; their image
-//!   positions are a 1D projective map of those, so the midpoint of the
-//!   imaged edges differs from the imaged centre by a second-order term of
-//!   about `h * (w / 2) / D` with `h` the half width in pixels (2 to 6),
-//!   `w` the stripe width (0.1 m) and `D` the distance along the row's
-//!   footprint to its vanishing point (tens of metres): 1e-3 to 1e-2 px;
+//! - perspective (informational number only): the row meets the two stripe
+//!   edges and the centre line at three points whose field positions are
+//!   equally spaced; their image positions are a 1D projective map of
+//!   those, so the midpoint of the imaged edges differs from the imaged
+//!   centre by a second-order term of about `h * (w / 2) / D` with `h` the
+//!   half width in pixels, `w` the stripe width and `D` the distance along
+//!   the row's footprint to its vanishing point (tens of metres): 1e-3 to
+//!   1e-2 px for 0.1 m lines, 0.2 px for 1.8 m boundary stripes. The
+//!   acceptance number compares edge midpoints with edge midpoints and does
+//!   not contain it;
 //! - the pixel's vertical span averages the edge over one row; edge
 //!   curvature from distortion is far below 1e-5 px.
 //!
-//! So a max of about 0.01 to 0.02 px is expected; 0.05 px is the
-//! acceptance.
+//! So a max of about 0.005 to 0.01 px is expected for the acceptance
+//! number; 0.05 px is the acceptance.
 
 use super::coverage::PaintSource;
 use super::raster::{CLEAN_PAINT_RGB, CLEAN_TURF_RGB, Scene, Touch, Window};
@@ -132,6 +143,10 @@ pub struct Measurement {
     pub excluded: Exclusions,
     /// Thin lines: centroid estimator, informational.
     pub thin_error_px: Stats,
+    /// The same measured centres against the image of the field centre
+    /// line instead of the edge midpoint: informational, carries the
+    /// second-order perspective term of wide stripes.
+    pub centre_line_px: Stats,
     /// Stripes visited.
     pub stripes: u64,
 }
@@ -140,6 +155,7 @@ impl Measurement {
     pub fn merge(&mut self, o: &Measurement) {
         self.error_px.merge(&o.error_px);
         self.thin_error_px.merge(&o.thin_error_px);
+        self.centre_line_px.merge(&o.centre_line_px);
         let a = &mut self.excluded;
         let b = &o.excluded;
         a.off_raster += b.off_raster;
@@ -313,7 +329,7 @@ pub fn measure_frame(
                 Axis::Row(_) => t.1.abs() / tn,
                 Axis::Col(_) => t.0.abs() / tn,
             };
-            let truth = match axis {
+            let centre_line_truth = match axis {
                 Axis::Row(_) => p_star.u,
                 Axis::Col(_) => p_star.v,
             };
@@ -340,6 +356,33 @@ pub fn measure_frame(
                 m.excluded.near_end += 1;
                 continue;
             }
+            // The two edge lines' crossings of the same row (column): the
+            // truth the measured edge midpoint is compared with.
+            let mut edge_truth = [0.0; 2];
+            let mut edges_ok = true;
+            for (k, side) in [1.0, -1.0].into_iter().enumerate() {
+                let proj_edge = |u: f64| {
+                    let c = seg(u);
+                    cam.project(surface.point(SurfacePoint::new(
+                        c.x + side * nf.0 * 0.5 * width_m,
+                        c.y + side * nf.1 * 0.5 * width_m,
+                    )))
+                };
+                match solve_crossing(&proj_edge, u_star, target, &coord) {
+                    Some((_, pe)) => {
+                        edge_truth[k] = match axis {
+                            Axis::Row(_) => pe.u,
+                            Axis::Col(_) => pe.v,
+                        }
+                    }
+                    None => edges_ok = false,
+                }
+            }
+            if !edges_ok {
+                m.excluded.no_crossing += 1;
+                continue;
+            }
+            let truth = 0.5 * (edge_truth[0] + edge_truth[1]);
             // Window search along the axis.
             let at = |i: i64| -> Option<f64> {
                 match axis {
@@ -444,6 +487,8 @@ pub fn measure_frame(
                     let (ea, eb) = edges_from_coverage(&cov, l, k);
                     let centre = 0.5 * (ea + eb);
                     m.error_px.add(((centre - truth) * perp).abs());
+                    m.centre_line_px
+                        .add(((centre - centre_line_truth) * perp).abs());
                 }
             }
         }

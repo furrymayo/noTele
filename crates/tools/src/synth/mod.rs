@@ -533,6 +533,7 @@ fn summary_json(
                 "thin": e.thin,
             },
             "thin_centroid_informational": stats_json(&r.reprojection.thin_error_px),
+            "centre_line_informational": stats_json(&r.reprojection.centre_line_px),
         },
         "fileio": {
             "pass": r.probe_problems.is_empty() && r.decode_problems.is_empty(),
@@ -555,11 +556,13 @@ fn report(log: &mut dyn Write, r: &RunResult) {
     let e = &m.excluded;
     let _ = writeln!(
         log,
-        "synth: reprojection n={} max={:.5} px rms={:.5} px (limit {}) excluded: raster {} radius {} second {} end {} no-crossing {} zero-coverage {} thin {} (thin centroid n={} max={:.4} rms={:.4}); fallback px {} unusable px {}; subframes {}",
+        "synth: reprojection n={} max={:.5} px rms={:.5} px (limit {}; against the centre line, informational: max {:.4} rms {:.4}) excluded: raster {} radius {} second {} end {} no-crossing {} zero-coverage {} thin {} (thin centroid n={} max={:.4} rms={:.4}); fallback px {} unusable px {}; subframes {}",
         m.error_px.count,
         m.error_px.max,
         m.error_px.rms(),
         measure::MAX_ERROR_PX,
+        m.centre_line_px.max,
+        m.centre_line_px.rms(),
         e.off_raster,
         e.off_radius,
         e.second_marking,
