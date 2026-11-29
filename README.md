@@ -27,6 +27,7 @@ bash scripts/ci-local.sh     # the full CI gate: hygiene, fmt, clippy -D warning
 | Path | What |
 |---|---|
 | `crates/core` | field, camera and lens models; shared types (spec first) |
+| `crates/ipc` | shared-memory rings and messages between processes (docs/SPEC.md §13) |
 | `crates/vision` | marking detection, camera solve, tracking |
 | `crates/matte` | occlusion matte (colour keyer first, model-assisted later) |
 | `crates/render` | scene and GPU compositor (`wgpu` on Vulkan) |

@@ -93,3 +93,21 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 - Decider: franky, spike (card P0-C)
 - Finding: in the Linux container (Ubuntu 24.04, GStreamer 1.24.2, `avdec_prores`), the GStreamer file path delivered **599 of 600** frames: the final frame was lost at end of stream. Frames 0 to 598 were bit-identical to the FFmpeg path (`framemd5`). appsink's own debug log shows 599 buffers rendered before EOS. On the Mac (GStreamer 1.28.8, VideoToolbox decoder) the same code delivered 600 of 600. A first spike build also wrote wrong GStreamer timestamps (a nanosecond unit slip; 60000/1 instead of 60000/1001) that only the `ffprobe` check caught. Root cause of the lost frame not isolated within the timebox.
 - Decision: frame count, frame rate and colour tags are checked on every output file (`spike/bench.sh` fails on a mismatch), and the engine's file I/O gets the same check as a test from its first card. The GStreamer EOS behaviour is a Phase 1 item to reproduce and fix or report upstream before GStreamer file I/O is trusted.
+
+## D-013: The video core runs in its own systemd unit, not under the supervisor
+
+- Date: 2026-11-28
+- Decider: franky, P0 review fixes; pending Caleb gate
+- Finding (Phase 0 review, F1): the first SPEC draft had the supervisor spawn the video core in its own process group and adopt it after a supervisor restart. Under systemd's default `KillMode=control-group` that cannot work: stopping or restarting the supervisor unit, or the supervisor dying and being restarted by `Restart=always`, kills every process in the unit's cgroup, the video core included. A process group does not leave the cgroup.
+- Decision: one templated unit per channel, `notele-video@<channel>.service`, runs the video core alone (`Restart=always`, `RestartSec=0`, `StartLimitIntervalSec=0`). `notele-supervisor.service` runs the supervisor, which spawns and restarts control, render and analysis inside its own cgroup and only watches video cores through their status blocks. No dependency directive carries a stop or restart from one unit to the other (SPEC §3.3). A supervisor restart therefore takes graphics off (as a render crash would, then back within the 2 s target) and never touches the program output.
+- Rejected: `KillMode=process` on the supervisor unit. It keeps children alive across a supervisor restart, but systemd then leaves every child behind, hung ones included, and clean shutdown depends on our own code. Rejected for now: each of analysis, render and control as its own unit as well; it would keep graphics up across a supervisor restart, at the cost of splitting the supervisor's policies (hang detection, back-off, hot standby) between it and systemd. Revisit if T-CRASH shows supervisor restarts are common.
+- Test: ACCEPTANCE T-CRASH, systemd cases and the unit-file lint.
+
+## D-014: The confidence test carries the gate's margin; the gate thresholds stay
+
+- Date: 2026-11-28
+- Decider: franky, P0 review fixes; pending Caleb gate
+- Finding (Phase 0 review, F5): the first ACCEPTANCE draft allowed true error above 2 x `e95_m` on 0.1 % of graphic-frames. A visible graphic can sit at `e95_m` = 3 in (4 in while fading out), where 2 x `e95_m` is already the 6 in wrong-line limit, so that tail allowed roughly one wrong frame every 17 s for a graphic at the edge of the visible band.
+- Decision: keep the gate thresholds (show 2 in, fade 3 in, cut 4 in) and tighten T-CONFCAL to the margin they leave: true error above 1.5 x `e95_m` on at most 1e-5 of graphic-frames and never above 2 x `e95_m`, on the full 1 000 000-frame synthetic suite. The margin paragraph in SPEC §8.4 and ACCEPTANCE T-CONFCAL is the same text, and a unit test in `crates/core/src/gate.rs` ties the factors to the default thresholds.
+- Rejected: moving the fade threshold to 2 in so that 6 in is 3 x `e95_m`. Keeping the cut inside the same margin would push show and cut down too, costing availability in every wide shot whether or not the real error tails need it.
+- Consequence: `e95_m` must carry a safety factor over the propagated value (about 1.5 even for Gaussian errors, more for heavier tails; fitted by M3-05). That costs availability in wide shots too, but by an amount the data sets; it feeds Q12 at M3-06.

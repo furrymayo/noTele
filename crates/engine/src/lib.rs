@@ -1,9 +1,11 @@
 //! `notele-engine`: output clock, frame pipeline and supervision.
 //!
 //! SKELETON ONLY. This crate has no functionality yet and nothing in it is done.
-//! TODO(docs/SPEC.md): the output clock, latency budget and failure behaviour
-//! (brief §2.2, §2.3) are defined in `docs/SPEC.md` (card P0-D) before any code is
-//! written here.
+//! TODO(docs/SPEC.md §3, §5, §15): the video core (delay line, output clock,
+//! mixer, audio and ancillary passthrough) and the supervisor are specified in
+//! `docs/SPEC.md` §3 (processes), §5 (clock and budget) and §15 (failures);
+//! cards M4-02 and M4-05 implement them. This crate must never depend on
+//! `notele-vision`, `notele-matte` or `notele-render` (SPEC §16).
 
 #[cfg(test)]
 mod tests {

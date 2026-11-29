@@ -159,6 +159,18 @@ Ranking: D-009. Sources: docs/RESEARCH.md §3 and §4.
 
 Desk recommendation only: egui/eframe 0.37 on wgpu 30 (D-010). Not exercised.
 
+## Specification, plan and acceptance (card P0-D, brief §9.5)
+
+Written 2026-11-28 on branch `p0/docs` (stacked on `p0/spike`). All three are **proposals pending the Phase 0 gate**; nothing in them is implemented.
+
+- `docs/SPEC.md`: process architecture (GPU-free video core in its own process; analysis, render, control, supervisor separate), the one coordinate convention, fixed latency `L = 4` frames (limit 5) with a per-stage budget, confidence gate, scene and sport-as-data model, matte and I/O seams, IPC, control API outline, failure table, crate dependency rules, patent-awareness engineering notes, and a brief §2 traceability table.
+- Shared types compile as types and signatures only in `crates/core` (geometry, field, camera, time, tracking, gate, scene, video), `crates/io` (I/O traits) and `crates/matte` (matte trait, keyer palette). New skeleton crate `crates/ipc`. Unit tests check the spec's invariants (59.94 period, latency bounds, budget ordering and margin, gate thresholds under the 6 in limit, audio cadence); no maths or device logic exists yet.
+- `docs/PLAN.md`: Phase 1 M1 to M6 as a card graph on paper (no board cards), first-use finish line, dependency and licence gate, and the gate's open questions (Q1 to Q12).
+- `docs/ACCEPTANCE.md`: every brief §6 target as a test with metric, method, dataset, threshold, evidence class and gating milestone. Kept the brief's numbers; added T-CONFCAL, T-MATTE thresholds and a 1.25x real-time margin, each marked as added.
+- Not measured, still: every timing budget on the target (no Linux + NVIDIA run yet, blocked item 3).
+- Left in place on purpose: `spike/` and its CI job. ci.yml says to delete them once SPEC exists; SPEC is not approved yet, so deletion is the first Phase 1 card (M1-01).
+- Phase 0 review fixes (card P0-D2, 2026-11-28, same branch): video core in its own systemd unit per channel so a supervisor restart leaves output ticking (SPEC §3.3, D-013); shared-GPU time-slicing risk named and measured in M4-06 (SPEC §5.5); 96 x 72 layer tiles aligned to v210 (SPEC §11.3); T-WRONG full suite raised to 1 000 000 synthetic graphic-frames with its statistical bound; T-CONFCAL tails matched to the gate's margin (SPEC §8.4, D-014); Q9 marked answered.
+
 ## Blocked and what was tried
 
 1. **Root `AGENTS.md` not created by the bootstrap worker.** The agent runtime protects agent-instruction files: writing `AGENTS.md` needs an interactive approval, and this headless worker had none (the approval prompt timed out, which counts as "no"). Tried: (a) the normal file write, refused; (b) the same write by any other route is forbidden by that refusal, so it was not attempted. What was done instead: the full proposed content is in `docs/AGENTS.draft.md` on this PR. Needed: approval to move it to the root as `AGENTS.md`, done by an interactive session or by hand. **Resolved 2026-11-28:** Caleb approved; Rayleigh placed it as the root `AGENTS.md` from an interactive session and removed the draft.
@@ -173,3 +185,4 @@ Desk recommendation only: egui/eframe 0.37 on wgpu 30 (D-010). Not exercised.
 - `scripts/bootstrap.sh` additions for Arch/CachyOS, found by card P0-C2 on the bench box: `gst-plugins-good` (`qtdemux`/`qtmux` for GStreamer `.mov` I/O); a TensorRT runtime (`libnvinfer`, not in the main repos) for the TensorRT EP; rustup toolchain 1.100.1.
 - `scripts/bootstrap.sh` additions found by the spike: `libssl-dev` (ort's build-time download), `gstreamer1.0-libav` (ProRes in GStreamer), `gstreamer1.0-tools` (`gst-inspect-1.0`), FFmpeg CLI with `prores_ks` for test tooling.
 - D-012: GStreamer lost the last frame at EOS on 1.24.2 (Linux); reproduce and fix before trusting GStreamer file I/O.
+- P0-D: the gate questions are collected, each with a recommendation, in `docs/PLAN.md` "Open questions for Caleb".
