@@ -63,7 +63,13 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 ### T-CONFCAL: the confidence estimate is honest
 
 - Metric: on `SYN-P1` and `REAL-ANN`, the fraction of graphic-frames where the true field error is at or below the published `e95_m` (SPEC §8.2).
-- Threshold: >= **95 %** on every sub-suite, and no sub-suite where true error exceeds `2 x e95_m` on more than 0.1 % of graphic-frames. Added by this document: the gate relies on `e95_m`, so it must be shown to be calibrated.
+- Threshold, calibration: >= **95 %** on every sub-suite. Added by this document: the gate relies on `e95_m`, so it must be shown to be calibrated.
+- Threshold, tails (tightened by review finding F5 to match the gate's margin, SPEC §8.4):
+  - full synthetic suite (the T-WRONG full suite, at least 1 000 000 graphic-frames): true error above `1.5 x e95_m` on at most **1e-5** of graphic-frames, and above `2 x e95_m` on **none**;
+  - `REAL-ANN` (too few frames for a 1e-5 rate): above `2 x e95_m` on none; the count above `1.5 x e95_m` reported;
+  - CI (reduced set): above `2 x e95_m` on none; the count above `1.5 x e95_m` reported. The pass line for the 1e-5 tail is the full suite.
+- **Margin to the 6 in limit.** A visible graphic has `e95_m` at or below 3 in (`fade_e95_m`) on steady frames, and at most 4 in (`cut_e95_m`) on its fade-out frames. The 6 in limit is therefore at least 2 x `e95_m` on steady frames and at least 1.5 x `e95_m` on fade-out frames. T-CONFCAL bounds exactly those two tails: on the full synthetic suite (at least 1 000 000 graphic-frames), true error above 1.5 x `e95_m` on at most 1e-5 of graphic-frames, and never above 2 x `e95_m`.
+- Also reported: the actual coverage (fraction at or below `e95_m`) per sub-suite and the safety factor in use (SPEC §8.2). Meeting the tails needs a deliberately conservative `e95_m`, so coverage well above 95 % is expected; the cost shows as availability in T-WRONG.
 - Evidence: CI (reduced) and developer. Built by M3-05. Gates M3.
 
 ### T-FADE: gate behaviour
@@ -185,7 +191,7 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 
 ## 8. Where the brief's targets meet the wrong-line rule
 
-This is arithmetic, not a measurement. Pixel targets do not bound field error by themselves, because one pixel covers more of the field in a wide shot. A stripe across the field seen in a wide shot that spans 80 yd of the field in 1920 px has about 24 px per yard, so 6 in is about 4 px and the gate's 3 in fade threshold about 2 px. A pose that meets the real-footage target of 2.5 px RMS can therefore put the line on the fade threshold in very wide shots. The design answer is rule 1: those frames fade (missing is fine, wrong is not), and T-WRONG and T-CONFCAL prove the fade happens. The cost is availability in very wide shots. T-WRONG reports availability per shot width so the trade-off is visible, and docs/PLAN.md asks Caleb whether that is acceptable for the first live use.
+This is arithmetic, not a measurement. Pixel targets do not bound field error by themselves, because one pixel covers more of the field in a wide shot. A stripe across the field seen in a wide shot that spans 80 yd of the field in 1920 px has about 24 px per yard, so 6 in is about 4 px and the gate's 3 in fade threshold about 2 px. A pose that meets the real-footage target of 2.5 px RMS can therefore put the line on the fade threshold in very wide shots. The design answer is rule 1: those frames fade (missing is fine, wrong is not), and T-WRONG and T-CONFCAL prove the fade happens. The T-CONFCAL tails (SPEC §8.2, §8.4) make `e95_m` deliberately conservative, by a safety factor of about 1.5 even for Gaussian errors; the 3 in fade threshold then corresponds to about 2 in of tight 95th-percentile error, about 1.3 px in the 80 yd shot above, so the availability cost in wide shots is larger than the raw pixel numbers suggest. The cost is availability in very wide shots. T-WRONG reports availability per shot width so the trade-off is visible, and docs/PLAN.md asks Caleb whether that is acceptable for the first live use.
 
 ## 9. Index: test -> milestone
 

@@ -13,6 +13,20 @@ use crate::time::FrameId;
 /// keep a safety margin under it.
 pub const WRONG_LINE_LIMIT_M: f64 = 0.1524;
 
+/// The gate's margin on steady frames (SPEC §8.4, ACCEPTANCE T-CONFCAL): the
+/// wrong-line limit is at least this many times `fade_e95_m`, and true error
+/// above this many times `e95_m` must never occur on the full synthetic suite.
+pub const CONFCAL_STEADY_TAIL_FACTOR: f64 = 2.0;
+
+/// The gate's margin on fade-out frames (SPEC §8.4, ACCEPTANCE T-CONFCAL): the
+/// wrong-line limit is at least this many times `cut_e95_m`, and true error
+/// above this many times `e95_m` may occur on at most
+/// [`CONFCAL_FADE_TAIL_MAX_FRACTION`] of graphic-frames.
+pub const CONFCAL_FADE_TAIL_FACTOR: f64 = 1.5;
+
+/// See [`CONFCAL_FADE_TAIL_FACTOR`].
+pub const CONFCAL_FADE_TAIL_MAX_FRACTION: f64 = 1e-5;
+
 /// The confidence of one field-anchored graphic on one frame (SPEC §8.2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GraphicConfidence {
@@ -128,6 +142,19 @@ mod tests {
         assert!(t.unverified_e95_m <= t.show_e95_m);
         // A fade-out must finish quickly: at most 3 frames (SPEC §8.4).
         assert!(t.fade_out_frames <= 3);
+    }
+
+    #[test]
+    fn default_thresholds_keep_the_confcal_margin_to_the_wrong_line_limit() {
+        // SPEC §8.4 "Margin to the 6 in limit": the limit is at least 2 x the
+        // fade threshold (steady frames) and 1.5 x the cut threshold
+        // (fade-out frames). If this fails, a threshold moved: change SPEC
+        // §8.4 and ACCEPTANCE T-CONFCAL in the same pull request.
+        let t = GateThresholds::DEFAULT;
+        let eps = 1e-12;
+        assert!(CONFCAL_STEADY_TAIL_FACTOR * t.fade_e95_m <= WRONG_LINE_LIMIT_M + eps);
+        assert!(CONFCAL_FADE_TAIL_FACTOR * t.cut_e95_m <= WRONG_LINE_LIMIT_M + eps);
+        assert!(CONFCAL_STEADY_TAIL_FACTOR * t.unverified_e95_m <= WRONG_LINE_LIMIT_M + eps);
     }
 
     #[test]

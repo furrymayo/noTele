@@ -174,8 +174,8 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M1-02, M3-02. Lane: eng. Caleb: —
 
 **M3-05 Confidence, verifier and gate**
-- Outcome: `e95_m` propagation, the verifier, the gate state machine (SPEC §8), in render.
-- Accept: T-FADE, T-CONFCAL, T-WRONG (synthetic, fault injection).
+- Outcome: `e95_m` propagation with its safety factor fitted on the tuning set (SPEC §8.2), the verifier, the gate state machine (SPEC §8), in render.
+- Accept: T-FADE, T-CONFCAL (coverage and both tails, SPEC §8.4 margin), T-WRONG (synthetic, fault injection).
 - Prove: `cargo test -p notele-render gate::`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-P1 --inject all`.
 - Crates / SPEC: render, core / §8.
 - After: M3-03, M3-04, M2-05. Lane: eng. Caleb: —
@@ -371,4 +371,4 @@ Recommendation: egui/eframe on wgpu (D-010): same GPU stack as the engine, MIT O
 SPEC §5.2 fixes `L = 4` frames (about 67 ms) by default, inside the brief's limit of 5, with one frame of measured margin kept in reserve; `L = 5` only if the SDI device needs two frames of lead. Recommendation: approve 4 as the default target, final value from the M4-07 measurement.
 
 **Q12. Availability in very wide shots.**
-The brief's pixel accuracy targets do not by themselves keep the line within 6 in on very wide shots (docs/ACCEPTANCE.md §8): at the real-footage target of 2.5 px RMS, the gate will fade the line on the widest shots rather than risk a wrong one. Recommendation: accept that (rule 1 wins), and decide at M3-06 with measured availability per shot width whether to invest in more accuracy for wide shots.
+The brief's pixel accuracy targets do not by themselves keep the line within 6 in on very wide shots (docs/ACCEPTANCE.md §8): at the real-footage target of 2.5 px RMS, the gate will fade the line on the widest shots rather than risk a wrong one. The conservative `e95_m` that T-CONFCAL now requires (SPEC §8.2, about 1.5 times the propagated value) widens that loss. Recommendation: accept that (rule 1 wins), and decide at M3-06 with measured availability per shot width, using the shot widths actually in Caleb's footage, whether to invest in more accuracy for wide shots.
