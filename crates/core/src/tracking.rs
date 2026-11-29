@@ -54,6 +54,9 @@ pub struct SolveQuality {
 pub struct IdentityCues {
     /// Continuity with the previous locked frame from the known tripod.
     pub continuity: bool,
+    /// From the known camera position, the best labelling fits the field
+    /// model better than the next-best labelling by the required margin.
+    pub geometry: bool,
     /// The operator seeded the identity since the last loss.
     pub operator_seed: bool,
     /// A glyph classifier agrees with the pose hypothesis.
