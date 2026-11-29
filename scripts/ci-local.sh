@@ -4,11 +4,17 @@
 # the same gate as a green CI run (on Linux, with the software rasterizer).
 #
 # Steps, in order:
-#   1. repository hygiene         (scripts/check-hygiene.sh)
+#   1. repository hygiene         (scripts/check-hygiene.sh; T-HYGIENE)
 #   2. GPU: select Mesa lavapipe  (software Vulkan, CPU only), never a real GPU
 #   3. cargo fmt --all --check
 #   4. cargo clippy --workspace --all-targets --locked -- -D warnings
 #   5. cargo test --workspace --locked
+#   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
+#      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
+#      (T-ONE-ENGINE static), lint-licences (T-LICENCE), the T-HYGIENE report
+#   7. report verify: every registered in-CI test wrote a valid, non-failing
+#      report for this run (T-REPORT); on GitHub Actions also --strict, so a
+#      `not-run` report fails too.
 #
 # Usage: scripts/ci-local.sh [--require-swrast]
 #   --require-swrast  fail if the lavapipe Vulkan driver is not installed
@@ -16,6 +22,12 @@
 #
 # Build cache: CARGO_TARGET_DIR defaults to one shared directory outside the
 # repo (AGENTS.md, "Build cache"). Override it by exporting CARGO_TARGET_DIR.
+# Reports: NOTELE_REPORTS, else $NOTELE_DATA/reports, else
+# $CARGO_TARGET_DIR/notele-reports (outside the repo). One run id, NOTELE_RUN
+# (default <UTC>-<commit>), covers every report of the run. Evidence class:
+# NOTELE_EVIDENCE, else ci on GitHub Actions and developer elsewhere. The
+# process checks need CI evidence, so a developer run reports them `not-run`
+# with their values recorded, and still fails on any failing value.
 # Needs: git, a rustup-managed cargo on PATH (rust-toolchain.toml pins the
 # toolchain), and on Linux the packages from scripts/bootstrap.sh --list.
 set -euo pipefail
@@ -24,7 +36,7 @@ require_swrast=0
 for a in "$@"; do
   case "$a" in
     --require-swrast) require_swrast=1 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "ci-local: unknown argument: $a" >&2; exit 64 ;;
   esac
 done
@@ -34,16 +46,33 @@ cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
 
+if [ -z "${NOTELE_REPORTS:-}" ]; then
+  if [ -n "${NOTELE_DATA:-}" ]; then
+    NOTELE_REPORTS="$NOTELE_DATA/reports"
+  else
+    NOTELE_REPORTS="$CARGO_TARGET_DIR/notele-reports"
+  fi
+fi
+: "${NOTELE_RUN:=$(date -u +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=12 HEAD)}"
+export NOTELE_REPORTS NOTELE_RUN
+
 step() { printf '\n==> %s\n' "$*"; }
 
 step "host"
 echo "os: $(uname -srm)"
 echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+echo "NOTELE_RUN=$NOTELE_RUN"
 
-step "1/5 repository hygiene"
-bash scripts/check-hygiene.sh
+step "1/7 repository hygiene"
+hygiene_rc=0
+bash scripts/check-hygiene.sh || hygiene_rc=$?
+if [ "$hygiene_rc" -ne 0 ]; then
+  # Stop here: nothing is worth building on a tree that breaks AGENTS.md rule 9.
+  echo "ci-local: FAIL (hygiene, exit $hygiene_rc)" >&2
+  exit 1
+fi
 
-step "2/5 software rasterizer (Mesa lavapipe)"
+step "2/7 software rasterizer (Mesa lavapipe)"
 if [ "$(uname -s)" = "Linux" ]; then
   icd=""
   for d in /usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d; do
@@ -74,13 +103,38 @@ step "toolchain (pinned by rust-toolchain.toml)"
 rustc --version
 cargo --version
 
-step "3/5 cargo fmt --all --check"
+step "3/7 cargo fmt --all --check"
 cargo fmt --all --check
 
-step "4/5 cargo clippy --workspace --all-targets --locked -- -D warnings"
+step "4/7 cargo clippy --workspace --all-targets --locked -- -D warnings"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-step "5/5 cargo test --workspace --locked"
+step "5/7 cargo test --workspace --locked"
 cargo test --workspace --locked
 
+step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
+cargo build -q -p notele-tools --locked
+tools() { cargo run -q -p notele-tools --locked -- "$@"; }
+gates_rc=0
+for g in lint-crates lint-types lint-sport lint-licences; do
+  echo "--- $g"
+  tools "$g" || gates_rc=1
+done
+echo "--- T-HYGIENE"
+tools report emit --test T-HYGIENE \
+  --metric "exit_status=$hygiene_rc" --threshold "exit_status==0" \
+  --metric "tracked_files=$(git ls-files | wc -l | tr -d ' ')" --unit tracked_files=count \
+  --dataset "tracked-files=git-tree:$(git rev-parse 'HEAD^{tree}')" || gates_rc=1
+
+step "7/7 report verify (T-REPORT)"
+verify_args=(--run "$NOTELE_RUN" --reports "$NOTELE_REPORTS")
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  verify_args+=(--strict)
+fi
+tools report verify "${verify_args[@]}" || gates_rc=1
+
+if [ "$gates_rc" -ne 0 ]; then
+  echo "ci-local: FAIL (workspace gates or reports; see above)" >&2
+  exit 1
+fi
 printf '\nci-local: PASS\n'
