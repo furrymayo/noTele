@@ -3,6 +3,7 @@
 //! Implemented (card M1-01): the workspace lints (`lint-crates`,
 //! `lint-types`, `lint-sport`, `lint-licences`) and the JSON test-report
 //! harness (`report emit`, `report verify`), docs/SPEC.md §16, §17.3, docs/ACCEPTANCE.md §1.
+//! Card M1-02: `conv`, the T-CONV maths checks.
 //! Not implemented yet: the synthetic generator, annotator and evaluation
 //! tools (docs/PLAN.md M1-03 onward); asking for them exits with status 2.
 //!
@@ -10,6 +11,7 @@
 //! clean values), 1 = the check found violations or a report failed,
 //! 2 = usage or internal error (nothing was judged).
 
+mod conv;
 mod lint;
 mod report;
 mod rustsrc;
@@ -33,6 +35,11 @@ workspace gates (docs/SPEC.md §16, docs/ACCEPTANCE.md):
   lint-sport       no sport-specific identifiers in engine crates (T-ONE-ENGINE static part)
   lint-licences    Cargo.lock, models and fixtures against THIRD_PARTY.md (T-LICENCE)
                    --print-rows   print THIRD_PARTY.md rows for unlisted crates
+
+maths checks (docs/SPEC.md §4.6, §4.7):
+  conv [--seed <n>] [--poses <n>]
+                   projection, lens inverse and surface round trips over random
+                   camera poses (T-CONV maths part; default seed 1, 20000 poses)
 
 test reports (docs/ACCEPTANCE.md §1):
   report emit --test <id> --metric <name>=<value> [--threshold '<name><=<value>'] ...
@@ -65,6 +72,7 @@ fn run(args: &[String]) -> u8 {
         "lint-types" => lint::types::main(rest),
         "lint-sport" => lint::sport::main(rest),
         "lint-licences" => lint::licences::main(rest),
+        "conv" => conv::main(rest),
         "report" => report::cli::main(rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");

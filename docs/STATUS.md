@@ -194,6 +194,26 @@ Reports are JSON (`notele-report/1`), one per test per run, outside the repo (`$
 
 Measured on the worker host (developer evidence, 2026-11-29, `bash scripts/ci-local.sh`): 10 workspace crates, 11 third-party packages in `Cargo.lock` (the first: `serde_json` for `notele-tools`), 0 forbidden edges, 0 core public third-party types, 0 foreign geometry types, 0 sport terms, 0 licence findings, 5 reports, verify 0 problems, `ci-local: PASS`. CI result: see the PR.
 
+## Projection, surface and lens maths (card M1-02)
+
+`notele-core` now implements SPEC §4: the one `Projection` (on `CameraModel`: field -> camera -> Brown-Conrady `k1`/`k2` -> pixels, and pixel -> ray through a safeguarded Newton inverse), mount attitude composition, lens-profile interpolation in `ln(focal)` with its checks, and `Surface` for flat, crown and survey grid, bare and clamped to the venue extent, with ray intersection (closed form for flat and crown, a slope-bounded march that cannot step over the first crossing for the rest). No new dependency: `notele-core` still has none.
+
+The T-CONV maths checks live in `crates/core/src/conformance.rs` and run three ways: `cargo test -p notele-core` (2 000 random poses), `cargo test -p notele-core --release -- --ignored proptest_projection` (1 000 000 poses; seed from `NOTELE_PROPTEST_SEED`, default 1) and `notele-tools conv` (20 000 poses), which writes the `T-CONV.maths` report in `scripts/ci-local.sh`. The GPU-agreement part of T-CONV is M1-06's.
+
+SPEC §4.6 change in this card: `max_valid_radius` is now capped at the conditioned radius (radial magnification `d(r s(r))/dr >= 0.1`), not at the turnover itself, where the inverse cannot reach 1e-12. The property test found this: it failed to invert 14 of 15 986 radii drawn up to the turnover.
+
+Measured on the worker host (developer evidence, 2026-11-29), all limits from SPEC §4.7:
+
+| Check | Limit | `conv` (20 000 poses) | `proptest_projection` (1 000 000 poses) |
+|---|---|---|---|
+| surface -> pixel -> ray -> surface, max | 1e-6 m | 1.2e-8 m (RMS 1.2e-10) | 1.5e-8 m (RMS 1.2e-10) |
+| pixel -> surface -> pixel, max | — | 1.7e-8 px (RMS 6.7e-10) | 2.2e-8 px (RMS 6.6e-10) |
+| optical axis -> principal point, max | 1e-9 px | 2.8e-11 px | 3.9e-11 px |
+| level camera orientation failures | 0 | 0 | 0 |
+| distortion inverse failures / max error | 0 / 1e-12 | 0 / 8.9e-15 | 0 / 1.2e-14 |
+
+The largest round-trip errors are on the venue-clamped crown and grid, which use the generic march: it stops within 1e-11 m of the surface vertically, and a grazing ray turns that into a larger error along the surface. Flat and bare crown (closed form) stay at or below 3e-10 m over the 1 000 000-pose run.
+
 ## Open items for the Phase 0 gate (from this card)
 
 **Gate approved (Caleb, 2026-11-28; docs/DECISIONS.md D-015).** The bootstrap items below are resolved by D-015 (card M1-01): `scripts/bootstrap.sh` is out of draft and its tier 2 holds the spike's additions. The TensorRT runtime stays a hand-installed vendor runtime (tier 3), and the toolchain comes from rustup, not a package. The bench-box and D-012 items are still open.

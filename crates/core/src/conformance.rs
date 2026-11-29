@@ -405,41 +405,63 @@ pub fn measure(settings: ConvSettings) -> ConvMeasurement {
     m
 }
 
+/// One judged T-CONV check: holds when `value <= limit`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConvCheck {
+    pub name: &'static str,
+    pub value: f64,
+    pub unit: &'static str,
+    pub limit: f64,
+}
+
+impl ConvCheck {
+    pub fn holds(&self) -> bool {
+        self.value <= self.limit
+    }
+}
+
 impl ConvMeasurement {
-    /// Every judged check, as `(name, value, holds)`. The thresholds are the
-    /// SPEC values; this is what the core tests assert and what the report
-    /// judges.
-    pub fn judged(&self) -> Vec<(&'static str, f64, bool)> {
+    /// Every judged check. The limits are the docs/ACCEPTANCE.md T-CONV
+    /// values (SPEC §4.7); this is what the core tests assert and what the
+    /// `notele-tools conv` report judges.
+    pub fn judged(&self) -> Vec<ConvCheck> {
+        let c = |name, value, unit, limit| ConvCheck {
+            name,
+            value,
+            unit,
+            limit,
+        };
         vec![
-            (
-                "roundtrip_max_m",
+            c(
+                "roundtrip_max",
                 self.roundtrip_m.max,
-                self.roundtrip_m.max <= ROUNDTRIP_LIMIT_M,
+                "m",
+                ROUNDTRIP_LIMIT_M,
             ),
-            (
+            c(
                 "roundtrip_failures",
                 self.roundtrip_failures as f64,
-                self.roundtrip_failures == 0,
+                "count",
+                0.0,
             ),
-            (
-                "axis_max_px",
-                self.axis_px.max,
-                self.axis_px.max <= AXIS_LIMIT_PX,
-            ),
-            (
+            c("axis_max", self.axis_px.max, "px", AXIS_LIMIT_PX),
+            c(
                 "orientation_failures",
                 self.orientation_failures as f64,
-                self.orientation_failures == 0,
+                "count",
+                0.0,
             ),
-            (
+            c(
                 "undistort_failures",
                 self.undistort_failures as f64,
-                self.undistort_failures == 0,
+                "count",
+                0.0,
             ),
-            (
+            c(
                 "undistort_error_max",
                 self.undistort_r.max,
-                self.undistort_r.max <= UNDISTORT_TOLERANCE,
+                "normalised",
+                UNDISTORT_TOLERANCE,
             ),
         ]
     }
@@ -447,7 +469,7 @@ impl ConvMeasurement {
     /// Whether every judged check holds and enough samples were taken to
     /// mean something (at least one per check).
     pub fn all_hold(&self) -> bool {
-        self.judged().iter().all(|(_, _, ok)| *ok)
+        self.judged().iter().all(ConvCheck::holds)
             && self.roundtrip_m.count > 0
             && self.axis_px.count > 0
             && self.orientation_checks > 0
@@ -479,8 +501,15 @@ mod tests {
 
     fn assert_holds(m: &ConvMeasurement) {
         print(m);
-        for (name, value, ok) in m.judged() {
-            assert!(ok, "{name} = {value:e} fails");
+        for c in m.judged() {
+            assert!(
+                c.holds(),
+                "{} = {:e} {} fails (limit {:e})",
+                c.name,
+                c.value,
+                c.unit,
+                c.limit
+            );
         }
         assert!(m.all_hold());
         // Every surface kind was exercised with real round trips.
