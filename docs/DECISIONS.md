@@ -111,3 +111,36 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 - Decision: keep the gate thresholds (show 2 in, fade 3 in, cut 4 in) and tighten T-CONFCAL to the margin they leave: true error above 1.5 x `e95_m` on at most 1e-5 of graphic-frames and never above 2 x `e95_m`, on the full 1 000 000-frame synthetic suite. The margin paragraph in SPEC §8.4 and ACCEPTANCE T-CONFCAL is the same text, and a unit test in `crates/core/src/gate.rs` ties the factors to the default thresholds.
 - Rejected: moving the fade threshold to 2 in so that 6 in is 3 x `e95_m`. Keeping the cut inside the same margin would push show and cut down too, costing availability in every wide shot whether or not the real error tails need it.
 - Consequence: `e95_m` must carry a safety factor over the propagated value (about 1.5 even for Gaussian errors, more for heavier tails; fitted by M3-05). That costs availability in wide shots too, but by an amount the data sets; it feeds Q12 at M3-06.
+
+## D-015: Phase 0 gate approved
+
+- Date: 2026-11-28
+- Decider: Caleb (recorded by franky, card M1-01)
+- Decision: the Phase 0 gate is approved with every recommendation in docs/PLAN.md "Open questions for Caleb" accepted as written for Q7, Q8, Q10, Q11 and Q12 (Q9 was already answered: public, D-001). In detail:
+  - **Q7, stack:** D-007 to D-012 are accepted as written, including both departures from the brief: (a) **no production CPU inference**: inference runs in its own process off the output path, and a CPU-only machine runs analysis below frame rate and relies on prediction and the gate; the CPU path exists for development and CI only; (b) **ONNX Runtime binaries pinned by hash** (from pyke's CDN while Microsoft's repository is unavailable), vendored or built from a pinned mirror before anything ships (D-008). D-007 to D-012 lose their "pending Caleb gate" status.
+  - **Q8, bootstrap:** `scripts/bootstrap.sh` tier 1 and the spike's tier-2 additions are approved: GStreamer core, base, good and bad plugins with development files, `gst-libav`, the GStreamer command-line tools, OpenSSL headers, and the FFmpeg command-line tool (test tooling, `prores_ks`). Vendor runtimes (NVIDIA driver, CUDA/TensorRT, Blackmagic Desktop Video, NDI) stay installed by hand until the machine is chosen. The script leaves draft status in the same commit as this entry: `--apply` installs tier 1, `--apply --tier2` adds tier 2; CI installs tier 1 only. Agents still never run it with sudo. The draft's FFmpeg link libraries (`libav*-dev`) are dropped from tier 2: D-009 keeps FFmpeg as a child process, never linked, so nothing needs them; linking FFmpeg would be a new entry.
+  - **Q10, UI toolkit:** egui/eframe on wgpu, as recommended in D-010; D-010 becomes a decision, not a recommendation. Touch-first layout remains a design question for M5-00 (Usopp).
+  - **Q11, latency:** `L = 4` frames is the default target (SPEC §5.2), final value from the M4-07 measurement.
+  - **Q12, wide shots:** accepted: on the widest shots the gate fades the line rather than risk a wrong one (rule 1 wins); whether to invest in more wide-shot accuracy is decided at M3-06 from measured availability per shot width.
+- Still pending from Caleb: the information asked for in Q1 to Q6 (machines, footage, camera positions and lenses, field details, output mode, first-use cameras and date). None of it is needed for M1. D-017 answers part of Q1 and Q5.
+- Not named in the approval: D-013 and D-014 (review fixes F1 and F5, merged in PR #3 with SPEC and ACCEPTANCE). They stand as written in the merged documents; their "pending Caleb gate" marks are left for Caleb to confirm or overturn with a later entry.
+- Consequence: Phase 1 cards M1-01 to M1-03 and M5-00 are on the board (docs/PLAN.md). Card M1-01 removes the throwaway `spike/` workspace and its CI job; its code stays at tag `p0`.
+
+## D-016: Merge authority within noTele
+
+- Date: 2026-11-29
+- Decider: Caleb (relayed by Rayleigh; recorded by franky, card M1-01)
+- Decision: within noTele, the reviewer (Rayleigh) merges a pull request when its review is a PASS and CI is green. Caleb approves milestone tags (`v0.x.0`).
+- Supersedes: the AGENTS.md "Merging" line ("Merging is Caleb's call at each gate"). Card M1-01's session could not write AGENTS.md, so the line is updated separately (Rayleigh); until then this entry governs.
+- Consequence: an implementer never merges its own PR; a review card runs the PR's Prove commands itself before a PASS.
+
+## D-017: Live input: NDI first, SDI on a DeckLink Duo 2 later
+
+- Date: 2026-11-29
+- Decider: Caleb (relayed by Rayleigh; recorded by franky, card M1-01). Answers part of Q1 (SDI card) and agrees with Q5's recommendation.
+- Decision: long term, cameras arrive over SDI on a **Blackmagic DeckLink Duo 2**. Short term, the initial build takes an **NDI** source as its live input.
+- Consequences:
+  - (a) **I/O priority** is file -> NDI -> SDI -> ST 2110 (D-009 and SPEC §12.2 ordered it file -> SDI -> NDI). This entry does not restructure the docs/PLAN.md milestones: a separate docs card reorders M4 (today M4-07/M4-08 are SDI and M4-09 is NDI).
+  - (b) **Output on the Duo 2 is composited.** The DeckLink Duo 2 does not key at 10-bit: per docs/RESEARCH.md (Blackmagic SDK row), 10-bit YUVA keying is only on 8K Pro G2-class cards, and the Duo 2 keys at 8-bit only. 10-bit fill and key is therefore off the table on that card; composited output is the path, as Q5 recommends for the first use. Fill and key stays designed and tested in M4 so it can be enabled on a card that supports it.
+  - (c) **8-bit NDI sources.** NDI's common formats are 8-bit (UYVY, and SpeedHQ, its compressed transport, decoded to 8-bit). The pipeline stays 10-bit Y'CbCr 4:2:2 inside (D-011, SPEC §6): an 8-bit NDI source is accepted by widening each code to 10 bits at the input, never by changing the internal format or adding an 8-bit path. Every result measured with an NDI input is labelled as such in docs/STATUS.md (input: NDI, 8-bit source), so it is never read as evidence about a 10-bit SDI input.
+- Not changed: NDI is still loaded at run time and never committed (D-009); `ndi-sdk-sys` stays rejected (GPL-3.0).

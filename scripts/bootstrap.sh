@@ -1,31 +1,35 @@
 #!/usr/bin/env bash
 # scripts/bootstrap.sh: system dependencies for noTele on Linux.
 #
-# STATUS: DRAFT, for Caleb to agree at the Phase 0 gate (brief §8: one
-# bootstrap script, agreed once, no ad hoc installs). Until then --apply
-# refuses to run. Agents never run this with sudo.
+# STATUS: AGREED at the Phase 0 gate (Caleb, 2026-11-28; docs/DECISIONS.md
+# D-015): tier 1 and the approved tier 2 below (brief §8: one bootstrap
+# script, agreed once, no ad hoc installs). Changing a package list is a
+# DECISIONS entry. Agents never run --apply or anything else with sudo; the
+# human on the host does.
 #
 # Usage:
 #   scripts/bootstrap.sh            same as --list
 #   scripts/bootstrap.sh --list     every dependency, per tier, with why and licence
 #   scripts/bootstrap.sh --check    probe this host (read-only, no sudo)
-#   scripts/bootstrap.sh --print [fedora|arch|ubuntu]
+#   scripts/bootstrap.sh --print [fedora|arch|ubuntu] [--tier2]
 #                                   print the install commands for a distro
-#                                   (default: detected from /etc/os-release)
-#   scripts/bootstrap.sh --apply    install tier 1 (refused while DRAFT)
+#                                   (default: detected from /etc/os-release);
+#                                   tier 2 is a comment unless --tier2
+#   scripts/bootstrap.sh --apply [--tier2]
+#                                   install tier 1 (and tier 2), via sudo
 #
 # Tiers:
-#   1  needed now: build, CI gate, software rasterizer.
-#   2  candidates for the media path: installed only after the Phase 0 spike
-#      (card P0-C) and the gate pick them. Licences flagged where they matter.
+#   1  build, CI gate, software rasterizer. CI installs this tier only.
+#   2  the media path and test tooling, as approved at the gate (D-015):
+#      GStreamer, its libav and tools, OpenSSL headers, the FFmpeg CLI.
+#      Licences flagged where they matter.
 #   3  vendor runtimes: proprietary, installed by hand by Caleb from the
 #      vendor, never by this script and never committed. --check only.
 #
-# Package names are per distro release current on 2026-11-28; re-verify each
-# name on the target release before the gate approves --apply.
+# Package names are per distro release current on 2026-11-28. A name that a
+# release does not have makes the package manager fail; it never installs
+# something else. Run --check afterwards.
 set -euo pipefail
-
-DRAFT=1   # set to 0 only by the commit that records Caleb's approval in docs/DECISIONS.md
 
 detect() {
   local id="" like=""
@@ -53,18 +57,20 @@ tier1() {
   esac
 }
 
-# --- Tier 2 (candidates, pending P0-C spike + gate) --------------------------
+# --- Tier 2 (approved at the Phase 0 gate, D-015) ----------------------------
+# FFmpeg is the command-line tool only (tests and offline tools run it as a
+# child process, D-009); its link libraries (libav*-dev) are not installed.
 tier2() {
   case "$1" in
-    fedora) echo "gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free ffmpeg-free-devel" ;;
-    arch)   echo "gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad ffmpeg" ;;
-    ubuntu) echo "libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad libavcodec-dev libavformat-dev libavutil-dev libswscale-dev" ;;
+    fedora) echo "gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav openssl-devel ffmpeg-free" ;;
+    arch)   echo "gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav openssl ffmpeg" ;;
+    ubuntu) echo "libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools libssl-dev ffmpeg" ;;
   esac
 }
 
 list() {
   cat <<'EOF'
-noTele system dependencies (DRAFT, pending Phase 0 gate)
+noTele system dependencies (agreed at the Phase 0 gate, docs/DECISIONS.md D-015)
 
 TIER 1: needed now (build + CI gate)
   dependency                 why                                                   licence
@@ -77,14 +83,19 @@ TIER 1: needed now (build + CI gate)
   Mesa lavapipe              software Vulkan for CI on CPU (brief §6)               MIT
                              (Fedora/Ubuntu: in mesa-vulkan-drivers; Arch: vulkan-swrast)
 
-TIER 2: candidates for the media path. NOT installed until P0-C + gate decide.
-  GStreamer core + base      file/SDI/NDI pipelines via gstreamer-rs (candidate)    LGPL-2.1+
+TIER 2: media path and test tooling (approved, D-015). Not installed by CI.
+  GStreamer core + base      file/SDI/NDI pipelines via gstreamer-rs (D-009)       LGPL-2.1+
   gst-plugins-good/bad       demux/parse; decklinkvideosrc/sink live in -bad        LGPL-2.1+ (per plugin; check each)
-  FFmpeg libs (libav*)       file decode/encode via ffmpeg bindings (candidate)     LGPL-2.1+ or GPL, BUILD-DEPENDENT
+  gst-libav                  ProRes and other decoders inside GStreamer             LGPL-2.1+ (wraps the distro FFmpeg libs)
+  gstreamer tools            gst-launch-1.0 / gst-inspect-1.0 diagnostics           LGPL-2.1+ (tools, not linked)
+                             (Fedora: in gstreamer1; Arch: in gstreamer)
+  OpenSSL headers            TLS for build-time downloads of -sys crates           Apache-2.0
+  FFmpeg CLI (ffmpeg)        test and offline tools, prores_ks encoder; run as a    LGPL-2.1+ or GPL, BUILD-DEPENDENT
+                             child process, NEVER linked (D-009)
       FLAG: distro FFmpeg builds are often configured --enable-gpl
-      --enable-version3 (both current worker hosts' builds are). Linking those
-      makes the binary GPLv3-encumbered. Fedora's ffmpeg-free is the LGPL-leaning
-      build. Caleb decides at the gate; no GPL build is adopted before that.
+      --enable-version3. That does not matter for a child process; it would
+      if linked, which is why the link libraries (libav*-dev) are not in
+      this tier. Fedora's ffmpeg-free may lack prores_ks: --check reports it.
 
 TIER 3: vendor runtimes. Proprietary. Installed by hand from the vendor. Never
         committed, never installed by this script. --check reports them.
@@ -125,11 +136,15 @@ check() {
     for f in "$d"/lvp_icd*.json; do [ -e "$f" ] && lvp=$f; done
   done
   printf '  %-26s %s\n' "lavapipe ICD" "${lvp:-MISSING}"
-  echo "tier 2 (candidates):"
+  echo "tier 2 (approved, D-015):"
   probe gstreamer-1.0 pkg-config --modversion gstreamer-1.0
   probe gstreamer-video-1.0 pkg-config --modversion gstreamer-video-1.0
+  probe gst-inspect-1.0 gst-inspect-1.0 --version
+  probe "gst libav (avdec_prores)" sh -c 'gst-inspect-1.0 avdec_prores >/dev/null && echo present'
   probe "gst decklink elements" sh -c 'gst-inspect-1.0 decklinkvideosrc >/dev/null && echo present'
-  probe libavcodec pkg-config --modversion libavcodec
+  probe openssl pkg-config --modversion openssl
+  probe ffmpeg sh -c 'ffmpeg -hide_banner -version | head -1'
+  probe "ffmpeg prores_ks" sh -c 'ffmpeg -hide_banner -encoders 2>/dev/null | grep -q prores_ks && echo present'
   if have ffmpeg; then
     local cfg; cfg=$(ffmpeg -hide_banner -version 2>/dev/null | grep -oE 'enable-(gpl|nonfree|version3)' | sort -u | tr '\n' ' ')
     printf '  %-26s %s\n' "ffmpeg licence flags" "${cfg:-none (LGPL build)}"
@@ -140,15 +155,16 @@ check() {
   probe "NDI runtime" sh -c 'ls /usr/lib/libndi.so* /usr/lib64/libndi.so* /usr/local/lib/libndi.so* 2>/dev/null'
 }
 
-print_cmds() {
-  local distro=${1:-$(detect)}
+print_cmds() { # distro, with_tier2 (0|1)
+  local distro=${1:-$(detect)} t2=${2:-0} c=""
+  [ "$t2" -eq 1 ] || c="# tier 2 (approved, D-015; add --tier2 to include): "
   case "$distro" in
     fedora) echo "sudo dnf install -y $(tier1 fedora)"
-            echo "# tier 2, only after the gate: sudo dnf install -y $(tier2 fedora)" ;;
+            echo "${c}sudo dnf install -y $(tier2 fedora)" ;;
     arch)   echo "sudo pacman -S --needed $(tier1 arch)"
-            echo "# tier 2, only after the gate: sudo pacman -S --needed $(tier2 arch)" ;;
+            echo "${c}sudo pacman -S --needed $(tier2 arch)" ;;
     ubuntu) echo "sudo apt-get update && sudo apt-get install -y $(tier1 ubuntu)"
-            echo "# tier 2, only after the gate: sudo apt-get install -y $(tier2 ubuntu)" ;;
+            echo "${c}sudo apt-get install -y $(tier2 ubuntu)" ;;
     *) echo "bootstrap: unsupported distro '$distro' (Fedora, Arch/CachyOS, Ubuntu)" >&2; return 1 ;;
   esac
   [ "$distro" = arch ] || echo "# then, as your user: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none"
@@ -157,15 +173,24 @@ print_cmds() {
 case "${1:---list}" in
   --list) list ;;
   --check) check ;;
-  --print) print_cmds "${2:-}" ;;
+  --print)
+    distro="" t2=0
+    for a in "${@:2}"; do
+      case "$a" in
+        --tier2) t2=1 ;;
+        *) distro=$a ;;
+      esac
+    done
+    print_cmds "$distro" "$t2" ;;
   --apply)
-    if [ "$DRAFT" -eq 1 ]; then
-      echo "bootstrap: DRAFT, not yet agreed at the Phase 0 gate; refusing to install." >&2
-      echo "bootstrap: review '$0 --list' and '$0 --print', then record approval in docs/DECISIONS.md." >&2
-      exit 3
-    fi
+    t2=0
+    case "${2:-}" in
+      "") ;;
+      --tier2) t2=1 ;;
+      *) echo "bootstrap: --apply takes only --tier2" >&2; exit 64 ;;
+    esac
     distro=$(detect)
-    eval "$(print_cmds "$distro" | grep -v '^#')" ;;
-  -h|--help) sed -n '2,27p' "$0" ;;
+    eval "$(print_cmds "$distro" "$t2" | grep -v '^#')" ;;
+  -h|--help) sed -n '2,31p' "$0" ;;
   *) echo "bootstrap: unknown argument: $1" >&2; exit 64 ;;
 esac

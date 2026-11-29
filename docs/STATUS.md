@@ -77,7 +77,7 @@ CI (GitHub's `ubuntu-latest`, x86_64) adds Linux, x86_64 and Vulkan through lava
 
 ## Stack spike (card P0-C, brief §9.4)
 
-Throwaway code in `spike/` (its own Cargo workspace; run commands in `spike/README.md`). Decisions: `docs/DECISIONS.md` D-007 to D-012. Measured 2026-11-28, 18:40 to 18:55 ET, with `spike/bench.sh` (600 frames, 1080p59.94, 10-bit 4:2:2, ProRes 422 HQ in and out). **No row is target evidence**: the Linux + NVIDIA bench box was unreachable all evening (see "Blocked and what was tried").
+Throwaway code in `spike/` (its own Cargo workspace; run commands in `spike/README.md`; **removed from `main` by card M1-01**, still at tag `p0`). Decisions: `docs/DECISIONS.md` D-007 to D-012. Measured 2026-11-28, 18:40 to 18:55 ET, with `spike/bench.sh` (600 frames, 1080p59.94, 10-bit 4:2:2, ProRes 422 HQ in and out). **No row is target evidence**: the Linux + NVIDIA bench box was unreachable all evening (see "Blocked and what was tried").
 
 ### Hosts and evidence classes
 
@@ -177,7 +177,26 @@ Written 2026-11-28 on branch `p0/docs` (stacked on `p0/spike`). All three are **
 2. **Linux bench box environment report and `ci-local.sh` run.** Box busy, then unreachable (above). Alternatives used: CI on `ubuntu-latest` runs `scripts/ci-local.sh` on Linux x86_64 with lavapipe. **Environment report resolved 2026-11-28** by card P0-C2 (read-only, above); `ci-local.sh` on the box is still not run.
 3. **Stack-spike target measurement (cards P0-C, P0-C2).** Card P0-C2 (2026-11-28): the box was reachable again, but the other project's shared lock container and its main remote-gate lock were held at 20:16 ET with a queue of further gate runs behind them. 22 read-only polls, about every 5.5 min until 22:16 ET, found them held every time (new runs kept joining the queue), so per the rule no build or measurement ran and the box was left untouched; only the read-only environment report above was taken. Pre-flight from that report: for `--gst`, `gst-plugins-good` is missing (`qtdemux`/`qtmux`), so run E and the D-012 EOS frame count cannot run there yet; for `--cuda`, CUDA 13.5 and cuDNN 9 are present but TensorRT is not, so the TensorRT EP would fail to register (by design an error, not a CPU fallback); the pinned Rust 1.100.1 is not installed. Earlier (card P0-C): ssh to the bench box timed out at about 18:40 and again at 18:54 ET, so no lock check, build or measurement ran there. Alternatives used: (a) the Mac on wgpu Metal and (b) an Ubuntu 24.04 container with lavapipe, both labelled developer evidence, plus (c) the spike unit tests on CI x86_64 lavapipe for Vulkan correctness. Two ways to get target numbers: **(1)** when the box is awake and both gate locks are free, run `HOST="bench box" bash spike/bench.sh --gst --cuda` in one bounded session under the agent account (user-space cargo only; it needs GStreamer dev files + gst-libav, `libssl-dev`, ffmpeg with prores_ks, and the CUDA 13 / TensorRT runtime; anything missing goes on the `scripts/bootstrap.sh` list, not installed by the agent); **(2)** Caleb runs the same command on the dev machine (Framework 16 + RTX 5070) and pastes the reports directory back.
 
+## Workspace gates and test reports (card M1-01)
+
+`scripts/ci-local.sh` now runs, after fmt, clippy and tests, the workspace gates of docs/SPEC.md §16 and the report check of docs/ACCEPTANCE.md §1, all through `notele-tools`:
+
+| Command | Test | What it checks |
+|---|---|---|
+| `lint-crates` | T-CRATES | every edge between workspace crates is in the SPEC §16 table; nothing reachable from `notele-engine` (normal and build edges, through any crate) is `notele-vision`, `-matte`, `-render` or a GPU/ML crate; `notele-core`'s public items name no third-party type |
+| `lint-types` | T-CONV (static part) | no crate but `notele-core` defines a camera, pose, point, lens or projection type or reuses a core type name |
+| `lint-sport` | T-ONE-ENGINE (static part) | no sport-specific identifier or string in non-test code of the engine crates |
+| `lint-licences` | T-LICENCE | every `Cargo.lock` package has a THIRD_PARTY.md row with the same version and declared licence, inside the allowed set; no stale rows; model rows and fixtures listed; nothing from the do-not-use list |
+| `report emit` | T-HYGIENE | writes the hygiene result as a report |
+| `report verify` | T-REPORT | every registered in-CI test wrote a valid, non-failing report for the run; `--strict` on Actions also refuses `not-run` |
+
+Reports are JSON (`notele-report/1`), one per test per run, outside the repo (`$NOTELE_REPORTS`). The outcome is computed from the values and the evidence class, never written by hand: a reader recomputes it and rejects a report whose stored verdict disagrees (T-EVIDENCE). The process checks require CI evidence (ACCEPTANCE §9), so on the Mac they report `not-run` with their values and still exit 1 on a failing value.
+
+Measured on the worker host (developer evidence, 2026-11-29, `bash scripts/ci-local.sh`): 10 workspace crates, 11 third-party packages in `Cargo.lock` (the first: `serde_json` for `notele-tools`), 0 forbidden edges, 0 core public third-party types, 0 foreign geometry types, 0 sport terms, 0 licence findings, 5 reports, verify 0 problems, `ci-local: PASS`. CI result: see the PR.
+
 ## Open items for the Phase 0 gate (from this card)
+
+**Gate approved (Caleb, 2026-11-28; docs/DECISIONS.md D-015).** The bootstrap items below are resolved by D-015 (card M1-01): `scripts/bootstrap.sh` is out of draft and its tier 2 holds the spike's additions. The TensorRT runtime stays a hand-installed vendor runtime (tier 3), and the toolchain comes from rustup, not a package. The bench-box and D-012 items are still open.
 
 - Approve or amend the draft `scripts/bootstrap.sh` (package lists per distro, tier 2 candidates, FFmpeg licence flag) before `--apply` is enabled.
 - Bench-box environment report: done (card P0-C2, read-only).

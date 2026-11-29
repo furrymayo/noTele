@@ -4,44 +4,39 @@ Every dependency, model, dataset and tool that ships with, links into, or gates 
 
 Prefer MIT, Apache and BSD. Flag GPL, AGPL, non-commercial and "source-available" terms. Pin crate versions exactly (`=x.y.z`) and add the row in the same commit that adds the dependency.
 
+**Checked by CI** (T-LICENCE, `cargo run -p notele-tools -- lint-licences`, docs/SPEC.md §16): every third-party package in `Cargo.lock` needs a row in a `## Rust crates` table below with its exact version and the licence the crate declares, satisfiable with the allowed set of docs/PLAN.md ("Dependency and licence gate"); rows for packages no longer in `Cargo.lock` fail too; `## Models and datasets` rows need an allowed SPDX licence in the Licence column; every tracked file under `testdata/fixtures/` or `assets/` must be named here; nothing on the "do not use" list may appear outside the Flagged and Historical sections. `lint-licences --print-rows` prints the rows for unlisted crates. Licence cells hold an SPDX expression only; notes go in the other columns.
+
 ## Rust crates (linked into the build)
 
-The engine workspace (`crates/*`) has no third-party crates yet: its `Cargo.lock` lists only the nine `notele-*` crates.
+Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencies]`). `Cargo.lock` also lists packages that are never compiled: `serde_json` declares `serde` under `[target."cfg(any())".dependencies]`, a target that never matches, so `serde`, `serde_derive`, `proc-macro2`, `quote`, `syn` and `unicode-ident` are locked but not built (`cargo tree -p notele-tools -e normal,build` shows only `serde_json`, `itoa`, `memchr`, `serde_core`, `zmij`). They are listed because T-LICENCE checks the whole lockfile.
 
-### Stack spike only (`spike/`, card P0-C — throwaway, its own Cargo workspace)
-
-These are linked only into the throwaway `notele-spike` binary. They are candidates for the engine, not adopted: the engine adds its own rows when a Phase 1 card adopts a crate.
-
-| Crate | Pinned version | Licence | Maintenance status (checked 2026-11-28) | Why | Flag |
+| Crate | Version | Licence | Maintenance status (checked 2026-11-29) | Why | Flag |
 |---|---|---|---|---|---|
-| `wgpu` | =30.0.2 | MIT OR Apache-2.0 | active (gfx-rs; 30.x current major) | GPU upload, render, composite, readback; Metal + Vulkan backends only | — |
-| `ort` | =2.0.0-rc.15 | MIT OR Apache-2.0 | active (pyke); **release candidate** | ONNX Runtime bindings, CPU EP (+ CUDA/TensorRT EP behind feature `cuda`, not exercised) | RC pinned exactly; see ONNX Runtime row below |
-| `gstreamer` | =0.25.4 | MIT OR Apache-2.0 (bindings) | active (gtk-rs / GStreamer project) | file I/O backend B (feature `gst`) | links LGPL GStreamer C libraries (see Flagged) |
-| `gstreamer-app` | =0.25.2 | MIT OR Apache-2.0 | active | appsrc / appsink | as above |
-| `gstreamer-video` | =0.25.4 | MIT OR Apache-2.0 | active | video frame mapping, colorimetry caps | as above |
-| `glam` | =0.34.3 | MIT OR Apache-2.0 | active | camera maths (Vec3/Mat3) | — |
-| `bytemuck` | =1.25.2 | Zlib OR Apache-2.0 OR MIT | active | Pod casts for GPU uniforms | — |
-| `pollster` | =1.0.3 | MIT OR Apache-2.0 | stable, small | block on wgpu futures | — |
-| `anyhow` | =1.0.105 | MIT OR Apache-2.0 | active | spike error handling | — |
+| `serde_json` | =1.0.154 | MIT OR Apache-2.0 | active (serde-rs) | `notele-tools`: test reports (ACCEPTANCE §1) and `cargo metadata` parsing; used through `serde_json::Value` only, no derive | — |
+| `serde_core` | 1.0.229 | MIT OR Apache-2.0 | active (serde-rs) | transitive (`serde_json`) | — |
+| `itoa` | 1.0.19 | MIT OR Apache-2.0 | active (dtolnay) | transitive (`serde_json`): integer formatting | — |
+| `memchr` | 2.8.3 | Unlicense OR MIT | active (BurntSushi) | transitive (`serde_json`): byte search | used under MIT |
+| `zmij` | 1.0.23 | MIT | active (dtolnay) | transitive (`serde_json`): float formatting | — |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | active (serde-rs) | in `Cargo.lock` only (never-matching `cfg(any())` target of `serde_json`) | not compiled |
+| `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | active (serde-rs) | in `Cargo.lock` only (via `serde`) | not compiled |
+| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
+| `quote` | 1.0.47 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
+| `syn` | 3.0.10 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
+| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | active (dtolnay) | in `Cargo.lock` only (via `proc-macro2`) | not compiled |
 
-Transitive closure: 174 crates with `--all-features` (`cargo deny list -l license` in `spike/`, cargo-deny 0.20.2). Every one is under, or offers a choice of, MIT, Apache-2.0 (incl. LLVM exception), BSD-2-Clause, ISC, Zlib, Unicode-3.0 or Unlicense, except `webpki-root-certs` (CDLA-Permissive-2.0, a permissive data licence for the CA list; pulled in by `ort`'s binary download over TLS). `r-efi` lists LGPL-2.1-or-later only as one of three alternatives (MIT OR Apache-2.0 OR LGPL). Nothing GPL, AGPL or non-commercial.
+## Native libraries and runtimes (system packages; the engine links none yet)
 
-## Native libraries and runtimes used by the spike
+Approved for `scripts/bootstrap.sh` tier 2 at the Phase 0 gate (D-015); used by the Phase 0 spike, not yet by the engine. Linking any of them is a later card's decision and gets its own row update.
 
 | Component | Version | Licence | How it is obtained | Flag |
 |---|---|---|---|---|
-| ONNX Runtime (CPU build) | 1.31.0 | MIT | prebuilt by `ort-sys` at build time from pyke's CDN (`cdn.pyke.io`), SHA-256-checked against `ort-sys`'s `dist.tsv`; copied next to the binary | Microsoft's GitHub repo has been unavailable since about 2026-11-17 (docs/RESEARCH.md); the CDN mirror is the working source. A production build must vendor the artefact with its hash. |
-| `ffmpeg` command-line tool | host build (Mac: 9.0.2 GPL build; container: Ubuntu 24.04 package) | LGPL-2.1+ / GPL depending on build | run as a **child process** over pipes, never linked | Not linked, so the binary carries no FFmpeg licence; a linked `ffmpeg-next` path would need an LGPL build (see Flagged). |
-| GStreamer core, base, good, libav | host (Mac: 1.28.8; container: Ubuntu 24.04 1.24.x) | LGPL-2.1+ | system packages, linked dynamically | see Flagged |
+| ONNX Runtime (CPU build) | 1.31.0 (spike) | MIT | the spike's `ort-sys` fetched it from pyke's CDN (`cdn.pyke.io`), SHA-256-checked against `ort-sys`'s `dist.tsv` | Microsoft's GitHub repo has been unavailable since about 2026-11-17 (docs/RESEARCH.md). Production binaries are pinned by hash or built from a pinned mirror (D-008, D-015). |
+| `ffmpeg` command-line tool | host build | LGPL-2.1+ / GPL depending on build | `scripts/bootstrap.sh` tier 2 (test tooling: `prores_ks`), run as a **child process** over pipes, never linked | Not linked, so the binary carries no FFmpeg licence; a linked FFmpeg path would need an LGPL build (see Flagged). |
+| GStreamer core, base, good, libav, tools | host packages | LGPL-2.1+ | `scripts/bootstrap.sh` tier 2, linked dynamically when a card adopts `gstreamer-rs` | see Flagged |
 
 ## Models and datasets
 
-No model weights are committed (docs/DECISIONS.md D-004).
-
-| Model or dataset | Version / checksum | Licence | Source | Why | Flag |
-|---|---|---|---|---|---|
-| `spike-unet-s.onnx` (spike only) | SHA-256 `df193a901af3eea54c9a88229c8206cfa565c85d34ecbf4754a65eada401f7c4`, 779 355 bytes, ONNX opset 17 | MIT OR Apache-2.0 (self-made, this repo) | generated deterministically by `spike/model/make_model.py` (seed 20261128) via `spike/model/fetch-model.sh`, which checks the hash; never committed | per-frame inference cost of a small UNet-shaped segmentation graph (~5.2 GFLOP at 512x288). **Random weights, not trained**: measures cost, not accuracy | — |
-| `onnx` 1.20.0, `numpy` 2.3.5 (Python, model generator only) | pinned in `spike/model/requirements.txt` | Apache-2.0; BSD-3-Clause | PyPI | build the spike model | not linked or shipped |
+No model weights are committed (docs/DECISIONS.md D-004), and no model or dataset is used by the engine yet. Rows go in a table here with columns Model or dataset, Version / checksum, Licence (SPDX only), Source, Why, Flag.
 
 The one permitted committed model is a tiny (< 1 MiB) permissively licensed test fixture under `testdata/fixtures/models/`, which must be listed here; there is none yet.
 
@@ -54,7 +49,7 @@ The one permitted committed model is a tiny (< 1 MiB) permissively licensed test
 | Mesa lavapipe (software Vulkan) | distro package on the CI runner | MIT | active | GPU tests on CPU in CI (brief §6) |
 | Vulkan loader, headers, `vulkaninfo` | distro packages | Apache-2.0 | active | wgpu's Vulkan backend; diagnostics |
 
-The full system-dependency list, including candidates and vendor runtimes, is `scripts/bootstrap.sh --list` (draft, pending the Phase 0 gate).
+The full system-dependency list, including candidates and vendor runtimes, is `scripts/bootstrap.sh --list` (tier 1 and the approved tier 2, D-015).
 
 ## Flagged: not adopted without Caleb's approval
 
@@ -64,4 +59,24 @@ The full system-dependency list, including candidates and vendor runtimes, is `s
 | GStreamer and its plugins | LGPL-2.1+ (per plugin; some plugins GPL) | Compatible when linked dynamically, but the shipped binary carries LGPL obligations. Check each plugin's licence before use. |
 | Vendor runtimes: NVIDIA driver, CUDA/TensorRT, Blackmagic Desktop Video (DeckLink), NDI | proprietary | Installed by hand on the host, never committed, never installed by `scripts/bootstrap.sh`. NDI is loaded dynamically and the app must run without it. |
 
-Research flags from card P0-B (GPL, AGPL and non-commercial code, models and datasets) are carried into `docs/RESEARCH.md` when that card's report lands; none of them is adopted.
+Research flags from card P0-B (GPL, AGPL and non-commercial code, models and datasets) are in `docs/RESEARCH.md`; none of them is adopted.
+
+## Historical: Phase 0 stack spike (removed in M1-01)
+
+The throwaway `spike/` workspace (card P0-C) was deleted by card M1-01; its code is in git history at tag `p0`, and its findings stay in docs/DECISIONS.md D-007 to D-012 and docs/STATUS.md. These rows record what it linked; none is in the engine's `Cargo.lock`, and an engine card that adopts one adds its own row above.
+
+| Crate or item | Pinned version | Licence | Why (in the spike) |
+|---|---|---|---|
+| `wgpu` | =30.0.2 | MIT OR Apache-2.0 | GPU upload, render, composite, readback; Metal + Vulkan backends |
+| `ort` | =2.0.0-rc.15 | MIT OR Apache-2.0 | ONNX Runtime bindings, CPU EP (release candidate, pinned exactly) |
+| `gstreamer` | =0.25.4 | MIT OR Apache-2.0 | file I/O backend B; links LGPL GStreamer C libraries |
+| `gstreamer-app` | =0.25.2 | MIT OR Apache-2.0 | appsrc / appsink |
+| `gstreamer-video` | =0.25.4 | MIT OR Apache-2.0 | video frame mapping, colorimetry caps |
+| `glam` | =0.34.3 | MIT OR Apache-2.0 | camera maths |
+| `bytemuck` | =1.25.2 | Zlib OR Apache-2.0 OR MIT | Pod casts for GPU uniforms |
+| `pollster` | =1.0.3 | MIT OR Apache-2.0 | block on wgpu futures |
+| `anyhow` | =1.0.105 | MIT OR Apache-2.0 | spike error handling |
+| `spike-unet-s.onnx` | SHA-256 `df193a901af3eea54c9a88229c8206cfa565c85d34ecbf4754a65eada401f7c4` | MIT OR Apache-2.0 | self-made, generated by the spike's `make_model.py` (seed 20261128), random weights, never committed |
+| `onnx` 1.20.0, `numpy` 2.3.5 (Python) | pinned in the spike's `requirements.txt` | Apache-2.0; BSD-3-Clause | built the spike model; not linked or shipped |
+
+The spike's transitive closure was 174 crates with `--all-features` (cargo-deny 0.20.2), all under or offering MIT, Apache-2.0 (incl. LLVM exception), BSD-2-Clause, ISC, Zlib, Unicode-3.0 or Unlicense, except `webpki-root-certs` (CDLA-Permissive-2.0, pulled in by `ort`'s TLS download). Nothing GPL, AGPL or non-commercial.

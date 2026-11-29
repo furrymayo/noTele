@@ -1,34 +1,109 @@
-//! `notele-tools`: offline tools (synthetic generator, annotator, benchmarks).
+//! `notele-tools`: offline tools and the workspace gates.
 //!
-//! SKELETON ONLY. This binary does nothing yet and nothing in it is done.
-//! TODO(docs/SPEC.md, docs/PLAN.md): the synthetic generator and annotator are
-//! Phase 1 M1 work, specified in `docs/SPEC.md` first.
+//! Implemented (card M1-01): the workspace lints (`lint-crates`,
+//! `lint-types`, `lint-sport`, `lint-licences`) and the JSON test-report
+//! harness (`report emit`, `report verify`), docs/SPEC.md §16, §17.3, docs/ACCEPTANCE.md §1.
+//! Not implemented yet: the synthetic generator, annotator and evaluation
+//! tools (docs/PLAN.md M1-03 onward); asking for them exits with status 2.
+//!
+//! Exit status of every command: 0 = checked and clean (or `not-run` with
+//! clean values), 1 = the check found violations or a report failed,
+//! 2 = usage or internal error (nothing was judged).
+
+mod lint;
+mod report;
+mod rustsrc;
+mod workspace;
 
 use std::process::ExitCode;
 
-/// Exit status of the skeleton: "not implemented", so no script mistakes it for
-/// a working tool.
-const EXIT_NOT_IMPLEMENTED: u8 = 2;
+/// The check ran and found nothing wrong.
+const EXIT_OK: u8 = 0;
+/// The check ran and found violations.
+const EXIT_FAIL: u8 = 1;
+/// Usage or internal error: nothing was judged.
+const EXIT_ERROR: u8 = 2;
 
-fn notice() -> String {
-    format!(
-        "{} {}: skeleton only, no functionality yet (see docs/PLAN.md)",
-        env!("CARGO_PKG_NAME"),
-        env!("CARGO_PKG_VERSION")
-    )
-}
+const USAGE: &str = "\
+usage: notele-tools <command> [options]
+
+workspace gates (docs/SPEC.md §16, docs/ACCEPTANCE.md):
+  lint-crates      dependency direction and notele-core's public types (T-CRATES)
+  lint-types       shared geometry types are defined only in notele-core (T-CONV static part)
+  lint-sport       no sport-specific identifiers in engine crates (T-ONE-ENGINE static part)
+  lint-licences    Cargo.lock, models and fixtures against THIRD_PARTY.md (T-LICENCE)
+                   --print-rows   print THIRD_PARTY.md rows for unlisted crates
+
+test reports (docs/ACCEPTANCE.md §1):
+  report emit --test <id> --metric <name>=<value> [--threshold '<name><=<value>'] ...
+              [--unit <name>=<unit>] [--dataset <id>=<checksum>] [--note <text>]
+  report verify [--run <run>] [--reports <dir>] [--strict]
+                   --strict   a not-run report is a problem too (CI)
+  report registry
+
+Every lint writes a report when a report directory is configured
+($NOTELE_REPORTS, or $NOTELE_DATA/reports). Run id: $NOTELE_RUN.
+Evidence class: $NOTELE_EVIDENCE (developer|ci|target|hil); default ci on
+GitHub Actions, developer elsewhere.
+
+Not implemented yet (docs/PLAN.md M1-03 onward): synth, annotate, eval, sport.
+";
 
 fn main() -> ExitCode {
-    eprintln!("{}", notice());
-    ExitCode::from(EXIT_NOT_IMPLEMENTED)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    ExitCode::from(run(&args))
+}
+
+fn run(args: &[String]) -> u8 {
+    let Some(cmd) = args.first() else {
+        eprint!("{USAGE}");
+        return EXIT_ERROR;
+    };
+    let rest = &args[1..];
+    let result = match cmd.as_str() {
+        "lint-crates" => lint::crates::main(rest),
+        "lint-types" => lint::types::main(rest),
+        "lint-sport" => lint::sport::main(rest),
+        "lint-licences" => lint::licences::main(rest),
+        "report" => report::cli::main(rest),
+        "-h" | "--help" | "help" => {
+            print!("{USAGE}");
+            return EXIT_OK;
+        }
+        other => {
+            eprintln!(
+                "notele-tools: '{other}' is not implemented (see docs/PLAN.md); run --help for the commands that exist"
+            );
+            return EXIT_ERROR;
+        }
+    };
+    match result {
+        Ok(true) => EXIT_OK,
+        Ok(false) => EXIT_FAIL,
+        Err(e) => {
+            eprintln!("notele-tools {cmd}: error: {e}");
+            EXIT_ERROR
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
     #[test]
-    fn notice_names_the_crate_and_says_skeleton() {
-        let n = super::notice();
-        assert!(n.starts_with("notele-tools "));
-        assert!(n.contains("skeleton only"));
+    fn unknown_and_unimplemented_commands_are_errors_not_passes() {
+        assert_eq!(run(&s(&[])), EXIT_ERROR);
+        assert_eq!(run(&s(&["synth"])), EXIT_ERROR);
+        assert_eq!(run(&s(&["no-such-command"])), EXIT_ERROR);
+    }
+
+    #[test]
+    fn help_is_ok() {
+        assert_eq!(run(&s(&["--help"])), EXIT_OK);
     }
 }

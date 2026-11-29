@@ -1,7 +1,13 @@
 # CI gate (brief §6): format, clippy with warnings as errors, tests on CPU with a
-# software rasterizer (Mesa lavapipe). The steps live in scripts/ci-local.sh so
-# the identical gate runs on any Linux host without Actions. System packages
-# come from scripts/bootstrap.sh (tier 1), the one dependency list.
+# software rasterizer (Mesa lavapipe), then the workspace gates and the
+# test-report check (docs/SPEC.md §16, docs/ACCEPTANCE.md §1; card M1-01). The
+# steps live in scripts/ci-local.sh so the identical gate runs on any Linux host
+# without Actions. System packages come from scripts/bootstrap.sh (tier 1), the
+# one dependency list.
+#
+# The Phase 0 stack spike's job was removed with spike/ by card M1-01 once
+# docs/SPEC.md existed; its code is at tag p0, its evidence in docs/DECISIONS.md
+# and docs/STATUS.md.
 #
 # Heavy benchmarks are NOT run here; they get their own workflow_dispatch-only
 # workflow when they exist.
@@ -20,7 +26,7 @@ concurrency:
 
 jobs:
   gate:
-    name: fmt + clippy + test (lavapipe)
+    name: fmt + clippy + test (lavapipe) + gates
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -40,30 +46,6 @@ jobs:
           rustc --version
 
       - name: Gate (scripts/ci-local.sh)
+        env:
+          NOTELE_REPORTS: ${{ runner.temp }}/notele-reports
         run: bash scripts/ci-local.sh --require-swrast
-
-  # THROWAWAY stack spike (card P0-C): its own Cargo workspace, so the engine
-  # gate above does not build it. GPU tests run on lavapipe only. Delete this
-  # job together with spike/ once docs/SPEC.md exists.
-  spike:
-    name: spike fmt + clippy + test (lavapipe)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: System packages (bootstrap tier 1)
-        run: |
-          bash scripts/bootstrap.sh --print ubuntu | grep -v '^#' > "$RUNNER_TEMP/install.sh"
-          bash "$RUNNER_TEMP/install.sh"
-          # ort's binary download (tls-native) links OpenSSL on Linux.
-          sudo apt-get install -y libssl-dev
-
-      - name: Rust toolchain (pinned by rust-toolchain.toml)
-        run: |
-          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
-
-      - name: Spike gate (spike/ci.sh)
-        run: bash spike/ci.sh
