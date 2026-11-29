@@ -21,7 +21,7 @@ noTele is a real-time augmented-reality graphics and telestration engine for liv
 - **Orchestrator** plans, decomposes, links, assigns and checks gates. It does not implement.
 - **Cards** hold one outcome each: acceptance criteria, the exact commands that prove them, crates in scope, spec sections that apply. Workers cannot see sibling cards, so shared decisions go in the repo docs and are referenced from every card that depends on them.
 - **Workspaces.** Every code card works in a git worktree of this repo on its own branch. Never use a scratch workspace for code. Use the shared build cache below, never a per-worktree target directory.
-- **Merging.** `main` always builds. Changes land by reviewed pull request with CI green. The reviewer runs the commands and does not accept the summary. If two branches conflict, a third profile reconciles them. Merging is Caleb's call at each gate.
+- **Merging.** `main` always builds. Changes land by reviewed pull request with CI green. The reviewer runs the commands and does not accept the summary. If two branches conflict, a third profile reconciles them. The reviewer merges a PR on a PASS review with CI green (D-016); milestone tags and phase gates are Caleb's call.
 - **Interfaces first.** No parallel implementation until Phase 0 has fixed the shared types and crate boundaries in `docs/SPEC.md`.
 - **Follow-up work** is a new card that references the finished one, not a reopened card.
 - **System dependencies** come only from `scripts/bootstrap.sh`, agreed with Caleb once. No ad hoc system installs. Agents have no sudo.
