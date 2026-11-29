@@ -389,6 +389,8 @@ The first-down line is a `Stripe` across the field at the first-down spot, ancho
 - A **venue file** (kept outside git, like footage: it describes a real place) holds: the reference sideline, the surface model, survey corrections to marking positions, logo regions and colours, camera mounts, lens profile references and keyer presets. It has a revision number that every `FieldModel` carries.
 - `FieldModel` = sport layout + venue corrections. Vision solves against it; render drapes graphics on its surface.
 
+Three football presets ship in `data/sports/` (card M1-03): `ncaa.toml`, `nfl.toml` and `nfhs.toml`. Their dimensions are restated from the rule books listed in docs/RESEARCH.md §5 and cited by edition and rule number in each constant's `source` and `rule`; nothing is copied from a rule book. Every literal constant carries a `basis` (§9.3): `documented` values are stated by the cited rule, `inferred` values were read from a diagram, derived by arithmetic or chosen where the rule is silent (which edge of a hash mark the distance is measured to, the numeral digit width in the NFL, the gap between a numeral's digits), and `choice` values are presentation. Inferred layout values, and the numeral boxes in particular, are placeholders for synthetic rendering: the venue survey (card M2-03) replaces them with measured positions. Numerals are modelled as one box per numeral, not as digit glyphs; nothing in a preset is a logo or a team, venue or league mark.
+
 ### 9.3 Sport as data
 
 A sport is a data file (format TOML, schema versioned, loaded and validated by `notele-core`), never a code path. It contains:
@@ -403,6 +405,85 @@ A sport is a data file (format TOML, schema versioned, loaded and validated by `
 | actions | named operator actions as state transitions | first down (reset distance and down), next down, nudge by a signed amount |
 
 The expression language is small, typed and pure: numbers, booleans, enumerations, arithmetic, comparisons, `if then else`, `min`, `max`, `clamp`, references to state, derived values and constants. No loops, no I/O, no functions defined in data. The control process evaluates it on every state change and publishes a new `SceneSnapshot` (§9.4); the render never evaluates sport rules. A second sport proves the rule: test T-ONE-ENGINE loads a toy non-football sport file and draws its field graphics with no code change.
+
+The format below is implemented by `notele_core::sport` (card M1-03): `SportDefinition::from_toml_str` loads and validates a file, generates the nominal markings, and evaluates state, actions and graphics. `notele-tools sport check <file>...` runs the loader from the command line.
+
+#### 9.3.1 File layout (`schema_version = 1`)
+
+A sport file is TOML with `format = "notele-sport"` and `schema_version = 1`; any other version is rejected with "unsupported schema_version N (this build reads 1)". Unknown keys anywhere are errors (typo safety). Wherever an expression is expected, a TOML string is parsed as one, a TOML integer or float is a `number` literal and a TOML boolean a `bool` literal; a bare number where a length is needed is an error, because a length always carries a unit (`4 in`).
+
+| Section | Keys |
+|---|---|
+| top level | `format`, `schema_version`, `id` (`[a-z0-9-]+`), `name`, `description` (optional) |
+| `[[source]]` | zero or more; `id` (unique), `edition`, `url` (optional): a rule book or other source that constants cite |
+| `[units]` | unit name -> metres per unit (finite, > 0); names are identifiers |
+| `[enums]` | enumeration type -> non-empty list of unique variant identifiers |
+| `[constants]` | name -> expression string, or a table `{ value, basis, source, rule, note }` (see §9.3.6); constants may use units, enumerations and other constants in any order, never state or derived values; cycles are errors |
+| `[frame]` | `extent = { x_min, x_max, y_min, y_max }`, length expressions over constants, min < max |
+| `[[family]]` | a painted-marking family: `id` (unique, `[a-z0-9_]+`), `label` (opaque, becomes `Marking::label`), `class` (`line`, `short_mark`, `glyph`, `region`), optional `count` and `count_j` (1 to 1000; loop variables `i` and `j` run from 0), optional `when` (bool: the instance is kept when true), optional `ordinal` (number, integral, within `i32`; default `i` when `count` is set), `shape` = `stripe` (`a`, `b` points, `width` > 0), `rect` (`x_min`, `x_max`, `y_min`, `y_max`, min < max) or `polygon` (`vertices`, 3 to 64 points) |
+| `[state.<name>]` | one table per variable, declaration order kept: `type` (`length`, `number`, `bool`, `enum` with `enum = <type name>`), optional `integer` (number only), optional `min` and `max` (constant expressions of the variable's type, min <= max), `initial` (constant expression that satisfies the declaration) |
+| `[derived]` | name -> expression over constants, state and other derived values; cycles are errors |
+| `[[graphic]]` | `id` (`GraphicId`, >= 1, unique), `name` (unique), `plane` (`under_foreground`, `over_all`), `visible` (bool), `take_fade_frames` (0 to 600), optional `anchor = { x, y, heading }` (lengths and a number in radians; default origin and heading 0; always `Anchor::Field`), `shape` = `stripe` (`a`, `b`, `width`) or `area` (`vertices`, 3 to 64 points), `colour` (three numbers, each 0 to 1), `opacity` (0 to 1), `texture_through` (0 to 1), `edge_px` (>= 0) |
+| `[[action]]` | `name` (unique), optional `params` (name -> a declaration like a state variable without `initial`), optional `require` (bool), `set` (state variable -> expression of its type) |
+
+Marking ids are `<family>` (no `count`), `<family>#<i>` or `<family>#<i>.<j>`, unique across the model. A file generates at most 10 000 markings. Every marking point lies inside the extent. Polygons are stored counter-clockwise seen from `+z` (a clockwise polygon is reversed; one with an area under 1e-9 m² is an error).
+
+One namespace: units, enumeration types, constants, state variables, derived values, action parameters, the loop variables `i` and `j` and the keywords must not collide. Graphic names and action names are separate namespaces.
+
+#### 9.3.2 Expression language
+
+Types: `number` (dimensionless), `length` (metres), `bool`, and each declared enumeration. Grammar, lowest to highest precedence:
+
+```text
+expr   := 'if' expr 'then' expr 'else' expr | or
+or     := and ('or' and)*
+and    := not ('and' not)*
+not    := 'not' not | cmp
+cmp    := sum (('=='|'!='|'<'|'<='|'>'|'>=') sum)?        # not associative
+sum    := prod (('+'|'-') prod)*
+prod   := unary (('*'|'/') unary)*
+unary  := '-' unary | atom
+atom   := NUMBER UNIT? | 'true' | 'false' | IDENT | IDENT '.' IDENT
+        | FUNC '(' expr (',' expr)* ')' | '(' expr ')'
+FUNC   := 'min' | 'max' (two arguments) | 'clamp' (three)
+IDENT  := [a-z_][a-z0-9_]*      NUMBER := [0-9]+ ('.' [0-9]+)? ([eE] [+-]? [0-9]+)?
+```
+
+`NUMBER UNIT` (whitespace optional, `UNIT` a declared unit) is a length literal in metres. `T.v` with `T` an enumeration type is an enumeration literal. Keywords: `if then else and or not true false min max clamp`.
+
+| Operator | Operands | Result |
+|---|---|---|
+| `+` `-` | number, number / length, length | number / length |
+| `*` | number, number / length, number / number, length | number / length / length |
+| `/` | number, number / length, number / length, length | number / length / number |
+| unary `-` | number or length | the same type |
+| `< <= > >=` | two numbers or two lengths | bool |
+| `== !=` | two values of one type (enumerations: the same enumeration) | bool |
+| `and` `or` `not` | bools | bool |
+| `if c then a else b` | `c` bool, `a` and `b` of one type | that type |
+| `min` `max` `clamp` | all arguments of one numeric type | that type |
+
+Anything else (`length * length`, `number + length`, arithmetic on bools, comparing an enumeration with `<`) is a type error reported at the operator's column.
+
+#### 9.3.3 Evaluation
+
+Evaluation is pure and total. Values are `f64`; `and` and `or` short-circuit; `if` evaluates only the taken branch; `clamp(x, lo, hi)` is `min(max(x, lo), hi)` by definition, so reversed bounds give `hi` and never a panic. Every arithmetic result is checked finite: a non-finite result (division by zero, overflow) is the single runtime error, `EvalError::NonFinite`, carrying the expression's TOML key and the operator's column. Names are resolved to slots when the file loads; nothing is looked up by string while evaluating.
+
+Rule graphics fail closed (brief §2.1): a template whose `visible` is false is omitted; one whose expressions fail to evaluate, whose stripe width is not positive, whose area is degenerate, or whose style values fall outside their ranges is omitted and listed in `GraphicsBuild::failures`. Nothing is clamped into range.
+
+An action checks its parameters against their declarations, evaluates `require` (false refuses the action), evaluates every `set` right-hand side against the old state, then checks each result against its variable's declaration and applies them together. Any failure leaves the state unchanged.
+
+#### 9.3.4 Limits
+
+An expression source is at most 1024 bytes and nests at most 32 levels: both the parser's recursion (parentheses, function arguments, `if` parts, prefix operators) and the height of the resulting tree, where each chained operator adds a level (`a + b + c` has height 2). The parser refuses deeper input before recursing further, so no input can exhaust the stack. A file is at most 1 MiB. Literals must be finite.
+
+#### 9.3.5 Errors
+
+The loader collects every independent problem and reports each as `origin:line:col: key: message`, with 1-based line and character column and `key` the dotted TOML path (`family[3].a.x`, `state.down.max`, `derived.goal_to_go`; `toml` for a syntax error). A TOML syntax error is located by the parser's span; a semantic error by the offending key or value; an error inside an expression by the token's column within the expression when the TOML value is a single-line quoted string without escapes, otherwise by the start of the string. An expression that failed to parse is not type-checked, and an item that depends on a failed item is not reported again. A file with errors is never partially accepted.
+
+#### 9.3.6 Basis of a constant
+
+A literal constant (one whose expression references no other constant) must use the table form with a `basis`: `documented` (the cited rule states the value) or `inferred` (read from a diagram, derived by arithmetic, or chosen where the rule is silent), both of which require `source` (a declared source id) and a non-empty `rule`; or `choice` (a presentation or engineering choice) with a non-empty `note`. A constant computed from other constants may be a plain string. `SportDefinition::constants()` reports the basis and citation of every constant, so a reader can tell a rule-book fact from a reading or a choice.
 
 ### 9.4 Scene snapshots
 

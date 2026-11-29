@@ -8,7 +8,7 @@ Prefer MIT, Apache and BSD. Flag GPL, AGPL, non-commercial and "source-available
 
 ## Rust crates (linked into the build)
 
-Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencies]`). `Cargo.lock` also lists packages that are never compiled: `serde_json` declares `serde` under `[target."cfg(any())".dependencies]`, a target that never matches, so `serde`, `serde_derive`, `proc-macro2`, `quote`, `syn` and `unicode-ident` are locked but not built (`cargo tree -p notele-tools -e normal,build` shows only `serde_json`, `itoa`, `memchr`, `serde_core`, `zmij`). They are listed because T-LICENCE checks the whole lockfile.
+Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencies]`). `Cargo.lock` also lists packages that are never compiled: `serde_json` declares `serde` under `[target."cfg(any())".dependencies]`, a target that never matches, so `serde`, `serde_derive`, `proc-macro2`, `quote`, `syn` and `unicode-ident` are locked but not built (`cargo tree -p notele-tools -e normal,build` shows only `serde_json`, `itoa`, `memchr`, `serde_core`, `zmij`); `toml` is built with `default-features = false, features = ["std", "parse"]`, so its optional `indexmap` (with `equivalent`, `hashbrown`) and `toml_writer` are locked but not built (`cargo tree -p notele-core -e normal,build` shows `toml`, `serde_spanned`, `toml_datetime`, `toml_parser`, `winnow`). They are listed because T-LICENCE checks the whole lockfile.
 
 `wgpu` (card M1-06, `notele-render`) is built with `default-features = false` and only the `std`, `metal`, `vulkan` and `wgsl` features: Metal for macOS development, Vulkan for Linux (Mesa lavapipe in CI, NVIDIA on the target). Its `Cargo.lock` entries for other targets (Windows, Android, web) and disabled features are flagged "not compiled on Linux or macOS"; the Flag column says where the rest are built, from `cargo tree --workspace -e normal,build --target <triple>` for `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`.
 
@@ -21,10 +21,10 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `zmij` | 1.0.23 | MIT | active (dtolnay) | transitive (`serde_json`): float formatting | — |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | active (serde-rs) | in `Cargo.lock` only (never-matching `cfg(any())` target of `serde_json`) | not compiled |
 | `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | active (serde-rs) | in `Cargo.lock` only (via `serde`) | not compiled |
-| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
-| `quote` | 1.0.47 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
-| `syn` | 3.0.10 | MIT OR Apache-2.0 | active (dtolnay) | in `Cargo.lock` only (via `serde_derive`) | not compiled |
-| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | active (dtolnay) | in `Cargo.lock` only (via `proc-macro2`) | not compiled |
+| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | active (dtolnay) | build-time proc macro (via `bytemuck_derive` from `wgpu`; `serde_derive` stays lock only) | — |
+| `quote` | 1.0.47 | MIT OR Apache-2.0 | active (dtolnay) | build-time proc macro (via `bytemuck_derive` from `wgpu`; `serde_derive` stays lock only) | — |
+| `syn` | 3.0.10 | MIT OR Apache-2.0 | active (dtolnay) | build-time proc macro (via `bytemuck_derive` from `wgpu`; `serde_derive` stays lock only) | — |
+| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | active (dtolnay) | build-time (via `proc-macro2`) | — |
 | `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
 | `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `arrayvec` | 0.7.9 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
@@ -43,7 +43,7 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `crunchy` | 0.2.4 | MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `dispatch2` | 0.3.1 | Zlib OR Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `document-features` | 0.2.12 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
-| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | active (indexmap-rs) | transitive (`wgpu`, via `indexmap`) | — |
 | `foldhash` | 0.2.0 | Zlib | transitive, not assessed | transitive (`wgpu`) | — |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `futures-task` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
@@ -51,8 +51,8 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `gpu-allocator` | 0.28.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-hal`): GPU memory allocation | built on Linux only |
 | `half` | 2.7.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-types`, `naga`): f16 | — |
 | `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
-| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
-| `indexmap` | 2.14.2 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | active (rust-lang) | transitive (`wgpu`, via `indexmap`) | — |
+| `indexmap` | 2.14.2 | Apache-2.0 OR MIT | active (indexmap-rs) | transitive (`wgpu`; also `toml`'s `preserve_order` feature, off) | — |
 | `js-sys` | 0.3.107 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
 | `libloading` | 0.8.9 | ISC | transitive, not assessed | transitive (`wgpu`) | — |
@@ -123,6 +123,12 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
 | `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
+| `toml` | =1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | `notele-core`: parses sport-data files (docs/SPEC.md §9.3, card M1-03); parse-only, no serde, used behind private types (SPEC §16) | — |
+| `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): the TOML lexer and parser | — |
+| `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): date-time values (the sport format rejects them) | — |
+| `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): byte spans of values, used for error positions; its serde feature is off | — |
+| `winnow` | 1.0.5 | MIT | active (winnow-rs) | transitive (`toml_parser`): parser combinators | — |
+| `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | in `Cargo.lock` only (`toml`'s optional `display` feature, off) | not compiled |
 
 ## Native libraries and runtimes (system packages; the engine links none yet)
 

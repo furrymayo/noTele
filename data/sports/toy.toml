@@ -1,0 +1,103 @@
+# Toy sport for T-ONE-ENGINE (docs/ACCEPTANCE.md): an invented game on a
+# 40 m x 20 m rectangle with lane lines, a movable marker stripe and a zone
+# tint. It exists to prove that a second sport is data, not a code path
+# (docs/SPEC.md §9.3). Nothing here is a real sport.
+
+format = "notele-sport"
+schema_version = 1
+id = "toy-lanes"
+name = "Toy lanes (test sport)"
+description = "Invented rectangular field with lane lines; used by T-ONE-ENGINE"
+
+[[source]]
+id = "invented"
+edition = "invented for noTele tests; not a real sport"
+
+[units]
+m = 1.0
+cm = 0.01
+
+[constants]
+half_length = { value = "20 m", basis = "choice", note = "invented field: 40 m long" }
+half_width = { value = "10 m", basis = "choice", note = "invented field: 20 m wide" }
+lane_pitch = { value = "4 m", basis = "choice", note = "invented: nine lane lines every 4 m" }
+line_width = { value = "5 cm", basis = "choice", note = "invented painted line width" }
+marker_width = { value = "10 cm", basis = "choice", note = "on-air width of the marker stripe" }
+
+[frame]
+extent = { x_min = "-(half_length + line_width)", x_max = "half_length + line_width", y_min = "-(half_width + line_width)", y_max = "half_width + line_width" }
+
+[[family]]
+id = "lane_line"
+label = "lane_line"
+class = "line"
+count = 9
+ordinal = "i + 1"
+shape = "stripe"
+a = { x = "-half_length + lane_pitch * (i + 1)", y = "-half_width" }
+b = { x = "-half_length + lane_pitch * (i + 1)", y = "half_width" }
+width = "line_width"
+
+# Boundary: i = 0 and 1 are the long sides (y < 0, y > 0), 2 and 3 the short
+# sides (x < 0, x > 0), all painted outside the field.
+[[family]]
+id = "boundary"
+label = "boundary"
+class = "line"
+count = 4
+shape = "stripe"
+a = { x = "if i < 2 then -(half_length + line_width) else (if i == 2 then -1 else 1) * (half_length + line_width / 2)", y = "if i < 2 then (if i == 0 then -1 else 1) * (half_width + line_width / 2) else -half_width" }
+b = { x = "if i < 2 then half_length + line_width else (if i == 2 then -1 else 1) * (half_length + line_width / 2)", y = "if i < 2 then (if i == 0 then -1 else 1) * (half_width + line_width / 2) else half_width" }
+width = "line_width"
+
+[state.marker]
+type = "length"
+min = "-20 m"
+max = "20 m"
+initial = "0 m"
+
+[state.zone_on]
+type = "bool"
+initial = false
+
+[[graphic]]
+id = 1
+name = "marker_line"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 4
+shape = "stripe"
+a = { x = "marker", y = "-half_width" }
+b = { x = "marker", y = "half_width" }
+width = "marker_width"
+colour = [0.95, 0.60, 0.10]
+opacity = 0.9
+texture_through = 0.2
+edge_px = 1.0
+
+[[graphic]]
+id = 2
+name = "zone"
+plane = "under_foreground"
+visible = "zone_on"
+take_fade_frames = 4
+shape = "area"
+vertices = [
+  { x = "-half_length", y = "-half_width" },
+  { x = "marker", y = "-half_width" },
+  { x = "marker", y = "half_width" },
+  { x = "-half_length", y = "half_width" },
+]
+colour = [0.10, 0.60, 0.90]
+opacity = 0.3
+texture_through = 0.3
+edge_px = 1.0
+
+[[action]]
+name = "move_marker"
+params = { amount = { type = "length", min = "-5 m", max = "5 m" } }
+set = { marker = "marker + amount" }
+
+[[action]]
+name = "toggle_zone"
+set = { zone_on = "not zone_on" }
