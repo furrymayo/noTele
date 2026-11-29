@@ -396,3 +396,42 @@ What the 0.06 to 0.07 px is: the generator side is exact to 0.0066 px against th
 Cross-host: the Linux runner's reduced set differs from the Mac's in a few bytes (165 637 696 vs 165 637 601 bytes in total) and reproduces itself byte for byte on regeneration, as D-022 e expects. Contact sheet (middle frame of the first clip that shows paint in each sub-suite, GPU stripes in red over the generator's full picture; sixth tile empty): `docs/img/m1-05-synline-contact-sheet.png`.
 
 Open: T-FILEIO through FFmpeg stays NOT RUN on GitHub Actions (D-022 open item, Caleb's decision); `synth suite` reports it NOT RUN per clip there. `T-CONV.gpu` still uses `conformance::random_camera` poses where ACCEPTANCE T-CONV names `SYN-P1` poses.
+
+## M1 release (card M1-07)
+
+M1 is done when one command produces the synthetic clip set with ground truth, and the true camera draws a line that matches the rendered field within 0.1 px (brief §7, docs/PLAN.md M1). Tag `v0.1.0` is Caleb's to approve (D-016); the README's "How to try it (M1)" block is the proof, run verbatim on a clean clone below.
+
+### Acceptance values at the M1 commit
+
+CI: GitHub `ubuntu-latest`, Linux x86_64, lavapipe (`llvmpipe (LLVM 21.1.8, 256 bits)`), `scripts/ci-local.sh --require-swrast`, main at 572cb26 (run 46318967438): 9 reports, `report verify --strict` 0 problems, `ci-local: PASS`. Developer: the worker host (Apple M4 Max, macOS 26.3, wgpu on Metal), clean clone, values below. No row is target evidence.
+
+| Test | Check (limit) | CI, lavapipe | Developer, Mac clean clone |
+|---|---|---|---|
+| T-CRATES | forbidden edges (0); third-party types in `notele-core`'s public items (0) | 0; 0 (10 workspace crates, 115 third-party packages) | CLEAN_CRATES |
+| T-CONV.static | foreign camera/pose/point/lens/projection types (0) | 0 (47 files) | CLEAN_TYPES |
+| T-CONV.maths | surface -> pixel -> ray -> surface (1e-6 m); optical axis (1e-9 px); level-camera orientation failures (0); distortion inverse failures (0) and error (1e-12), 20 000 poses | 1.2e-8 m; 2.8e-11 px; 0; 0 and 8.9e-15 | CLEAN_CONV |
+| T-CONV.gpu | GPU projection vs `f64` (0.05 px), 118 298 points over 2 000 poses; chord vs true draped curve (0.02 px), 1.6 M samples | 4.1e-3 px (RMS 4.3e-4); 1.0e-2 px | CLEAN_GPU |
+| T-SYNLINE.analytic (supplementary) | drawn stripe centre vs analytic edges (0.1 px), 3 606 samples | 0.0168 px (RMS 0.0020) | CLEAN_ANALYTIC |
+| T-SYNLINE, reduced set (`--set ci`, 6 clips, 17 frames) | GPU stripe vs generator rendering, every frame (0.1 px) | **0.0659 px**, RMS 0.0202, n 16 399 (thin 1 789, max 0.0509); 0 file, camera, clean-pass or truth mismatches | CLEAN_SYNLINE_CI |
+| T-SYNLINE, full set (20 clips, 1 530 frames) | as above (0.1 px) | not run in CI (full set is developer or target class) | CLEAN_SYNLINE_FULL |
+| T-ONE-ENGINE (static part) | sport terms in engine crates (0) | 0 (36 files) | CLEAN_SPORT |
+| T-LICENCE | unlisted, mismatched, disallowed, stale or denied (0) | 0 of 115 packages | CLEAN_LICENCE |
+| T-HYGIENE | `scripts/check-hygiene.sh` exit 0 | 0 | CLEAN_HYGIENE |
+| T-REPORT, T-EVIDENCE | every in-CI test wrote a valid, non-failing report; outcome recomputed from values and class | 9 reports, 0 problems (`--strict`) | CLEAN_REPORT |
+| T-FILEIO, generator output (D-022) | ffprobe tags and frame count, ffmpeg decode of every frame | **NOT RUN** (no FFmpeg CLI on the runner, D-022 open) | CLEAN_FILEIO |
+
+On the Mac, the process checks need CI evidence, so `ci-local.sh` records their values and reports them `not-run` (ACCEPTANCE §9); a failing value still fails the run.
+
+### Clean clone (developer evidence)
+
+CLEAN_CLONE_BLOCK
+
+### What M1 does not prove
+
+- **Nothing on the target.** No row above ran on Linux with an NVIDIA GPU. The GPU numbers are lavapipe (CI) and Metal (Mac); NVIDIA Vulkan behaviour, timing and memory are unmeasured until M4-06. The bench box is still unused by this project.
+- **T-FILEIO on CI.** The generator's file checks run only where the FFmpeg CLI is installed (the Mac here); on Actions they are NOT RUN until Caleb decides D-022's open item.
+- **T-SYNLINE margin.** The 0.06 to 0.07 px residual is the GPU's anti-aliasing on edges oblique to the pixel grid (M1-05 above), about 30 % below the 0.1 px limit. Any render change that touches edge anti-aliasing must re-run T-SYNLINE on the full set.
+- **Mount-shift outlier.** The reduced set's mount-shift clip (`SYN-GATEOFF/ncaa-mount-shift-crown-s1401`) shows a generator reprojection max of 0.0287 px (limit 0.05, RMS 0.0008) on CI, against about 0.001 px on every other clip, including the full-set mount-shift clip. It passes, but it is unexplained; look at it before M3 gate-off work relies on that clip. MOUNT_SHIFT_CLEAN
+- **`T-CONV.gpu` poses** come from `conformance::random_camera`, not from `SYN-P1` as ACCEPTANCE T-CONV names (open since M1-06).
+- **T-ONE-ENGINE** is the static part only; drawing the toy sport through the pipeline is M5-02.
+- `eval synline --clip <id>` skips an id that matches no clip without saying so, unless no id matches at all (M1-05 review); `synth verify --regenerate` refuses outside a checkout because the host scope reads the toolchain from the current workspace (README).

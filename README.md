@@ -3,21 +3,41 @@
 Real-time augmented-reality graphics and telestration engine for live sports, on Linux.
 First deliverable: a broadcast-quality virtual down-and-distance line (first-down line and line of scrimmage).
 
-Status: **Phase 0 (groundwork). Nothing works yet.** The crates are an empty skeleton; no feature is implemented. The project brief is in [`docs/BRIEF.md`](docs/BRIEF.md), current state in [`docs/STATUS.md`](docs/STATUS.md), decisions in [`docs/DECISIONS.md`](docs/DECISIONS.md).
+Status: **Phase 1, milestone M1 (`v0.1.0`): field and camera maths and the synthetic generator.** What works: the field, camera and lens models and the one projection (`notele-core`), the sport presets (NCAA, NFL, NFHS), a synthetic clip generator with exact ground truth, and GPU drawing of field graphics checked against it. There is no live video, no tracking and no operator application yet. The project brief is in [`docs/BRIEF.md`](docs/BRIEF.md), the plan in [`docs/PLAN.md`](docs/PLAN.md), current state and measured values in [`docs/STATUS.md`](docs/STATUS.md), decisions in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
-## How to try it
+## How to try it (M1)
 
-There is nothing to run yet; you can build the skeleton and run its tests.
+M1 is done when one command produces the synthetic clip set with ground truth, and the true camera draws a line that matches the rendered field within 0.1 px (docs/PLAN.md, M1). These commands show both.
 
-Needs: `git`, `rustup` (the compiler version is pinned by `rust-toolchain.toml` and installed on first use), and on Linux the tier-1 packages from `scripts/bootstrap.sh --list` (a draft, pending the Phase 0 gate).
+Needs:
+
+- `git` and `rustup`. The compiler version is pinned by `rust-toolchain.toml` and installed on first use.
+- A GPU adapter for `wgpu`: Metal on macOS, Vulkan on Linux. On Linux, `scripts/ci-local.sh` selects Mesa lavapipe (software Vulkan, as in CI). Install the tier-1 packages from `bash scripts/bootstrap.sh --list`.
+- Optional: the FFmpeg command-line tools (`ffprobe`, `ffmpeg`; bootstrap tier 2). With them, every clip is also checked as a file (T-FILEIO). Without them that check prints `NOT RUN` and everything else still runs.
+- About 15 GB of free disk outside the checkout for the full clip set.
+
+Run every command from inside the checkout. `synth verify --regenerate` reads the pinned toolchain from the checkout's `rust-toolchain.toml` to decide whether this host may re-render the clips; outside a checkout it reports the toolchain as unknown and refuses.
 
 ```sh
 git clone https://github.com/furrymayo/noTele.git
 cd noTele
-cargo build --workspace     # builds into ./target (AGENTS.md, "Host builds")
-cargo test --workspace
-bash scripts/ci-local.sh     # the full CI gate: hygiene, fmt, clippy -D warnings, tests
+export NOTELE_DATA="$PWD/../notele-data"
+bash scripts/ci-local.sh
+cargo run -q -p notele-tools --release -- synth suite SYN-P1 --out "$NOTELE_DATA/synth/SYN-P1"
+cargo run -q -p notele-tools --release -- synth verify "$NOTELE_DATA/synth/SYN-P1/MANIFEST.json"
+cargo run -q -p notele-tools --release -- synth verify "$NOTELE_DATA/synth/SYN-P1/MANIFEST.json" --regenerate --clip SYN-STATIC/ncaa-static-flat-s101
+cargo run -q -p notele-tools --release -- eval synline "$NOTELE_DATA/synth/SYN-P1"
 ```
+
+What each step does:
+
+1. `NOTELE_DATA` is where clips and test reports go. Use any directory outside the checkout.
+2. `scripts/ci-local.sh` is the full CI gate: hygiene, fmt, clippy `-D warnings`, the tests, the GPU tests, and the workspace gates. It also generates the reduced clip set, verifies it, re-renders one clip, runs T-SYNLINE on it and deletes it. Each gate writes a JSON report under `$NOTELE_DATA/reports`. On macOS it warns that the run is not equivalent to CI, because there is no lavapipe there.
+3. `synth suite` is the one command that produces the clip set: all 20 clips of `SYN-P1` (1 530 frames over the five sub-suites), each with `clip.mov` (v210), `clip.json`, `truth.jsonl` (per-frame camera, lens and occluder ground truth), exact mattes, and a `MANIFEST.json` with seeds and checksums. It takes about half an hour on a 16-core machine.
+4. `synth verify` checks every file against the manifest. With `--regenerate` it re-renders a clip and compares it byte for byte. It does this only on the host scope (OS, architecture, toolchain) that wrote the manifest, because checksums are not portable between hosts (D-022).
+5. `eval synline` is T-SYNLINE: the GPU draws each stripe with the ground-truth camera, and the result is compared with the generator's rendering of the same marking, on every frame. It prints max and RMS per sub-suite and passes at max 0.1 px or less. Add `--contact-sheet sheet.ppm` for a picture.
+
+Results on a clean clone, and what each number proves, are in [`docs/STATUS.md`](docs/STATUS.md) under "M1 release". Numbers from a Mac are developer evidence; CI (lavapipe) numbers are CI evidence; neither says anything about the target machine (Linux with an NVIDIA GPU).
 
 `cargo run -p notele-app` prints "skeleton only" and exits with status 2 on purpose.
 
@@ -35,7 +55,7 @@ bash scripts/ci-local.sh     # the full CI gate: hygiene, fmt, clippy -D warning
 | `crates/api` | HTTP and WebSocket control API |
 | `crates/app` | operator application |
 | `crates/tools` | synthetic generator, annotator, benchmarks |
-| `scripts/` | `ci-local.sh` (CI gate), `check-hygiene.sh`, `bootstrap.sh` (draft) |
+| `scripts/` | `ci-local.sh` (CI gate), `check-hygiene.sh`, `bootstrap.sh` (system packages, D-015) |
 | `docs/` | brief, spec, plan, decisions, acceptance, research, status, runbook |
 | `testdata/real/` | real footage lives here locally and is never committed; only `MANIFEST.md` and checksums are tracked |
 
