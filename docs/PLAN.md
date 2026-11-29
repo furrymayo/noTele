@@ -216,9 +216,9 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M4-02, M2-05, M3-05. Lane: eng. Caleb: —
 
 **M4-05 Supervisor and crash behaviour**
-- Outcome: `notele-supervisor` with the SPEC §3.3 policies, systemd unit, adoption of a running video core; hot-standby analysis only if measured restart > 1.0 s.
-- Accept: T-CRASH on file I/O (target class); restart times reported; hot-standby decision recorded in DECISIONS.
-- Prove: `bash scripts/crash-test.sh --rounds 20`.
+- Outcome: `notele-supervisor` with the SPEC §3.3 policies; the systemd units of SPEC §3.3 (`notele-video@.service` per channel, `notele-supervisor.service`, `notele.target`) and their lint; discovery of running video cores through their status blocks (never as children); hot-standby analysis only if measured restart > 1.0 s; the video-core watchdog decision.
+- Accept: T-CRASH on file I/O (target class) including the systemd cases (`systemctl restart` of the supervisor leaves output ticking) and the unit-file lint in CI; restart times reported; hot-standby and watchdog decisions recorded in DECISIONS.
+- Prove: `bash scripts/check-units.sh`; `bash scripts/crash-test.sh --rounds 20 --systemd`.
 - After: M4-03, M4-04. Lane: eng. Caleb: —
 
 **M4-06 Target timing on the Linux + NVIDIA machine**

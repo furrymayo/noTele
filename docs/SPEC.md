@@ -36,8 +36,8 @@ Platform: Linux x86_64 with an NVIDIA GPU is the only supported target (brief §
           | filter (GPU)  |                                   ^ SceneSnapshot, presets, thresholds
           +---------------+                                   |
                                                     +-----------------+   HTTP + WebSocket
-          supervisor: spawns, watches, restarts --> | control (show,  | <------------------- Companion,
-          every box above                           | game state, API)|                      operator app
+          supervisor: runs analysis, render and --> | control (show,  | <------------------- Companion,
+          control; watches the video core (§3.3)    | game state, API)|                      operator app
                                                     +-----------------+
 ```
 
@@ -49,11 +49,11 @@ Per frame (brief §4): the video core captures the frame into shared memory. Ana
 
 | Process | Binary (crate) | Does | GPU | Real-time priority |
 |---|---|---|---|---|
-| video core | `notele-video` (`notele-engine`) | owns the I/O devices, the output clock, the frame ring and delay line, the mixer, audio and ancillary passthrough | **never** | yes (§3.4) |
+| video core | `notele-video` (`notele-engine`) | owns the I/O devices, the output clock, the frame ring and delay line, the mixer, audio and ancillary passthrough; runs in its own systemd unit per channel, not under the supervisor (§3.3) | **never** | yes (§3.4) |
 | analysis | `notele-analysis` (`notele-vision`) | marking detection, camera solve, line identity, temporal filter; publishes `PoseEstimate` | yes (wgpu, ort) | no |
 | render | `notele-render` (`notele-render`) | applies scene snapshots, predicts the pose to each frame, matte, graphics, verifier, gate; publishes the layer | yes (wgpu) | no |
 | control | `notele-control` (`notele-api`) | show, venue and game state; sport rule evaluation; HTTP and WebSocket API; persistence | no | no |
-| supervisor | `notele-supervisor` (`notele-engine`) | starts, watches and restarts the others | no | no |
+| supervisor | `notele-supervisor` (`notele-engine`) | spawns, watches and restarts analysis, render and control; watches the video core but never starts, stops or signals it (§3.3) | no | no |
 | operator app | `notele-app` (`notele-app`) | UI client of the control API; preview video from shared memory | yes (egui on wgpu) | no |
 
 Each runs as its own OS process. Analysis and render are separate processes so that the heavier, ML-carrying analysis can crash without taking the render down: graphics then fade on prediction instead of vanishing (§15).
@@ -64,14 +64,22 @@ The video core is the only process in the program path. It is kept small on purp
 
 The video core itself is the remaining single point of failure in composited mode. Its failure behaviour and the operational bypass are in §15 (row V1) and `docs/RUNBOOK.md`. In fill-and-key mode (§11.4) a video-core failure removes only the key, and the switcher shows the clean camera.
 
-### 3.3 Supervisor
+### 3.3 Supervisor and systemd units
 
-- The supervisor is run by systemd on the production machine (`Restart=always`). It spawns the video core first, then control, render and analysis, per channel.
-- Liveness: every process writes a heartbeat (counter, last `FrameId`, state, monotonic time) into its status block (§13.3) every frame, or every 100 ms if it is not frame-driven. Process exit is detected at once through `pidfd` (Linux) or `SIGCHLD`. A process is **hung** when its heartbeat is older than 250 ms (analysis, render) or 1 s (control). A hung process is killed with `SIGKILL` and treated as exited.
-- Restart policy: restart at once; if it exits again within 10 s, back off 0.5 s, 1 s, 2 s, then 5 s repeatedly. The supervisor never stops restarting a process, and it raises an alarm (§17) after the third restart in 60 s.
-- Warm start: analysis restores the last published `PoseEstimate` from the render's status block, so after a crash it re-locks by continuity instead of a global search (§7.4). Model files and GPU kernels (for example TensorRT engine caches) are prepared at install time, never at restart, so that restart fits the 2 s recovery budget of M4 (§15, ACCEPTANCE T-CRASH).
+- **Units.** systemd runs two kinds of unit, both pulled in by `notele.target`:
+  - `notele-video@<channel>.service`, one per channel (templated): the video core of that channel and nothing else. `Restart=always`, `RestartSec=0`.
+  - `notele-supervisor.service`: the supervisor, which spawns control and, per channel, render and analysis as its own children, inside its own cgroup. `Restart=always`.
+
+  Both set `StartLimitIntervalSec=0`, so systemd never stops restarting them (its default start limit gives up after 5 starts in 10 s). On the production machine they are system units installed by M6-03, under a system user; on the bench box the same files run as user units (`systemctl --user`), which have the same cgroup behaviour.
+- **Why the video core is not the supervisor's child.** With systemd's default `KillMode=control-group`, every process in a unit's cgroup is killed when the unit stops or restarts, including when its main process dies and `Restart=` brings it back. A separate process group or a missing parent-death signal does not take a process out of the cgroup. A video core spawned by the supervisor would therefore die on `systemctl restart notele-supervisor` and on every supervisor crash. `KillMode=process` on the supervisor unit was rejected: systemd would then leave every child, hung ones included, behind across supervisor restarts, and clean shutdown would depend on our code (D-013).
+- **No dependency that carries a stop or restart across.** A video unit has no `PartOf=`, `BindsTo=`, `Requires=` or `Requisite=` on the supervisor unit, and the supervisor unit refers to video units only through `Wants=` and `After=`. Stopping, restarting or crashing either side therefore never stops the other. The installer (M6-03) ships the unit files; a CI check lints them for exactly these rules (T-CRASH, static part).
+- **Shared memory outlives the processes.** The rings and status blocks (§13) are POSIX shared memory in the host's `/dev/shm`. No notele unit sets `PrivateDevices=` (a private `/dev` hides the GPU and SDI device nodes and replaces `/dev/shm`), `RemoveIPC=yes` or `DynamicUser=` (both delete the unit user's POSIX shared memory when the unit stops). The service user is a system user, because logind's default `RemoveIPC=yes` deletes a regular user's shared memory when its last session ends. M6-03 checks these settings against the installed systemd version.
+- **The supervisor and the video core.** The supervisor never starts, stops or signals a video core; systemd restarts a video core that exits. The supervisor finds each video core through its status block (§13.3: pid, `RunId`, heartbeat), reports it, and raises an alarm when its heartbeat is older than 250 ms or a new `RunId` appears (a restart). It starts a channel's render and analysis once that channel's video-core status block is live, and re-attaches them to the new frame ring after a video-core restart. A hung video core (process alive, heartbeat stale) is an alarm only in Phase 1. Whether a systemd watchdog (`WatchdogSec=`) should kill it is decided in M4-05 from the T-VCORE values, because it trades a frozen output for a restart gap.
+- **Supervisor crash or restart.** systemd kills the supervisor's cgroup (control, render and analysis) and starts the supervisor again, which spawns them again. The video core, in its own unit, keeps running: output keeps ticking with clean video at the same latency, graphics are cut (as row R1) and come back through warm start, hysteresis and fade-in inside the same 2 s target, and operator commands fail until control is back (§15 row S1, T-CRASH).
+- Liveness: every process writes a heartbeat (counter, last `FrameId`, state, monotonic time) into its status block (§13.3) every frame, or every 100 ms if it is not frame-driven. Process exit is detected at once through `pidfd` (Linux) or `SIGCHLD`. A process is **hung** when its heartbeat is older than 250 ms (analysis, render) or 1 s (control). A hung child of the supervisor is killed with `SIGKILL` and treated as exited (for the video core, see above).
+- Restart policy for the supervisor's children: restart at once; if it exits again within 10 s, back off 0.5 s, 1 s, 2 s, then 5 s repeatedly. The supervisor never stops restarting a process, and it raises an alarm (§17) after the third restart in 60 s.
+- Warm start: analysis restores the last published `PoseEstimate` from the status blocks, which outlive the processes (§13.3), so after a crash it re-locks by continuity instead of a global search (§7.4). Model files and GPU kernels (for example TensorRT engine caches) are prepared at install time, never at restart, so that restart fits the 2 s recovery budget of M4 (§15, ACCEPTANCE T-CRASH).
 - Hot standby (option, decided by measurement in M4-05): if a measured analysis restart is longer than 1.0 s, the supervisor keeps a second analysis process initialised and idle, and switches the pose channel to it on failure.
-- The video core is never restarted while it is alive. The supervisor starts it in its own process group without a parent-death signal, so the video core keeps running if the supervisor dies. A restarted supervisor adopts the running video core through its pid file and status block.
 
 ### 3.4 Real-time behaviour of the video core
 
@@ -499,14 +507,14 @@ Companion: each button is one HTTP request; feedback (tally of take state, gate 
 | R1 | render crashes or hangs (250 ms) | supervisor; video core (no layers) | clean video continues; graphics vanish on the next frame (a cut, never a frozen or stale layer) | restart; hysteresis; fade in | T-CRASH |
 | R2 | render late for a frame | layer deadline | that frame clean (graphics absent one frame); counted | after 3 misses in 1 s: graphics off 1 s, then fade in | T-LAYER |
 | G1 | GPU hang or driver reset | both GPU processes fail; kernel log | clean video continues (video core has no GPU context); graphics off | supervisor restarts both when the GPU is back; alarm until then | T-CRASH (GPU process kill; a real driver reset only on HIL) |
-| V1 | video core crashes | supervisor | **composited: output interrupted** (what the device shows meanwhile, black or last frame, is measured in HIL); fill and key: key gone, switcher shows its clean camera | immediate restart (device reopen time measured in HIL); operator bypass per RUNBOOK | T-VCORE (HIL) |
+| V1 | video core crashes | systemd (unit exit), supervisor (status block, new `RunId`) | **composited: output interrupted** (what the device shows meanwhile, black or last frame, is measured in HIL); fill and key: key gone, switcher shows its clean camera | systemd restarts `notele-video@<channel>` at once (§3.3; device reopen time measured in HIL); render and analysis re-attach to the new frame ring; operator bypass per RUNBOOK | T-VCORE (HIL) |
 | V2 | input signal lost | device `NoSignal` | output keeps ticking with black frames; graphics cut (`InputLost`) | automatic when the signal returns; re-acquire | T-INPUT |
 | V3 | input in another format | device `WrongFormat` | as V2 | alarm; operator fixes the source | T-INPUT |
 | V4 | output device error or late hand-off | `PresentReport` | the device repeats a frame; counted | alarm | T-SOAK |
 | V5 | house reference lost | `DeviceTiming.reference_locked` | possible one-frame slips over time; each counted | alarm; restore reference | T-SOAK (with and without reference) |
 | C1 | control crashes or hangs | supervisor | none: render keeps the last scene snapshot, graphics stay as they are; operator commands fail until restart | restart (state reloaded from the last atomic save) | T-CRASH |
 | U1 | operator app crashes | — | none | restart the app | T-CRASH |
-| S1 | supervisor crashes | systemd | none | systemd restarts it; it adopts the running processes | T-CRASH |
+| S1 | supervisor crashes, or its unit is stopped or restarted (`systemctl restart notele-supervisor`) | systemd | clean video continues at the same latency (the video core is in its own unit, §3.3); systemd also ends control, render and analysis (same cgroup), so graphics are cut as in R1 and operator commands fail until control is back | systemd restarts the supervisor, which respawns control, render and analysis; warm start, hysteresis, fade in; target: graphics back within 2 s | T-CRASH |
 | S2 | protocol version mismatch after a partial upgrade | attach check | the mismatched process does not attach; per its row above | install a consistent version (installer checks) | T-IPC |
 | S3 | disk full | write errors | none: logs and metrics are dropped and counted, never block | alarm; free space | T-DIAG |
 | S4 | settings or show file corrupt | load validation | none at runtime; on load the last good version is used | atomic writes (M6) | T-SETTINGS |
@@ -603,6 +611,7 @@ These are implementation choices for Phase 1 cards, inside the contracts above; 
 - IPC serialisation crate (M4-01);
 - whether the nodal offset needs a per-focal table (M3-02 measures it, §4.5);
 - whether hot-standby analysis is needed (M4-05 measures restart time, §3.3);
+- whether a systemd watchdog kills a hung video core (M4-05, from T-VCORE values, §3.3);
 - the output device's lead, which decides `L = 4` or `L = 5` (M4-07, §5.2).
 
 Questions that need Caleb are in docs/PLAN.md, "Open questions for Caleb".

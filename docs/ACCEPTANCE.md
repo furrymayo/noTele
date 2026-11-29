@@ -106,9 +106,12 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 
 ### T-CRASH: kill anything except the video core
 
-- Method: in `RealTime` mode (file I/O on target; SDI on HIL), kill each non-video-core process with `SIGKILL`, and separately freeze it (`SIGSTOP`), 20 times each at random points: analysis, render, control, operator app, supervisor; also kill both GPU processes together (GPU-loss stand-in).
+- Method: in `RealTime` mode (file I/O on target; SDI on HIL), kill each non-video-core process with `SIGKILL`, and separately freeze it (`SIGSTOP`), 20 times each at random points: analysis, render, control, operator app, supervisor; also kill both GPU processes together (GPU-loss stand-in). All of it runs under the SPEC §3.3 systemd units (user units on the bench box, the installed system units on HIL), so a supervisor kill goes through systemd's restart path.
+- systemd cases, 20 times each: `systemctl restart notele-supervisor`; `systemctl stop notele-supervisor`, then `start` after 5 s; `SIGKILL` of the supervisor's main process.
 - Thresholds: output frame count, cadence and latency unchanged through every event (zero missed frames); no frame shows a stale or frozen layer; graphics are back (fully visible) within **2 s** of the kill for analysis and render (brief §7 M4); for control, graphics are unchanged throughout. Report restart time per process.
-- Evidence: target (file), HIL (SDI). Built by M4-05. Gates M4.
+- Added (SPEC §3.3, review finding F1): **`systemctl restart` of the supervisor leaves output ticking.** In every systemd case the video core's pid and `RunId` are unchanged (`systemctl show -p MainPID,NRestarts notele-video@<channel>` before and after) and the output thresholds above hold; graphics are back within 2 s of the supervisor's start (stop case) or of the event (restart and kill cases).
+- Static part (CI): the shipped unit files pass the SPEC §3.3 lint: no `PartOf=`, `BindsTo=`, `Requires=` or `Requisite=` from a video unit to the supervisor unit, only `Wants=`/`After=` from the supervisor to video units, `StartLimitIntervalSec=0` on both, and none of `PrivateDevices=`, `RemoveIPC=yes`, `DynamicUser=`.
+- Evidence: target (file), HIL (SDI); CI for the static part. Built by M4-05. Gates M4.
 
 ### T-VCORE: video-core failure
 
@@ -203,7 +206,7 @@ This is arithmetic, not a measurement. Pixel targets do not bound field error by
 | T-REACQ | M3-06 | M3 | CI / developer | footage |
 | T-IPC | M4-01 | M4 | CI | — |
 | T-LAYER | M4-04 | M4 | target | Linux + NVIDIA machine |
-| T-CRASH | M4-05 | M4 | target, HIL | machine, hardware |
+| T-CRASH | M4-05 | M4 | target, HIL (unit-file lint: CI) | machine, hardware |
 | T-RTFILE | M4-06 | M4 | target | Linux + NVIDIA machine |
 | T-LAT | M4-07 | M4 | HIL | SDI hardware, run script |
 | T-VCORE | M4-07 | (reported) | HIL | SDI hardware |
