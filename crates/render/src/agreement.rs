@@ -79,13 +79,14 @@ fn pose_surface(rng: &mut SplitMix64, i: u32) -> SurfaceModel {
     }
 }
 
-struct Pose {
+/// One random camera with its surface.
+struct Case {
     cam: CameraModel,
     surface: SurfaceModel,
 }
 
 /// One random camera and surface, with a field point through a random pixel.
-fn sample_point(rng: &mut SplitMix64, p: &Pose) -> Option<(ImagePoint, [f64; 3])> {
+fn sample_point(rng: &mut SplitMix64, p: &Case) -> Option<(ImagePoint, [f64; 3])> {
     let w = f64::from(p.cam.raster.width);
     let h = f64::from(p.cam.raster.height);
     let px = ImagePoint::new(rng.range(0.0, w), rng.range(0.0, h));
@@ -115,7 +116,7 @@ pub fn measure(gpu: &GpuContext, s: AgreementSettings) -> Result<AgreementMeasur
     for i in 0..s.poses {
         let cam = random_camera(&mut rng);
         let surface = pose_surface(&mut rng, i);
-        let pose = Pose { cam, surface };
+        let pose = Case { cam, surface };
         frames.extend_from_slice(&frame_uniform(&pose.cam));
         for _ in 0..s.points_per_pose {
             match sample_point(&mut rng, &pose) {
