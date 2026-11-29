@@ -7,8 +7,10 @@
 //! Card M1-06: `render-check`, the GPU checks (T-CONV GPU part, T-SYNLINE
 //! analytic stand-in) and the field-graphics contact sheet.
 //! Card M1-03: `sport check`, the sport-data file gate (docs/SPEC.md §9.3).
-//! Not implemented yet: the synthetic generator, annotator and evaluation
-//! tools (docs/PLAN.md M1-04 onward); asking for them exits with status 2.
+//! Card M1-04: `synth`, the synthetic clip generator with ground truth
+//! (docs/DECISIONS.md D-022).
+//! Not implemented yet: the annotator and evaluation tools (docs/PLAN.md
+//! M1-05 onward); asking for them exits with status 2.
 //!
 //! Exit status of every command: 0 = checked and clean (or `not-run` with
 //! clean values), 1 = the check found violations or a report failed,
@@ -20,6 +22,7 @@ mod render;
 mod report;
 mod rustsrc;
 mod sport;
+mod synth;
 mod workspace;
 
 use std::process::ExitCode;
@@ -63,12 +66,21 @@ sport data (docs/SPEC.md §9.3, docs/PLAN.md M1-03):
   sport check <file>...   load and validate sport files; one `ok` line per
                           valid file, every located error of an invalid one
 
+synthetic clips (docs/PLAN.md M1-04, docs/DECISIONS.md D-022):
+  synth --out <dir> [--preset ncaa|nfl|nfhs|toy|<file.toml>] [--seed <n>]
+        [--frames <n>] [--motion static|pan|zoom|whip|mixed] [--occluders <n>]
+        [--surface flat|crown[:<height_m>]] [--noise <sigma_y_codes>] [--no-blur]
+        [--no-shadows] [--threads <n>] [--contact-sheet <file.ppm>]
+                   render a clip (clip.mov v210 + ground truth + mattes),
+                   then check reprojection (0.05 px) and T-FILEIO; exit 1 on
+                   a failed check, 2 without ffprobe/ffmpeg
+
 Every lint writes a report when a report directory is configured
 ($NOTELE_REPORTS, or $NOTELE_DATA/reports). Run id: $NOTELE_RUN.
 Evidence class: $NOTELE_EVIDENCE (developer|ci|target|hil); default ci on
 GitHub Actions, developer elsewhere.
 
-Not implemented yet (docs/PLAN.md M1-04 onward): synth, annotate, eval.
+Not implemented yet (docs/PLAN.md M1-05 onward): synth suite, annotate, eval.
 ";
 
 fn main() -> ExitCode {
@@ -91,6 +103,7 @@ fn run(args: &[String]) -> u8 {
         "render-check" => render::main(rest),
         "report" => report::cli::main(rest),
         "sport" => sport::main(rest),
+        "synth" => synth::main(rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             return EXIT_OK;
