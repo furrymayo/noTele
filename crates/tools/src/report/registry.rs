@@ -52,6 +52,12 @@ pub const REGISTRY: &[Registered] = &[
         command: "cargo run -p notele-tools -- lint-types",
     },
     Registered {
+        id: "T-CONV.maths",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- conv",
+    },
+    Registered {
         id: "T-ONE-ENGINE.lint-sport",
         required: Ci,
         in_ci: true,

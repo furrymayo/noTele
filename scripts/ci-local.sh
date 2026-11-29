@@ -11,7 +11,8 @@
 #   5. cargo test --workspace --locked
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
-#      (T-ONE-ENGINE static), lint-licences (T-LICENCE), the T-HYGIENE report
+#      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
+#      the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
@@ -36,7 +37,7 @@ require_swrast=0
 for a in "$@"; do
   case "$a" in
     --require-swrast) require_swrast=1 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "ci-local: unknown argument: $a" >&2; exit 64 ;;
   esac
 done
@@ -116,7 +117,7 @@ step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
 tools() { cargo run -q -p notele-tools --locked -- "$@"; }
 gates_rc=0
-for g in lint-crates lint-types lint-sport lint-licences; do
+for g in lint-crates lint-types lint-sport lint-licences conv; do
   echo "--- $g"
   tools "$g" || gates_rc=1
 done

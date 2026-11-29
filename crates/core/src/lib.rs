@@ -1,11 +1,14 @@
 //! `notele-core`: the shared types of `docs/SPEC.md` (brief §2.7, "one
-//! coordinate convention").
+//! coordinate convention") and the maths that belongs to them.
 //!
-//! TYPES AND SIGNATURES ONLY. Card P0-D fixed these types and their meaning;
-//! no projection, solver, filter or interpolation logic exists here yet and
-//! nothing in this crate is a working feature. The maths lands in Phase 1
-//! cards (`docs/PLAN.md`, M1-02 onward), behind the trait signatures declared
-//! here.
+//! Implemented (card M1-02, SPEC §4): the one [`camera::Projection`]
+//! implementation (field -> camera -> distorted pixels and back), mount
+//! attitude composition, the Brown-Conrady lens model with its Newton
+//! inverse, lens-profile interpolation in `ln(focal)`, the flat, crown and
+//! survey-grid surfaces with ray intersection, and the T-CONV maths checks
+//! ([`conformance`]). Everything else here is still TYPES AND SIGNATURES
+//! ONLY: no solver, filter, gate or scene logic exists yet and those types
+//! are not working features (`docs/PLAN.md` M1-03 onward).
 //!
 //! Normative source: `docs/SPEC.md` §4 (coordinates, lens, pose), §5 (time and
 //! latency), §6 (video format), §7 and §8 (pose estimates, confidence and
@@ -22,6 +25,7 @@
 //!   maths library into another crate's public interface (SPEC §16).
 
 pub mod camera;
+pub mod conformance;
 pub mod field;
 pub mod gate;
 pub mod geometry;

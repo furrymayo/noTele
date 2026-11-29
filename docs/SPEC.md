@@ -165,10 +165,10 @@ Encoder input (FreeD, Phase 4) supplies the same `Ptz` values from a different s
 
 - **Distortion:** Brown-Conrady radial polynomial on undistorted normalised coordinates, two terms, no tangential terms: `r^2 = x^2 + y^2`, `s = 1 + k1 * r^2 + k2 * r^4`, distorted normalised point `= s * (x, y)`. Negative `k1` is barrel. (The spike used `k1` only; `k2` is added for wide zoom ends.)
 - **Pixels:** `u = c_u + focal_px * s * x`, `v = c_v + focal_px * s * y`, with `(c_u, c_v)` the principal point in image coordinates.
-- **Fixed per lens** (`LensProfile`): raster, principal point (constant over zoom in Phase 1), the distortion-versus-focal table (`LensSample`s, interpolated linearly in `ln(focal_px)`), the focal range including any extender the profile covers, and `max_valid_radius`, the largest `r` for which `r * s(r)` is strictly increasing, checked at calibration to cover the raster corners with margin.
-- **Per frame:** the distortion actually used. Normally the profile value at that frame's focal length; the solver may refine `k1` when enough markings are visible (§7.3), and the refined value is what is published and drawn.
-- Projections with `r > max_valid_radius` are invalid (`None`), never extrapolated.
-- **Inverse** (`undistort`): Newton iteration on `r`, converged to 1e-12 in `r`, at most 20 iterations, else `None`.
+- **Fixed per lens** (`LensProfile`): raster, principal point (constant over zoom in Phase 1), the distortion-versus-focal table (`LensSample`s, interpolated linearly in `ln(focal_px)`), the focal range including any extender the profile covers, and `max_valid_radius`, checked at calibration to cover the raster corners with margin. It may not exceed any sample's conditioned radius: the largest `r` with `d(r * s(r))/dr >= 0.1` on `[0, r]` (`MIN_RADIAL_SLOPE`). That keeps the limit inside the turnover, where `r * s(r)` stops increasing: near it the inverse is ill-conditioned (an error `e` in the distorted radius becomes `e / g'` in `r`) and cannot meet the 1e-12 tolerance below. (M1-02 tightened this from "strictly increasing": its property test found the inverse failing to converge close to the turnover.)
+- **Per frame:** the distortion actually used. Normally the profile value at that frame's focal length; the solver may refine `k1` when enough markings are visible (§7.3), and the refined value is what is published and drawn. The frame's valid radius is the smaller of `max_valid_radius` and the conditioned radius of that frame's distortion.
+- Projections with `r` beyond the frame's valid radius are invalid (`None`), never extrapolated.
+- **Inverse** (`undistort`): safeguarded Newton iteration on `r` (a step that leaves the bracket becomes a bisection step), converged when a step is at most 1e-12 in `r`, at most 20 iterations, else `None`.
 
 ### 4.7 Projection
 
