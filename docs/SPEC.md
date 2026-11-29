@@ -23,7 +23,7 @@ Platform: Linux x86_64 with an NVIDIA GPU is the only supported target (brief §
 
 ```text
              +-------------------------- video core (no GPU, no ML) ---------------------------+
- SDI/file -> | capture -> frame ring ------------------------------- delay line -> mix -> out | -> SDI/file
+live/file -> | capture -> frame ring ------------------------------- delay line -> mix -> out | -> live/file
   in         |               |  (shared memory, read-only to others)               ^         |   out
              +---------------|-----------------------------------------------------|---------+
                              |                                                     | layer ring
@@ -41,7 +41,7 @@ Platform: Linux x86_64 with an NVIDIA GPU is the only supported target (brief §
                                                     +-----------------+
 ```
 
-Per frame (brief §4): the video core captures the frame into shared memory. Analysis and render read it independently. Analysis estimates the camera pose and its uncertainty. Render takes the newest pose estimate, predicts it to this frame if it is older, draws this frame's graphics under the occlusion matte, checks them against the frame (verifier), applies the confidence gate and publishes a fill-and-key layer. The video core mixes the layer into the delayed frame if it arrived in time and outputs on the clock. Audio and ancillary data ride in the same ring slot as the picture, so they get the same delay.
+Per frame (brief §4): "live" in the diagram is NDI first, then SDI (§12.2). The video core captures the frame into shared memory. Analysis and render read it independently. Analysis estimates the camera pose and its uncertainty. Render takes the newest pose estimate, predicts it to this frame if it is older, draws this frame's graphics under the occlusion matte, checks them against the frame (verifier), applies the confidence gate and publishes a fill-and-key layer. The video core mixes the layer into the delayed frame if it arrived in time and outputs on the clock. Audio and ancillary data ride in the same ring slot as the picture, so they get the same delay.
 
 ## 3. Processes and fault domains (brief §2.3)
 
@@ -91,7 +91,7 @@ The video core itself is the remaining single point of failure in composited mod
 
 | Mode | Used for | Rule |
 |---|---|---|
-| `RealTime` | SDI and NDI, and file I/O when measuring timing (T-RTFILE, T-LAYER) | Deadlines of §5.3 apply. Nothing waits for a late stage. |
+| `RealTime` | NDI and SDI, and file I/O when measuring timing (T-RTFILE, T-LAYER) | Deadlines of §5.3 apply. Nothing waits for a late stage. |
 | `Offline` | file to file in CI and accuracy work | Every stage waits for its input, so results are deterministic and independent of host speed. A test can inject lateness (for example "analysis result for frame N arrives after frame N+3 is rendered") to exercise the prediction and gate paths deterministically. |
 
 Timing numbers are only ever taken in `RealTime` mode (§17.3). An `Offline` run proves correctness, never real time.
@@ -187,6 +187,7 @@ The GPU gets `f32` only. Before upload, field geometry is made camera-relative o
 ### 5.1 Clock and frame identity
 
 - The output device's tick is the clock. On SDI the output is locked to house reference, and the camera is locked to the same reference, so input and output run at the same rate with a fixed phase. Without reference the device free-runs and frame slips can occur (§15 row V5).
+- On NDI there is no house reference: the video core ticks on the host clock at 60000/1001 (`DeviceTiming.reference_locked` is `None`), and the sender runs on its own clock. When the two drift apart the input gains or loses a frame now and then; each slip is counted like row V5, and the output never stops ticking.
 - `FrameId` counts input frames per run of the video core; `RunId` changes on every video-core start. Every message about a frame carries both. Timecode is carried and logged, never used as identity.
 - All timing uses `CLOCK_MONOTONIC` (`MonoNs`); wall-clock jumps have no effect.
 
@@ -202,9 +203,11 @@ Latency is measured connector to connector: from the first active line of a fram
 | 2 | 16.68 to 33.37 ms | host: publish, analysis and render in parallel, layer published by +19.0 ms after capture (§5.3) |
 | 3 | 33.37 to 50.05 ms | host: layer deadline, mix, hand-off to the device by +24.0 ms after capture; the rest is margin (9.4 ms) |
 | 4 | 50.05 to 66.73 ms | output device lead: the device holds the frame before it leaves (assumed 1 frame, `ASSUMED_DEVICE_LEAD_FRAMES`) |
-| (5) | 66.73 to 83.42 ms | **not used by default.** Used only if HIL measurement (M4-07) shows the device needs 2 frames of lead. `L = 5` still meets the brief. |
+| (5) | 66.73 to 83.42 ms | **not used by default.** Used only if HIL measurement (M4-09) shows the device needs 2 frames of lead. `L = 5` still meets the brief. |
 
 The host window at `L = 4` is `(L - 1 - lead) * 16.683 ms = 33.37 ms`. Nothing in the system may raise `L` at run time to absorb lateness; lateness is absorbed by prediction (§7.5) and by skipping the layer (§5.4).
+
+Over NDI (§12.3) there are no connectors: latency is measured from timestamps instead (T-LAT, NDI variant). The rule is the same: output frame index = input frame index + `L` on every frame. The NDI sender's and receiver's own buffering and the network are outside the host and outside `L`; results say so.
 
 ### 5.3 Per-stage time budget
 
@@ -257,6 +260,8 @@ If it fails, these mitigations are evaluated in this order; the one adopted is a
 
 One format in Phase 1: `VideoFormat::HD_1080P59_94_10BIT_422`: 1920 x 1080 progressive, 60000/1001 Hz, Y'CbCr 4:2:2 with chroma co-sited with even luma samples, 10-bit, BT.709 primaries, transfer and matrix, limited range (Y' 64 to 940, Cb and Cr 64 to 960 around 512). Any other input is reported as `SignalStatus::WrongFormat` and never converted silently (§15 row V3).
 
+One exception to "never converted", and only in bit depth: an 8-bit 4:2:2 NDI source at 1920 x 1080, 60000/1001 Hz (D-017) is accepted by widening each code to 10 bits at the input, `c10 = c8 * 4` (Y' 16 to 235 becomes 64 to 940, Cb and Cr 16 to 240 become 64 to 960, 128 becomes 512). The internal format stays `HD_1080P59_94_10BIT_422`; there is no 8-bit path. `CaptureInfo` records the source bit depth, and results measured with such an input are labelled "input: NDI, 8-bit source". Resolution, rate, scan and colour are never converted for NDI either.
+
 ### 6.2 Colour path (resolves the open item in D-011)
 
 - Video stays 10-bit Y'CbCr 4:2:2 from capture to output. Nothing converts it to RGB and back.
@@ -269,7 +274,7 @@ One format in Phase 1: `VideoFormat::HD_1080P59_94_10BIT_422`: 1920 x 1080 progr
 | Layout | Where | Definition |
 |---|---|---|
 | `V210` | SDI device buffers and the frame ring on SDI channels | three 10-bit samples per little-endian 32-bit word, Cb Y Cr Y order, 48 pixels per 128 bytes, rows padded to 128 bytes (5120 bytes per row at 1920) |
-| `Planar16` | files, GPU textures, the frame ring on file channels | three planes Y', Cb, Cr; one little-endian `u16` per sample holding the 10-bit code in the low bits; Y' plane 1920 x 1080, each chroma plane 960 x 1080; rows unpadded |
+| `Planar16` | files, GPU textures, the frame ring on file and NDI channels | three planes Y', Cb, Cr; one little-endian `u16` per sample holding the 10-bit code in the low bits; Y' plane 1920 x 1080, each chroma plane 960 x 1080; rows unpadded |
 
 The GPU unpacks `V210` to `Planar16`-equivalent textures and never packs back: the layer it produces has its own layout (§11.3). Layer tiles are 96 pixels wide (§11.3), a multiple of the 48-pixel v210 block, so every tile column starts on a 256-byte boundary of a v210 row and the mixer never splits a 6-pixel group at a tile edge. Any change of tile width must keep it a multiple of 48 (`LAYER_TILE_WIDTH_PX`, unit-tested in `crates/core/src/video.rs`).
 
@@ -279,6 +284,7 @@ The GPU unpacks `V210` to `Planar16`-equivalent textures and never packs back: t
 - Ancillary packets (SMPTE ST 291-1: timecode, captions, other VANC) are carried per frame as `AncPacket`s and re-inserted on output at their original line, unchanged (T-AV).
 - Timecode (ST 12) is carried in its packets and also decoded for logs.
 - File I/O carries audio as a separate stream with the same per-frame grouping. Phase 1 files may have no audio; that is reported, not faked.
+- NDI carries audio per frame (converted to the same 48 kHz, 24-bit grouping) but no SMPTE ancillary data or ST 12 timecode packets; an NDI channel reports "no ancillary data" and T-AV's ancillary checks apply to SDI only.
 
 ## 7. Tracking contract (vision; brief §4.2)
 
@@ -450,7 +456,7 @@ The render produces a **layer**: premultiplied fill and key for this frame, over
 | fill and key | fill = `64 + P_Y`, `512 + P_C` (shaped, premultiplied); key = `64 + A * 876` | key disappears; the switcher shows its own clean camera | the switcher's camera input delayed by exactly `L` frames downstream, or the key is early; a device that outputs fill and key (10-bit YUVA keying only on some cards, docs/RESEARCH.md §4) |
 | both | composited on one output, fill and key on two more | as above per output | as above |
 
-The choice is a gate question (docs/PLAN.md, Open questions).
+The choice was a gate question (docs/PLAN.md, Q5). On the **DeckLink Duo 2**, the SDI card chosen (D-017), the output is **composited**: that card keys at 8-bit only, so 10-bit fill and key is not enabled on it. Fill and key stays designed and tested (M4-09, against the mixer) so it can be switched on with a card that keys at 10-bit. Over NDI (§12.3) the output is composited too; an NDI alpha output is not in Phase 1.
 
 ## 12. I/O traits
 
@@ -460,13 +466,26 @@ The choice is a gate question (docs/PLAN.md, Open questions).
 
 ### 12.2 Backends
 
+Priority (D-017): file -> NDI -> SDI -> ST 2110. The initial build's live input is NDI; SDI on the DeckLink Duo 2 follows (docs/PLAN.md M4).
+
 | Backend | Phase / card | Implementation (D-009) | Notes |
 |---|---|---|---|
-| file in and out | M2-06 | GStreamer through `gstreamer-rs`; the `ffmpeg` command-line tool only as a test reference, never linked | frame count, rate and colour tags checked at every file boundary (D-012); the GStreamer end-of-stream frame loss is reproduced and fixed or reported first |
+| file in and out | M2-06 | GStreamer through `gstreamer-rs`; the `ffmpeg` command-line tool only as a test reference, never linked | frame count, rate and colour tags checked at every file boundary (D-012); the GStreamer end-of-stream frame loss seen on 1.24.2 is reproduced and fixed or reported first (not reproduced on 1.28.9, D-018). Timing runs name their output codec (T-RTFILE, D-018) |
 | image sequence in | M1-04 | the synthetic generator's own output | ground truth travels with it |
-| SDI | M4-07 | GStreamer `decklinkvideosrc`/`sink` first; a thin C++ shim over the vendor SDK as fallback (M4-08); AJA through libajantv2 if the gate picks AJA | vendor SDK fetched by `scripts/bootstrap.sh`, never committed |
-| NDI | M4-09 | NDI runtime loaded at run time; the program runs cleanly without it | never commit the SDK |
+| NDI in and out | M4-07 (backend), M4-08 (live run) | NDI runtime loaded at run time; the program runs cleanly without it and reports "NDI unavailable" | the initial build's live input; any sender, chosen at run time (§12.3); 8-bit sources widened to 10 bits (§6.1); never commit the SDK |
+| SDI | M4-09 | GStreamer `decklinkvideosrc`/`sink` on the **DeckLink Duo 2** first; a thin C++ shim over the vendor SDK as fallback (M4-10) | composited output on the Duo 2 (§11.4); vendor SDK fetched by `scripts/bootstrap.sh`, never committed |
 | ST 2110 | later phase | GStreamer RTP raw + PTP, or Intel MTL | desk study only |
+
+### 12.3 NDI input: any sender, chosen at run time
+
+D-019. The NDI input is not tied to a fixed sender:
+
+- **Discovery.** The backend lists the senders the NDI runtime finds (name and address). Because discovery may not cross subnets, a source can also be given by hand, by NDI name or by address.
+- **Selection.** By command-line flag now (`--ndi-source <name or address>`; `--ndi-list` prints what discovery finds and exits), and through the control API (§14, `channels` area) and the operator UI later (M5-01, docs/design/UI.md). **Re-selection** goes to a running video core through its control socket (§13.4) and needs no restart: the input closes the old receiver and opens the new one; frames meanwhile are `NoSignal` (§15 V2: black out at the same timing, graphics cut), and graphics return through re-acquire.
+- **Format.** The input accepts whatever the sender offers and reports it in `CaptureInfo`. 1080p59.94 4:2:2 (8 or 10-bit, §6.1) is the expected format and the only one accepted for on-air output; any other resolution, rate or scan is `SignalStatus::WrongFormat` (§15 V3: alarm, black output at the same timing, graphics cut, no crash), and the input recovers when the sender changes back or another source is selected.
+- **Picture.** Any picture exercises the clock, delay and composite path. Line placement needs a field the solver can map (markings in view, or a hand-calibrated shot, M2-03); line-placement results only count when the source showed a field view, and reports say which it was.
+- **Runtime optional.** Without the NDI runtime the video core starts, lists no sources and reports "NDI unavailable"; a configured NDI input stays `NoSignal`.
+- **Clock.** NDI has no house reference: §5.1 (host-clock tick, counted slips).
 
 ## 13. IPC
 
@@ -494,7 +513,7 @@ The serialisation format is chosen and pinned in M4-01.
 
 ### 13.4 Video-core local control socket
 
-The video core listens on one local Unix socket only, owned by the service user, with exactly these commands: status, mix enable, mix disable (emergency clean). The control API's emergency clean (§14) uses it, so taking graphics off air does not depend on the render.
+The video core listens on one local Unix socket only, owned by the service user, with exactly these commands: status, mix enable, mix disable (emergency clean), and, on a channel with an NDI input, list sources and select source (§12.3). The control API's emergency clean (§14) uses it, so taking graphics off air does not depend on the render.
 
 ## 14. Control API (outline for Companion; brief §3)
 
@@ -503,7 +522,7 @@ Everything an operator can do is reachable through a documented HTTP + WebSocket
 | Area | Endpoints (outline) |
 |---|---|
 | health | `GET /health` (per process and channel: state, latency `L`, counters, alarms); `GET /metrics` |
-| channels | `GET /channels`; `GET /channels/{ch}` (gate states, `e95_m`, identity, pose source, analysis rate) |
+| channels | `GET /channels`; `GET /channels/{ch}` (gate states, `e95_m`, identity, pose source, analysis rate); `GET /channels/{ch}/sources` and `PUT /channels/{ch}/source` (NDI discovery and selection, §12.3) |
 | game state | `GET /game`; `PUT /game` (sport-defined variables, validated by the sport schema); `POST /game/actions/{action}` (sport-defined actions with parameters, for example nudge) |
 | graphics | `GET /graphics`; `POST /graphics/{id}/take`; `POST /graphics/{id}/out`; `POST /graphics/{id}/cut`; `PUT /graphics/{id}/style` |
 | output | `POST /output/clean` (emergency: all graphics cut, through the video core socket, §13.4); `POST /output/normal`; `GET /output` (mode and latency) |
@@ -513,7 +532,7 @@ Everything an operator can do is reachable through a documented HTTP + WebSocket
 | setup | venue, camera and lens calibration resources for the M5 wizards (defined in M5-01 from the approved UI design) |
 | events | `GET /events` (WebSocket): subscribe to `state` (on change), `gate` (on change), `metrics` (1 Hz), `alarms` |
 
-Companion: each button is one HTTP request; feedback (tally of take state, gate state, alarms) comes from polling `GET` endpoints or the event socket. A Companion module or a documented generic-HTTP button set is card M5-08. The operator workflow and button layout come from the design lead's approved mockups (M5-00), not from this outline.
+Companion: each button is one HTTP request; feedback (tally of take state, gate state, alarms) comes from polling `GET` endpoints or the event socket. A Companion module or a documented generic-HTTP button set is card M5-08. The operator workflow and button layout come from the design lead's approved mockups (M5-00, docs/design/UI.md, D-020), not from this outline; UI.md §9 lists the API additions M5-01 assesses.
 
 ## 15. Failure behaviour
 
@@ -565,7 +584,7 @@ Hard rules:
 
 - **`notele-engine` never depends on `notele-vision`, `notele-matte` or `notele-render`, directly or through another crate, and never on a GPU or ML crate.** This is what keeps the program path GPU-free (§3.2). Card M1-01 adds a CI check that fails on a forbidden edge.
 - `notele-core` has no third-party dependencies in its public interface. Maths libraries (for example `nalgebra` or `glam`, docs/RESEARCH.md §3) may be used inside a crate's implementation, pinned and recorded, never exposed in a shared type.
-- `unsafe` stays denied workspace-wide. Two scoped, documented exceptions are foreseen: `notele-ipc` (for `mmap`) and a vendor-SDK FFI crate if the SDI fallback is needed (M4-08). Each needs its own `Cargo.toml` lint override, a comment saying why, and reviewer sign-off.
+- `unsafe` stays denied workspace-wide. Two scoped, documented exceptions are foreseen: `notele-ipc` (for `mmap`) and a vendor-SDK FFI crate if the SDI fallback is needed (M4-10). Each needs its own `Cargo.toml` lint override, a comment saying why, and reviewer sign-off.
 - `notele-ipc` is a new crate added by this card (P0-D); it was not in the brief's list. It exists so that the video core, analysis, render and control can share the transport without depending on each other.
 
 ## 17. Observability and evidence
@@ -586,7 +605,7 @@ Every reported number names its host and one evidence class, and test reports ca
 |---|---|---|
 | developer | the macOS worker host or a container on it | correctness, rough cost |
 | CI | GitHub `ubuntu-latest`, lavapipe | correctness on Linux x86_64 and Vulkan, never timing |
-| target | Linux x86_64 + NVIDIA bench or production machine, file I/O | real-time and GPU timing |
+| target | Linux x86_64 + NVIDIA bench or production machine, file or NDI I/O | real-time and GPU timing; over NDI, host latency by timestamp (never connector latency) |
 | HIL | the production machine with its SDI hardware | latency at the connectors, dropped frames, soak, device behaviour |
 
 A test whose acceptance needs target or HIL evidence cannot pass on a lower class; it reports "not run" (brief §2.5, T-EVIDENCE).
@@ -634,6 +653,6 @@ These are implementation choices for Phase 1 cards, inside the contracts above; 
 - whether hot-standby analysis is needed (M4-05 measures restart time, §3.3);
 - which shared-GPU mitigation, if any, is needed (M4-06 measures it, §5.5; options 1 to 4 stay inside the contracts, option 5 would be a SPEC change);
 - whether a systemd watchdog kills a hung video core (M4-05, from T-VCORE values, §3.3);
-- the output device's lead, which decides `L = 4` or `L = 5` (M4-07, §5.2).
+- the output device's lead, which decides `L = 4` or `L = 5` (M4-09 on SDI, §5.2).
 
 Questions that need Caleb are in docs/PLAN.md, "Open questions for Caleb".

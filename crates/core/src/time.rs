@@ -181,7 +181,7 @@ pub const STAGE_DEADLINES_US: [StageDeadline; 12] = [
 
 /// Output device lead assumed by the budget: the device must hold a frame
 /// this many frames before it starts to leave the connector (SPEC §5.2).
-/// Measured per device in card M4-07; if it is 2, the channel runs at the
+/// Measured per SDI device in card M4-09; if it is 2, the channel runs at the
 /// 5-frame latency instead.
 pub const ASSUMED_DEVICE_LEAD_FRAMES: u32 = 1;
 

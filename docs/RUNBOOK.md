@@ -29,7 +29,7 @@ Written by M6-04. Alarms and what each means (SPEC §17.2), operator re-seed, pr
 
 ## 6. Hardware-in-the-loop scripts
 
-Written by M4-07 and M4-10. `scripts/hil/latency.sh`, `scripts/hil/soak.sh`: how to run them, how long they take, which report file to hand back.
+Written by M4-08, M4-09 and M4-11. `scripts/hil/ndi-loop.sh` and `scripts/hil/ndi-latency.sh` (NDI, target class), `scripts/hil/latency.sh`, `scripts/hil/soak.sh` (SDI, HIL): how to run them, how long they take, which report file to hand back.
 
 ## 7. Diagnostics
 

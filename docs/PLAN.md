@@ -28,15 +28,15 @@ M2  M2-01 (footage) ─ M2-02 ─ M2-03 ─┬─ M2-07 (M2 tag)
 M3  M1-05 ─ M3-01 ─ M3-02 ─ M3-03 ─┐
              M1-02 ─ M3-04 ─────────┼─ M3-05 ─ M3-06 (M3 tag)
                                     │
-M4  M1-01 ─ M4-01 ─ M4-02 ─┬─ M4-03 (needs M3-04) ─┐
-                           ├─ M4-04 (needs M2-05, M3-05)
-                           └───────────────────────┴─ M4-05 ─ M4-06 (bench) ─ M4-07 (SDI) ─ M4-10 (soak, M4 tag)
-                                                                     M4-08 (if needed), M4-09 (NDI)
-M5  M5-00 (design) ─ M5-01 ─ M5-02 ─ M5-03 ─ M5-04..M5-08 ─ M5-09 (M5 tag)
+M4  M1-01 ─ M4-01 ─ M4-02 ─┬─ M4-03 (needs M3-04) ─────────┬─ M4-05 ─ M4-06 (bench) ─┐
+                           ├─ M4-04 (needs M2-05, M3-05) ──┘                         │
+                           └─ M4-07 (NDI backend) ───────────────────────────────────┴─┬─ M4-08 (NDI live) ───┬─ M4-11 (soak, M4 tag)
+                                                                                       └─ M4-09 (SDI, Duo 2) ─┘   M4-10 (only if needed, after M4-09)
+M5  M5-00 (design, done) ─ M5-01 ─ M5-02 ─ M5-03 ─ M5-04..M5-08 ─ M5-09 (M5 tag)
 M6  M6-01 ─ M6-02 ─ M6-03 ─ M6-04 ─ M6-05 (v1.0 tag)
 ```
 
-Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04 to M2-06) runs alongside M2-01 to M2-03; M4-01 and M4-02 can start once M1 is tagged, alongside M3; M5-00 (design) can start at the gate. The engineering lane is one profile, so serial throughput is the main schedule risk (org plan); the graph is ordered so that the hardware-dependent cards (M4-06 onward) are reached early enough to surface hardware gaps.
+Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04 to M2-06) runs alongside M2-01 to M2-03; M4-01 and M4-02 can start once M1 is tagged, alongside M3; M4-07 (NDI backend) can start once M4-02 is merged, alongside M4-03 to M4-06; M5-00 (design) is done (D-020). The engineering lane is one profile, so serial throughput is the main schedule risk (org plan); the graph is ordered so that the hardware-dependent cards (M4-06 onward) are reached early enough to surface hardware gaps.
 
 ## Phase 1: Down & Distance v1 (brief §7)
 
@@ -96,10 +96,11 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 *Done when* annotated frames from Caleb's clips meet the accuracy target and the keyer keeps players in front of the line (brief §7). Tag `v0.2.0`.
 
 **M2-01 Real footage intake**
-- Outcome: Caleb's clips placed under `testdata/real/` (outside git), `MANIFEST.md` and checksums in git, each clip described by camera, lens, shot types and lighting, no venue or organisation names (AGENTS.md rule 9).
-- Accept: `sha256sum -c` passes; manifest covers the gate footage list (Open questions Q2).
-- Prove: `bash scripts/check-testdata.sh`; `bash scripts/check-hygiene.sh`.
-- After: gate approval. Lane: eng. **Caleb: footage.**
+- Outcome: Caleb's clips placed under `testdata/real/` (outside git), `MANIFEST.md` and checksums in git, each clip described by camera, lens, shot types, lighting and source (camera recording or NDI), no venue or organisation names (AGENTS.md rule 9). Plus a recorder for Caleb's live source (D-019): `notele-tools record-ndi` lists the NDI senders on the network (or takes a source name or address by hand), records a clean clip from the selected source as 1080p59.94 10-bit 4:2:2 ProRes 422 HQ (8-bit NDI codes widened to 10 bits, SPEC §12.3), refuses any other source format, and checks frame count, rate and colour tags of what it wrote (T-FILEIO checks). It uses the NDI path of D-009 (NDI runtime loaded at run time) and reports "NDI unavailable" without the runtime. Clips recorded this way feed `REAL-ANN` and are marked "source: NDI, 8-bit" in the manifest (D-017).
+- Accept: `sha256sum -c` passes; manifest covers the gate footage list (Open questions Q2); a clip recorded from an NDI source passes the T-FILEIO checks and its manifest entry names the source type; without the runtime the recorder exits cleanly with "NDI unavailable".
+- Prove: `bash scripts/check-testdata.sh`; `bash scripts/check-hygiene.sh`; `cargo run -p notele-tools --release --features ndi -- record-ndi --list`.
+- Crates / SPEC: tools, testdata / §6.1, §12.3.
+- After: gate approval. Lane: eng. **Caleb: footage**; for the recorder, an NDI source on the network and the NDI runtime on the recording machine.
 
 **M2-02 Annotation tool**
 - Outcome: `notele-tools annotate`: click field points (marking intersections by marking id), true line positions and occluder masks on chosen frames; saves annotations as JSON next to the manifest (outside git).
@@ -187,7 +188,7 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 
 ### M4: Real-time engine and live I/O
 
-*Done when* it holds 1080p59.94 at fixed latency through SDI, video continues when analysis is killed and graphics recover within 2 s, and the soak passes (brief §7). File to file faster than real time first, then SDI and NDI once hardware is available. Tag `v0.4.0`.
+*Done when* it holds 1080p59.94 at fixed latency through SDI, video continues when analysis is killed and graphics recover within 2 s, and the soak passes (brief §7). Order (D-017, D-019): file to file faster than real time first (M4-06); then **NDI**, the live input of the initial build (M4-07, M4-08); then **SDI** on the DeckLink Duo 2 (M4-09); then the soak. The tag keeps the brief's done-when, so it needs the SDI card. Card ids were renumbered with this order (D-019); no M4 card existed on the board. Tag `v0.4.0`.
 
 **M4-01 IPC crate**
 - Outcome: frame ring, layer ring, status blocks, message channels, protocol versioning (SPEC §13), with the scoped `unsafe` exception documented.
@@ -222,66 +223,74 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M4-03, M4-04. Lane: eng. Caleb: —
 
 **M4-06 Target timing on the Linux + NVIDIA machine**
-- Outcome: the first target-class numbers: T-RTFILE, T-LAYER, T-CRASH and T-WRONG real-time variant on the bench or dev machine; per-stage budget table of SPEC §5.3 filled with measured values; CUDA/TensorRT EP measured; the shared-GPU measurement of SPEC §5.5: render stage p99 and max (`RenderLayer`, and `RenderUpload` to `LayerPublish`) with analysis idle vs loaded at full rate vs detection forced to overrun into the render window; budgets changed only through a SPEC PR with this evidence.
+- Outcome: the first target-class numbers: T-RTFILE, T-LAYER, T-CRASH and T-WRONG real-time variant on the bench or dev machine; per-stage budget table of SPEC §5.3 filled with measured values; CUDA/TensorRT EP measured; the shared-GPU measurement of SPEC §5.5: render stage p99 and max (`RenderLayer`, and `RenderUpload` to `LayerPublish`) with analysis idle vs loaded at full rate vs detection forced to overrun into the render window; budgets changed only through a SPEC PR with this evidence. Before the T-RTFILE pass run, the file-output encoder options are measured on the machine (D-018: the spike on the dev machine was limited by the ProRes encode, not the GPU): in-process encode (GStreamer element) against a child process, encoder thread count, and a lossless or raw test output for the real-time check; the report names the output codec of every run. The host's power profile and AC state are recorded with every timing run.
 - Accept: the listed tests pass on target class; with analysis loaded the render chain meets its SPEC §5.3 deadlines at p99; if not, the SPEC §5.5 mitigations are evaluated in order and the chosen one is recorded in DECISIONS; any budget miss becomes a recorded decision and a follow-up card, never a silent change.
 - Prove: `bash scripts/bench/target.sh` (one command, writes `reports/target/<run>`).
-- After: M4-05. Lane: eng (runs on the machine through the agreed access, or Caleb runs the one command). **Caleb: Linux + NVIDIA machine access (Q1).**
+- After: M4-05. Lane: eng (runs on the machine through the agreed access, or Caleb runs the one command). **Caleb: Linux + NVIDIA machine access (Q1); the CUDA 13 runtime libraries and TensorRT installed by hand on it (tier 3, D-018).**
 
-**M4-07 SDI backend and HIL latency**
-- Outcome: SDI `VideoInput`/`VideoOutput` through GStreamer's DeckLink elements (or AJA, per Q1), reference lock reporting, measured device lead; `scripts/hil/latency.sh`.
-- Accept: T-LAT, T-INPUT and T-AV on SDI, T-VCORE values reported; `L` fixed at 4 or 5 from the measured lead.
+**M4-07 NDI backend: the initial build's live input, and NDI output**
+- Outcome: `ndi:` `VideoInput` and `VideoOutput` in `notele-io` behind the `ndi` Cargo feature, with the NDI runtime loaded at run time (D-009); without the runtime the video core runs and reports "NDI unavailable". Per SPEC §12.3 (D-019): the input is **any NDI sender on the network, chosen at run time**: discovery lists the senders the runtime finds, and a source can be given by name or address by hand for networks where discovery does not cross subnets; selection by command-line flag now (`notele-video --ndi-source <name or address>`, `--ndi-list`) and through the control API and the operator UI later (M5-01; docs/design/UI.md §5.2); re-selection on a running video core through its control socket (SPEC §13.4), without a restart. The input takes whatever the sender offers and reports it: 1080p59.94 is the expected format and the only one accepted for on-air output; anything else goes the wrong-format path (SPEC §6.1, §15 V3: alarm, black output at the same timing, graphics cut, no crash) and recovers when the format returns or another source is selected. 8-bit sources feed the 10-bit internal path unchanged: codes are widened to 10 bits at the input (D-017). NDI audio is carried per frame; NDI has no SMPTE ancillary data, which is reported, not faked.
+- Accept: T-NDI; T-INPUT and T-AV, NDI variants; a frame-accurate loop through another NDI receiver or sender (T-FILEIO-style frame-count checks); the default build has no NDI dependency (feature off).
+- Prove: `cargo test -p notele-io --features ndi`; `cargo run -p notele-engine --release --features ndi --bin notele-video -- --ndi-list`; `bash scripts/hil/ndi-loop.sh --minutes 10`.
+- Crates / SPEC: io, engine / §5.1, §6.1, §12, §13.4, §15 (V2, V3).
+- After: M4-02. Lane: eng. Caleb: an NDI source on the network and the NDI runtime installed on the machine (by hand).
+
+**M4-08 NDI live run: the initial live build**
+- Outcome: the whole engine (M4-02 to M4-05) running live from a selected NDI source on the Linux + NVIDIA machine, output over NDI (or to file); `scripts/hil/ndi-latency.sh`; the initial live overlay test. The source must show a field the solver can map: a camera on a field with markings, or a hand-calibrated shot (M2-03). Any picture exercises the clock and composite path, but line-placement results count only on a field view, and the report says which it had (D-019).
+- Accept: T-LAT (NDI, timestamp): output frame index = input index + `L` on every frame, with the host latency reported and labelled as not connector to connector; T-CRASH and T-INPUT with NDI input; T-VCORE, NDI variant (reported); a contact sheet from the live run; every result labelled "input: NDI, 8-bit source" (D-017).
+- Prove: `bash scripts/hil/ndi-latency.sh --minutes 10`; `bash scripts/crash-test.sh --rounds 20 --systemd --input ndi`.
+- After: M4-06, M4-07. Lane: eng. **Caleb: an NDI camera source showing a marked field (or a hand-calibrated shot) and the Linux + NVIDIA machine; runs the scripts.**
+
+**M4-09 SDI backend and HIL latency on the DeckLink Duo 2**
+- Outcome: SDI `VideoInput`/`VideoOutput` through GStreamer's DeckLink elements on the **Blackmagic DeckLink Duo 2** (D-017), reference lock reporting, measured device lead; `scripts/hil/latency.sh`. Output is **composited**: the Duo 2 keys at 8-bit only, so 10-bit fill and key is not enabled on it; fill and key stays designed and tested against the mixer so it can be switched on with a card that keys at 10-bit (D-017, SPEC §11.4). The live-input behaviour built in M4-07 (signal status, format checks, input re-selection) is reused. Map connectors by sub-device index and duplex mode, not by the number in the device name (on a Duo 2 with Desktop Video 16.4, "DeckLink Duo (n)" was sub-device n-1 and did not follow the SDI connector label).
+- Accept: T-LAT, T-INPUT, T-AV and T-VCORE on SDI; `L` fixed at 4 or 5 from the measured lead.
 - Prove: `bash scripts/hil/latency.sh --minutes 10` (Caleb runs it, report returned).
-- After: M4-06. Lane: eng. **Caleb: production machine with SDI card, loopback cable, house reference; runs the script.**
+- After: M4-06, M4-07. Lane: eng; started after M4-08 in the lane's order (NDI first). **Caleb: the production machine with the Duo 2 and Desktop Video installed, loopback cable, house reference; runs the script.**
 
-**M4-08 SDK shim fallback (only if M4-07 shows the GStreamer element cannot meet the contract)**
+**M4-10 SDK shim fallback (only if M4-09 shows the GStreamer element cannot meet the contract)**
 - Outcome: thin C++ shim over the vendor SDK in its own FFI crate (scoped `unsafe`), SDK fetched by `bootstrap.sh`, never committed.
-- Accept: same as M4-07. After: M4-07. Lane: eng. Caleb: approve the SDK download in `bootstrap.sh`.
+- Accept: same as M4-09. After: M4-09. Lane: eng. Caleb: approve the SDK download in `bootstrap.sh`.
 
-**M4-09 NDI backend**
-- Outcome: NDI input and output with the runtime loaded at run time; clean behaviour without it.
-- Accept: runs and reports "NDI unavailable" without the runtime; with it, frame-accurate loop through another NDI device (T-FILEIO-style count checks).
-- Prove: `cargo test -p notele-io --features ndi`; `bash scripts/hil/ndi-loop.sh`.
-- After: M4-02. Lane: eng. Caleb: an NDI source and the runtime installed on the machine.
-
-**M4-10 Soak and M4 release**
-- Outcome: `scripts/hil/soak.sh`; T-SOAK passed; README; tag `v0.4.0`.
+**M4-11 Soak and M4 release**
+- Outcome: `scripts/hil/soak.sh`; T-SOAK passed on SDI; README; tag `v0.4.0`.
 - Prove: `bash scripts/hil/soak.sh --hours 4` (Caleb runs it).
-- After: M4-07. Lane: eng + review. **Caleb: a 4-hour run on the hardware.**
+- After: M4-08, M4-09. Lane: eng + review. **Caleb: a 4-hour run on the hardware.**
 
 ### M5: Operator app
 
 *Done when* Caleb runs a recorded half from the UI and a Stream Deck without editing a config file (brief §7). Tag `v0.5.0`.
 
-**M5-00 Operator UI/UX design**
+**M5-00 Operator UI/UX design** (**done**: Caleb approved rev 2, 2026-11-29, D-020)
 - Outcome: Caleb-approved mockups and flows for setup wizards (venue, camera, lens, keyer), live operation (game-state entry, take/out, preview and program, alarms, gate state), show files, and the Stream Deck button layout. The engineering side supplies SPEC §14 and the toolkit constraint (egui, D-010).
-- Accept: Caleb approves the mockups.
-- After: gate approval (can run in parallel with M1 to M4). Lane: **design (usopp)**. Caleb: review and approve the design.
+- Delivered: **`docs/design/UI.md`** (rev 2, final) with the 14 mockup pages in `docs/design/img/`. It is the design M5-01 onward build to; its §9 lists the API needs M5-01 assesses, and its "Decided" section holds Caleb's ten answers.
+- Accept: Caleb approves the mockups (done).
+- After: gate approval. Lane: **design (usopp)**. Caleb: review and approve the design (done).
 
 **M5-01 Control process and API v1**
-- Outcome: `notele-control` with the SPEC §14 surface, OpenAPI document, event socket, persistence, emergency clean through the video-core socket.
+- Outcome: `notele-control` with the SPEC §14 surface, OpenAPI document, event socket, persistence, emergency clean through the video-core socket; the additions docs/design/UI.md §9 asks for (staged game state with TAKE/OUT, shared entry buffer, undo, per-graphic toggle, rule overrides, UI hints, alarm acknowledge, keyer trial, setup resources, key-feedback events), each accepted or answered with a recorded reason; NDI source listing and selection for the video core (SPEC §12.3).
 - Accept: API contract tests from the OpenAPI document; emergency clean takes graphics off within one frame even with render stopped.
 - Prove: `cargo test -p notele-api`; `bash scripts/api-smoke.sh`.
 - After: M4-02, M5-00. Lane: eng. Caleb: —
 
 **M5-02 Football rule graphics as data**
-- Outcome: game state, actions and rule graphics for football in the sport file: first-down line, line of scrimmage, goal-to-go (no first-down line), fourth-down colour, red-zone tint, nudge; snapshot publication.
+- Outcome: game state, actions and rule graphics for football in the sport file: first-down line, line of scrimmage, goal-to-go (no first-down line), fourth-down colour, red-zone tint, nudge; snapshot publication. The state holds the line to gain as a variable and derives the distance (docs/design/UI.md §4.2 data-model note), so NEXT DOWN keeps the line to gain while the ball moves.
 - Accept: T-ONE-ENGINE (football part); state-transition tests for every action.
 - Prove: `cargo test -p notele-api rules::`; `cargo test -p notele-core sport::football`.
 - After: M5-01, M1-03. Lane: eng. Caleb: —
 
 **M5-03 Operator app shell**
-- Outcome: `notele-app` (egui/eframe on wgpu) per M5-00: preview and program from shared memory, take and out with fades, alarms and gate state, show load and save.
+- Outcome: `notele-app` (egui/eframe on wgpu) per docs/design/UI.md (§3, §4, §7, §10, §11): preview and program from shared memory, take and out with fades, alarms and gate state, show load and save.
 - Accept: matches the approved design; preview latency reported; app crash leaves output untouched (T-CRASH row U1).
 - Prove: `cargo test -p notele-app`; `cargo run -p notele-app --release -- --demo`.
 - After: M5-01. Lane: eng. Caleb: —
 
-**M5-04 Setup wizards** (venue, camera, lens, field preset; wraps M2-03). **M5-05 Live keyer tuning.** **M5-06 Game-state entry** (keypad and hotkeys for ball position, direction, distance, down). **M5-07 Show files.** **M5-08 Companion integration** (module or documented HTTP button set; feedback from the event socket).
-- Each: Outcome per M5-00's design; Accept: flows from the design run end to end in a scripted UI test plus API tests; Prove: `cargo test -p notele-app <area>::` and the README steps. After: M5-03 (M5-08 after M5-01). Lane: eng. Caleb: M5-08 needs a Companion host and Stream Deck to try.
+**M5-04 Setup wizards** (venue, camera, lens, field preset; wraps M2-03; docs/design/UI.md §5.1 to §5.3). **M5-05 Live keyer tuning** (§5.4; preview-only trial if it fits the render budget, else live edits with a one-key revert: Decided item 5). **M5-06 Game-state entry** (keypad and hotkeys for ball position, direction, distance, down; §4.2, §7). **M5-07 Show files** (§6). **M5-08 Companion integration** (module or documented HTTP button set; feedback from the event socket; the 32-key layout of §8 with TAKE, OUT and CLEAN on the same keys on both pages).
+- Each: Outcome per docs/design/UI.md; Accept: flows from the design run end to end in a scripted UI test plus API tests; Prove: `cargo test -p notele-app <area>::` and the README steps. After: M5-03 (M5-08 after M5-01). Lane: eng. Caleb: M5-08 needs a Companion host and Stream Deck to try.
 
 **M5-09 Recorded-half acceptance run and release**
 - Outcome: T-UI-HALF passed; README; tag `v0.5.0`.
 - Prove: Caleb's run, logged through the API; `cargo run -p notele-tools -- eval wrong --from-log <run>`.
-- After: M5-04 to M5-08, M4-10. Lane: eng + review. **Caleb: runs a recorded half.**
+- After: M5-04 to M5-08, M4-11. Lane: eng + review. **Caleb: runs a recorded half.**
 
 ### M6: Hardening and packaging
 
@@ -290,7 +299,7 @@ Tag `v1.0.0` when done.
 - **M6-01 Versioned settings with atomic writes and migration** (T-SETTINGS). After: M5-07.
 - **M6-02 Diagnostics bundle** (T-DIAG). After: M6-01.
 - **M6-03 Installer**: packages, systemd units, real-time limits (`rtkit` or `CAP_SYS_NICE`), model and GPU-kernel caches prepared at install, version-consistency check (SPEC §15 S2). Prove: install on a clean machine from the README, then `bash scripts/hil/latency.sh --minutes 2`. After: M6-02. Caleb: a clean install target.
-- **M6-04 Game-day runbook** including the bypass (docs/RUNBOOK.md), rehearsed once with T-VCORE values. After: M6-03, M4-07. Caleb: rehearses it.
+- **M6-04 Game-day runbook** including the bypass (docs/RUNBOOK.md), rehearsed once with T-VCORE values. After: M6-03, M4-09. Caleb: rehearses it.
 - **M6-05 v1.0.0 release**: full ACCEPTANCE index rerun on target and HIL, contact sheets, tag. After: M6-04. Lane: eng + review. Caleb: approve release.
 
 Lanes for M6: eng, except deployment onto the production machine, which is handed to whoever operates that machine (to be named at the gate, Q1).
@@ -300,12 +309,12 @@ Lanes for M6: eng, except deployment onto the production machine, which is hande
 The first live use needs less than all of Phase 1. Minimum, in this order:
 
 1. M1 to M3 complete: tracking, identity and the gate proven on synthetic and on Caleb's real footage (T-WRONG = 0, T-CONFCAL, T-REACQ).
-2. M4-01 to M4-07 and M4-10: the real-time engine on the production machine through SDI, with T-LAT, T-CRASH and T-SOAK passed on that machine.
+2. M4-01 to M4-09 and M4-11: the real-time engine live from an NDI source first (M4-08, the initial build), then on the production machine through SDI on the DeckLink Duo 2, composited (D-017), with T-LAT, T-CRASH and T-SOAK passed on that machine.
 3. From M5: M5-01 (API with emergency clean), M5-02 limited to the **first-down line and line of scrimmage**, and M5-08 (Stream Deck control through Companion). The full operator app (M5-03 to M5-07) can follow; setup can be done with the M2-03 tools and an agent's help for the first venue.
-4. From M6: M6-04, the game-day runbook with a rehearsed bypass. On air, the engine output goes to a switcher input whose fallback is the clean camera (in composited mode) or the clean camera under the key (fill and key, Q5).
+4. From M6: M6-04, the game-day runbook with a rehearsed bypass. On air, the engine output goes to a switcher input whose fallback is the clean camera (composited mode; fill and key needs a card that keys at 10-bit, which the Duo 2 does not, D-017).
 5. Cameras: only the cameras Caleb names for the first use (Q6), each calibrated (M2-03) and soaked.
 
-Not needed for the first use: NDI (M4-09), the SDK shim unless required (M4-08), goal-to-go, fourth-down colour, red-zone tint and nudge (useful, low risk to add next), the M6 installer (a manual install is acceptable once, with the runbook).
+Not needed for the first use: the SDK shim unless required (M4-10), goal-to-go, fourth-down colour, red-zone tint and nudge (useful, low risk to add next), the M6 installer (a manual install is acceptable once, with the runbook). NDI is no longer on this list: it is the initial build's live input (D-017, D-019).
 
 ## Dependency and licence gate (brief §2.8, D-005)
 
@@ -337,7 +346,7 @@ Headings only.
 
 Each has a recommendation, except Q9, which Caleb has already answered. Q1 to Q6 are the brief §10 list; Q7 onward came out of Phase 0.
 
-**Q1. Production machine, GPU and SDI card; Linux dev and bench machine; GPU for workers.**
+**Q1. Production machine, GPU and SDI card; Linux dev and bench machine; GPU for workers.** Partly answered: the SDI card is a **DeckLink Duo 2**, and the initial build's live input is NDI (D-017); the dev machine (Framework 16, RTX 5070) ran the spike on 2026-11-29 (D-018).
 The workers' host has no NVIDIA GPU and no Linux (docs/STATUS.md). The Linux + NVIDIA bench box was unreachable during Phase 0, so there are **no target numbers** for any timing in SPEC §5.3; everything measured so far is developer evidence. Recommendation: (a) confirm the dev and bench machine (brief assumption: Framework 16 with RTX 5070, Linux) and give the engineering lane a bounded way to run `scripts/bench/target.sh` on it, or agree that Caleb runs it and returns the report; this is needed before M4-06 and is useful as early as M3-01 (GPU inference time). (b) Production machine: a desktop Linux x86_64 box with a current NVIDIA GPU, CPU cores to spare for the real-time threads, and one SDI card. The GPU class is not yet evidenced: recommend deciding it from the M4-06 numbers on the dev machine's GPU, not before. (c) SDI card: if separate fill and key is wanted at 10-bit, the card must support 10-bit YUVA keying (in the research, DeckLink 8K Pro G2-class; Duo 2, Quad 2 and 4K Extreme 12G do not). If composited output only, a DeckLink card is fine; AJA (libajantv2, MIT, MIT/GPL driver) is the licence-cleanest alternative. Recommendation: DeckLink 8K Pro G2-class unless Caleb already has a card.
 
 **Q2. Test footage.**
@@ -349,7 +358,7 @@ For each camera: position (rough is fine, calibration refines it), head type, le
 **Q4. Field details.**
 Surface (grass or synthetic), crown if known, paint and logo layout, or permission to measure. Recommendation: measure the crown and a few marking positions once (a survey or a laser level along a few cross-field lines); without it M2-03 fits the crown from footage, with less certainty, and the gate pays for it in wide shots.
 
-**Q5. Composited output, fill and key, or both.**
+**Q5. Composited output, fill and key, or both.** Answered for the Duo 2: composited (D-017; the card keys at 8-bit only).
 Composited is the brief default and the simplest to cable. Fill and key keeps the clean camera on air in the switcher if the engine fails (SPEC §11.4, §15 V1), but needs the camera input delayed by exactly `L` frames on the switcher side and a card that keys at 10-bit. Recommendation: **composited for the first use**, with the runbook bypass routing the clean camera; design and test fill and key in M4 so it can be switched on later.
 
 **Q6. Cameras for the first live use, and the date.**
@@ -368,7 +377,7 @@ The repo is public so GitHub Actions runs on free public-repo minutes; the hygie
 Recommendation: egui/eframe on wgpu (D-010): same GPU stack as the engine, MIT OR Apache-2.0, video as a texture without a CPU copy. Touch is basic; if the operator surface must be touch-first, that is a design question for M5-00.
 
 **Q11. Default latency.**
-SPEC §5.2 fixes `L = 4` frames (about 67 ms) by default, inside the brief's limit of 5, with one frame of measured margin kept in reserve; `L = 5` only if the SDI device needs two frames of lead. Recommendation: approve 4 as the default target, final value from the M4-07 measurement.
+SPEC §5.2 fixes `L = 4` frames (about 67 ms) by default, inside the brief's limit of 5, with one frame of measured margin kept in reserve; `L = 5` only if the SDI device needs two frames of lead. Recommendation: approve 4 as the default target, final value from the M4-09 measurement (SDI on the Duo 2; this card was M4-07 before D-019).
 
 **Q12. Availability in very wide shots.**
 The brief's pixel accuracy targets do not by themselves keep the line within 6 in on very wide shots (docs/ACCEPTANCE.md §8): at the real-footage target of 2.5 px RMS, the gate will fade the line on the widest shots rather than risk a wrong one. The conservative `e95_m` that T-CONFCAL now requires (SPEC §8.2, about 1.5 times the propagated value) widens that loss. Recommendation: accept that (rule 1 wins), and decide at M3-06 with measured availability per shot width, using the shot widths actually in Caleb's footage, whether to invest in more accuracy for wide shots.
