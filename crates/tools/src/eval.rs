@@ -614,7 +614,8 @@ fn synline_main(args: &[String]) -> Result<bool, String> {
     let mut integrity = Integrity::default();
     let mut by_sub: BTreeMap<String, Tally> = BTreeMap::new();
     let mut clips_json = Vec::new();
-    // One tile per sub-suite: the middle frame of its first clip.
+    // One tile per sub-suite: the middle frame of its first clip that shows
+    // paint (clips built to show none are skipped).
     let mut tiles: Vec<Option<Tile>> = vec![None; sheet::TILES];
     let t0 = std::time::Instant::now();
     for clip in m.clips() {
@@ -625,7 +626,11 @@ fn synline_main(args: &[String]) -> Result<bool, String> {
         let sub = clip["sub_suite"].as_str().unwrap_or_default().to_owned();
         let slot = suite::SUB_SUITES.iter().position(|s| *s == sub);
         let sheet_frame = slot
-            .filter(|k| a.contact_sheet.is_some() && tiles[*k].is_none())
+            .filter(|k| {
+                a.contact_sheet.is_some()
+                    && tiles[*k].is_none()
+                    && clip["expect"]["check"] != "NoPaint"
+            })
             .map(|_| clip["frames"].as_u64().map_or(0, |f| (f / 2) as u32));
         let (t, tile) = eval_clip(
             &gpu,
