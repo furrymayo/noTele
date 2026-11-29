@@ -181,8 +181,8 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M3-03, M3-04, M2-05. Lane: eng. Caleb: —
 
 **M3-06 M3 evaluation and release**
-- Outcome: all brief §6 accuracy and gating targets reported on `SYN-P1` and the `REAL-ANN` held-out set: T-ACC-SYN, T-ACC-REAL, T-JIT, T-WRONG, T-CONFCAL, T-REACQ; availability per shot width (ACCEPTANCE §8); README; tag `v0.3.0`.
-- Prove: `cargo run -p notele-tools --release -- eval m3 --out reports/m3`.
+- Outcome: all brief §6 accuracy and gating targets reported on `SYN-P1` and the `REAL-ANN` held-out set: T-ACC-SYN, T-ACC-REAL, T-JIT, T-WRONG (full suite, >= 1 000 000 synthetic graphic-frames, with its statistical bound), T-CONFCAL, T-REACQ; availability per shot width (ACCEPTANCE §8); README; tag `v0.3.0`.
+- Prove: `cargo run -p notele-tools --release -- eval m3 --out reports/m3`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-P1 --full` (on demand, not CI).
 - After: M3-05. Lane: eng + review. Caleb: approve tag; decide Q12 with the availability numbers.
 
 ### M4: Real-time engine and live I/O
