@@ -347,3 +347,26 @@ Not done here: the venue file and survey corrections to the nominal layout (M2-0
 - D-012: GStreamer lost the last frame at EOS on 1.24.2 (Linux); reproduce and fix before trusting GStreamer file I/O. **Not reproduced on 1.28.9** (Framework 16, run E: 600 of 600, D-018); the frame-count check stays, and M2-06 still carries the regression test for 1.24.2-era behaviour.
 - CUDA 13 runtime libraries (`libcublas`/`libcublasLt` 13) and TensorRT on the dev machine: hand install (tier 3, D-018), needed when M3-01 measures GPU inference.
 - P0-D: the gate questions are collected, each with a recommendation, in `docs/PLAN.md` "Open questions for Caleb".
+
+## M1-04 synthetic generator (card M1-04)
+
+What exists (`crates/tools/src/synth/`, `notele-tools synth`; docs/DECISIONS.md D-022): a CPU renderer of a sport preset's field (lines, hashes, ticks, numeral boxes as outline frames, generic end-zone fills and logo shapes, turf variation, mowing stripes, distance-attenuated grass texture, stadium and contact shadows, surround and sky) on a flat or crowned surface through `notele-core`'s one projection with a synthetic zoom lens (k1 from -0.06 wide to -0.002 tele), a seeded camera mount and path (`static|pan|zoom|whip|mixed`), capsule-and-sphere occluders on seeded paths, motion blur (subframes from predicted image motion, 180-degree shutter), Gaussian code noise, and the outputs of D-022: `clip.mov` (native v210 QuickTime), `clip.json`, `truth.jsonl`, `matte/*.pgm`, `summary.json`, plus an optional contact sheet. After writing, `synth` measures its own reprojection (D-022 d) and runs the T-FILEIO checks through `ffprobe` and `ffmpeg` as child processes. The scene is data (`ShotSpec`) with a `render_frame` API for card M1-05's sub-suites.
+
+Measured on the worker host (developer evidence, 2026-11-29, release build, `synth --preset ncaa --seed 1 --frames 120`, the host shared with other agents' jobs at load average 11 to 16 on 16 cores):
+
+| Value | Result |
+|---|---|
+| Reprojection, area-accounting estimator (acceptance 1, limit 0.05 px) | N = 152 715 samples over 120 frames: **max 0.0039 px, RMS 0.0010 px** |
+| Excluded samples (counts) | off raster 525 401, off valid radius 0, second marking 8 521, near a stripe end 15 409, no crossing 14 635, zero coverage 0, thin 23 293 |
+| Thin lines, centroid estimator (informational) | N = 23 293: max 0.076 px, RMS 0.029 px |
+| Coverage vs 128 x 128 brute force (edge pixels, 4 poses incl. 0.4 m crown and k1 = -0.25) | N = 240: mean 2.4e-4, max 1.3e-3 of pixel area (targets 1e-3, 5e-3) |
+| Fallback (supersampled) and unusable-footprint pixels, smoke clip | 0 and 0 |
+| T-FILEIO on the smoke clip | ffprobe: v210, yuv422p10le, 1920 x 1080, 60000/1001 both rates, 120 frames, tv, bt709 x3, progressive; ffmpeg decode: 120 of 120 frames, 120 hashes matched |
+| Determinism | rerun of the smoke command into a second directory: `clip.mov`, `clip.json`, `truth.jsonl` and all 120 mattes byte-identical (`cmp`); unit tests: same seed twice and 1 vs 4 threads identical bytes on a 320 x 200 window with blur and occluders; 1 vs 16 threads identical `clip.mov` on a 6-frame clip |
+| Throughput, smoke clip (release) | 120 frames, 662 subframes: **1.02 fps** at load average 6.7 (118.0 s: render 102.7 s, measure 9.6 s, write 3.3 s, ffprobe + decode 2.3 s); 0.93 fps at load average 15.8 (129.7 s, CPU time 608 s, about 4.7 cores available). A quiet host is expected to be well above 1 fps (the clean pass alone scales 12x on the 12 performance cores); not measured quiet |
+| Output sizes, smoke clip | clip.mov 663 553 648 bytes; 120 mattes 497 666 280 bytes; truth.jsonl 2 059 920 bytes; clip.json 201 636 bytes |
+| `cargo test -p notele-tools synth::` (debug build) | 40 passed in 28 s |
+
+Contact sheet: `docs/img/m1-04-contact-sheet.png` (six frames of the smoke clip with the ground-truth overlay: stripe centre lines in cyan, glyph boxes and dressing outlines in yellow, the matte tinted magenta).
+
+Left for M1-05: the sub-suites (`SYN-STATIC`, `SYN-MOTION`, `SYN-OCCL`, `SYN-GATEOFF`, `SYN-AMBIG`) built from `ShotSpec`, the manifest with seeds and checksums, `synth verify`, and the reduced CI set. Left for M1-06: T-SYNLINE against this generator's rendering. Open for Caleb (D-022): FFmpeg on the CI runner (tier 2 today; the synth FILEIO unit test fails on Actions without it). Approximate on purpose: overlapping white markings combine as `min(1, Σ c)` (the estimator excludes such windows); a non-convex `Polygon` marking is still clipped exactly, but a general polygon's point-containment fallback uses the crossing rule; the stadium shadow is one half-plane; the surround beyond the field is a plain apron.
