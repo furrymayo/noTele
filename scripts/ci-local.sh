@@ -9,7 +9,8 @@
 #   3. cargo fmt --all --check
 #   4. cargo clippy --workspace --all-targets --locked -- -D warnings
 #   5. cargo test --workspace --locked, then the GPU tests
-#      (cargo test -p notele-render -- --ignored)
+#      (cargo test -p notele-render -- --ignored) and, when the FFmpeg CLI
+#      is installed, the synth end-to-end T-FILEIO test (NOT RUN otherwise)
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
@@ -38,7 +39,7 @@ require_swrast=0
 for a in "$@"; do
   case "$a" in
     --require-swrast) require_swrast=1 ;;
-    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "ci-local: unknown argument: $a" >&2; exit 64 ;;
   esac
 done
@@ -117,6 +118,15 @@ cargo test --workspace --locked
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 echo "--- GPU tests (notele-render, --ignored)"
 cargo test -p notele-render --locked -- --ignored
+# The synth end-to-end test runs the T-FILEIO checks through the FFmpeg CLI,
+# a bootstrap tier-2 package; CI installs tier 1 only (D-015, D-022). It runs
+# wherever ffprobe and ffmpeg are installed and is reported NOT RUN otherwise.
+echo "--- synth end-to-end + T-FILEIO (notele-tools, --ignored; needs the FFmpeg CLI)"
+if command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1; then
+  cargo test -p notele-tools --locked -- --ignored synth::
+else
+  echo "NOT RUN: synth end-to-end T-FILEIO test: ffprobe/ffmpeg not installed (bootstrap tier 2; CI installs tier 1 only, D-015)" >&2
+fi
 
 step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
