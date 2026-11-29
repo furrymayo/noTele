@@ -7,6 +7,9 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+notele-core = { path = "../core" }
+wgpu.workspace = true
+pollster.workspace = true
 
 [lints]
 workspace = true

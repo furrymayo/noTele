@@ -79,14 +79,24 @@ ipv4_pat='(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9.]|$)'
 secret_pat='BEGIN [A-Z ]*PRIVATE '"KEY"'|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}'
 
 scan() {
-  local label=$1 pat=$2 out
+  local label=$1 pat=$2 strip=${3:-} out
   # Lockfiles are machine-written and full of dotted versions (e.g. "+sdk-1.4.341.0").
   if out=$(git grep -nIE "$pat" -- . ":(exclude)$SELF" ":(exclude)Cargo.lock" ":(exclude)**/Cargo.lock"); then
-    while IFS= read -r line; do bad "$label: $line"; done <<<"$out"
+    while IFS= read -r line; do
+      # Optional: drop tokens matching $strip from the line's text and test
+      # again, so an allowed token never hides a real match beside it.
+      if [ -n "$strip" ] && ! printf '%s\n' "${line#*:*:}" | sed -E "s/$strip//g" | grep -qE "$pat"; then
+        continue
+      fi
+      bad "$label: $line"
+    done <<<"$out"
   fi
 }
+# Semver build metadata such as "+sdk-1.4.341.0" (crate versions in
+# THIRD_PARTY.md must match Cargo.lock exactly) is not an address.
+semver_build='\+[A-Za-z][A-Za-z]*-[0-9]+(\.[0-9]+)+'
 scan "home-directory path" "$home_pat"
-scan "IPv4 literal" "$ipv4_pat"
+scan "IPv4 literal" "$ipv4_pat" "$semver_build"
 scan "secret-looking token" "$secret_pat"
 
 # 8. AGENTS.md must be plain markdown: no HTML comments or hidden elements.

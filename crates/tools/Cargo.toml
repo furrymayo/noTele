@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 notele-core = { path = "../core" }
+notele-render = { path = "../render" }
 serde_json.workspace = true
 
 [lints]

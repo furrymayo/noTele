@@ -8,11 +8,12 @@
 #   2. GPU: select Mesa lavapipe  (software Vulkan, CPU only), never a real GPU
 #   3. cargo fmt --all --check
 #   4. cargo clippy --workspace --all-targets --locked -- -D warnings
-#   5. cargo test --workspace --locked
+#   5. cargo test --workspace --locked, then the GPU tests
+#      (cargo test -p notele-render -- --ignored)
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
-#      the T-HYGIENE report
+#      render-check (T-CONV GPU part, T-SYNLINE analytic), the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
@@ -93,7 +94,7 @@ if [ "$(uname -s)" = "Linux" ]; then
     echo "ci-local: lavapipe ICD not found; install the software rasterizer (scripts/bootstrap.sh --list)" >&2
     exit 1
   else
-    echo "WARNING: lavapipe not installed; GPU tests (when they exist) would use the host GPU." >&2
+    echo "WARNING: lavapipe not installed; the GPU tests use the host GPU." >&2
     echo "WARNING: this run is NOT equivalent to CI." >&2
   fi
 else
@@ -112,12 +113,16 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 step "5/7 cargo test --workspace --locked"
 cargo test --workspace --locked
+# GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
+# GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
+echo "--- GPU tests (notele-render, --ignored)"
+cargo test -p notele-render --locked -- --ignored
 
 step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
 tools() { cargo run -q -p notele-tools --locked -- "$@"; }
 gates_rc=0
-for g in lint-crates lint-types lint-sport lint-licences conv; do
+for g in lint-crates lint-types lint-sport lint-licences conv render-check; do
   echo "--- $g"
   tools "$g" || gates_rc=1
 done
