@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/vision",
+    "crates/matte",
+    "crates/render",
+    "crates/io",
+    "crates/engine",
+    "crates/api",
+    "crates/app",
+    "crates/tools",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+# Dual licence, Caleb 2026-11-28 (docs/DECISIONS.md D-005). Every member crate
+# inherits it with `license.workspace = true`.
+license = "MIT OR Apache-2.0"
+
+# Pin every third-party crate here with an exact version (`=x.y.z`) and record
+# it in THIRD_PARTY.md. Member crates use `foo.workspace = true`.
+[workspace.dependencies]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# No unwrap/expect in the live path. Tests are exempt (clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+# Nothing stubbed is called done: placeholders must not compile into a PR.
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+debug = "line-tables-only"

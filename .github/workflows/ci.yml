@@ -1,0 +1,43 @@
+# CI gate (brief §6): format, clippy with warnings as errors, tests on CPU with a
+# software rasterizer (Mesa lavapipe). The steps live in scripts/ci-local.sh so
+# the identical gate runs on any Linux host without Actions. System packages
+# come from scripts/bootstrap.sh (tier 1), the one dependency list.
+#
+# Heavy benchmarks are NOT run here; they get their own workflow_dispatch-only
+# workflow when they exist.
+name: ci
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: fmt + clippy + test (lavapipe)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: System packages (bootstrap tier 1)
+        run: |
+          bash scripts/bootstrap.sh --print ubuntu | grep -v '^#' > "$RUNNER_TEMP/install.sh"
+          cat "$RUNNER_TEMP/install.sh"
+          bash "$RUNNER_TEMP/install.sh"
+
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustc --version
+
+      - name: Gate (scripts/ci-local.sh)
+        run: bash scripts/ci-local.sh --require-swrast
