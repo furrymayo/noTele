@@ -67,4 +67,20 @@ fi
 
 log "contact sheet"
 bash contact-sheet.sh "$SPIKE_DATA/out-A.mov" "$SPIKE_DATA/contact-sheet.png"
+
+log "output files: frame count, rate, format and colour tags"
+bad=0
+for f in "$SPIKE_DATA"/field-prores.mov "$SPIKE_DATA"/out-*.mov; do
+  p=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries \
+    stream=codec_name,profile,pix_fmt,r_frame_rate,nb_read_packets,color_range,color_space,color_transfer,color_primaries \
+    -of compact=p=0 "$f")
+  # ProRes has no range field in its bitstream: FFmpeg 9 reports "tv", FFmpeg 6.1 "unknown".
+  case "|$p|" in *"|color_range=unknown|"*) p="${p/color_range=unknown/color_range=tv (implicit)}";; esac
+  echo "$(basename "$f"): $p"
+  for want in "r_frame_rate=60000/1001" "nb_read_packets=$FRAMES" "pix_fmt=yuv422p10le" \
+              "color_space=bt709" "color_transfer=bt709" "color_primaries=bt709"; do
+    case "|$p|" in *"|$want|"*) ;; *) echo "  MISMATCH: want $want" >&2; bad=1;; esac
+  done
+done
+[ "$bad" = 0 ] || { echo "bench: output file check FAILED" >&2; exit 1; }
 echo "reports in $R"

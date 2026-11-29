@@ -110,8 +110,10 @@ impl FfmpegWriter {
                 "3",
                 "-vendor",
                 "apl0",
-                "-movflags",
-                "+write_colr",
+                // prores_ks leaves primaries/transfer "unknown" in the frame
+                // header even with -color_trc; the bitstream filter sets them.
+                "-bsf:v",
+                "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
             ]),
             Codec::Ffv1 => cmd.args([
                 "-c:v", "ffv1", "-level", "3", "-slices", "16", "-threads", "16",
@@ -326,9 +328,10 @@ pub mod gst {
             let mut b = gst::Buffer::with_size(self.info.size()).context("alloc buffer")?;
             {
                 let bm = b.get_mut().context("buffer not writable")?;
-                let pts = gst::ClockTime::from_nseconds(self.n * 1_001_000_000 / 60_000);
-                bm.set_pts(pts);
-                bm.set_duration(gst::ClockTime::from_nseconds(1_001_000_000 / 60_000));
+                // Frame n starts at n * 1001/60000 s, in integer nanoseconds.
+                let at = |n: u64| (u128::from(n) * 1_001_000_000_000 / 60_000) as u64;
+                bm.set_pts(gst::ClockTime::from_nseconds(at(self.n)));
+                bm.set_duration(gst::ClockTime::from_nseconds(at(self.n + 1) - at(self.n)));
                 let mut frame = gst_video::VideoFrameRef::from_buffer_ref_writable(bm, &self.info)
                     .map_err(|_| anyhow!("map video frame"))?;
                 let (w, h) = (self.info.width() as usize, self.info.height() as usize);
