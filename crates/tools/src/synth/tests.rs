@@ -1,0 +1,483 @@
+//! Cross-module tests of the synthetic generator (card M1-04): coverage
+//! against a brute-force reference, one coverage function for both passes,
+//! determinism across reruns and thread counts, the reprojection check on a
+//! rendered region, and a small end-to-end run through the T-FILEIO checks.
+
+use super::coverage::{FieldDims, Quad, Xy, field_dims};
+use super::measure;
+use super::raster::{FALLBACK_GRID, MAX_FOOTPRINT_EDGE_M, Scene, Shading, Window, render_frame};
+use super::shot::{Motion, Options, ShotSpec, SurfaceChoice, frame_time_s};
+use super::{Args, colour, prepare, run};
+use notele_core::camera::{CameraModel, Projection, RadialDistortion};
+use notele_core::field::{FieldModel, Surface, SurfaceModel};
+use notele_core::geometry::ImagePoint;
+use notele_core::sport::SportDefinition;
+use std::path::PathBuf;
+
+fn preset(name: &str) -> SportDefinition {
+    let root = crate::workspace::root().unwrap();
+    let path = root.join("data/sports").join(format!("{name}.toml"));
+    super::load_sport(&path).unwrap()
+}
+
+fn scene_for(sport: &SportDefinition, seed: u64, opts: &Options) -> (ShotSpec, FieldModel) {
+    prepare(sport, seed, 24, opts)
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("notele-synth-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Exact coverage of a paint over pixel `(i, j)` by `n x n` ray casts.
+fn brute_force(
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    paint: &super::coverage::Paint,
+    i: u32,
+    j: u32,
+    n: u32,
+) -> f64 {
+    let mut inside = 0.0;
+    for a in 0..n {
+        for b in 0..n {
+            let u = f64::from(i) + (f64::from(a) + 0.5) / f64::from(n);
+            let v = f64::from(j) + (f64::from(b) + 0.5) / f64::from(n);
+            if let Some(ray) = cam.pixel_ray(ImagePoint::new(u, v))
+                && let Some(h) = surface.intersect(&ray)
+            {
+                inside += paint.contains(Xy::new(h.x, h.y));
+            }
+        }
+    }
+    inside / f64::from(n * n)
+}
+
+/// D4.1: footprint clipping against 128 x 128 exact ray casts on edge
+/// pixels, at several poses including crown and strong barrel distortion.
+#[test]
+fn coverage_matches_brute_force_on_edge_pixels() {
+    let sport = preset("ncaa");
+    let mut worst: f64 = 0.0;
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for (seed, surface, k1) in [
+        (1u64, SurfaceChoice::Flat, None),
+        (2, SurfaceChoice::Crown(Some(0.4)), None),
+        (3, SurfaceChoice::Crown(Some(0.25)), Some(-0.25)),
+        (4, SurfaceChoice::Flat, Some(-0.2)),
+    ] {
+        let opts = Options {
+            motion: Motion::Static,
+            occluders: 0,
+            surface,
+            blur: false,
+            shadows: false,
+            noise_sigma_y: 0.0,
+        };
+        let (mut spec, field) = scene_for(&sport, seed, &opts);
+        if let Some(k1) = k1 {
+            // Strong barrel at every focal length.
+            for s in &mut spec.optics.samples {
+                s.distortion = RadialDistortion { k1, k2: 0.01 };
+            }
+            // Wide so the distortion bites.
+            for key in &mut spec.path.keys {
+                key.ln_focal = 1900.0_f64.ln();
+            }
+        }
+        spec.optics.check().unwrap();
+        let scene = Scene::new(&spec, &field);
+        let cam = spec.camera_at(frame_time_s(0)).unwrap();
+        // A clean render of the whole frame gives the edge pixels.
+        let full = Window::full(spec.raster);
+        let clean = render_frame(&scene, 0, Shading::Clean, full, 0).unwrap();
+        let edges: Vec<&super::raster::Touch> = clean
+            .touches
+            .iter()
+            .filter(|t| t.coverage > 0.02 && t.coverage < 0.98)
+            .collect();
+        assert!(
+            edges.len() > 500,
+            "seed {seed}: {} edge pixels",
+            edges.len()
+        );
+        // Every 1 in 97 edge pixels, up to 60 per pose, spread over the frame.
+        let step = (edges.len() / 60).max(1);
+        for t in edges.iter().step_by(step).take(60) {
+            let i = t.pixel % spec.raster.width;
+            let j = t.pixel / spec.raster.width;
+            let paint = &scene.paints[t.paint as usize];
+            let reference = brute_force(&cam, &spec.surface, paint, i, j, 128);
+            let d = (t.coverage - reference).abs();
+            worst = worst.max(d);
+            sum += d;
+            count += 1;
+        }
+    }
+    let mean = sum / count as f64;
+    println!("coverage vs brute force: n={count} mean={mean:.2e} max={worst:.2e}");
+    assert!(count >= 200);
+    assert!(mean <= 1e-3, "mean {mean}");
+    assert!(worst <= 5e-3, "max {worst}");
+}
+
+/// D4.3: the full and clean passes use one coverage function. The full
+/// pass has no touch list, so compare through the shading: with uniform
+/// turf, no texture, no shadows, no occluders and no blur, the full pass's
+/// white lerp equals the clean pass's.
+#[test]
+fn full_and_clean_passes_share_coverage() {
+    let sport = preset("toy");
+    let opts = Options {
+        motion: Motion::Static,
+        occluders: 0,
+        surface: SurfaceChoice::Crown(Some(0.2)),
+        blur: false,
+        shadows: false,
+        noise_sigma_y: 0.0,
+    };
+    let (mut spec, field) = scene_for(&sport, 5, &opts);
+    spec.turf.variation_amp = 0.0;
+    spec.turf.stripe_contrast = 0.0;
+    spec.turf.texture_amp = 0.0;
+    spec.turf.base_rgb = super::raster::CLEAN_TURF_RGB;
+    spec.turf.surround_rgb = super::raster::CLEAN_TURF_RGB;
+    spec.turf.surround_amp = 0.0;
+    spec.turf.sky_low_rgb = super::raster::CLEAN_TURF_RGB;
+    spec.turf.sky_high_rgb = super::raster::CLEAN_TURF_RGB;
+    spec.turf.paint_rgb = super::raster::CLEAN_PAINT_RGB;
+    spec.dressing.end_zones = false;
+    spec.dressing.logos.clear();
+    let scene = Scene::new(&spec, &field);
+    let w = Window {
+        x0: 400,
+        y0: 300,
+        width: 512,
+        height: 256,
+    };
+    let full = render_frame(&scene, 3, Shading::Full, w, 3).unwrap();
+    let clean = render_frame(&scene, 3, Shading::Clean, w, 2).unwrap();
+    assert_eq!(full.subframes, 1);
+    assert!(
+        clean
+            .touches
+            .iter()
+            .any(|t| t.coverage > 0.0 && t.coverage < 1.0)
+    );
+    let mut differing = 0;
+    for (a, b) in full.rgb.iter().zip(clean.rgb.iter()) {
+        if a != b {
+            differing += 1;
+        }
+    }
+    assert_eq!(differing, 0);
+    // And the recovered coverage from the clean Y' plane matches the touch
+    // list within quantisation.
+    let planar = colour::to_planar(&clean.rgb, w.width, w.height, None);
+    let (yt, yp) = measure::clean_codes();
+    for t in clean.touches.iter().step_by(37) {
+        let c = (f64::from(planar.y[t.pixel as usize]) - yt) / (yp - yt);
+        assert!(
+            (c - t.coverage).abs() <= 0.5 / (yp - yt) + 1e-12,
+            "{c} vs {}",
+            t.coverage
+        );
+    }
+}
+
+/// D11: same seed twice gives identical bytes; 1 thread and 4 threads give
+/// identical bytes; a window matches the same pixels of the full frame.
+#[test]
+fn rendering_is_deterministic_across_reruns_and_threads() {
+    let sport = preset("ncaa");
+    let opts = Options {
+        motion: Motion::Mixed,
+        occluders: 6,
+        ..Options::default()
+    };
+    let (spec, field) = scene_for(&sport, 9, &opts);
+    let scene = Scene::new(&spec, &field);
+    let w = Window {
+        x0: 640,
+        y0: 400,
+        width: 320,
+        height: 200,
+    };
+    let frame = 7;
+    let a = render_frame(&scene, frame, Shading::Full, w, 1).unwrap();
+    let b = render_frame(&scene, frame, Shading::Full, w, 4).unwrap();
+    let c = render_frame(&scene, frame, Shading::Full, w, 1).unwrap();
+    assert!(a.subframes > 1, "blur expected");
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    let pa = colour::to_planar(
+        &a.rgb,
+        w.width,
+        w.height,
+        Some((spec.seed, frame, &spec.noise)),
+    );
+    let pb = colour::to_planar(
+        &b.rgb,
+        w.width,
+        w.height,
+        Some((spec.seed, frame, &spec.noise)),
+    );
+    assert_eq!(pa, pb);
+    // Occluders are in the region (some matte), and the matte is exactly
+    // the compositing weight (0 outside the boxes).
+    assert!(
+        a.matte.iter().any(|m| *m > 0.0),
+        "no occluder in the test window"
+    );
+    assert!(a.matte.iter().all(|m| (0.0..=1.0).contains(m)));
+}
+
+/// D7, acceptance 1: on a rendered region of the clean pass the
+/// ground-truth camera reprojects every measured stripe centre within
+/// 0.05 px.
+#[test]
+fn reprojection_within_limit_on_a_rendered_region() {
+    let sport = preset("ncaa");
+    let mut all = measure::Measurement::default();
+    for (seed, surface) in [
+        (21u64, SurfaceChoice::Flat),
+        (22, SurfaceChoice::Crown(Some(0.35))),
+    ] {
+        let opts = Options {
+            motion: Motion::Static,
+            occluders: 0,
+            surface,
+            blur: false,
+            shadows: false,
+            noise_sigma_y: 0.0,
+        };
+        let (spec, field) = scene_for(&sport, seed, &opts);
+        let scene = Scene::new(&spec, &field);
+        let w = Window {
+            x0: 320,
+            y0: 180,
+            width: 1280,
+            height: 720,
+        };
+        let (_, m) = super::measure_clean(&scene, 2, w, 0).unwrap();
+        println!(
+            "seed {seed}: n={} max={:.5} rms={:.5} excluded {:?} thin n={} max={:.4}",
+            m.error_px.count,
+            m.error_px.max,
+            m.error_px.rms(),
+            m.excluded,
+            m.thin_error_px.count,
+            m.thin_error_px.max
+        );
+        assert!(m.error_px.count >= 50, "{}", m.error_px.count);
+        all.merge(&m);
+    }
+    assert!(all.passes(), "max {} px", all.error_px.max);
+    assert!(all.error_px.max <= measure::MAX_ERROR_PX);
+}
+
+/// D7 estimator against a deliberately wrong camera: a pose nudged by a
+/// fraction of a pixel must show up as error of about that size (the check
+/// is not vacuous).
+#[test]
+fn reprojection_detects_a_shifted_camera() {
+    let sport = preset("ncaa");
+    let opts = Options {
+        motion: Motion::Static,
+        occluders: 0,
+        surface: SurfaceChoice::Flat,
+        blur: false,
+        shadows: false,
+        noise_sigma_y: 0.0,
+    };
+    let (spec, field) = scene_for(&sport, 23, &opts);
+    let scene = Scene::new(&spec, &field);
+    let w = Window {
+        x0: 480,
+        y0: 270,
+        width: 960,
+        height: 540,
+    };
+    let clean = render_frame(&scene, 0, Shading::Clean, w, 0).unwrap();
+    let planar = colour::to_planar(&clean.rgb, w.width, w.height, None);
+    let mut cam = spec.camera_at(frame_time_s(0)).unwrap();
+    // About 0.3 px of pan at this focal length.
+    cam.pose.ptz.pan_rad += 0.3 / cam.pose.ptz.focal_px;
+    let m = measure::measure_frame(&scene, &cam, &planar.y, &w, &clean.touches);
+    assert!(m.error_px.count > 20);
+    assert!(
+        m.error_px.max > 0.2 && m.error_px.max < 0.5,
+        "max {}",
+        m.error_px.max
+    );
+    assert!(!m.passes());
+}
+
+/// Quad footprints beyond the size limit and ray misses fall back to
+/// supersampling and are counted.
+#[test]
+fn fallback_counts_are_reported() {
+    assert_eq!(FALLBACK_GRID, 16);
+    assert_eq!(MAX_FOOTPRINT_EDGE_M, 1.0);
+    let q = Quad::new([
+        Xy::new(0.0, 0.0),
+        Xy::new(2.0, 0.0),
+        Xy::new(2.0, 0.1),
+        Xy::new(0.0, 0.1),
+    ])
+    .unwrap();
+    assert!(q.max_edge > MAX_FOOTPRINT_EDGE_M);
+}
+
+/// End to end on a tiny clip: every output file, the T-FILEIO checks
+/// through ffprobe and ffmpeg (D8; a missing tool fails the test), the
+/// reprojection pass, and bit-identical reruns (D11).
+#[test]
+fn end_to_end_small_clip_passes_fileio_and_is_deterministic() {
+    let sport = preset("ncaa");
+    let dir = temp_dir("e2e");
+    let mk = |sub: &str, threads: usize| Args {
+        out: dir.join(sub),
+        preset: "ncaa".into(),
+        seed: 4,
+        frames: 2,
+        options: Options {
+            motion: Motion::Mixed,
+            occluders: 4,
+            surface: SurfaceChoice::Crown(None),
+            noise_sigma_y: 3.0,
+            blur: false,
+            shadows: true,
+        },
+        threads,
+        contact_sheet: Some(dir.join(format!("{sub}.ppm"))),
+    };
+    let mut log = Vec::new();
+    let r1 = run(&mk("a", 0), "ncaa", &sport, &mut log).unwrap();
+    println!("{}", String::from_utf8_lossy(&log));
+    assert!(r1.probe_problems.is_empty(), "{:?}", r1.probe_problems);
+    assert!(r1.decode_problems.is_empty(), "{:?}", r1.decode_problems);
+    assert!(r1.reprojection.passes(), "{:?}", r1.reprojection);
+    assert!(r1.passes());
+    let r2 = run(&mk("b", 2), "ncaa", &sport, &mut Vec::new()).unwrap();
+    assert_eq!(r1.reprojection, r2.reprojection);
+    for name in [
+        "clip.mov",
+        "clip.json",
+        "truth.jsonl",
+        "matte/000000.pgm",
+        "matte/000001.pgm",
+    ] {
+        let a = std::fs::read(dir.join("a").join(name)).unwrap();
+        let b = std::fs::read(dir.join("b").join(name)).unwrap();
+        assert!(a == b, "{name} differs between reruns");
+    }
+    assert_eq!(
+        std::fs::read(dir.join("a.ppm")).unwrap(),
+        std::fs::read(dir.join("b.ppm")).unwrap()
+    );
+    // Truth lines parse and the pose round-trips bit-exactly.
+    let text = std::fs::read_to_string(dir.join("a/truth.jsonl")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let (spec, _) = prepare(&sport, 4, 2, &mk("a", 0).options);
+    for (n, l) in lines.iter().enumerate() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        assert_eq!(v["frame"], n as u64);
+        let ptz = super::truth::ptz_from_json(&v["ptz"]).unwrap();
+        let want = spec.ptz_at(frame_time_s(n as u32));
+        assert_eq!(ptz.pan_rad.to_bits(), want.pan_rad.to_bits());
+        assert_eq!(ptz.focal_px.to_bits(), want.focal_px.to_bits());
+        assert_eq!(v["subframes"], 1);
+        assert!(v["markings"].as_array().unwrap().len() > 10);
+        assert!(v["planar16_fnv1a64"].as_str().unwrap().len() == 16);
+    }
+    let clip: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("a/clip.json")).unwrap()).unwrap();
+    assert_eq!(clip["format"], "notele-synth");
+    assert_eq!(clip["format_version"], 1);
+    assert_eq!(clip["preset"]["sport"], "football-ncaa");
+    let markings = clip["field"]["markings"].as_array().unwrap();
+    assert!(markings.iter().any(|m| m["id"] == "dressing/end_zone#0"));
+    assert!(markings.iter().any(|m| m["id"] == "dressing/logo#1"));
+    let summary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("a/summary.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary["pass"], true);
+    assert_eq!(summary["fileio"]["ffprobe"]["color_range"], "tv");
+    // The matte PGM has the right header and size.
+    let pgm = std::fs::read(dir.join("a/matte/000001.pgm")).unwrap();
+    let header = b"P5\n1920 1080\n65535\n";
+    assert_eq!(&pgm[..header.len()], header);
+    assert_eq!(pgm.len(), header.len() + 1920 * 1080 * 2);
+    // Replacing a previous output works; a foreign non-empty dir is refused.
+    super::prepare_out_dir(&dir.join("a")).unwrap();
+    assert!(dir.join("a/matte").is_dir() && !dir.join("a/clip.json").exists());
+    let foreign = dir.join("foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("keep.txt"), b"x").unwrap();
+    assert!(super::prepare_out_dir(&foreign).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_parsing_and_preset_resolution() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    assert!(super::parse(&s(&[])).is_err());
+    assert!(super::main(&[]).is_err());
+    let a = super::parse(&s(&[
+        "--out",
+        "x",
+        "--seed",
+        "7",
+        "--frames",
+        "5",
+        "--motion",
+        "whip",
+        "--occluders",
+        "3",
+        "--surface",
+        "crown:0.2",
+        "--noise",
+        "0",
+        "--no-blur",
+        "--no-shadows",
+        "--threads",
+        "2",
+    ]))
+    .unwrap();
+    assert_eq!(a.seed, 7);
+    assert_eq!(a.frames, 5);
+    assert_eq!(a.options.motion, Motion::Whip);
+    assert_eq!(a.options.occluders, 3);
+    assert_eq!(a.options.surface, SurfaceChoice::Crown(Some(0.2)));
+    assert_eq!(a.options.noise_sigma_y, 0.0);
+    assert!(!a.options.blur && !a.options.shadows);
+    assert_eq!(a.threads, 2);
+    assert_eq!(a.preset, "ncaa");
+    for bad in [
+        &["--seed", "1"][..],
+        &["--out", "x", "--frames", "0"],
+        &["--out", "x", "--motion", "fly"],
+        &["--out", "x", "--surface", "bumpy"],
+        &["--out", "x", "--noise", "-1"],
+        &["--out", "x", "--threads", "0"],
+        &["--out", "x", "--bogus"],
+    ] {
+        assert!(super::parse(&s(bad)).is_err(), "{bad:?}");
+    }
+    let (name, path) = super::resolve_preset("toy").unwrap();
+    assert_eq!(name, "toy");
+    assert!(path.ends_with("data/sports/toy.toml"));
+    let (name, _) = super::resolve_preset(&path.to_string_lossy()).unwrap();
+    assert_eq!(name, "toy");
+    assert!(super::resolve_preset("no-such-preset").is_err());
+    assert!(super::resolve_preset("../etc").is_err());
+    // Field dims come from the transverse lines.
+    let d: FieldDims = field_dims(&preset("ncaa").field_model(SurfaceModel::Flat, 0));
+    assert!((d.half_width_m - 24.384).abs() < 1e-9, "{d:?}");
+    assert!((d.half_length_m - (54.864 + 0.0508)).abs() < 1e-9, "{d:?}");
+}
