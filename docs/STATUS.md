@@ -29,13 +29,29 @@ Measured 2026-11-28 with read-only commands. Hostnames and addresses are deliber
 
 ### Linux bench box (Linux x86_64 with an NVIDIA GPU)
 
-**Not checked.** The box is shared with another project's timing gates, and the rule for this card was: if its gate locks are held, do not use it and do not wait.
+Measured 2026-11-28 at about 20:17 ET by card P0-C2 with read-only commands (`uname`, `lscpu`, `free`, `df`, `nvidia-smi`, `vulkaninfo --summary`, `pkg-config`, `gst-inspect-1.0`, `pacman -Q`, `--version` flags). Earlier checks found it busy (15:22 ET) and then booted into its other OS (about 17:03 to 19:03 ET), so card P0-A could not fill this table.
 
-- First check (start of this card's second run, about 15:22 ET): that project's shared lock container was up and its main remote-gate lock was held. Per the rule, no probe was run.
-- Second check (about 18:10 ET): ssh timed out; the box was unreachable (it is a desktop that sleeps and reboots).
-- Third check: see "Blocked and what was tried" below.
+| Item | Value |
+|---|---|
+| Machine | x86_64 desktop with a live KDE Plasma (Wayland) session; shared with another project's timing gates |
+| OS / kernel | CachyOS (rolling, Arch-based), Linux 7.3.6-2-cachyos x86_64 |
+| CPU | AMD Ryzen 9 9950X3D, 16 cores / 32 threads |
+| GPU | NVIDIA GeForce RTX 5080, 16 GiB (compute capability 12.0, PCIe gen 5 x16); also the CPU's integrated Radeon (RADV) |
+| GPU driver | NVIDIA 620.73.04, open kernel module; `nvidia-smi` reports CUDA 13.x driver API |
+| Vulkan | loader 1.4.363; NVIDIA ICD apiVersion 1.4.357 (discrete), RADV 26.3.1 (integrated). wgpu's high-performance request picks the NVIDIA device. |
+| RAM | 123 GiB usable |
+| Disk free | 290 GiB free of 1.9 TiB on the home volume (btrfs, 85 % used) |
+| Rust | rustup 1.29.3 (distro package); installed toolchains 1.99.1 (stable) only. The pinned 1.100.1 is **not** installed for the account (rustup would fetch it on first build, in user space). |
+| Build cache | `$HOME/.cache/notele-target` does not exist yet (nothing of this project has been built there) |
+| cmake / clang | 4.5.1 / 23.1.5 |
+| GStreamer | 1.28.9: core, base, `gst-libav` and dev files (`pkg-config gstreamer-1.0`, `-app-1.0`, `-video-1.0`) present; **`gst-plugins-good` missing** (no `qtdemux`/`qtmux`) |
+| FFmpeg | n9.1 (distro), `prores_ks` and `ffv1` present, configured `--enable-gpl --enable-version3` (GPL build: CLI use only, see THIRD_PARTY.md) |
+| CUDA stack | CUDA 13.5.0 and cuDNN 9.28.1 (distro packages, `/opt/cuda`, `libcudart.so.13`); **TensorRT not installed** (no `libnvinfer`) |
+| OpenSSL | 4.1.0 (headers present) |
+| Python / uv | 3.14.10 / uv 0.13.10 |
+| git | 2.56.1 |
 
-Its OS, kernel, GPU, NVIDIA driver, Vulkan, RAM, disk and toolchains are therefore **unmeasured** here. `scripts/ci-local.sh` has not been run on it. `scripts/bootstrap.sh --check` is the read-only probe to run there when it is free.
+`scripts/ci-local.sh` has not been run on it (out of this card's scope).
 
 ### What this limits
 
@@ -70,7 +86,7 @@ Throwaway code in `spike/` (its own Cargo workspace; run commands in `spike/READ
 | Mac | worker host above (Apple M4 Max, macOS 26.3); FFmpeg 9.0.2 CLI, GStreamer 1.28.8 | wgpu Metal, integrated GPU | developer evidence |
 | Container | Ubuntu 24.04.5 in OrbStack on the same Mac: Linux **aarch64**, 16 vCPU; FFmpeg 6.1.1, GStreamer 1.24.2, Mesa 25.2.8 | wgpu Vulkan on **lavapipe** (llvmpipe, LLVM 20.1.2): the GPU is emulated on the CPU and competes with decode, encode and inference | developer evidence (Vulkan correctness; timings are CPU-bound) |
 | CI | GitHub `ubuntu-latest`, Linux x86_64 (job "spike fmt + clippy + test (lavapipe)") | wgpu Vulkan on lavapipe only | correctness only (unit tests), no timings |
-| Bench box | Linux x86_64 + NVIDIA | — | **not measured** |
+| Bench box | Linux x86_64 + NVIDIA (environment report above) | — | **not measured**: gate locks held for the whole 2 h window of card P0-C2 (20:16 to 22:16 ET) |
 
 ### End to end (file in -> GPU line composite -> file out)
 
@@ -108,7 +124,7 @@ Upload, render and readback are wall times around blocking calls on the GPU thre
 |---|---|---|---|---|
 | Mac | 8.51 / 8.85 ms | 8.71 ms | 9.22 ms | 9.23 ms |
 | Container | 19.32 / 19.38 ms | 11.72 ms | 21.59 ms | 55.32 ms (competes with lavapipe for CPU) |
-| Bench box CPU EP / CUDA EP / TensorRT EP | not measured | | | |
+| Bench box CPU EP / CUDA EP / TensorRT EP | not measured (locks held, card P0-C2) | | | |
 
 ### Correctness checks (pass on every host listed)
 
@@ -158,14 +174,15 @@ Written 2026-11-28 on branch `p0/docs` (stacked on `p0/spike`). All three are **
 ## Blocked and what was tried
 
 1. **Root `AGENTS.md` not created by the bootstrap worker.** The agent runtime protects agent-instruction files: writing `AGENTS.md` needs an interactive approval, and this headless worker had none (the approval prompt timed out, which counts as "no"). Tried: (a) the normal file write, refused; (b) the same write by any other route is forbidden by that refusal, so it was not attempted. What was done instead: the full proposed content is in `docs/AGENTS.draft.md` on this PR. Needed: approval to move it to the root as `AGENTS.md`, done by an interactive session or by hand. **Resolved 2026-11-28:** Caleb approved; Rayleigh placed it as the root `AGENTS.md` from an interactive session and removed the draft.
-2. **Linux bench box environment report and `ci-local.sh` run.** Box busy, then unreachable (above). Alternatives used: CI on `ubuntu-latest` runs `scripts/ci-local.sh` on Linux x86_64 with lavapipe; the bench-box rows stay unmeasured until a later card finds it free.
-3. **Stack-spike target measurement (card P0-C).** ssh to the bench box timed out at about 18:40 and again at 18:54 ET, so no lock check, build or measurement ran there. Alternatives used: (a) the Mac on wgpu Metal and (b) an Ubuntu 24.04 container with lavapipe, both labelled developer evidence, plus (c) the spike unit tests on CI x86_64 lavapipe for Vulkan correctness. Two ways to get target numbers: **(1)** when the box is awake and both gate locks are free, run `HOST="bench box" bash spike/bench.sh --gst --cuda` in one bounded session under the agent account (user-space cargo only; it needs GStreamer dev files + gst-libav, `libssl-dev`, ffmpeg with prores_ks, and the CUDA 13 / TensorRT runtime; anything missing goes on the `scripts/bootstrap.sh` list, not installed by the agent); **(2)** Caleb runs the same command on the dev machine (Framework 16 + RTX 5070) and pastes the reports directory back.
+2. **Linux bench box environment report and `ci-local.sh` run.** Box busy, then unreachable (above). Alternatives used: CI on `ubuntu-latest` runs `scripts/ci-local.sh` on Linux x86_64 with lavapipe. **Environment report resolved 2026-11-28** by card P0-C2 (read-only, above); `ci-local.sh` on the box is still not run.
+3. **Stack-spike target measurement (cards P0-C, P0-C2).** Card P0-C2 (2026-11-28): the box was reachable again, but the other project's shared lock container and its main remote-gate lock were held at 20:16 ET with a queue of further gate runs behind them. 22 read-only polls, about every 5.5 min until 22:16 ET, found them held every time (new runs kept joining the queue), so per the rule no build or measurement ran and the box was left untouched; only the read-only environment report above was taken. Pre-flight from that report: for `--gst`, `gst-plugins-good` is missing (`qtdemux`/`qtmux`), so run E and the D-012 EOS frame count cannot run there yet; for `--cuda`, CUDA 13.5 and cuDNN 9 are present but TensorRT is not, so the TensorRT EP would fail to register (by design an error, not a CPU fallback); the pinned Rust 1.100.1 is not installed. Earlier (card P0-C): ssh to the bench box timed out at about 18:40 and again at 18:54 ET, so no lock check, build or measurement ran there. Alternatives used: (a) the Mac on wgpu Metal and (b) an Ubuntu 24.04 container with lavapipe, both labelled developer evidence, plus (c) the spike unit tests on CI x86_64 lavapipe for Vulkan correctness. Two ways to get target numbers: **(1)** when the box is awake and both gate locks are free, run `HOST="bench box" bash spike/bench.sh --gst --cuda` in one bounded session under the agent account (user-space cargo only; it needs GStreamer dev files + gst-libav, `libssl-dev`, ffmpeg with prores_ks, and the CUDA 13 / TensorRT runtime; anything missing goes on the `scripts/bootstrap.sh` list, not installed by the agent); **(2)** Caleb runs the same command on the dev machine (Framework 16 + RTX 5070) and pastes the reports directory back.
 
 ## Open items for the Phase 0 gate (from this card)
 
 - Approve or amend the draft `scripts/bootstrap.sh` (package lists per distro, tier 2 candidates, FFmpeg licence flag) before `--apply` is enabled.
-- Bench-box environment report, when the box is free.
-- Stack spike on the bench box or the dev machine (blocked item 3): the only way to get target numbers for D-007/D-008.
+- Bench-box environment report: done (card P0-C2, read-only).
+- Stack spike on the bench box or the dev machine (blocked item 3): still the only way to get target numbers for D-007/D-008. On the bench box it needs a window with no gate lock held and no gate run queued.
+- `scripts/bootstrap.sh` additions for Arch/CachyOS, found by card P0-C2 on the bench box: `gst-plugins-good` (`qtdemux`/`qtmux` for GStreamer `.mov` I/O); a TensorRT runtime (`libnvinfer`, not in the main repos) for the TensorRT EP; rustup toolchain 1.100.1.
 - `scripts/bootstrap.sh` additions found by the spike: `libssl-dev` (ort's build-time download), `gstreamer1.0-libav` (ProRes in GStreamer), `gstreamer1.0-tools` (`gst-inspect-1.0`), FFmpeg CLI with `prores_ks` for test tooling.
 - D-012: GStreamer lost the last frame at EOS on 1.24.2 (Linux); reproduce and fix before trusting GStreamer file I/O.
 - P0-D: the gate questions are collected, each with a recommendation, in `docs/PLAN.md` "Open questions for Caleb".
