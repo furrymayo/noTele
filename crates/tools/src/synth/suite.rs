@@ -831,6 +831,13 @@ fn render_clip(
     // A shot built to show no paint has nothing to reproject; it passes on
     // its expectation check instead.
     let reprojection_ok = m.passes() || (b.expect.check == Check::NoPaint && m.error_px.count == 0);
+    if !m.passes() && reprojection_ok {
+        let _ = writeln!(
+            log,
+            "synth suite: {}: no paint in view by design; the generator's 'FAIL' above is its n=0 reprojection check, judged here by the no-paint expectation instead",
+            d.id()
+        );
+    }
     let fileio_ok = r.probe_problems.is_empty() && r.decode_problems.is_empty();
     let pass = reprojection_ok && fileio_ok && problems.is_empty();
     let fileio_status = if !r.fileio_run {
@@ -871,7 +878,7 @@ fn render_clip(
         },
         "ground_truth": {
             "clip": "clip.json (seed, preset, full ShotSpec, mount, optics, surface, field markings, occluders)",
-            "frames": "truth.jsonl (per frame: camera, lens, occluder states, frame hash, marking visibility)",
+            "frames": "truth.jsonl (per frame: true mount, PTZ, lens distortion, camera centre and rotation, occluder states, full and clean-pass picture hashes, marking visibility)",
             "matte": "matte/NNNNNN.pgm (exact occluder matte)",
         },
         "measured": {
@@ -953,11 +960,33 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
             "bytes": bytes,
             "elapsed_s_informational": elapsed,
         },
+        "sub_suite_totals": sub_suite_totals(&clips),
         "clips": clips,
     });
     let path = a.out.join(MANIFEST);
     let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+    for (sub, t) in manifest["sub_suite_totals"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let _ = writeln!(
+            log,
+            "synth suite: {sub}: {} clips, {} frames, {} bytes, reprojection max {:.5} px (n {}, thin {}), unusable_px {}, fallback_px {}, gate-off frames {}, T-FILEIO {}, {}",
+            t["clips"],
+            t["frames"],
+            t["bytes"],
+            t["reprojection_max_px"].as_f64().unwrap_or(f64::NAN),
+            t["reprojection_n"],
+            t["thin_excluded"],
+            t["unusable_px"],
+            t["fallback_px"],
+            t["gate_off_frames"],
+            t["fileio"].as_str().unwrap_or("?"),
+            if t["pass"] == true { "PASS" } else { "FAIL" }
+        );
+    }
     let _ = writeln!(
         log,
         "synth suite: {SUITE} set {}: {} clips, {frames} frames, {files} files, {bytes} bytes in {elapsed:.1} s; manifest {}; {}",
@@ -967,6 +996,51 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
         if all_pass { "PASS" } else { "FAIL" }
     );
     Ok(all_pass)
+}
+
+/// Per sub-suite sums of the manifest's clip entries (in [`SUB_SUITES`]
+/// order): clips, frames, bytes, reprojection max and counts, the
+/// generator's `unusable_px` and `fallback_px`, gate-off frames, T-FILEIO
+/// status and pass.
+pub fn sub_suite_totals(clips: &[Value]) -> Value {
+    let mut out = serde_json::Map::new();
+    for sub in SUB_SUITES {
+        let mine: Vec<&Value> = clips.iter().filter(|c| c["sub_suite"] == sub).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let sum = |f: &dyn Fn(&Value) -> u64| mine.iter().map(|c| f(c)).sum::<u64>();
+        let bytes = sum(&|c| {
+            c["files"]
+                .as_array()
+                .map_or(0, |a| a.iter().filter_map(|s| s["bytes"].as_u64()).sum())
+        });
+        let max = mine
+            .iter()
+            .filter_map(|c| c["measured"]["reprojection"]["error"]["max_px"].as_f64())
+            .fold(0.0_f64, f64::max);
+        let fileio: BTreeSet<&str> = mine
+            .iter()
+            .filter_map(|c| c["measured"]["fileio"].as_str())
+            .collect();
+        out.insert(
+            sub.to_owned(),
+            json!({
+                "clips": mine.len(),
+                "frames": sum(&|c| c["frames"].as_u64().unwrap_or(0)),
+                "bytes": bytes,
+                "reprojection_max_px": max,
+                "reprojection_n": sum(&|c| c["measured"]["reprojection"]["error"]["n"].as_u64().unwrap_or(0)),
+                "thin_excluded": sum(&|c| c["measured"]["reprojection"]["thin_excluded"].as_u64().unwrap_or(0)),
+                "unusable_px": sum(&|c| c["measured"]["unusable_px"].as_u64().unwrap_or(0)),
+                "fallback_px": sum(&|c| c["measured"]["fallback_px"].as_u64().unwrap_or(0)),
+                "gate_off_frames": sum(&|c| c["expect"]["gate_off_frames"].as_u64().unwrap_or(0)),
+                "fileio": fileio.into_iter().collect::<Vec<_>>().join("+"),
+                "pass": mine.iter().all(|c| c["measured"]["pass"] == true),
+            }),
+        );
+    }
+    Value::Object(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,6 +1203,17 @@ pub fn main_verify(args: &[String]) -> Result<bool, String> {
         if problems == 0 { "PASS" } else { "FAIL" }
     );
     Ok(problems == 0)
+}
+
+/// Problems of a clip's files on disk against its manifest entry (empty
+/// when they match).
+pub fn verify_clip_files(clip: &Value, dir: &Path) -> Vec<String> {
+    let id = clip["id"].as_str().unwrap_or_default();
+    let Some(want) = sums_from_json(&clip["files"]) else {
+        return vec![format!("{id}: bad files list in the manifest")];
+    };
+    let got = clip_sums(dir);
+    compare_sums(id, "on disk", &want, got.as_deref())
 }
 
 fn compare_sums(id: &str, what: &str, want: &[Sum], got: Result<&[Sum], &String>) -> Vec<String> {

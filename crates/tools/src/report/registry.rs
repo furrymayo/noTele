@@ -69,13 +69,22 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools -- render-check",
     },
-    // The analytic stand-in for T-SYNLINE; T-SYNLINE proper (against the
-    // generator on SYN-P1) is registered by the card that can run it.
+    // Supplementary to T-SYNLINE (D-024): drawn stripes against their
+    // analytic f64 edges, independent of the generator. It was the
+    // stand-in until card M1-05 registered T-SYNLINE itself.
     Registered {
         id: "T-SYNLINE.analytic",
         required: Ci,
         in_ci: true,
         command: "cargo run -p notele-tools -- render-check",
+    },
+    // T-SYNLINE proper (card M1-05): every frame of a SYN-P1 suite; CI runs
+    // it on the reduced set (`synth suite SYN-P1 --set ci`) with lavapipe.
+    Registered {
+        id: "T-SYNLINE",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools --release -- eval synline <SYN-P1 dir>",
     },
 ];
 

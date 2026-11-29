@@ -420,7 +420,7 @@ pub fn run_spec(
         let t2 = Instant::now();
         timing.write_s += (t2 - t1).as_secs_f64();
 
-        let (clean, m) = measure_clean(&scene, n, window, a.threads)?;
+        let (clean, m, clean_hash) = measure_clean(&scene, n, window, a.threads)?;
         reprojection.merge(&m);
         let t3 = Instant::now();
         timing.measure_s += (t3 - t2).as_secs_f64();
@@ -438,7 +438,13 @@ pub fn run_spec(
         }
         paints_per_frame.push(painted);
         centre_speed.push(centre_speed_px(spec, n));
-        let line = truth::frame_json(&full, &cam, hash, &vis);
+        let line = truth::frame_json(
+            &full,
+            &cam,
+            &spec.mount_at(frame_time_s(n)),
+            [hash, clean_hash],
+            &vis,
+        );
         serde_json::to_writer(&mut truth_file, &line).map_err(|e| format!("truth.jsonl: {e}"))?;
         truth_file
             .write_all(b"\n")
@@ -526,15 +532,29 @@ pub fn measure_clean(
     n: u32,
     window: Window,
     threads: usize,
-) -> Result<(FrameOut, measure::Measurement), String> {
-    let clean = raster::render_frame(scene, n, Shading::Clean, window, threads)?;
-    let planar = colour::to_planar(&clean.rgb, window.width, window.height, None);
+) -> Result<(FrameOut, measure::Measurement, u64), String> {
+    let (clean, planar) = clean_pass(scene, n, window, threads)?;
     let cam = scene
         .spec
         .camera_at(frame_time_s(n))
         .ok_or("frame camera unavailable")?;
     let m = measure::measure_frame(scene, &cam, &planar.y, &window, &clean.touches);
-    Ok((clean, m))
+    Ok((clean, m, planar.fnv1a64()))
+}
+
+/// The clean pass of frame `n` (D7: uniform turf, white paint, one
+/// subframe at the frame time, no noise) and its 10-bit planar picture.
+/// `truth.jsonl` records the picture's hash (`clean_planar16_fnv1a64`), so
+/// `eval synline` can prove it measures the same rendering.
+pub fn clean_pass(
+    scene: &Scene<'_>,
+    n: u32,
+    window: Window,
+    threads: usize,
+) -> Result<(FrameOut, colour::Planar), String> {
+    let clean = raster::render_frame(scene, n, Shading::Clean, window, threads)?;
+    let planar = colour::to_planar(&clean.rgb, window.width, window.height, None);
+    Ok((clean, planar))
 }
 
 fn write_json(path: &Path, v: &Value) -> Result<(), String> {
