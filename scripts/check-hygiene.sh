@@ -80,7 +80,8 @@ secret_pat='BEGIN [A-Z ]*PRIVATE '"KEY"'|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A
 
 scan() {
   local label=$1 pat=$2 out
-  if out=$(git grep -nIE "$pat" -- . ":(exclude)$SELF" ":(exclude)Cargo.lock"); then
+  # Lockfiles are machine-written and full of dotted versions (e.g. "+sdk-1.4.341.0").
+  if out=$(git grep -nIE "$pat" -- . ":(exclude)$SELF" ":(exclude)Cargo.lock" ":(exclude)**/Cargo.lock"); then
     while IFS= read -r line; do bad "$label: $line"; done <<<"$out"
   fi
 }
