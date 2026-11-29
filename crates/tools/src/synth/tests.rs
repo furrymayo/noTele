@@ -279,6 +279,47 @@ fn reprojection_within_limit_on_a_rendered_region() {
     assert!(all.error_px.max <= measure::MAX_ERROR_PX);
 }
 
+/// Review round 1, item 2: every shipped preset passes acceptance 1 on a
+/// clean-pass window at seed 7, frame 0 (the pose on which the NFL preset
+/// failed before the estimator compared like with like: its 6 ft boundary
+/// stripes, 25 px half width, showed the second-order perspective
+/// difference between the imaged centre line and the midpoint of the
+/// imaged edges, 0.23 px).
+#[test]
+fn every_preset_reprojects_within_limit() {
+    let w = Window {
+        x0: 0,
+        y0: 0,
+        width: 960,
+        height: 540,
+    };
+    for name in ["ncaa", "nfl", "nfhs", "toy"] {
+        let sport = preset(name);
+        let (spec, field) = prepare(&sport, 7, 6, &Options::default());
+        let scene = Scene::new(&spec, &field);
+        let (_, m) = super::measure_clean(&scene, 0, w, 0).unwrap();
+        println!(
+            "{name}: n={} max={:.5} rms={:.5} centre-line max={:.5} excluded {:?}",
+            m.error_px.count,
+            m.error_px.max,
+            m.error_px.rms(),
+            m.centre_line_px.max,
+            m.excluded
+        );
+        assert!(
+            m.error_px.count >= 100,
+            "{name}: only {} samples",
+            m.error_px.count
+        );
+        assert!(
+            m.error_px.max <= measure::MAX_ERROR_PX,
+            "{name}: max {} px exceeds {}",
+            m.error_px.max,
+            measure::MAX_ERROR_PX
+        );
+    }
+}
+
 /// D7 estimator against a deliberately wrong camera: a pose nudged by a
 /// fraction of a pixel must show up as error of about that size (the check
 /// is not vacuous).
