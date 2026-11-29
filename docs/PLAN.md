@@ -222,8 +222,8 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M4-03, M4-04. Lane: eng. Caleb: —
 
 **M4-06 Target timing on the Linux + NVIDIA machine**
-- Outcome: the first target-class numbers: T-RTFILE, T-LAYER, T-CRASH and T-WRONG real-time variant on the bench or dev machine; per-stage budget table of SPEC §5.3 filled with measured values; CUDA/TensorRT EP measured; budgets changed only through a SPEC PR with this evidence.
-- Accept: the listed tests pass on target class; any budget miss becomes a recorded decision and a follow-up card, never a silent change.
+- Outcome: the first target-class numbers: T-RTFILE, T-LAYER, T-CRASH and T-WRONG real-time variant on the bench or dev machine; per-stage budget table of SPEC §5.3 filled with measured values; CUDA/TensorRT EP measured; the shared-GPU measurement of SPEC §5.5: render stage p99 and max (`RenderLayer`, and `RenderUpload` to `LayerPublish`) with analysis idle vs loaded at full rate vs detection forced to overrun into the render window; budgets changed only through a SPEC PR with this evidence.
+- Accept: the listed tests pass on target class; with analysis loaded the render chain meets its SPEC §5.3 deadlines at p99; if not, the SPEC §5.5 mitigations are evaluated in order and the chosen one is recorded in DECISIONS; any budget miss becomes a recorded decision and a follow-up card, never a silent change.
 - Prove: `bash scripts/bench/target.sh` (one command, writes `reports/target/<run>`).
 - After: M4-05. Lane: eng (runs on the machine through the agreed access, or Caleb runs the one command). **Caleb: Linux + NVIDIA machine access (Q1).**
 

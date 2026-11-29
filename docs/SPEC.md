@@ -56,7 +56,7 @@ Per frame (brief §4): the video core captures the frame into shared memory. Ana
 | supervisor | `notele-supervisor` (`notele-engine`) | spawns, watches and restarts analysis, render and control; watches the video core but never starts, stops or signals it (§3.3) | no | no |
 | operator app | `notele-app` (`notele-app`) | UI client of the control API; preview video from shared memory | yes (egui on wgpu) | no |
 
-Each runs as its own OS process. Analysis and render are separate processes so that the heavier, ML-carrying analysis can crash without taking the render down: graphics then fade on prediction instead of vanishing (§15).
+Each runs as its own OS process. Analysis and render are separate processes so that the heavier, ML-carrying analysis can crash without taking the render down: graphics then fade on prediction instead of vanishing (§15). The price is that two processes share one GPU; §5.5 names that risk and how it is measured.
 
 ### 3.2 What keeps clean video on air
 
@@ -226,7 +226,7 @@ Deadlines in milliseconds after the frame is completely received (`STAGE_DEADLIN
 | hand-off to output device | video core | 2.0 | 24.0 | unmeasured |
 | unallocated margin | — | 9.37 | 33.37 | — |
 
-The detection budget is the tightest and least known. The spike showed a 5 GFLOP model on the CPU cannot sit on the output path (D-008); the analysis process exists so that it never does. If the target GPU cannot meet 7 ms, analysis runs at a lower rate (it always takes the newest frame and skips stale ones) and render predicts in between; that costs accuracy during fast moves, which the gate accounts for (§8), never latency.
+The detection budget is the tightest and least known. The spike showed a 5 GFLOP model on the CPU cannot sit on the output path (D-008); the analysis process exists so that it never does. If the target GPU cannot meet 7 ms, analysis runs at a lower rate (it always takes the newest frame and skips stale ones) and render predicts in between; that costs accuracy during fast moves, which the gate accounts for (§8), never latency. The table also assumes that analysis and render run in parallel on one GPU; that is unproven (§5.5).
 
 ### 5.4 Frame-by-frame deadline handling
 
@@ -234,6 +234,22 @@ The detection budget is the tightest and least known. The spike showed a 5 GFLOP
 - **Render late for frame N:** at the layer deadline the video core outputs frame N clean. The miss is counted (T-LAYER). After three misses within one second the render enters "degraded": it keeps graphics off for 1 s and then re-shows them through the normal fade-in. A late layer is never applied to a later frame.
 - **Mix or hand-off late:** a hard fault of the video core: counted, alarmed, and the frame is still handed over (late) rather than dropped; the device then repeats or slips one frame, which T-SOAK counts.
 - No stage ever extends `L`.
+
+### 5.5 Two processes on one GPU
+
+Analysis and render are separate processes (§3.1), so each has its own GPU context: the render through wgpu (Vulkan), analysis through `ort` (CUDA or TensorRT) and wgpu. On NVIDIA, contexts from different processes are time-sliced, not run side by side: while one context holds the GPU the other waits. A detection dispatch of several milliseconds can therefore hold the GPU while the render's 4 ms drawing window is open and push the layer past its deadline. The §5.3 table treats the two as parallel. That is an assumption, not evidence.
+
+The nominal schedule overlaps little. For frame N, detection runs from 2.5 to 9.5 ms and the render draws and reads back from 13.5 to 19.0 ms; detection of frame N+1 starts at about 19.2 ms (16.68 + 2.5). The two uploads overlap, but they are copies. The risk is the off-nominal case that §5.3 already allows for: analysis running late or below frame rate puts a detection dispatch anywhere in the render's window, so it bites exactly when the render is already relying on prediction.
+
+Measured by M4-06 on target class: the render stage times (`RenderLayer`, and `RenderUpload` start to `LayerPublish`, from the §17.1 records), p99 and max, (a) with analysis idle, (b) with analysis running at full rate, and (c) with detection forced to overrun into the render window. Pass: in (b) and (c) the render chain meets its §5.3 deadlines at p99, and T-LAYER, which always runs with analysis active, passes. The report gives all three and the difference.
+
+If it fails, these mitigations are evaluated in this order; the one adopted is a recorded decision:
+
+1. **Phase analysis around the render window.** Analysis does not submit a detection dispatch whose expected end falls inside the render window of the frame being drawn; the frame-ring times tell it when that is. Needs no driver feature; costs analysis rate.
+2. **Shorter dispatches.** Split detection into several short submissions (by image region or network stage), so a render submission waits at most for one of them.
+3. **Priorities.** Vulkan queue global priority (`VK_KHR_global_priority`): high for the render's queue, low for analysis's wgpu work; a low-priority CUDA stream for inference. To check before relying on it: whether the pinned wgpu exposes queue priority, whether the driver honours it between processes, and what privilege a high priority needs (`CAP_SYS_NICE`). A CUDA stream priority orders work only inside one context, so on its own it does not help across processes.
+4. **NVIDIA MPS.** It merges CUDA contexts only. With the render on Vulkan it does not remove the slice between render and analysis, so it helps only if both end up on CUDA.
+5. **Last resort, needs Caleb:** analysis and render in one process with one device and two queues, which gives up the fault-domain split of §3.1 (an analysis crash would then cut graphics instead of letting them fade on prediction), or a second GPU for analysis.
 
 ## 6. Video, colour, audio and ancillary data
 
@@ -611,6 +627,7 @@ These are implementation choices for Phase 1 cards, inside the contracts above; 
 - IPC serialisation crate (M4-01);
 - whether the nodal offset needs a per-focal table (M3-02 measures it, §4.5);
 - whether hot-standby analysis is needed (M4-05 measures restart time, §3.3);
+- which shared-GPU mitigation, if any, is needed (M4-06 measures it, §5.5; options 1 to 4 stay inside the contracts, option 5 would be a SPEC change);
 - whether a systemd watchdog kills a hung video core (M4-05, from T-VCORE values, §3.3);
 - the output device's lead, which decides `L = 4` or `L = 5` (M4-07, §5.2).
 

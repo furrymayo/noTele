@@ -92,8 +92,8 @@ Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.*
 
 ### T-LAYER: layer deadline behaviour
 
-- Method: inject render delays (0 to 40 ms, random, 1 % of frames) and analysis delays in `RealTime` mode.
-- Threshold: every frame whose layer missed the deadline goes out clean (bit-exact to input) and is counted; no late layer is ever applied to a later frame; output frame count and latency unchanged.
+- Method: inject render delays (0 to 40 ms, random, 1 % of frames) and analysis delays in `RealTime` mode. **Analysis is always active** (running at full rate on the same GPU, SPEC §5.5); a run with analysis stopped is a reference, never the pass run. Also a run with detection forced to overrun into the render window.
+- Threshold: every frame whose layer missed the deadline goes out clean (bit-exact to input) and is counted; no late layer is ever applied to a later frame; output frame count and latency unchanged. Added (SPEC §5.5): without injected render delays, layer misses are counted and the render stage p99 with analysis loaded is reported next to the idle reference.
 - Evidence: target. Built by M4-04. Gates M4.
 
 ### T-SOAK: zero dropped or repeated frames over 4 hours
