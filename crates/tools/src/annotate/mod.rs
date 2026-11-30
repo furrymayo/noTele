@@ -1,4 +1,4 @@
-//! `notele-tools annotate` (docs/PLAN.md M2-02, docs/DECISIONS.md D-026):
+//! `notele-tools annotate` (docs/PLAN.md M2-02, docs/DECISIONS.md D-027):
 //! ground truth on real frames for `REAL-ANN` / `REAL-GATEOFF`
 //! (docs/ACCEPTANCE.md): field points named by marking id, true line
 //! positions and occluder masks on chosen frames of a clip.

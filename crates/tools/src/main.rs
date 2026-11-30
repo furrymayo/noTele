@@ -11,7 +11,7 @@
 //! (docs/DECISIONS.md D-022).
 //! Card M1-05: `synth suite` / `synth verify` (the `SYN-P1` suite) and
 //! `eval synline` (T-SYNLINE, docs/DECISIONS.md D-024).
-//! Card M2-02: `annotate`, the annotation tool (docs/DECISIONS.md D-026).
+//! Card M2-02: `annotate`, the annotation tool (docs/DECISIONS.md D-027).
 //! Not implemented yet: the other evaluation tools (docs/PLAN.md M2
 //! onward); asking for them exits with status 2.
 //!
@@ -105,7 +105,7 @@ Every lint writes a report when a report directory is configured
 Evidence class: $NOTELE_EVIDENCE (developer|ci|target|hil); default ci on
 GitHub Actions, developer elsewhere.
 
-annotation (docs/PLAN.md M2-02, docs/DECISIONS.md D-026; needs ffprobe/ffmpeg):
+annotation (docs/PLAN.md M2-02, docs/DECISIONS.md D-027; needs ffprobe/ffmpeg):
   annotate <clip> [--sport <preset|file.toml>] [--frames <list>] [--out <file.json>]
            [--port <n>] [--no-browser]
                    click field points (marking crossings and mark centres by

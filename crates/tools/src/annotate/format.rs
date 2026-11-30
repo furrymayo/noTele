@@ -1,4 +1,4 @@
-//! The annotation file (docs/DECISIONS.md D-026): one JSON file per clip,
+//! The annotation file (docs/DECISIONS.md D-027): one JSON file per clip,
 //! `format = "notele-annotations"`, `schema_version = 1`.
 //!
 //! Image positions are in the image frame of docs/SPEC.md §4.4: pixels of
@@ -161,7 +161,7 @@ pub struct Annotations {
 
 /// Written into every file so a reader without this source knows the
 /// coordinate convention.
-pub const ABOUT: &str = "notele-tools annotate (docs/DECISIONS.md D-026). Image positions use docs/SPEC.md 4.4: full-raster pixels, origin at the top-left corner of the top-left pixel, pixel (i, j) centred at (i + 0.5, j + 0.5). Frame numbers count the clip's video frames from 0. Features are named by marking id.";
+pub const ABOUT: &str = "notele-tools annotate (docs/DECISIONS.md D-027). Image positions use docs/SPEC.md 4.4: full-raster pixels, origin at the top-left corner of the top-left pixel, pixel (i, j) centred at (i + 0.5, j + 0.5). Frame numbers count the clip's video frames from 0. Features are named by marking id.";
 
 // ---------------------------------------------------------------------------
 // Writing

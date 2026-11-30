@@ -662,7 +662,7 @@ fn snap_refuses_smeared_paint() {
     // 5 px line: the edges rise over several pixels, and the snap refuses
     // (7f76fa5 placed both). A stripe smeared by more than its own width
     // looks like a wider sharp stripe and is not refused; its centre stays
-    // the centre of the motion (docs/DECISIONS.md D-026).
+    // the centre of the motion (docs/DECISIONS.md D-027).
     let c = (60.4, 40.7);
     let mark = move |u: f64, v: f64| (u - c.0).abs() <= 1.5 && (v - c.1).abs() <= 7.0;
     let img = render_with(120, 80, 4.0, smeared(mark, (1.0, 0.0), 8.0));
