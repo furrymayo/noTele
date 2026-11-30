@@ -39,7 +39,7 @@ fn parses_the_documented_forms() {
     };
     assert_eq!(
         r.source,
-        Source::Ndi(SenderRef::Name("HOST (Cam 1)".into()))
+        RecordFrom::Ndi(SenderRef::Name("HOST (Cam 1)".into()))
     );
     assert_eq!(r.frames, 3596);
     let Cmd::Record(r) = parse(&s(&[
@@ -55,7 +55,7 @@ fn parses_the_documented_forms() {
     };
     assert_eq!(
         r.source,
-        Source::Ndi(SenderRef::Address("sender-host:5961".into()))
+        RecordFrom::Ndi(SenderRef::Address("sender-host:5961".into()))
     );
     assert_eq!(r.frames, 10);
     assert_eq!(r.clock, SenderClock::Timecode);

@@ -25,14 +25,14 @@ const POLL: Duration = Duration::from_secs(1);
 const FINISH: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Source {
+enum RecordFrom {
     Ndi(SenderRef),
     Test(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
-    source: Source,
+    source: RecordFrom,
     out: PathBuf,
     frames: u64,
     connect_timeout: Duration,
@@ -84,11 +84,11 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
             "--wait" => wait = secs(a, &val()?)?,
             "--source" => {
                 let v = val()?;
-                source = Some(Source::Ndi(
+                source = Some(RecordFrom::Ndi(
                     SenderRef::parse(&v).map_err(|e| e.to_string())?,
                 ));
             }
-            "--test-source" => source = Some(Source::Test(val()?)),
+            "--test-source" => source = Some(RecordFrom::Test(val()?)),
             "--out" => out = Some(PathBuf::from(val()?)),
             "--seconds" => frames = Some(frames_in(secs(a, &val()?)?)),
             "--frames" => {
@@ -388,7 +388,7 @@ fn record(r: &Record) -> Result<bool, String> {
     {
         return Err(format!("{}: no such directory", dir.display()));
     }
-    if let Source::Ndi(_) = r.source
+    if let RecordFrom::Ndi(_) = r.source
         && let Availability::Unavailable(why) = ndi::availability()
     {
         return Err(unavailable(&why));
@@ -402,7 +402,7 @@ fn record(r: &Record) -> Result<bool, String> {
         ));
     }
     let mut input = match &r.source {
-        Source::Ndi(s) => NdiInput::open(
+        RecordFrom::Ndi(s) => NdiInput::open(
             s,
             &OpenOptions {
                 connect_timeout: r.connect_timeout,
@@ -410,7 +410,7 @@ fn record(r: &Record) -> Result<bool, String> {
                 ..OpenOptions::default()
             },
         ),
-        Source::Test(d) => NdiInput::open_test_source(d),
+        RecordFrom::Test(d) => NdiInput::open_test_source(d),
     }
     .map_err(|e| e.to_string())?;
     let tmp = recording_path(&r.out);
@@ -488,7 +488,7 @@ fn record(r: &Record) -> Result<bool, String> {
         "file": name,
         "sha256": digest,
         "source": label,
-        "is_ndi": !matches!(r.source, Source::Test(_)),
+        "is_ndi": !matches!(r.source, RecordFrom::Test(_)),
         "ndi_plugin": ndi::plugin_version(),
         "gstreamer": gst,
         "received_format": fmt.map(|f| json!({
