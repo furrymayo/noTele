@@ -188,7 +188,7 @@ impl LineFit {
 }
 
 /// Best score per scan angle: `(score above background, offset)`.
-struct Scan {
+struct AngleScan {
     best: Vec<(f64, f64)>,
 }
 
@@ -201,7 +201,7 @@ fn dir_of(deg: f64) -> (f64, f64) {
 /// perpendicular to it, the mean luma along a half-segment of length `r`
 /// on either side of the foot (the better half counts, so a line that
 /// ends at a junction still scores).
-fn scan(img: &Luma, c: (f64, f64), r: f64, bg: f64) -> Scan {
+fn scan(img: &Luma, c: (f64, f64), r: f64, bg: f64) -> AngleScan {
     let off_step = (r / 40.0).max(0.5);
     let n_off = (r / 2.0 / off_step).floor() as i64;
     let n_s = r.ceil() as i64;
@@ -233,7 +233,7 @@ fn scan(img: &Luma, c: (f64, f64), r: f64, bg: f64) -> Scan {
         }
         best.push(nearest_peak(&prof));
     }
-    Scan { best }
+    AngleScan { best }
 }
 
 /// Of the offset profile at one angle, the local maximum nearest the
@@ -269,7 +269,7 @@ fn angle_gap(a: usize, b: usize) -> usize {
     d.min(180 - d)
 }
 
-impl Scan {
+impl AngleScan {
     /// The best angle (optionally within `within` degrees of `hint`) and
     /// not within `away` degrees of `avoid`.
     fn peak(&self, hint: Option<(usize, usize)>, avoid: Option<(usize, usize)>) -> Option<usize> {
@@ -479,7 +479,13 @@ fn fit_line(img: &Luma, p: (f64, f64), d: (f64, f64), len: f64, half: f64) -> Op
 
 /// A line from a scan peak, fitted twice (the second pass with
 /// cross-sections perpendicular to the first fit).
-fn line_from_peak(img: &Luma, c: (f64, f64), r: f64, scan: &Scan, deg: usize) -> Option<LineFit> {
+fn line_from_peak(
+    img: &Luma,
+    c: (f64, f64),
+    r: f64,
+    scan: &AngleScan,
+    deg: usize,
+) -> Option<LineFit> {
     let (score, off) = scan.best[deg];
     if score < MIN_CONTRAST {
         return None;

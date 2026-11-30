@@ -450,22 +450,22 @@ impl SynthTruth {
 
 /// Summary statistics of a set of errors.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ErrorStats {
+pub struct MissStats {
     pub count: usize,
     pub max: f64,
     pub rms: f64,
     pub p95: f64,
 }
 
-pub fn stats(errors: &[f64]) -> ErrorStats {
+pub fn stats(errors: &[f64]) -> MissStats {
     if errors.is_empty() {
-        return ErrorStats::default();
+        return MissStats::default();
     }
     let mut v = errors.to_vec();
     v.sort_by(f64::total_cmp);
     let n = v.len();
     let p95 = v[((n as f64 * 0.95).ceil() as usize).clamp(1, n) - 1];
-    ErrorStats {
+    MissStats {
         count: n,
         max: v[n - 1],
         rms: (v.iter().map(|e| e * e).sum::<f64>() / n as f64).sqrt(),
