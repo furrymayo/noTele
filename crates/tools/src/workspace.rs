@@ -23,11 +23,20 @@ pub fn root() -> Result<PathBuf, String> {
     }
 }
 
-/// Runs `cargo metadata --format-version 1 --locked` in `root` and parses it.
+/// Runs `cargo metadata --format-version 1 --locked --all-features` in `root`
+/// and parses it. All features: optional dependencies (the GStreamer crates
+/// behind `notele-io`'s `file` feature) are in `Cargo.lock` and in the
+/// dependency graph the lints check, so they must be in the metadata too.
 pub fn cargo_metadata(root: &Path) -> Result<serde_json::Value, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--locked"])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--all-features",
+        ])
         .current_dir(root)
         .output()
         .map_err(|e| format!("running cargo metadata: {e}"))?;

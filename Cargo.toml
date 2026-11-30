@@ -34,6 +34,13 @@ pollster = { version = "=1.0.3" }
 # Sport-data files (docs/SPEC.md §9.3), parse-only: no serde, no display.
 # Used by notele-core behind private types only (docs/SPEC.md §16).
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse"] }
+# File I/O backend (notele-io feature `file`, card M2-06; D-009, D-015):
+# gstreamer-rs over the host's GStreamer, linked dynamically (LGPL). The
+# versions the Phase 0 spike measured. `v1_24`: GStreamer 1.24 (Ubuntu 24.04,
+# the D-012 host) is the oldest supported; the build checks it via pkg-config.
+gstreamer = { version = "=0.25.4", features = ["v1_24"] }
+gstreamer-app = { version = "=0.25.2", features = ["v1_24"] }
+gstreamer-video = { version = "=0.25.4", features = ["v1_24"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

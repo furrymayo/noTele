@@ -6,8 +6,18 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# File input and output through GStreamer (card M2-06, docs/SPEC.md §12.2,
+# D-009). Off by default, so the default build needs no GStreamer. With it,
+# the host needs GStreamer >= 1.24 development files and the core, base,
+# good and libav plugins (`scripts/bootstrap.sh`).
+file = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
+
 [dependencies]
 notele-core = { path = "../core" }
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
+gstreamer-video = { workspace = true, optional = true }
 
 [lints]
 workspace = true

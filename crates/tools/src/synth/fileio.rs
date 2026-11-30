@@ -115,13 +115,24 @@ pub fn ffprobe(clip: &Path) -> Result<Probe, String> {
 
 /// Every D8 expectation that the probe does not meet.
 pub fn probe_problems(p: &Probe, frames: u64, width: u64, height: u64) -> Vec<String> {
+    probe_problems_for(p, "v210", frames, width, height)
+}
+
+/// The T-FILEIO expectations for a file of codec `codec` (`v210`, `prores`).
+pub fn probe_problems_for(
+    p: &Probe,
+    codec: &str,
+    frames: u64,
+    width: u64,
+    height: u64,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut want = |name: &str, got: &str, expect: &str| {
         if got != expect {
             out.push(format!("{name} = {got:?}, expected {expect:?}"));
         }
     };
-    want("codec_name", &p.codec_name, "v210");
+    want("codec_name", &p.codec_name, codec);
     want("pix_fmt", &p.pix_fmt, "yuv422p10le");
     want("width", &p.width.to_string(), &width.to_string());
     want("height", &p.height.to_string(), &height.to_string());

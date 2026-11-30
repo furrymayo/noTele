@@ -86,6 +86,17 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools --release -- eval synline <SYN-P1 dir>",
     },
+    // Card M2-06 (D-026): the file backend's boundaries, including the D-012
+    // end-of-stream case. Needs GStreamer and the FFmpeg CLI; CI installs
+    // both (`bootstrap.sh --ci`) and `ci-local.sh --require-gstreamer
+    // --require-ffmpeg` fails without them. A developer host without them
+    // gets a not-run report from ci-local.sh.
+    Registered {
+        id: "T-FILEIO",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools --release --features fileio -- eval fileio",
+    },
     // T-MATTE (card M2-04, D-027): the GPU colour keyer against the exact
     // occluder mattes of SYN-OCCL inside the graphics footprint; CI runs it
     // on the reduced set's SYN-OCCL clip with lavapipe.

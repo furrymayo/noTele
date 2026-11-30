@@ -22,6 +22,7 @@
 
 mod conv;
 mod eval;
+mod fileio;
 mod lint;
 mod matte;
 mod render;
@@ -93,6 +94,12 @@ evaluation (docs/ACCEPTANCE.md):
                    GPU-drawn stripes vs the generator's rendering of the same
                    markings, every frame, max 0.1 px (T-SYNLINE; needs a GPU
                    adapter, lavapipe in CI)
+  eval fileio [--out <dir>] [--keep]
+                   the file backend's boundaries (T-FILEIO): GStreamer-written
+                   v210 and ProRes 422 HQ and an FFmpeg-written ProRes file
+                   (the D-012 end-of-stream case), checked with ffprobe,
+                   FFmpeg's decode and the backend's own decode, frame for
+                   frame; build with --features fileio (GStreamer, FFmpeg CLI)
   eval matte <clip dir | dir of clip dirs | suite dir> [--preset <file>]
              [--contact-sheet <file.ppm>] [--threads <n>]
                    GPU colour keyer vs the exact occluder mattes of synthetic
