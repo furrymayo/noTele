@@ -118,10 +118,39 @@ const SAME_LINE_PX: f64 = 1.0;
 /// Scan peaks tried as rival stripes, strongest first.
 const MAX_RIVALS: usize = 8;
 /// A line sample's stripe must run within this angle of the chord to each
-/// earlier sample of the line at least `MIN_CHORD_PX` away. Lens
-/// distortion and a crowned surface bend a line in the image by less.
+/// earlier sample of the line at least `MIN_CHORD_PX` away, and so must
+/// the stripe at that earlier sample (see `disagreement`).
 const DIR_TOLERANCE_DEG: f64 = 4.0;
 const MIN_CHORD_PX: f64 = 24.0;
+/// `disagreement`: an earlier sample of a line may be this far across the
+/// stripe from the centre line followed to it from the new sample, pixels.
+const AGREE_PX: f64 = 0.5;
+/// `follow`: the step between cross-sections; the stretch of recent
+/// centres the stripe's course is predicted from, and the least spread of
+/// them for a quadratic (its bend) rather than a straight line; how far a
+/// cross-section's centre may be from the prediction; the longest stretch
+/// with no clean cross-section that is bridged; all pixels. Over a 64 px
+/// gap the quadratic's prediction is off by the change of curvature, at
+/// most 5e-7 c^3 on the true lines of SYN-P1 (0.13 px).
+const FOLLOW_STEP_PX: f64 = 8.0;
+const FOLLOW_FIT_PX: f64 = 96.0;
+const FOLLOW_CURVE_SPAN_PX: f64 = 32.0;
+const FOLLOW_JUMP_PX: f64 = 1.0;
+const FOLLOW_GAP_PX: f64 = 64.0;
+/// An earlier sample must be this close to the centre line of the stripe
+/// measured again through it, pixels.
+const ON_STRIPE_PX: f64 = 0.3;
+/// Samples closer than this are one spot (no chord), pixels.
+const SAME_SPOT_PX: f64 = 2.0;
+/// A hinted line click searches for its stripe only within this many
+/// degrees of the line's direction so far.
+const HINT_WINDOW_DEG: usize = 12;
+/// `paint_across`: refused when the ground beside the stripe at the click
+/// is raised by more than this fraction of the stripe's contrast. On
+/// SYN-P1 the clicks placed within 0.5 px reach 0.045 (99th percentile,
+/// 0.135 at most, a handful of 20 000), and the whip clicks that took a
+/// crisp stripe crossing a smeared yard line 0.14 to 0.38.
+const ACROSS_RATIO: f64 = 0.08;
 /// Largest offset of a cross-section at the click from the fitted line
 /// (see `click_section_mismatch`), pixels.
 const CLICK_SECTION_PX: f64 = 0.5;
@@ -142,6 +171,10 @@ const MIN_BAR_FILL: f64 = 0.75;
 /// The ground around a short mark (a ring 2 to 4 px out) may vary by at
 /// most this fraction of the mark's contrast (10th to 90th percentile).
 const RING_RATIO: f64 = 0.15;
+/// `paint_across`: how far along the line the ground is compared, and
+/// the width of the strip of ground on each side of the stripe, pixels.
+const ACROSS_LEN_PX: f64 = 64.0;
+const ACROSS_STRIP_PX: f64 = 3.0;
 
 /// The luma plane of one frame, 10-bit codes as `f32`.
 #[derive(Clone, Debug, PartialEq)]
@@ -872,6 +905,70 @@ fn stray_paint(img: &Luma, line: &LineFit, click: (f64, f64), bg: f64) -> Option
     (count >= STRAY_MIN_POINTS).then_some(nearest)
 }
 
+/// Weak or smeared paint across the stripe at the click: how much the
+/// ground beside the stripe (a strip `ACROSS_STRIP_PX` wide on each side,
+/// clear of its edges) is raised near the click over the ground farther
+/// along the same side, as a fraction of the stripe's contrast. Another
+/// marking crossing or meeting the stripe here, smeared by camera motion
+/// into a soft band or worn faint, raises it although it is too weak to
+/// show as a stripe of its own (`rival_stripe`, the junction check) or as
+/// paint above half contrast (`stray_paint`); the click may have been
+/// meant for it. Near: within `reach(w) + 2` px of the click along the
+/// line. Farther: two flanks, `ACROSS_LEN_PX / 2` to `ACROSS_LEN_PX` on
+/// either side, each its median, and the higher of the two (so a shade
+/// gradient along the line does not count). Returns the larger side.
+fn paint_across(img: &Luma, line: &LineFit, click: (f64, f64)) -> Option<f64> {
+    let n = line.normal();
+    let foot = line.foot(click);
+    let at = |s: f64, o: f64| {
+        img.at(
+            foot.0 + s * line.d.0 + o * n.0,
+            foot.1 + s * line.d.1 + o * n.1,
+        )
+    };
+    let mut on: Vec<f64> = (-4..=4)
+        .filter_map(|k| at(f64::from(k) * 0.5, 0.0))
+        .collect();
+    let on = median(&mut on)?;
+    let o1 = line.width_px / 2.0 + line.rise_px.max(1.0) + 1.0;
+    let near = reach(line.width_px) + 2.0;
+    let len = ACROSS_LEN_PX.max(4.0 * near);
+    let mut worst = f64::NEG_INFINITY;
+    let mut ground_ref = f64::INFINITY;
+    let mut sides = Vec::new();
+    for side in [-1.0, 1.0] {
+        // Ground per station along the line: the strip's mean.
+        let ground = |s: f64| {
+            let v: Vec<f64> = (0..=((ACROSS_STRIP_PX / 0.5) as i64))
+                .filter_map(|k| at(s, side * (o1 + 0.5 * k as f64)))
+                .collect();
+            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        };
+        let stations = |from: f64, to: f64| -> Vec<f64> {
+            let k = (to - from).ceil() as i64;
+            (0..=k).filter_map(|i| ground(from + i as f64)).collect()
+        };
+        let mut nearv = stations(-near, near);
+        let mut fa = stations(-len, -len / 2.0);
+        let mut fb = stations(len / 2.0, len);
+        let (Some(nm), Some(a), Some(b)) = (median(&mut nearv), median(&mut fa), median(&mut fb))
+        else {
+            continue;
+        };
+        let far = a.max(b);
+        ground_ref = ground_ref.min(far);
+        sides.push((nm, far));
+    }
+    let contrast = on - ground_ref;
+    if sides.is_empty() || contrast < MIN_CONTRAST {
+        return None;
+    }
+    for (nm, far) in sides {
+        worst = worst.max((nm - far) / contrast);
+    }
+    Some(worst)
+}
+
 /// The paint at the click must be the picked stripe's own: cross-sections
 /// through the foot of the click (and 2 px either side) must find a clean
 /// stripe of the line's width, centred on it. Where the line runs into
@@ -897,13 +994,263 @@ fn click_section_mismatch(img: &Luma, line: &LineFit, click: (f64, f64), r: f64)
     None
 }
 
+/// The sharp stripe through an earlier sample `e` of a line, measured
+/// again there with its direction searched only within `HINT_WINDOW_DEG`
+/// of `d` (the stripe the new sample is on): the first radius that fits
+/// one, as `snap_line` does. `None` when no stripe running that way fits
+/// there, or it is smeared.
+fn stripe_at(img: &Luma, e: (f64, f64), d: (f64, f64)) -> Option<LineFit> {
+    let want = (deg_of(d), HINT_WINDOW_DEG);
+    for r in RADII {
+        let bg = img.median_around(e, r)?;
+        let scan = scan(img, e, r, bg);
+        let Some(deg) = scan.peak(Some(want), None) else {
+            continue;
+        };
+        if let Some(l) = line_from_peak(img, e, r, &scan, deg) {
+            return (l.distance(e).abs() <= reach(l.width_px) && l.rise_px <= MAX_RISE_PX)
+                .then_some(l);
+        }
+    }
+    None
+}
+
+/// Whether a new line sample `q` (on `line`, the stripe fitted at the
+/// click) and the line's earlier samples (`h`: the first and the last)
+/// lie on one stripe, checked both ways. For each earlier sample `e`:
+///
+/// - the stripe through `e` is measured again there (`stripe_at`, along
+///   the new stripe's direction): it must be found, sharp, with `e` on its
+///   centre line (within `ON_STRIPE_PX`);
+/// - each of the two stripes, the one at `e` and the one at `q`, must run
+///   within `DIR_TOLERANCE_DEG` of the chord from `e` to `q` (chords of at
+///   least `MIN_CHORD_PX`);
+/// - the two samples must lie on one smooth stripe to a fraction of a
+///   pixel: with `a` and `b` the signed angles of the two stripes from the
+///   chord, `c (a + b) / 2` is how far apart across the stripe the two
+///   samples are (a sample moved `x` across a straight stripe makes it
+///   `x`). A stripe of constant curvature (a circular arc, or a parabola)
+///   gives 0, whatever its curvature: its tangents at the two ends turn
+///   from the chord by equal and opposite angles. What is left is the
+///   change of curvature along the stripe; it must stay within
+///   `AGREE_PX + min(BEND_K c^3, BEND_CAP_PX)`.
+///
+/// Returns why they disagree.
+fn disagreement(img: &Luma, line: &LineFit, q: (f64, f64), h: &LineHint) -> Option<String> {
+    let mut earlier = vec![h.a];
+    if (h.b.0 - h.a.0).hypot(h.b.1 - h.a.1) > SAME_SPOT_PX {
+        earlier.push(h.b);
+    }
+    for e in earlier {
+        let (x, y) = (q.0 - e.0, q.1 - e.1);
+        let c = x.hypot(y);
+        if c <= SAME_SPOT_PX {
+            continue;
+        }
+        let u = (x / c, y / c);
+        let Some(own) = stripe_at(img, e, line.d) else {
+            return Some(format!(
+                "at this line's earlier sample {c:.0} px away no sharp stripe runs this way, so the two are not on one stripe (one may be on other paint); click on the line itself, or undo the earlier sample"
+            ));
+        };
+        let on = own.distance(e).abs();
+        if on > ON_STRIPE_PX {
+            return Some(format!(
+                "this line's earlier sample {c:.0} px away is {on:.2} px off the centre of the stripe that runs this way there (it may be on other paint); undo it and click on the line itself"
+            ));
+        }
+        // Signed angle of a stripe direction from the chord.
+        let from_chord = |d: (f64, f64)| {
+            let d = if d.0 * u.0 + d.1 * u.1 < 0.0 {
+                (-d.0, -d.1)
+            } else {
+                d
+            };
+            (u.0 * d.1 - u.1 * d.0).atan2(u.0 * d.0 + u.1 * d.1)
+        };
+        let (ae, aq) = (from_chord(own.d), from_chord(line.d));
+        if c >= MIN_CHORD_PX {
+            let worst = ae.abs().max(aq.abs()).to_degrees();
+            if worst > DIR_TOLERANCE_DEG {
+                return Some(format!(
+                    "the stripe {} runs {worst:.0} deg off the direction between this sample and the line's earlier one {c:.0} px away (other paint?); click on the line itself",
+                    if ae.abs() > aq.abs() {
+                        "at the earlier sample"
+                    } else {
+                        "here"
+                    }
+                ));
+            }
+        }
+        match follow(img, line, q, e) {
+            Err(why) => {
+                return Some(format!(
+                    "this line cannot be followed from here to its earlier sample {c:.0} px away ({why}), so the two are not known to be on one stripe; place the samples where the line runs clear between them"
+                ));
+            }
+            Ok(across) => {
+                if across > AGREE_PX {
+                    return Some(format!(
+                        "followed along the stripe from here, this line's earlier sample {c:.0} px away is {across:.2} px off its centre, so one of the two is not on the line; click on the line itself, or undo the earlier sample"
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A quadratic `y = a + b x + c x^2` fitted to points in the frame of
+/// origin `o` and unit direction `d` (`x` along `d`, `y` to its left);
+/// linear with fewer than `3` points or under `FOLLOW_CURVE_SPAN_PX` of
+/// spread along `d`, constant with one.
+fn local_quadratic(pts: &[(f64, f64)], o: (f64, f64), d: (f64, f64)) -> (f64, f64, f64) {
+    let xy: Vec<(f64, f64)> = pts
+        .iter()
+        .map(|p| {
+            let (x, y) = (p.0 - o.0, p.1 - o.1);
+            (x * d.0 + y * d.1, -x * d.1 + y * d.0)
+        })
+        .collect();
+    let n = xy.len();
+    let (lo, hi) = xy
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+            (a.min(p.0), b.max(p.0))
+        });
+    let spread = hi - lo;
+    // Normal equations, solved by Cramer's rule.
+    let s = |k: i32, m: i32| xy.iter().map(|p| p.0.powi(k) * p.1.powi(m)).sum::<f64>();
+    if n >= 3 && spread >= FOLLOW_CURVE_SPAN_PX {
+        let (s0, s1, s2, s3, s4) = (n as f64, s(1, 0), s(2, 0), s(3, 0), s(4, 0));
+        let (t0, t1, t2) = (s(0, 1), s(1, 1), s(2, 1));
+        let det3 = |m: [[f64; 3]; 3]| {
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        };
+        let a = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]];
+        let dt = det3(a);
+        if dt.abs() > 1e-12 {
+            let col = |k: usize| {
+                let mut m = a;
+                for (r, t) in [t0, t1, t2].into_iter().enumerate() {
+                    m[r][k] = t;
+                }
+                det3(m) / dt
+            };
+            return (col(0), col(1), col(2));
+        }
+    }
+    if n >= 2 && spread > 0.0 {
+        let (s0, s1, s2) = (n as f64, s(1, 0), s(2, 0));
+        let (t0, t1) = (s(0, 1), s(1, 1));
+        let dt = s0 * s2 - s1 * s1;
+        if dt.abs() > 1e-12 {
+            return ((t0 * s2 - s1 * t1) / dt, (s0 * t1 - s1 * t0) / dt, 0.0);
+        }
+    }
+    (
+        xy.iter().map(|p| p.1).sum::<f64>() / n.max(1) as f64,
+        0.0,
+        0.0,
+    )
+}
+
+/// Follows the stripe of `line` from the new sample `q` to an earlier
+/// sample `e`: a cross-section every `FOLLOW_STEP_PX`, where the stripe
+/// is predicted from its last `FOLLOW_FIT_PX` of centres (a quadratic, so
+/// it follows the bend of a crowned field or a distorting lens), taken
+/// when it is a clean stripe of the line's width within `FOLLOW_JUMP_PX`
+/// of the prediction. A stretch of up to `FOLLOW_GAP_PX` with no such
+/// section (a crossing marking, a player, a worn patch) is bridged by the
+/// prediction; a longer one stops it. Returns how far `e` is across the
+/// stripe from the followed centre line where it passes `e`, or why the
+/// stripe could not be followed.
+fn follow(img: &Luma, line: &LineFit, q: (f64, f64), e: (f64, f64)) -> Result<f64, String> {
+    let along_e = (e.0 - q.0) * line.d.0 + (e.1 - q.1) * line.d.1;
+    let d0 = if along_e >= 0.0 {
+        line.d
+    } else {
+        (-line.d.0, -line.d.1)
+    };
+    let mut w = line.width_px;
+    let mut pts: Vec<(f64, f64)> = vec![q];
+    let mut last = q;
+    let mut d = d0;
+    let mut gap = 0.0;
+    let mut travelled = 0.0;
+    loop {
+        // The local model: a quadratic through the recent centres, in the
+        // frame of the last one and the current direction.
+        let recent: Vec<(f64, f64)> = pts
+            .iter()
+            .copied()
+            .filter(|p| (p.0 - last.0).hypot(p.1 - last.1) <= FOLLOW_FIT_PX)
+            .collect();
+        let (a, b, c) = local_quadratic(&recent, last, d);
+        let n = (-d.1, d.0);
+        let y_at = |x: f64| a + b * x + c * x * x;
+        let point = |x: f64| {
+            let y = y_at(x);
+            (last.0 + x * d.0 + y * n.0, last.1 + x * d.1 + y * n.1)
+        };
+        let normal_at = |x: f64| {
+            let slope = b + 2.0 * c * x;
+            let l = slope.hypot(1.0);
+            ((-slope * d.0 + n.0) / l, (-slope * d.1 + n.1) / l)
+        };
+        let rem = (e.0 - last.0) * d.0 + (e.1 - last.1) * d.1;
+        let x = (gap + FOLLOW_STEP_PX).min(rem.max(0.0));
+        let at_e = x >= rem - 1e-9;
+        let p = point(x);
+        let np = normal_at(x);
+        let half = 1.5 * w + 6.0;
+        let sec = cross_section(img, p, np, half).filter(|s| {
+            (s.w - w).abs() <= (WIDTH_TOLERANCE * w).max(1.0) && s.t.abs() <= FOLLOW_JUMP_PX
+        });
+        if at_e {
+            // Across distance of e from the followed line, at e.
+            let (centre, nrm) = match sec {
+                Some(s) => ((p.0 + s.t * np.0, p.1 + s.t * np.1), np),
+                None if gap + x <= FOLLOW_GAP_PX => (p, np),
+                None => return Err(format!("no clean stripe over the last {:.0} px", gap + x)),
+            };
+            return Ok(((e.0 - centre.0) * nrm.0 + (e.1 - centre.1) * nrm.1).abs());
+        }
+        match sec {
+            Some(s) => {
+                let cpt = (p.0 + s.t * np.0, p.1 + s.t * np.1);
+                // The new direction: the tangent of the model at x.
+                let slope = b + 2.0 * c * x;
+                let l = slope.hypot(1.0);
+                d = ((d.0 + slope * n.0) / l, (d.1 + slope * n.1) / l);
+                travelled += (cpt.0 - last.0).hypot(cpt.1 - last.1);
+                pts.push(cpt);
+                last = cpt;
+                gap = 0.0;
+                w += 0.3 * (s.w - w);
+            }
+            None => {
+                gap = x;
+                if gap > FOLLOW_GAP_PX {
+                    return Err(format!(
+                        "no clean stripe for over {FOLLOW_GAP_PX:.0} px, {:.0} px from here",
+                        travelled + gap
+                    ));
+                }
+            }
+        }
+    }
+}
+
 /// Snaps a click onto the centre line of the stripe under it. `hint` is
 /// where the same line was sampled before on this frame (one sample, or
 /// the first and last): its direction keeps a nearby crossing line from
 /// being picked, and the line's width and direction there must match.
 pub fn snap_line(img: &Luma, click: (f64, f64), hint: Option<LineHint>) -> Result<Snapped, String> {
     let hint_dir = hint.as_ref().and_then(LineHint::dir);
-    let hint_deg = hint_dir.map(|d| (deg_of(d), 12usize));
+    let hint_deg = hint_dir.map(|d| (deg_of(d), HINT_WINDOW_DEG));
     for r in RADII {
         let Some(bg) = img.median_around(click, r) else {
             break;
@@ -950,23 +1297,6 @@ pub fn snap_line(img: &Luma, click: (f64, f64), hint: Option<LineHint>) -> Resul
                 ));
             }
             if let Some(h) = hint.as_ref() {
-                // The earlier samples must lie along this stripe: the
-                // chord from each (far enough to give a direction) runs
-                // with it. A stripe at another angle is other paint.
-                let q = line.foot(click);
-                for e in [h.a, h.b] {
-                    let (x, y) = (q.0 - e.0, q.1 - e.1);
-                    let l = x.hypot(y);
-                    if l >= MIN_CHORD_PX {
-                        let c = ((x * line.d.0 + y * line.d.1) / l).abs().min(1.0);
-                        let ang = c.acos().to_degrees();
-                        if ang > DIR_TOLERANCE_DEG {
-                            return Err(format!(
-                                "the stripe here runs {ang:.0} deg off the direction to this line's other sample (other paint?); click on the line itself"
-                            ));
-                        }
-                    }
-                }
                 let d = hint_dir.unwrap_or(line.d);
                 if let Some(want) = expected_width(img, h, d, click)
                     && (line.width_px - want).abs() > (WIDTH_TOLERANCE * want).max(1.0)
@@ -975,6 +1305,11 @@ pub fn snap_line(img: &Luma, click: (f64, f64), hint: Option<LineHint>) -> Resul
                         "the stripe here is {:.1} px wide but this line is {want:.1} px at its other samples (other paint?); click on the line itself",
                         line.width_px
                     ));
+                }
+                // The earlier samples must lie on this stripe, checked
+                // both ways (`disagreement`).
+                if let Some(why) = disagreement(img, &line, line.foot(click), h) {
+                    return Err(why);
                 }
             }
             if let Some(o) = paint_beside(img, &line, click) {
@@ -996,6 +1331,14 @@ pub fn snap_line(img: &Luma, click: (f64, f64), hint: Option<LineHint>) -> Resul
             if let Some(o) = stray_paint(img, &line, click, bg) {
                 return Err(format!(
                     "other paint lies {o:.1} px from the click, off the line, so the click could mean either; click on the line away from other paint"
+                ));
+            }
+            if let Some(x) = paint_across(img, &line, click)
+                && x > ACROSS_RATIO
+            {
+                return Err(format!(
+                    "faint or smeared paint crosses or meets the line at the click (the ground beside it is {:.0} % of the line's contrast brighter here than farther along), so the click could mean either; click on the line away from other paint, or pick a still frame",
+                    100.0 * x
                 ));
             }
             let (u, v) = line.foot(click);

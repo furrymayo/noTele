@@ -459,7 +459,15 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
         o.click_error,
         o.seed,
     );
-    let problems = validate(&a, &idx);
+    let mut problems = validate(&a, &idx);
+    if std::env::var_os(simulate::KEEP_LONE_ENV).is_some() {
+        // Debug: lone samples were kept on purpose (see KEEP_LONE_ENV).
+        problems.retain(|p| !p.contains(LONE_SAMPLE));
+        println!(
+            "  debug: {} set, lone line samples kept and scored",
+            simulate::KEEP_LONE_ENV
+        );
+    }
     if !problems.is_empty() {
         return Err(format!(
             "simulated annotations are invalid:\n  {}",

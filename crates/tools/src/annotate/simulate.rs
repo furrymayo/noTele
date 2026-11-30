@@ -31,6 +31,11 @@ const MAX_CROSSINGS: usize = 12;
 const MAX_CENTRES: usize = 12;
 const MAX_TRACES: usize = 8;
 const SAMPLES_PER_TRACE: usize = 3;
+/// Debug switch: with this environment variable set, `simulate` keeps a
+/// line's lone sample (normally dropped: a line needs two samples that
+/// agree, D-028) and its run is scored with it, so that what a single
+/// hintless click places can be measured against the truth.
+pub const KEEP_LONE_ENV: &str = "NOTELE_ANNOTATE_KEEP_LONE";
 
 /// splitmix64.
 struct Rng(u64);
@@ -334,12 +339,15 @@ pub fn simulate(
             }
             // As in the page: a line needs two samples that agree (the
             // second is checked against the first); a lone sample cannot
-            // be told from a click on other paint, and is not kept.
-            if samples.len() == 1 {
+            // be told from a click on other paint, and is not kept. The
+            // debug switch NOTELE_ANNOTATE_KEEP_LONE keeps it, so that
+            // what single clicks place can be measured.
+            let keep_lone = std::env::var_os(KEEP_LONE_ENV).is_some();
+            if samples.len() == 1 && !keep_lone {
                 counts
                     .snap_failures
                     .push(format!("frame {n}: line {id}: {}", super::LONE_SAMPLE));
-            } else if samples.len() >= 2 {
+            } else if !samples.is_empty() {
                 fa.traces.push(Trace {
                     marking: id,
                     samples,

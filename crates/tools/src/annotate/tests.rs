@@ -825,6 +825,166 @@ fn snap_line_needs_two_samples_that_agree() {
         s.detail
     );
 }
+
+/// Review round 3 geometry (nfhs-whip-flat-s203 frames 49-75): an
+/// intended 4 px line at `deg` through `P3`, smeared `blur` px
+/// horizontally above `split` (camera motion) and sharp below, and a
+/// crisp horizontal stripe `2 hw` px wide at `v = hy` crossing it just
+/// below the first click (horizontal blur leaves it sharp).
+const P3: (f64, f64) = (150.3, 100.4);
+fn whip_crossing(deg: f64, hy: f64, hw: f64, blur: f64, split: f64) -> Luma {
+    let steep = move |u: f64, v: f64| line_dist((u, v), P3, deg) <= 2.0;
+    let sm = smeared(steep, (1.0, 0.0), blur);
+    render_with(560, 400, 4.0, move |u, v| {
+        let s = if v < split {
+            sm(u, v)
+        } else if steep(u, v) {
+            PAINT
+        } else {
+            BG
+        };
+        let h = if (v - hy).abs() <= hw { PAINT } else { BG };
+        s.max(h)
+    })
+}
+/// The point of the line at `deg` through `P3` at image row `v`.
+fn on_p3(deg: f64, v: f64) -> (f64, f64) {
+    (P3.0 + (v - P3.1) / deg.to_radians().tan(), v)
+}
+const WHIP_CASES: [(f64, f64, f64, f64, f64); 5] = [
+    // (deg, hy, half width, blur, split)
+    (40.0, 103.4, 1.3, 40.0, 200.0),
+    (40.0, 102.4, 1.3, 40.0, 200.0),
+    (40.0, 103.4, 1.3, 30.0, 180.0),
+    (40.0, 104.4, 1.3, 40.0, 200.0),
+    (70.0, 103.4, 2.5, 40.0, 200.0),
+];
+
+#[test]
+fn snap_line_refuses_a_crisp_stripe_across_a_smeared_line() {
+    // R1: a hintless click on a smeared line where a crisp stripe at
+    // another angle crosses it. e85596a placed the crisp stripe's centre
+    // (1.2 to 2.8 px off the line, every gate passing): the smeared line
+    // is too weak for the junction check. The smeared paint raises the
+    // ground beside the crisp stripe at the click, so it is refused.
+    for (deg, hy, hw, blur, split) in WHIP_CASES {
+        let img = whip_crossing(deg, hy, hw, blur, split);
+        match snap::snap_line(&img, (150.8, 101.0), None) {
+            Err(e) => println!("{deg} deg, stripe at {hy}: refused: {e}"),
+            Ok(s) => panic!(
+                "{deg} deg, stripe at {hy}: placed {:.2} px off the line: {}",
+                line_dist((s.u, s.v), P3, deg),
+                s.detail
+            ),
+        }
+        // The same crisp stripe on its own, clicked: placed.
+        let alone = render(560, 400, 4.0, |_, v| (v - hy).abs() <= hw);
+        let s = snap::snap_line(&alone, (150.8, 101.0), None)
+            .unwrap_or_else(|e| panic!("{deg} deg, stripe alone: {e}"));
+        assert!((s.v - hy).abs() < LINE_TOL_PX, "{}", s.detail);
+    }
+}
+
+#[test]
+fn a_trace_on_a_smeared_line_keeps_no_sample_off_it() {
+    // R2, as the page does it: a first (hintless) click on the smeared
+    // part beside the crisp crossing stripe, then a second click on the
+    // sharp part 220 px on, hinted by the first. e85596a placed both and
+    // kept the trace with its first sample 1.2 to 2.8 px off the line.
+    // Whatever is refused, a trace of two samples must not be kept with
+    // a sample over 0.5 px off.
+    for (deg, hy, hw, blur, split) in WHIP_CASES {
+        let img = whip_crossing(deg, hy, hw, blur, split);
+        let Ok(s1) = snap::snap_line(&img, (150.8, 101.0), None) else {
+            continue;
+        };
+        let q = on_p3(deg, 320.0);
+        let hint = snap::LineHint {
+            a: (s1.u, s1.v),
+            b: (s1.u, s1.v),
+        };
+        if let Ok(s2) = snap::snap_line(&img, (q.0 + 0.4, q.1 + 0.3), Some(hint)) {
+            for s in [&s1, &s2] {
+                let e = line_dist((s.u, s.v), P3, deg);
+                assert!(
+                    e <= 0.5,
+                    "{deg} deg, stripe at {hy}: trace kept with a sample {e:.2} px off: {} / {}",
+                    s1.detail,
+                    s2.detail
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn snap_line_checks_an_earlier_sample_both_ways() {
+    // R2 without R1: the earlier sample is given where e85596a placed it
+    // (on the crisp crossing stripe, off the smeared line), and a second
+    // click on the sharp part of the line must be refused. e85596a
+    // compared only the new stripe's direction with the chord (4 deg),
+    // which a sample 1-3 px off at the end of a 260 px chord passes.
+    for (deg, hy, hw, blur, split) in WHIP_CASES {
+        let img = whip_crossing(deg, hy, hw, blur, split);
+        // Where a hintless snap at (150.8, 101.0) lands on the crisp stripe.
+        let e = (150.8, hy);
+        let off = line_dist(e, P3, deg);
+        assert!(off > 0.5, "{off}");
+        let hint = snap::LineHint { a: e, b: e };
+        let q = on_p3(deg, 320.0);
+        match snap::snap_line(&img, (q.0 + 0.4, q.1 + 0.3), Some(hint)) {
+            Err(m) => println!("{deg} deg, earlier sample {off:.2} px off: refused: {m}"),
+            Ok(s) => panic!(
+                "{deg} deg: earlier sample {off:.2} px off the line, second placed: {}",
+                s.detail
+            ),
+        }
+    }
+    // A stripe that steps 6 px sideways in a 20 px gap (two pieces of
+    // paint, as a sample on a neighbouring parallel stripe gives): an
+    // earlier sample on one piece and a new one on the other 300 px on
+    // are 1.1 deg off the chord, inside the direction tolerance, but the
+    // stripe cannot be followed from one to the other.
+    let img = render(400, 160, 4.0, |u, v| {
+        line_dist((u, v), (100.0, 70.4), 0.0) <= 1.5 && u < 180.0
+            || line_dist((u, v), (300.0, 76.4), 0.0) <= 1.5 && u > 200.0
+    });
+    let hint = snap::LineHint {
+        a: (40.0, 70.4),
+        b: (40.0, 70.4),
+    };
+    let e = snap::snap_line(&img, (340.0, 76.8), Some(hint)).unwrap_err();
+    assert!(e.contains("cannot be followed"), "{e}");
+    // An earlier sample 0.6 px off the centre of an otherwise clean
+    // stripe: the new sample on it is refused (sub-pixel, both ways).
+    let img = render(400, 160, 4.0, |u, v| {
+        line_dist((u, v), (200.0, 70.4), 0.0) <= 1.5
+    });
+    let off = snap::LineHint {
+        a: (40.0, 71.0),
+        b: (40.0, 71.0),
+    };
+    let e = snap::snap_line(&img, (340.0, 70.8), Some(off)).unwrap_err();
+    assert!(e.contains("off the centre"), "{e}");
+    let s = snap::snap_line(&img, (340.0, 70.8), Some(hint)).unwrap();
+    assert!((s.v - 70.4).abs() < LINE_TOL_PX, "{}", s.detail);
+    // A gently curved line (constant curvature, 2.4 px of sagitta over
+    // the 300 px chord) is not refused for its bend.
+    let rad = 4700.0;
+    let ctr = (200.0, 70.4 + rad);
+    let img = render(400, 160, 4.0, |u, v| {
+        ((u - ctr.0).hypot(v - ctr.1) - rad).abs() <= 1.5
+    });
+    let on_arc = |u: f64| (u, ctr.1 - (rad * rad - (u - ctr.0).powi(2)).sqrt());
+    let a = on_arc(50.0);
+    let hint = snap::LineHint { a, b: a };
+    let b = on_arc(350.0);
+    let s = snap::snap_line(&img, (b.0, b.1 + 1.0), Some(hint))
+        .unwrap_or_else(|e| panic!("curved line: {e}"));
+    let err = (s.u - ctr.0).hypot(s.v - ctr.1) - rad;
+    assert!(err.abs() < LINE_TOL_PX, "{err} {}", s.detail);
+}
+
 #[test]
 fn snap_fails_cleanly_on_a_blank_frame() {
     let img = render(120, 80, 6.0, |_, _| false);
