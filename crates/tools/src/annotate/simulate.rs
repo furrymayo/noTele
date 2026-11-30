@@ -316,10 +316,13 @@ pub fn simulate(
         for (id, pts) in traces {
             let mut samples: Vec<Placed> = Vec::new();
             for t in pts {
-                // As in the page: after two samples, their direction is the
-                // hint for the next.
+                // As in the page: after two samples, the first and last are
+                // the hint for the next.
                 let hint = match (samples.first(), samples.last()) {
-                    (Some(a), Some(b)) if samples.len() >= 2 => Some((b.u - a.u, b.v - a.v)),
+                    (Some(a), Some(b)) if samples.len() >= 2 => Some(snap::LineHint {
+                        a: (a.u, a.v),
+                        b: (b.u, b.v),
+                    }),
                     _ => None,
                 };
                 let what = format!("line {id}");

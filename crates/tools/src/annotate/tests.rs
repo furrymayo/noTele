@@ -412,26 +412,62 @@ const PAINT: f64 = 800.0;
 /// plus the paint's coverage, by 16 x 16 supersampling, plus deterministic
 /// noise of `noise` codes (uniform, zero mean).
 fn render(w: usize, h: usize, noise: f64, inside: impl Fn(f64, f64) -> bool) -> Luma {
+    render_with(w, h, noise, |u, v| if inside(u, v) { PAINT } else { BG })
+}
+
+/// As `render`, for any luma `value` at a point (16 x 16 supersampled).
+fn render_with(w: usize, h: usize, noise: f64, value: impl Fn(f64, f64) -> f64) -> Luma {
     let mut y = Vec::with_capacity(w * h);
     let mut state = 0x1234_5678_u64;
     for j in 0..h {
         for i in 0..w {
-            let mut c = 0u32;
+            let mut c = 0.0;
             for a in 0..16 {
                 for b in 0..16 {
                     let u = i as f64 + (f64::from(a) + 0.5) / 16.0;
                     let v = j as f64 + (f64::from(b) + 0.5) / 16.0;
-                    c += u32::from(inside(u, v));
+                    c += value(u, v);
                 }
             }
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
             let r = ((state >> 33) as f64 / f64::from(1u32 << 31)) - 0.5;
-            y.push((BG + (PAINT - BG) * f64::from(c) / 256.0 + noise * 2.0 * r) as f32);
+            y.push((c / 256.0 + noise * 2.0 * r) as f32);
         }
     }
     Luma::new(w, h, y)
+}
+
+/// Paint `inside` smeared by a box blur of `len` pixels along `dir`
+/// (camera motion during the shutter), centred on the true position.
+fn smeared(
+    inside: impl Fn(f64, f64) -> bool,
+    dir: (f64, f64),
+    len: f64,
+) -> impl Fn(f64, f64) -> f64 {
+    move |u, v| {
+        let n = 24;
+        let hits = (0..n)
+            .filter(|&k| {
+                let s = len * ((f64::from(k) + 0.5) / f64::from(n) - 0.5);
+                inside(u - s * dir.0, v - s * dir.1)
+            })
+            .count();
+        BG + (PAINT - BG) * hits as f64 / f64::from(n)
+    }
+}
+
+/// How far a line snap may land from a rendered sharp stripe: the
+/// half-maximum pixel-phase bias (largest for stripes along a pixel axis,
+/// as several of these are) plus 0.02 px for the noise.
+const LINE_TOL_PX: f64 = snap::PHASE_BIAS_PX + 0.02;
+
+/// The same for a crossing of stripes at `d1` and `d2` degrees: each
+/// line may be LINE_TOL_PX off, which moves their intersection by up to
+/// the sum over the sine of the angle between them.
+fn crossing_tol_px(d1: f64, d2: f64) -> f64 {
+    2.0 * LINE_TOL_PX / (d1 - d2).to_radians().sin().abs()
 }
 
 /// Distance from `q` to the line through `p` with direction angle `deg`.
@@ -459,7 +495,7 @@ fn snap_line_finds_the_centre_line() {
         let d = line_dist((s.u, s.v), centre, deg);
         worst = worst.max(d);
         assert!(
-            d < 0.05,
+            d < LINE_TOL_PX,
             "{deg} deg width {width}: {d} px off ({})",
             s.detail
         );
@@ -475,14 +511,15 @@ fn snap_line_hint_keeps_the_traced_line_at_a_junction() {
     let thick = |u: f64, v: f64| line_dist((u, v), (100.0, 80.0), 95.0) <= 6.0;
     let img = render(200, 160, 0.0, |u, v| thin(u, v) || thick(u, v));
     let click = (130.0, 86.0);
-    let s = snap::snap_line(
-        &img,
-        click,
-        Some((10f64.to_radians().cos(), 10f64.to_radians().sin())),
-    )
-    .unwrap();
+    // Two earlier samples on the thin line, 40 px either side.
+    let (c, s) = (10f64.to_radians().cos(), 10f64.to_radians().sin());
+    let hint = snap::LineHint {
+        a: (100.0 - 40.0 * c, 80.0 - 40.0 * s),
+        b: (100.0 + 40.0 * c, 80.0 + 40.0 * s),
+    };
+    let s = snap::snap_line(&img, click, Some(hint)).unwrap();
     assert!(
-        line_dist((s.u, s.v), (100.0, 80.0), 10.0) < 0.05,
+        line_dist((s.u, s.v), (100.0, 80.0), 10.0) < LINE_TOL_PX,
         "{}",
         s.detail
     );
@@ -500,7 +537,12 @@ fn snap_crossing_finds_the_intersection() {
         });
         let s = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0)).unwrap();
         let e = (s.u - x.0).hypot(s.v - x.1);
-        assert!(e < 0.08, "{d1}/{d2}: {e} px off ({})", s.detail);
+        let tol = crossing_tol_px(d1, d2);
+        assert!(
+            e < tol,
+            "{d1}/{d2}: {e} px off, over {tol:.3} ({})",
+            s.detail
+        );
     }
 }
 
@@ -526,7 +568,8 @@ fn snap_crossing_handles_a_t_junction() {
         line_dist((u, v), x, 0.0) <= 2.0 || (line_dist((u, v), x, 90.0) <= 2.0 && v >= x.1)
     });
     let s = snap::snap_crossing(&img, (102.0, 74.0)).unwrap();
-    assert!((s.u - x.0).hypot(s.v - x.1) < 0.1, "{}", s.detail);
+    let e = (s.u - x.0).hypot(s.v - x.1);
+    assert!(e < crossing_tol_px(0.0, 90.0), "{e} px off ({})", s.detail);
 }
 
 #[test]
@@ -544,6 +587,141 @@ fn snap_centre_finds_a_short_mark() {
         let e = (r.u - c.0).hypot(r.v - c.1);
         assert!(e < 0.05, "{e} px off ({})", r.detail);
     }
+}
+
+// Review round 1 of PR #15 (7f76fa5 placed all of these, 0.5-4 px off):
+// a snap must refuse rather than place a point it cannot trust.
+
+#[test]
+fn snap_line_refuses_a_click_between_near_parallel_stripes() {
+    // A 1.4 px line with a 3.4 px stripe (a numeral or region outline)
+    // 3 px beside it, parallel or 10 degrees off: a click between them
+    // could mean either, so it is refused (7f76fa5 took the nearer
+    // stripe). Clicked on the line, away from the other stripe, it snaps.
+    let p = (100.3, 80.6);
+    for off_deg in [0.0, 10.0] {
+        let gap = 0.7 + 3.0 + 1.7; // centre to centre at p
+        let q = (p.0, p.1 + gap);
+        let img = render(200, 160, 4.0, |u, v| {
+            line_dist((u, v), p, 0.0) <= 0.7 || line_dist((u, v), q, off_deg) <= 1.7
+        });
+        let between = (p.0, p.1 + 2.8);
+        match snap::snap_line(&img, between, None) {
+            Err(e) => assert!(e.contains("beside"), "{off_deg} deg: {e}"),
+            Ok(s) => panic!(
+                "{off_deg} deg: placed at ({:.2},{:.2}): {}",
+                s.u, s.v, s.detail
+            ),
+        }
+    }
+}
+
+#[test]
+fn snap_line_refuses_a_stripe_of_the_wrong_width_for_the_trace() {
+    // Two samples of a 1.4 px line are placed; a third click lands on a
+    // 3.4 px stripe running alongside farther on: refused for its width.
+    let img = render(240, 160, 4.0, |u, v| {
+        line_dist((u, v), (60.0, 80.0), 0.0) <= 0.7 && u < 120.0
+            || line_dist((u, v), (170.0, 84.0), 0.0) <= 1.7 && u > 125.0
+    });
+    let hint = snap::LineHint {
+        a: (40.0, 80.0),
+        b: (100.0, 80.0),
+    };
+    let e = snap::snap_line(&img, (170.0, 83.0), Some(hint)).unwrap_err();
+    assert!(e.contains("wide"), "{e}");
+}
+
+#[test]
+fn snap_line_is_not_pulled_by_a_shade_step_beside_it() {
+    // A goal line with end-zone ground of another shade starting at its
+    // edge (7f76fa5: 0.5-0.7 px towards the brighter side).
+    let p = (100.0, 80.35);
+    let deg = 12.0;
+    let img = render_with(200, 160, 4.0, |u, v| {
+        let (s, c) = f64::to_radians(deg).sin_cos();
+        let t = (u - p.0) * -s + (v - p.1) * c;
+        if t.abs() <= 0.75 {
+            PAINT
+        } else if t > 0.75 {
+            BG + 120.0
+        } else {
+            BG
+        }
+    });
+    for off in [-1.5, 1.0] {
+        let s = snap::snap_line(&img, (p.0 + 3.0, p.1 + off), None).unwrap();
+        let d = line_dist((s.u, s.v), p, deg);
+        assert!(d < 0.1, "{off}: {d:.3} px off ({})", s.detail);
+    }
+}
+
+#[test]
+fn snap_refuses_smeared_paint() {
+    // Motion blur of 8 px across a 3 x 14 px mark, and of 4 px across a
+    // 5 px line: the edges rise over several pixels, and the snap refuses
+    // (7f76fa5 placed both). A stripe smeared by more than its own width
+    // looks like a wider sharp stripe and is not refused; its centre stays
+    // the centre of the motion (docs/DECISIONS.md D-026).
+    let c = (60.4, 40.7);
+    let mark = move |u: f64, v: f64| (u - c.0).abs() <= 1.5 && (v - c.1).abs() <= 7.0;
+    let img = render_with(120, 80, 4.0, smeared(mark, (1.0, 0.0), 8.0));
+    let e = snap::snap_centre(&img, (c.0 + 1.0, c.1 + 2.0)).unwrap_err();
+    assert!(e.contains("soft"), "{e}");
+    let line = |u: f64, v: f64| line_dist((u, v), (100.0, 80.0), 80.0) <= 2.5;
+    let img = render_with(200, 160, 4.0, smeared(line, (1.0, 0.0), 4.0));
+    let e = snap::snap_line(&img, (101.0, 80.0), None).unwrap_err();
+    assert!(e.contains("smeared"), "{e}");
+    // Unsmeared, both snap.
+    let img = render(120, 80, 4.0, mark);
+    assert!(snap::snap_centre(&img, (c.0 + 1.0, c.1 + 2.0)).is_ok());
+    let img = render(200, 160, 4.0, line);
+    assert!(snap::snap_line(&img, (101.0, 80.0), None).is_ok());
+}
+
+#[test]
+fn snap_centre_refuses_a_click_off_the_mark() {
+    // A click 3.5 px beside a mark's edge (on bare ground) is refused, not
+    // moved onto it (7f76fa5 had no reach limit for centres and took any
+    // mark within 4 px).
+    let c = (60.4, 40.7);
+    let img = render(120, 80, 4.0, |u, v| {
+        (u - c.0).abs() <= 1.5 && (v - c.1).abs() <= 6.0
+    });
+    let e = snap::snap_centre(&img, (c.0 + 5.0, c.1)).unwrap_err();
+    assert!(e.contains("from the click"), "{e}");
+    assert!(snap::snap_centre(&img, (c.0 + 2.5, c.1)).is_ok());
+}
+
+#[test]
+fn snap_centre_refuses_a_mark_on_uneven_ground() {
+    // A hash whose upper part lies on a brighter band (a border stripe
+    // wider than the search window): the centroid would be pulled, so it
+    // is refused (7f76fa5: 0.52 px off on nfl-static-crown-s103).
+    let c = (60.3, 40.6);
+    let img = render_with(120, 80, 4.0, |u, v| {
+        if (u - c.0).abs() <= 1.5 && (v - c.1).abs() <= 6.0 {
+            PAINT
+        } else if v < c.1 + 1.0 {
+            BG + 0.75 * (PAINT - BG)
+        } else {
+            BG
+        }
+    });
+    let e = snap::snap_centre(&img, (c.0 + 1.0, c.1 + 2.0)).unwrap_err();
+    assert!(e.contains("not even"), "{e}");
+}
+
+#[test]
+fn snap_centre_refuses_a_tiny_mark() {
+    // A far tick 2 x 2 px: too few pixels to centre to a fraction of a
+    // pixel (7f76fa5: about 1 px off on such ticks).
+    let c = (60.3, 40.6);
+    let img = render(120, 80, 4.0, |u, v| {
+        (u - c.0).abs() <= 1.0 && (v - c.1).abs() <= 1.0
+    });
+    let e = snap::snap_centre(&img, (c.0 + 0.5, c.1)).unwrap_err();
+    assert!(e.contains("too small"), "{e}");
 }
 
 #[test]
@@ -764,8 +942,8 @@ fn server_serves_the_page_and_refuses_foreign_requests() {
     let v: serde_json::Value =
         serde_json::from_str(snapped.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(v["ok"], true, "{v}");
-    assert!((v["u"].as_f64().unwrap() - x.0).abs() < 0.05);
-    assert!((v["v"].as_f64().unwrap() - x.1).abs() < 0.05);
+    let e = (v["u"].as_f64().unwrap() - x.0).hypot(v["v"].as_f64().unwrap() - x.1);
+    assert!(e < crossing_tol_px(0.0, 90.0), "{e} px off");
 
     // An invalid save is refused and writes nothing; a valid one is written.
     let mut bad = ann.clone();

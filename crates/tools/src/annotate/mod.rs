@@ -487,6 +487,11 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
     let enough = placed >= MIN_PLACED;
     if !enough {
         println!("  only {placed} positions placed (need {MIN_PLACED})");
+        if counts.features == 0 {
+            println!(
+                "  no marking was clear of the frame edge and the occluders on the sampled frames, so nothing was clicked"
+            );
+        }
     }
     let ok = report_truth(&truth, &back, &idx) && enough;
     println!("annotate simulate: {}", if ok { "PASS" } else { "FAIL" });

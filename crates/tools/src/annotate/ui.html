@@ -248,7 +248,7 @@ async function clickAt(u, v) {
   } else if (mode === "line") {
     let l = f.lines.find((x) => x.marking === A);
     let hint = null;
-    if (l && l.samples.length >= 2) { const a = l.samples[0], b = l.samples[l.samples.length - 1]; hint = [b.u - a.u, b.v - a.v]; }
+    if (l && l.samples.length >= 2) { const a = l.samples[0], b = l.samples[l.samples.length - 1]; hint = [[a.u, a.v], [b.u, b.v]]; }
     const s = await snapAt("line", u, v, hint);
     if (s.error) return status(`${s.error}. Nothing placed.`, "bad");
     if (!l) { l = { marking: A, samples: [] }; f.lines.push(l); }

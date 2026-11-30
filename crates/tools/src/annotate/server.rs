@@ -170,11 +170,13 @@ impl Session {
         let Some(img) = self.luma.get(&n) else {
             return json!({ "ok": false, "error": format!("frame {n} is not loaded") });
         };
-        let hint = match (body["hint"][0].as_f64(), body["hint"][1].as_f64()) {
-            (Some(x), Some(y)) if x.hypot(y) > 0.0 => {
-                let l = x.hypot(y);
-                Some((x / l, y / l))
-            }
+        // The line's earlier samples on this frame: [[u, v], [u, v]].
+        let pt = |k: usize| match (body["hint"][k][0].as_f64(), body["hint"][k][1].as_f64()) {
+            (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+            _ => None,
+        };
+        let hint = match (pt(0), pt(1)) {
+            (Some(a), Some(b)) => Some(snap::LineHint { a, b }),
             _ => None,
         };
         let r = match body["kind"].as_str() {
