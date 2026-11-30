@@ -475,9 +475,29 @@ CI wall time, same workflow, `ubuntu-latest` (runner speed varies between runs):
 
 The FFmpeg CLI costs about 10 to 20 s per run, almost all of it the end-to-end test; apt time and T-FILEIO on the reduced set are lost in runner noise (suite 64.2 s with T-FILEIO, 64.8 s without). Run 1 was a slow runner, not FFmpeg: T-SYNLINE, which this change does not touch, took 28.5 s there against 18.7 s before and 18.2 s on run 2. The job stays far inside the 30-minute timeout. Run 2's FFmpeg licence flags: `--enable-gpl` (run as a child process only, D-025). Its T-FILEIO values are identical to run 1's.
 
-## M2-02 annotation tool (card M2-02, D-026)
+## File I/O backend and T-FILEIO (card M2-06, D-026, 2026-11-30)
 
-`notele-tools annotate` gives frames of a clip ground truth for `REAL-ANN` / `REAL-GATEOFF`: crossings and mark centres named by marking id, true line positions and occluder masks, in a one-page annotator served on the loopback interface (RUNBOOK §3). No config file: sport `ncaa` by default (a synthetic clip's own preset), eight evenly spaced frames, the file under `ann/` next to the nearest manifest. Format and snapping rules: D-026.
+What exists: `notele-io` feature `file`: `FileInput` (decode any file GStreamer's software decoders handle whose decoded format is the house format) and `FileOutput` (v210 or ProRes 422 HQ in QuickTime), checking frame count, rate and colour tags at every boundary. `notele-tools eval fileio` (feature `fileio`) is T-FILEIO, registered at class `ci`. CI installs GStreamer (`--ci` set) and runs it in both jobs; the new `gst124` job runs it on `ubuntu-24.04` (GStreamer 1.24.2).
+
+D-012 answered: **it reproduces on Ubuntu 24.04 and is now worked around.** The cause is gst-libav 1.24.1's `avdec_prores` with frame threading (its default) dropping the last frame when it drains at end of stream; the backend runs gst-libav decoders with slice threading. Before the workaround CI's `gst124` failed the D-012 test (run 46480342906, GStreamer ended before FFmpeg's 120 frames); with it, it passes (run 46483804115). Container measurements and the newer versions that do not drop the frame are in D-026.
+
+| T-FILEIO case (frames) | CI `gst124`: Ubuntu 24.04.5, GStreamer 1.24.2, gst-libav 1.24.1, FFmpeg 6.1.1 (run 46483804115) | CI gate: `ubuntu-latest`, GStreamer 1.28.2, FFmpeg 8.0.1 (same run) | Developer, worker Mac, GStreamer 1.28.8, FFmpeg 9.0.2 |
+|---|---|---|---|
+| `gst_v210`, backend writes v210 (30) | PASS: 30 muxed, ffprobe 30, tv + bt709 x3, ffmpeg 30, backend 30, 0 mismatched | PASS, same values | PASS, same values |
+| `gst_prores`, backend writes ProRes 422 HQ (120) | PASS: 120 muxed, ffprobe 120, tv + bt709 x3, ffmpeg 120, backend 120 (`avdec_prores`), 0 mismatched | PASS, same values | PASS, same values |
+| `ffmpeg_prores`, FFmpeg CLI writes the D-012 input (600) | PASS: ffprobe 600, ffmpeg 600, backend 600, 0 mismatched; range tag absent (FFmpeg 6.1.1, recorded not judged) | PASS; range tag absent (FFmpeg 8.0.1) | PASS; range `tv` (FFmpeg 9.0.2) |
+| `gst_transcode`, that file decoded and re-encoded by the backend, the spike's run E (600) | PASS: 600 muxed, ffprobe 600, tv + bt709 x3, ffmpeg 600, backend 600, 0 mismatched | PASS, same values | PASS, same values |
+| `T-FILEIO` | pass, class `ci` | pass, class `ci` | not-run (class developer below `ci`); every value as CI |
+
+"0 mismatched" means every decoded frame equals FFmpeg's decode of the same file byte for byte (for v210, equals the frames written). Backend unit tests: 14 of 14 on all three hosts (timestamps, house-format checks, v210 round trip bit-exact with the written `colr` atom checked, ProRes delivery, refusal of wrong formats, buffers and side data, the D-012 regression test). Times on the Mac, release build: v210 0.26 s, GStreamer ProRes 1.7 s, FFmpeg ProRes 7.3 s, transcode 9.1 s; the CI gate's T-FILEIO step (dev build, including its compile) adds about 2.5 min to the job.
+
+Found on the way: `qtmux` writes the QuickTime colour atom without a range, so `ffprobe` read GStreamer-written files as range unknown; `FileOutput` now rewrites it to the `nclx` form with limited range (D-026). FFmpeg 8.0.1 dropped every colour tag of the old test input, which only CI caught.
+
+Not proven here: playback through the backend at frame rate (M2 is offline; slice threading may decode slower than frame threading); files other than v210 and ProRes 422 HQ from `prores_ks` and `avenc_prores_ks`; rewriting the colour atom of a file with `moov` first (faststart), which `FileOutput` never writes and refuses; Linux on the target box (Phase 1 hardware). The shipped image's FFmpeg licence under gst-libav is open (THIRD_PARTY.md, Flagged).
+
+## M2-02 annotation tool (card M2-02, D-027)
+
+`notele-tools annotate` gives frames of a clip ground truth for `REAL-ANN` / `REAL-GATEOFF`: crossings and mark centres named by marking id, true line positions and occluder masks, in a one-page annotator served on the loopback interface (RUNBOOK §3). No config file: sport `ncaa` by default (a synthetic clip's own preset), eight evenly spaced frames, the file under `ann/` next to the nearest manifest. Format and snapping rules: D-027.
 
 ### Measured (developer evidence, Mac worker host, 2026-11-30)
 

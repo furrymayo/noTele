@@ -11,7 +11,8 @@
 #   5. cargo test --workspace --locked, then the GPU tests
 #      (cargo test -p notele-render -- --ignored) and, when the FFmpeg CLI
 #      is installed, the synth end-to-end T-FILEIO test (NOT RUN otherwise;
-#      CI installs it and passes --require-ffmpeg, D-025)
+#      CI installs it and passes --require-ffmpeg, D-025); with GStreamer,
+#      clippy and the tests of the file backend (--features file, M2-06)
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
@@ -22,12 +23,17 @@
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
 #
-# Usage: scripts/ci-local.sh [--require-swrast] [--require-ffmpeg]
+# Usage: scripts/ci-local.sh [--require-swrast] [--require-ffmpeg] [--require-gstreamer]
 #   --require-swrast  fail if the lavapipe Vulkan driver is not installed
 #                     (CI passes this; on a dev box it is a warning).
 #   --require-ffmpeg  fail if ffprobe/ffmpeg are not installed, so T-FILEIO
 #                     cannot fall back to NOT RUN (CI passes this, D-025; on
 #                     a dev box a missing FFmpeg CLI prints NOT RUN).
+#   --require-gstreamer  fail if GStreamer (development files, the file
+#                     backend's plugins) is not installed, so the file
+#                     backend and T-FILEIO cannot fall back to NOT RUN (CI
+#                     passes this, D-026; on a dev box T-FILEIO is reported
+#                     not-run).
 #
 # Build cache: the script leaves CARGO_TARGET_DIR alone (AGENTS.md, "Host
 # builds"; D-023). Unset, cargo builds into ./target, and on the shared Mac the
@@ -45,11 +51,13 @@ set -euo pipefail
 
 require_swrast=0
 require_ffmpeg=0
+require_gstreamer=0
 for a in "$@"; do
   case "$a" in
     --require-swrast) require_swrast=1 ;;
     --require-ffmpeg) require_ffmpeg=1 ;;
-    -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
+    --require-gstreamer) require_gstreamer=1 ;;
+    -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
     *) echo "ci-local: unknown argument: $a" >&2; exit 64 ;;
   esac
 done
@@ -143,6 +151,28 @@ else
   echo "NOT RUN: synth end-to-end T-FILEIO test: ffprobe/ffmpeg not installed (bootstrap tier 2; CI installs it, D-025)" >&2
 fi
 
+# The file backend (notele-io feature `file`, card M2-06) links GStreamer
+# (bootstrap tier 2; CI installs it with the --ci set and passes
+# --require-gstreamer, D-026). Its clippy and tests run wherever GStreamer
+# and the FFmpeg CLI are installed (the D-012 regression test decodes an
+# FFmpeg-written file); T-FILEIO in step 6 follows the same rule.
+echo "--- file backend (notele-io --features file; needs GStreamer and the FFmpeg CLI)"
+fileio=0
+if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/dev/null \
+  && command -v gst-inspect-1.0 >/dev/null 2>&1 \
+  && command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1; then
+  fileio=1
+  echo "gstreamer: $(pkg-config --modversion gstreamer-1.0) (development files); runtime: $(gst-inspect-1.0 --version | sed -n 2p)"
+  cargo clippy -p notele-io --features file --all-targets --locked -- -D warnings
+  cargo clippy -p notele-tools --features fileio --all-targets --locked -- -D warnings
+  NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-io --features file --locked -- --nocapture
+elif [ "$require_gstreamer" -eq 1 ]; then
+  echo "ci-local: GStreamer or the FFmpeg CLI not found; --require-gstreamer needs both (scripts/bootstrap.sh --print --ci, D-026)" >&2
+  exit 1
+else
+  echo "NOT RUN: file backend tests and T-FILEIO: GStreamer development files, plugins or the FFmpeg CLI not installed (bootstrap tier 2; CI installs them, D-026)" >&2
+fi
+
 step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
 tools() { cargo run -q -p notele-tools --locked -- "$@"; }
@@ -171,6 +201,19 @@ else
 fi
 echo "SYN-P1 reduced set + T-SYNLINE: $(( $(date +%s) - syn_t0 )) s"
 rm -rf "$syn_dir"
+# T-FILEIO (card M2-06, D-026): the file backend's boundaries on fresh
+# files, including the D-012 end-of-stream case. Without GStreamer (a dev
+# box only; CI requires it) the report records that it did not run; its
+# class makes it not-run, and on CI that cannot happen.
+echo "--- T-FILEIO (eval fileio)"
+if [ "$fileio" -eq 1 ]; then
+  fileio_t0=$(date +%s)
+  cargo run -q -p notele-tools --features fileio --locked -- eval fileio || gates_rc=1
+  echo "T-FILEIO: $(( $(date +%s) - fileio_t0 )) s"
+else
+  tools report emit --test T-FILEIO --metric "gstreamer_installed=0" --unit gstreamer_installed=bool \
+    --note "NOT RUN: GStreamer or the FFmpeg CLI not installed on this host (bootstrap tier 2)" || gates_rc=1
+fi
 echo "--- T-HYGIENE"
 tools report emit --test T-HYGIENE \
   --metric "exit_status=$hygiene_rc" --threshold "exit_status==0" \

@@ -14,6 +14,7 @@ Needs:
 - `git` and `rustup`. The compiler version is pinned by `rust-toolchain.toml` and installed on first use.
 - A GPU adapter for `wgpu`: Metal on macOS, Vulkan on Linux. On Linux, `scripts/ci-local.sh` selects Mesa lavapipe (software Vulkan, as in CI). Install the tier-1 packages from `bash scripts/bootstrap.sh --list`.
 - Optional: the FFmpeg command-line tools (`ffprobe`, `ffmpeg`; bootstrap tier 2, and in CI's `--ci` set). With them, every clip is also checked as a file (T-FILEIO). Without them that check prints `NOT RUN` and everything else still runs. CI installs them and fails without them (D-025).
+- Optional: GStreamer 1.24 or later with its development files and the base, good and libav plugins (bootstrap tier 2, and in CI's `--ci` set), for the file backend (`notele-io` feature `file`) and T-FILEIO (`cargo run -p notele-tools --features fileio -- eval fileio`). Without them `ci-local.sh` prints `NOT RUN` for both; CI installs them and fails without them (`--require-gstreamer`, D-026).
 - About 15 GB of free disk outside the checkout for the full clip set.
 
 Run every command from inside the checkout. `synth verify --regenerate` reads the pinned toolchain from the checkout's `rust-toolchain.toml` to decide whether this host may re-render the clips; outside a checkout it reports the toolchain as unknown and refuses.

@@ -6,9 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# `eval fileio` (T-FILEIO, card M2-06): the GStreamer file backend of
+# notele-io. Off by default so the tools build without GStreamer.
+fileio = ["dep:notele-io", "notele-io/file"]
+
 [dependencies]
 notele-core = { path = "../core" }
 notele-render = { path = "../render" }
+notele-io = { path = "../io", optional = true }
 # float_roundtrip: the ground-truth reader must parse every f64 back to the
 # exact value the writer printed (docs/DECISIONS.md D-022); the default parser
 # can be off by one ulp. No extra crates.
