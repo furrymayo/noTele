@@ -91,5 +91,5 @@ jobs:
         env:
           NOTELE_REPORTS: ${{ runner.temp }}/notele-reports
         run: |
-          cargo run -q -p notele-tools --release --features fileio --locked -- eval fileio
+          cargo run -q -p notele-tools --features fileio --locked -- eval fileio
           cat "$NOTELE_REPORTS"/T-FILEIO/*.json

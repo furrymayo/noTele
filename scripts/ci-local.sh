@@ -208,7 +208,7 @@ rm -rf "$syn_dir"
 echo "--- T-FILEIO (eval fileio)"
 if [ "$fileio" -eq 1 ]; then
   fileio_t0=$(date +%s)
-  cargo run -q -p notele-tools --release --features fileio --locked -- eval fileio || gates_rc=1
+  cargo run -q -p notele-tools --features fileio --locked -- eval fileio || gates_rc=1
   echo "T-FILEIO: $(( $(date +%s) - fileio_t0 )) s"
 else
   tools report emit --test T-FILEIO --metric "gstreamer_installed=0" --unit gstreamer_installed=bool \
