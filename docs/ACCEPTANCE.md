@@ -1,6 +1,6 @@
 # Acceptance
 
-Owned by card P0-D (brief §9.5). Status: **proposal, pending the Phase 0 gate.** No test below exists yet; each is built by the card named in its "Built by" field (docs/PLAN.md). The brief §6 starting targets are kept as written. Where this document adds a target or a tighter definition it says so and why. Nothing is relaxed.
+Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-015). Each test is built by the card named in its "Built by" field (docs/PLAN.md); the tests that gate M1 exist (T-ONE-ENGINE in its static part only), and their measured values are in docs/STATUS.md ("M1 release"). The later tests do not exist yet. The brief §6 starting targets are kept as written. Where this document adds a target or a tighter definition it says so and why. Nothing is relaxed.
 
 ## 1. Rules for every test
 
@@ -207,7 +207,7 @@ This is arithmetic, not a measurement. Pixel targets do not bound field error by
 
 | Test | Built by | Gates | Evidence needed for pass | Caleb input |
 |---|---|---|---|---|
-| T-SYNLINE | M1-06 | M1 | CI | — |
+| T-SYNLINE | M1-05 (supplementary `T-SYNLINE.analytic`: M1-06) | M1 | CI | — |
 | T-CONV | M1-02, M1-06, M1-01 | M1 | CI | — |
 | T-CRATES | M1-01 | M1+ | CI | — |
 | T-REPORT, T-EVIDENCE, T-LICENCE, T-HYGIENE | M1-01 | all | CI | — |
