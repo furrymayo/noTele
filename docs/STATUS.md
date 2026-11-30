@@ -586,7 +586,7 @@ cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synt
 | `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL"` | 1 | run 2 above: occluder_painted 0.00216 pass, field_holes 0.02475 fail, 0 integrity failures |
 | `cargo run -p notele-tools --release -- contact-sheet matte --clips "$NOTELE_DATA/real" --out <scratch>/real.ppm` | 2 | `no clips under .../real (real footage arrives with card M2-01)`; nothing written |
 | `bash scripts/check-hygiene.sh` | 0 | OK |
-| `bash scripts/ci-local.sh` | see "ci-local" below | |
+| `bash scripts/ci-local.sh` (after the final commit, logged to a file) | 0 | `ci-local: PASS`; `report verify` 10 reports, 0 problems; reduced set + T-SYNLINE + T-MATTE block 52 s; T-MATTE on the reduced `SYN-OCCL` clip as above (occluder_painted 0.00175, field_holes 0.01584, 0 integrity failures, 1.4 s debug); every process check `not-run` by class on the Mac (developer below `ci`, ACCEPTANCE §9) with no failing value; macOS warning that the run is not CI-equivalent (no lavapipe) |
 
 ### Pending
 
