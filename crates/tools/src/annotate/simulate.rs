@@ -316,10 +316,10 @@ pub fn simulate(
         for (id, pts) in traces {
             let mut samples: Vec<Placed> = Vec::new();
             for t in pts {
-                // As in the page: after two samples, the first and last are
-                // the hint for the next.
+                // As in the page: the first and last placed samples (one
+                // and the same after the first) are the hint for the next.
                 let hint = match (samples.first(), samples.last()) {
-                    (Some(a), Some(b)) if samples.len() >= 2 => Some(snap::LineHint {
+                    (Some(a), Some(b)) => Some(snap::LineHint {
                         a: (a.u, a.v),
                         b: (b.u, b.v),
                     }),
@@ -332,7 +332,14 @@ pub fn simulate(
                     samples.push(p);
                 }
             }
-            if !samples.is_empty() {
+            // As in the page: a line needs two samples that agree (the
+            // second is checked against the first); a lone sample cannot
+            // be told from a click on other paint, and is not kept.
+            if samples.len() == 1 {
+                counts
+                    .snap_failures
+                    .push(format!("frame {n}: line {id}: {}", super::LONE_SAMPLE));
+            } else if samples.len() >= 2 {
                 fa.traces.push(Trace {
                     marking: id,
                     samples,

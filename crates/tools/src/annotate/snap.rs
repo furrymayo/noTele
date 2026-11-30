@@ -110,6 +110,35 @@ const MIN_MARK_PX: usize = 8;
 /// A centre click must be within this distance of a pixel of the mark
 /// (above half contrast), pixels.
 const CENTRE_REACH_PX: f64 = 2.5;
+/// Paint of another stripe whose peak is within `SAME_LINE_DEG` degrees
+/// and `SAME_LINE_PX` pixels (beyond the half width) of the picked line is
+/// the picked line itself (see `rival_stripe`).
+const SAME_LINE_DEG: f64 = 2.0;
+const SAME_LINE_PX: f64 = 1.0;
+/// Scan peaks tried as rival stripes, strongest first.
+const MAX_RIVALS: usize = 8;
+/// A line sample's stripe must run within this angle of the chord to each
+/// earlier sample of the line at least `MIN_CHORD_PX` away. Lens
+/// distortion and a crowned surface bend a line in the image by less.
+const DIR_TOLERANCE_DEG: f64 = 4.0;
+const MIN_CHORD_PX: f64 = 24.0;
+/// Largest offset of a cross-section at the click from the fitted line
+/// (see `click_section_mismatch`), pixels.
+const CLICK_SECTION_PX: f64 = 0.5;
+/// `stray_paint`: grid step, and how many grid points of other paint
+/// (a quarter of a pixel each) it takes, so one noisy pixel does not count.
+const STRAY_STEP_PX: f64 = 0.5;
+const STRAY_MIN_POINTS: usize = 4;
+/// A centre snap may move the click at most this far, whatever the size
+/// of the mark: a click is meant for the centre of the mark, and a
+/// centroid farther away is of something else (a mark merged with other
+/// paint), pixels.
+const MAX_CENTRE_MOVE_PX: f64 = MAX_MOVE_PX;
+/// A short mark is one straight bar: its pixels above half contrast fill
+/// at least this fraction of the bar its second moments describe
+/// (length and width each `sqrt(12 * variance)`). A mark merged with a
+/// line or a blob (a cross, a T, a bar with a lump) fills far less.
+const MIN_BAR_FILL: f64 = 0.75;
 /// The ground around a short mark (a ring 2 to 4 px out) may vary by at
 /// most this fraction of the mark's contrast (10th to 90th percentile).
 const RING_RATIO: f64 = 0.15;
@@ -243,9 +272,14 @@ impl LineFit {
     }
 }
 
-/// Best score per scan angle: `(score above background, offset)`.
+/// Best score per scan angle: `(score above background, offset)`, and the
+/// whole offset profile per angle.
 struct AngleScan {
     best: Vec<(f64, f64)>,
+    /// Score per angle (whole degrees) and offset `(k - n_off) * off_step`.
+    prof: Vec<Vec<f64>>,
+    off_step: f64,
+    n_off: i64,
 }
 
 fn dir_of(deg: f64) -> (f64, f64) {
@@ -262,6 +296,7 @@ fn scan(img: &Luma, c: (f64, f64), r: f64, bg: f64) -> AngleScan {
     let n_off = (r / 2.0 / off_step).floor() as i64;
     let n_s = r.ceil() as i64;
     let mut best = Vec::with_capacity(180);
+    let mut all = Vec::with_capacity(180);
     for deg in 0..180 {
         let d = dir_of(f64::from(deg));
         let n = (-d.1, d.0);
@@ -288,8 +323,14 @@ fn scan(img: &Luma, c: (f64, f64), r: f64, bg: f64) -> AngleScan {
             prof.push((m_best, o));
         }
         best.push(nearest_peak(&prof));
+        all.push(prof.iter().map(|p| p.0).collect());
     }
-    AngleScan { best }
+    AngleScan {
+        best,
+        prof: all,
+        off_step,
+        n_off,
+    }
 }
 
 /// Of the offset profile at one angle, the local maximum nearest the
@@ -358,6 +399,41 @@ impl AngleScan {
         (0..=len)
             .map(|k| self.best[(from + k) % n].0)
             .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Every peak of the scan (a local maximum over both angle and offset)
+    /// scoring at least `min`: `(degree, offset, score)`, strongest first.
+    /// Angle 180 is angle 0 with the offset negated, so the angle wraps.
+    fn peaks(&self, min: f64) -> Vec<(usize, f64, f64)> {
+        let na = self.prof.len();
+        let mut out = Vec::new();
+        for (a, row) in self.prof.iter().enumerate() {
+            let m = row.len();
+            for (k, &s) in row.iter().enumerate() {
+                if s.is_nan() || s < min {
+                    continue;
+                }
+                let around = |aa: usize, kk: usize| self.prof[aa].get(kk).copied();
+                let (prev, next) = if a == 0 {
+                    (around(na - 1, m - 1 - k), around(1, k))
+                } else if a + 1 == na {
+                    (around(a - 1, k), around(0, m - 1 - k))
+                } else {
+                    (around(a - 1, k), around(a + 1, k))
+                };
+                let higher = |x: Option<f64>| x.is_some_and(|x| x > s);
+                if higher(k.checked_sub(1).and_then(|kk| row.get(kk).copied()))
+                    || higher(row.get(k + 1).copied())
+                    || higher(prev)
+                    || higher(next)
+                {
+                    continue;
+                }
+                out.push((a, (k as f64 - self.n_off as f64) * self.off_step, s));
+            }
+        }
+        out.sort_by(|x, y| y.2.total_cmp(&x.2));
+        out
     }
 }
 
@@ -625,6 +701,9 @@ fn expected_width(img: &Luma, h: &LineHint, d: (f64, f64), q: (f64, f64)) -> Opt
     };
     let ab = (h.b.0 - h.a.0, h.b.1 - h.a.1);
     let l2 = ab.0 * ab.0 + ab.1 * ab.1;
+    if l2 < 1.0 {
+        return Some(wa);
+    }
     let t = (((q.0 - h.a.0) * ab.0 + (q.1 - h.a.1) * ab.1) / l2).clamp(-1.0, 2.0);
     Some((wa + t * (wb - wa)).max(wa.min(wb) * 0.5))
 }
@@ -703,10 +782,125 @@ fn paint_beside(img: &Luma, line: &LineFit, click: (f64, f64)) -> Option<f64> {
     None
 }
 
+/// Another stripe within reach of the click: a peak of the scan other
+/// than `line` that fits as a clean line of its own (at any angle,
+/// parallel included), whose paint runs near the click and whose centre
+/// line the click is within that stripe's reach of. The click could have
+/// been meant for it, so a snap that has picked one of the two cannot be
+/// trusted (a numeral edge or region outline beside a yard line, a
+/// painted box side along it, a line crossing at a shallow angle).
+/// Returns how far that stripe is from the click.
+fn rival_stripe(
+    img: &Luma,
+    click: (f64, f64),
+    r: f64,
+    scan: &AngleScan,
+    line: &LineFit,
+) -> Option<f64> {
+    let deg_l = deg_of(line.d);
+    let foot = line.foot(click);
+    let min = (BESIDE_RATIO * scan.best[deg_l].0).max(MIN_CONTRAST);
+    let mut tried = 0;
+    for (deg, off, _) in scan.peaks(min) {
+        let d = dir_of(deg as f64);
+        let p = (click.0 - off * d.1, click.1 + off * d.0);
+        // The picked line's own peak and its shoulders.
+        if angle_gap(deg, deg_l) <= SAME_LINE_DEG as usize
+            && line.distance(p).abs() <= line.width_px / 2.0 + SAME_LINE_PX
+        {
+            continue;
+        }
+        tried += 1;
+        if tried > MAX_RIVALS {
+            break;
+        }
+        let Some(o) = fit_line(img, p, d, r, 0.75 * r, None)
+            .and_then(|f| fit_line(img, f.p, f.d, r, 0.75 * r, None))
+            .filter(|o| o.width_px <= MAX_WIDTH_OF_RADIUS * r)
+        else {
+            continue;
+        };
+        let cos = (o.d.0 * line.d.0 + o.d.1 * line.d.1).abs();
+        if cos >= SAME_LINE_DEG.to_radians().cos() && o.distance(foot).abs() <= SAME_LINE_PX {
+            continue; // converged onto the picked line
+        }
+        let dist = o.distance(click).abs();
+        if dist <= reach(o.width_px) && gap(&o, o.foot(click)) <= o.step + EDGE_REACH_PX {
+            return Some(dist);
+        }
+    }
+    None
+}
+
+/// Paint within reach of the click that is not the picked stripe: points
+/// of a disk of radius `reach(width)` around the click, farther from the
+/// line than its half width plus its edge ramp, above half the stripe's
+/// contrast over `bg`. Another stripe crossing at a shallow angle, an
+/// outline merged with the line, a numeral or box touching it: the click
+/// could mean either, so the snap is refused. Returns the nearest such
+/// paint's distance from the click.
+fn stray_paint(img: &Luma, line: &LineFit, click: (f64, f64), bg: f64) -> Option<f64> {
+    let foot = line.foot(click);
+    let mut on: Vec<f64> = (-4..=4)
+        .filter_map(|s| {
+            let s = f64::from(s) * 0.5;
+            img.at(foot.0 + s * line.d.0, foot.1 + s * line.d.1)
+        })
+        .collect();
+    let contrast = median(&mut on)? - bg;
+    if contrast < MIN_CONTRAST {
+        return None;
+    }
+    let reach_px = reach(line.width_px);
+    let margin = line.width_px / 2.0 + line.rise_px.max(1.0);
+    let k = (reach_px / STRAY_STEP_PX).ceil() as i64;
+    let (mut count, mut nearest) = (0usize, f64::INFINITY);
+    for a in -k..=k {
+        for b in -k..=k {
+            let (x, y) = (a as f64 * STRAY_STEP_PX, b as f64 * STRAY_STEP_PX);
+            let dist = x.hypot(y);
+            let q = (click.0 + x, click.1 + y);
+            if dist > reach_px || line.distance(q).abs() <= margin {
+                continue;
+            }
+            if img.at(q.0, q.1).is_some_and(|l| l - bg >= 0.5 * contrast) {
+                count += 1;
+                nearest = nearest.min(dist);
+            }
+        }
+    }
+    (count >= STRAY_MIN_POINTS).then_some(nearest)
+}
+
+/// The paint at the click must be the picked stripe's own: cross-sections
+/// through the foot of the click (and 2 px either side) must find a clean
+/// stripe of the line's width, centred on it. Where the line runs into
+/// other paint at the click (a box or numeral touching it), they find the
+/// merged paint, and the snap is refused. Returns what was found.
+fn click_section_mismatch(img: &Luma, line: &LineFit, click: (f64, f64), r: f64) -> Option<String> {
+    let n = line.normal();
+    let foot = line.foot(click);
+    for s in [-2.0, 0.0, 2.0] {
+        let q = (foot.0 + s * line.d.0, foot.1 + s * line.d.1);
+        let Some(x) = cross_section(img, q, n, 0.75 * r) else {
+            return Some("no clean stripe".into());
+        };
+        if (x.w - line.width_px).abs() > (WIDTH_TOLERANCE * line.width_px).max(1.0)
+            || x.t.abs() > CLICK_SECTION_PX
+        {
+            return Some(format!(
+                "paint {:.1} px wide centred {:.1} px off the line",
+                x.w, x.t
+            ));
+        }
+    }
+    None
+}
+
 /// Snaps a click onto the centre line of the stripe under it. `hint` is
-/// where the same line was sampled before on this frame: its direction
-/// keeps a nearby crossing line from being picked, and its width there
-/// must match.
+/// where the same line was sampled before on this frame (one sample, or
+/// the first and last): its direction keeps a nearby crossing line from
+/// being picked, and the line's width and direction there must match.
 pub fn snap_line(img: &Luma, click: (f64, f64), hint: Option<LineHint>) -> Result<Snapped, String> {
     let hint_dir = hint.as_ref().and_then(LineHint::dir);
     let hint_deg = hint_dir.map(|d| (deg_of(d), 12usize));
@@ -755,18 +949,53 @@ pub fn snap_line(img: &Luma, click: (f64, f64), hint: Option<LineHint>) -> Resul
                     line.rise_px
                 ));
             }
-            if let (Some(h), Some(d)) = (hint.as_ref(), hint_dir)
-                && let Some(want) = expected_width(img, h, d, click)
-                && (line.width_px - want).abs() > (WIDTH_TOLERANCE * want).max(1.0)
-            {
-                return Err(format!(
-                    "the stripe here is {:.1} px wide but this line is {want:.1} px at its other samples (other paint?); click on the line itself",
-                    line.width_px
-                ));
+            if let Some(h) = hint.as_ref() {
+                // The earlier samples must lie along this stripe: the
+                // chord from each (far enough to give a direction) runs
+                // with it. A stripe at another angle is other paint.
+                let q = line.foot(click);
+                for e in [h.a, h.b] {
+                    let (x, y) = (q.0 - e.0, q.1 - e.1);
+                    let l = x.hypot(y);
+                    if l >= MIN_CHORD_PX {
+                        let c = ((x * line.d.0 + y * line.d.1) / l).abs().min(1.0);
+                        let ang = c.acos().to_degrees();
+                        if ang > DIR_TOLERANCE_DEG {
+                            return Err(format!(
+                                "the stripe here runs {ang:.0} deg off the direction to this line's other sample (other paint?); click on the line itself"
+                            ));
+                        }
+                    }
+                }
+                let d = hint_dir.unwrap_or(line.d);
+                if let Some(want) = expected_width(img, h, d, click)
+                    && (line.width_px - want).abs() > (WIDTH_TOLERANCE * want).max(1.0)
+                {
+                    return Err(format!(
+                        "the stripe here is {:.1} px wide but this line is {want:.1} px at its other samples (other paint?); click on the line itself",
+                        line.width_px
+                    ));
+                }
             }
             if let Some(o) = paint_beside(img, &line, click) {
                 return Err(format!(
                     "other paint runs beside the line {o:.1} px from the click, so the click could mean either; click on the line away from other paint"
+                ));
+            }
+            if let Some(o) = rival_stripe(img, click, r, &scan, &line) {
+                return Err(format!(
+                    "another stripe runs beside or across the line {o:.1} px from the click, so the click could mean either; click on the line away from other paint"
+                ));
+            }
+            if let Some(what) = click_section_mismatch(img, &line, click, r) {
+                return Err(format!(
+                    "at the click the line runs into other paint ({what}; the line is {:.1} px wide), so the click could mean either; click on the line away from other paint",
+                    line.width_px
+                ));
+            }
+            if let Some(o) = stray_paint(img, &line, click, bg) {
+                return Err(format!(
+                    "other paint lies {o:.1} px from the click, off the line, so the click could mean either; click on the line away from other paint"
                 ));
             }
             let (u, v) = line.foot(click);
@@ -947,6 +1176,35 @@ fn ring(mask: &[bool], w: usize, h: usize, inner: usize, outer: usize) -> Vec<us
         .collect()
 }
 
+/// How much of the bar its second moments describe a mask fills: each
+/// pixel a unit square (`1/12` added to each variance), the bar's length
+/// and width `sqrt(12 * variance)` along the two principal axes, so a
+/// solid rectangle at any angle gives about 1.
+fn bar_fill(mask: &[bool], w: usize) -> f64 {
+    let pts: Vec<(f64, f64)> = mask
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| **m)
+        .map(|(k, _)| ((k % w) as f64, (k / w) as f64))
+        .collect();
+    if pts.is_empty() {
+        return 0.0;
+    }
+    let n = pts.len() as f64;
+    let mu = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let mv = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let (mut cuu, mut cuv, mut cvv) = (0.0, 0.0, 0.0);
+    for p in &pts {
+        cuu += (p.0 - mu) * (p.0 - mu);
+        cuv += (p.0 - mu) * (p.1 - mv);
+        cvv += (p.1 - mv) * (p.1 - mv);
+    }
+    let (cuu, cuv, cvv) = (cuu / n + 1.0 / 12.0, cuv / n, cvv / n + 1.0 / 12.0);
+    // The product of the two principal variances is the determinant.
+    let det = (cuu * cvv - cuv * cuv).max(f64::MIN_POSITIVE);
+    n / (12.0 * det.sqrt())
+}
+
 /// Profile of `img` above `bg` from `c` along `d`, every PROFILE_STEP up
 /// to `len` pixels; stops at the raster edge.
 fn ray(img: &Luma, c: (f64, f64), d: (f64, f64), len: f64, bg: f64) -> Vec<f64> {
@@ -1096,6 +1354,16 @@ pub fn snap_centre(img: &Luma, click: (f64, f64)) -> Result<Snapped, String> {
                     .into(),
             );
         }
+        // Shape: one straight bar. A hash crossing or touching a line, or
+        // merged with a larger blob, is not, and its centroid is not the
+        // mark's centre.
+        let fill = bar_fill(&half_mask, w);
+        if fill < MIN_BAR_FILL {
+            return Err(format!(
+                "the paint under the click is not one short bar (it fills {:.0} % of the bar it spans: a mark joined to a line or other paint), so its centroid is not the mark's centre; pick another mark or a crossing",
+                100.0 * fill
+            ));
+        }
         // The mark's region at the low level, grown by one pixel into its
         // skirt (only pixels below the low level, so neighbouring paint is
         // never taken in).
@@ -1173,12 +1441,17 @@ pub fn snap_centre(img: &Luma, click: (f64, f64)) -> Result<Snapped, String> {
             ));
         }
         let dist = (u - click.0).hypot(v - click.1);
+        if dist > MAX_CENTRE_MOVE_PX {
+            return Err(format!(
+                "the centre found is {dist:.1} px from the click; click on the centre of the mark (zoom in), or turn snap off"
+            ));
+        }
         return Ok(Snapped {
             u,
             v,
             detail: format!(
-                "centre: moved {dist:.2} px; {count} px above half contrast; length {:.1} px; edge rise {:.1} px, ends {:.1} px",
-                shape.length, shape.rise_side, shape.rise_end
+                "centre: moved {dist:.2} px; {count} px above half contrast; length {:.1} px; bar fill {:.2}; edge rise {:.1} px, ends {:.1} px",
+                shape.length, fill, shape.rise_side, shape.rise_end
             ),
         });
     }

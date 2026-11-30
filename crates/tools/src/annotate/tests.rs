@@ -270,6 +270,7 @@ fn validation_finds_bad_ids_frames_and_bounds() {
         "is outside the 1920 x 1080 raster",
         "a polygon needs at least 3 vertices",
         "frame 600: the clip has 600 frames",
+        "1 sample(s); a line needs at least two samples",
     ] {
         assert!(p.contains(want), "missing `{want}` in:\n{p}");
     }
@@ -724,6 +725,106 @@ fn snap_centre_refuses_a_tiny_mark() {
     assert!(e.contains("too small"), "{e}");
 }
 
+// Review round 2 of PR #15 (4dfc682 placed these, 1.7-21 px off, on frames
+// the 8-frame acceptance did not sample).
+
+#[test]
+fn snap_centre_refuses_a_mark_joined_to_other_paint() {
+    // A 14 x 3 px hash touching a large bright blob at one end, and one
+    // crossed off-centre by a long painted line (s303 hash_far#5: the
+    // centroid of hash plus paint was 10-22 px from the hash). A click
+    // 0.5 px from the hash centre must be refused, whatever the blob's size.
+    let c = (150.3, 120.6);
+    let hash = move |u: f64, v: f64| (u - c.0).abs() <= 7.0 && (v - c.1).abs() <= 1.5;
+    let blob =
+        move |u: f64, v: f64| (u - (c.0 + 7.0 + 20.0)).abs() <= 20.0 && (v - c.1).abs() <= 15.0;
+    let line = move |u: f64, v: f64| line_dist((u, v), (c.0 + 4.0, c.1), 60.0) <= 1.0;
+    let click = (c.0 + 0.3, c.1 + 0.4);
+    for (name, img) in [
+        (
+            "blob",
+            render(300, 240, 4.0, move |u, v| hash(u, v) || blob(u, v)),
+        ),
+        (
+            "line",
+            render(300, 240, 4.0, move |u, v| hash(u, v) || line(u, v)),
+        ),
+    ] {
+        match snap::snap_centre(&img, click) {
+            Err(e) => println!("{name}: refused: {e}"),
+            Ok(s) => panic!(
+                "{name}: placed {:.2} px from the hash centre: {}",
+                (s.u - c.0).hypot(s.v - c.1),
+                s.detail
+            ),
+        }
+    }
+    // The hash alone still snaps to its centre.
+    let img = render(300, 240, 4.0, hash);
+    let s = snap::snap_centre(&img, click).unwrap();
+    assert!((s.u - c.0).hypot(s.v - c.1) < 0.05, "{}", s.detail);
+}
+
+#[test]
+fn snap_line_refuses_a_hintless_click_beside_a_thicker_stripe() {
+    // The first click on a line (no hint) lands where a thicker stripe
+    // runs beside it at a shallow angle, edges touching (s204
+    // yard_line#17: a 1.3 px yard line and a 3.4 px outline converging;
+    // 4dfc682 fitted the outline and placed the sample 1.7-2.3 px off).
+    // Both stripes are within reach of the click, so it could mean either
+    // and must be refused. Where the thicker stripe overlaps the line at
+    // the click there is one stripe there and nothing local to tell; the
+    // trace's second sample catches that (`snap_line_needs_two_samples_
+    // that_agree`).
+    let p = (100.3, 80.6);
+    for (deg, xoff, click) in [
+        (10.0, -12.0, (0.0, 1.5)),
+        (10.0, -12.0, (0.0, -1.5)),
+        (14.0, -6.0, (3.0, 2.0)),
+    ] {
+        // The thicker stripe crosses the line xoff px from the click.
+        let x = (p.0 + xoff, p.1);
+        let img = render(200, 160, 4.0, |u, v| {
+            line_dist((u, v), p, 0.0) <= 0.7 || line_dist((u, v), x, deg) <= 1.7
+        });
+        match snap::snap_line(&img, (p.0 + click.0, p.1 + click.1), None) {
+            Err(e) => println!("{deg} deg: refused: {e}"),
+            Ok(s) => panic!(
+                "{deg} deg, click {click:?}: placed {:.2} px from the line: {}",
+                line_dist((s.u, s.v), p, 0.0),
+                s.detail
+            ),
+        }
+        // Clicked on the line well away from the other stripe, it snaps.
+        let s = snap::snap_line(&img, (p.0 + 60.0, p.1 - 1.0), None)
+            .unwrap_or_else(|e| panic!("{deg} deg, on the line: {e}"));
+        assert!(line_dist((s.u, s.v), p, 0.0) < LINE_TOL_PX, "{}", s.detail);
+    }
+}
+
+#[test]
+fn snap_line_needs_two_samples_that_agree() {
+    // A first sample on one of two parallel stripes of the same width,
+    // 20 px apart: a second click on the other stripe 160 px on runs
+    // 7.1 deg off the chord from the first, and is refused; on the same
+    // stripe it snaps. A trace of one sample is not a valid line (D-027).
+    let img = render(240, 160, 4.0, |u, v| {
+        line_dist((u, v), (100.0, 80.4), 0.0) <= 1.5
+            || line_dist((u, v), (100.0, 100.4), 0.0) <= 1.5
+    });
+    let first = snap::LineHint {
+        a: (30.0, 80.4),
+        b: (30.0, 80.4),
+    };
+    let e = snap::snap_line(&img, (190.0, 101.0), Some(first)).unwrap_err();
+    assert!(e.contains("off the direction"), "{e}");
+    let s = snap::snap_line(&img, (190.0, 81.0), Some(first)).unwrap();
+    assert!(
+        line_dist((s.u, s.v), (100.0, 80.4), 0.0) < LINE_TOL_PX,
+        "{}",
+        s.detail
+    );
+}
 #[test]
 fn snap_fails_cleanly_on_a_blank_frame() {
     let img = render(120, 80, 6.0, |_, _| false);

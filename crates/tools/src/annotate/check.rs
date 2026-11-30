@@ -209,8 +209,12 @@ pub fn validate(a: &Annotations, idx: &FieldIndex) -> Vec<String> {
             if !traced.insert(t.marking.clone()) {
                 out.push(format!("{at}: traced more than once on this frame"));
             }
-            if t.samples.is_empty() {
-                out.push(format!("{at}: no samples"));
+            if t.samples.len() < 2 {
+                out.push(format!(
+                    "{at}: {} sample(s); {}",
+                    t.samples.len(),
+                    super::LONE_SAMPLE
+                ));
             }
             for (k, p) in t.samples.iter().enumerate() {
                 placed_problems(p, w, h, &format!("{at} sample {k}"), &mut out);

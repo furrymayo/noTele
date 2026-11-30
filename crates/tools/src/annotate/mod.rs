@@ -40,11 +40,17 @@ const DEFAULT_PORT: u16 = 8765;
 const DEFAULT_CLICK_ERROR_PX: f64 = 3.0;
 /// `simulate` (and its test): largest fraction of features whose snap may
 /// be refused in the in-process synthetic test (a refusal places nothing,
-/// so it costs coverage, never accuracy).
+/// so it costs coverage, never accuracy). It only keeps the accuracy test
+/// from passing on almost nothing; 0.3 since a line's lone surviving
+/// sample is dropped too (D-027: a line needs two samples that agree).
 #[cfg(test)]
-pub const MAX_REFUSED_FRACTION: f64 = 0.25;
+pub const MAX_REFUSED_FRACTION: f64 = 0.3;
 /// `simulate`: fewest placed positions a run needs to pass.
 const MIN_PLACED: usize = 10;
+/// Why a line with one sample is not kept (docs/DECISIONS.md D-027): which
+/// line a single click is on cannot be checked; the second sample is
+/// checked against the first (width and direction).
+pub const LONE_SAMPLE: &str = "a line needs at least two samples that agree (one alone cannot be told from a click on other paint)";
 
 /// Sport presets built into the binary, so `annotate` works from any
 /// directory without a config file.
@@ -343,6 +349,14 @@ fn report_truth(truth: &SynthTruth, a: &Annotations, idx: &FieldIndex) -> bool {
         .iter()
         .filter(|m| m.error_px > TRUTH_LIMIT_PX)
         .collect();
+    if std::env::var_os("NOTELE_ANNOTATE_DEBUG").is_some() {
+        for m in misses.iter().filter(|m| m.error_px > 0.6 * TRUTH_LIMIT_PX) {
+            eprintln!(
+                "debug error: frame {} {}: {:.3} px",
+                m.frame, m.what, m.error_px
+            );
+        }
+    }
     for m in over.iter().take(20) {
         println!(
             "  over {TRUTH_LIMIT_PX} px: frame {} {}: {:.3} px{}",

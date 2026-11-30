@@ -200,7 +200,7 @@ function listItems() {
     d.append(s, b); box.appendChild(d);
   };
   f.points.forEach((p, i) => add(`${p.kind === "crossing" ? p.a + " × " + p.b : "centre " + p.marking} (${p.u.toFixed(1)}, ${p.v.toFixed(1)})${p.snapped ? "" : " · by hand"}`, () => f.points.splice(i, 1)));
-  f.lines.forEach((l, i) => add(`line ${l.marking}: ${l.samples.length} samples`, () => f.lines.splice(i, 1)));
+  f.lines.forEach((l, i) => add(`line ${l.marking}: ${l.samples.length} samples` + (l.samples.length < 2 ? " (needs a second; not saved)" : ""), () => f.lines.splice(i, 1)));
   f.occluders.forEach((o, i) => add(`occluder ${o.label}: ${o.polygon.length} vertices`, () => f.occluders.splice(i, 1)));
   if (!box.children.length) box.innerHTML = '<span class="help">nothing yet</span>';
 }
@@ -248,14 +248,14 @@ async function clickAt(u, v) {
   } else if (mode === "line") {
     let l = f.lines.find((x) => x.marking === A);
     let hint = null;
-    if (l && l.samples.length >= 2) { const a = l.samples[0], b = l.samples[l.samples.length - 1]; hint = [[a.u, a.v], [b.u, b.v]]; }
+    if (l && l.samples.length) { const a = l.samples[0], b = l.samples[l.samples.length - 1]; hint = [[a.u, a.v], [b.u, b.v]]; }
     const s = await snapAt("line", u, v, hint);
     if (s.error) return status(`${s.error}. Nothing placed.`, "bad");
     if (!l) { l = { marking: A, samples: [] }; f.lines.push(l); }
     l.samples.push({ u: s.u, v: s.v, snapped: s.snapped, click: { u, v } });
     const line = l;
     history.push({ frame: n, undo: () => { line.samples.pop(); if (!line.samples.length) f.lines.splice(f.lines.indexOf(line), 1); } });
-    status(`line ${A} sample ${l.samples.length}: ${s.detail}`, "ok");
+    status(`line ${A} sample ${l.samples.length}: ${s.detail}` + (l.samples.length < 2 ? ". Add a second sample on this line: a line is saved once two samples agree." : ""), "ok");
   }
   setDirty(true); listItems(); buildFrames(); draw();
 }
@@ -280,16 +280,27 @@ function undo() {
   status("nothing to undo on this frame", "");
 }
 
+// A line is written once it has two samples (D-027): the second is checked
+// against the first, a lone one cannot be. One-sample lines stay on the
+// page, are not saved, and are named in the status line.
 function annotationsJson() {
   const frames = [...byFrame.values()]
+    .map((f) => ({ ...f, lines: f.lines.filter((l) => l.samples.length >= 2) }))
     .filter((f) => f.points.length || f.lines.length || f.occluders.length || f.note)
     .sort((a, b) => a.frame - b.frame);
   return { ...ann, frames };
 }
+function heldBack() {
+  const out = [];
+  for (const f of byFrame.values()) for (const l of f.lines) if (l.samples.length < 2) out.push(`frame ${f.frame} ${l.marking}`);
+  return out;
+}
 
 async function save() {
   const r = await (await fetch("/api/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(annotationsJson()) })).json();
-  if (r.ok) { setDirty(false); status(`saved ${r.path}`, "ok"); }
+  const held = heldBack();
+  if (r.ok && held.length) { status(`saved ${r.path}; not saved (one sample, add a second): ${held.join(", ")}`, ""); }
+  else if (r.ok) { setDirty(false); status(`saved ${r.path}`, "ok"); }
   else status("not saved:\n" + r.problems.join("\n"), "bad");
 }
 
