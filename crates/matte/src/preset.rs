@@ -1088,10 +1088,9 @@ outer = [3.0, 8.0, 8.0]
     }
 
     /// D-026 item 2, reported not gated: the committed SYN-P1 preset's LUT
-    /// against the exact score over 1e6 random colours inside its outer
+    /// against the exact score over `n` random colours inside its outer
     /// ellipsoids. Skipped (with a message) when the file does not exist.
-    #[test]
-    fn committed_preset_lut_error() {
+    fn committed_lut_error(n: usize) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/keyer/syn-p1.toml");
         let Ok(p) = load_file(&path) else {
             eprintln!(
@@ -1102,13 +1101,26 @@ outer = [3.0, 8.0, 8.0]
         };
         p.check().unwrap();
         let lut = crate::lut::Lut::bake(&p);
-        let (max, mean, n) = crate::lut::tests::approximation_error(&lut, &p, 1, 1_000_000);
+        let (max, mean, got) = crate::lut::tests::approximation_error(&lut, &p, 1, n);
         eprintln!(
-            "lut approximation (committed syn-p1 preset, {} include, {} exclude): n={n} max {max:.4e} mean {mean:.4e}",
+            "lut approximation (committed syn-p1 preset, {} include, {} exclude, {} blend pairs): n={got} max {max:.4e} mean {mean:.4e}",
             p.include.len(),
-            p.exclude.len()
+            p.exclude.len(),
+            crate::palette::blend_pairs(&p).len()
         );
-        assert_eq!(n, 1_000_000);
+        assert_eq!(got, n);
         assert!(max.is_finite());
+    }
+
+    /// The reported measurement (docs/STATUS.md): 1e6 colours. Baking the
+    /// committed preset's hundreds of blend pairs on the CPU takes about a
+    /// minute in a debug build, so this runs on demand:
+    /// `cargo test -p notele-matte --release -- --ignored committed_preset_lut_error --nocapture`.
+    /// The default test suite measures the synthetic preset instead
+    /// (`lut_approximation_error_is_small_on_a_synthetic_preset`).
+    #[test]
+    #[ignore = "CPU bake of the committed preset plus 1e6 exact scores: run in release on demand"]
+    fn committed_preset_lut_error() {
+        committed_lut_error(1_000_000);
     }
 }

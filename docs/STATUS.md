@@ -495,9 +495,9 @@ Measured on the worker host (Apple M4 Max, macOS 26.3, wgpu on Metal; **develope
 | GPU matte vs CPU reference, 1080p test picture, max per pixel of full scale (`keyer_layouts_agree_and_match_cpu_reference`) | 1e-3 | **1.5e-5** (182 of 2 073 600 pixels differ, each by one 16-bit step) |
 | Planar16 vs V210 mattes of one picture | byte-identical | identical |
 | GPU `MatteStats` counters vs CPU recount of the GPU matte (`keyer_stats_match_cpu_recount`) | exact | exact, with a footprint (145 229 px: 81 886 paintable, 6 152 uncertain) and without (520 320 px) |
-| LUT trilinear vs exact score, 1e6 random colours inside the outer ellipsoids (reported, not gated) | — | committed preset (run 3): **max 0.137, mean 0.0055** (runs 1 and 2, floor 4 codes: max 0.40, mean 0.017; the floor of 8 codes = node spacing removed the worst of it; what remains sits at inner boundaries of 8-code ellipsoids between nodes); synthetic test preset (1e5 colours): max 0.086, mean 0.011 |
+| LUT trilinear vs exact score, 1e6 random colours inside the outer ellipsoids (reported, not gated; `cargo test -p notele-matte --release -- --ignored committed_preset_lut_error --nocapture`, 19 s) | — | committed preset (run 3): **max 0.137, mean 0.0055** (runs 1 and 2, floor 4 codes: max 0.40, mean 0.017; the floor of 8 codes = node spacing removed the worst of it; what remains sits at inner boundaries of 8-code ellipsoids between nodes); synthetic test preset (1e5 colours): max 0.086, mean 0.011 |
 | Keyer GPU cost per 1080p frame, wall time of the keyer submission (lookup + median + stats, upload and readback excluded), Metal, **not a timing result** | — | unit test 0.9 to 1.1 ms; `eval matte` over 270 frames mean 1.02 ms, max 2.17 ms (docs/design/UI.md Q5 asked for this cost) |
-| `cargo test -p notele-matte` | — | 26 passed |
+| `cargo test -p notele-matte` | — | 25 passed, 1 ignored (the committed-preset LUT measurement below: its CPU bake of 663 blend pairs takes about a minute in a debug build, so it runs in release on demand) |
 | `cargo test -p notele-render -- --ignored keyer` | — | 4 passed (Metal) |
 | `cargo test -p notele-tools matte::` | — | 11 passed |
 
@@ -597,7 +597,7 @@ cargo run -q -p notele-tools --release -- matte preset blend --preset data/keyer
 
 | Command | Exit | Result |
 |---|---|---|
-| `cargo test -p notele-matte` | 0 | 26 passed |
+| `cargo test -p notele-matte` | 0 | 25 passed, 1 ignored (run separately in release: `committed_preset_lut_error`, max 0.137, mean 0.0055) |
 | `cargo test -p notele-render -- --ignored keyer` | 0 | 4 passed on Metal; values in the table above |
 | `cargo test -p notele-tools matte::` | 0 | 11 passed |
 | `cargo run -p notele-tools --release -- synth verify "$NOTELE_DATA/synth/SYN-P1/MANIFEST.json"` | 0 | 20 clips, 0 problems |
