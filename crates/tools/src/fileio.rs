@@ -6,14 +6,16 @@
 //! - `gst_v210`: [`FileOutput`] writes test frames as v210 (lossless);
 //! - `gst_prores`: [`FileOutput`] writes test frames as ProRes 422 HQ;
 //! - `ffmpeg_prores`: the FFmpeg CLI writes ProRes 422 HQ (`prores_ks`, the
-//!   spike's encoder and tags), 600 frames: the file shape in which
-//!   GStreamer 1.24.2 lost the last frame at end of stream (D-012);
+//!   spike's encoder), 600 frames: the input on which gst-libav 1.24's
+//!   ProRes decoder drops the last frame with frame threading (D-012);
 //! - `gst_transcode`: that file decoded by [`FileInput`] and re-encoded by
 //!   [`FileOutput`] as ProRes 422 HQ, the Phase 0 spike's run E (599 of
 //!   600 frames on GStreamer 1.24.2).
 //!
 //! Each file is checked three ways: `ffprobe` (codec, `yuv422p10le`, 1920 x
-//! 1080, 60000/1001 both rates, frame count, `tv`, BT.709 x3, progressive);
+//! 1080, 60000/1001 both rates, frame count, `tv`, BT.709 x3, progressive;
+//! the colour tags of the FFmpeg-written input are recorded, not judged:
+//! they vary with the FFmpeg version, and T-FILEIO judges output files);
 //! FFmpeg's decode, frame by frame; and [`FileInput`]'s decode, frame by
 //! frame. The reference for v210 is the frames written; for ProRes it is
 //! FFmpeg's decode (the "framemd5 against the reference path" of

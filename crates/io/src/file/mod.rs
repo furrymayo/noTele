@@ -9,7 +9,10 @@
 //!
 //! - **Open.** The decoder's own output (before any layout conversion) must
 //!   be the house format; anything else is refused, never converted. The
-//!   container's duration gives the expected frame count.
+//!   container's duration gives the expected frame count. The colour check
+//!   sees GStreamer's colorimetry, which for a 1080-line file without
+//!   colour tags is BT.709 limited range by default (the HD convention):
+//!   untagged files are accepted, files tagged otherwise are refused.
 //! - **Every frame.** The timestamp must be the next frame's: a gap or a
 //!   repeat is an error, not a silent skip.
 //! - **End of stream.** Fewer or more frames than the container announced is

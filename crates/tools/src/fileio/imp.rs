@@ -66,6 +66,9 @@ struct Case {
     mismatched: Vec<u64>,
     errors: Vec<String>,
     millis: u64,
+    /// Whether ffprobe's colour tags are judged: yes for files the backend
+    /// writes (T-FILEIO's "output files"), no for the FFmpeg-written input.
+    tags_judged: bool,
 }
 
 impl Case {
@@ -279,16 +282,22 @@ fn transcode(from: &Path, path: &Path) -> Result<u64, String> {
     Ok(s.frames_muxed)
 }
 
+/// The FFmpeg-written input: ProRes 422 HQ from `prores_ks`, BT.709 limited
+/// range set on the frames (`setparams`) and as output options. Which tags
+/// reach the file depends on the FFmpeg version (measured: 9.0.2 writes all
+/// four; 8.0.1 and 6.1.1 write the three BT.709 codes and no range), so
+/// `run_case` records them for this input without judging them.
 fn write_with_ffmpeg(path: &Path, n: u64) -> Result<(), String> {
     let st = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
         .arg("testsrc2=size=1920x1080:rate=60000/1001")
-        .args(["-frames:v", &n.to_string(), "-pix_fmt", "yuv422p10le"])
-        .args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
+        .args(["-frames:v", &n.to_string()])
         .args([
-            "-bsf:v",
-            "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-vf",
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
         ])
+        .args(["-pix_fmt", "yuv422p10le"])
+        .args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
         .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
         .args(["-colorspace", "bt709", "-color_range", "tv"])
         .arg(path)
@@ -387,6 +396,7 @@ fn run_case(
         name,
         codec,
         frames,
+        tags_judged: name != "ffmpeg_prores",
         ..Case::default()
     };
     let path = dir.join(format!("{name}.mov"));
@@ -399,6 +409,12 @@ fn run_case(
         match ff::ffprobe(&path) {
             Ok(p) => {
                 case.probe_problems = ff::probe_problems_for(&p, codec, frames, 1920, 1080);
+                if !case.tags_judged {
+                    // An input written by the FFmpeg CLI: its colour tags
+                    // depend on the FFmpeg version (see `write_with_ffmpeg`),
+                    // so they are recorded, not judged.
+                    case.probe_problems.retain(|m| !m.starts_with("color_"));
+                }
                 case.probe = p;
             }
             Err(e) => case.errors.push(format!("ffprobe: {e}")),
@@ -492,6 +508,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         format!("GStreamer runtime: {gst}"),
         format!("FFmpeg CLI: {ffmpeg} (child process only, never linked; D-009)"),
         "references: gst_v210 = the frames written (lossless); gst_prores, ffmpeg_prores and gst_transcode = FFmpeg's decode of the same file, compared byte for byte".into(),
+        "ffmpeg_prores is an input, not a file the backend writes: its ffprobe colour tags are recorded, not judged (they depend on the FFmpeg version)".into(),
         format!("ffmpeg_prores is the D-012 input: {FFMPEG_FRAMES} frames of prores_ks 422 HQ with BT.709 tags, decoded by GStreamer; gst_transcode is the spike's run E: that file decoded by FileInput and re-encoded by FileOutput (avenc_prores_ks, qtmux)"),
     ];
     for c in &cases {

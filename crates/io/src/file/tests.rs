@@ -485,7 +485,7 @@ fn ffmpeg_present() -> bool {
 }
 
 /// The D-012 setup: a ProRes 422 HQ file written by the FFmpeg CLI
-/// (`prores_ks`, BT.709 tags as the spike's `gen` wrote them), decoded by
+/// (`prores_ks`, BT.709 limited range set on the frames), decoded by
 /// GStreamer. Every frame must arrive, and each must equal FFmpeg's own
 /// decode of the same file (the reference path), compared in lockstep.
 #[test]
@@ -504,12 +504,13 @@ fn d012_eos_regression_ffmpeg_prores() {
     let st = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
         .arg("testsrc2=size=1920x1080:rate=60000/1001")
-        .args(["-frames:v", &N.to_string(), "-pix_fmt", "yuv422p10le"])
-        .args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
+        .args(["-frames:v", &N.to_string()])
         .args([
-            "-bsf:v",
-            "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-vf",
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
         ])
+        .args(["-pix_fmt", "yuv422p10le"])
+        .args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
         .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
         .args(["-colorspace", "bt709", "-color_range", "tv"])
         .arg(&path)
