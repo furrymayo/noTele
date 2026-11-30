@@ -44,7 +44,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// Where the reference frames come from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reference {
+pub(crate) enum Reference {
     /// The test frames that were written (lossless codec).
     Written,
     /// FFmpeg's decode of the file (lossy codec).
@@ -53,26 +53,26 @@ enum Reference {
 
 /// One case's measured values.
 #[derive(Default)]
-struct Case {
-    name: &'static str,
-    codec: &'static str,
-    frames: u64,
-    muxed: Option<u64>,
-    probe: Probe,
-    probe_problems: Vec<String>,
-    ffmpeg_frames: u64,
-    gst_frames: u64,
-    decoder: String,
-    mismatched: Vec<u64>,
-    errors: Vec<String>,
-    millis: u64,
+pub(crate) struct Case {
+    pub(crate) name: &'static str,
+    pub(crate) codec: &'static str,
+    pub(crate) frames: u64,
+    pub(crate) muxed: Option<u64>,
+    pub(crate) probe: Probe,
+    pub(crate) probe_problems: Vec<String>,
+    pub(crate) ffmpeg_frames: u64,
+    pub(crate) gst_frames: u64,
+    pub(crate) decoder: String,
+    pub(crate) mismatched: Vec<u64>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) millis: u64,
     /// Whether ffprobe's colour tags are judged: yes for files the backend
     /// writes (T-FILEIO's "output files"), no for the FFmpeg-written input.
-    tags_judged: bool,
+    pub(crate) tags_judged: bool,
 }
 
 impl Case {
-    fn metrics(&self) -> Vec<Metric> {
+    pub(crate) fn metrics(&self) -> Vec<Metric> {
         let n = self.frames as f64;
         let c = self.name;
         let mut m = vec![
@@ -133,7 +133,7 @@ impl Case {
         m
     }
 
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let p = &self.probe;
         format!(
             "{} ({}): {} frames; muxed {}; ffprobe codec {} pix_fmt {} {}x{} r {} avg {} nb_read_frames {}; range {} space {} transfer {} primaries {} field_order {}; ffmpeg decode {} frames; GStreamer decode ({}) {} frames; {} mismatched; problems: {}; errors: {}",
@@ -406,7 +406,21 @@ fn run_case(
         Err(e) => case.errors.push(format!("writing: {e}")),
     }
     if case.errors.is_empty() {
-        match ff::ffprobe(&path) {
+        check_written(&path, reference, &mut case);
+    }
+    case.millis = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    println!("T-FILEIO {}", case.line());
+    case
+}
+
+/// T-FILEIO's checks on a file already written (also run by `record-ndi`,
+/// card M2-01): `ffprobe` against the expectations for `case.codec` and
+/// `case.frames`, then FFmpeg's and [`FileInput`]'s decodes in lockstep
+/// against `reference`. Problems and errors are added to `case`.
+pub(crate) fn check_written(path: &Path, reference: Reference, case: &mut Case) {
+    let (codec, frames) = (case.codec, case.frames);
+    {
+        match ff::ffprobe(path) {
             Ok(p) => {
                 case.probe_problems = ff::probe_problems_for(&p, codec, frames, 1920, 1080);
                 if !case.tags_judged {
@@ -419,13 +433,10 @@ fn run_case(
             }
             Err(e) => case.errors.push(format!("ffprobe: {e}")),
         }
-        if let Err(e) = decode_both(&path, reference, &mut case) {
+        if let Err(e) = decode_both(path, reference, case) {
             case.errors.push(e);
         }
     }
-    case.millis = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-    println!("T-FILEIO {}", case.line());
-    case
 }
 
 fn tool_version(tool: &str) -> String {

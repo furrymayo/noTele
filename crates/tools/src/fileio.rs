@@ -26,7 +26,7 @@
 //! `fileio` feature the command explains how to build it.
 
 #[cfg(feature = "fileio")]
-mod imp;
+pub(crate) mod imp;
 
 #[cfg(feature = "fileio")]
 pub use imp::main;

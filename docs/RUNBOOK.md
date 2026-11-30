@@ -33,6 +33,33 @@ cargo run -p notele-tools --release -- annotate testdata/real/<clip>.mov
 - Backspace undoes the last thing on this frame, `[` `]` change frame, F fits the frame, right-drag or space-drag pans, Ctrl+S saves. The note box takes free text (for example why a segment must gate off).
 - Check a file: `notele-tools annotate check testdata/real/ann/<clip>.json`.
 
+### Recording a clip from an NDI source (M2-01, `notele-tools record-ndi`)
+
+NDI® is a registered trademark of Vizrt NDI AB (<https://ndi.video/>). Real clips for testing come from an NDI sender (a camera, converter or NDI Tools) and land in the footage directory, `$NOTELE_DATA/real/`, never in git (D-029).
+
+One-time setup on the recording machine:
+
+- GStreamer with its NDI plugin (`gst-inspect-1.0 ndisrc` must find it). macOS: Homebrew's `gstreamer` includes it. Linux: a distro package of gst-plugins-rs's `gst-plugin-ndi` where one exists, or build it from gst-plugins-rs. Plus `scripts/bootstrap.sh` tier 2 (FFmpeg CLI, gst-libav).
+- The NDI runtime, installed by you from <https://ndi.video/> (macOS: the NDI runtime or NDI Tools installer; Linux: the NDI SDK). Installing it accepts NDI's licence; read THIRD_PARTY.md, "NDI runtime and SDK", first. If `libndi` is not on the loader's path, set `NDI_RUNTIME_DIR_V6` to its directory. Never copy it into the repo.
+- Network: discovery is mDNS (UDP 5353), so the recorder and the sender share a VLAN, or use a discovery server, or name the sender by address. Video comes over TCP from port 5960 up on the sender. A full-bandwidth 1080p59.94 sender is about 125 to 250 Mb/s: use wired gigabit.
+- A machine that encodes ProRes 422 HQ at 1080p59.94 faster than real time (any recent Mac; the recorder refuses a clip if frames are lost, and says why).
+
+Record:
+
+```sh
+cargo build --release -p notele-tools --features ndi
+B=target/release/notele-tools
+mkdir -p "$NOTELE_DATA/real"
+$B record-ndi --list                       # names and addresses on the network
+$B record-ndi --source 'MACHINE (SOURCE)' --out "$NOTELE_DATA/real/cam1-wide-001.mov" --seconds 60
+```
+
+- The sender must be 1920x1080 progressive at 59.94 (exactly 60000/1001). Anything else is refused at the first frame with what it is; nothing is written.
+- `--source` also takes `host:port`. `--clock timestamp` if a clean sender is refused for lost or repeated frames because its own timecode does not step frame by frame. `--overwrite` replaces an existing clip.
+- On success it prints the `SHA256SUMS` line and a manifest row. Add both to `testdata/real/` (MANIFEST.md says how), fill in the camera, lens, lighting and shot columns, describe the shot and never the place, then run `bash scripts/check-testdata.sh` and commit only those two files.
+- The clip is 8-bit NDI widened to 10 bits (`c10 = c8 * 4`) and labelled `NDI, 8-bit`; it is evidence for the keyer, annotation and solvers on real pictures, never for a 10-bit SDI input.
+- Without the plugin or the runtime: `NDI unavailable: <why>`, exit 2.
+
 ## 4. Pre-show checks
 
 Written by M6-04. Signal and reference status, latency `L`, calibration validity per camera, gate state on a known shot, keyer preset per light.

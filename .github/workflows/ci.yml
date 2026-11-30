@@ -87,6 +87,13 @@ jobs:
           NOTELE_REQUIRE_FFMPEG: "1"
         run: cargo test -p notele-io --features file --locked -- --nocapture
 
+      - name: NDI input + record-ndi tests (--features ndi, M2-01; no NDI runtime here)
+        env:
+          NOTELE_REQUIRE_FFMPEG: "1"
+        run: |
+          cargo test -p notele-io --features ndi --locked ndi:: -- --nocapture
+          cargo test -p notele-tools --features ndi --locked record_ndi -- --nocapture
+
       - name: T-FILEIO (eval fileio)
         env:
           NOTELE_REPORTS: ${{ runner.temp }}/notele-reports

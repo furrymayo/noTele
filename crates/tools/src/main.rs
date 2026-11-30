@@ -14,6 +14,8 @@
 //! Card M2-02: `annotate`, the annotation tool (docs/DECISIONS.md D-028).
 //! Card M2-04: `matte sample` / `matte preset`, `eval matte` (T-MATTE) and
 //! `contact-sheet matte` (docs/DECISIONS.md D-027).
+//! Card M2-01: `record-ndi`, the NDI recorder for real footage
+//! (docs/DECISIONS.md D-029).
 //! Not implemented yet: the other evaluation tools (docs/PLAN.md M2
 //! onward); asking for them exits with status 2.
 //!
@@ -27,6 +29,7 @@ mod eval;
 mod fileio;
 mod lint;
 mod matte;
+mod record_ndi;
 mod render;
 mod report;
 mod rustsrc;
@@ -140,6 +143,17 @@ annotation (docs/PLAN.md M2-02, docs/DECISIONS.md D-028; needs ffprobe/ffmpeg):
                    annotate by simulated clicks through snap and the file
                    format, then measure against the ground truth (0.5 px)
 
+real footage (docs/PLAN.md M2-01, docs/DECISIONS.md D-029; build with --features ndi):
+  record-ndi --list [--wait <s>]
+                   list the NDI senders on the network; exit 2 with
+                   'NDI unavailable' without GStreamer's NDI plugin or the runtime
+  record-ndi --source <name|host:port> --out <file.mov> (--seconds <s> | --frames <n>)
+             [--connect-timeout <s>] [--clock timecode|timestamp] [--overwrite] [--keep-failed]
+                   record a clean 1080p59.94 clip as ProRes 422 HQ 10-bit
+                   (8-bit NDI widened c10 = c8 * 4), refuse any other format
+                   or a lost frame, check it (T-FILEIO checks), print its
+                   SHA256SUMS line and manifest row
+
 Not implemented yet (docs/PLAN.md M2 onward): the other evals.
 ";
 
@@ -167,6 +181,7 @@ fn run(args: &[String]) -> u8 {
         "eval" => eval::main(rest),
         "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),
+        "record-ndi" => record_ndi::main(rest),
         "contact-sheet" => match rest.first().map(String::as_str) {
             Some("matte") => matte::contact::main(&rest[1..]),
             Some(other) => Err(format!("contact-sheet: unknown kind '{other}'")),
