@@ -8,6 +8,9 @@ license.workspace = true
 
 [dependencies]
 notele-core = { path = "../core" }
+# Preset files (docs/SPEC.md §10.2, D-026): parse-only, no serde, behind
+# private types, as notele-core uses it for sport files (D-021).
+toml.workspace = true
 
 [lints]
 workspace = true
