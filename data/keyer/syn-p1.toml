@@ -1,0 +1,237 @@
+# noTele keyer preset (docs/SPEC.md §10.2, schema_version 1).
+# Colours are 10-bit Y'CbCr code values; inner and outer are ellipsoid
+# semi-axes in codes. Exclude wins over include. Written by notele-tools;
+# comments are not preserved by a rewrite.
+schema_version = 1
+name = "syn-p1"
+revision = 38
+camera = "synth"
+lighting = "day"
+
+[[include]]
+label = "turf lit dark stripe"
+centre = [336, 422, 408]
+inner = [26.5, 10.0, 10.5]
+outer = [50.5, 34.0, 34.5]
+
+[[include]]
+label = "turf lit light stripe"
+centre = [385, 406, 390]
+inner = [38.0, 13.0, 14.5]
+outer = [62.0, 37.0, 38.5]
+
+[[include]]
+label = "turf lit mid"
+centre = [347, 418, 404]
+inner = [45.0, 15.25, 17.5]
+outer = [69.0, 39.25, 41.5]
+
+[[include]]
+label = "turf lit"
+centre = [343, 420, 406]
+inner = [44.0, 15.0, 17.0]
+outer = [68.0, 39.0, 41.0]
+
+[[include]]
+label = "end zone fill blue"
+centre = [208, 674, 475]
+inner = [6.5, 4.0, 4.0]
+outer = [30.5, 28.0, 28.0]
+
+[[include]]
+label = "paint white lit"
+centre = [904, 507, 512]
+inner = [61.0, 14.0, 17.0]
+outer = [91.5, 38.0, 41.0]
+
+[[include]]
+label = "paint white lit 2"
+centre = [904, 507, 512]
+inner = [14.0, 7.0, 6.75]
+outer = [38.0, 31.0, 30.75]
+
+[[include]]
+label = "turf shadow dark"
+centre = [221, 460, 455]
+inner = [25.0, 9.0, 9.75]
+outer = [49.0, 33.0, 33.75]
+
+[[include]]
+label = "turf shadow light"
+centre = [249, 451, 445]
+inner = [15.0, 6.0, 6.25]
+outer = [39.0, 30.0, 30.25]
+
+[[include]]
+label = "turf penumbra"
+centre = [291, 437, 430]
+inner = [90.5, 30.0, 33.0]
+outer = [135.75, 54.0, 57.0]
+
+[[include]]
+label = "end zone fill brown shadow"
+centre = [198, 452, 566]
+inner = [6.0, 4.0, 4.0]
+outer = [30.0, 28.0, 28.0]
+
+[[include]]
+label = "paint white shadow"
+centre = [697, 508, 512]
+inner = [56.0, 7.5, 8.0]
+outer = [84.0, 31.5, 32.0]
+
+[[include]]
+label = "paint white penumbra"
+centre = [834, 508, 513]
+inner = [47.0, 4.0, 4.0]
+outer = [71.0, 28.0, 28.0]
+
+[[include]]
+label = "paint white lit far"
+centre = [904, 507, 512]
+inner = [6.0, 4.0, 4.0]
+outer = [30.0, 28.0, 28.0]
+
+[[include]]
+label = "turf shadow"
+centre = [214, 463, 459]
+inner = [32.0, 11.0, 12.0]
+outer = [56.0, 35.0, 36.0]
+
+[[include]]
+label = "turf penumbra near"
+centre = [317, 429, 423]
+inner = [40.5, 13.75, 14.5]
+outer = [64.5, 37.75, 38.5]
+
+[[include]]
+label = "turf lit"
+centre = [372, 411, 403]
+inner = [52.5, 17.5, 19.0]
+outer = [78.75, 41.5, 43.0]
+
+[[include]]
+label = "turf lit bright"
+centre = [394, 404, 395]
+inner = [29.0, 10.0, 10.75]
+outer = [53.0, 34.0, 34.75]
+
+[[include]]
+label = "turf shadow far"
+centre = [220, 461, 456]
+inner = [21.0, 7.75, 8.5]
+outer = [45.0, 31.75, 32.5]
+
+[[include]]
+label = "turf lit near"
+centre = [402, 401, 393]
+inner = [40.5, 14.0, 15.0]
+outer = [64.5, 38.0, 39.0]
+
+[[include]]
+label = "turf penumbra dark"
+centre = [247, 452, 447]
+inner = [53.5, 18.0, 19.0]
+outer = [80.25, 42.0, 43.0]
+
+[[include]]
+label = "turf penumbra light"
+centre = [324, 427, 420]
+inner = [68.0, 22.75, 24.25]
+outer = [102.0, 46.75, 48.25]
+
+[[include]]
+label = "logo ring yellow shadow"
+centre = [461, 346, 551]
+inner = [6.0, 4.25, 4.0]
+outer = [30.0, 28.25, 28.0]
+
+[[include]]
+label = "logo diamond blue shadow"
+centre = [164, 616, 478]
+inner = [7.0, 4.0, 4.0]
+outer = [31.0, 28.0, 28.0]
+
+[[include]]
+label = "paint white shadow 2"
+centre = [605, 509, 512]
+inner = [18.5, 4.25, 5.25]
+outer = [42.5, 28.25, 29.25]
+
+[[include]]
+label = "paint white penumbra 2"
+centre = [646, 509, 513]
+inner = [18.0, 4.0, 4.0]
+outer = [42.0, 28.0, 28.0]
+
+[[include]]
+label = "paint white lit 3"
+centre = [904, 507, 513]
+inner = [79.5, 18.5, 20.75]
+outer = [119.25, 42.5, 44.75]
+
+[[include]]
+label = "paint white full shadow near"
+centre = [525, 509, 512]
+inner = [7.0, 4.0, 4.0]
+outer = [31.0, 28.0, 28.0]
+
+[[include]]
+label = "paint white full shadow far"
+centre = [526, 509, 512]
+inner = [27.0, 6.5, 4.5]
+outer = [51.0, 30.5, 28.5]
+
+[[include]]
+label = "paint white penumbra dark"
+centre = [529, 509, 513]
+inner = [13.0, 4.0, 5.0]
+outer = [37.0, 28.0, 29.0]
+
+[[include]]
+label = "paint white full shadow 2"
+centre = [526, 510, 512]
+inner = [6.0, 4.5, 4.0]
+outer = [30.0, 28.5, 28.0]
+
+[[include]]
+label = "paint white penumbra 3"
+centre = [593, 509, 512]
+inner = [14.0, 4.0, 4.0]
+outer = [38.0, 28.0, 28.0]
+
+[[include]]
+label = "paint white penumbra 4"
+centre = [677, 509, 513]
+inner = [16.0, 4.0, 4.0]
+outer = [40.0, 28.0, 28.0]
+
+[[include]]
+label = "paint white full shadow 3"
+centre = [526, 509, 512]
+inner = [6.5, 4.0, 4.0]
+outer = [30.5, 28.0, 28.0]
+
+[[include]]
+label = "paint white penumbra 5"
+centre = [564, 509, 512]
+inner = [14.0, 4.0, 5.0]
+outer = [38.0, 28.0, 29.0]
+
+[[include]]
+label = "paint white under contact shadow"
+centre = [583, 510, 512]
+inner = [90.5, 4.0, 5.0]
+outer = [135.75, 28.0, 29.0]
+
+[[include]]
+label = "turf lit far"
+centre = [396, 403, 392]
+inner = [36.5, 12.25, 13.5]
+outer = [60.5, 36.25, 37.5]
+
+[[include]]
+label = "turf lit far 2"
+centre = [397, 402, 392]
+inner = [37.0, 12.5, 14.0]
+outer = [61.0, 36.5, 38.0]
