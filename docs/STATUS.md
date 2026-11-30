@@ -462,15 +462,15 @@ CI installs `scripts/bootstrap.sh --print ubuntu --ci` (tier 1 plus the FFmpeg C
 
 No field is reported differently by FFmpeg 8.0.1 and 9.0.2, so no check changed. The other reduced-set values are unchanged on CI (T-SYNLINE max 0.0659 px, RMS 0.0202, n 16 399; `SYN-GATEOFF` reprojection max 0.02870 px).
 
-CI wall time, same workflow, `ubuntu-latest` (runner speed varies between runs; one run each):
+CI wall time, same workflow, `ubuntu-latest` (runner speed varies between runs):
 
-| | Before (main 6288606, run 46433865241) | After (888af91, run 46435858723) |
-|---|---|---|
-| Whole job | 3 min 35 s | 5 min 38 s (+2 min 3 s) |
-| System packages | 14 s (tier 1) | 24 s (tier 1 + FFmpeg CLI) |
-| Gate (`ci-local.sh`) | 3 min 9 s | 4 min 56 s |
-| Synth end-to-end test | not run | 18 s |
-| `synth suite --set ci` | 64.8 s (T-FILEIO NOT RUN) | 103.6 s (T-FILEIO on 6 clips) |
-| Reduced set + T-SYNLINE, whole block | 91 s | 144 s |
+| | Before (main 6288606, run 46433865241) | After, run 1 (888af91, run 46435858723) | After, run 2 (d2a100b, run 46437203354) |
+|---|---|---|---|
+| Whole job | 3 min 35 s | 5 min 38 s | 3 min 40 s |
+| System packages | 14 s (tier 1) | 24 s (tier 1 + FFmpeg CLI) | 13 s (tier 1 + FFmpeg CLI) |
+| Gate (`ci-local.sh`) | 3 min 9 s | 4 min 56 s | 3 min 15 s |
+| Synth end-to-end test | not run | 18 s | 12 s |
+| `synth suite --set ci` | 64.8 s (T-FILEIO NOT RUN) | 103.6 s (T-FILEIO on 6 clips) | 64.2 s (T-FILEIO on 6 clips) |
+| Reduced set + T-SYNLINE, whole block | 91 s | 144 s | 90 s |
 
-The job is about two minutes slower, well inside the 30-minute timeout. Not all of it is FFmpeg: T-SYNLINE, which this change does not touch, took 28.5 s against 18.7 s, so this runner was slower overall.
+The FFmpeg CLI costs about 10 to 20 s per run, almost all of it the end-to-end test; apt time and T-FILEIO on the reduced set are lost in runner noise (suite 64.2 s with T-FILEIO, 64.8 s without). Run 1 was a slow runner, not FFmpeg: T-SYNLINE, which this change does not touch, took 28.5 s there against 18.7 s before and 18.2 s on run 2. The job stays far inside the 30-minute timeout. Run 2's FFmpeg licence flags: `--enable-gpl` (run as a child process only, D-025). Its T-FILEIO values are identical to run 1's.
