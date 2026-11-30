@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 notele-core = { path = "../core" }
+notele-matte = { path = "../matte" }
 wgpu.workspace = true
 pollster.workspace = true
 

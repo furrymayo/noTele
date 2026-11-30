@@ -97,6 +97,15 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools --release --features fileio -- eval fileio",
     },
+    // T-MATTE (card M2-04, D-027): the GPU colour keyer against the exact
+    // occluder mattes of SYN-OCCL inside the graphics footprint; CI runs it
+    // on the reduced set's SYN-OCCL clip with lavapipe.
+    Registered {
+        id: "T-MATTE",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools --release -- eval matte <dir>",
+    },
 ];
 
 pub fn lookup(id: &str) -> Result<&'static Registered, String> {
