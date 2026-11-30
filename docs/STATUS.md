@@ -474,3 +474,44 @@ CI wall time, same workflow, `ubuntu-latest` (runner speed varies between runs):
 | Reduced set + T-SYNLINE, whole block | 91 s | 144 s | 90 s |
 
 The FFmpeg CLI costs about 10 to 20 s per run, almost all of it the end-to-end test; apt time and T-FILEIO on the reduced set are lost in runner noise (suite 64.2 s with T-FILEIO, 64.8 s without). Run 1 was a slow runner, not FFmpeg: T-SYNLINE, which this change does not touch, took 28.5 s there against 18.7 s before and 18.2 s on run 2. The job stays far inside the 30-minute timeout. Run 2's FFmpeg licence flags: `--enable-gpl` (run as a child process only, D-025). Its T-FILEIO values are identical to run 1's.
+
+## M2-02 annotation tool (card M2-02, D-026)
+
+`notele-tools annotate` gives frames of a clip ground truth for `REAL-ANN` / `REAL-GATEOFF`: crossings and mark centres named by marking id, true line positions and occluder masks, in a one-page annotator served on the loopback interface (RUNBOOK §3). No config file: sport `ncaa` by default (a synthetic clip's own preset), eight evenly spaced frames, the file under `ann/` next to the nearest manifest. Format and snapping rules: D-026.
+
+### Measured (developer evidence, Mac worker host, 2026-11-30)
+
+- In-process, CI-gated (`cargo test -p notele-tools annotate::`, 17 tests): two rendered ncaa frames (flat and crown surfaces, seeds 11 and 12), simulated clicks 3 px off, every placed position written, read back and compared to the ground truth: 75 positions, max 0.205 px, RMS 0.057 px, p95 0.127 px (limit 0.5 px). Snap unit tests: line, crossing, T-junction and short-mark centre on rendered stripes within 0.08 px; a click 8 px off the paint is refused.
+- Release binary on every `SYN-P1` clip (`annotate simulate <clip>`, 8 frames each, 3 px click error, through FFmpeg decode of `clip.mov`), max error over all placed positions:
+
+| Set | Clip | Positions | Max | RMS | Refused | Result |
+|---|---|---|---|---|---|---|
+| SYN-STATIC | ncaa-static-flat-s101 | 274 | 0.315 px | 0.086 px | 27 % | PASS |
+| SYN-STATIC | ncaa-static-crown-s102 | 297 | 0.317 px | 0.064 px | 18 % | PASS |
+| SYN-STATIC | nfl-static-crown-s103 | 277 | 0.523 px | 0.109 px | 4 % | FAIL (one hash centre, 0.52 px) |
+| SYN-STATIC | nfhs-static-flat-s104 | 144 | 0.059 px | 0.027 px | 28 % | PASS |
+| SYN-OCCL | ncaa-static-crown-s301 | 233 | 0.492 px | 0.158 px | 27 % | PASS |
+| SYN-OCCL | nfl-pan-crown-s302 | 259 | 0.413 px | 0.113 px | 11 % | PASS |
+| SYN-OCCL | nfhs-mixed-flat-s303 | 182 | 0.161 px | 0.048 px | 36 % | PASS |
+| SYN-MOTION | ncaa-pan-crown-s201 | 294 | 0.289 px | 0.065 px | 23 % | PASS |
+| SYN-MOTION | nfl-zoom-crown-s202 | 196 | 0.255 px | 0.088 px | 5 % | PASS |
+| SYN-MOTION | nfhs-whip-flat-s203 | 127 | 3.964 px | 0.446 px | 46 % | FAIL (motion blur) |
+| SYN-MOTION | ncaa-mixed-crown-s204 | 247 | 3.579 px | 0.411 px | 36 % | FAIL (motion blur) |
+| SYN-MOTION | nfl-pan-flat-s205 | 213 | 1.319 px | 0.150 px | 7 % | FAIL (motion blur) |
+| SYN-GATEOFF | ncaa-crowd-crown-s401 | 0 | | | | nothing to place (by design) |
+| SYN-GATEOFF | ncaa-tight-no-marking-crown-s402 | 0 | | | | nothing to place (by design) |
+| SYN-GATEOFF | nfl-whip-crown-s403 | 220 | 1.656 px | 0.216 px | 24 % | FAIL (motion blur) |
+| SYN-GATEOFF | ncaa-mount-shift-crown-s404 | 316 | 0.433 px | 0.117 px | 10 % | PASS |
+| SYN-GATEOFF | nfhs-extender-flat-s405 | 145 | 0.218 px | 0.067 px | 40 % | PASS |
+| SYN-AMBIG | all three | 24 each | ≤ 0.014 px | | 0–70 % | PASS |
+
+"Refused" is the share of simulated clicks whose snap was refused (nothing placed; a refusal costs coverage, not accuracy). `simulate` passes on accuracy plus at least 10 placed positions.
+
+- UI (developer evidence): the page served for `ncaa-static-flat-s101` in a browser; a crossing and three line samples placed with the page's own click path, saved, `annotate check --clip` against the ground truth: 4 positions, max 0.087 px; reloading the page resumed the saved file.
+
+### What M2-02 does not prove
+
+- No real footage has been annotated yet (`testdata/real/` has no clips; M2-01 records them). Accuracy on real paint (worn lines, compression, other line colours) is unmeasured.
+- Motion-blurred frames: snapping assumes a sharp stripe. On blurred frames errors reach 1.3–4 px, so annotate sharp frames (pick them with `--frames`), and check the "moved" figure the page shows.
+- Short-mark centres are area centroids in the image. A mark that covers many pixels near the camera has a perspective bias (0.52 px on one nfl hash above); crossings do not have it and are the better points there.
+- Coverage: up to about a third of simulated clicks are refused on some clips (crossings at grazing angles, marks touching other paint). A human can zoom, click elsewhere or place by hand; hand-placed points carry `snapped: false`.
