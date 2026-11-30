@@ -246,7 +246,7 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 - T-FILEIO's input file: the FFmpeg-written ProRes input sets BT.709 limited range on the frames (`setparams`). Its colour tags depend on the FFmpeg version (9.0.2 writes all four; 8.0.1 and 6.1.1 write no range in QuickTime, and 8.0.1 wrote none at all with the `prores_metadata` bitstream filter), so they are recorded, not judged. Every file the backend writes is judged on all of them.
 - Licence: gst-libav reaches the host's FFmpeg libraries through a plugin loaded at run time; distro and Homebrew FFmpeg are `--enable-gpl`. Fine for development and CI; a shipped image must choose an LGPL FFmpeg under gst-libav or v210-only file I/O (THIRD_PARTY.md, Flagged). The `cargo metadata` the lints read now uses `--all-features`, so the optional GStreamer crates are licence-checked.
 
-## D-027: Annotation files (`notele-tools annotate`, M2-02)
+## D-028: Annotation files (`notele-tools annotate`, M2-02)
 
 - Date: 2026-11-30
 - Decider: franky (card M2-02); reviewed in the M2-02 PR

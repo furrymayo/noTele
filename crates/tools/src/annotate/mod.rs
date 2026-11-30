@@ -1,4 +1,4 @@
-//! `notele-tools annotate` (docs/PLAN.md M2-02, docs/DECISIONS.md D-027):
+//! `notele-tools annotate` (docs/PLAN.md M2-02, docs/DECISIONS.md D-028):
 //! ground truth on real frames for `REAL-ANN` / `REAL-GATEOFF`
 //! (docs/ACCEPTANCE.md): field points named by marking id, true line
 //! positions and occluder masks on chosen frames of a clip.
@@ -42,12 +42,12 @@ const DEFAULT_CLICK_ERROR_PX: f64 = 3.0;
 /// be refused in the in-process synthetic test (a refusal places nothing,
 /// so it costs coverage, never accuracy). It only keeps the accuracy test
 /// from passing on almost nothing; 0.3 since a line's lone surviving
-/// sample is dropped too (D-027: a line needs two samples that agree).
+/// sample is dropped too (D-028: a line needs two samples that agree).
 #[cfg(test)]
 pub const MAX_REFUSED_FRACTION: f64 = 0.3;
 /// `simulate`: fewest placed positions a run needs to pass.
 const MIN_PLACED: usize = 10;
-/// Why a line with one sample is not kept (docs/DECISIONS.md D-027): which
+/// Why a line with one sample is not kept (docs/DECISIONS.md D-028): which
 /// line a single click is on cannot be checked; the second sample is
 /// checked against the first (width and direction).
 pub const LONE_SAMPLE: &str = "a line needs at least two samples that agree (one alone cannot be told from a click on other paint)";

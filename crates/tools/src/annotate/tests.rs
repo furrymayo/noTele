@@ -663,7 +663,7 @@ fn snap_refuses_smeared_paint() {
     // 5 px line: the edges rise over several pixels, and the snap refuses
     // (7f76fa5 placed both). A stripe smeared by more than its own width
     // looks like a wider sharp stripe and is not refused; its centre stays
-    // the centre of the motion (docs/DECISIONS.md D-027).
+    // the centre of the motion (docs/DECISIONS.md D-028).
     let c = (60.4, 40.7);
     let mark = move |u: f64, v: f64| (u - c.0).abs() <= 1.5 && (v - c.1).abs() <= 7.0;
     let img = render_with(120, 80, 4.0, smeared(mark, (1.0, 0.0), 8.0));
@@ -807,7 +807,7 @@ fn snap_line_needs_two_samples_that_agree() {
     // A first sample on one of two parallel stripes of the same width,
     // 20 px apart: a second click on the other stripe 160 px on runs
     // 7.1 deg off the chord from the first, and is refused; on the same
-    // stripe it snaps. A trace of one sample is not a valid line (D-027).
+    // stripe it snaps. A trace of one sample is not a valid line (D-028).
     let img = render(240, 160, 4.0, |u, v| {
         line_dist((u, v), (100.0, 80.4), 0.0) <= 1.5
             || line_dist((u, v), (100.0, 100.4), 0.0) <= 1.5

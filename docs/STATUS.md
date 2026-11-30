@@ -495,9 +495,9 @@ Found on the way: `qtmux` writes the QuickTime colour atom without a range, so `
 
 Not proven here: playback through the backend at frame rate (M2 is offline; slice threading may decode slower than frame threading); files other than v210 and ProRes 422 HQ from `prores_ks` and `avenc_prores_ks`; rewriting the colour atom of a file with `moov` first (faststart), which `FileOutput` never writes and refuses; Linux on the target box (Phase 1 hardware). The shipped image's FFmpeg licence under gst-libav is open (THIRD_PARTY.md, Flagged).
 
-## M2-02 annotation tool (card M2-02, D-027)
+## M2-02 annotation tool (card M2-02, D-028)
 
-`notele-tools annotate` gives frames of a clip ground truth for `REAL-ANN` / `REAL-GATEOFF`: crossings and mark centres named by marking id, true line positions and occluder masks, in a one-page annotator served on the loopback interface (RUNBOOK §3). No config file: sport `ncaa` by default (a synthetic clip's own preset), eight evenly spaced frames, the file under `ann/` next to the nearest manifest. Format and snapping rules: D-027.
+`notele-tools annotate` gives frames of a clip ground truth for `REAL-ANN` / `REAL-GATEOFF`: crossings and mark centres named by marking id, true line positions and occluder masks, in a one-page annotator served on the loopback interface (RUNBOOK §3). No config file: sport `ncaa` by default (a synthetic clip's own preset), eight evenly spaced frames, the file under `ann/` next to the nearest manifest. Format and snapping rules: D-028.
 
 ### Measured (developer evidence, Mac worker host, 2026-11-30)
 
@@ -529,7 +529,7 @@ Not proven here: playback through the backend at frame rate (M2 is offline; slic
 | SYN-AMBIG/nfl-tight-repeated-only-crown-s502 | 60 | 180/177/178 | 0.010/0.011/0.010 | 0-2 % | 0.009/0.008/0.009 | PASS |
 | SYN-AMBIG/nfhs-tight-repeated-only-flat-s503 | 60 | 180/180/180 | 0.011/0.010/0.011 | 25 % | 0.007/0.010/0.008 | PASS |
 
-"Refused" is the share of simulated clicks with nothing placed, every frame at seeds 1 to 3: the snap refused, or the line's other samples were refused and its lone sample was dropped (a line needs two samples that agree, D-027). Over the whole set it is 42 % (40 % before round 3). `simulate` passes on accuracy (0.5 px on every placed position) plus at least 10 placed positions. The commonest refusals: no whole mark or no stripe pair under the click (the simulated click lands on a mark cut by the window or an occluder), marks on uneven ground or touching other paint, smeared stripes and soft-edged marks (motion blur; whip and pan frames), and junctions. Round 3 added, every frame at seeds 1 to 3: 785 lone samples dropped, about 1150 clicks where the paint at the click is not one clean stripe, 119 with other paint within reach, 105 with another stripe within reach, 27 marks that are not one bar, and 19 more width mismatches.
+"Refused" is the share of simulated clicks with nothing placed, every frame at seeds 1 to 3: the snap refused, or the line's other samples were refused and its lone sample was dropped (a line needs two samples that agree, D-028). Over the whole set it is 42 % (40 % before round 3). `simulate` passes on accuracy (0.5 px on every placed position) plus at least 10 placed positions. The commonest refusals: no whole mark or no stripe pair under the click (the simulated click lands on a mark cut by the window or an occluder), marks on uneven ground or touching other paint, smeared stripes and soft-edged marks (motion blur; whip and pan frames), and junctions. Round 3 added, every frame at seeds 1 to 3: 785 lone samples dropped, about 1150 clicks where the paint at the click is not one clean stripe, 119 with other paint within reach, 105 with another stripe within reach, 27 marks that are not one bar, and 19 more width mismatches.
 
 What the first review round (PR #15 at 7f76fa5) found and what changed:
 
