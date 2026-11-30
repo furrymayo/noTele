@@ -522,7 +522,7 @@ pub fn run_spec(
     };
     let summary = summary_json(a, &result, probe.as_ref(), decode.as_ref(), &sizes(&a.out)?);
     write_json(&a.out.join("summary.json"), &summary)?;
-    report(log, &result);
+    report(log, &result, probe.as_ref().zip(decode.as_ref()));
     Ok(result)
 }
 
@@ -658,7 +658,11 @@ fn summary_json(
     })
 }
 
-fn report(log: &mut dyn Write, r: &RunResult) {
+fn report(
+    log: &mut dyn Write,
+    r: &RunResult,
+    fileio_values: Option<(&fileio::Probe, &fileio::Decode)>,
+) {
     let m = &r.reprojection;
     let e = &m.excluded;
     let _ = writeln!(
@@ -684,6 +688,18 @@ fn report(log: &mut dyn Write, r: &RunResult) {
         r.unusable_px,
         r.subframes_total,
     );
+    if let Some((p, d)) = fileio_values {
+        let _ = writeln!(
+            log,
+            "synth: T-FILEIO {}: {}",
+            if r.probe_problems.is_empty() && r.decode_problems.is_empty() {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            fileio::values_line(p, d, u64::from(r.frames))
+        );
+    }
     for p in &r.probe_problems {
         let _ = writeln!(log, "synth: T-FILEIO ffprobe: {p}");
     }

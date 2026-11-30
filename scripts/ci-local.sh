@@ -10,7 +10,8 @@
 #   4. cargo clippy --workspace --all-targets --locked -- -D warnings
 #   5. cargo test --workspace --locked, then the GPU tests
 #      (cargo test -p notele-render -- --ignored) and, when the FFmpeg CLI
-#      is installed, the synth end-to-end T-FILEIO test (NOT RUN otherwise)
+#      is installed, the synth end-to-end T-FILEIO test (NOT RUN otherwise;
+#      CI installs it and passes --require-ffmpeg, D-025)
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
@@ -21,9 +22,12 @@
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
 #
-# Usage: scripts/ci-local.sh [--require-swrast]
+# Usage: scripts/ci-local.sh [--require-swrast] [--require-ffmpeg]
 #   --require-swrast  fail if the lavapipe Vulkan driver is not installed
 #                     (CI passes this; on a dev box it is a warning).
+#   --require-ffmpeg  fail if ffprobe/ffmpeg are not installed, so T-FILEIO
+#                     cannot fall back to NOT RUN (CI passes this, D-025; on
+#                     a dev box a missing FFmpeg CLI prints NOT RUN).
 #
 # Build cache: the script leaves CARGO_TARGET_DIR alone (AGENTS.md, "Host
 # builds"; D-023). Unset, cargo builds into ./target, and on the shared Mac the
@@ -40,10 +44,12 @@
 set -euo pipefail
 
 require_swrast=0
+require_ffmpeg=0
 for a in "$@"; do
   case "$a" in
     --require-swrast) require_swrast=1 ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    --require-ffmpeg) require_ffmpeg=1 ;;
+    -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
     *) echo "ci-local: unknown argument: $a" >&2; exit 64 ;;
   esac
 done
@@ -121,13 +127,19 @@ cargo test --workspace --locked
 echo "--- GPU tests (notele-render, --ignored)"
 cargo test -p notele-render --locked -- --ignored
 # The synth end-to-end test runs the T-FILEIO checks through the FFmpeg CLI,
-# a bootstrap tier-2 package; CI installs tier 1 only (D-015, D-022). It runs
-# wherever ffprobe and ffmpeg are installed and is reported NOT RUN otherwise.
+# a bootstrap tier-2 package that CI installs through `bootstrap.sh --ci`
+# (D-025). It runs wherever ffprobe and ffmpeg are installed and is reported
+# NOT RUN otherwise, except under --require-ffmpeg (CI), where that fails.
 echo "--- synth end-to-end + T-FILEIO (notele-tools, --ignored; needs the FFmpeg CLI)"
 if command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1; then
-  cargo test -p notele-tools --locked -- --ignored synth::
+  echo "ffmpeg: $(ffmpeg -hide_banner -version 2>/dev/null | head -1)"
+  echo "ffprobe: $(ffprobe -hide_banner -version 2>/dev/null | head -1)"
+  cargo test -p notele-tools --locked -- --ignored --nocapture synth::
+elif [ "$require_ffmpeg" -eq 1 ]; then
+  echo "ci-local: ffprobe/ffmpeg not found; --require-ffmpeg needs the FFmpeg CLI (scripts/bootstrap.sh --print --ci, D-025)" >&2
+  exit 1
 else
-  echo "NOT RUN: synth end-to-end T-FILEIO test: ffprobe/ffmpeg not installed (bootstrap tier 2; CI installs tier 1 only, D-015)" >&2
+  echo "NOT RUN: synth end-to-end T-FILEIO test: ffprobe/ffmpeg not installed (bootstrap tier 2; CI installs it, D-025)" >&2
 fi
 
 step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
@@ -142,7 +154,8 @@ done
 # this host (checksums are host-scoped, D-022 e: never compared with another
 # host's), verified against its own manifest, one clip re-rendered and
 # compared byte for byte, then the GPU-drawn stripes against the generator's
-# rendering. T-FILEIO inside `synth suite` is NOT RUN without the FFmpeg CLI.
+# rendering. T-FILEIO inside `synth suite` runs on every clip where the
+# FFmpeg CLI is installed (always on CI, D-025) and is NOT RUN without it.
 echo "--- SYN-P1 reduced set + T-SYNLINE (synth suite --set ci, synth verify, eval synline)"
 syn_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/synth/SYN-P1-ci-$NOTELE_RUN"
 rm -rf "$syn_dir"

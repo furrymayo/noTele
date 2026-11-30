@@ -251,7 +251,31 @@ pub fn require_tools() -> Result<(), String> {
 }
 
 /// Why `synth suite` reports T-FILEIO NOT RUN when the tools are missing.
-pub const NOT_RUN_REASON: &str = "ffprobe/ffmpeg not installed (bootstrap tier 2; CI installs tier 1 only, D-015; FFmpeg on the CI runner is an open decision, D-022)";
+pub const NOT_RUN_REASON: &str = "ffprobe/ffmpeg not installed (bootstrap tier 2; CI installs them with the --ci set and requires them, D-025)";
+
+/// One line with every value T-FILEIO checked, for the log (the CI log is
+/// the CI evidence, D-025): the probe's stream fields and the decode count.
+pub fn values_line(p: &Probe, d: &Decode, frames: u64) -> String {
+    format!(
+        "codec {} pix_fmt {} {}x{} r {} avg {} nb_read_frames {} of {frames}; range {} space {} transfer {} primaries {} field_order {}; ffmpeg decode {} of {frames} frames, {} hashes matched, {} mismatched, {} trailing bytes",
+        p.codec_name,
+        p.pix_fmt,
+        p.width,
+        p.height,
+        p.r_frame_rate,
+        p.avg_frame_rate,
+        p.nb_read_frames,
+        p.color_range,
+        p.color_space,
+        p.color_transfer,
+        p.color_primaries,
+        p.field_order,
+        d.frames_decoded,
+        d.matched,
+        d.mismatched.len(),
+        d.trailing_bytes,
+    )
+}
 
 /// Whether both tools exist (`synth suite` runs T-FILEIO only then).
 pub fn tools_present() -> bool {
@@ -280,6 +304,23 @@ mod tests {
             raw: Value::Null,
         };
         assert!(probe_problems(&good, 12, 1920, 1080).is_empty());
+        let line = values_line(
+            &good,
+            &Decode {
+                frames_decoded: 12,
+                matched: 12,
+                ..Decode::default()
+            },
+            12,
+        );
+        for want in [
+            "codec v210 pix_fmt yuv422p10le 1920x1080",
+            "nb_read_frames 12 of 12",
+            "range tv space bt709 transfer bt709 primaries bt709 field_order progressive",
+            "decode 12 of 12 frames, 12 hashes matched, 0 mismatched, 0 trailing bytes",
+        ] {
+            assert!(line.contains(want), "{want:?} not in {line:?}");
+        }
         let mut bad = good.clone();
         bad.nb_read_frames = 11;
         bad.color_range = "pc".into();

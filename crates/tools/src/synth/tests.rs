@@ -378,10 +378,12 @@ fn fallback_counts_are_reported() {
 /// reprojection pass, and bit-identical reruns (D11).
 ///
 /// Ignored in a plain `cargo test` because it needs the FFmpeg CLI, a
-/// bootstrap tier-2 package that CI does not install (D-015). Run it with
+/// bootstrap tier-2 package, and a plain `cargo test` must pass without it.
+/// CI installs it (`bootstrap.sh --ci`, D-025) and `scripts/ci-local.sh
+/// --require-ffmpeg` runs this test there. Run it with
 /// `cargo test -p notele-tools synth:: -- --include-ignored`;
 /// `scripts/ci-local.sh` runs it whenever `ffprobe` and `ffmpeg` are on
-/// PATH and prints NOT RUN otherwise.
+/// PATH and prints NOT RUN otherwise (fails under `--require-ffmpeg`).
 #[test]
 #[ignore = "needs the FFmpeg CLI (bootstrap tier 2); scripts/ci-local.sh runs it when installed"]
 fn end_to_end_small_clip_passes_fileio_and_is_deterministic() {
