@@ -370,6 +370,7 @@ name = "notele-matte"
 version = "0.0.0"
 dependencies = [
  "notele-core",
+ "toml",
 ]
 
 [[package]]
@@ -377,6 +378,7 @@ name = "notele-render"
 version = "0.0.0"
 dependencies = [
  "notele-core",
+ "notele-matte",
  "pollster",
  "wgpu",
 ]

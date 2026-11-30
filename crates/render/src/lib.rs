@@ -14,21 +14,27 @@
 //! - [`agreement`] and [`synline`]: the T-CONV GPU part and
 //!   `T-SYNLINE.analytic`, supplementary to T-SYNLINE (D-024).
 //!
-//! Not here yet (other cards): texture-through, matte, gate and fades per
-//! pixel, the 96 x 72 tile layer and the Y'CbCr mix (SPEC §11.2, §11.3;
-//! M2-05), the verifier and gate (§8.3, §8.4), the live render process
-//! (M4-04), screen- and tracked-anchored graphics (drawing one is an error,
-//! not a silent skip). T-SYNLINE on `SYN-P1` waits for the generator (M1-04)
-//! and the suite (M1-05).
+//! Implemented (card M2-04, D-026): [`keyer`], the GPU colour keyer behind
+//! [`notele_matte::MatteStage`] (SPEC §10.2): LUT bake, per-pixel lookup,
+//! 3 x 3 median, packed 16-bit matte and `MatteStats`, tested against the
+//! CPU reference in `notele-matte`.
+//!
+//! Not here yet (other cards): texture-through, the matte multiplied into
+//! the alpha, gate and fades per pixel, the 96 x 72 tile layer and the
+//! Y'CbCr mix (SPEC §11.2, §11.3; M2-05), the verifier and gate (§8.3,
+//! §8.4), the live render process (M4-04), screen- and tracked-anchored
+//! graphics (drawing one is an error, not a silent skip).
 
 pub mod agreement;
 pub mod drape;
 pub mod draw;
 pub mod gpu;
+pub mod keyer;
 pub mod synline;
 
 pub use draw::{DrawError, DrawItem, FieldGraphicsRenderer, ItemStats, Layer};
 pub use gpu::{GpuContext, GpuError};
+pub use keyer::ColourKeyer;
 
 #[cfg(test)]
 mod tests;

@@ -78,9 +78,11 @@ pub fn median3x3(raw: &[f32], width: usize, height: usize) -> Vec<f32> {
     out
 }
 
-/// `round(key * 65535)` as `u16`, the matte's output quantisation.
+/// `round(key * 65535)` as `u16`, the matte's output quantisation, written
+/// as `floor(k * 65535 + 0.5)`: the same expression as the shader, whose
+/// `round()` would be round-half-to-even.
 pub fn quantise(key: f32) -> u16 {
-    (key.clamp(0.0, 1.0) * MATTE_FULL_SCALE).round() as u16
+    (key.clamp(0.0, 1.0) * MATTE_FULL_SCALE + 0.5).floor() as u16
 }
 
 /// The whole chain: the filtered 16-bit matte of `frame` under `lut`.
