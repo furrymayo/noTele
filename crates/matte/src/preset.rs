@@ -18,6 +18,13 @@
 //! # ...
 //! ```
 //!
+//! An entry may carry `group = "turf"` (a slug; absent or empty = in no
+//! group), and the top level may declare `blend = [["turf", "paint"], ...]`:
+//! pairs of include groups whose colours touch on the field, so their
+//! mixtures are paintable (SPEC §10.2, D-026 l). Every group named in
+//! `blend` must be the group of at least one include entry, and the blends
+//! may imply at most 2048 entry pairs.
+//!
 //! The loader reports every problem as `origin:line:col: key: message`
 //! (1-based line and character column), like the sport-file loader; unknown
 //! keys are errors; the values are validated as in
@@ -27,7 +34,7 @@
 //! preserved by a rewrite: the record of how a preset was sampled lives in
 //! docs/STATUS.md, not in the file.
 
-use crate::palette::{MAX_CODE, PaletteError, is_slug};
+use crate::palette::{MAX_BLEND_PAIRS, MAX_CODE, PaletteError, blend_pairs, is_slug};
 use crate::{KeyerPreset, PaletteEntry, YCbCr10};
 use std::fmt;
 use std::io::Write;
@@ -350,6 +357,18 @@ fn entry(item: &Item, path: &str, sink: &mut Sink<'_>) -> Option<PaletteEntry> {
         .require("label", sink)
         .and_then(|v| as_text(v, &t.key_path("label"), sink))
         .map(str::to_owned);
+    let group_key = t.key_path("group");
+    let group = match t.get("group") {
+        None => Some(String::new()),
+        Some(v) => as_text(v, &group_key, sink).and_then(|s| {
+            if s.is_empty() || is_slug(s) {
+                Some(s.to_owned())
+            } else {
+                sink.at(v.span, &group_key, format!("'{s}' is not [a-z0-9-]+"));
+                None
+            }
+        }),
+    };
     let centre_key = t.key_path("centre");
     let centre = t
         .require("centre", sink)
@@ -396,7 +415,8 @@ fn entry(item: &Item, path: &str, sink: &mut Sink<'_>) -> Option<PaletteEntry> {
         .require("outer", sink)
         .and_then(|v| triple(v, &outer_key, sink));
     t.finish(sink);
-    let (label, centre, inner, outer_items) = (label?, centre?, inner?, outer_items?);
+    let (label, group, centre, inner, outer_items) =
+        (label?, group?, centre?, inner?, outer_items?);
     let mut outer = [0f32; 3];
     for k in 0..3 {
         let (it, v) = outer_items[k];
@@ -413,6 +433,7 @@ fn entry(item: &Item, path: &str, sink: &mut Sink<'_>) -> Option<PaletteEntry> {
     }
     Some(PaletteEntry {
         label,
+        group,
         centre: YCbCr10 {
             y: centre[0],
             cb: centre[1],
@@ -576,15 +597,97 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<KeyerPreset> {
         .map(str::to_owned);
     let include = entries(&mut top, "include", true, sink);
     let exclude = entries(&mut top, "exclude", false, sink);
+    let blend_item = top.get("blend");
     top.finish(sink);
-    Some(KeyerPreset {
+    let mut preset = KeyerPreset {
         name: name?,
         revision: revision?,
         camera: camera?,
         lighting: lighting?,
         include: include?,
         exclude: exclude?,
-    })
+        blend: Vec::new(),
+    };
+    if let Some(item) = blend_item {
+        preset.blend = blends(item, &preset, sink)?;
+    }
+    Some(preset)
+}
+
+/// `blend = [["a", "b"], ...]`: every item two strings naming include
+/// groups; the implied pair count within the limit.
+fn blends(item: &Item, preset: &KeyerPreset, sink: &mut Sink<'_>) -> Option<Vec<(String, String)>> {
+    let Node::Array(a) = &item.node else {
+        sink.at(
+            item.span,
+            "blend",
+            format!(
+                "expected an array of two-string arrays, found {}",
+                item.node.type_name()
+            ),
+        );
+        return None;
+    };
+    let mut out = Vec::with_capacity(a.len());
+    let mut ok = true;
+    for (i, it) in a.iter().enumerate() {
+        let key = format!("blend[{i}]");
+        let Node::Array(pair) = &it.node else {
+            sink.at(
+                it.span,
+                &key,
+                format!(
+                    "expected [\"group\", \"group\"], found {}",
+                    it.node.type_name()
+                ),
+            );
+            ok = false;
+            continue;
+        };
+        if pair.len() != 2 {
+            sink.at(
+                it.span,
+                &key,
+                format!("expected two groups, found {}", pair.len()),
+            );
+            ok = false;
+            continue;
+        }
+        let mut names = Vec::with_capacity(2);
+        for (k, g) in pair.iter().enumerate() {
+            let gkey = format!("{key}[{k}]");
+            let Some(s) = as_text(g, &gkey, sink) else {
+                ok = false;
+                continue;
+            };
+            if !preset.include.iter().any(|e| e.group == s) {
+                sink.at(g.span, &gkey, format!("no include entry has group '{s}'"));
+                ok = false;
+                continue;
+            }
+            names.push(s.to_owned());
+        }
+        if names.len() == 2 {
+            out.push((names[0].clone(), names[1].clone()));
+        }
+    }
+    if !ok {
+        return None;
+    }
+    let with = KeyerPreset {
+        blend: out.clone(),
+        ..preset.clone()
+    };
+    let count = blend_pairs(&with).len();
+    if count > MAX_BLEND_PAIRS {
+        sink.at(
+            item.span,
+            "blend",
+            format!("{count} entry pairs implied; the limit is {MAX_BLEND_PAIRS}"),
+        );
+        return None;
+    }
+    Some(out)
 }
 
 /// Reads and parses a preset file.
@@ -642,6 +745,9 @@ fn toml_string(s: &str) -> String {
 fn write_entry(out: &mut String, list: &str, e: &PaletteEntry) {
     out.push_str(&format!("\n[[{list}]]\n"));
     out.push_str(&format!("label = {}\n", toml_string(&e.label)));
+    if !e.group.is_empty() {
+        out.push_str(&format!("group = {}\n", toml_string(&e.group)));
+    }
     out.push_str(&format!(
         "centre = [{}, {}, {}]\n",
         e.centre.y, e.centre.cb, e.centre.cr
@@ -668,6 +774,14 @@ pub fn to_toml(p: &KeyerPreset) -> String {
     out.push_str(&format!("revision = {}\n", p.revision));
     out.push_str(&format!("camera = {}\n", toml_string(&p.camera)));
     out.push_str(&format!("lighting = {}\n", toml_string(&p.lighting)));
+    if !p.blend.is_empty() {
+        let items: Vec<String> = p
+            .blend
+            .iter()
+            .map(|(a, b)| format!("[{}, {}]", toml_string(a), toml_string(b)))
+            .collect();
+        out.push_str(&format!("blend = [{}]\n", items.join(", ")));
+    }
     for e in &p.include {
         write_entry(&mut out, "include", e);
     }
@@ -737,6 +851,7 @@ pub(crate) mod tests {
             include: vec![
                 PaletteEntry {
                     label: "turf lit".into(),
+                    group: String::new(),
                     centre: YCbCr10 {
                         y: 400,
                         cb: 470,
@@ -747,6 +862,7 @@ pub(crate) mod tests {
                 },
                 PaletteEntry {
                     label: "paint \"white\"".into(),
+                    group: String::new(),
                     centre: YCbCr10 {
                         y: 900,
                         cb: 512,
@@ -758,6 +874,7 @@ pub(crate) mod tests {
             ],
             exclude: vec![PaletteEntry {
                 label: "jersey".into(),
+                group: String::new(),
                 centre: YCbCr10 {
                     y: 300,
                     cb: 700,
@@ -766,7 +883,61 @@ pub(crate) mod tests {
                 inner: [20.0, 20.0, 20.0],
                 outer: [44.0, 44.0, 44.0],
             }],
+            blend: Vec::new(),
         }
+    }
+
+    #[test]
+    fn groups_and_blends_round_trip_and_are_validated() {
+        let mut p = sample();
+        p.include[0].group = "turf".into();
+        p.include[1].group = "paint".into();
+        p.blend = vec![
+            ("turf".into(), "paint".into()),
+            ("turf".into(), "turf".into()),
+        ];
+        let text = to_toml(&p);
+        assert!(
+            text.contains("blend = [[\"turf\", \"paint\"], [\"turf\", \"turf\"]]\n"),
+            "{text}"
+        );
+        assert!(text.contains("group = \"turf\"\n"));
+        assert_eq!(parse("t", &text).unwrap(), p);
+        // A blend naming an unknown group, and a bad group slug, are located.
+        let bad = text.replace("[\"turf\", \"turf\"]", "[\"turf\", \"logo\"]");
+        let e = parse("p.toml", &bad).unwrap_err();
+        assert_eq!(e.errors.len(), 1, "{e}");
+        assert_eq!(e.errors[0].key, "blend[1][1]");
+        assert!(
+            e.errors[0]
+                .message
+                .contains("no include entry has group 'logo'"),
+            "{e}"
+        );
+        assert_eq!(e.errors[0].line, 10);
+        let bad = text.replace("group = \"paint\"", "group = \"Paint\"");
+        let e = parse("p.toml", &bad).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("include[1].group: 'Paint' is not [a-z0-9-]+"),
+            "{e}"
+        );
+        let bad = text.replace(
+            "blend = [[\"turf\", \"paint\"], [\"turf\", \"turf\"]]",
+            "blend = [[\"turf\"]]",
+        );
+        let e = parse("p.toml", &bad).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("blend[0]: expected two groups, found 1"),
+            "{e}"
+        );
+        let bad = text.replace(
+            "blend = [[\"turf\", \"paint\"], [\"turf\", \"turf\"]]",
+            "blend = 3",
+        );
+        let e = parse("p.toml", &bad).unwrap_err();
+        assert!(e.to_string().contains("blend: expected an array"), "{e}");
     }
 
     #[test]

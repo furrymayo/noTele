@@ -12,7 +12,7 @@
 //! `keyer.wgsl`); the test there compares it with [`Lut::bake`].
 
 use crate::KeyerPreset;
-use crate::palette::key_score;
+use crate::palette::{blend_pairs, key_score_with_pairs};
 
 /// Nodes per axis.
 pub const LUT_NODES: usize = 129;
@@ -38,11 +38,13 @@ impl Lut {
     pub fn bake(preset: &KeyerPreset) -> Lut {
         let mut nodes = vec![0.0f32; LUT_LEN];
         let step = f64::from(LUT_STEP);
+        let pairs = blend_pairs(preset);
         for iy in 0..LUT_NODES {
             for icb in 0..LUT_NODES {
                 for icr in 0..LUT_NODES {
                     let c = [iy as f64 * step, icb as f64 * step, icr as f64 * step];
-                    nodes[node_index(iy, icb, icr)] = key_score(c, preset) as f32;
+                    nodes[node_index(iy, icb, icr)] =
+                        key_score_with_pairs(c, preset, &pairs) as f32;
                 }
             }
         }
@@ -119,6 +121,7 @@ pub(crate) mod tests {
             lighting: "day".into(),
             include: vec![PaletteEntry {
                 label: "a".into(),
+                group: String::new(),
                 centre: YCbCr10 {
                     y: 400,
                     cb: 480,
@@ -129,6 +132,7 @@ pub(crate) mod tests {
             }],
             exclude: vec![PaletteEntry {
                 label: "b".into(),
+                group: String::new(),
                 centre: YCbCr10 {
                     y: 480,
                     cb: 480,
@@ -137,6 +141,7 @@ pub(crate) mod tests {
                 inner: [8.0; 3],
                 outer: [24.0; 3],
             }],
+            blend: Vec::new(),
         }
     }
 
@@ -160,7 +165,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(lut.lookup(c), want);
         }
-        let exact = key_score([456.0, 480.0, 496.0], &p) as f32;
+        let exact = crate::palette::key_score([456.0, 480.0, 496.0], &p) as f32;
         assert_eq!(lut.lookup([456.0, 480.0, 496.0]), exact);
     }
 
@@ -172,7 +177,7 @@ pub(crate) mod tests {
         // linear in y between the inner and outer surfaces, so the
         // interpolation reproduces it to f32 rounding.
         for y in [444.0f32, 452.5, 510.0, 519.0] {
-            let want = key_score([f64::from(y), 480.0, 496.0], &p) as f32;
+            let want = crate::palette::key_score([f64::from(y), 480.0, 496.0], &p) as f32;
             let got = lut.lookup([y, 480.0, 496.0]);
             assert!((got - want).abs() < 2e-7, "{y}: {got} vs {want}");
         }
@@ -190,6 +195,42 @@ pub(crate) mod tests {
         let mut other = lut.clone();
         other.nodes[7] += 0.25;
         assert_eq!(lut.max_abs_diff(&other), 0.25);
+    }
+
+    /// D-026 l: the blend order does not matter to the bake, and a preset
+    /// with groups but no blends bakes exactly as one without groups.
+    #[test]
+    fn blend_order_and_no_blend_regression() {
+        let mut p = preset();
+        let mut second = p.include[0].clone();
+        second.centre.y = 800;
+        second.label = "b".into();
+        p.include.push(second);
+        p.include[0].group = "a".into();
+        p.include[1].group = "b".into();
+        let plain = Lut::bake(&preset());
+        let mut grouped_no_blend = Lut::bake(&p);
+        // The extra entry changes the table; compare with the same entries
+        // and no groups instead.
+        let mut ungrouped = p.clone();
+        for e in &mut ungrouped.include {
+            e.group.clear();
+        }
+        assert_eq!(grouped_no_blend, Lut::bake(&ungrouped));
+        assert_ne!(grouped_no_blend, plain);
+        let mut ab = p.clone();
+        ab.blend = vec![("a".into(), "b".into())];
+        let mut ba = p.clone();
+        ba.blend = vec![("b".into(), "a".into())];
+        let lab = Lut::bake(&ab);
+        assert_eq!(lab, Lut::bake(&ba));
+        assert_ne!(lab, grouped_no_blend);
+        // A point halfway between the two centres is paintable only with
+        // the blend.
+        let mid = [600.0, 480.0, 496.0];
+        assert_eq!(lab.lookup(mid), 1.0);
+        assert_eq!(grouped_no_blend.lookup(mid), 0.0);
+        grouped_no_blend.nodes.clear();
     }
 
     /// D-026 item 2, reported not gated: the trilinear table against the
@@ -239,7 +280,7 @@ pub(crate) mod tests {
             if c.iter().any(|x| *x < 0.0 || *x > 1023.0) {
                 continue;
             }
-            let exact = key_score(c, p);
+            let exact = crate::palette::key_score(c, p);
             let got = f64::from(lut.lookup([c[0] as f32, c[1] as f32, c[2] as f32]));
             let d = (got - exact).abs();
             max = max.max(d);

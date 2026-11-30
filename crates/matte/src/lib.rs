@@ -4,9 +4,10 @@
 //! Card M2-04 (docs/DECISIONS.md D-026) implemented the colour keyer's
 //! CPU side here:
 //!
-//! - [`palette`]: the score of a colour against one [`PaletteEntry`] and
-//!   against a whole [`KeyerPreset`] (exclude wins over include), and the
-//!   validation rules;
+//! - [`palette`]: the score of a colour against one [`PaletteEntry`], the
+//!   blend score between two include entries whose groups are declared to
+//!   touch, the key of a whole [`KeyerPreset`] (exclude wins over include),
+//!   and the validation rules;
 //! - [`lut`]: the 129 x 129 x 129 lookup table the GPU bakes from a preset,
 //!   baked here too as the reference, with the trilinear lookup;
 //! - [`frame`]: CPU views of a 10-bit 4:2:2 frame in either SPEC §6.3
@@ -120,6 +121,9 @@ pub struct YCbCr10 {
 pub struct PaletteEntry {
     /// Operator's name for the entry ("turf lit", "paint"); free text.
     pub label: String,
+    /// Colour group the entry belongs to (`[a-z0-9-]+`, or empty = in no
+    /// group), named by [`KeyerPreset::blend`] (D-026 l).
+    pub group: String,
     pub centre: YCbCr10,
     /// Semi-axes `(y, cb, cr)` of the full-strength ellipsoid, code values.
     /// Each finite and `> 0`.
@@ -146,6 +150,11 @@ pub struct KeyerPreset {
     /// Colours that must never be painted (uniforms, skin, ball). Exclude
     /// wins over include.
     pub exclude: Vec<PaletteEntry>,
+    /// Pairs of include groups whose colours touch on the field, so their
+    /// mixtures (anti-aliased edges, thin lines, 4:2:2 chroma smear) are
+    /// paintable too ([`palette::blend_score`], D-026 l). A pair may name one
+    /// group twice (mixtures inside the group).
+    pub blend: Vec<(String, String)>,
 }
 
 #[cfg(test)]

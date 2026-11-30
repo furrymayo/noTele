@@ -4,7 +4,8 @@
 //!
 //! - `matte sample`: sample a rectangle of a clip frame into a preset's
 //!   include or exclude list (SPEC §10.2 "sample this rectangle").
-//! - `matte preset show|save|list`: read a preset file, save it into a
+//! - `matte preset show|blend|save|list`: read a preset file, declare a
+//!   blend between two groups, save it into a
 //!   per-venue store as the next revision, list a store.
 //! - `eval matte` ([`eval`]): T-MATTE on synthetic clips with exact mattes.
 //! - `contact-sheet matte` ([`contact`]): picture, matte and test stripe on
@@ -24,7 +25,7 @@ use notele_core::geometry::ImageSize;
 use notele_matte::frame::{FrameView, PlanarFrame};
 use notele_matte::preset;
 use notele_matte::reference::Counts;
-use notele_matte::sampler::{DEFAULT_MARGIN, sample_rect};
+use notele_matte::sampler::{DEFAULT_MARGIN, Rect, sample_rect};
 use notele_matte::store::PresetStore;
 use notele_matte::{KeyerPreset, MatteContext, MatteStage, MatteStats};
 use notele_render::GpuContext;
@@ -36,9 +37,10 @@ pub const DEFAULT_PRESET: &str = "data/keyer/syn-p1.toml";
 
 pub const USAGE: &str = "\
 matte sample --clip <clip-dir-or-file> --frame <n> --rect <x,y,w,h> --into include|exclude
-             --preset <file> [--label <text>] [--margin <codes>]
+             --preset <file> [--label <text>] [--group <slug>] [--margin <codes>]
              [--name <s> --camera <slug> --lighting <slug>]
 matte preset show <file>
+matte preset blend --preset <file> <group> <group>
 matte preset save --store <dir> --from <file>
 matte preset list --store <dir>";
 
@@ -142,6 +144,7 @@ struct SampleArgs {
     into_exclude: bool,
     preset: PathBuf,
     label: Option<String>,
+    group: String,
     margin: f32,
     name: Option<String>,
     camera: Option<String>,
@@ -155,6 +158,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     let mut into = None;
     let mut preset = None;
     let mut label = None;
+    let mut group = String::new();
     let mut margin = DEFAULT_MARGIN;
     let mut name = None;
     let mut camera = None;
@@ -200,6 +204,13 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
             }
             "--preset" => preset = Some(PathBuf::from(value("--preset")?)),
             "--label" => label = Some(value("--label")?.clone()),
+            "--group" => {
+                let v = value("--group")?;
+                if !notele_matte::palette::is_slug(v) {
+                    return Err(format!("matte sample: --group: '{v}' is not [a-z0-9-]+"));
+                }
+                group = v.clone();
+            }
             "--margin" => {
                 let v = value("--margin")?;
                 margin = v
@@ -227,6 +238,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         into_exclude: into.ok_or_else(|| format!("matte sample: --into is required\n{USAGE}"))?,
         preset: preset.ok_or_else(|| format!("matte sample: --preset is required\n{USAGE}"))?,
         label,
+        group,
         margin,
         name,
         camera,
@@ -262,7 +274,7 @@ fn sample(args: &[String]) -> Result<bool, String> {
         )
     });
     let [x, y, w, h] = a.rect;
-    let entry = sample_rect(&view, x, y, w, h, a.margin, &label)
+    let entry = sample_rect(&view, Rect { x, y, w, h }, a.margin, &label, &a.group)
         .map_err(|e| format!("matte sample: {e}"))?;
     let mut p = if a.preset.is_file() {
         let p = preset::load_file(&a.preset)
@@ -293,6 +305,7 @@ fn sample(args: &[String]) -> Result<bool, String> {
             lighting: a.lighting.clone().unwrap_or_else(|| "day".into()),
             include: Vec::new(),
             exclude: Vec::new(),
+            blend: Vec::new(),
         }
     };
     if a.into_exclude {
@@ -327,8 +340,13 @@ fn sample(args: &[String]) -> Result<bool, String> {
         p.revision
     );
     println!(
-        "[[{list}]]\nlabel = \"{}\"\ncentre = [{}, {}, {}]\ninner = [{}, {}, {}]\nouter = [{}, {}, {}]",
+        "[[{list}]]\nlabel = \"{}\"{}\ncentre = [{}, {}, {}]\ninner = [{}, {}, {}]\nouter = [{}, {}, {}]",
         entry.label,
+        if entry.group.is_empty() {
+            String::new()
+        } else {
+            format!("\ngroup = \"{}\"", entry.group)
+        },
         entry.centre.y,
         entry.centre.cb,
         entry.centre.cr,
@@ -355,21 +373,29 @@ fn preset_cmd(args: &[String]) -> Result<bool, String> {
                 ));
             }
             let p = load_preset(Path::new(file))?;
+            let blends: Vec<String> = p.blend.iter().map(|(a, b)| format!("{a}-{b}")).collect();
             println!(
-                "{}: name {} revision {} camera {} lighting {}: {} include, {} exclude",
+                "{}: name {} revision {} camera {} lighting {}: {} include, {} exclude; blends: {} ({} entry pairs)",
                 file,
                 p.name,
                 p.revision,
                 p.camera,
                 p.lighting,
                 p.include.len(),
-                p.exclude.len()
+                p.exclude.len(),
+                if blends.is_empty() {
+                    "none".to_owned()
+                } else {
+                    blends.join(", ")
+                },
+                notele_matte::palette::blend_pairs(&p).len()
             );
             for (list, entries) in [("include", &p.include), ("exclude", &p.exclude)] {
                 for (i, e) in entries.iter().enumerate() {
                     println!(
-                        "  {list}[{i}] {:?}: centre ({}, {}, {}) inner ({}, {}, {}) outer ({}, {}, {})",
+                        "  {list}[{i}] {:?} group {:?}: centre ({}, {}, {}) inner ({}, {}, {}) outer ({}, {}, {})",
                         e.label,
+                        e.group,
                         e.centre.y,
                         e.centre.cb,
                         e.centre.cr,
@@ -382,6 +408,47 @@ fn preset_cmd(args: &[String]) -> Result<bool, String> {
                     );
                 }
             }
+            Ok(true)
+        }
+        Some("blend") => {
+            let mut file = None;
+            let mut groups = Vec::new();
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--preset" => file = it.next().cloned(),
+                    g if !g.starts_with("--") => groups.push(g.to_owned()),
+                    other => {
+                        return Err(format!(
+                            "matte preset blend: unexpected argument '{other}'\n{USAGE}"
+                        ));
+                    }
+                }
+            }
+            let file =
+                file.ok_or_else(|| format!("matte preset blend: --preset is required\n{USAGE}"))?;
+            if groups.len() != 2 {
+                return Err(format!(
+                    "matte preset blend: name exactly two groups\n{USAGE}"
+                ));
+            }
+            let path = Path::new(&file);
+            let mut p = preset::load_file(path)
+                .map_err(|e| format!("matte preset blend: invalid preset:\n{e}"))?;
+            p.blend.push((groups[0].clone(), groups[1].clone()));
+            p.revision += 1;
+            p.check()
+                .map_err(|e| format!("matte preset blend: {file}: {e}"))?;
+            preset::write_atomic(path, &p)
+                .map_err(|e| format!("matte preset blend: {file}: {e}"))?;
+            println!(
+                "matte preset blend: {file}: {}-{} added ({} blends, {} entry pairs, revision {})",
+                groups[0],
+                groups[1],
+                p.blend.len(),
+                notele_matte::palette::blend_pairs(&p).len(),
+                p.revision
+            );
             Ok(true)
         }
         Some("save") => {
@@ -448,7 +515,7 @@ fn preset_cmd(args: &[String]) -> Result<bool, String> {
         Some(other) => Err(format!(
             "matte preset: unknown subcommand '{other}'\n{USAGE}"
         )),
-        None => Err(format!("matte preset: show|save|list\n{USAGE}")),
+        None => Err(format!("matte preset: show|blend|save|list\n{USAGE}")),
     }
 }
 
@@ -487,6 +554,17 @@ mod tests {
         .unwrap();
         assert_eq!(a.rect, [10, 20, 30, 40]);
         assert!(a.into_exclude);
+        assert_eq!(a.group, "");
+        let base = [
+            "--clip", "c", "--frame", "0", "--rect", "1,2,3,4", "--into", "include", "--preset",
+            "p", "--group",
+        ];
+        let mut ok = base.to_vec();
+        ok.push("turf");
+        assert_eq!(parse_sample(&s(&ok)).unwrap().group, "turf");
+        let mut bad = base.to_vec();
+        bad.push("Turf");
+        assert!(parse_sample(&s(&bad)).is_err());
         assert_eq!(a.margin, 12.0);
         assert_eq!(a.lighting.as_deref(), Some("night"));
         assert!(parse_sample(&s(&["--clip", "c"])).is_err());
@@ -530,6 +608,7 @@ mod tests {
             lighting: "day".into(),
             include: vec![notele_matte::PaletteEntry {
                 label: "a".into(),
+                group: "turf".into(),
                 centre: notele_matte::YCbCr10 {
                     y: 400,
                     cb: 480,
@@ -539,10 +618,24 @@ mod tests {
                 outer: [34.0; 3],
             }],
             exclude: vec![],
+            blend: Vec::new(),
         };
         preset::write_atomic(&file, &p).unwrap();
         let f = file.to_string_lossy().into_owned();
         let store = dir.join("store").to_string_lossy().into_owned();
+        assert_eq!(main(&s(&["preset", "show", &f])), Ok(true));
+        // A blend between the entry's group and itself; an unknown group fails
+        // and leaves the file unchanged.
+        assert!(main(&s(&["preset", "blend", "--preset", &f, "turf", "paint"])).is_err());
+        assert_eq!(preset::load_file(&file).unwrap(), p);
+        assert_eq!(
+            main(&s(&["preset", "blend", "--preset", &f, "turf", "turf"])),
+            Ok(true)
+        );
+        let q = preset::load_file(&file).unwrap();
+        assert_eq!(q.blend, vec![("turf".to_owned(), "turf".to_owned())]);
+        assert_eq!(q.revision, p.revision + 1);
+        assert!(main(&s(&["preset", "blend", "--preset", &f, "turf"])).is_err());
         assert_eq!(main(&s(&["preset", "show", &f])), Ok(true));
         assert_eq!(
             main(&s(&["preset", "save", "--store", &store, "--from", &f])),

@@ -151,6 +151,7 @@ mod tests {
             lighting: "day".into(),
             include: vec![PaletteEntry {
                 label: "a".into(),
+                group: String::new(),
                 centre: YCbCr10 {
                     y: 300,
                     cb: 480,
@@ -160,6 +161,7 @@ mod tests {
                 outer: [60.0; 3],
             }],
             exclude: vec![],
+            blend: Vec::new(),
         })
     }
 

@@ -2,9 +2,12 @@
 // M2-04). Three compute passes, each a mirror of the CPU reference in
 // `notele-matte` (`palette`, `lut`, `frame`, `reference`):
 //
-//   cs_bake_lut  entries (storage) -> lut (storage): the 129^3 f32 table,
-//                node i at code 8 i on each axis, [y][cb][cr], cr fastest,
-//                whenever the preset revision changes.
+//   cs_bake_lut  entries + blend pairs (storage) -> lut (storage): the
+//                129^3 f32 table, node i at code 8 i on each axis,
+//                [y][cb][cr], cr fastest, whenever the preset revision
+//                changes. Blend pairs (D-026 l) are index pairs of include
+//                entries whose groups touch; their mixtures score through
+//                `blend_score`.
 //   cs_key       frame (storage, Planar16 or V210 bytes) + lut -> raw key per
 //                pixel (storage f32), colour by the one chroma rule, trilinear
 //                lookup.
@@ -38,27 +41,29 @@ struct Entry {
 struct BakeParams {
     include_count: u32,
     exclude_count: u32,
-    pad0: u32,
+    // Blend pairs: `pairs` holds 2 * pair_count include-entry indices.
+    pair_count: u32,
     pad1: u32,
 };
 
 @group(0) @binding(0) var<uniform> bake: BakeParams;
 @group(0) @binding(1) var<storage, read> entries: array<Entry>;
 @group(0) @binding(2) var<storage, read_write> lut_out: array<f32>;
+@group(0) @binding(3) var<storage, read> pairs: array<u32>;
 
 fn ellipsoid_distance(c: vec3<f32>, centre: vec3<f32>, axes: vec3<f32>) -> f32 {
     let d = (c - centre) / axes;
     return sqrt(dot(d, d));
 }
 
-// palette::entry_score: 1 inside the inner ellipsoid, 0 outside the outer,
+// palette::score_at: 1 inside the inner ellipsoid, 0 outside the outer,
 // linear along the ray between them; identical ellipsoids give a hard edge.
-fn entry_score(c: vec3<f32>, e: Entry) -> f32 {
-    let d_i = ellipsoid_distance(c, e.centre.xyz, e.inner.xyz);
+fn score_at(c: vec3<f32>, centre: vec3<f32>, inner: vec3<f32>, outer: vec3<f32>) -> f32 {
+    let d_i = ellipsoid_distance(c, centre, inner);
     if (d_i <= 1.0) {
         return 1.0;
     }
-    let d_o = ellipsoid_distance(c, e.centre.xyz, e.outer.xyz);
+    let d_o = ellipsoid_distance(c, centre, outer);
     if (d_o >= 1.0) {
         return 0.0;
     }
@@ -67,6 +72,38 @@ fn entry_score(c: vec3<f32>, e: Entry) -> f32 {
         return 0.0;
     }
     return clamp(d_i * (1.0 - d_o) / den, 0.0, 1.0);
+}
+
+fn entry_score(c: vec3<f32>, e: Entry) -> f32 {
+    return score_at(c, e.centre.xyz, e.inner.xyz, e.outer.xyz);
+}
+
+// palette::blend_score: the ellipsoid score against a point interpolated
+// between entries a and b with separate luma (t_y) and chroma (t_c)
+// weights, axes interpolated the same way. Outside the union of the two
+// outer boxes the score is 0 without the arithmetic.
+fn blend_score(c: vec3<f32>, a: Entry, b: Entry) -> f32 {
+    let lo = min(a.centre.xyz - a.outer.xyz, b.centre.xyz - b.outer.xyz);
+    let hi = max(a.centre.xyz + a.outer.xyz, b.centre.xyz + b.outer.xyz);
+    if (any(c < lo) || any(c > hi)) {
+        return 0.0;
+    }
+    let dy = b.centre.x - a.centre.x;
+    var t_y = 0.0;
+    if (dy != 0.0) {
+        t_y = clamp((c.x - a.centre.x) / dy, 0.0, 1.0);
+    }
+    let d = b.centre.yz - a.centre.yz;
+    let dd = dot(d, d);
+    var t_c = 0.0;
+    if (dd != 0.0) {
+        t_c = clamp(dot(c.yz - a.centre.yz, d) / dd, 0.0, 1.0);
+    }
+    let t = vec3<f32>(t_y, t_c, t_c);
+    let centre = a.centre.xyz + (b.centre.xyz - a.centre.xyz) * t;
+    let inner = a.inner.xyz + (b.inner.xyz - a.inner.xyz) * t;
+    let outer = a.outer.xyz + (b.outer.xyz - a.outer.xyz) * t;
+    return score_at(c, centre, inner, outer);
 }
 
 @compute @workgroup_size(64)
@@ -82,6 +119,9 @@ fn cs_bake_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
     var s_in = 0.0;
     for (var k = 0u; k < bake.include_count; k = k + 1u) {
         s_in = max(s_in, entry_score(c, entries[k]));
+    }
+    for (var k = 0u; k < bake.pair_count; k = k + 1u) {
+        s_in = max(s_in, blend_score(c, entries[pairs[2u * k]], entries[pairs[2u * k + 1u]]));
     }
     var s_ex = 0.0;
     for (var k = 0u; k < bake.exclude_count; k = k + 1u) {

@@ -21,6 +21,7 @@ use notele_core::geometry::ImageSize;
 use notele_core::video::PixelLayout;
 use notele_matte::frame::{FrameView, v210_row_bytes};
 use notele_matte::lut::LUT_LEN;
+use notele_matte::palette::blend_pairs;
 use notele_matte::reference::Counts;
 use notele_matte::{KeyerPreset, MatteContext, MatteError, MatteStage, MatteStats};
 use std::time::Instant;
@@ -278,7 +279,7 @@ impl ColourKeyer {
         let rw = wgpu::BufferBindingType::Storage { read_only: false };
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keyer bake"),
-            entries: &[entry(0, uni), entry(1, ro), entry(2, rw)],
+            entries: &[entry(0, uni), entry(1, ro), entry(2, rw), entry(3, ro)],
         });
         let key_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keyer key"),
@@ -404,13 +405,30 @@ impl ColourKeyer {
                 contents: &f32_bytes(&data),
                 usage: wgpu::BufferUsages::STORAGE,
             });
+        // Blend pairs (D-026 l): include-entry index pairs, flat; a storage
+        // binding cannot be empty, so no pairs still uploads one zero pair.
+        let pair_list = blend_pairs(preset);
+        let mut pair_words: Vec<u32> = pair_list
+            .iter()
+            .flat_map(|(i, j)| [*i as u32, *j as u32])
+            .collect();
+        if pair_words.is_empty() {
+            pair_words = vec![0, 0];
+        }
+        let pairs = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("keyer blend pairs"),
+                contents: &u32_bytes(&pair_words),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
         self.queue.write_buffer(
             &self.bake_params,
             0,
             &u32_bytes(&[
                 preset.include.len() as u32,
                 preset.exclude.len() as u32,
-                0,
+                pair_list.len() as u32,
                 0,
             ]),
         );
@@ -429,6 +447,10 @@ impl ColourKeyer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.lut.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: pairs.as_entire_binding(),
                 },
             ],
         });

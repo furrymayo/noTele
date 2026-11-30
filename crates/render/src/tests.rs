@@ -358,7 +358,7 @@ mod keyer_tests {
     use notele_core::geometry::ImageSize;
     use notele_core::time::FrameId;
     use notele_matte::frame::{FrameView, PlanarFrame, V210Frame, pack_v210};
-    use notele_matte::lut::Lut;
+    use notele_matte::lut::{LUT_NODES, Lut, node_index};
     use notele_matte::reference::{key_frame, recount};
     use notele_matte::{KeyerPreset, MatteContext, MatteStage, PaletteEntry, YCbCr10};
     use std::path::Path;
@@ -377,6 +377,7 @@ mod keyer_tests {
         ];
         PaletteEntry {
             label: label.into(),
+            group: String::new(),
             centre: YCbCr10 {
                 y: c[0],
                 cb: c[1],
@@ -407,7 +408,25 @@ mod keyer_tests {
                 entry("jersey red", [300, 400, 800], [30.0, 24.0, 24.0]),
                 entry("skin", [600, 440, 620], [40.0, 16.0, 16.0]),
             ],
+            blend: Vec::new(),
         }
+    }
+
+    /// A small preset with two groups and one blend (D-026 l), for the bake
+    /// comparison; lavapipe bakes on the CPU, so it stays small.
+    fn blend_preset() -> KeyerPreset {
+        let mut p = synthetic_preset();
+        p.include.truncate(3);
+        p.include[0].group = "turf".into();
+        p.include[1].group = "turf".into();
+        p.include[2].group = "paint".into();
+        p.exclude.truncate(1);
+        p.blend = vec![
+            ("turf".into(), "paint".into()),
+            ("turf".into(), "turf".into()),
+        ];
+        p.revision = 9;
+        p
     }
 
     fn committed_preset() -> Option<KeyerPreset> {
@@ -494,21 +513,18 @@ mod keyer_tests {
             height: 64,
         };
         let mut k = ColourKeyer::new(&g, small).unwrap();
-        let mut presets = vec![("synthetic", synthetic_preset())];
-        match committed_preset() {
-            Some(p) => presets.push(("committed data/keyer/syn-p1.toml", p)),
-            None => eprintln!("committed preset not present; only the synthetic preset is baked"),
-        }
-        for (name, p) in &presets {
-            k.set_preset(p).unwrap();
+        // Small presets: every node against the CPU bake.
+        for (name, p) in [("synthetic", synthetic_preset()), ("blend", blend_preset())] {
+            k.set_preset(&p).unwrap();
             assert_eq!(k.baked_revision(), Some(p.revision));
             let gpu_lut = Lut::from_nodes(k.read_lut(&g).unwrap()).unwrap();
-            let cpu_lut = Lut::bake(p);
+            let cpu_lut = Lut::bake(&p);
             let d = gpu_lut.max_abs_diff(&cpu_lut);
             eprintln!(
-                "keyer bake [{name}]: {} include {} exclude: max |gpu - cpu| {d:.3e} over {} nodes, bake {:.1} ms (rough)",
+                "keyer bake [{name}]: {} include {} exclude {} blend pairs: max |gpu - cpu| {d:.3e} over {} nodes, bake {:.1} ms (rough)",
                 p.include.len(),
                 p.exclude.len(),
+                notele_matte::palette::blend_pairs(&p).len(),
                 cpu_lut.nodes.len(),
                 k.last_bake_ms().unwrap_or(0.0)
             );
@@ -516,6 +532,40 @@ mod keyer_tests {
             // Something non-trivial was baked.
             assert!(cpu_lut.nodes.contains(&1.0) && cpu_lut.nodes.contains(&0.0));
         }
+        // The committed preset (hundreds of blend pairs): every 97th node
+        // against the CPU score, so a debug or lavapipe run stays short.
+        let Some(p) = committed_preset() else {
+            eprintln!("committed preset not present; not baked");
+            return;
+        };
+        k.set_preset(&p).unwrap();
+        let gpu_lut = k.read_lut(&g).unwrap();
+        let pairs = notele_matte::palette::blend_pairs(&p);
+        let mut d = 0.0f32;
+        let mut n = 0u64;
+        for iy in 0..LUT_NODES {
+            for icb in 0..LUT_NODES {
+                for icr in 0..LUT_NODES {
+                    let i = node_index(iy, icb, icr);
+                    if !i.is_multiple_of(97) {
+                        continue;
+                    }
+                    let c = [iy as f64 * 8.0, icb as f64 * 8.0, icr as f64 * 8.0];
+                    let cpu = notele_matte::palette::key_score_with_pairs(c, &p, &pairs) as f32;
+                    d = d.max((gpu_lut[i] - cpu).abs());
+                    n += 1;
+                }
+            }
+        }
+        eprintln!(
+            "keyer bake [committed data/keyer/syn-p1.toml]: {} include {} exclude {} blend pairs: max |gpu - cpu| {d:.3e} over {n} sampled nodes (every 97th), bake {:.1} ms (rough, {})",
+            p.include.len(),
+            p.exclude.len(),
+            pairs.len(),
+            k.last_bake_ms().unwrap_or(0.0),
+            g.describe()
+        );
+        assert!(d.is_finite() && d <= BAKE_LIMIT, "committed: {d}");
     }
 
     #[test]

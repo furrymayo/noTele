@@ -3,7 +3,8 @@
 //! [`PaletteEntry`].
 //!
 //! Per axis (Y', Cb, Cr, colours by the chroma rule of [`crate::frame`]):
-//! centre = median, inner semi-axis = `max((p98 - p2) / 2, 4)` codes,
+//! centre = median, inner semi-axis = `max((p98 - p2) / 2, 8)` codes (8 =
+//! the LUT node spacing, [`MIN_INNER`]),
 //! outer = `inner + max(margin, 0.5 * inner)`, default margin
 //! [`DEFAULT_MARGIN`] = 24 codes. Deterministic: percentiles are taken from
 //! the sorted values (nearest rank).
@@ -13,8 +14,9 @@ use crate::{PaletteEntry, YCbCr10};
 
 /// Default taper margin, codes.
 pub const DEFAULT_MARGIN: f32 = 24.0;
-/// Smallest inner semi-axis, codes.
-pub const MIN_INNER: f32 = 4.0;
+/// Smallest inner semi-axis, codes: the LUT node spacing (D-026 g). A
+/// smaller ellipsoid could not be represented by the table.
+pub const MIN_INNER: f32 = crate::lut::LUT_STEP;
 
 /// Why a rectangle cannot be sampled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,17 +62,26 @@ fn percentile(sorted: &[f32], p: f64) -> f32 {
     sorted[rank.clamp(1, n) - 1]
 }
 
-/// Samples the rectangle `(x, y, w, h)` of `frame` into an entry with
-/// `label`. `margin` is in codes (negative values count as 0).
+/// A rectangle of pixels: `x, y` top-left, `w, h` size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Samples the rectangle `r` of `frame` into an entry with `label` and
+/// `group` (empty = none). `margin` is in codes (negative values count as
+/// 0).
 pub fn sample_rect(
     frame: &FrameView<'_>,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+    r: Rect,
     margin: f32,
     label: &str,
+    group: &str,
 ) -> Result<PaletteEntry, SampleError> {
+    let Rect { x, y, w, h } = r;
     if w == 0 || h == 0 {
         return Err(SampleError::Empty);
     }
@@ -118,6 +129,7 @@ pub fn sample_rect(
     }
     Ok(PaletteEntry {
         label: label.to_owned(),
+        group: group.to_owned(),
         centre: YCbCr10 {
             y: centre[0],
             cb: centre[1],
@@ -133,6 +145,10 @@ mod tests {
     use super::*;
     use crate::frame::PlanarFrame;
     use notele_core::conformance::SplitMix64;
+
+    fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
+        Rect { x, y, w, h }
+    }
 
     /// A frame of Gaussian noise around a colour with known spread.
     fn noisy(
@@ -174,8 +190,9 @@ mod tests {
             cb: &cb,
             cr: &cr,
         });
-        let e = sample_rect(&f, 10, 10, 150, 80, DEFAULT_MARGIN, "turf").unwrap();
+        let e = sample_rect(&f, rect(10, 10, 150, 80), DEFAULT_MARGIN, "turf", "turf").unwrap();
         assert_eq!(e.label, "turf");
+        assert_eq!(e.group, "turf");
         assert!((i32::from(e.centre.y) - 300).abs() <= 1, "{:?}", e.centre);
         assert!((i32::from(e.centre.cb) - 480).abs() <= 1);
         assert!((i32::from(e.centre.cr) - 520).abs() <= 1);
@@ -183,9 +200,11 @@ mod tests {
         // 2.05 sigma: 12.3 for Y'. The chroma mean of odd pixels halves the
         // variance there, so the chroma spread is a little under 2.05 sigma.
         assert!((e.inner[0] - 12.3).abs() < 2.0, "{:?}", e.inner);
-        assert!(e.inner[1] > 4.0 && e.inner[1] < 7.0, "{:?}", e.inner);
-        // cr sigma 2 gives about 4.1 codes: at the 4-code floor or near it.
-        assert!(e.inner[2] >= MIN_INNER && e.inner[2] < 5.5, "{:?}", e.inner);
+        // Cb (sigma 3, about 6 codes) and Cr (sigma 2, about 4 codes) both
+        // fall under the 8-code floor, the LUT node spacing.
+        assert_eq!(MIN_INNER, 8.0);
+        assert_eq!(e.inner[1], MIN_INNER, "{:?}", e.inner);
+        assert_eq!(e.inner[2], MIN_INNER, "{:?}", e.inner);
         for k in 0..3 {
             assert_eq!(
                 e.outer[k],
@@ -196,7 +215,7 @@ mod tests {
         // Deterministic.
         assert_eq!(
             e,
-            sample_rect(&f, 10, 10, 150, 80, DEFAULT_MARGIN, "turf").unwrap()
+            sample_rect(&f, rect(10, 10, 150, 80), DEFAULT_MARGIN, "turf", "turf").unwrap()
         );
         // A flat patch gives the minimum inner axis and `margin` as taper
         // when it is the larger term; a small margin gives 0.5 * inner.
@@ -208,21 +227,22 @@ mod tests {
             cb: &cb2,
             cr: &cr2,
         });
-        let e = sample_rect(&flat, 0, 0, 8, 8, 1.0, "flat").unwrap();
+        let e = sample_rect(&flat, rect(0, 0, 8, 8), 1.0, "flat", "").unwrap();
         assert_eq!(e.inner, [MIN_INNER; 3]);
-        assert_eq!(e.outer, [MIN_INNER + 2.0; 3]);
-        let e = sample_rect(&flat, 0, 0, 8, 8, -5.0, "flat").unwrap();
-        assert_eq!(e.outer, [MIN_INNER + 2.0; 3]);
+        assert_eq!(e.outer, [MIN_INNER + 0.5 * MIN_INNER; 3]);
+        assert_eq!(e.group, "");
+        let e = sample_rect(&flat, rect(0, 0, 8, 8), -5.0, "flat", "").unwrap();
+        assert_eq!(e.outer, [MIN_INNER + 0.5 * MIN_INNER; 3]);
         assert_eq!(
-            sample_rect(&flat, 0, 0, 0, 8, 1.0, "x"),
+            sample_rect(&flat, rect(0, 0, 0, 8), 1.0, "x", ""),
             Err(SampleError::Empty)
         );
         assert!(matches!(
-            sample_rect(&flat, 4, 0, 8, 8, 1.0, "x"),
+            sample_rect(&flat, rect(4, 0, 8, 8), 1.0, "x", ""),
             Err(SampleError::OutOfFrame { .. })
         ));
         assert!(matches!(
-            sample_rect(&flat, u32::MAX, 0, 1, 1, 1.0, "x"),
+            sample_rect(&flat, rect(u32::MAX, 0, 1, 1), 1.0, "x", ""),
             Err(SampleError::OutOfFrame { .. })
         ));
     }
