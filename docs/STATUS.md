@@ -501,33 +501,35 @@ Not proven here: playback through the backend at frame rate (M2 is offline; slic
 
 ### Measured (developer evidence, Mac worker host, 2026-11-30)
 
-- In-process, CI-gated (`cargo test -p notele-tools annotate::`, 24 tests): two rendered ncaa frames (flat and crown surfaces, seeds 11 and 12), simulated clicks 3 px off, every placed position written, read back and compared to the ground truth: 72 positions, max 0.296 px, RMS 0.054 px, p95 0.092 px (limit 0.5 px). Snap unit tests: line, crossing, T-junction and short-mark centre on rendered stripes within the analytic pixel-phase bound (0.086 px per line, plus 0.02 px noise; worst line seen 0.084 px). Review-round tests: a click between near-parallel stripes, a shade step beside a line (bias), smeared paint (line and mark), a centre click off the mark, a mark on uneven ground and a tiny mark each fail on the first review head 7f76fa5 (run against its code: placed 2.6 px onto the neighbour stripe, 0.263 px pulled by the shade step, a centre "moved 5.02 px" off the mark, and so on); a stripe of the wrong width for the trace needs the two-sample line hint, which 7f76fa5 does not have.
-- Release binary on every `SYN-P1` clip (`annotate simulate <clip>` at defaults: 8 frames, 3 px click error, seed 1, through FFmpeg decode of `clip.mov`), plus seeds 2 and 3 on every clip. No placed position is over 0.5 px on any clip and seed (largest 0.374 px):
+- In-process, CI-gated (`cargo test -p notele-tools annotate::`, 27 tests): two rendered ncaa frames (flat and crown surfaces, seeds 11 and 12), simulated clicks 3 px off, every placed position written, read back and compared to the ground truth: 70 positions, max 0.296 px, RMS 0.055 px, p95 0.092 px (limit 0.5 px). Snap unit tests: line, crossing, T-junction and short-mark centre on rendered stripes within the analytic pixel-phase bound (0.086 px per line, plus 0.02 px noise; worst line seen 0.084 px). Review-round tests, each run against the code of the head it reviews and failing there because that code placed the bad point:
+  - Round 1 (7f76fa5): a click between near-parallel stripes (placed 2.6 px onto the neighbour), a shade step beside a line (0.263 px), smeared paint (line and mark), a centre click off the mark ("moved 5.02 px"), a mark on uneven ground, a tiny mark. A stripe of the wrong width for the trace needs the two-sample line hint, which 7f76fa5 does not have.
+  - Round 2 (4dfc682): a hash touching a large bright blob (placed 26.1 px off, "moved 25.80 px", 1241 px above half contrast); a hintless line click where a 3.4 px stripe crosses a 1.4 px line at 10 or 14 degrees with edges touching (placed 2.05 px off, on the thicker stripe); a second line sample on a parallel stripe of the same width 20 px away (accepted; now refused for running 7.1 degrees off the chord to the first sample).
+- Release binary on every `SYN-P1` clip, every frame (`annotate simulate <clip> --frames 0-<n-1>`, n = lines in `truth.jsonl`, 3 px click error, through FFmpeg decode of `clip.mov`) at seeds 1 to 13, and at defaults (8 frames) at seeds 1, 5 and 9, and every frame at seed 2 with a 5 px click error. No placed position is over 0.5 px on any clip, seed or setting: largest 0.489 px (seed 7, a `sideline#1` crossing on `ncaa-mount-shift-crown-s404`), 0.472 px at seeds 1 to 3. Seeds 1 to 3 every frame and the defaults:
 
-| Set | Clip | Positions | Max | RMS | Refused | Max, seeds 2 / 3 | Result |
-|---|---|---|---|---|---|---|---|
-| SYN-STATIC | ncaa-static-flat-s101 | 242 | 0.136 px | 0.035 px | 36 % | 0.122 / 0.119 px | PASS |
-| SYN-STATIC | ncaa-static-crown-s102 | 280 | 0.273 px | 0.047 px | 22 % | 0.367 / 0.230 px | PASS |
-| SYN-STATIC | nfl-static-crown-s103 | 243 | 0.342 px | 0.091 px | 16 % | 0.342 / 0.342 px | PASS |
-| SYN-STATIC | nfhs-static-flat-s104 | 144 | 0.019 px | 0.009 px | 28 % | 0.019 / 0.019 px | PASS |
-| SYN-OCCL | ncaa-static-crown-s301 | 215 | 0.314 px | 0.072 px | 33 % | 0.303 / 0.306 px | PASS |
-| SYN-OCCL | nfl-pan-crown-s302 | 166 | 0.374 px | 0.084 px | 43 % | 0.353 / 0.353 px | PASS |
-| SYN-OCCL | nfhs-mixed-flat-s303 | 161 | 0.210 px | 0.042 px | 44 % | 0.204 / 0.205 px | PASS |
-| SYN-MOTION | ncaa-pan-crown-s201 | 266 | 0.282 px | 0.043 px | 31 % | 0.279 / 0.288 px | PASS |
-| SYN-MOTION | nfl-zoom-crown-s202 | 128 | 0.256 px | 0.096 px | 38 % | 0.254 / 0.254 px | PASS |
-| SYN-MOTION | nfhs-whip-flat-s203 | 97 | 0.060 px | 0.019 px | 59 % | 0.053 / 0.052 px | PASS |
-| SYN-MOTION | ncaa-mixed-crown-s204 | 191 | 0.130 px | 0.035 px | 51 % | 0.146 / 0.146 px | PASS |
-| SYN-MOTION | nfl-pan-flat-s205 | 25 | 0.289 px | 0.211 px | 89 % | 0.289 / 0.289 px | PASS |
-| SYN-GATEOFF | ncaa-crowd-crown-s401 | 0 | | | | | nothing to place (by design) |
-| SYN-GATEOFF | ncaa-tight-no-marking-crown-s402 | 0 | | | | | nothing to place (by design) |
-| SYN-GATEOFF | nfl-whip-crown-s403 | 159 | 0.184 px | 0.042 px | 45 % | 0.127 / 0.141 px | PASS |
-| SYN-GATEOFF | ncaa-mount-shift-crown-s404 | 301 | 0.336 px | 0.075 px | 15 % | 0.324 / 0.306 px | PASS |
-| SYN-GATEOFF | nfhs-extender-flat-s405 | 146 | 0.035 px | 0.012 px | 40 % | 0.036 / 0.034 px | PASS |
-| SYN-AMBIG | ncaa-tight-repeated-only-crown-s501 | 24 | 0.007 px | 0.005 px | 71 % | 0.008 / 0.008 px | PASS |
-| SYN-AMBIG | nfl-tight-repeated-only-crown-s502 | 24 | 0.009 px | 0.005 px | 4 % | 0.009 / 0.010 px | PASS |
-| SYN-AMBIG | nfhs-tight-repeated-only-flat-s503 | 24 | 0.007 px | 0.003 px | 28 % | 0.006 / 0.008 px | PASS |
+| Set / clip | Frames | Placed, seeds 1/2/3 | Max px, seeds 1/2/3 | Refused | Defaults max px, seeds 1/5/9 | Result |
+|---|---|---|---|---|---|---|
+| SYN-STATIC/ncaa-static-flat-s101 | 60 | 1785/1783/1770 | 0.134/0.147/0.242 | 37 % | 0.136/0.136/0.122 | PASS |
+| SYN-STATIC/ncaa-static-crown-s102 | 60 | 2086/2084/2089 | 0.382/0.472/0.381 | 23 % | 0.273/0.221/0.226 | PASS |
+| SYN-STATIC/nfl-static-crown-s103 | 60 | 1795/1794/1795 | 0.347/0.347/0.348 | 17 % | 0.342/0.342/0.342 | PASS |
+| SYN-STATIC/nfhs-static-flat-s104 | 60 | 1080/1080/1080 | 0.020/0.021/0.020 | 28 % | 0.019/0.019/0.019 | PASS |
+| SYN-OCCL/ncaa-static-crown-s301 | 90 | 2266/2281/2288 | 0.325/0.329/0.329 | 36 % | 0.314/0.301/0.303 | PASS |
+| SYN-OCCL/nfl-pan-crown-s302 | 90 | 1797/1798/1793 | 0.374/0.363/0.376 | 45 % | 0.374/0.353/0.374 | PASS |
+| SYN-OCCL/nfhs-mixed-flat-s303 | 90 | 1664/1661/1642 | 0.177/0.204/0.205 | 48-49 % | 0.143/0.196/0.210 | PASS |
+| SYN-MOTION/ncaa-pan-crown-s201 | 90 | 2943/2923/2938 | 0.360/0.371/0.361 | 32 % | 0.282/0.279/0.284 | PASS |
+| SYN-MOTION/nfl-zoom-crown-s202 | 90 | 1322/1325/1321 | 0.256/0.254/0.254 | 43 % | 0.256/0.256/0.254 | PASS |
+| SYN-MOTION/nfhs-whip-flat-s203 | 90 | 966/967/965 | 0.118/0.115/0.114 | 64 % | 0.060/0.060/0.054 | PASS |
+| SYN-MOTION/ncaa-mixed-crown-s204 | 90 | 2091/2105/2090 | 0.261/0.163/0.247 | 51-52 % | 0.130/0.231/0.146 | PASS |
+| SYN-MOTION/nfl-pan-flat-s205 | 90 | 74/73/75 | 0.289/0.289/0.289 | 97 % | 0.289/0.289/0.289 | PASS |
+| SYN-GATEOFF/ncaa-crowd-crown-s401 | 60 | 0 | | | | nothing to place (by design) |
+| SYN-GATEOFF/ncaa-tight-no-marking-crown-s402 | 60 | 0 | | | | nothing to place (by design) |
+| SYN-GATEOFF/nfl-whip-crown-s403 | 90 | 1496/1499/1501 | 0.246/0.244/0.215 | 54 % | 0.184/0.184/0.164 | PASS |
+| SYN-GATEOFF/ncaa-mount-shift-crown-s404 | 90 | 3295/3275/3284 | 0.376/0.336/0.390 | 17 % | 0.336/0.306/0.306 | PASS |
+| SYN-GATEOFF/nfhs-extender-flat-s405 | 90 | 1642/1641/1643 | 0.038/0.038/0.038 | 39 % | 0.035/0.036/0.035 | PASS |
+| SYN-AMBIG/ncaa-tight-repeated-only-crown-s501 | 60 | 180/180/180 | 0.008/0.009/0.008 | 70 % | 0.007/0.008/0.008 | PASS |
+| SYN-AMBIG/nfl-tight-repeated-only-crown-s502 | 60 | 180/177/178 | 0.010/0.011/0.010 | 0-2 % | 0.009/0.008/0.009 | PASS |
+| SYN-AMBIG/nfhs-tight-repeated-only-flat-s503 | 60 | 180/180/180 | 0.011/0.010/0.011 | 25 % | 0.007/0.010/0.008 | PASS |
 
-"Refused" is the share of simulated clicks whose snap was refused (nothing placed). `simulate` passes on accuracy (0.5 px on every placed position) plus at least 10 placed positions. The commonest refusals over the 20 clips (seed 1): no whole mark or no stripe pair under the click (the simulated click lands on a mark cut by the window or an occluder), smeared stripes and soft-edged marks (motion blur; whip and pan frames), marks touching other paint or on uneven ground, and junctions.
+"Refused" is the share of simulated clicks with nothing placed, every frame at seeds 1 to 3: the snap refused, or the line's other samples were refused and its lone sample was dropped (a line needs two samples that agree, D-027). Over the whole set it is 42 % (40 % before round 3). `simulate` passes on accuracy (0.5 px on every placed position) plus at least 10 placed positions. The commonest refusals: no whole mark or no stripe pair under the click (the simulated click lands on a mark cut by the window or an occluder), marks on uneven ground or touching other paint, smeared stripes and soft-edged marks (motion blur; whip and pan frames), and junctions. Round 3 added, every frame at seeds 1 to 3: 785 lone samples dropped, about 1150 clicks where the paint at the click is not one clean stripe, 119 with other paint within reach, 105 with another stripe within reach, 27 marks that are not one bar, and 19 more width mismatches.
 
 What the first review round (PR #15 at 7f76fa5) found and what changed:
 
@@ -536,10 +538,18 @@ What the first review round (PR #15 at 7f76fa5) found and what changed:
 - `nfl-static-crown-s103` `hash_near#10.0` (0.52 px) was not perspective bias: the hash sits on the 10-yard line's paint, and it is now refused (mark touching other paint or uneven ground). Perspective bias of a short mark's centroid stays under about 0.1 px on SYN-P1.
 - `ncaa-mount-shift-crown-s404` crossings near T-junctions reached 0.52 px on some seeds: the cross-sections next to the crossing see the other stripe's paint. A crossing now refits each line without those cross-sections (0.336 px max after).
 
+What the second review round (PR #15 at 4dfc682, every frame at seeds 1 to 3 and defaults at seed 9: 48 placed positions over 0.5 px) found and what changed:
+
+- `nfhs-mixed-flat-s303` `hash_far#5`, frames 53 to 58, 10.7 to 21.7 px off: the hash's paint had joined other paint, and the centroid of the whole (up to 174 px long) passed every gate. A centre may now be at most 4 px from the click, whatever the mark's size, and the mark must be one straight bar: its pixels above half contrast must fill at least 75 % of the bar its second moments describe.
+- First (hintless) line samples, 1 to 4 px off: `ncaa-mixed-crown-s204` `yard_line#17` (a 3.4 px outline converging with the 1.3 px yard line at the click), `ncaa-pan-crown-s201` seed 9 `yard_line#3` (merged with a painted box side; at the click the paint is 14 px wide), `nfhs-whip-flat-s203` frames 43 to 75. A line click is now refused when the paint at the click is not one clean stripe of the fitted width centred on the line, when another stripe at any angle is within its reach of the click, or when other paint above half contrast lies within reach of the click off the stripe. These do not catch the s203 cases: there the click lands on a crisp stripe of the line's width whose centre is 1 to 4 px from where the truth puts the line, during the whip (not explained; the generator has no rolling shutter), and where other paint overlaps the line under a click no single click can tell them apart either. So a line now needs two samples that agree: the second click is hinted by the first and checked against it for width and for direction (within 4 degrees of the chord), and a lone sample is not saved. On s203 the second sample runs off the first's direction and the lone first is dropped. The page hints from the first sample on (it hinted only from the second), and saves a line once it has two samples.
+
 - UI (developer evidence, first review round): the page served for `ncaa-static-flat-s101` in a browser; a crossing and three line samples placed with the page's own click path, saved, `annotate check --clip` against the ground truth: 4 positions, max 0.087 px; reloading the page resumed the saved file. A refused snap shows its reason and "Nothing placed." on the page.
 
 ### What M2-02 does not prove
 
 - No real footage has been annotated yet (`testdata/real/` has no clips; M2-01 records them). Accuracy on real paint (worn lines, compression, other line colours) is unmeasured, and every snap threshold (edge rise, width tolerance, ground evenness, ambiguity ratios) is tuned on SYN-P1 only; retune them on real paint.
-- No placed position over 0.5 px is shown on synthetic paint only, over three seeds of simulated clicks. On real frames the annotator still checks the "moved" figure the page shows.
-- Coverage: the refusals cost coverage, from 4 % to 89 % of simulated clicks per clip (most on blurred and cluttered frames). A human can zoom, click elsewhere, pick a sharper frame (`--frames`) or place by hand; hand-placed points carry `snapped: false`.
+- No placed position over 0.5 px is shown on synthetic paint only, over 13 seeds of simulated clicks on every frame. On real frames the annotator still checks the "moved" figure the page shows. Two samples of a line that agree can still both be wrong if both clicks land on the same wrong stripe.
+- The largest error left is 0.489 px (a crossing on `ncaa-mount-shift-crown-s404`, seed 7), close to the limit; crossings there run 0.3 to 0.49 px over many seeds, not attributed.
+- `nfhs-whip-flat-s203`: why the crisp stripe under a first click sits 1 to 4 px from the true line during the whip is not explained; the two-sample rule keeps it out of the file.
+- Coverage: the refusals cost coverage, from 0 % to 97 % of simulated clicks per clip (most on blurred and cluttered frames; 42 % over the set). A human can zoom, click elsewhere, pick a sharper frame (`--frames`) or place by hand; hand-placed points carry `snapped: false`.
+- The round-3 page change (hint from the first sample, one-sample lines held back on save) was not clicked in a browser: the page script passes `node --check`, and the server side was driven over HTTP (a first-sample-hinted second snap placed; a one-sample line refused on save with the two-sample message; the two-sample save checked at 0.028 px).
