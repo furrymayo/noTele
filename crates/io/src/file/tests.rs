@@ -1,0 +1,585 @@
+//! Tests of the file backend (card M2-06; docs/ACCEPTANCE.md T-FILEIO).
+//!
+//! The GStreamer tests need the plugins of `scripts/bootstrap.sh` (they run
+//! only with `--features file`). The D-012 end-of-stream regression test
+//! also needs the FFmpeg CLI: without it the test prints NOT RUN, and with
+//! `NOTELE_REQUIRE_FFMPEG=1` (set by `scripts/ci-local.sh --require-ffmpeg`,
+//! as on CI) a missing FFmpeg fails it.
+
+use super::*;
+use crate::{FrameBuf, FrameBufMut, IoError, SignalStatus, VideoInput, VideoOutput};
+use notele_core::video::{AncPacket, PixelLayout};
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+const T: Duration = Duration::from_secs(60);
+
+/// A scratch directory under the target dir, unique per test.
+fn scratch(name: &str) -> PathBuf {
+    let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let d = base.join(format!("notele-io-file-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn write_frames(path: &std::path::Path, codec: FileCodec, n: u64) -> FileOutputSummary {
+    let mut out = FileOutput::create(path, codec).unwrap();
+    assert_eq!(out.format(), FORMAT);
+    assert!(!out.timing().real_time);
+    let mut buf = vec![0u8; FRAME_BYTES];
+    for i in 0..n {
+        let tick = out.wait_tick(T).unwrap();
+        assert_eq!(tick.index, i);
+        fill_test_frame(i, &mut buf);
+        let r = out
+            .present(
+                FrameBuf {
+                    layout: PixelLayout::Planar16,
+                    video: &buf,
+                    audio: &[],
+                    anc: &[],
+                },
+                T,
+            )
+            .unwrap();
+        assert_eq!(r.tick.index, i);
+        assert_eq!(r.tick.at.0, frame_pts_ns(i, FORMAT.rate));
+    }
+    out.finish(T).unwrap()
+}
+
+/// Reads every frame; returns them (or calls `each` and keeps none).
+fn read_all(input: &mut FileInput, mut each: impl FnMut(u64, &[u8])) -> Result<u64, IoError> {
+    let mut buf = vec![0u8; FRAME_BYTES];
+    let mut audio = Vec::new();
+    let mut anc: Vec<AncPacket> = Vec::new();
+    loop {
+        let r = input.capture(
+            FrameBufMut {
+                layout: PixelLayout::Planar16,
+                video: &mut buf,
+                audio: &mut audio,
+                anc: &mut anc,
+            },
+            T,
+        );
+        match r {
+            Ok(info) => {
+                assert_eq!(info.signal, SignalStatus::Valid);
+                assert_eq!(info.audio_samples, 0);
+                each(info.device_sequence, &buf);
+            }
+            Err(IoError::EndOfStream) => return Ok(input.frames_delivered()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// --- Pure helpers ---------------------------------------------------------
+
+#[test]
+fn timestamps_are_exact_and_invert() {
+    let r = FORMAT.rate;
+    assert_eq!(frame_pts_ns(0, r), 0);
+    assert_eq!(frame_pts_ns(1, r), 16_683_333);
+    assert_eq!(frame_pts_ns(3, r), 50_050_000);
+    assert_eq!(frame_pts_ns(60_000, r), 1_001_000_000_000);
+    for n in (0..200_000u64).step_by(7) {
+        assert_eq!(frame_index_at(frame_pts_ns(n, r), r), n);
+        // Half a frame either way still names the same frame.
+        let p = frame_pts_ns(n, r);
+        assert_eq!(frame_index_at(p + 8_000_000, r), n);
+        if n > 0 {
+            assert_eq!(frame_index_at(p - 8_000_000, r), n);
+        }
+    }
+    // A 600-frame QuickTime duration (600 x 1001 / 60000 s) is 600 frames.
+    assert_eq!(frame_index_at(10_010_000_000, r), 600);
+}
+
+#[test]
+fn frame_size_is_the_planar16_size() {
+    assert_eq!(FRAME_BYTES, 1920 * 1080 * 2 * 2);
+}
+
+#[test]
+fn test_frames_are_legal_and_distinct() {
+    let mut a = vec![0u8; FRAME_BYTES];
+    let mut b = vec![0u8; FRAME_BYTES];
+    fill_test_frame(0, &mut a);
+    fill_test_frame(1, &mut b);
+    assert_ne!(a, b);
+    let y_bytes = 1920 * 1080 * 2;
+    for (k, s) in a.as_chunks::<2>().0.iter().enumerate() {
+        let v = u16::from_le_bytes([s[0], s[1]]);
+        let hi = if k * 2 < y_bytes { 940 } else { 960 };
+        assert!((64..=hi).contains(&v), "sample {k} = {v}");
+    }
+}
+
+fn house() -> StreamFormat {
+    StreamFormat {
+        pixel_format: "I422_10LE".into(),
+        width: 1920,
+        height: 1080,
+        fps_num: 60000,
+        fps_den: 1001,
+        progressive: true,
+        bit_depth: 10,
+        is_yuv: true,
+        chroma_sub: (1, 0),
+        colorimetry: "bt709".into(),
+        limited_range: true,
+        bt709_matrix: true,
+        bt709_transfer: true,
+        bt709_primaries: true,
+    }
+}
+
+#[test]
+fn house_format_passes_and_every_difference_is_named() {
+    assert!(house().problems().is_empty());
+    assert!(house().refusal("x").is_none());
+
+    let mut f = house();
+    f.width = 1280;
+    f.height = 720;
+    f.fps_num = 50;
+    f.fps_den = 1;
+    match f.refusal("x") {
+        Some(IoError::UnsupportedFormat(v)) => {
+            assert_eq!((v.raster.width, v.raster.height), (1280, 720));
+            assert_eq!((v.rate.num, v.rate.den), (50, 1));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(f.problems().len(), 2);
+
+    // 120000/2002 is the same rate.
+    let mut f = house();
+    f.fps_num = 120_000;
+    f.fps_den = 2002;
+    assert!(f.problems().is_empty());
+
+    let mut f = house();
+    f.bit_depth = 8;
+    f.pixel_format = "UYVY".into();
+    assert!(matches!(f.refusal("x"), Some(IoError::UnsupportedFormat(v)) if v.bit_depth == 8));
+
+    for (what, f) in [
+        ("interlaced", {
+            let mut f = house();
+            f.progressive = false;
+            f
+        }),
+        ("4:2:2", {
+            let mut f = house();
+            f.chroma_sub = (1, 1);
+            f
+        }),
+        ("full range", {
+            let mut f = house();
+            f.limited_range = false;
+            f
+        }),
+        ("BT.709", {
+            let mut f = house();
+            f.bt709_primaries = false;
+            f
+        }),
+    ] {
+        match f.refusal("clip.mov") {
+            Some(IoError::Device(m)) => {
+                assert!(m.contains(what), "{what}: {m}");
+                assert!(m.contains("clip.mov"), "{m}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+}
+
+// --- GStreamer ------------------------------------------------------------
+
+#[test]
+fn required_elements_are_installed() {
+    let missing = missing_elements().unwrap();
+    assert!(
+        missing.is_empty(),
+        "missing GStreamer elements {missing:?} ({}): see scripts/bootstrap.sh tier 2",
+        gstreamer_version().unwrap()
+    );
+}
+
+/// v210 is lossless: what goes in comes out, frame for frame, and the
+/// stream ends after exactly the frames written.
+#[test]
+fn v210_round_trip_is_bit_exact() {
+    let d = scratch("v210");
+    let path = d.join("rt.mov");
+    let s = write_frames(&path, FileCodec::V210, 7);
+    assert_eq!(
+        (s.frames_presented, s.frames_muxed, s.frames_in_file),
+        (7, 7, 7)
+    );
+    // The colour atom states BT.709 and limited range (nclx, flag 0).
+    let bytes = std::fs::read(&path).unwrap();
+    let colr = bytes.windows(4).rposition(|w| w == b"colr").unwrap();
+    assert_eq!(
+        &bytes[colr - 4..colr + 15],
+        b"\0\0\0\x13colrnclx\0\x01\0\x01\0\x01\0"
+    );
+    let mut input = FileInput::open(&path).unwrap();
+    assert_eq!(input.format(), FORMAT);
+    assert_eq!(input.audio_format(), None);
+    let info = input.info().clone();
+    assert_eq!(info.decoded.pixel_format, "v210", "{info:?}");
+    assert_eq!(info.decoder, "none (raw video)", "{info:?}");
+    assert_eq!(info.expected_frames, Some(7));
+    assert!(info.decoded.problems().is_empty());
+    let mut want = vec![0u8; FRAME_BYTES];
+    let n = read_all(&mut input, |i, got| {
+        fill_test_frame(i, &mut want);
+        assert!(got == want.as_slice(), "frame {i} differs");
+    })
+    .unwrap();
+    assert_eq!(n, 7);
+    // After the end, the input stays at the end.
+    let mut buf = vec![0u8; FRAME_BYTES];
+    let r = input.capture(
+        FrameBufMut {
+            layout: PixelLayout::Planar16,
+            video: &mut buf,
+            audio: &mut Vec::new(),
+            anc: &mut Vec::new(),
+        },
+        T,
+    );
+    assert_eq!(r, Err(IoError::EndOfStream));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The end-of-stream count on a GStreamer-written ProRes file (both ends
+/// GStreamer, as in the spike's run E, D-012), and the decode is
+/// deterministic.
+#[test]
+fn prores_round_trip_delivers_every_frame() {
+    let d = scratch("prores");
+    let path = d.join("rt.mov");
+    let s = write_frames(&path, FileCodec::ProresHq, 31);
+    assert_eq!(
+        (s.frames_presented, s.frames_muxed, s.frames_in_file),
+        (31, 31, 31)
+    );
+    let mut first: Vec<Vec<u8>> = Vec::new();
+    let mut input = FileInput::open(&path).unwrap();
+    assert!(
+        input.info().decoder.starts_with("avdec_"),
+        "{:?}",
+        input.info()
+    );
+    let mut want = vec![0u8; FRAME_BYTES];
+    let n = read_all(&mut input, |i, got| {
+        // Lossy, but close: mean absolute error per sample, in codes.
+        fill_test_frame(i, &mut want);
+        let (mut sum, mut cnt) = (0u64, 0u64);
+        for (a, b) in got
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(want.as_chunks::<2>().0.iter())
+            .step_by(97)
+        {
+            let (a, b) = (
+                i32::from(u16::from_le_bytes([a[0], a[1]])),
+                i32::from(u16::from_le_bytes([b[0], b[1]])),
+            );
+            sum += u64::from((a - b).unsigned_abs());
+            cnt += 1;
+        }
+        assert!(sum / cnt < 40, "frame {i}: mean error {}", sum / cnt);
+        first.push(got.to_vec());
+    })
+    .unwrap();
+    assert_eq!(n, 31);
+    let mut again = FileInput::open(&path).unwrap();
+    read_all(&mut again, |i, got| {
+        assert!(got == first[i as usize].as_slice(), "decode {i} differs");
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Files that are not the house format are refused at open, never
+/// converted.
+#[test]
+fn wrong_formats_are_refused() {
+    let d = scratch("wrong");
+    let make = |name: &str, caps: &str, enc: &str| {
+        let p = d.join(name);
+        let desc = format!(
+            "videotestsrc num-buffers=3 ! {caps} ! {enc} qtmux ! filesink location=\"{}\"",
+            p.display()
+        );
+        let pipe = gst::parse::launch(&desc)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        pipe.set_state(gst::State::Playing).unwrap();
+        let bus = pipe.bus().unwrap();
+        let m = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .unwrap();
+        assert!(matches!(m.view(), gst::MessageView::Eos(..)), "{m:?}");
+        pipe.set_state(gst::State::Null).unwrap();
+        p
+    };
+    init().unwrap();
+    let hd = "width=1920,height=1080,interlace-mode=progressive,colorimetry=bt709";
+    // 720p, house rate and depth: describable.
+    let p = make(
+        "720p.mov",
+        "video/x-raw,format=I422_10LE,width=1280,height=720,framerate=60000/1001,colorimetry=bt709",
+        "avenc_prores_ks !",
+    );
+    match FileInput::open(&p) {
+        Err(IoError::UnsupportedFormat(f)) => {
+            assert_eq!((f.raster.width, f.raster.height), (1280, 720));
+        }
+        other => panic!("720p: {:?}", other.err()),
+    }
+    // 50 Hz.
+    let p = make(
+        "50p.mov",
+        &format!("video/x-raw,format=I422_10LE,{hd},framerate=50/1"),
+        "avenc_prores_ks !",
+    );
+    match FileInput::open(&p) {
+        Err(IoError::UnsupportedFormat(f)) => assert_eq!((f.rate.num, f.rate.den), (50, 1)),
+        other => panic!("50p: {:?}", other.err()),
+    }
+    // 8-bit 4:2:2 (raw 2vuy): not widened.
+    let p = make(
+        "8bit.mov",
+        &format!("video/x-raw,format=UYVY,{hd},framerate=60000/1001"),
+        "",
+    );
+    match FileInput::open(&p) {
+        Err(IoError::UnsupportedFormat(f)) => assert_eq!(f.bit_depth, 8),
+        other => panic!("8-bit: {:?}", other.err()),
+    }
+    // Not a video file.
+    let junk = d.join("junk.mov");
+    std::fs::write(&junk, b"not a movie").unwrap();
+    assert!(matches!(FileInput::open(&junk), Err(IoError::Device(_))));
+    assert!(matches!(
+        FileInput::open(&d.join("missing.mov")),
+        Err(IoError::Device(m)) if m.contains("no such file")
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn wrong_buffers_and_side_data_are_refused() {
+    let d = scratch("refuse");
+    let path = d.join("x.mov");
+    let mut out = FileOutput::create(&path, FileCodec::V210).unwrap();
+    let buf = vec![0u8; FRAME_BYTES];
+    let anc = [AncPacket {
+        did: 0x60,
+        sdid: 0x60,
+        line: 9,
+        luma_stream: true,
+        user_data: vec![1, 2, 3],
+    }];
+    for (what, frame) in [
+        (
+            "V210",
+            FrameBuf {
+                layout: PixelLayout::V210,
+                video: &buf,
+                audio: &[],
+                anc: &[],
+            },
+        ),
+        (
+            "bytes",
+            FrameBuf {
+                layout: PixelLayout::Planar16,
+                video: &buf[1..],
+                audio: &[],
+                anc: &[],
+            },
+        ),
+        (
+            "audio",
+            FrameBuf {
+                layout: PixelLayout::Planar16,
+                video: &buf,
+                audio: &[0; 2],
+                anc: &[],
+            },
+        ),
+        (
+            "ancillary",
+            FrameBuf {
+                layout: PixelLayout::Planar16,
+                video: &buf,
+                audio: &[],
+                anc: &anc,
+            },
+        ),
+    ] {
+        match out.present(frame, T) {
+            Err(IoError::Device(m)) => assert!(m.contains(what), "{what}: {m}"),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    assert_eq!(out.frames_presented(), 0);
+    drop(out);
+
+    let path = d.join("one.mov");
+    write_frames(&path, FileCodec::V210, 1);
+    let mut input = FileInput::open(&path).unwrap();
+    let mut small = vec![0u8; FRAME_BYTES - 1];
+    let mut big = vec![0u8; FRAME_BYTES];
+    for (layout, video) in [
+        (PixelLayout::V210, &mut big),
+        (PixelLayout::Planar16, &mut small),
+    ] {
+        let r = input.capture(
+            FrameBufMut {
+                layout,
+                video,
+                audio: &mut Vec::new(),
+                anc: &mut Vec::new(),
+            },
+            T,
+        );
+        assert!(matches!(r, Err(IoError::Device(_))), "{r:?}");
+    }
+    assert_eq!(input.frames_delivered(), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// --- D-012 end-of-stream regression (FFmpeg-written ProRes) ---------------
+
+fn ffmpeg_required() -> bool {
+    std::env::var("NOTELE_REQUIRE_FFMPEG").as_deref() == Ok("1")
+}
+
+fn ffmpeg_present() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The D-012 setup: a ProRes 422 HQ file written by the FFmpeg CLI
+/// (`prores_ks`, BT.709 tags as the spike's `gen` wrote them), decoded by
+/// GStreamer. Every frame must arrive, and each must equal FFmpeg's own
+/// decode of the same file (the reference path), compared in lockstep.
+#[test]
+fn d012_eos_regression_ffmpeg_prores() {
+    if !ffmpeg_present() {
+        assert!(
+            !ffmpeg_required(),
+            "NOTELE_REQUIRE_FFMPEG=1 but ffmpeg is not on PATH (scripts/bootstrap.sh)"
+        );
+        eprintln!("NOT RUN: D-012 regression: ffmpeg not on PATH (bootstrap tier 2)");
+        return;
+    }
+    const N: u64 = 120;
+    let d = scratch("d012");
+    let path = d.join("ffmpeg-prores.mov");
+    let st = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1920x1080:rate=60000/1001")
+        .args(["-frames:v", &N.to_string(), "-pix_fmt", "yuv422p10le"])
+        .args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
+        .args([
+            "-bsf:v",
+            "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+        ])
+        .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
+        .args(["-colorspace", "bt709", "-color_range", "tv"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "ffmpeg encode failed");
+
+    let mut reference = FfmpegFrames::spawn(&path);
+    let mut input = FileInput::open(&path).unwrap();
+    assert_eq!(input.info().expected_frames, Some(N), "{:?}", input.info());
+    let mut want = vec![0u8; FRAME_BYTES];
+    let got = read_all(&mut input, |i, frame| {
+        assert!(reference.next(&mut want), "FFmpeg ended before frame {i}");
+        assert!(
+            frame == want.as_slice(),
+            "frame {i} differs from FFmpeg's decode"
+        );
+    });
+    assert!(
+        !reference.next(&mut want),
+        "FFmpeg decoded more frames than GStreamer"
+    );
+    reference.finish();
+    assert_eq!(
+        got,
+        Ok(N),
+        "GStreamer delivered {got:?} of {N} frames (D-012)"
+    );
+    eprintln!(
+        "D-012 regression: {} delivered {N} of {N} frames, decoder {}, all equal to FFmpeg's decode",
+        gstreamer_version().unwrap(),
+        input.info().decoder
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// FFmpeg's decode of a file as raw `yuv422p10le` frames over a pipe.
+struct FfmpegFrames {
+    child: Child,
+}
+
+impl FfmpegFrames {
+    fn spawn(path: &std::path::Path) -> FfmpegFrames {
+        let child = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(path)
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        FfmpegFrames { child }
+    }
+
+    /// Reads one whole frame; false at the end.
+    fn next(&mut self, buf: &mut [u8]) -> bool {
+        let out = self.child.stdout.as_mut().unwrap();
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = out.read(&mut buf[filled..]).unwrap();
+            if n == 0 {
+                assert_eq!(filled, 0, "FFmpeg ended mid-frame");
+                return false;
+            }
+            filled += n;
+        }
+        true
+    }
+
+    fn finish(mut self) {
+        assert!(self.child.wait().unwrap().success());
+    }
+}

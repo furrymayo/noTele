@@ -3,7 +3,14 @@
 # test-report check (docs/SPEC.md §16, docs/ACCEPTANCE.md §1; card M1-01). The
 # steps live in scripts/ci-local.sh so the identical gate runs on any Linux host
 # without Actions. System packages come from scripts/bootstrap.sh (the --ci
-# set: tier 1 plus the FFmpeg CLI, D-025), the one dependency list.
+# set: tier 1 plus the FFmpeg CLI and the file backend's GStreamer, D-025,
+# D-026), the one dependency list.
+#
+# Job gst124 (card M2-06, D-026) runs the file backend's tests and T-FILEIO on
+# ubuntu-24.04, whose GStreamer is the 1.24 series that lost the last frame
+# at end of stream in the Phase 0 spike (D-012). It answers whether that loss
+# reproduces and keeps the regression test running on the oldest GStreamer
+# the bindings accept (feature v1_24).
 #
 # The Phase 0 stack spike's job was removed with spike/ by card M1-01 once
 # docs/SPEC.md existed; its code is at tag p0, its evidence in docs/DECISIONS.md
@@ -33,7 +40,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: System packages (bootstrap --ci set, tier 1 + FFmpeg CLI, D-025)
+      - name: System packages (bootstrap --ci set, tier 1 + FFmpeg CLI + GStreamer, D-025, D-026)
         run: |
           set -o pipefail
           bash scripts/bootstrap.sh --print ubuntu --ci | grep -v '^#' > "$RUNNER_TEMP/install.sh"
@@ -49,4 +56,40 @@ jobs:
       - name: Gate (scripts/ci-local.sh)
         env:
           NOTELE_REPORTS: ${{ runner.temp }}/notele-reports
-        run: bash scripts/ci-local.sh --require-swrast --require-ffmpeg
+        run: bash scripts/ci-local.sh --require-swrast --require-ffmpeg --require-gstreamer
+
+  gst124:
+    name: file backend + T-FILEIO on GStreamer 1.24 (ubuntu-24.04, D-012)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: System packages (bootstrap --ci set)
+        run: |
+          set -o pipefail
+          bash scripts/bootstrap.sh --print ubuntu --ci | grep -v '^#' > "$RUNNER_TEMP/install.sh"
+          cat "$RUNNER_TEMP/install.sh"
+          bash "$RUNNER_TEMP/install.sh"
+          lsb_release -ds
+          gst-inspect-1.0 --version
+          dpkg-query -W -f '${Package} ${Version}\n' libgstreamer1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav ffmpeg
+
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustc --version
+
+      - name: File backend tests (notele-io --features file)
+        env:
+          NOTELE_REQUIRE_FFMPEG: "1"
+        run: cargo test -p notele-io --features file --locked -- --nocapture
+
+      - name: T-FILEIO (eval fileio)
+        env:
+          NOTELE_REPORTS: ${{ runner.temp }}/notele-reports
+        run: |
+          cargo run -q -p notele-tools --release --features fileio --locked -- eval fileio
+          cat "$NOTELE_REPORTS"/T-FILEIO/*.json
