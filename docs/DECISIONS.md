@@ -233,7 +233,7 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 - What it does not do: T-FILEIO is not a registered report (`report verify` does not list it). The generator-output checks are part of `synth`'s own pass/fail and of the end-to-end test, so a failing value fails the gate; T-FILEIO proper, on engine output, is built by M2-06, which registers it (ACCEPTANCE §9).
 - Cost: about 10 to 20 s per CI run, almost all of it the end-to-end test (12 to 18 s); apt time and T-FILEIO on the reduced set are within runner noise. Whole job 3 min 35 s before, 3 min 40 s after on a comparable runner; a slow runner took 5 min 38 s. The 30-minute job timeout is not at risk. Measured values in docs/STATUS.md.
 
-## D-026: Colour keyer: scoring, LUT, chroma rule, median, stats, footprint, preset file and store, T-MATTE definition (card M2-04)
+## D-027: Colour keyer: scoring, LUT, chroma rule, median, stats, footprint, preset file and store, T-MATTE definition (card M2-04)
 
 - Date: 2026-11-30
 - Decider: franky (lead), implemented by card M2-04 (`notele-matte`, `notele-render::keyer`, `notele-tools matte` / `eval matte` / `contact-sheet matte`)

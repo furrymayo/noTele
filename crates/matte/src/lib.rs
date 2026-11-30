@@ -1,7 +1,7 @@
 //! `notele-matte`: the occlusion matte stage (SPEC §10).
 //!
 //! Card P0-D fixed the [`MatteStage`] trait and the keyer's palette data.
-//! Card M2-04 (docs/DECISIONS.md D-026) implemented the colour keyer's
+//! Card M2-04 (docs/DECISIONS.md D-027) implemented the colour keyer's
 //! CPU side here:
 //!
 //! - [`palette`]: the score of a colour against one [`PaletteEntry`], the
@@ -56,7 +56,7 @@ pub struct MatteContext<'a> {
 /// cannot see.
 ///
 /// Both fractions are over the pixels of the graphics footprint the caller
-/// passed with the frame (SPEC §10.2, D-026): `paintable` counts pixels
+/// passed with the frame (SPEC §10.2, D-027): `paintable` counts pixels
 /// whose filtered key is at least 0.9, `uncertain` those strictly between
 /// 0.1 and 0.9, each divided by the footprint pixel count. Without a
 /// footprint the whole frame counts. An empty footprint gives zeros.
@@ -122,7 +122,7 @@ pub struct PaletteEntry {
     /// Operator's name for the entry ("turf lit", "paint"); free text.
     pub label: String,
     /// Colour group the entry belongs to (`[a-z0-9-]+`, or empty = in no
-    /// group), named by [`KeyerPreset::blend`] (D-026 l).
+    /// group), named by [`KeyerPreset::blend`] (D-027 l).
     pub group: String,
     pub centre: YCbCr10,
     /// Semi-axes `(y, cb, cr)` of the full-strength ellipsoid, code values.
@@ -152,7 +152,7 @@ pub struct KeyerPreset {
     pub exclude: Vec<PaletteEntry>,
     /// Pairs of include groups whose colours touch on the field, so their
     /// mixtures (anti-aliased edges, thin lines, 4:2:2 chroma smear) are
-    /// paintable too ([`palette::blend_score`], D-026 l). A pair may name one
+    /// paintable too ([`palette::blend_score`], D-027 l). A pair may name one
     /// group twice (mixtures inside the group).
     pub blend: Vec<(String, String)>,
 }

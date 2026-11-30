@@ -1,4 +1,4 @@
-//! Contact-sheet tiles for the matte tools (D-026 items 9 and 10): 480 px
+//! Contact-sheet tiles for the matte tools (D-027 items 9 and 10): 480 px
 //! wide tiles, one row per sampled frame, written as binary PPM (the card
 //! converts the sheet to PNG with `ffmpeg` and commits only the PNG).
 //!

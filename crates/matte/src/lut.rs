@@ -1,4 +1,4 @@
-//! The keyer lookup table (SPEC §10.2; D-026 item 2).
+//! The keyer lookup table (SPEC §10.2; D-027 item 2).
 //!
 //! A 3D table of [`LUT_NODES`] x [`LUT_NODES`] x [`LUT_NODES`] `f32`
 //! nodes; node `i` on an axis sits at code `LUT_STEP * i` (0, 8, ..., 1024),
@@ -197,7 +197,7 @@ pub(crate) mod tests {
         assert_eq!(lut.max_abs_diff(&other), 0.25);
     }
 
-    /// D-026 l: the blend order does not matter to the bake, and a preset
+    /// D-027 l: the blend order does not matter to the bake, and a preset
     /// with groups but no blends bakes exactly as one without groups.
     #[test]
     fn blend_order_and_no_blend_regression() {
@@ -233,7 +233,7 @@ pub(crate) mod tests {
         grouped_no_blend.nodes.clear();
     }
 
-    /// D-026 item 2, reported not gated: the trilinear table against the
+    /// D-027 item 2, reported not gated: the trilinear table against the
     /// exact score over random colours inside the outer ellipsoids. This
     /// test uses a code-built preset; `committed_preset_lut_error` in
     /// `preset.rs` runs the same on `data/keyer/syn-p1.toml`.

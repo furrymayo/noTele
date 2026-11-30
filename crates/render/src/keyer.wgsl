@@ -1,11 +1,11 @@
-// The GPU colour keyer (docs/SPEC.md §10.2; docs/DECISIONS.md D-026; card
+// The GPU colour keyer (docs/SPEC.md §10.2; docs/DECISIONS.md D-027; card
 // M2-04). Three compute passes, each a mirror of the CPU reference in
 // `notele-matte` (`palette`, `lut`, `frame`, `reference`):
 //
 //   cs_bake_lut  entries + blend pairs (storage) -> lut (storage): the
 //                129^3 f32 table, node i at code 8 i on each axis,
 //                [y][cb][cr], cr fastest, whenever the preset revision
-//                changes. Blend pairs (D-026 l) are index pairs of include
+//                changes. Blend pairs (D-027 l) are index pairs of include
 //                entries whose groups touch; their mixtures score through
 //                `blend_score`.
 //   cs_key       frame (storage, Planar16 or V210 bytes) + lut -> raw key per

@@ -86,7 +86,7 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools --release -- eval synline <SYN-P1 dir>",
     },
-    // T-MATTE (card M2-04, D-026): the GPU colour keyer against the exact
+    // T-MATTE (card M2-04, D-027): the GPU colour keyer against the exact
     // occluder mattes of SYN-OCCL inside the graphics footprint; CI runs it
     // on the reduced set's SYN-OCCL clip with lavapipe.
     Registered {

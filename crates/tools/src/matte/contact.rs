@@ -1,5 +1,5 @@
 //! `notele-tools contact-sheet matte --clips DIR [--preset FILE] --out F.ppm
-//! [--frames K]` (D-026 item 10): picture | keyer matte | magenta test stripe
+//! [--frames K]` (D-027 item 10): picture | keyer matte | magenta test stripe
 //! under the matte, `K` frames per clip (default 3, evenly spaced), one row
 //! per frame, for every clip under `DIR`: synthetic clip directories (read
 //! natively, with the truth camera's field stripe) or `.mov`, `.mxf` and

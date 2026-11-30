@@ -349,7 +349,7 @@ fn gpu_empty_frame_is_transparent() {
     assert!(layer.rgba.iter().all(|p| *p == [0.0; 4]));
 }
 
-// ---- the GPU colour keyer (card M2-04, D-026) ------------------------------
+// ---- the GPU colour keyer (card M2-04, D-027) ------------------------------
 
 mod keyer_tests {
     use super::gpu;
@@ -363,10 +363,10 @@ mod keyer_tests {
     use notele_matte::{KeyerPreset, MatteContext, MatteStage, PaletteEntry, YCbCr10};
     use std::path::Path;
 
-    /// GPU bake against the CPU bake, max node difference (D-026 item 2).
+    /// GPU bake against the CPU bake, max node difference (D-027 item 2).
     const BAKE_LIMIT: f32 = 1e-5;
     /// GPU matte against the CPU reference, max per pixel, of full scale
-    /// (D-026 item 3).
+    /// (D-027 item 3).
     const AGREEMENT_LIMIT: f64 = 1e-3;
 
     fn entry(label: &str, c: [u16; 3], inner: [f32; 3]) -> PaletteEntry {
@@ -412,7 +412,7 @@ mod keyer_tests {
         }
     }
 
-    /// A small preset with two groups and one blend (D-026 l), for the bake
+    /// A small preset with two groups and one blend (D-027 l), for the bake
     /// comparison; lavapipe bakes on the CPU, so it stays small.
     fn blend_preset() -> KeyerPreset {
         let mut p = synthetic_preset();

@@ -1,4 +1,4 @@
-//! Frame sources for the matte tools (D-026 item 8).
+//! Frame sources for the matte tools (D-027 item 8).
 //!
 //! - A **synthetic clip directory** (`clip.json` with `format =
 //!   "notele-synth"`, D-022) is read natively: the QuickTime box structure

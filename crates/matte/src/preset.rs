@@ -1,4 +1,4 @@
-//! The keyer preset file (SPEC §10.2; D-026 item 6): TOML with
+//! The keyer preset file (SPEC §10.2; D-027 item 6): TOML with
 //! `schema_version = 1`.
 //!
 //! ```toml
@@ -21,7 +21,7 @@
 //! An entry may carry `group = "turf"` (a slug; absent or empty = in no
 //! group), and the top level may declare `blend = [["turf", "paint"], ...]`:
 //! pairs of include groups whose colours touch on the field, so their
-//! mixtures are paintable (SPEC §10.2, D-026 l). Every group named in
+//! mixtures are paintable (SPEC §10.2, D-027 l). Every group named in
 //! `blend` must be the group of at least one include entry, and the blends
 //! may imply at most 2048 entry pairs.
 //!
@@ -1087,7 +1087,7 @@ outer = [3.0, 8.0, 8.0]
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// D-026 item 2, reported not gated: the committed SYN-P1 preset's LUT
+    /// D-027 item 2, reported not gated: the committed SYN-P1 preset's LUT
     /// against the exact score over `n` random colours inside its outer
     /// ellipsoids. Skipped (with a message) when the file does not exist.
     fn committed_lut_error(n: usize) {

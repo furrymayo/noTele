@@ -1,4 +1,4 @@
-//! "Sample this rectangle into include or exclude" (SPEC §10.2; D-026
+//! "Sample this rectangle into include or exclude" (SPEC §10.2; D-027
 //! item 7): the statistics of a rectangle of pixels become one
 //! [`PaletteEntry`].
 //!
@@ -14,7 +14,7 @@ use crate::{PaletteEntry, YCbCr10};
 
 /// Default taper margin, codes.
 pub const DEFAULT_MARGIN: f32 = 24.0;
-/// Smallest inner semi-axis, codes: the LUT node spacing (D-026 g). A
+/// Smallest inner semi-axis, codes: the LUT node spacing (D-027 g). A
 /// smaller ellipsoid could not be represented by the table.
 pub const MIN_INNER: f32 = crate::lut::LUT_STEP;
 

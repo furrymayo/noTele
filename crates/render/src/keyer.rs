@@ -1,4 +1,4 @@
-//! The GPU colour keyer (docs/SPEC.md §10.2; docs/DECISIONS.md D-026; card
+//! The GPU colour keyer (docs/SPEC.md §10.2; docs/DECISIONS.md D-027; card
 //! M2-04): [`ColourKeyer`] implements [`notele_matte::MatteStage`] with the
 //! render-owned GPU types [`Frame`] (an uploaded 10-bit 4:2:2 frame in
 //! either SPEC §6.3 layout, plus an optional footprint mask) and [`Matte`]
@@ -405,7 +405,7 @@ impl ColourKeyer {
                 contents: &f32_bytes(&data),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        // Blend pairs (D-026 l): include-entry index pairs, flat; a storage
+        // Blend pairs (D-027 l): include-entry index pairs, flat; a storage
         // binding cannot be empty, so no pairs still uploads one zero pair.
         let pair_list = blend_pairs(preset);
         let mut pair_words: Vec<u32> = pair_list

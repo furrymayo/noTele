@@ -1,4 +1,4 @@
-//! The graphics footprint of a frame (D-026 item 9, sport-agnostic): the
+//! The graphics footprint of a frame (D-027 item 9, sport-agnostic): the
 //! pixels whose centre ray, through the frame's truth camera (pose and lens
 //! from `truth.jsonl`) and `notele-core`'s projection, unprojection and
 //! surface intersection, meets the surface inside the field model's

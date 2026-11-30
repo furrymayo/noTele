@@ -1,6 +1,6 @@
 //! `notele-tools matte ...`, `eval matte` and `contact-sheet matte`: the
 //! colour keyer's tools (docs/SPEC.md §10.2, docs/ACCEPTANCE.md T-MATTE,
-//! docs/DECISIONS.md D-026; card M2-04).
+//! docs/DECISIONS.md D-027; card M2-04).
 //!
 //! - `matte sample`: sample a rectangle of a clip frame into a preset's
 //!   include or exclude list (SPEC §10.2 "sample this rectangle").

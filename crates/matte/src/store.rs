@@ -1,4 +1,4 @@
-//! The preset store (SPEC §10.2; D-026 item 6): a directory, per venue
+//! The preset store (SPEC §10.2; D-027 item 6): a directory, per venue
 //! (callers put it under the venue's data directory, outside git, for
 //! example `$NOTELE_DATA/venues/<venue>/keyer/`), holding
 //! `<camera>/<lighting>/v<NNNNNN>.toml`.

@@ -14,7 +14,7 @@
 //! - [`agreement`] and [`synline`]: the T-CONV GPU part and
 //!   `T-SYNLINE.analytic`, supplementary to T-SYNLINE (D-024).
 //!
-//! Implemented (card M2-04, D-026): [`keyer`], the GPU colour keyer behind
+//! Implemented (card M2-04, D-027): [`keyer`], the GPU colour keyer behind
 //! [`notele_matte::MatteStage`] (SPEC §10.2): LUT bake, per-pixel lookup,
 //! 3 x 3 median, packed 16-bit matte and `MatteStats`, tested against the
 //! CPU reference in `notele-matte`.

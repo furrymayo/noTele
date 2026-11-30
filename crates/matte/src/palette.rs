@@ -1,4 +1,4 @@
-//! Palette scoring and validation (SPEC §10.2; D-026 item 1).
+//! Palette scoring and validation (SPEC §10.2; D-027 item 1).
 //!
 //! The score of a colour `c` (Y', Cb, Cr as code values) against one entry
 //! with centre `m`, inner semi-axes `a` and outer semi-axes `b`:
@@ -14,7 +14,7 @@
 //! between the inner surface (where it is 1) and the outer surface (where
 //! it is 0). Identical ellipsoids give a hard edge.
 //!
-//! **Blends** (D-026 l). At every paint edge (anti-aliasing) and across a
+//! **Blends** (D-027 l). At every paint edge (anti-aliasing) and across a
 //! thin far line the pixel colour is a mixture of two field colours, and
 //! with 4:2:2 sampling luma and chroma mix with different weights (chroma
 //! is smeared over two or more pixels), so such colours lie in neither
@@ -151,7 +151,7 @@ impl YCbCr10 {
 }
 
 impl PaletteEntry {
-    /// Validation of D-026 item 1: every `inner` axis finite and `> 0`,
+    /// Validation of D-027 item 1: every `inner` axis finite and `> 0`,
     /// every `outer` axis finite and `>=` the matching `inner`, centre codes
     /// `0..=1023`. `list` and `index` name the entry in the error.
     pub fn check(&self, list: &'static str, index: usize) -> Result<(), PaletteError> {
@@ -181,7 +181,7 @@ impl PaletteEntry {
 }
 
 impl KeyerPreset {
-    /// Every entry valid (D-026 item 1), `camera` and `lighting` slugs, at
+    /// Every entry valid (D-027 item 1), `camera` and `lighting` slugs, at
     /// least one include entry.
     pub fn check(&self) -> Result<(), PaletteError> {
         if !is_slug(&self.camera) {

@@ -12,7 +12,7 @@
 //! Card M1-05: `synth suite` / `synth verify` (the `SYN-P1` suite) and
 //! `eval synline` (T-SYNLINE, docs/DECISIONS.md D-024).
 //! Card M2-04: `matte sample` / `matte preset`, `eval matte` (T-MATTE) and
-//! `contact-sheet matte` (docs/DECISIONS.md D-026).
+//! `contact-sheet matte` (docs/DECISIONS.md D-027).
 //! Not implemented yet: the annotator and the other evaluation tools
 //! (docs/PLAN.md M2 onward); asking for them exits with status 2.
 //!
@@ -100,7 +100,7 @@ evaluation (docs/ACCEPTANCE.md):
                    field_holes <= 2 % (T-MATTE; default preset
                    data/keyer/syn-p1.toml; needs a GPU adapter)
 
-colour keyer (docs/SPEC.md §10.2, docs/DECISIONS.md D-026):
+colour keyer (docs/SPEC.md §10.2, docs/DECISIONS.md D-027):
   matte sample --clip <clip-dir-or-file> --frame <n> --rect <x,y,w,h>
                --into include|exclude --preset <file> [--label <text>]
                [--margin <codes>] [--name <s> --camera <slug> --lighting <slug>]

@@ -1,4 +1,4 @@
-//! The CPU reference keyer (D-026 items 3 and 4): the whole chain the GPU
+//! The CPU reference keyer (D-027 items 3 and 4): the whole chain the GPU
 //! keyer in `notele-render` implements, on the CPU, so the two can be
 //! compared pixel by pixel.
 //!

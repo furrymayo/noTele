@@ -1,5 +1,5 @@
 //! CPU views of a 10-bit 4:2:2 Y'CbCr frame in either SPEC §6.3 layout,
-//! and the one chroma rule (D-026 item 3) shared with the GPU keyer:
+//! and the one chroma rule (D-027 item 3) shared with the GPU keyer:
 //!
 //! - even pixel `x` uses the co-sited chroma sample `x / 2`;
 //! - odd pixel `x` uses the mean of samples `(x - 1) / 2` and `(x + 1) / 2`;

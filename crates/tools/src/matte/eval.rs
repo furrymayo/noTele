@@ -1,5 +1,5 @@
 //! `notele-tools eval matte`: T-MATTE on synthetic clips (docs/ACCEPTANCE.md
-//! T-MATTE; docs/DECISIONS.md D-026 item 9).
+//! T-MATTE; docs/DECISIONS.md D-027 item 9).
 //!
 //! Input: one synthetic clip directory, a directory of clip directories (a
 //! sub-suite such as `SYN-P1/SYN-OCCL`), or a suite root with
@@ -877,7 +877,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let mut notes = vec![
         format!("adapter: {adapter}"),
         format!("preset: {} fnv1a64 {preset_sum}", preset_path.display()),
-        "footprint = pixels whose centre ray through the truth camera meets the surface inside the field extent; m = truth occluder weight, k = GPU filtered key; occluder_painted = sum(m k) / F, field_holes = sum((1-m)(1-k)) / F (D-026)".into(),
+        "footprint = pixels whose centre ray through the truth camera meets the surface inside the field extent; m = truth occluder weight, k = GPU filtered key; occluder_painted = sum(m k) / F, field_holes = sum((1-m)(1-k)) / F (D-027)".into(),
         "keyer_gpu_ms is the wall time of the keyer submission (lookup + median + stats), upload and readback excluded: a rough cost, not a timing result".into(),
     ];
     if ctx.git.dirty {
