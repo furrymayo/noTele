@@ -12,6 +12,8 @@
 //! Card M1-05: `synth suite` / `synth verify` (the `SYN-P1` suite) and
 //! `eval synline` (T-SYNLINE, docs/DECISIONS.md D-024).
 //! Card M2-02: `annotate`, the annotation tool (docs/DECISIONS.md D-028).
+//! Card M2-04: `matte sample` / `matte preset`, `eval matte` (T-MATTE) and
+//! `contact-sheet matte` (docs/DECISIONS.md D-027).
 //! Not implemented yet: the other evaluation tools (docs/PLAN.md M2
 //! onward); asking for them exits with status 2.
 //!
@@ -24,6 +26,7 @@ mod conv;
 mod eval;
 mod fileio;
 mod lint;
+mod matte;
 mod render;
 mod report;
 mod rustsrc;
@@ -99,6 +102,24 @@ evaluation (docs/ACCEPTANCE.md):
                    (the D-012 end-of-stream case), checked with ffprobe,
                    FFmpeg's decode and the backend's own decode, frame for
                    frame; build with --features fileio (GStreamer, FFmpeg CLI)
+  eval matte <clip dir | dir of clip dirs | suite dir> [--preset <file>]
+             [--contact-sheet <file.ppm>] [--threads <n>]
+                   GPU colour keyer vs the exact occluder mattes of synthetic
+                   clips inside the graphics footprint: occluder_painted <= 0.5 %,
+                   field_holes <= 2 % (T-MATTE; default preset
+                   data/keyer/syn-p1.toml; needs a GPU adapter)
+
+colour keyer (docs/SPEC.md §10.2, docs/DECISIONS.md D-027):
+  matte sample --clip <clip-dir-or-file> --frame <n> --rect <x,y,w,h>
+               --into include|exclude --preset <file> [--label <text>]
+               [--margin <codes>] [--name <s> --camera <slug> --lighting <slug>]
+                   sample a rectangle of a frame into the preset (created if
+                   missing; revision bumped; written atomically)
+  matte preset show <file> | save --store <dir> --from <file> | list --store <dir>
+  contact-sheet matte --clips <dir> [--preset <file>] --out <file.ppm> [--frames <k>]
+                   picture | matte | test stripe for every clip under <dir>
+                   (synthetic clip dirs natively, .mov/.mxf/.mp4 through the
+                   ffmpeg CLI); exit 2 with 'no clips under <dir>' when empty
 
 Every lint writes a report when a report directory is configured
 ($NOTELE_REPORTS, or $NOTELE_DATA/reports). Run id: $NOTELE_RUN.
@@ -145,6 +166,15 @@ fn run(args: &[String]) -> u8 {
         "synth" => synth::main(rest),
         "eval" => eval::main(rest),
         "annotate" => annotate::main(rest),
+        "matte" => matte::main(rest),
+        "contact-sheet" => match rest.first().map(String::as_str) {
+            Some("matte") => matte::contact::main(&rest[1..]),
+            Some(other) => Err(format!("contact-sheet: unknown kind '{other}'")),
+            None => Err(format!(
+                "contact-sheet: name the kind\n{}",
+                matte::contact::USAGE
+            )),
+        },
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             return EXIT_OK;
@@ -180,6 +210,9 @@ mod tests {
         assert_eq!(run(&s(&["synth"])), EXIT_ERROR);
         assert_eq!(run(&s(&["sport"])), EXIT_ERROR);
         assert_eq!(run(&s(&["sport", "check"])), EXIT_ERROR);
+        assert_eq!(run(&s(&["matte"])), EXIT_ERROR);
+        assert_eq!(run(&s(&["contact-sheet"])), EXIT_ERROR);
+        assert_eq!(run(&s(&["eval", "matte"])), EXIT_ERROR);
         assert_eq!(run(&s(&["no-such-command"])), EXIT_ERROR);
     }
 

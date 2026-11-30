@@ -119,7 +119,7 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 **M2-04 Colour keyer and presets**
 - Outcome: `MatteStage` colour keyer on the GPU (SPEC §10.2) with include/exclude palettes, LUT, spatial clean-up, `MatteStats`; presets saved per venue, camera and lighting; a sampling tool.
 - Accept: T-MATTE synthetic thresholds; contact sheet on real frames (day, night, shadow); Caleb's visual sign-off.
-- Prove: `cargo test -p notele-matte`; `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-P1/occl"`; `cargo run -p notele-tools --release -- contact-sheet matte --clips "$NOTELE_DATA/real"`.
+- Prove: `cargo test -p notele-matte`; `cargo test -p notele-render -- --ignored keyer`; `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL"`; `cargo run -p notele-tools --release -- contact-sheet matte --clips "$NOTELE_DATA/real" --out <file.ppm>` (exits 2 with "no clips under" until M2-01 footage exists).
 - Crates / SPEC: matte, render / §10, §18 (US 10,080,066 and US 11,887,289 notes).
 - After: M1-06. Lane: eng. Caleb: sign-off on the contact sheet.
 

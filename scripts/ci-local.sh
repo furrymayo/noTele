@@ -195,11 +195,16 @@ if tools synth suite SYN-P1 --set ci --out "$syn_dir" \
   && tools synth verify "$syn_dir/MANIFEST.json" \
   && tools synth verify "$syn_dir/MANIFEST.json" --regenerate --clip SYN-STATIC/ncaa-static-crown-s1101; then
   tools eval synline "$syn_dir" || gates_rc=1
+  # T-MATTE (card M2-04, D-027): the GPU colour keyer with the committed
+  # preset data/keyer/syn-p1.toml against the exact occluder mattes of the
+  # reduced set's SYN-OCCL clip, inside the graphics footprint.
+  echo "--- T-MATTE (eval matte on the reduced set's SYN-OCCL clip)"
+  tools eval matte "$syn_dir" || gates_rc=1
 else
-  echo "SYN-P1 reduced set: generation or verification failed; T-SYNLINE not run" >&2
+  echo "SYN-P1 reduced set: generation or verification failed; T-SYNLINE and T-MATTE not run" >&2
   gates_rc=1
 fi
-echo "SYN-P1 reduced set + T-SYNLINE: $(( $(date +%s) - syn_t0 )) s"
+echo "SYN-P1 reduced set + T-SYNLINE + T-MATTE: $(( $(date +%s) - syn_t0 )) s"
 rm -rf "$syn_dir"
 # T-FILEIO (card M2-06, D-026): the file backend's boundaries on fresh
 # files, including the D-012 end-of-stream case. Without GStreamer (a dev

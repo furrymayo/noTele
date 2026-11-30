@@ -348,3 +348,395 @@ fn gpu_empty_frame_is_transparent() {
     assert!(!stats[0].drawn);
     assert!(layer.rgba.iter().all(|p| *p == [0.0; 4]));
 }
+
+// ---- the GPU colour keyer (card M2-04, D-027) ------------------------------
+
+mod keyer_tests {
+    use super::gpu;
+    use crate::keyer::{ColourKeyer, Frame, Matte};
+    use notele_core::conformance::SplitMix64;
+    use notele_core::geometry::ImageSize;
+    use notele_core::time::FrameId;
+    use notele_matte::frame::{FrameView, PlanarFrame, V210Frame, pack_v210};
+    use notele_matte::lut::{LUT_NODES, Lut, node_index};
+    use notele_matte::reference::{key_frame, recount};
+    use notele_matte::{KeyerPreset, MatteContext, MatteStage, PaletteEntry, YCbCr10};
+    use std::path::Path;
+
+    /// GPU bake against the CPU bake, max node difference (D-027 item 2).
+    const BAKE_LIMIT: f32 = 1e-5;
+    /// GPU matte against the CPU reference, max per pixel, of full scale
+    /// (D-027 item 3).
+    const AGREEMENT_LIMIT: f64 = 1e-3;
+
+    fn entry(label: &str, c: [u16; 3], inner: [f32; 3]) -> PaletteEntry {
+        let outer = [
+            inner[0] + 24.0f32.max(0.5 * inner[0]),
+            inner[1] + 24.0f32.max(0.5 * inner[1]),
+            inner[2] + 24.0f32.max(0.5 * inner[2]),
+        ];
+        PaletteEntry {
+            label: label.into(),
+            group: String::new(),
+            centre: YCbCr10 {
+                y: c[0],
+                cb: c[1],
+                cr: c[2],
+            },
+            inner,
+            outer,
+        }
+    }
+
+    /// A code-built preset with the shape of a real one: several turf and
+    /// paint clusters to include, two uniform colours to exclude.
+    fn synthetic_preset() -> KeyerPreset {
+        KeyerPreset {
+            name: "test".into(),
+            revision: 7,
+            camera: "synth".into(),
+            lighting: "day".into(),
+            include: vec![
+                entry("turf lit", [420, 440, 470], [40.0, 12.0, 10.0]),
+                entry("turf shadow", [250, 450, 480], [36.0, 10.0, 9.0]),
+                entry("paint", [900, 512, 512], [40.0, 8.0, 8.0]),
+                entry("logo blue", [230, 700, 440], [30.0, 24.0, 20.0]),
+                entry("logo yellow", [760, 300, 560], [30.0, 24.0, 20.0]),
+                entry("end fill", [200, 560, 700], [30.0, 24.0, 24.0]),
+            ],
+            exclude: vec![
+                entry("jersey red", [300, 400, 800], [30.0, 24.0, 24.0]),
+                entry("skin", [600, 440, 620], [40.0, 16.0, 16.0]),
+            ],
+            blend: Vec::new(),
+        }
+    }
+
+    /// A small preset with two groups and one blend (D-027 l), for the bake
+    /// comparison; lavapipe bakes on the CPU, so it stays small.
+    fn blend_preset() -> KeyerPreset {
+        let mut p = synthetic_preset();
+        p.include.truncate(3);
+        p.include[0].group = "turf".into();
+        p.include[1].group = "turf".into();
+        p.include[2].group = "paint".into();
+        p.exclude.truncate(1);
+        p.blend = vec![
+            ("turf".into(), "paint".into()),
+            ("turf".into(), "turf".into()),
+        ];
+        p.revision = 9;
+        p
+    }
+
+    fn committed_preset() -> Option<KeyerPreset> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/keyer/syn-p1.toml");
+        notele_matte::preset::load_file(&path).ok()
+    }
+
+    /// A test picture: 64 x 64 blocks of the preset's colours (both lists)
+    /// with Gaussian code noise, diagonal gradients through colour space in
+    /// one band, and 1 % single-pixel speckles of a far colour.
+    fn test_picture(p: &KeyerPreset, w: u32, h: u32, seed: u64) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        let mut rng = SplitMix64::new(seed);
+        let (wu, hu) = (w as usize, h as usize);
+        let centres: Vec<[f64; 3]> = p
+            .include
+            .iter()
+            .chain(&p.exclude)
+            .map(|e| e.centre.codes())
+            .collect();
+        let gauss = |rng: &mut SplitMix64| {
+            let u1 = rng.unit().max(1e-12);
+            let u2 = rng.unit();
+            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        };
+        let mut rgb = vec![[0.0f64; 3]; wu * hu];
+        for y in 0..hu {
+            for x in 0..wu {
+                let block = (y / 64) * 97 + (x / 64) * 31;
+                let base = if y / 64 == 3 {
+                    // A gradient band sweeping through the taper zones.
+                    let t = x as f64 / wu as f64;
+                    [
+                        64.0 + 876.0 * t,
+                        512.0 + 300.0 * (t - 0.5),
+                        512.0 - 200.0 * (t - 0.5),
+                    ]
+                } else {
+                    centres[block % centres.len()]
+                };
+                let sigma = if y / 64 == 1 { 12.0 } else { 3.0 };
+                let mut c = [
+                    base[0] + sigma * gauss(&mut rng),
+                    base[1] + sigma * gauss(&mut rng),
+                    base[2] + sigma * gauss(&mut rng),
+                ];
+                if rng.unit() < 0.01 {
+                    c = [
+                        rng.range(4.0, 1019.0),
+                        rng.range(4.0, 1019.0),
+                        rng.range(4.0, 1019.0),
+                    ];
+                }
+                rgb[y * wu + x] = c;
+            }
+        }
+        let q = |v: f64| v.round().clamp(4.0, 1019.0) as u16;
+        let y: Vec<u16> = rgb.iter().map(|c| q(c[0])).collect();
+        let mut cb = Vec::with_capacity(wu / 2 * hu);
+        let mut cr = Vec::with_capacity(wu / 2 * hu);
+        for row in 0..hu {
+            for k in 0..wu / 2 {
+                let c = rgb[row * wu + 2 * k];
+                cb.push(q(c[1]));
+                cr.push(q(c[2]));
+            }
+        }
+        (y, cb, cr)
+    }
+
+    fn ctx(revision: u64) -> MatteContext<'static> {
+        MatteContext {
+            frame: FrameId(1),
+            camera: None,
+            preset_revision: revision,
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+    fn keyer_lut_bake_matches_cpu() {
+        let g = gpu();
+        let small = ImageSize {
+            width: 64,
+            height: 64,
+        };
+        let mut k = ColourKeyer::new(&g, small).unwrap();
+        // Small presets: every node against the CPU bake.
+        for (name, p) in [("synthetic", synthetic_preset()), ("blend", blend_preset())] {
+            k.set_preset(&p).unwrap();
+            assert_eq!(k.baked_revision(), Some(p.revision));
+            let gpu_lut = Lut::from_nodes(k.read_lut(&g).unwrap()).unwrap();
+            let cpu_lut = Lut::bake(&p);
+            let d = gpu_lut.max_abs_diff(&cpu_lut);
+            eprintln!(
+                "keyer bake [{name}]: {} include {} exclude {} blend pairs: max |gpu - cpu| {d:.3e} over {} nodes, bake {:.1} ms (rough)",
+                p.include.len(),
+                p.exclude.len(),
+                notele_matte::palette::blend_pairs(&p).len(),
+                cpu_lut.nodes.len(),
+                k.last_bake_ms().unwrap_or(0.0)
+            );
+            assert!(d.is_finite() && d <= BAKE_LIMIT, "{name}: {d}");
+            // Something non-trivial was baked.
+            assert!(cpu_lut.nodes.contains(&1.0) && cpu_lut.nodes.contains(&0.0));
+        }
+        // The committed preset (hundreds of blend pairs): every 97th node
+        // against the CPU score, so a debug or lavapipe run stays short.
+        let Some(p) = committed_preset() else {
+            eprintln!("committed preset not present; not baked");
+            return;
+        };
+        k.set_preset(&p).unwrap();
+        let gpu_lut = k.read_lut(&g).unwrap();
+        let pairs = notele_matte::palette::blend_pairs(&p);
+        let mut d = 0.0f32;
+        let mut n = 0u64;
+        for iy in 0..LUT_NODES {
+            for icb in 0..LUT_NODES {
+                for icr in 0..LUT_NODES {
+                    let i = node_index(iy, icb, icr);
+                    if !i.is_multiple_of(97) {
+                        continue;
+                    }
+                    let c = [iy as f64 * 8.0, icb as f64 * 8.0, icr as f64 * 8.0];
+                    let cpu = notele_matte::palette::key_score_with_pairs(c, &p, &pairs) as f32;
+                    d = d.max((gpu_lut[i] - cpu).abs());
+                    n += 1;
+                }
+            }
+        }
+        eprintln!(
+            "keyer bake [committed data/keyer/syn-p1.toml]: {} include {} exclude {} blend pairs: max |gpu - cpu| {d:.3e} over {n} sampled nodes (every 97th), bake {:.1} ms (rough, {})",
+            p.include.len(),
+            p.exclude.len(),
+            pairs.len(),
+            k.last_bake_ms().unwrap_or(0.0),
+            g.describe()
+        );
+        assert!(d.is_finite() && d <= BAKE_LIMIT, "committed: {d}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+    fn keyer_layouts_agree_and_match_cpu_reference() {
+        let g = gpu();
+        let raster = ImageSize::HD_1080;
+        let p = synthetic_preset();
+        let mut k = ColourKeyer::new(&g, raster).unwrap();
+        k.set_preset(&p).unwrap();
+        let (y, cb, cr) = test_picture(&p, raster.width, raster.height, 11);
+        let planar = PlanarFrame {
+            width: raster.width,
+            height: raster.height,
+            y: &y,
+            cb: &cb,
+            cr: &cr,
+        };
+        let v210 = pack_v210(&planar);
+        let views = [
+            FrameView::Planar16(planar),
+            FrameView::V210(V210Frame {
+                width: raster.width,
+                height: raster.height,
+                bytes: &v210,
+            }),
+        ];
+        let mut mattes = Vec::new();
+        let mut ms = Vec::new();
+        for v in &views {
+            let f = Frame::upload(&g, v, None).unwrap();
+            let mut m = Matte::new(&g, raster).unwrap();
+            let stats = k.compute(&f, &ctx(p.revision), &mut m).unwrap();
+            assert!(stats.paintable_in_graphics > 0.0 && stats.paintable_in_graphics < 1.0);
+            mattes.push(m.read_back(&g).unwrap());
+            ms.push(k.last_submission_ms().unwrap_or(0.0));
+        }
+        assert_eq!(mattes[0].len(), (raster.width * raster.height) as usize);
+        assert!(mattes[0] == mattes[1], "Planar16 and V210 mattes differ");
+        let reference = key_frame(&views[0], &Lut::bake(&p));
+        let mut worst = 0.0f64;
+        let mut differing = 0u64;
+        for (a, b) in mattes[0].iter().zip(&reference) {
+            let d = (f64::from(*a) - f64::from(*b)).abs() / 65535.0;
+            if d > 0.0 {
+                differing += 1;
+            }
+            worst = worst.max(d);
+        }
+        let paintable = reference.iter().filter(|v| **v >= 58982).count();
+        let foreground = reference.iter().filter(|v| **v <= 6553).count();
+        eprintln!(
+            "keyer vs cpu reference (1080p): max |gpu - cpu| {worst:.3e} of full scale, {differing} pixels differ at all; reference paintable {paintable} foreground {foreground} of {}; keyer submission {:.2} ms planar, {:.2} ms v210 (rough, {})",
+            reference.len(),
+            ms[0],
+            ms[1],
+            g.describe()
+        );
+        assert!(worst <= AGREEMENT_LIMIT, "{worst}");
+        assert!(paintable > 100_000 && foreground > 100_000);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+    fn keyer_stats_match_cpu_recount() {
+        let g = gpu();
+        let raster = ImageSize {
+            width: 960,
+            height: 542,
+        };
+        let p = synthetic_preset();
+        let mut k = ColourKeyer::new(&g, raster).unwrap();
+        k.set_preset(&p).unwrap();
+        let (y, cb, cr) = test_picture(&p, raster.width, raster.height, 5);
+        let planar = PlanarFrame {
+            width: raster.width,
+            height: raster.height,
+            y: &y,
+            cb: &cb,
+            cr: &cr,
+        };
+        let view = FrameView::Planar16(planar);
+        // A footprint: a disc plus a random sprinkle.
+        let mut rng = SplitMix64::new(3);
+        let n = (raster.width * raster.height) as usize;
+        let mask: Vec<u8> = (0..n)
+            .map(|i| {
+                let (x, yy) = (
+                    (i % raster.width as usize) as f64,
+                    (i / raster.width as usize) as f64,
+                );
+                let inside = (x - 480.0).hypot(yy - 271.0) < 200.0;
+                u8::from(inside || rng.unit() < 0.05)
+            })
+            .collect();
+        for fp in [Some(mask.as_slice()), None] {
+            let f = Frame::upload(&g, &view, fp).unwrap();
+            let mut m = Matte::new(&g, raster).unwrap();
+            let stats = k.compute(&f, &ctx(p.revision), &mut m).unwrap();
+            let matte = m.read_back(&g).unwrap();
+            let cpu = recount(&matte, fp);
+            let gpu_counts = k.last_counts();
+            eprintln!(
+                "keyer stats ({}): gpu {gpu_counts:?} cpu {cpu:?} -> {stats:?}",
+                if fp.is_some() {
+                    "footprint"
+                } else {
+                    "whole frame"
+                }
+            );
+            assert_eq!(gpu_counts, cpu);
+            assert_eq!(stats, cpu.stats());
+            if fp.is_none() {
+                assert_eq!(gpu_counts.footprint, n as u64);
+            } else {
+                assert_eq!(
+                    gpu_counts.footprint,
+                    mask.iter().filter(|m| **m != 0).count() as u64
+                );
+            }
+            assert!(gpu_counts.uncertain > 0 && gpu_counts.paintable > 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+    fn keyer_refuses_unbaked_revisions_and_other_rasters() {
+        let g = gpu();
+        let raster = ImageSize {
+            width: 64,
+            height: 32,
+        };
+        let p = synthetic_preset();
+        let mut k = ColourKeyer::new(&g, raster).unwrap();
+        let (y, cb, cr) = test_picture(&p, 64, 32, 1);
+        let view = FrameView::Planar16(PlanarFrame {
+            width: 64,
+            height: 32,
+            y: &y,
+            cb: &cb,
+            cr: &cr,
+        });
+        let f = Frame::upload(&g, &view, None).unwrap();
+        let mut m = Matte::new(&g, raster).unwrap();
+        assert!(k.compute(&f, &ctx(p.revision), &mut m).is_err());
+        k.set_preset(&p).unwrap();
+        assert!(k.compute(&f, &ctx(p.revision + 1), &mut m).is_err());
+        assert!(k.compute(&f, &ctx(p.revision), &mut m).is_ok());
+        let mut other = Matte::new(
+            &g,
+            ImageSize {
+                width: 64,
+                height: 30,
+            },
+        )
+        .unwrap();
+        assert!(k.compute(&f, &ctx(p.revision), &mut other).is_err());
+        let mut bad = p.clone();
+        bad.include[0].outer[0] = 0.5;
+        assert!(k.set_preset(&bad).is_err());
+        assert!(Frame::upload(&g, &view, Some(&[1u8; 3])).is_err());
+        assert!(
+            ColourKeyer::new(
+                &g,
+                ImageSize {
+                    width: 7,
+                    height: 2
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(k.name(), "colour-keyer");
+    }
+}

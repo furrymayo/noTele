@@ -1,0 +1,1056 @@
+//! `notele-tools eval matte`: T-MATTE on synthetic clips (docs/ACCEPTANCE.md
+//! T-MATTE; docs/DECISIONS.md D-027 item 9).
+//!
+//! Input: one synthetic clip directory, a directory of clip directories (a
+//! sub-suite such as `SYN-P1/SYN-OCCL`), or a suite root with
+//! `MANIFEST.json` (then its `SYN-OCCL` clips). Every frame of every clip.
+//!
+//! Per frame: the frame is read natively and its hash checked against
+//! `truth.jsonl`; the exact matte gives the occluder weight `m` per pixel
+//! (paintable truth `t = 1 - m`); the **footprint** is the set of pixels
+//! whose centre ray through the truth camera meets the surface inside the
+//! field extent ([`footprint`]); the GPU keyer runs with that footprint as
+//! its mask and gives the key `k` per pixel (filtered matte / 65535) and
+//! `MatteStats`, which are checked against a CPU recount of the GPU's own
+//! matte (exact).
+//!
+//! Metrics over all footprint pixels of all frames (per clip, total, and
+//! the worst frame), `F` = footprint pixel count:
+//!
+//! - gate: `occluder_painted = Σ m k / F <= 0.005`,
+//!   `field_holes = Σ (1 - m)(1 - k) / F <= 0.02`;
+//! - reported: `occluder_painted_of_occluder = Σ m k / Σ m`,
+//!   `field_holes_of_field = Σ (1 - m)(1 - k) / Σ (1 - m)`, hard counts on
+//!   pure pixels (`m` exactly 0 or 1) with `k >= 0.5` / `k < 0.5`,
+//!   `occluder_px = Σ m`, and `occluder_painted` split by the colour of the
+//!   nearest occluder body or head (truth occluder states and colours), a
+//!   cheap attribution for the known jersey-versus-paint limitation;
+//! - the keyer's rough GPU cost per frame (wall time of the keyer
+//!   submission, mean and max), not a timing result.
+//!
+//! Integrity failures fail the run whatever the numbers: a decoded-frame
+//! hash differing from the truth, a missing truth or matte file, a size
+//! mismatch, an invalid preset, stats that differ from the recount, fewer
+//! than one footprint pixel in total. CI evidence needs a software adapter
+//! (as `render-check`). Exit 0 pass, 1 fail, 2 usage error.
+
+use super::clip::{OccluderShape, SynthClip};
+use super::footprint::{self, Footprint};
+use super::sheet::{self, Tile};
+use super::{GpuKeyer, Keyed};
+use crate::report::context::{Context, ProcessEnv};
+use crate::report::{Dataset, EvidenceClass, Metric, Op};
+use crate::synth::colour::Planar;
+use crate::synth::hash;
+use crate::synth::suite;
+use notele_core::camera::{CameraModel, Projection};
+use notele_core::geometry::{FieldPoint, ImagePoint};
+use notele_matte::reference::recount;
+use notele_render::GpuContext;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const TEST_ID: &str = "T-MATTE";
+/// ACCEPTANCE T-MATTE: occluder pixels keyed paintable, of footprint pixels.
+pub const OCCLUDER_PAINTED_LIMIT: f64 = 0.005;
+/// ACCEPTANCE T-MATTE: field pixels keyed foreground, of footprint pixels.
+pub const FIELD_HOLES_LIMIT: f64 = 0.02;
+/// Sub-suite the evaluation takes from a suite manifest.
+pub const SUB_SUITE: &str = "SYN-OCCL";
+/// Rows of the contact sheet.
+pub const SHEET_FRAMES: usize = 6;
+/// Half width of the preview stripe, metres.
+pub const STRIPE_HALF_WIDTH_M: f64 = 0.15;
+pub const RESULTS: &str = "eval-matte.json";
+
+pub const USAGE: &str = "\
+eval matte <clip dir | dir of clip dirs | suite dir or MANIFEST.json> [--preset <file>]
+           [--contact-sheet <file.ppm>] [--threads <n>]";
+
+struct Args {
+    path: PathBuf,
+    preset: Option<PathBuf>,
+    contact_sheet: Option<PathBuf>,
+    threads: usize,
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut path = None;
+    let mut preset = None;
+    let mut contact_sheet = None;
+    let mut threads = 0usize;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--preset" => {
+                preset = Some(PathBuf::from(
+                    it.next().ok_or("eval matte: --preset needs a value")?,
+                ));
+            }
+            "--contact-sheet" => {
+                contact_sheet = Some(PathBuf::from(
+                    it.next()
+                        .ok_or("eval matte: --contact-sheet needs a value")?,
+                ));
+            }
+            "--threads" => {
+                let v = it.next().ok_or("eval matte: --threads needs a value")?;
+                threads = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("eval matte: --threads: '{v}' must be >= 1"))?;
+            }
+            p if !p.starts_with("--") && path.is_none() => path = Some(PathBuf::from(p)),
+            other => {
+                return Err(format!(
+                    "eval matte: unexpected argument '{other}'\n{USAGE}"
+                ));
+            }
+        }
+    }
+    Ok(Args {
+        path: path.ok_or_else(|| format!("eval matte: name the clips\n{USAGE}"))?,
+        preset,
+        contact_sheet,
+        threads,
+    })
+}
+
+/// The clip directories an input path names, with the dataset id.
+pub fn resolve_clips(path: &Path) -> Result<(Vec<PathBuf>, String, Option<PathBuf>), String> {
+    let manifest = if path.is_file() && path.file_name().is_some_and(|n| n == suite::MANIFEST) {
+        Some(path.to_path_buf())
+    } else if path.is_dir() && path.join(suite::MANIFEST).is_file() {
+        Some(path.join(suite::MANIFEST))
+    } else {
+        None
+    };
+    if let Some(mp) = manifest {
+        let m = suite::load_manifest(&mp)?;
+        let clips: Vec<PathBuf> = m
+            .clips()
+            .iter()
+            .filter(|c| c["sub_suite"] == SUB_SUITE)
+            .map(|c| m.root.join(c["dir"].as_str().unwrap_or_default()))
+            .collect();
+        if clips.is_empty() {
+            return Err(format!(
+                "{}: no {SUB_SUITE} clips in the manifest",
+                mp.display()
+            ));
+        }
+        return Ok((
+            clips,
+            format!("{}-{}-{SUB_SUITE}", suite::SUITE, m.set.as_str()),
+            Some(mp),
+        ));
+    }
+    if !path.is_dir() {
+        return Err(format!("{}: not a directory", path.display()));
+    }
+    if super::clip::is_synth_clip(path) {
+        let id = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip".into());
+        return Ok((vec![path.to_path_buf()], id, None));
+    }
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && super::clip::is_synth_clip(p))
+        .collect();
+    dirs.sort();
+    if dirs.is_empty() {
+        return Err(format!(
+            "{}: no synthetic clip directory here or below (clip.json with format notele-synth)",
+            path.display()
+        ));
+    }
+    let id = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clips".into());
+    Ok((dirs, id, None))
+}
+
+/// Sums behind the metrics.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sums {
+    pub footprint: u64,
+    /// Σ m k.
+    pub painted: f64,
+    /// Σ (1 - m)(1 - k).
+    pub holes: f64,
+    /// Σ m.
+    pub occluder: f64,
+    pub pure_occluder: u64,
+    pub pure_occluder_painted: u64,
+    pub pure_field: u64,
+    pub pure_field_holes: u64,
+    /// Σ m k by occluder colour name.
+    pub painted_by_colour: BTreeMap<String, f64>,
+    pub frames: u64,
+}
+
+impl Sums {
+    pub fn merge(&mut self, o: &Sums) {
+        self.footprint += o.footprint;
+        self.painted += o.painted;
+        self.holes += o.holes;
+        self.occluder += o.occluder;
+        self.pure_occluder += o.pure_occluder;
+        self.pure_occluder_painted += o.pure_occluder_painted;
+        self.pure_field += o.pure_field;
+        self.pure_field_holes += o.pure_field_holes;
+        for (k, v) in &o.painted_by_colour {
+            *self.painted_by_colour.entry(k.clone()).or_default() += v;
+        }
+        self.frames += o.frames;
+    }
+
+    pub fn occluder_painted(&self) -> f64 {
+        ratio(self.painted, self.footprint as f64)
+    }
+
+    pub fn field_holes(&self) -> f64 {
+        ratio(self.holes, self.footprint as f64)
+    }
+
+    pub fn occluder_painted_of_occluder(&self) -> f64 {
+        ratio(self.painted, self.occluder)
+    }
+
+    pub fn field_holes_of_field(&self) -> f64 {
+        ratio(self.holes, self.footprint as f64 - self.occluder)
+    }
+}
+
+fn ratio(a: f64, b: f64) -> f64 {
+    if b > 0.0 { a / b } else { 0.0 }
+}
+
+/// Integrity counters; any non-zero one fails the run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Integrity {
+    pub hash_mismatches: u64,
+    pub missing_files: u64,
+    pub size_mismatches: u64,
+    pub stats_mismatches: u64,
+    pub preset_invalid: u64,
+    pub frames_unreadable: u64,
+}
+
+impl Integrity {
+    pub fn total(&self) -> u64 {
+        self.hash_mismatches
+            + self.missing_files
+            + self.size_mismatches
+            + self.stats_mismatches
+            + self.preset_invalid
+            + self.frames_unreadable
+    }
+}
+
+/// The worst frame of a clip by one metric.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Worst {
+    pub frame: u32,
+    pub value: f64,
+}
+
+/// An occluder in the image: body axis `a` (base) to `b` (shoulder) with
+/// radius `r_px`, head centre `h` with `hr_px`.
+struct ImageOccluder {
+    a: ImagePoint,
+    b: ImagePoint,
+    r_px: f64,
+    h: ImagePoint,
+    hr_px: f64,
+    body: [f64; 3],
+    head: [f64; 3],
+}
+
+fn project_occluders(
+    cam: &CameraModel,
+    shapes: &[OccluderShape],
+    states: &Value,
+) -> Vec<ImageOccluder> {
+    let Some(states) = states.as_array() else {
+        return Vec::new();
+    };
+    let f = cam.pose.ptz.focal_px;
+    let mut out = Vec::new();
+    for s in states {
+        let Some(id) = s["id"].as_u64() else { continue };
+        let Some(shape) = shapes.iter().find(|o| o.id == id) else {
+            continue;
+        };
+        let b = &s["base"];
+        let (Some(x), Some(y), Some(z)) = (b["x_m"].as_f64(), b["y_m"].as_f64(), b["z_m"].as_f64())
+        else {
+            continue;
+        };
+        let base = FieldPoint::new(x, y, z);
+        let shoulder = FieldPoint::new(x, y, z + shape.shoulder_height_m);
+        let head = FieldPoint::new(x, y, z + shape.shoulder_height_m + shape.head_radius_m);
+        let (Some(pa), Some(pb), Some(ph)) =
+            (cam.project(base), cam.project(shoulder), cam.project(head))
+        else {
+            continue;
+        };
+        let depth = cam.field_to_camera(shoulder).z.max(1e-3);
+        out.push(ImageOccluder {
+            a: pa,
+            b: pb,
+            r_px: shape.body_radius_m * f / depth,
+            h: ph,
+            hr_px: shape.head_radius_m * f / depth,
+            body: shape.body_rgb,
+            head: shape.head_rgb,
+        });
+    }
+    out
+}
+
+fn point_segment_distance(p: ImagePoint, a: ImagePoint, b: ImagePoint) -> f64 {
+    let (dx, dy) = (b.u - a.u, b.v - a.v);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 {
+        (((p.u - a.u) * dx + (p.v - a.v) * dy) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.u - (a.u + t * dx)).hypot(p.v - (a.v + t * dy))
+}
+
+/// A rough colour name for an R'G'B' triple (the generator's palette of
+/// occluder colours plus skin tones), for the attribution report.
+pub fn colour_name(rgb: [f64; 3]) -> &'static str {
+    const NAMED: &[(&str, [f64; 3])] = &[
+        ("white", [0.95, 0.95, 0.95]),
+        ("black", [0.08, 0.08, 0.08]),
+        ("red", [0.85, 0.1, 0.1]),
+        ("orange", [1.0, 0.5, 0.0]),
+        ("yellow", [0.95, 0.8, 0.1]),
+        ("green", [0.05, 0.6, 0.3]),
+        ("blue", [0.1, 0.2, 0.8]),
+        ("purple", [0.5, 0.05, 0.5]),
+        ("skin-light", [0.95, 0.8, 0.7]),
+        ("skin-mid", [0.85, 0.65, 0.5]),
+        ("skin-dark", [0.55, 0.35, 0.22]),
+    ];
+    NAMED
+        .iter()
+        .min_by(|a, b| {
+            let d = |c: [f64; 3]| {
+                (c[0] - rgb[0]).powi(2) + (c[1] - rgb[1]).powi(2) + (c[2] - rgb[2]).powi(2)
+            };
+            d(a.1).total_cmp(&d(b.1))
+        })
+        .map_or("other", |n| n.0)
+}
+
+/// The colour of the nearest occluder part to pixel `p`, if any.
+fn attribute(p: ImagePoint, occs: &[ImageOccluder]) -> Option<&'static str> {
+    let mut best: Option<(f64, &'static str)> = None;
+    for o in occs {
+        let dh = p.distance(o.h) - o.hr_px;
+        let db = point_segment_distance(p, o.a, o.b) - o.r_px;
+        let (d, c) = if dh < db {
+            (dh, colour_name(o.head))
+        } else {
+            (db, colour_name(o.body))
+        };
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, c));
+        }
+    }
+    // Beyond a generous margin the pixel is not near any occluder (motion
+    // blur smears the matte a little past the body).
+    best.filter(|(d, _)| *d < 40.0).map(|(_, c)| c)
+}
+
+/// Accumulates one frame's sums over the footprint.
+fn accumulate(
+    sums: &mut Sums,
+    fp: &Footprint,
+    truth: &[u16],
+    matte: &[u16],
+    cam: &CameraModel,
+    occs: &[ImageOccluder],
+) -> (f64, f64) {
+    let w = fp.width as usize;
+    let mut painted = 0.0;
+    let mut holes = 0.0;
+    let mut f = 0u64;
+    for (i, inside) in fp.mask.iter().enumerate() {
+        if *inside == 0 {
+            continue;
+        }
+        f += 1;
+        let m = f64::from(truth[i]) / 65535.0;
+        let k = f64::from(matte[i]) / 65535.0;
+        let mk = m * k;
+        let hole = (1.0 - m) * (1.0 - k);
+        painted += mk;
+        holes += hole;
+        sums.occluder += m;
+        if truth[i] == 65535 {
+            sums.pure_occluder += 1;
+            if matte[i] >= 32768 {
+                sums.pure_occluder_painted += 1;
+            }
+        } else if truth[i] == 0 {
+            sums.pure_field += 1;
+            if matte[i] < 32768 {
+                sums.pure_field_holes += 1;
+            }
+        }
+        if mk > 0.0 {
+            let p = ImagePoint::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+            let name = attribute(p, occs).unwrap_or("unattributed");
+            *sums.painted_by_colour.entry(name.to_owned()).or_default() += mk;
+        }
+    }
+    let _ = cam;
+    sums.footprint += f;
+    sums.painted += painted;
+    sums.holes += holes;
+    sums.frames += 1;
+    (ratio(painted, f as f64), ratio(holes, f as f64))
+}
+
+/// One clip's results.
+pub struct ClipResult {
+    pub id: String,
+    pub sums: Sums,
+    pub worst_painted: Worst,
+    pub worst_holes: Worst,
+    pub gpu_ms: Vec<f64>,
+}
+
+/// Which frames of a clip go on the contact sheet.
+fn sheet_frames(frames: u32, count: usize) -> Vec<u32> {
+    (0..count)
+        .map(|k| {
+            (((k as f64 + 0.5) * f64::from(frames) / count as f64).floor() as u32)
+                .min(frames.saturating_sub(1))
+        })
+        .collect()
+}
+
+fn sheet_row(planar: &Planar, keyed: &Keyed, truth: &[u16], fp: &Footprint) -> Vec<Tile> {
+    let (w, h) = (planar.width as usize, planar.height as usize);
+    let stripe = match sheet::stripe_position(fp) {
+        Some(x0) => sheet::field_stripe(fp, x0, STRIPE_HALF_WIDTH_M),
+        None => vec![0.0; w * h],
+    };
+    vec![
+        sheet::picture_tile(planar),
+        sheet::matte_tile(&keyed.matte, w, h),
+        sheet::stripe_tile(planar, &keyed.matte, &stripe),
+        sheet::error_tile(planar, &keyed.matte, truth, &fp.mask),
+    ]
+}
+
+fn eval_clip(
+    dir: &Path,
+    keyer: &mut GpuKeyer,
+    threads: usize,
+    sheet_at: &[u32],
+    integrity: &mut Integrity,
+    rows: &mut Vec<Vec<Tile>>,
+) -> Result<ClipResult, String> {
+    let id = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut clip = match SynthClip::open(dir) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("eval matte: {id}: {e}");
+            integrity.missing_files += 1;
+            return Ok(ClipResult {
+                id,
+                sums: Sums::default(),
+                worst_painted: Worst::default(),
+                worst_holes: Worst::default(),
+                gpu_ms: Vec::new(),
+            });
+        }
+    };
+    let mut sums = Sums::default();
+    let mut worst_painted = Worst::default();
+    let mut worst_holes = Worst::default();
+    let mut gpu_ms = Vec::with_capacity(clip.frames as usize);
+    for n in 0..clip.frames {
+        let line = match clip.truth(n) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("eval matte: {id} frame {n}: {e}");
+                integrity.missing_files += 1;
+                continue;
+            }
+        };
+        let (planar, hash_ok) = match clip.read_frame(n, &line) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("eval matte: {id} frame {n}: {e}");
+                integrity.frames_unreadable += 1;
+                continue;
+            }
+        };
+        if !hash_ok {
+            eprintln!(
+                "eval matte: {id} frame {n}: hash mismatch (decoded frame differs from truth.jsonl)"
+            );
+            integrity.hash_mismatches += 1;
+            continue;
+        }
+        let truth = match clip.matte(n) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("eval matte: {id} frame {n}: {e}");
+                if e.contains("is ") && e.contains("the picture is") {
+                    integrity.size_mismatches += 1;
+                } else {
+                    integrity.missing_files += 1;
+                }
+                continue;
+            }
+        };
+        let Some(cam) = clip.camera(&line) else {
+            eprintln!("eval matte: {id} frame {n}: truth line has no usable camera");
+            integrity.missing_files += 1;
+            continue;
+        };
+        if cam.raster.width != planar.width || cam.raster.height != planar.height {
+            eprintln!("eval matte: {id} frame {n}: camera raster differs from the picture");
+            integrity.size_mismatches += 1;
+            continue;
+        }
+        let fp = footprint::footprint(&cam, &clip.surface, &clip.extent, threads);
+        let keyed = keyer.key(&planar, Some(&fp.mask), u64::from(n))?;
+        let cpu = recount(&keyed.matte, Some(&fp.mask));
+        if cpu != keyed.counts {
+            eprintln!(
+                "eval matte: {id} frame {n}: GPU stats {:?} differ from the CPU recount {:?}",
+                keyed.counts, cpu
+            );
+            integrity.stats_mismatches += 1;
+        }
+        let occs = project_occluders(&cam, &clip.occluders, &line["occluders"]);
+        let (fp_painted, fp_holes) = accumulate(&mut sums, &fp, &truth, &keyed.matte, &cam, &occs);
+        if fp_painted > worst_painted.value || n == 0 {
+            worst_painted = Worst {
+                frame: n,
+                value: fp_painted,
+            };
+        }
+        if fp_holes > worst_holes.value || n == 0 {
+            worst_holes = Worst {
+                frame: n,
+                value: fp_holes,
+            };
+        }
+        if keyed.gpu_ms.is_finite() {
+            gpu_ms.push(keyed.gpu_ms);
+        }
+        if sheet_at.contains(&n) {
+            rows.push(sheet_row(&planar, &keyed, &truth, &fp));
+        }
+        if n % 30 == 29 || n + 1 == clip.frames {
+            eprintln!(
+                "eval matte: {id}: frame {}/{}: footprint {} px, occluder_painted {:.5}, field_holes {:.5}, keyer {:.2} ms",
+                n + 1,
+                clip.frames,
+                fp.count,
+                sums.occluder_painted(),
+                sums.field_holes(),
+                keyed.gpu_ms
+            );
+        }
+    }
+    Ok(ClipResult {
+        id,
+        sums,
+        worst_painted,
+        worst_holes,
+        gpu_ms,
+    })
+}
+
+fn mean_max(v: &[f64]) -> (f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let max = v.iter().copied().fold(0.0, f64::max);
+    (mean, max)
+}
+
+fn sums_json(s: &Sums, worst_painted: Option<Worst>, worst_holes: Option<Worst>) -> Value {
+    let by_colour: serde_json::Map<String, Value> = s
+        .painted_by_colour
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                json!({
+                    "sum_mk": v,
+                    "of_footprint": ratio(*v, s.footprint as f64),
+                    "of_occluder_painted": ratio(*v, s.painted),
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "frames": s.frames,
+        "footprint_px": s.footprint,
+        "occluder_px": s.occluder,
+        "occluder_painted": s.occluder_painted(),
+        "field_holes": s.field_holes(),
+        "occluder_painted_of_occluder": s.occluder_painted_of_occluder(),
+        "field_holes_of_field": s.field_holes_of_field(),
+        "pure_occluder_px": s.pure_occluder,
+        "pure_occluder_px_painted_hard": s.pure_occluder_painted,
+        "pure_field_px": s.pure_field,
+        "pure_field_px_holes_hard": s.pure_field_holes,
+        "occluder_painted_by_colour": by_colour,
+        "worst_frame_occluder_painted": worst_painted.map(|w| json!({ "frame": w.frame, "value": w.value })),
+        "worst_frame_field_holes": worst_holes.map(|w| json!({ "frame": w.frame, "value": w.value })),
+    })
+}
+
+pub fn main(args: &[String]) -> Result<bool, String> {
+    let a = parse(args)?;
+    let (dirs, dataset_id, manifest) = resolve_clips(&a.path)?;
+    let preset_path = match &a.preset {
+        Some(p) => p.clone(),
+        None => super::default_preset_path()?,
+    };
+    let ctx = Context::from_env(&ProcessEnv)?;
+    let gpu = GpuContext::new().map_err(|e| e.to_string())?;
+    let adapter = gpu.describe();
+    println!("eval matte: adapter {adapter}");
+    let mut violations = Vec::new();
+    if ctx.class == EvidenceClass::Ci && !gpu.is_software() {
+        violations.push(format!(
+            "CI evidence needs the software rasterizer, got {adapter}"
+        ));
+    }
+    let mut integrity = Integrity::default();
+    let preset = match super::load_preset(&preset_path) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("eval matte: {e}");
+            integrity.preset_invalid = 1;
+            None
+        }
+    };
+    let preset_sum = std::fs::read(&preset_path)
+        .map(|b| format!("{:016x}", hash::fnv1a64(&b)))
+        .unwrap_or_else(|_| "missing".into());
+    let t0 = std::time::Instant::now();
+    let mut clips = Vec::new();
+    let mut rows: Vec<Vec<Tile>> = Vec::new();
+    let mut total = Sums::default();
+    let mut all_ms = Vec::new();
+    if let Some(preset) = preset {
+        println!(
+            "eval matte: preset {} (name {}, revision {}, {} include, {} exclude, fnv1a64 {preset_sum})",
+            preset_path.display(),
+            preset.name,
+            preset.revision,
+            preset.include.len(),
+            preset.exclude.len()
+        );
+        let mut keyer = GpuKeyer::new(gpu, preset);
+        let per_clip = if a.contact_sheet.is_some() {
+            SHEET_FRAMES.div_ceil(dirs.len().max(1))
+        } else {
+            0
+        };
+        for (ci, dir) in dirs.iter().enumerate() {
+            let remaining = SHEET_FRAMES.saturating_sub(rows.len());
+            let take = per_clip.min(remaining);
+            let frames = SynthClip::open(dir).map(|c| c.frames).unwrap_or(0);
+            let at = sheet_frames(frames, take);
+            let r = eval_clip(dir, &mut keyer, a.threads, &at, &mut integrity, &mut rows)?;
+            let (mean, max) = mean_max(&r.gpu_ms);
+            println!(
+                "T-MATTE: {} ({}/{}): {} frames, footprint {} px, occluder_px {:.1}: occluder_painted {:.5} (of occluder {:.4}), field_holes {:.5} (of field {:.4}); hard: {} of {} pure occluder px painted, {} of {} pure field px holes; worst frame painted {} ({:.5}) holes {} ({:.5}); keyer {:.2} ms mean {:.2} max (rough)",
+                r.id,
+                ci + 1,
+                dirs.len(),
+                r.sums.frames,
+                r.sums.footprint,
+                r.sums.occluder,
+                r.sums.occluder_painted(),
+                r.sums.occluder_painted_of_occluder(),
+                r.sums.field_holes(),
+                r.sums.field_holes_of_field(),
+                r.sums.pure_occluder_painted,
+                r.sums.pure_occluder,
+                r.sums.pure_field_holes,
+                r.sums.pure_field,
+                r.worst_painted.frame,
+                r.worst_painted.value,
+                r.worst_holes.frame,
+                r.worst_holes.value,
+                mean,
+                max
+            );
+            total.merge(&r.sums);
+            all_ms.extend_from_slice(&r.gpu_ms);
+            clips.push(r);
+        }
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let (gpu_mean, gpu_max) = mean_max(&all_ms);
+
+    let judged = [
+        (
+            "occluder_painted",
+            total.occluder_painted(),
+            "ratio",
+            Op::Le,
+            OCCLUDER_PAINTED_LIMIT,
+        ),
+        (
+            "field_holes",
+            total.field_holes(),
+            "ratio",
+            Op::Le,
+            FIELD_HOLES_LIMIT,
+        ),
+        ("footprint_px", total.footprint as f64, "count", Op::Ge, 1.0),
+        (
+            "hash_mismatches",
+            integrity.hash_mismatches as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+        (
+            "missing_files",
+            integrity.missing_files as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+        (
+            "size_mismatches",
+            integrity.size_mismatches as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+        (
+            "stats_mismatches",
+            integrity.stats_mismatches as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+        (
+            "frames_unreadable",
+            integrity.frames_unreadable as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+        (
+            "preset_invalid",
+            integrity.preset_invalid as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+    ];
+    let mut metrics = Vec::new();
+    for (name, value, unit, op, limit) in judged {
+        if !op.holds(value, limit) {
+            violations.push(format!(
+                "{name} = {value:e} {unit} fails {} {limit:e}",
+                op.as_str()
+            ));
+        }
+        metrics.push(Metric::judged(name, value, unit, op, limit));
+    }
+    let mut info: Vec<(String, f64, &str)> = vec![
+        (
+            "occluder_painted_of_occluder".into(),
+            total.occluder_painted_of_occluder(),
+            "ratio",
+        ),
+        (
+            "field_holes_of_field".into(),
+            total.field_holes_of_field(),
+            "ratio",
+        ),
+        ("occluder_px".into(), total.occluder, "px"),
+        (
+            "pure_occluder_px".into(),
+            total.pure_occluder as f64,
+            "count",
+        ),
+        (
+            "pure_occluder_px_painted_hard".into(),
+            total.pure_occluder_painted as f64,
+            "count",
+        ),
+        ("pure_field_px".into(), total.pure_field as f64, "count"),
+        (
+            "pure_field_px_holes_hard".into(),
+            total.pure_field_holes as f64,
+            "count",
+        ),
+        ("clips".into(), clips.len() as f64, "count"),
+        ("frames".into(), total.frames as f64, "count"),
+        (
+            "keyer_gpu_ms_mean_not_a_timing_result".into(),
+            gpu_mean,
+            "ms",
+        ),
+        ("keyer_gpu_ms_max_not_a_timing_result".into(), gpu_max, "ms"),
+    ];
+    for (name, v) in &total.painted_by_colour {
+        info.push((
+            format!("occluder_painted_by_colour.{name}"),
+            ratio(*v, total.footprint as f64),
+            "ratio",
+        ));
+    }
+    for c in &clips {
+        let s = c.id.to_ascii_lowercase();
+        info.push((
+            format!("{s}.occluder_painted"),
+            c.sums.occluder_painted(),
+            "ratio",
+        ));
+        info.push((format!("{s}.field_holes"), c.sums.field_holes(), "ratio"));
+        info.push((
+            format!("{s}.occluder_painted_of_occluder"),
+            c.sums.occluder_painted_of_occluder(),
+            "ratio",
+        ));
+        info.push((
+            format!("{s}.field_holes_of_field"),
+            c.sums.field_holes_of_field(),
+            "ratio",
+        ));
+        info.push((
+            format!("{s}.footprint_px"),
+            c.sums.footprint as f64,
+            "count",
+        ));
+        info.push((
+            format!("{s}.worst_frame_occluder_painted"),
+            c.worst_painted.value,
+            "ratio",
+        ));
+        info.push((
+            format!("{s}.worst_frame_field_holes"),
+            c.worst_holes.value,
+            "ratio",
+        ));
+    }
+    for (name, value, unit) in &info {
+        metrics.push(Metric::info(name, *value, unit));
+    }
+    let checksum = match &manifest {
+        Some(mp) => format!("fnv1a64:{:016x}", suite::file_checksum(mp)?.0),
+        None => {
+            let mut h = 0xCBF2_9CE4_8422_2325_u64;
+            for d in &dirs {
+                if let Ok(b) = std::fs::read(d.join("clip.json")) {
+                    h = hash::fnv1a64_continue(h, &b);
+                }
+            }
+            format!("fnv1a64:{h:016x}")
+        }
+    };
+    let mut notes = vec![
+        format!("adapter: {adapter}"),
+        format!("preset: {} fnv1a64 {preset_sum}", preset_path.display()),
+        "footprint = pixels whose centre ray through the truth camera meets the surface inside the field extent; m = truth occluder weight, k = GPU filtered key; occluder_painted = sum(m k) / F, field_holes = sum((1-m)(1-k)) / F (D-027)".into(),
+        "keyer_gpu_ms is the wall time of the keyer submission (lookup + median + stats), upload and readback excluded: a rough cost, not a timing result".into(),
+    ];
+    if ctx.git.dirty {
+        notes.push("working tree differs from the commit".into());
+    }
+    for v in &violations {
+        eprintln!("{TEST_ID}: {v}");
+    }
+    println!(
+        "T-MATTE: {dataset_id}: {} clips {} frames, footprint {} px, occluder_px {:.1}: occluder_painted {:.5} (limit {OCCLUDER_PAINTED_LIMIT}; of occluder {:.4}), field_holes {:.5} (limit {FIELD_HOLES_LIMIT}; of field {:.4}); hard: {} of {} pure occluder px painted, {} of {} pure field px holes; integrity failures {}; keyer {:.2} ms mean {:.2} max (rough, not a timing result); {elapsed:.1} s",
+        clips.len(),
+        total.frames,
+        total.footprint,
+        total.occluder,
+        total.occluder_painted(),
+        total.occluder_painted_of_occluder(),
+        total.field_holes(),
+        total.field_holes_of_field(),
+        total.pure_occluder_painted,
+        total.pure_occluder,
+        total.pure_field_holes,
+        total.pure_field,
+        integrity.total(),
+        gpu_mean,
+        gpu_max
+    );
+    if !total.painted_by_colour.is_empty() {
+        let mut parts: Vec<(f64, String)> = total
+            .painted_by_colour
+            .iter()
+            .map(|(k, v)| {
+                (
+                    *v,
+                    format!(
+                        "{k} {:.5} ({:.0} %)",
+                        ratio(*v, total.footprint as f64),
+                        100.0 * ratio(*v, total.painted)
+                    ),
+                )
+            })
+            .collect();
+        parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!(
+            "T-MATTE: occluder_painted by nearest occluder colour (of footprint px; share of occluder_painted): {}",
+            parts
+                .into_iter()
+                .map(|p| p.1)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let results = json!({
+        "format": "notele-eval-matte",
+        "format_version": 1,
+        "test": TEST_ID,
+        "limits": { "occluder_painted": OCCLUDER_PAINTED_LIMIT, "field_holes": FIELD_HOLES_LIMIT },
+        "adapter": adapter,
+        "evidence_class": ctx.class.as_str(),
+        "dataset": { "id": dataset_id, "checksum": checksum },
+        "preset": { "path": preset_path.to_string_lossy(), "fnv1a64": preset_sum },
+        "integrity": {
+            "hash_mismatches": integrity.hash_mismatches,
+            "missing_files": integrity.missing_files,
+            "size_mismatches": integrity.size_mismatches,
+            "stats_mismatches": integrity.stats_mismatches,
+            "frames_unreadable": integrity.frames_unreadable,
+            "preset_invalid": integrity.preset_invalid,
+        },
+        "total": sums_json(&total, None, None),
+        "clips": clips.iter().map(|c| json!({
+            "id": c.id,
+            "result": sums_json(&c.sums, Some(c.worst_painted), Some(c.worst_holes)),
+            "keyer_gpu_ms_not_a_timing_result": { "mean": mean_max(&c.gpu_ms).0, "max": mean_max(&c.gpu_ms).1 },
+        })).collect::<Vec<_>>(),
+        "keyer_gpu_ms_not_a_timing_result": { "mean": gpu_mean, "max": gpu_max },
+        "elapsed_s_informational": elapsed,
+    });
+    let out_dir = if a.path.is_dir() {
+        a.path.clone()
+    } else {
+        a.path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    };
+    let out = out_dir.join(RESULTS);
+    let text = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
+    match std::fs::write(&out, text + "\n") {
+        Ok(()) => println!("eval matte: results {}", out.display()),
+        Err(e) => eprintln!("eval matte: could not write {}: {e}", out.display()),
+    }
+    if let Some(p) = &a.contact_sheet {
+        sheet::write_ppm(p, &rows, 4).map_err(|e| format!("{}: {e}", p.display()))?;
+        println!(
+            "eval matte: contact sheet {} ({} rows: picture | keyer matte | magenta stripe under the matte | error map red = occluder painted, blue = field hole)",
+            p.display(),
+            rows.len()
+        );
+    }
+    let dataset = Dataset {
+        id: dataset_id,
+        checksum,
+    };
+    let report = ctx.report(TEST_ID, Some(dataset), metrics, notes)?;
+    Ok(ctx.finish(&report)? && violations.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_and_ratios() {
+        let mut s = Sums::default();
+        let fp = Footprint {
+            width: 4,
+            height: 1,
+            mask: vec![1, 1, 1, 0],
+            field_xy: vec![[0.0; 2]; 4],
+            count: 3,
+        };
+        // Pixels: pure occluder painted, pure field hole, half occluder half key.
+        let truth = [65535u16, 0, 32768, 0];
+        let matte = [65535u16, 0, 32768, 65535];
+        let cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(1),
+        );
+        let (p, h) = accumulate(&mut s, &fp, &truth, &matte, &cam, &[]);
+        assert_eq!(s.footprint, 3);
+        let m2 = 32768.0 / 65535.0;
+        assert!((s.painted - (1.0 + m2 * m2)).abs() < 1e-9);
+        assert!((s.holes - (1.0 + (1.0 - m2) * (1.0 - m2))).abs() < 1e-9);
+        assert_eq!((s.pure_occluder, s.pure_occluder_painted), (1, 1));
+        assert_eq!((s.pure_field, s.pure_field_holes), (1, 1));
+        assert!((p - s.painted / 3.0).abs() < 1e-12 && (h - s.holes / 3.0).abs() < 1e-12);
+        assert_eq!(
+            s.painted_by_colour
+                .get("unattributed")
+                .copied()
+                .unwrap_or(0.0),
+            s.painted
+        );
+        let mut t = Sums::default();
+        t.merge(&s);
+        t.merge(&s);
+        assert_eq!(t.footprint, 6);
+        assert!((t.occluder_painted() - s.occluder_painted()).abs() < 1e-12);
+        assert_eq!(Sums::default().occluder_painted(), 0.0);
+        assert_eq!(colour_name([0.95, 0.95, 0.95]), "white");
+        assert_eq!(colour_name([0.12, 0.22, 0.78]), "blue");
+        assert_eq!(colour_name([0.9, 0.75, 0.65]), "skin-light");
+        assert_eq!(sheet_frames(90, 2), vec![22, 67]);
+        assert_eq!(sheet_frames(3, 6), vec![0, 0, 1, 1, 2, 2]);
+        assert!(sheet_frames(0, 2).iter().all(|f| *f == 0));
+    }
+
+    #[test]
+    fn cli_arguments_and_input_resolution() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["d".into(), "--threads".into(), "0".into()]).is_err());
+        let a = parse(&[
+            "d".into(),
+            "--preset".into(),
+            "p".into(),
+            "--contact-sheet".into(),
+            "s.ppm".into(),
+        ])
+        .unwrap();
+        assert_eq!(a.preset, Some(PathBuf::from("p")));
+        assert_eq!(a.contact_sheet, Some(PathBuf::from("s.ppm")));
+        assert!(resolve_clips(Path::new("/nonexistent/notele")).is_err());
+        let dir = std::env::temp_dir().join(format!("notele-eval-matte-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("x")).unwrap();
+        assert!(resolve_clips(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
