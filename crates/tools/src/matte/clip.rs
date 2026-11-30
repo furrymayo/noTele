@@ -648,18 +648,18 @@ pub fn planar_from_bytes(bytes: &[u8], width: u32, height: u32) -> Option<Planar
 }
 
 /// A frame source of either kind.
-pub enum Source {
+pub enum ClipSource {
     Synth(Box<SynthClip>),
     Ffmpeg(FfmpegClip),
 }
 
-impl Source {
+impl ClipSource {
     /// A synthetic clip directory, the `clip.mov` inside one (read as its
     /// directory), or any other file through FFmpeg.
-    pub fn open(path: &Path) -> Result<Source, String> {
+    pub fn open(path: &Path) -> Result<ClipSource, String> {
         if path.is_dir() {
             if is_synth_clip(path) {
-                return Ok(Source::Synth(Box::new(SynthClip::open(path)?)));
+                return Ok(ClipSource::Synth(Box::new(SynthClip::open(path)?)));
             }
             return Err(format!(
                 "{}: a directory without a notele-synth clip.json",
@@ -673,29 +673,29 @@ impl Source {
             && path.file_name().is_some_and(|n| n == "clip.mov")
             && is_synth_clip(dir)
         {
-            return Ok(Source::Synth(Box::new(SynthClip::open(dir)?)));
+            return Ok(ClipSource::Synth(Box::new(SynthClip::open(dir)?)));
         }
-        Ok(Source::Ffmpeg(FfmpegClip::open(path)?))
+        Ok(ClipSource::Ffmpeg(FfmpegClip::open(path)?))
     }
 
     pub fn frames(&self) -> u32 {
         match self {
-            Source::Synth(s) => s.frames,
-            Source::Ffmpeg(f) => f.frames,
+            ClipSource::Synth(s) => s.frames,
+            ClipSource::Ffmpeg(f) => f.frames,
         }
     }
 
     pub fn size(&self) -> (u32, u32) {
         match self {
-            Source::Synth(s) => (s.width(), s.height()),
-            Source::Ffmpeg(f) => (f.width, f.height),
+            ClipSource::Synth(s) => (s.width(), s.height()),
+            ClipSource::Ffmpeg(f) => (f.width, f.height),
         }
     }
 
     pub fn describe(&self) -> String {
         match self {
-            Source::Synth(s) => format!("{} (synthetic clip, read natively)", s.dir.display()),
-            Source::Ffmpeg(f) => format!("{} (decoded by the ffmpeg CLI)", f.path.display()),
+            ClipSource::Synth(s) => format!("{} (synthetic clip, read natively)", s.dir.display()),
+            ClipSource::Ffmpeg(f) => format!("{} (decoded by the ffmpeg CLI)", f.path.display()),
         }
     }
 
@@ -703,7 +703,7 @@ impl Source {
     /// against `truth.jsonl`; a mismatch is an error.
     pub fn read_frame(&mut self, n: u32) -> Result<Planar, String> {
         match self {
-            Source::Synth(s) => {
+            ClipSource::Synth(s) => {
                 let line = s.truth(n)?;
                 let (p, ok) = s.read_frame(n, &line)?;
                 if !ok {
@@ -714,7 +714,7 @@ impl Source {
                 }
                 Ok(p)
             }
-            Source::Ffmpeg(f) => f.read_frame(n),
+            ClipSource::Ffmpeg(f) => f.read_frame(n),
         }
     }
 }
@@ -775,7 +775,7 @@ mod tests {
         let b = p.to_bytes();
         assert_eq!(planar_from_bytes(&b, 4, 2).unwrap(), p);
         assert!(planar_from_bytes(&b[..10], 4, 2).is_none());
-        assert!(Source::open(Path::new("/nonexistent/notele")).is_err());
+        assert!(ClipSource::open(Path::new("/nonexistent/notele")).is_err());
     }
 
     #[test]

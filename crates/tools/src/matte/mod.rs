@@ -10,7 +10,7 @@
 //! - `contact-sheet matte` ([`contact`]): picture, matte and test stripe on
 //!   real or synthetic clips.
 //!
-//! Frames come from [`clip::Source`]: synthetic clips natively with the
+//! Frames come from [`clip::ClipSource`]: synthetic clips natively with the
 //! truth hash check, anything else through the FFmpeg CLI.
 
 pub mod clip;
@@ -238,7 +238,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
 /// bumps `revision`, writes atomically, prints the entry.
 fn sample(args: &[String]) -> Result<bool, String> {
     let a = parse_sample(args)?;
-    let mut src = clip::Source::open(&a.clip)?;
+    let mut src = clip::ClipSource::open(&a.clip)?;
     if a.frame >= src.frames() {
         return Err(format!(
             "matte sample: frame {} is beyond the clip's {} frames",

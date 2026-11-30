@@ -12,7 +12,7 @@
 //! 2. Nothing is fabricated.
 
 use super::GpuKeyer;
-use super::clip::{self, Source};
+use super::clip::{self, ClipSource};
 use super::footprint;
 use super::sheet::{self, Tile};
 use notele_render::GpuContext;
@@ -144,7 +144,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let mut keyer = GpuKeyer::new(gpu, preset);
     let mut rows: Vec<Vec<Tile>> = Vec::new();
     for c in &clips {
-        let mut src = Source::open(c)?;
+        let mut src = ClipSource::open(c)?;
         let (w, h) = src.size();
         println!(
             "contact-sheet matte: {}: {} frames {w}x{h}",
@@ -154,7 +154,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         for n in spread(src.frames(), a.frames) {
             let planar = src.read_frame(n)?;
             let stripe = match &src {
-                Source::Synth(s) => {
+                ClipSource::Synth(s) => {
                     let line = s.truth(n)?;
                     match s.camera(&line) {
                         Some(cam) => {
@@ -169,7 +169,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                         None => sheet::image_band(w as usize, h as usize),
                     }
                 }
-                Source::Ffmpeg(_) => sheet::image_band(w as usize, h as usize),
+                ClipSource::Ffmpeg(_) => sheet::image_band(w as usize, h as usize),
             };
             let keyed = keyer.key(&planar, None, u64::from(n))?;
             println!(
