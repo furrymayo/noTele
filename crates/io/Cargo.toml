@@ -12,6 +12,12 @@ license.workspace = true
 # the host needs GStreamer >= 1.24 development files and the core, base,
 # good and libav plugins (`scripts/bootstrap.sh`).
 file = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
+# NDI input (card M2-01, docs/SPEC.md §12.3, D-009, D-029) through GStreamer's
+# NDI plugin (gst-plugin-ndi, MPL-2.0), which loads the NDI runtime at run
+# time. No new crate and nothing NDI is linked: the build needs only what
+# `file` needs. Without the plugin or the runtime the input reports "NDI
+# unavailable".
+ndi = ["file"]
 
 [dependencies]
 notele-core = { path = "../core" }

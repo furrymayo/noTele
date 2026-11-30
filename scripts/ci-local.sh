@@ -4,7 +4,8 @@
 # the same gate as a green CI run (on Linux, with the software rasterizer).
 #
 # Steps, in order:
-#   1. repository hygiene         (scripts/check-hygiene.sh; T-HYGIENE)
+#   1. repository hygiene         (scripts/check-hygiene.sh; T-HYGIENE) and
+#      the real-footage manifest  (scripts/check-testdata.sh, M2-01)
 #   2. GPU: select Mesa lavapipe  (software Vulkan, CPU only), never a real GPU
 #   3. cargo fmt --all --check
 #   4. cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -13,6 +14,8 @@
 #      is installed, the synth end-to-end T-FILEIO test (NOT RUN otherwise;
 #      CI installs it and passes --require-ffmpeg, D-025); with GStreamer,
 #      clippy and the tests of the file backend (--features file, M2-06)
+#      and of the NDI input and record-ndi (--features ndi, M2-01; no NDI
+#      runtime on CI, so the "NDI unavailable" path is what runs there)
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
@@ -88,6 +91,16 @@ bash scripts/check-hygiene.sh || hygiene_rc=$?
 if [ "$hygiene_rc" -ne 0 ]; then
   # Stop here: nothing is worth building on a tree that breaks AGENTS.md rule 9.
   echo "ci-local: FAIL (hygiene, exit $hygiene_rc)" >&2
+  exit 1
+fi
+# The real-footage manifest and checksum list (card M2-01, D-029): its format
+# here, its own pass/fail fixtures, and the clips only where a footage
+# directory holds some (never on CI).
+echo "--- real-footage manifest (scripts/check-testdata.sh)"
+bash scripts/check-testdata.sh --self-test >/dev/null || hygiene_rc=1
+bash scripts/check-testdata.sh || hygiene_rc=1
+if [ "$hygiene_rc" -ne 0 ]; then
+  echo "ci-local: FAIL (scripts/check-testdata.sh)" >&2
   exit 1
 fi
 
@@ -166,6 +179,21 @@ if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/de
   cargo clippy -p notele-io --features file --all-targets --locked -- -D warnings
   cargo clippy -p notele-tools --features fileio --all-targets --locked -- -D warnings
   NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-io --features file --locked -- --nocapture
+  # NDI input and record-ndi (card M2-01, D-029): build on what `file`
+  # builds on. Without GStreamer's NDI plugin or the NDI runtime (CI) the
+  # tests prove the "NDI unavailable" exit; the format check, widening and
+  # recorder run on GStreamer test sources everywhere.
+  cargo clippy -p notele-io --features ndi --all-targets --locked -- -D warnings
+  cargo clippy -p notele-tools --features ndi --all-targets --locked -- -D warnings
+  NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-io --features ndi --locked ndi:: -- --nocapture
+  NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-tools --features ndi --locked record_ndi -- --nocapture
+  ndi_rc=0
+  ndi_out=$(cargo run -q -p notele-tools --features ndi --locked -- record-ndi --list --wait 1 2>&1) || ndi_rc=$?
+  echo "$ndi_out"
+  case "$ndi_rc:$ndi_out" in
+    0:*|2:*"NDI unavailable: "*) ;;
+    *) echo "ci-local: record-ndi --list: exit $ndi_rc without the 'NDI unavailable' report" >&2; exit 1 ;;
+  esac
 elif [ "$require_gstreamer" -eq 1 ]; then
   echo "ci-local: GStreamer or the FFmpeg CLI not found; --require-gstreamer needs both (scripts/bootstrap.sh --print --ci, D-026)" >&2
   exit 1

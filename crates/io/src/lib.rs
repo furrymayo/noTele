@@ -18,6 +18,9 @@ use notele_core::video::{AncPacket, AudioFormat, PixelLayout, VideoFormat};
 #[cfg(feature = "file")]
 pub mod file;
 
+#[cfg(feature = "ndi")]
+pub mod ndi;
+
 /// A writable frame buffer, normally a frame-ring slot (SPEC §13.1). Plane
 /// offsets and strides for each [`PixelLayout`] are defined in SPEC §6.3.
 pub struct FrameBufMut<'a> {
