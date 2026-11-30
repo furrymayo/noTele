@@ -11,15 +11,17 @@
 //! (docs/DECISIONS.md D-022).
 //! Card M1-05: `synth suite` / `synth verify` (the `SYN-P1` suite) and
 //! `eval synline` (T-SYNLINE, docs/DECISIONS.md D-024).
+//! Card M2-02: `annotate`, the annotation tool (docs/DECISIONS.md D-028).
 //! Card M2-04: `matte sample` / `matte preset`, `eval matte` (T-MATTE) and
 //! `contact-sheet matte` (docs/DECISIONS.md D-027).
-//! Not implemented yet: the annotator and the other evaluation tools
-//! (docs/PLAN.md M2 onward); asking for them exits with status 2.
+//! Not implemented yet: the other evaluation tools (docs/PLAN.md M2
+//! onward); asking for them exits with status 2.
 //!
 //! Exit status of every command: 0 = checked and clean (or `not-run` with
 //! clean values), 1 = the check found violations or a report failed,
 //! 2 = usage or internal error (nothing was judged).
 
+mod annotate;
 mod conv;
 mod eval;
 mod fileio;
@@ -124,7 +126,21 @@ Every lint writes a report when a report directory is configured
 Evidence class: $NOTELE_EVIDENCE (developer|ci|target|hil); default ci on
 GitHub Actions, developer elsewhere.
 
-Not implemented yet (docs/PLAN.md M2 onward): annotate, the other evals.
+annotation (docs/PLAN.md M2-02, docs/DECISIONS.md D-028; needs ffprobe/ffmpeg):
+  annotate <clip> [--sport <preset|file.toml>] [--frames <list>] [--out <file.json>]
+           [--port <n>] [--no-browser]
+                   click field points (marking crossings and mark centres by
+                   marking id), true line positions and occluder masks in a
+                   local browser page; saves JSON to ann/ next to the manifest
+  annotate check <file.json> [--sport <preset|file.toml>] [--clip <synth clip dir>]
+                   validate a file; with a synth clip, measure it against the
+                   ground truth (0.5 px)
+  annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>] [--seed <n>]
+                   [--out <file.json>]
+                   annotate by simulated clicks through snap and the file
+                   format, then measure against the ground truth (0.5 px)
+
+Not implemented yet (docs/PLAN.md M2 onward): the other evals.
 ";
 
 fn main() -> ExitCode {
@@ -149,6 +165,7 @@ fn run(args: &[String]) -> u8 {
         "sport" => sport::main(rest),
         "synth" => synth::main(rest),
         "eval" => eval::main(rest),
+        "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),
         "contact-sheet" => match rest.first().map(String::as_str) {
             Some("matte") => matte::contact::main(&rest[1..]),

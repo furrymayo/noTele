@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>noTele annotate</title>
+<style>
+  :root { color-scheme: dark; --bg:#16181c; --panel:#1f2228; --line:#343842; --fg:#e6e6e6; --dim:#9aa0aa; --acc:#4fa3ff; --warn:#ffb347; --bad:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:13px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); display:grid; grid-template-columns:150px 1fr 330px; height:100vh; overflow:hidden; }
+  #frames, #side { background:var(--panel); overflow:auto; padding:8px; }
+  #frames { border-right:1px solid var(--line); }
+  #side { border-left:1px solid var(--line); }
+  #frames button { display:block; width:100%; text-align:left; margin:2px 0; }
+  #frames button.cur { outline:2px solid var(--acc); }
+  #frames .count { float:right; color:var(--dim); }
+  #view { position:relative; overflow:hidden; cursor:crosshair; }
+  #cv { position:absolute; left:0; top:0; }
+  #hud { position:absolute; left:8px; bottom:8px; background:#000a; padding:4px 8px; border-radius:4px; pointer-events:none; white-space:pre; }
+  h3 { margin:12px 0 4px; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); }
+  button, select, input { font:inherit; background:#2a2e36; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:3px 6px; }
+  button:hover { border-color:var(--acc); }
+  .row { display:flex; gap:6px; align-items:center; margin:4px 0; flex-wrap:wrap; }
+  .row label { min-width:54px; color:var(--dim); }
+  .row select { flex:1; min-width:0; }
+  .modes button.on { background:var(--acc); color:#000; }
+  #status { margin-top:6px; min-height:2.8em; color:var(--dim); }
+  #status.bad { color:var(--bad); } #status.ok { color:#7bd88f; }
+  #items div { display:flex; justify-content:space-between; gap:4px; padding:1px 0; border-bottom:1px solid #2a2e36; }
+  #items div span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #items button { padding:0 5px; }
+  #map { width:100%; background:#0d3b1e; border-radius:4px; cursor:pointer; }
+  .help { color:var(--dim); font-size:12px; }
+  #dirty { color:var(--warn); }
+</style>
+</head>
+<body>
+<div id="frames"><h3>Frames</h3><div id="flist"></div></div>
+<div id="view"><canvas id="cv"></canvas><div id="hud"></div></div>
+<div id="side">
+  <div><b id="clipname"></b><br><span class="help" id="clipinfo"></span></div>
+  <h3>Tool</h3>
+  <div class="row modes">
+    <button data-mode="crossing" title="1">Crossing</button>
+    <button data-mode="centre" title="2">Mark centre</button>
+    <button data-mode="line" title="3">Line</button>
+    <button data-mode="occluder" title="4">Occluder</button>
+  </div>
+  <div class="row"><label>Marking A</label><select id="selA"></select></div>
+  <div class="row" id="rowB"><label>Marking B</label><select id="selB"></select></div>
+  <div class="row" id="rowOcc"><label>Label</label><input id="occLabel" value="player" style="flex:1"><button id="occClose">Close polygon</button></div>
+  <div class="row"><label>Snap</label><input type="checkbox" id="snap" checked><span class="help">refine the click from the picture (S)</span></div>
+  <h3>Field map (click a line to pick it)</h3>
+  <canvas id="map" height="150"></canvas>
+  <div class="help" id="maphint">Click picks Marking A; Shift-click picks Marking B.</div>
+  <div id="status"></div>
+  <h3>On this frame</h3>
+  <div id="items"></div>
+  <div class="row"><label>Note</label><input id="note" style="flex:1" placeholder="e.g. gate off: crowd shot"></div>
+  <h3>File</h3>
+  <div class="help" id="outpath"></div>
+  <div class="row"><button id="save">Save (Ctrl-S)</button><button id="quit">Quit</button><span id="dirty"></span></div>
+  <h3>Keys</h3>
+  <div class="help">Wheel zooms, right-drag or Space-drag pans, F fits.<br>
+  1–4 pick the tool. Backspace undoes the last click on this frame.<br>
+  Crossing: click where the two lines' centre lines cross.<br>
+  Line: click several spots along the line's centre; zoom in close.<br>
+  Occluder: click the outline, then Enter or Close polygon. Esc cancels.<br>
+  [ and ] change frame.</div>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let S = null;            // session
+let ann = null;          // annotations JSON (file format)
+let byFrame = new Map(); // frame -> {points, lines, occluders, note}
+let cur = 0;             // index into S.frames
+let mode = "crossing";
+let draft = [];          // occluder vertices in progress
+let dirty = false;
+const history = []; // {frame, undo} per click, newest last
+const imgs = new Map();
+let view = { s: 1, x: 0, y: 0 };
+const cv = $("cv"), ctx = cv.getContext("2d");
+
+function status(msg, cls) { const e = $("status"); e.textContent = msg; e.className = cls || ""; }
+function setDirty(d) { dirty = d; $("dirty").textContent = d ? "unsaved changes" : ""; }
+function frameNo() { return S.frames[cur]; }
+function fa(n) {
+  if (!byFrame.has(n)) byFrame.set(n, { frame: n, points: [], lines: [], occluders: [], note: "" });
+  return byFrame.get(n);
+}
+const stripes = () => S.markings.filter((m) => m.stripe);
+const markingById = (id) => S.markings.find((m) => m.id === id);
+
+async function load() {
+  S = await (await fetch("/api/session")).json();
+  ann = S.annotations;
+  for (const f of ann.frames) byFrame.set(f.frame, f);
+  $("clipname").textContent = S.clip.path;
+  $("clipinfo").textContent = `${S.clip.width} × ${S.clip.height}, ${S.clip.frames} frames · sport ${S.sport.id}`;
+  $("outpath").textContent = S.out;
+  for (const sel of [$("selA"), $("selB")]) {
+    for (const cls of ["line", "short_mark"]) {
+      const g = document.createElement("optgroup");
+      g.label = cls === "line" ? "Lines" : "Short marks";
+      for (const m of stripes().filter((m) => m.class === cls)) {
+        const o = document.createElement("option");
+        o.value = m.id; o.textContent = m.id; g.appendChild(o);
+      }
+      sel.appendChild(g);
+    }
+  }
+  const lines = stripes().filter((m) => m.class === "line");
+  if (lines.length > 1) { $("selA").value = lines[0].id; $("selB").value = lines[1].id; }
+  buildFrames(); setMode("crossing"); drawMap(); await gotoFrame(0);
+}
+
+function buildFrames() {
+  const l = $("flist"); l.innerHTML = "";
+  S.frames.forEach((n, i) => {
+    const b = document.createElement("button");
+    const f = byFrame.get(n);
+    const c = f ? f.points.length + f.lines.length + f.occluders.length : 0;
+    b.innerHTML = `${n}<span class="count">${c || ""}</span>`;
+    if (i === cur) b.className = "cur";
+    b.onclick = () => gotoFrame(i);
+    l.appendChild(b);
+  });
+}
+
+async function gotoFrame(i) {
+  cur = Math.max(0, Math.min(S.frames.length - 1, i)); draft = [];
+  const n = frameNo();
+  if (!imgs.has(n)) {
+    const im = new Image();
+    // onload, not decode(): decode() can stay pending while the tab is in
+    // the background, which left the first frame unfitted.
+    await new Promise((res) => {
+      im.onload = res;
+      im.onerror = () => { status(`frame ${n} did not load`, "bad"); res(); };
+      im.src = `/frame/${n}.bmp`;
+    });
+    imgs.set(n, im);
+  }
+  $("note").value = fa(n).note;
+  buildFrames(); if (view.s === 1 && view.x === 0) fit(); listItems(); draw();
+}
+
+function fit() {
+  const r = $("view").getBoundingClientRect();
+  cv.width = r.width; cv.height = r.height;
+  view.s = Math.min(r.width / S.clip.width, r.height / S.clip.height);
+  view.x = (r.width - S.clip.width * view.s) / 2; view.y = (r.height - S.clip.height * view.s) / 2;
+}
+const toImg = (px, py) => [(px - view.x) / view.s, (py - view.y) / view.s];
+const toScr = (u, v) => [u * view.s + view.x, v * view.s + view.y];
+
+function cross(u, v, col, size) {
+  const [x, y] = toScr(u, v); ctx.strokeStyle = col; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(x - size, y); ctx.lineTo(x + size, y); ctx.moveTo(x, y - size); ctx.lineTo(x, y + size); ctx.stroke();
+}
+function draw() {
+  const r = $("view").getBoundingClientRect();
+  if (cv.width !== Math.round(r.width) || cv.height !== Math.round(r.height)) { cv.width = r.width; cv.height = r.height; }
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = "#000"; ctx.fillRect(0, 0, cv.width, cv.height);
+  const im = imgs.get(frameNo());
+  if (im) { ctx.imageSmoothingEnabled = view.s < 2; ctx.drawImage(im, view.x, view.y, S.clip.width * view.s, S.clip.height * view.s); }
+  const f = fa(frameNo());
+  for (const o of f.occluders) poly(o.polygon.map((p) => [p.u, p.v]), "#ff6bcb", true, o.label);
+  if (draft.length) poly(draft, "#ffd36b", false, "");
+  for (const l of f.lines) {
+    ctx.strokeStyle = "#4fa3ff"; ctx.lineWidth = 1; ctx.beginPath();
+    l.samples.forEach((s, k) => { const [x, y] = toScr(s.u, s.v); k ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke();
+    for (const s of l.samples) cross(s.u, s.v, s.snapped ? "#4fa3ff" : "#ffb347", 6);
+    label(l.samples[0], l.marking, "#4fa3ff");
+  }
+  for (const p of f.points) {
+    cross(p.u, p.v, p.snapped ? "#7bd88f" : "#ffb347", 9);
+    label(p, p.kind === "crossing" ? `${p.a} × ${p.b}` : p.marking, "#7bd88f");
+  }
+}
+function label(p, t, col) {
+  if (!p) return; const [x, y] = toScr(p.u, p.v);
+  ctx.font = "12px system-ui"; ctx.fillStyle = "#000c"; const w = ctx.measureText(t).width;
+  ctx.fillRect(x + 8, y - 20, w + 6, 16); ctx.fillStyle = col; ctx.fillText(t, x + 11, y - 8);
+}
+function poly(pts, col, closed, lab) {
+  ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.beginPath();
+  pts.forEach(([u, v], k) => { const [x, y] = toScr(u, v); k ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  if (closed) ctx.closePath(); ctx.stroke();
+  if (closed && lab && pts.length) label({ u: pts[0][0], v: pts[0][1] }, lab, col);
+}
+
+function listItems() {
+  const f = fa(frameNo()), box = $("items"); box.innerHTML = "";
+  const add = (txt, del) => {
+    const d = document.createElement("div"); const s = document.createElement("span"); s.textContent = txt;
+    const b = document.createElement("button"); b.textContent = "×"; b.title = "delete";
+    b.onclick = () => { del(); for (let i = history.length - 1; i >= 0; i--) if (history[i].frame === f.frame) history.splice(i, 1); setDirty(true); listItems(); draw(); buildFrames(); };
+    d.append(s, b); box.appendChild(d);
+  };
+  f.points.forEach((p, i) => add(`${p.kind === "crossing" ? p.a + " × " + p.b : "centre " + p.marking} (${p.u.toFixed(1)}, ${p.v.toFixed(1)})${p.snapped ? "" : " · by hand"}`, () => f.points.splice(i, 1)));
+  f.lines.forEach((l, i) => add(`line ${l.marking}: ${l.samples.length} samples` + (l.samples.length < 2 ? " (needs a second; not saved)" : ""), () => f.lines.splice(i, 1)));
+  f.occluders.forEach((o, i) => add(`occluder ${o.label}: ${o.polygon.length} vertices`, () => f.occluders.splice(i, 1)));
+  if (!box.children.length) box.innerHTML = '<span class="help">nothing yet</span>';
+}
+
+function setMode(m) {
+  mode = m; draft = [];
+  document.querySelectorAll(".modes button").forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
+  $("rowB").style.display = m === "crossing" ? "" : "none";
+  $("rowOcc").style.display = m === "occluder" ? "" : "none";
+  $("selA").disabled = m === "occluder";
+  draw();
+}
+
+async function snapAt(kind, u, v, hint) {
+  if (!$("snap").checked) return { u, v, snapped: false, detail: "placed by hand" };
+  const r = await (await fetch("/api/snap", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ frame: frameNo(), kind, u, v, hint }) })).json();
+  if (r.ok) return { u: r.u, v: r.v, snapped: true, detail: r.detail };
+  return { error: r.error };
+}
+
+async function clickAt(u, v) {
+  const n = frameNo(), f = fa(n);
+  if (u < 0 || v < 0 || u > S.clip.width || v > S.clip.height) return;
+  if (mode === "occluder") { draft.push([u, v]); draw(); return; }
+  const A = $("selA").value, B = $("selB").value;
+  if (mode === "crossing") {
+    if (A === B) return status("Marking A and B must differ", "bad");
+    const s = await snapAt("crossing", u, v);
+    if (s.error) return status(`${s.error}. Nothing placed.`, "bad");
+    const before = f.points.slice();
+    f.points = f.points.filter((p) => !(p.kind === "crossing" && ((p.a === A && p.b === B) || (p.a === B && p.b === A))));
+    f.points.push({ kind: "crossing", a: A, b: B, u: s.u, v: s.v, snapped: s.snapped, click: { u, v } });
+    history.push({ frame: n, undo: () => { f.points = before; } });
+    status(`${A} × ${B}: ${s.detail}`, "ok");
+  } else if (mode === "centre") {
+    const m = markingById(A);
+    if (!m || m.class !== "short_mark") status("Tip: mark centre is meant for short marks (hashes, ticks)", "");
+    const s = await snapAt("centre", u, v);
+    if (s.error) return status(`${s.error}. Nothing placed.`, "bad");
+    const before = f.points.slice();
+    f.points = f.points.filter((p) => !(p.kind === "centre" && p.marking === A));
+    f.points.push({ kind: "centre", marking: A, u: s.u, v: s.v, snapped: s.snapped, click: { u, v } });
+    history.push({ frame: n, undo: () => { f.points = before; } });
+    status(`centre of ${A}: ${s.detail}`, "ok");
+  } else if (mode === "line") {
+    let l = f.lines.find((x) => x.marking === A);
+    let hint = null;
+    if (l && l.samples.length) { const a = l.samples[0], b = l.samples[l.samples.length - 1]; hint = [[a.u, a.v], [b.u, b.v]]; }
+    const s = await snapAt("line", u, v, hint);
+    if (s.error) return status(`${s.error}. Nothing placed.`, "bad");
+    if (!l) { l = { marking: A, samples: [] }; f.lines.push(l); }
+    l.samples.push({ u: s.u, v: s.v, snapped: s.snapped, click: { u, v } });
+    const line = l;
+    history.push({ frame: n, undo: () => { line.samples.pop(); if (!line.samples.length) f.lines.splice(f.lines.indexOf(line), 1); } });
+    status(`line ${A} sample ${l.samples.length}: ${s.detail}` + (l.samples.length < 2 ? ". Add a second sample on this line: a line is saved once two samples agree." : ""), "ok");
+  }
+  setDirty(true); listItems(); buildFrames(); draw();
+}
+
+function closeOccluder() {
+  if (draft.length < 3) return status("an occluder needs at least 3 points", "bad");
+  const f = fa(frameNo());
+  f.occluders.push({ label: $("occLabel").value.trim() || "occluder", polygon: draft.map(([u, v]) => ({ u, v })) });
+  history.push({ frame: frameNo(), undo: () => { f.occluders.pop(); } });
+  draft = []; setDirty(true); listItems(); buildFrames(); draw(); status("occluder added", "ok");
+}
+
+function undo() {
+  if (draft.length) { draft.pop(); draw(); return; }
+  const n = frameNo();
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].frame === n) {
+      history.splice(i, 1)[0].undo(); setDirty(true); listItems(); buildFrames(); draw();
+      status("undone", ""); return;
+    }
+  }
+  status("nothing to undo on this frame", "");
+}
+
+// A line is written once it has two samples (D-028): the second is checked
+// against the first, a lone one cannot be. One-sample lines stay on the
+// page, are not saved, and are named in the status line.
+function annotationsJson() {
+  const frames = [...byFrame.values()]
+    .map((f) => ({ ...f, lines: f.lines.filter((l) => l.samples.length >= 2) }))
+    .filter((f) => f.points.length || f.lines.length || f.occluders.length || f.note)
+    .sort((a, b) => a.frame - b.frame);
+  return { ...ann, frames };
+}
+function heldBack() {
+  const out = [];
+  for (const f of byFrame.values()) for (const l of f.lines) if (l.samples.length < 2) out.push(`frame ${f.frame} ${l.marking}`);
+  return out;
+}
+
+async function save() {
+  const r = await (await fetch("/api/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(annotationsJson()) })).json();
+  const held = heldBack();
+  if (r.ok && held.length) { status(`saved ${r.path}; not saved (one sample, add a second): ${held.join(", ")}`, ""); }
+  else if (r.ok) { setDirty(false); status(`saved ${r.path}`, "ok"); }
+  else status("not saved:\n" + r.problems.join("\n"), "bad");
+}
+
+// --- field map ------------------------------------------------------------
+let mapT = null;
+function drawMap() {
+  const c = $("map"), g = c.getContext("2d");
+  c.width = c.clientWidth;
+  const [x0, x1, y0, y1] = S.extent, pad = 6;
+  const s = Math.min((c.width - 2 * pad) / (x1 - x0), (c.height - 2 * pad) / (y1 - y0));
+  mapT = { s, ox: pad - x0 * s + ((c.width - 2 * pad) - (x1 - x0) * s) / 2, oy: pad + y1 * s };
+  const P = (x, y) => [mapT.ox + x * s, mapT.oy - y * s];
+  g.fillStyle = "#0d3b1e"; g.fillRect(0, 0, c.width, c.height);
+  const A = $("selA").value, B = $("selB").value;
+  for (const m of S.markings) {
+    if (m.stripe) {
+      const sel = m.id === A ? "#4fa3ff" : (m.id === B && mode === "crossing") ? "#ffb347" : "#ddd";
+      g.strokeStyle = sel; g.lineWidth = sel === "#ddd" ? 1 : 3; g.beginPath();
+      g.moveTo(...P(...m.stripe.a)); g.lineTo(...P(...m.stripe.b)); g.stroke();
+    } else if (m.outline.length) {
+      g.strokeStyle = "#8a8"; g.lineWidth = 0.5; g.beginPath();
+      m.outline.forEach((p, k) => k ? g.lineTo(...P(...p)) : g.moveTo(...P(...p))); g.closePath(); g.stroke();
+    }
+  }
+}
+function segDist(px, py, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+  const t = l2 ? Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / l2)) : 0;
+  return Math.hypot(px - a[0] - t * dx, py - a[1] - t * dy);
+}
+$("map").addEventListener("click", (e) => {
+  const r = e.target.getBoundingClientRect();
+  const x = (e.clientX - r.left - mapT.ox) / mapT.s, y = (mapT.oy - (e.clientY - r.top)) / mapT.s;
+  let best = null, bd = 1e9;
+  for (const m of stripes()) { const d = segDist(x, y, m.stripe.a, m.stripe.b); if (d < bd) { bd = d; best = m; } }
+  if (!best) return;
+  (e.shiftKey ? $("selB") : $("selA")).value = best.id;
+  status(`${e.shiftKey ? "B" : "A"} = ${best.id} (${best.label}${best.ordinal !== null ? " " + best.ordinal : ""})`, "");
+  drawMap();
+});
+$("selA").onchange = drawMap; $("selB").onchange = drawMap;
+
+// --- view interaction --------------------------------------------------------
+let pan = null, space = false;
+const V = $("view");
+V.addEventListener("contextmenu", (e) => e.preventDefault());
+V.addEventListener("mousedown", (e) => {
+  const r = cv.getBoundingClientRect();
+  if (e.button === 2 || space) { pan = [e.clientX, e.clientY, view.x, view.y]; return; }
+  if (e.button === 0) { const [u, v] = toImg(e.clientX - r.left, e.clientY - r.top); clickAt(u, v); }
+});
+window.addEventListener("mousemove", (e) => {
+  const r = cv.getBoundingClientRect();
+  if (pan) { view.x = pan[2] + e.clientX - pan[0]; view.y = pan[3] + e.clientY - pan[1]; draw(); }
+  const [u, v] = toImg(e.clientX - r.left, e.clientY - r.top);
+  $("hud").textContent = `frame ${frameNo()}  u ${u.toFixed(2)}  v ${v.toFixed(2)}  zoom ${view.s.toFixed(2)}×  ${mode}${$("snap").checked ? " · snap" : ""}`;
+});
+window.addEventListener("mouseup", () => { pan = null; });
+V.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+  const [u, v] = toImg(px, py), k = Math.exp(-e.deltaY * 0.0015);
+  view.s = Math.max(0.05, Math.min(64, view.s * k)); view.x = px - u * view.s; view.y = py - v * view.s; draw();
+}, { passive: false });
+window.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" && e.key !== "Enter") return;
+  if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); save(); return; }
+  if (e.key === " ") { space = true; e.preventDefault(); }
+  else if (e.key === "f" || e.key === "F") { fit(); draw(); }
+  else if (e.key === "s" || e.key === "S") { $("snap").checked = !$("snap").checked; }
+  else if ("1234".includes(e.key)) setMode(["crossing", "centre", "line", "occluder"][+e.key - 1]);
+  else if (e.key === "Enter" && mode === "occluder") closeOccluder();
+  else if (e.key === "Escape") { draft = []; draw(); }
+  else if (e.key === "Backspace") { e.preventDefault(); undo(); }
+  else if (e.key === "[") gotoFrame(cur - 1);
+  else if (e.key === "]") gotoFrame(cur + 1);
+});
+window.addEventListener("keyup", (e) => { if (e.key === " ") space = false; });
+window.addEventListener("resize", () => { draw(); drawMap(); });
+window.addEventListener("beforeunload", (e) => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+document.querySelectorAll(".modes button").forEach((b) => (b.onclick = () => { setMode(b.dataset.mode); drawMap(); }));
+$("occClose").onclick = closeOccluder;
+$("note").oninput = () => { fa(frameNo()).note = $("note").value; setDirty(true); };
+$("save").onclick = save;
+$("quit").onclick = async () => {
+  if (dirty && !confirm("Quit without saving?")) return;
+  await fetch("/api/quit", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  document.body.innerHTML = "<p style='padding:2em'>Annotator stopped. You can close this tab.</p>";
+};
+load().catch((e) => status("could not load the session: " + e, "bad"));
+</script>
+</body>
+</html>

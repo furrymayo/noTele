@@ -105,7 +105,7 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 **M2-02 Annotation tool**
 - Outcome: `notele-tools annotate`: click field points (marking intersections by marking id), true line positions and occluder masks on chosen frames; saves annotations as JSON next to the manifest (outside git).
 - Accept: round-trip tests; annotation of a synthetic frame reproduces ground truth within 0.5 px; usable without a config file.
-- Prove: `cargo test -p notele-tools annotate::`; `cargo run -p notele-tools --release -- annotate "$NOTELE_DATA/synth/SYN-P1/static-01"`.
+- Prove: `cargo test -p notele-tools annotate::`; `cargo run -p notele-tools --release -- annotate "$NOTELE_DATA/synth/SYN-P1/SYN-STATIC/<clip>"` (for example `ncaa-static-flat-s101`).
 - Crates / SPEC: tools / §4.4, §9.2.
 - After: M1-03. Lane: eng. Caleb: annotate a few frames per clip if he wants to; otherwise agents annotate and Caleb spot-checks.
 
