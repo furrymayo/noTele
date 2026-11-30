@@ -11,18 +11,22 @@
 #   scripts/bootstrap.sh            same as --list
 #   scripts/bootstrap.sh --list     every dependency, per tier, with why and licence
 #   scripts/bootstrap.sh --check    probe this host (read-only, no sudo)
-#   scripts/bootstrap.sh --print [fedora|arch|ubuntu] [--tier2]
+#   scripts/bootstrap.sh --print [fedora|arch|ubuntu] [--tier2|--ci]
 #                                   print the install commands for a distro
 #                                   (default: detected from /etc/os-release);
-#                                   tier 2 is a comment unless --tier2
-#   scripts/bootstrap.sh --apply [--tier2]
-#                                   install tier 1 (and tier 2), via sudo
+#                                   tier 2 is a comment unless --tier2; --ci
+#                                   is tier 1 plus the FFmpeg CLI (D-025)
+#   scripts/bootstrap.sh --apply [--tier2|--ci]
+#                                   install tier 1 (and tier 2, or the CI
+#                                   set), via sudo
 #
 # Tiers:
-#   1  build, CI gate, software rasterizer. CI installs this tier only.
+#   1  build, CI gate, software rasterizer.
 #   2  the media path and test tooling, as approved at the gate (D-015):
 #      GStreamer, its libav and tools, OpenSSL headers, the FFmpeg CLI.
 #      Licences flagged where they matter.
+#  ci  the set GitHub Actions installs (--ci): tier 1 plus the FFmpeg CLI
+#      from tier 2, so T-FILEIO runs in CI (D-025). Nothing else from tier 2.
 #   3  vendor runtimes: proprietary, installed by hand by Caleb from the
 #      vendor, never by this script and never committed. --check only.
 #
@@ -60,13 +64,25 @@ tier1() {
 # --- Tier 2 (approved at the Phase 0 gate, D-015) ----------------------------
 # FFmpeg is the command-line tool only (tests and offline tools run it as a
 # child process, D-009); its link libraries (libav*-dev) are not installed.
-tier2() {
+# The FFmpeg CLI package is named once, here: tier 2 and the CI set use it.
+ffmpeg_cli() {
   case "$1" in
-    fedora) echo "gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav openssl-devel ffmpeg-free" ;;
-    arch)   echo "gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav openssl ffmpeg" ;;
-    ubuntu) echo "libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools libssl-dev ffmpeg" ;;
+    fedora) echo "ffmpeg-free" ;;
+    arch)   echo "ffmpeg" ;;
+    ubuntu) echo "ffmpeg" ;;
   esac
 }
+
+# Tier 2 without the FFmpeg CLI.
+tier2_rest() {
+  case "$1" in
+    fedora) echo "gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav openssl-devel" ;;
+    arch)   echo "gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav openssl" ;;
+    ubuntu) echo "libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools libssl-dev" ;;
+  esac
+}
+
+tier2() { echo "$(tier2_rest "$1") $(ffmpeg_cli "$1")"; }
 
 list() {
   cat <<'EOF'
@@ -83,7 +99,8 @@ TIER 1: needed now (build + CI gate)
   Mesa lavapipe              software Vulkan for CI on CPU (brief §6)               MIT
                              (Fedora/Ubuntu: in mesa-vulkan-drivers; Arch: vulkan-swrast)
 
-TIER 2: media path and test tooling (approved, D-015). Not installed by CI.
+TIER 2: media path and test tooling (approved, D-015). CI installs only the
+        FFmpeg CLI from this tier (the --ci set, D-025).
   GStreamer core + base      file/SDI/NDI pipelines via gstreamer-rs (D-009)       LGPL-2.1+
   gst-plugins-good/bad       demux/parse; decklinkvideosrc/sink live in -bad        LGPL-2.1+ (per plugin; check each)
   gst-libav                  ProRes and other decoders inside GStreamer             LGPL-2.1+ (wraps the distro FFmpeg libs)
@@ -155,17 +172,27 @@ check() {
   probe "NDI runtime" sh -c 'ls /usr/lib/libndi.so* /usr/lib64/libndi.so* /usr/local/lib/libndi.so* 2>/dev/null'
 }
 
-print_cmds() { # distro, with_tier2 (0|1)
-  local distro=${1:-$(detect)} t2=${2:-0} c=""
-  [ "$t2" -eq 1 ] || c="# tier 2 (approved, D-015; add --tier2 to include): "
+print_cmds() { # distro, package set (tier1 | tier2 | ci)
+  local distro=${1:-$(detect)} pkgs=${2:-tier1} c="" first rest
   case "$distro" in
-    fedora) echo "sudo dnf install -y $(tier1 fedora)"
-            echo "${c}sudo dnf install -y $(tier2 fedora)" ;;
-    arch)   echo "sudo pacman -S --needed $(tier1 arch)"
-            echo "${c}sudo pacman -S --needed $(tier2 arch)" ;;
-    ubuntu) echo "sudo apt-get update && sudo apt-get install -y $(tier1 ubuntu)"
-            echo "${c}sudo apt-get install -y $(tier2 ubuntu)" ;;
+    fedora|arch|ubuntu) ;;
     *) echo "bootstrap: unsupported distro '$distro' (Fedora, Arch/CachyOS, Ubuntu)" >&2; return 1 ;;
+  esac
+  case "$pkgs" in
+    tier1) first=$(tier1 "$distro"); rest=$(tier2 "$distro")
+           c="# tier 2 (approved, D-015; add --tier2 to include): " ;;
+    tier2) first=$(tier1 "$distro"); rest=$(tier2 "$distro") ;;
+    ci)    first="$(tier1 "$distro") $(ffmpeg_cli "$distro")"; rest=$(tier2_rest "$distro")
+           c="# rest of tier 2 (not in the CI set, D-025; --tier2 installs all of it): " ;;
+    *) echo "bootstrap: unknown package set '$pkgs'" >&2; return 1 ;;
+  esac
+  case "$distro" in
+    fedora) echo "sudo dnf install -y $first"
+            echo "${c}sudo dnf install -y $rest" ;;
+    arch)   echo "sudo pacman -S --needed $first"
+            echo "${c}sudo pacman -S --needed $rest" ;;
+    ubuntu) echo "sudo apt-get update && sudo apt-get install -y $first"
+            echo "${c}sudo apt-get install -y $rest" ;;
   esac
   [ "$distro" = arch ] || echo "# then, as your user: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none"
 }
@@ -174,23 +201,26 @@ case "${1:---list}" in
   --list) list ;;
   --check) check ;;
   --print)
-    distro="" t2=0
+    distro="" pkgs=tier1
     for a in "${@:2}"; do
       case "$a" in
-        --tier2) t2=1 ;;
+        --tier2|--ci)
+          [ "$pkgs" = tier1 ] || { echo "bootstrap: give at most one of --tier2, --ci" >&2; exit 64; }
+          pkgs=${a#--} ;;
+        -*) echo "bootstrap: --print takes a distro and --tier2 or --ci" >&2; exit 64 ;;
         *) distro=$a ;;
       esac
     done
-    print_cmds "$distro" "$t2" ;;
+    print_cmds "$distro" "$pkgs" ;;
   --apply)
-    t2=0
+    pkgs=tier1
     case "${2:-}" in
       "") ;;
-      --tier2) t2=1 ;;
-      *) echo "bootstrap: --apply takes only --tier2" >&2; exit 64 ;;
+      --tier2|--ci) pkgs=${2#--} ;;
+      *) echo "bootstrap: --apply takes only --tier2 or --ci" >&2; exit 64 ;;
     esac
     distro=$(detect)
-    eval "$(print_cmds "$distro" "$t2" | grep -v '^#')" ;;
-  -h|--help) sed -n '2,31p' "$0" ;;
+    eval "$(print_cmds "$distro" "$pkgs" | grep -v '^#')" ;;
+  -h|--help) sed -n '2,35p' "$0" ;;
   *) echo "bootstrap: unknown argument: $1" >&2; exit 64 ;;
 esac

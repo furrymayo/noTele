@@ -444,9 +444,33 @@ Both M1 done-when conditions hold on the clean clone: one command (step 5) produ
 ### What M1 does not prove
 
 - **Nothing on the target.** No row above ran on Linux with an NVIDIA GPU. The GPU numbers are lavapipe (CI) and Metal (Mac); NVIDIA Vulkan behaviour, timing and memory are unmeasured until M4-06. The bench box is still unused by this project.
-- **T-FILEIO on CI.** The generator's file checks run only where the FFmpeg CLI is installed (the Mac here); on Actions they are NOT RUN until Caleb decides D-022's open item.
+- **T-FILEIO on CI.** The generator's file checks run only where the FFmpeg CLI is installed (the Mac here); on Actions they are NOT RUN until Caleb decides D-022's open item. (Closed after the tag: D-025 installs the FFmpeg CLI on CI; see "FFmpeg CLI in CI" below.)
 - **T-SYNLINE margin.** The 0.06 to 0.07 px residual is the GPU's anti-aliasing on edges oblique to the pixel grid (M1-05 above), about 30 % below the 0.1 px limit. Any render change that touches edge anti-aliasing must re-run T-SYNLINE on the full set.
 - **Mount-shift outlier.** The reduced set's mount-shift clip (`SYN-GATEOFF/ncaa-mount-shift-crown-s1401`) shows a generator reprojection max of 0.0287 px (limit 0.05, RMS 0.0008) on CI, against about 0.001 px on every other clip, including the full-set mount-shift clip. It passes, but it is unexplained; look at it before M3 gate-off work relies on that clip. The Mac clean clone reproduces it exactly (reduced-set `SYN-GATEOFF` max 0.02870 px; the other reduced clip there has no paint), so it is deterministic, not a runner artefact.
 - **`T-CONV.gpu` poses** come from `conformance::random_camera`, not from `SYN-P1` as ACCEPTANCE T-CONV names (open since M1-06).
 - **T-ONE-ENGINE** is the static part only; drawing the toy sport through the pipeline is M5-02.
 - `eval synline --clip <id>` skips an id that matches no clip without saying so, unless no id matches at all (M1-05 review); `synth verify --regenerate` refuses outside a checkout because the host scope reads the toolchain from the current workspace (README).
+
+## FFmpeg CLI in CI (D-025, 2026-11-30)
+
+CI installs `scripts/bootstrap.sh --print ubuntu --ci` (tier 1 plus the FFmpeg CLI) and runs `scripts/ci-local.sh --require-swrast --require-ffmpeg`, so T-FILEIO on the generator's output runs at class `ci` instead of NOT RUN. First run: branch `ci/ffmpeg` at 888af91, GitHub run 46435858723, `ubuntu-latest` = image `ubuntu-26.04` (version 20261122.9.1), Linux x86_64, distro FFmpeg **8.0.1-3ubuntu2** (`ffmpeg` and `ffprobe`); `ci-local: PASS`, `report verify --strict` 9 reports, 0 problems.
+
+| T-FILEIO, generator output | Check (limit) | CI, FFmpeg 8.0.1 (run 46435858723) | Developer, Mac, FFmpeg 9.0.2 (same commit) |
+|---|---|---|---|
+| End-to-end test (2-frame clip, reruns bit-identical) | ffprobe fields and frame count; ffmpeg decode of every frame against the generation hash (exact) | PASS: v210, `yuv422p10le`, 1920 x 1080, 60000/1001 both rates, 2 of 2 frames, `color_range=tv`, bt709 x3, progressive; 2 of 2 decoded, 2 hashes matched, 0 trailing bytes | PASS, identical values |
+| Reduced set (`synth suite --set ci`, 6 clips, 17 frames) | as above, every clip | PASS on all 6 clips (2, 3, 3, 3, 4, 2 frames): every clip v210, `yuv422p10le`, 1920 x 1080, 60000/1001 both rates, exact frame count, tv, bt709 x3, progressive, every frame's hash matched; `T-FILEIO PASS` on all five sub-suites | PASS on all 6 clips, identical values |
+
+No field is reported differently by FFmpeg 8.0.1 and 9.0.2, so no check changed. The other reduced-set values are unchanged on CI (T-SYNLINE max 0.0659 px, RMS 0.0202, n 16 399; `SYN-GATEOFF` reprojection max 0.02870 px).
+
+CI wall time, same workflow, `ubuntu-latest` (runner speed varies between runs):
+
+| | Before (main 6288606, run 46433865241) | After, run 1 (888af91, run 46435858723) | After, run 2 (d2a100b, run 46437203354) |
+|---|---|---|---|
+| Whole job | 3 min 35 s | 5 min 38 s | 3 min 40 s |
+| System packages | 14 s (tier 1) | 24 s (tier 1 + FFmpeg CLI) | 13 s (tier 1 + FFmpeg CLI) |
+| Gate (`ci-local.sh`) | 3 min 9 s | 4 min 56 s | 3 min 15 s |
+| Synth end-to-end test | not run | 18 s | 12 s |
+| `synth suite --set ci` | 64.8 s (T-FILEIO NOT RUN) | 103.6 s (T-FILEIO on 6 clips) | 64.2 s (T-FILEIO on 6 clips) |
+| Reduced set + T-SYNLINE, whole block | 91 s | 144 s | 90 s |
+
+The FFmpeg CLI costs about 10 to 20 s per run, almost all of it the end-to-end test; apt time and T-FILEIO on the reduced set are lost in runner noise (suite 64.2 s with T-FILEIO, 64.8 s without). Run 1 was a slow runner, not FFmpeg: T-SYNLINE, which this change does not touch, took 28.5 s there against 18.7 s before and 18.2 s on run 2. The job stays far inside the 30-minute timeout. Run 2's FFmpeg licence flags: `--enable-gpl` (run as a child process only, D-025). Its T-FILEIO values are identical to run 1's.

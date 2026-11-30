@@ -2,8 +2,8 @@
 # software rasterizer (Mesa lavapipe), then the workspace gates and the
 # test-report check (docs/SPEC.md §16, docs/ACCEPTANCE.md §1; card M1-01). The
 # steps live in scripts/ci-local.sh so the identical gate runs on any Linux host
-# without Actions. System packages come from scripts/bootstrap.sh (tier 1), the
-# one dependency list.
+# without Actions. System packages come from scripts/bootstrap.sh (the --ci
+# set: tier 1 plus the FFmpeg CLI, D-025), the one dependency list.
 #
 # The Phase 0 stack spike's job was removed with spike/ by card M1-01 once
 # docs/SPEC.md existed; its code is at tag p0, its evidence in docs/DECISIONS.md
@@ -33,9 +33,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: System packages (bootstrap tier 1)
+      - name: System packages (bootstrap --ci set, tier 1 + FFmpeg CLI, D-025)
         run: |
-          bash scripts/bootstrap.sh --print ubuntu | grep -v '^#' > "$RUNNER_TEMP/install.sh"
+          set -o pipefail
+          bash scripts/bootstrap.sh --print ubuntu --ci | grep -v '^#' > "$RUNNER_TEMP/install.sh"
           cat "$RUNNER_TEMP/install.sh"
           bash "$RUNNER_TEMP/install.sh"
 
@@ -48,4 +49,4 @@ jobs:
       - name: Gate (scripts/ci-local.sh)
         env:
           NOTELE_REPORTS: ${{ runner.temp }}/notele-reports
-        run: bash scripts/ci-local.sh --require-swrast
+        run: bash scripts/ci-local.sh --require-swrast --require-ffmpeg

@@ -13,7 +13,7 @@ Needs:
 
 - `git` and `rustup`. The compiler version is pinned by `rust-toolchain.toml` and installed on first use.
 - A GPU adapter for `wgpu`: Metal on macOS, Vulkan on Linux. On Linux, `scripts/ci-local.sh` selects Mesa lavapipe (software Vulkan, as in CI). Install the tier-1 packages from `bash scripts/bootstrap.sh --list`.
-- Optional: the FFmpeg command-line tools (`ffprobe`, `ffmpeg`; bootstrap tier 2). With them, every clip is also checked as a file (T-FILEIO). Without them that check prints `NOT RUN` and everything else still runs.
+- Optional: the FFmpeg command-line tools (`ffprobe`, `ffmpeg`; bootstrap tier 2, and in CI's `--ci` set). With them, every clip is also checked as a file (T-FILEIO). Without them that check prints `NOT RUN` and everything else still runs. CI installs them and fails without them (D-025).
 - About 15 GB of free disk outside the checkout for the full clip set.
 
 Run every command from inside the checkout. `synth verify --regenerate` reads the pinned toolchain from the checkout's `rust-toolchain.toml` to decide whether this host may re-render the clips; outside a checkout it reports the toolchain as unknown and refuses.
@@ -33,7 +33,7 @@ What each step does:
 
 1. `NOTELE_DATA` is where clips and test reports go. Use any directory outside the checkout.
 2. `scripts/ci-local.sh` is the full CI gate: hygiene, fmt, clippy `-D warnings`, the tests, the GPU tests, and the workspace gates. It also generates the reduced clip set, verifies it, re-renders one clip, runs T-SYNLINE on it and deletes it. Each gate writes a JSON report under `$NOTELE_DATA/reports`. On macOS it warns that the run is not equivalent to CI, because there is no lavapipe there.
-3. `synth suite` is the one command that produces the clip set: all 20 clips of `SYN-P1` (1 530 frames over the five sub-suites), each with `clip.mov` (v210), `clip.json`, `truth.jsonl` (per-frame camera, lens and occluder ground truth), exact mattes, and a `MANIFEST.json` with seeds and checksums. It takes about half an hour on a 16-core machine.
+3. `synth suite` is the one command that produces the clip set: all 20 clips of `SYN-P1` (1 530 frames over the five sub-suites), each with `clip.mov` (v210), `clip.json`, `truth.jsonl` (per-frame camera, lens and occluder ground truth), exact mattes, and a `MANIFEST.json` with seeds and checksums. It took 303 s (about 5 minutes) on the clean clone run on the worker host, an Apple M4 Max with 16 cores and FFmpeg installed (docs/STATUS.md, "M1 release"); expect longer on fewer cores.
 4. `synth verify` checks every file against the manifest. With `--regenerate` it re-renders a clip and compares it byte for byte. It does this only on the host scope (OS, architecture, toolchain) that wrote the manifest, because checksums are not portable between hosts (D-022).
 5. `eval synline` is T-SYNLINE: the GPU draws each stripe with the ground-truth camera, and the result is compared with the generator's rendering of the same marking, on every frame. It prints max and RMS per sub-suite and passes at max 0.1 px or less. Add `--contact-sheet sheet.ppm` for a picture.
 
