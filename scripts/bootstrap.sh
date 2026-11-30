@@ -15,7 +15,8 @@
 #                                   print the install commands for a distro
 #                                   (default: detected from /etc/os-release);
 #                                   tier 2 is a comment unless --tier2; --ci
-#                                   is tier 1 plus the FFmpeg CLI (D-025)
+#                                   is tier 1 plus the FFmpeg CLI and the
+#                                   file backend's GStreamer (D-025, D-026)
 #   scripts/bootstrap.sh --apply [--tier2|--ci]
 #                                   install tier 1 (and tier 2, or the CI
 #                                   set), via sudo
@@ -25,8 +26,9 @@
 #   2  the media path and test tooling, as approved at the gate (D-015):
 #      GStreamer, its libav and tools, OpenSSL headers, the FFmpeg CLI.
 #      Licences flagged where they matter.
-#  ci  the set GitHub Actions installs (--ci): tier 1 plus the FFmpeg CLI
-#      from tier 2, so T-FILEIO runs in CI (D-025). Nothing else from tier 2.
+#  ci  the set GitHub Actions installs (--ci): tier 1 plus, from tier 2, the
+#      FFmpeg CLI (D-025) and the GStreamer packages of the file backend
+#      (D-026), so T-FILEIO runs in CI. Not plugins-bad, not OpenSSL.
 #   3  vendor runtimes: proprietary, installed by hand by Caleb from the
 #      vendor, never by this script and never committed. --check only.
 #
@@ -73,14 +75,29 @@ ffmpeg_cli() {
   esac
 }
 
-# Tier 2 without the FFmpeg CLI.
-tier2_rest() {
+# The GStreamer packages the file backend needs (notele-io feature `file`,
+# card M2-06): core and base with development files, good (qtdemux, qtmux),
+# libav (ProRes) and the tools (gst-inspect-1.0). Named once, here: tier 2
+# and the CI set use them (D-026).
+gst_file() {
   case "$1" in
-    fedora) echo "gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav openssl-devel" ;;
-    arch)   echo "gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav openssl" ;;
-    ubuntu) echo "libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-tools libssl-dev" ;;
+    fedora) echo "gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugin-libav" ;;
+    arch)   echo "gstreamer gst-plugins-base gst-plugins-good gst-libav" ;;
+    ubuntu) echo "libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-tools" ;;
   esac
 }
+
+# Tier 2 without the FFmpeg CLI and the file backend's GStreamer packages.
+tier2_other() {
+  case "$1" in
+    fedora) echo "gstreamer1-plugins-bad-free openssl-devel" ;;
+    arch)   echo "gst-plugins-bad openssl" ;;
+    ubuntu) echo "gstreamer1.0-plugins-bad libssl-dev" ;;
+  esac
+}
+
+# Tier 2 without the FFmpeg CLI.
+tier2_rest() { echo "$(gst_file "$1") $(tier2_other "$1")"; }
 
 tier2() { echo "$(tier2_rest "$1") $(ffmpeg_cli "$1")"; }
 
@@ -99,8 +116,9 @@ TIER 1: needed now (build + CI gate)
   Mesa lavapipe              software Vulkan for CI on CPU (brief §6)               MIT
                              (Fedora/Ubuntu: in mesa-vulkan-drivers; Arch: vulkan-swrast)
 
-TIER 2: media path and test tooling (approved, D-015). CI installs only the
-        FFmpeg CLI from this tier (the --ci set, D-025).
+TIER 2: media path and test tooling (approved, D-015). CI installs the FFmpeg
+        CLI and the file backend's GStreamer (core, base, good, libav, tools)
+        from this tier (the --ci set, D-025, D-026); not plugins-bad, not OpenSSL.
   GStreamer core + base      file/SDI/NDI pipelines via gstreamer-rs (D-009)       LGPL-2.1+
   gst-plugins-good/bad       demux/parse; decklinkvideosrc/sink live in -bad        LGPL-2.1+ (per plugin; check each)
   gst-libav                  ProRes and other decoders inside GStreamer             LGPL-2.1+ (wraps the distro FFmpeg libs)
@@ -182,8 +200,8 @@ print_cmds() { # distro, package set (tier1 | tier2 | ci)
     tier1) first=$(tier1 "$distro"); rest=$(tier2 "$distro")
            c="# tier 2 (approved, D-015; add --tier2 to include): " ;;
     tier2) first=$(tier1 "$distro"); rest=$(tier2 "$distro") ;;
-    ci)    first="$(tier1 "$distro") $(ffmpeg_cli "$distro")"; rest=$(tier2_rest "$distro")
-           c="# rest of tier 2 (not in the CI set, D-025; --tier2 installs all of it): " ;;
+    ci)    first="$(tier1 "$distro") $(ffmpeg_cli "$distro") $(gst_file "$distro")"; rest=$(tier2_other "$distro")
+           c="# rest of tier 2 (not in the CI set, D-025, D-026; --tier2 installs all of it): " ;;
     *) echo "bootstrap: unknown package set '$pkgs'" >&2; return 1 ;;
   esac
   case "$distro" in

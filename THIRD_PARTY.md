@@ -10,6 +10,8 @@ Prefer MIT, Apache and BSD. Flag GPL, AGPL, non-commercial and "source-available
 
 Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencies]`). `Cargo.lock` also lists packages that are never compiled: `serde_json` declares `serde` under `[target."cfg(any())".dependencies]`, a target that never matches, so `serde`, `serde_derive`, `proc-macro2`, `quote`, `syn` and `unicode-ident` are locked but not built (`cargo tree -p notele-tools -e normal,build` shows only `serde_json`, `itoa`, `memchr`, `serde_core`, `zmij`); `toml` is built with `default-features = false, features = ["std", "parse"]`, so its optional `indexmap` (with `equivalent`, `hashbrown`) and `toml_writer` are locked but not built (`cargo tree -p notele-core -e normal,build` shows `toml`, `serde_spanned`, `toml_datetime`, `toml_parser`, `winnow`). They are listed because T-LICENCE checks the whole lockfile.
 
+`gstreamer`, `gstreamer-app` and `gstreamer-video` (card M2-06, `notele-io`) are optional: they and their dependencies are compiled only with the `file` feature of `notele-io` (and the `fileio` feature of `notele-tools`, which turns it on), so the default build needs no GStreamer. Their rows say "built only with the `file` feature" (from `cargo tree --workspace --all-features -e normal,build --target <triple>` for both triples).
+
 `wgpu` (card M1-06, `notele-render`) is built with `default-features = false` and only the `std`, `metal`, `vulkan` and `wgsl` features: Metal for macOS development, Vulkan for Linux (Mesa lavapipe in CI, NVIDIA on the target). Its `Cargo.lock` entries for other targets (Windows, Android, web) and disabled features are flagged "not compiled on Linux or macOS"; the Flag column says where the rest are built, from `cargo tree --workspace -e normal,build --target <triple>` for `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin`.
 
 | Crate | Version | Licence | Maintenance status (checked 2026-11-29) | Why | Flag |
@@ -45,9 +47,9 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `document-features` | 0.2.12 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
 | `equivalent` | 1.0.3 | Apache-2.0 OR MIT | active (indexmap-rs) | transitive (`wgpu`, via `indexmap`) | — |
 | `foldhash` | 0.2.0 | Zlib | transitive, not assessed | transitive (`wgpu`) | — |
-| `futures-core` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
-| `futures-task` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
-| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `futures-core` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`glib`, with the `file` feature); also a `wgpu` dependency for another target or a disabled feature | built only with the `file` feature |
+| `futures-task` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`glib`, with the `file` feature); also a `wgpu` dependency for another target or a disabled feature | built only with the `file` feature |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`glib`, with the `file` feature); also a `wgpu` dependency for another target or a disabled feature | built only with the `file` feature |
 | `gpu-allocator` | 0.28.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-hal`): GPU memory allocation | built on Linux only |
 | `half` | 2.7.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-types`, `naga`): f16 | — |
 | `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
@@ -75,7 +77,7 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `ordered-float` | 5.5.1 | MIT | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
 | `parking_lot` | 0.12.5 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
 | `parking_lot_core` | 0.9.12 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
-| `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`glib`, with the `file` feature); also a `wgpu` dependency for another target or a disabled feature | built only with the `file` feature |
 | `pollster` | =1.0.3 | MIT OR Apache-2.0 | active (zesterer) | `notele-render`: blocks on wgpu's adapter/device futures (headless, no async runtime) | — |
 | `portable-atomic` | 1.15.0 | Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `portable-atomic-util` | 0.2.8 | Apache-2.0 OR MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
@@ -88,7 +90,7 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `rustc-hash` | 1.1.0 | Apache-2.0/MIT | transitive, not assessed | transitive (`wgpu`) | — |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
-| `slab` | 0.4.12 | MIT | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
+| `slab` | 0.4.12 | MIT | transitive, not assessed | transitive (`glib`, with the `file` feature); also a `wgpu` dependency for another target or a disabled feature | built only with the `file` feature |
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
 | `spirv` | 0.4.0+sdk-1.4.341.0 | Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
 | `static_assertions` | 1.1.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
@@ -129,16 +131,49 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): byte spans of values, used for error positions; its serde feature is off | — |
 | `winnow` | 1.0.5 | MIT | active (winnow-rs) | transitive (`toml_parser`): parser combinators | — |
 | `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | in `Cargo.lock` only (`toml`'s optional `display` feature, off) | not compiled |
+| `gstreamer` | =0.25.4 | MIT OR Apache-2.0 | active (GStreamer project) | `notele-io` feature `file` (card M2-06, D-009): the file backend; links the LGPL GStreamer C libraries dynamically (see Native libraries) | built only with the `file` feature |
+| `gstreamer-app` | =0.25.2 | MIT OR Apache-2.0 | active (GStreamer project) | `notele-io` feature `file`: `appsrc` / `appsink`, the frame hand-over to and from GStreamer | built only with the `file` feature |
+| `gstreamer-video` | =0.25.4 | MIT OR Apache-2.0 | active (GStreamer project) | `notele-io` feature `file`: video caps, colorimetry and frame mapping | built only with the `file` feature |
+| `atomic_refcell` | 0.1.14 | Apache-2.0 OR MIT | transitive, not assessed | transitive (`gstreamer`) | built only with the `file` feature |
+| `cfg-expr` | 0.20.11 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`system-deps`, build time) | built only with the `file` feature |
+| `either` | 1.19.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`itertools`) | built only with the `file` feature |
+| `futures-channel` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`gstreamer`, `glib`) | built only with the `file` feature |
+| `futures-executor` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`glib`) | built only with the `file` feature |
+| `futures-macro` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`futures-util`, build-time proc macro) | built only with the `file` feature |
+| `futures-sink` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`futures-channel`) | built only with the `file` feature |
+| `gio-sys` | 0.22.11 | MIT | transitive, not assessed | transitive (`glib`: GIO C bindings) | built only with the `file` feature |
+| `glib` | 0.22.11 | MIT | transitive, not assessed | transitive (`gstreamer`: GLib/GObject bindings) | built only with the `file` feature |
+| `glib-macros` | 0.22.11 | MIT | transitive, not assessed | transitive (`glib`, build-time proc macro) | built only with the `file` feature |
+| `glib-sys` | 0.22.11 | MIT | transitive, not assessed | transitive (`glib`: GLib C bindings) | built only with the `file` feature |
+| `gobject-sys` | 0.22.9 | MIT | transitive, not assessed | transitive (`glib`: GObject C bindings) | built only with the `file` feature |
+| `gstreamer-app-sys` | 0.25.4 | MIT | transitive, not assessed | transitive (`gstreamer-app`: C bindings) | built only with the `file` feature |
+| `gstreamer-base` | 0.25.4 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`gstreamer-app`, `gstreamer-video`) | built only with the `file` feature |
+| `gstreamer-base-sys` | 0.25.4 | MIT | transitive, not assessed | transitive (`gstreamer-base`: C bindings) | built only with the `file` feature |
+| `gstreamer-sys` | 0.25.4 | MIT | transitive, not assessed | transitive (`gstreamer`: C bindings) | built only with the `file` feature |
+| `gstreamer-video-sys` | 0.25.4 | MIT | transitive, not assessed | transitive (`gstreamer-video`: C bindings) | built only with the `file` feature |
+| `heck` | 0.5.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`system-deps`, `glib-macros`, build time) | built only with the `file` feature |
+| `itertools` | 0.15.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`gstreamer`) | built only with the `file` feature |
+| `kstring` | 2.0.5 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`system-deps`, build time) | built only with the `file` feature |
+| `muldiv` | 1.0.1 | MIT | transitive, not assessed | transitive (`gstreamer`: clock-time arithmetic) | built only with the `file` feature |
+| `num-integer` | 0.1.47 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`num-rational`) | built only with the `file` feature |
+| `num-rational` | 0.4.2 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`gstreamer`: fractions (frame rates)) | built only with the `file` feature |
+| `option-operations` | 0.6.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`gstreamer` (declares `MIT/Apache-2.0`, the old form of this expression)) | built only with the `file` feature |
+| `pastey` | 0.2.3 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`gstreamer`, build-time proc macro) | built only with the `file` feature |
+| `pkg-config` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`system-deps`, build time: finds the GStreamer development files) | built only with the `file` feature |
+| `system-deps` | 9.0.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (the `-sys` crates, build time: checks the system library versions (GStreamer >= 1.24 with feature `v1_24`)) | built only with the `file` feature |
+| `target-lexicon` | 0.13.5 | Apache-2.0 WITH LLVM-exception | transitive, not assessed | transitive (`cfg-expr`, build time) | built only with the `file` feature |
+| `version-compare` | 0.2.1 | MIT | transitive, not assessed | transitive (`system-deps`, build time) | built only with the `file` feature |
+| `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `glib`/`gstreamer` dependency for Windows) | not compiled on Linux or macOS |
 
-## Native libraries and runtimes (system packages; the engine links none yet)
+## Native libraries and runtimes (system packages)
 
-Approved for `scripts/bootstrap.sh` tier 2 at the Phase 0 gate (D-015); used by the Phase 0 spike, not yet by the engine. Linking any of them is a later card's decision and gets its own row update.
+Approved for `scripts/bootstrap.sh` tier 2 at the Phase 0 gate (D-015). GStreamer is linked dynamically by `notele-io` with the `file` feature (card M2-06, D-026); nothing else here is linked by the engine yet. Linking any other is a later card's decision and gets its own row update.
 
 | Component | Version | Licence | How it is obtained | Flag |
 |---|---|---|---|---|
 | ONNX Runtime (CPU build) | 1.31.0 (spike) | MIT | the spike's `ort-sys` fetched it from pyke's CDN (`cdn.pyke.io`), SHA-256-checked against `ort-sys`'s `dist.tsv` | Microsoft's GitHub repo has been unavailable since about 2026-11-17 (docs/RESEARCH.md). Production binaries are pinned by hash or built from a pinned mirror (D-008, D-015). |
 | `ffmpeg` command-line tool | host build | LGPL-2.1+ / GPL depending on build | `scripts/bootstrap.sh` tier 2 (test tooling: `prores_ks`), run as a **child process** over pipes, never linked | Not linked, so the binary carries no FFmpeg licence; a linked FFmpeg path would need an LGPL build (see Flagged). |
-| GStreamer core, base, good, libav, tools | host packages | LGPL-2.1+ | `scripts/bootstrap.sh` tier 2, linked dynamically when a card adopts `gstreamer-rs` | see Flagged |
+| GStreamer core, base, good, libav, tools | host packages, 1.24 or later (Ubuntu 24.04 ships 1.24.2) | LGPL-2.1+ | `scripts/bootstrap.sh` tier 2 (on CI the `--ci` set, D-026). `notele-io` feature `file` links `libgstreamer-1.0`, `libgstapp-1.0`, `libgstvideo-1.0` and `libgstbase-1.0` dynamically; the elements it uses (`filesrc`, `decodebin`, `videoconvert`, `capsfilter`, `qtmux`, `qtdemux`, `filesink`, from core, base and good, all LGPL; `avdec_prores` and `avenc_prores_ks` from gst-libav, LGPL) are loaded as plugins at run time | see Flagged: gst-libav loads the host's FFmpeg libraries |
 
 ## Models and datasets
 
@@ -163,6 +198,7 @@ The full system-dependency list, including candidates and vendor runtimes, is `s
 |---|---|---|
 | FFmpeg builds configured `--enable-gpl` / `--enable-version3` | GPL-2.0+ / GPL-3.0+ | Linking makes the binary GPL-encumbered. Both current worker hosts' ffmpeg builds are of this kind (docs/STATUS.md). An LGPL build linked dynamically is the only form compatible with our licence. |
 | GStreamer and its plugins | LGPL-2.1+ (per plugin; some plugins GPL) | Compatible when linked dynamically, but the shipped binary carries LGPL obligations. Check each plugin's licence before use. |
+| gst-libav on distro builds (ProRes in the file backend) | LGPL-2.1+ plugin over the host's FFmpeg libraries, which Ubuntu, Fedora (`ffmpeg-free` aside) and Homebrew configure with `--enable-gpl` | The engine binary links only the GStreamer core libraries; `avdec_prores` / `avenc_prores_ks` reach FFmpeg's `libavcodec` through a plugin loaded at run time. Fine for development and CI. A shipped image (Phase 1 target box) must decide: an LGPL FFmpeg build under gst-libav, or v210-only file I/O (core, base and good need no FFmpeg). Raised to Caleb with card M2-06. |
 | Vendor runtimes: NVIDIA driver, CUDA/TensorRT, Blackmagic Desktop Video (DeckLink), NDI | proprietary | Installed by hand on the host, never committed, never installed by `scripts/bootstrap.sh`. NDI is loaded dynamically and the app must run without it. |
 
 Research flags from card P0-B (GPL, AGPL and non-commercial code, models and datasets) are in `docs/RESEARCH.md`; none of them is adopted.

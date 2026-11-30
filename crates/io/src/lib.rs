@@ -1,9 +1,9 @@
-//! `notele-io`: the I/O trait layer (SPEC §12).
+//! `notele-io`: the I/O trait layer (SPEC §12) and its backends.
 //!
-//! TRAITS ONLY. Card P0-D fixed these signatures; no device, file or network
-//! implementation exists yet and nothing here is a working feature. The file
-//! backend is card M2-06, NDI M4-07, SDI M4-09, ST 2110 a later phase
-//! (`docs/PLAN.md`, D-017). Vendor SDKs are never committed (AGENTS.md).
+//! The traits were fixed by card P0-D. Backends: files through GStreamer
+//! (module `file`, feature `file`, card M2-06). NDI is card M4-07, SDI
+//! M4-09, ST 2110 a later phase (`docs/PLAN.md`, D-017). Vendor SDKs are
+//! never committed (AGENTS.md).
 //!
 //! One frame = picture + the audio samples and ancillary packets that arrived
 //! with it. They travel together through the frame ring, so every one of them
@@ -14,6 +14,9 @@ use std::time::Duration;
 
 use notele_core::time::{MonoNs, Timecode};
 use notele_core::video::{AncPacket, AudioFormat, PixelLayout, VideoFormat};
+
+#[cfg(feature = "file")]
+pub mod file;
 
 /// A writable frame buffer, normally a frame-ring slot (SPEC §13.1). Plane
 /// offsets and strides for each [`PixelLayout`] are defined in SPEC §6.3.
