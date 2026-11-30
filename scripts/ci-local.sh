@@ -134,6 +134,7 @@ echo "--- synth end-to-end + T-FILEIO (notele-tools, --ignored; needs the FFmpeg
 if command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1; then
   echo "ffmpeg: $(ffmpeg -hide_banner -version 2>/dev/null | head -1)"
   echo "ffprobe: $(ffprobe -hide_banner -version 2>/dev/null | head -1)"
+  echo "ffmpeg licence flags: $(ffmpeg -hide_banner -version 2>/dev/null | grep -oE 'enable-(gpl|nonfree|version3)' | sort -u | tr '\n' ' ') (run as a child process only, never linked; D-009, D-025)"
   cargo test -p notele-tools --locked -- --ignored --nocapture synth::
 elif [ "$require_ffmpeg" -eq 1 ]; then
   echo "ci-local: ffprobe/ffmpeg not found; --require-ffmpeg needs the FFmpeg CLI (scripts/bootstrap.sh --print --ci, D-025)" >&2
