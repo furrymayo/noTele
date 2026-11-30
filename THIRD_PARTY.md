@@ -123,7 +123,7 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
 | `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
 | `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | transitive, not assessed | transitive (`wgpu`) | — |
-| `toml` | =1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | `notele-core`: parses sport-data files (docs/SPEC.md §9.3, card M1-03); parse-only, no serde, used behind private types (SPEC §16) | — |
+| `toml` | =1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | `notele-core`: parses sport-data files (docs/SPEC.md §9.3, card M1-03); `notele-matte`: parses keyer preset files (SPEC §10.2, card M2-04, D-026); parse-only, no serde, used behind private types in both (SPEC §16) | — |
 | `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): the TOML lexer and parser | — |
 | `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): date-time values (the sport format rejects them) | — |
 | `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | active (toml-rs) | transitive (`toml`): byte spans of values, used for error positions; its serde feature is off | — |

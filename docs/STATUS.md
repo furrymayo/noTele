@@ -474,3 +474,124 @@ CI wall time, same workflow, `ubuntu-latest` (runner speed varies between runs):
 | Reduced set + T-SYNLINE, whole block | 91 s | 144 s | 90 s |
 
 The FFmpeg CLI costs about 10 to 20 s per run, almost all of it the end-to-end test; apt time and T-FILEIO on the reduced set are lost in runner noise (suite 64.2 s with T-FILEIO, 64.8 s without). Run 1 was a slow runner, not FFmpeg: T-SYNLINE, which this change does not touch, took 28.5 s there against 18.7 s before and 18.2 s on run 2. The job stays far inside the 30-minute timeout. Run 2's FFmpeg licence flags: `--enable-gpl` (run as a child process only, D-025). Its T-FILEIO values are identical to run 1's.
+
+
+## Colour keyer and presets (card M2-04)
+
+What exists (docs/SPEC.md §10.2; docs/DECISIONS.md D-026):
+
+- `notele-matte`: palette scoring and validation, the 129 x 129 x 129 LUT with trilinear lookup, frame views for both SPEC §6.3 layouts with the one chroma rule, the CPU reference keyer (lookup, 3 x 3 median, 16-bit matte, `MatteStats` recount), the preset TOML loader (located errors) and atomic writer, the per-camera, per-lighting versioned store, and the rectangle sampler. No GPU API; `toml` parse-only behind private types.
+- `notele-render::keyer`: `ColourKeyer` behind `notele_matte::MatteStage` (`keyer.rs`, `keyer.wgsl`): GPU LUT bake per preset revision, per-pixel lookup for `Planar16` and `V210` frames, the median with packing and the footprint-masked `MatteStats` counters (workgroup-reduced atomics) in one submission.
+- `notele-tools`: `matte sample`, `matte preset show|save|list`, `eval matte` (T-MATTE, registered at class `ci`, run by `scripts/ci-local.sh` on the reduced set's `SYN-OCCL` clip), `contact-sheet matte`; synthetic clips read natively with the hash check against `truth.jsonl`, other files through the FFmpeg CLI.
+- `data/keyer/syn-p1.toml`: the committed synthetic preset, 38 include entries, no exclude, authored only with `matte sample` (the command list is below).
+- Contact sheet: `docs/img/m2-04-matte-contact-sheet.png` (six frames over the three `SYN-OCCL` clips: picture | keyer matte | magenta stripe under the matte | error map, red = occluder painted, blue = field hole; from `eval matte ... --contact-sheet`, 1440 px wide, 256-colour PNG).
+
+Measured on the worker host (Apple M4 Max, macOS 26.3, wgpu on Metal; **developer evidence**, 2026-11-30, release build unless stated). No number here is target evidence; CI (lavapipe) values come from the PR's CI run.
+
+| Check | Limit | Value |
+|---|---|---|
+| GPU LUT bake vs CPU bake, max node difference (`keyer_lut_bake_matches_cpu`) | 1e-5 | 2.5e-7 (synthetic 6 + 2 entries), **3.1e-7** (committed preset, 38 entries); bake 1.6 to 4 ms (rough) |
+| GPU matte vs CPU reference, 1080p test picture, max per pixel of full scale (`keyer_layouts_agree_and_match_cpu_reference`) | 1e-3 | **1.5e-5** (182 of 2 073 600 pixels differ, each by one 16-bit step) |
+| Planar16 vs V210 mattes of one picture | byte-identical | identical |
+| GPU `MatteStats` counters vs CPU recount of the GPU matte (`keyer_stats_match_cpu_recount`) | exact | exact, with a footprint (145 229 px: 81 886 paintable, 6 152 uncertain) and without (520 320 px) |
+| LUT trilinear vs exact score, 1e6 random colours inside the outer ellipsoids (reported, not gated) | — | committed preset: **max 0.40, mean 0.017**; synthetic test preset (1e5 colours): max 0.086, mean 0.011. The max sits at the inner-ellipsoid boundary of entries whose inner semi-axes (4 to 7 codes, the sampler's floor on flat colours) are smaller than the 8-code node spacing |
+| Keyer GPU cost per 1080p frame, wall time of the keyer submission (lookup + median + stats, upload and readback excluded), Metal, **not a timing result** | — | unit test 1.12 ms (Planar16), 0.99 ms (V210); `eval matte` over 270 frames mean 1.00 ms, max 1.25 ms (docs/design/UI.md Q5 asked for this cost) |
+| `cargo test -p notele-matte` | — | 22 passed |
+| `cargo test -p notele-render -- --ignored keyer` | — | 4 passed (Metal) |
+| `cargo test -p notele-tools matte::` | — | 11 passed |
+
+### T-MATTE on `SYN-OCCL` (full set, 3 clips, 270 frames, 461 534 325 footprint pixels)
+
+Command: `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL"` (11 to 12 s on the Mac). Integrity: 0 hash mismatches, 0 missing or mis-sized files, 0 stats mismatches (the GPU counters equalled the CPU recount on every frame). Thresholds: `occluder_painted <= 0.005`, `field_holes <= 0.02` of footprint pixels.
+
+Run 1 (the first 27 samples: lit turf, shadowed turf, penumbra turf, white paint lit and in the penumbra, end-zone fills, logo ring and diamond):
+
+| Clip | occluder_painted (of occluder) | field_holes (of field) | hard: pure occluder px painted / pure field px holes |
+|---|---|---|---|
+| ncaa-static-crown-s301 | 0.00302 (0.0963) | 0.02297 (0.0237) | 380 512 of 3 924 723 / 1 266 467 of 132 856 391 |
+| nfhs-mixed-flat-s303 | 0.00236 (0.0816) | 0.03997 (0.0412) | 334 078 of 4 122 917 / 5 756 960 of 156 646 136 |
+| nfl-pan-crown-s302 | 0.00123 (0.0664) | 0.06004 (0.0612) | 177 275 of 2 619 592 / 9 167 765 of 158 681 886 |
+| **total** | **0.00216** (pass) | **0.04195** (**fail**) | 891 865 of 10 667 232 / 16 191 192 of 448 184 413 |
+
+The error map showed the painted markings of the `nfl` clip keyed as foreground: its lines lie in full stadium shadow (Y' about 520), and the first sampling had only lit and penumbra paint (Y' 600 to 900); the lit turf of the `nfl` clip had not been sampled either. Eleven samples were added for those colours (fully shadowed paint in all three clips, more penumbra steps, lit `nfl` turf), after which the preset was not changed again. This is the one post-evaluation change (D-026 k).
+
+Run 2 (the committed preset, 38 samples; `eval-matte.json` next to the clips):
+
+| Clip | occluder_painted (of occluder) | field_holes (of field) | hard: pure occluder px painted / pure field px holes | worst frame painted / holes | keyer ms mean / max |
+|---|---|---|---|---|---|
+| ncaa-static-crown-s301 | 0.00302 (0.0963) | 0.02198 (0.0227) | 380 588 of 3 924 723 / 1 117 506 of 132 856 391 | f89 0.00348 / f55 0.02234 | 0.99 / 1.25 |
+| nfhs-mixed-flat-s303 | 0.00237 (0.0817) | 0.02423 (0.0250) | 334 078 of 4 122 917 / 3 113 557 of 156 646 136 | f62 0.00283 / f66 0.02846 | 1.02 / 1.21 |
+| nfl-pan-crown-s302 | 0.00123 (0.0664) | 0.02762 (0.0281) | 177 275 of 2 619 592 / 3 757 772 of 158 681 886 | f0 0.00149 / f10 0.03162 | 0.99 / 1.21 |
+| **total** | **0.00216** (limit 0.005: **pass**) | **0.02475** (limit 0.02: **FAIL**) | 891 941 of 10 667 232 / 7 988 835 of 448 184 413 | | 1.00 / 1.25 |
+
+`occluder_px` (Σ m) = 12 000 197 of 461 534 325 footprint pixels (2.6 %). `occluder_painted` by the colour of the nearest occluder body or head (of footprint pixels; share of `occluder_painted`): white 0.00205 (95 %), black 0.00008 (3 %), green 0.00002 (1 %), purple 0.00001 (1 %), the rest (blue, yellow, orange, red, skin tones) below 0.00001 each. So 95 % of the painted occluder weight is the white bodies, which share the colour of the white paint: the known limitation of a colour keyer (SPEC §10.2, §15 row M2). The blue and yellow bodies, close to the logo colours, contribute 0.1 % each of the total: the logo ellipsoids (sampled in shadow) do not reach them.
+
+What the remaining 2.5 % of holes are (from the error map, not measured per class): thin outlines along every painted line and marking edge, where 4:2:2 chroma filtering and anti-aliasing mix paint and turf into colours that lie in neither taper (the paint and turf chroma differ by about 90 to 110 codes, the tapers reach 24 to 45 codes); far lines of 1 to 2 px, which the 3 x 3 median removes; the darkened turf in each occluder's contact shadow (not sampled: no clean rectangle holds it); and the end-zone fills, whose tight inner ellipsoids (4 to 7 codes from a flat colour) leave typical pixels at a key of about 0.85 (counted as 0.15 of a hole each). Closing the gap is a follow-up card: edge-mixture samples or a wider chroma margin for paint entries (`--margin`), or a different treatment of paint edges in the metric; none of it was tried here, because every further sample-and-measure cycle would be tuning toward the threshold (D-026 k).
+
+Reduced CI clip (`synth suite --set ci --only SYN-OCCL`, `SYN-OCCL/nfhs-static-flat-s1301`, 3 frames, 8 occluders), the clip `scripts/ci-local.sh` runs: footprint 3 819 204 px, `occluder_px` 55 701; **occluder_painted 0.00175 (pass), field_holes 0.01584 (pass)**; hard 6 233 of 50 825 pure occluder px painted, 42 067 of 3 758 638 pure field px holes; 97 % of the painted weight white bodies; 0 integrity failures; 0.2 s release, **1.4 s in a debug build** (the whole command 2.0 s), so it adds nothing noticeable to the CI set's time. On the Mac the report is `not-run` by class (developer below `ci`); the CI column is the PR's CI run.
+
+### How the committed preset was made
+
+Rectangles were chosen with the truth matte and the decoded frame (a scratch window finder listed rectangles of one colour class with no occluder weight; the preset holds only what `matte sample` computed from them). Every entry, in order (`$NOTELE_DATA` is the data root; run from the checkout):
+
+```sh
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 1760,716,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit dark stripe" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 916,912,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit light stripe" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 1060,840,200,120 --into include --preset data/keyer/syn-p1.toml --label "turf lit mid" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 444,592,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 244,224,160,40 --into include --preset data/keyer/syn-p1.toml --label "end zone fill blue" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 1476,864,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white lit" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 748,716,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white lit 2" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 980,760,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf shadow dark" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 1144,684,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf shadow light" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 80 --rect 1732,352,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf penumbra" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 0,108,100,30 --into include --preset data/keyer/syn-p1.toml --label "end zone fill brown shadow" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 988,144,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white shadow" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 1072,156,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white penumbra" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 1432,184,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white lit far" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 352,848,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf shadow" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 368,944,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf penumbra near" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 1132,772,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 1000,832,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit bright" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 1456,188,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf shadow far" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 1524,896,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit near" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 104,904,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf penumbra dark" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 888,792,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf penumbra light" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 1444,464,30,10 --into include --preset data/keyer/syn-p1.toml --label "logo ring yellow shadow" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 1600,508,60,14 --into include --preset data/keyer/syn-p1.toml --label "logo diamond blue shadow" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 364,900,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white shadow 2" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 408,900,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white penumbra 2" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 952,892,16,6 --into include --preset data/keyer/syn-p1.toml --label "paint white lit 3" --name syn-p1 --camera synth --lighting day
+# --- added after run 1 (shadowed paint and lit nfl turf were missing; see docs/STATUS.md) ---
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 1364,812,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white full shadow near" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 532,116,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white full shadow far" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 944,148,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white penumbra dark" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 208,904,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white full shadow 2" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 172,964,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white penumbra 3" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 45 --rect 244,968,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white penumbra 4" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 396,844,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white full shadow 3" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfhs-mixed-flat-s303" --frame 10 --rect 436,876,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white penumbra 5" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/ncaa-static-crown-s301" --frame 45 --rect 344,632,8,6 --into include --preset data/keyer/syn-p1.toml --label "paint white under contact shadow" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 80 --rect 1504,200,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit far" --name syn-p1 --camera synth --lighting day
+cargo run -q -p notele-tools --release -- matte sample --clip "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --frame 45 --rect 1752,236,120,80 --into include --preset data/keyer/syn-p1.toml --label "turf lit far 2" --name syn-p1 --camera synth --lighting day
+```
+
+### Prove commands (2026-11-30, this worktree)
+
+| Command | Exit | Result |
+|---|---|---|
+| `cargo test -p notele-matte` | 0 | 22 passed |
+| `cargo test -p notele-render -- --ignored keyer` | 0 | 4 passed on Metal; values in the table above |
+| `cargo run -p notele-tools --release -- synth verify "$NOTELE_DATA/synth/SYN-P1/MANIFEST.json"` | 0 | 20 clips, 0 problems |
+| `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL"` | 1 | run 2 above: occluder_painted 0.00216 pass, field_holes 0.02475 fail, 0 integrity failures |
+| `cargo run -p notele-tools --release -- contact-sheet matte --clips "$NOTELE_DATA/real" --out <scratch>/real.ppm` | 2 | `no clips under .../real (real footage arrives with card M2-01)`; nothing written |
+| `bash scripts/check-hygiene.sh` | 0 | OK |
+| `bash scripts/ci-local.sh` | see "ci-local" below | |
+
+### Pending
+
+- **Real-frame contact sheet** (day, night, shadow) with `contact-sheet matte --clips "$NOTELE_DATA/real" --preset <file>` once M2-01 footage exists; today the command exits 2 with `no clips under`. Nothing real was fabricated.
+- **Caleb's visual sign-off** on the real-frame contact sheet ("keeps players in front of the line", brief §7 M2).
+- **Real-frame T-MATTE thresholds** (provisional 2 % / 5 %, ACCEPTANCE T-MATTE) with annotated occluder masks from M2-02.
+- **T-MATTE on the full `SYN-OCCL` set fails `field_holes`** (2.48 % against 2 %) with the committed preset; the reduced CI clip passes. A follow-up card decides between better edge coverage in the preset and a changed edge treatment.
+- The CI (lavapipe) values of T-MATTE and the keyer tests come from the PR's CI run; none here.
