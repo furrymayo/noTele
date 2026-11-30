@@ -520,6 +520,15 @@ fn d012_eos_regression_ffmpeg_prores() {
     let mut reference = FfmpegFrames::spawn(&path);
     let mut input = FileInput::open(&path).unwrap();
     assert_eq!(input.info().expected_frames, Some(N), "{:?}", input.info());
+    assert!(
+        input
+            .info()
+            .notes
+            .iter()
+            .any(|n| n.contains("avdec_prores run with slice threading")),
+        "D-012 workaround not applied: {:?}",
+        input.info()
+    );
     let mut want = vec![0u8; FRAME_BYTES];
     let got = read_all(&mut input, |i, frame| {
         assert!(reference.next(&mut want), "FFmpeg ended before frame {i}");
@@ -528,16 +537,17 @@ fn d012_eos_regression_ffmpeg_prores() {
             "frame {i} differs from FFmpeg's decode"
         );
     });
-    assert!(
-        !reference.next(&mut want),
-        "FFmpeg decoded more frames than GStreamer"
-    );
-    reference.finish();
+    // The backend's own end-of-stream check speaks first (D-012).
     assert_eq!(
         got,
         Ok(N),
         "GStreamer delivered {got:?} of {N} frames (D-012)"
     );
+    assert!(
+        !reference.next(&mut want),
+        "FFmpeg decoded more frames than GStreamer"
+    );
+    reference.finish();
     eprintln!(
         "D-012 regression: {} delivered {N} of {N} frames, decoder {}, all equal to FFmpeg's decode",
         gstreamer_version().unwrap(),

@@ -135,6 +135,31 @@ impl FileInput {
             glib::EnumClass::with_type(select_type).and_then(|c| c.to_value(code))
         });
 
+        // D-012 workaround: gst-libav video decoders run with slice
+        // threading, never frame threading. With frame threading
+        // (`thread-type=auto` picks it), `avdec_prores` of gst-libav 1.24.1
+        // over FFmpeg 6.1 (Ubuntu 24.04) drops the last frame when it drains
+        // at end of stream: 119 of 120 frames, 599 of 600 (the spike's run
+        // E), on every run; slice threading delivers every frame.
+        // gst-libav 1.26.6 and 1.28.8 do not drop it. Threading never
+        // changes the decoded samples.
+        let slice_set = Arc::new(Mutex::new(Vec::<String>::new()));
+        let slice_cb = Arc::clone(&slice_set);
+        decode
+            .downcast_ref::<gst::Bin>()
+            .ok_or_else(|| IoError::Device("decodebin is not a bin".into()))?
+            .connect_deep_element_added(move |_, _, element| {
+                let is_libav_decoder = element.factory().is_some_and(|f| {
+                    f.name().starts_with("avdec_") && klass(&f).contains("Decoder")
+                });
+                if is_libav_decoder && element.find_property("thread-type").is_some() {
+                    element.set_property_from_str("thread-type", "slice");
+                    if let (Some(f), Ok(mut s)) = (element.factory(), slice_cb.lock()) {
+                        s.push(f.name().to_string());
+                    }
+                }
+            });
+
         // The first video stream goes to the converter; every other stream
         // (audio, a second video track) ends in a fakesink so the demuxer
         // never stalls on an unlinked pad. Audio streams are counted.
@@ -240,6 +265,14 @@ impl FileInput {
             ));
         }
         let skipped_hardware = skipped.lock().map(|s| s.clone()).unwrap_or_default();
+        if let Ok(s) = slice_set.lock()
+            && !s.is_empty()
+        {
+            notes.push(format!(
+                "{} run with slice threading, not frame threading (D-012 workaround)",
+                s.join(", ")
+            ));
+        }
 
         wait_state(&pipeline, gst::State::Playing, PREROLL_TIMEOUT).inspect_err(|_| {
             let _ = pipeline.set_state(gst::State::Null);
