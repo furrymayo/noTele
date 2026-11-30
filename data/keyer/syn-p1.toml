@@ -4,234 +4,273 @@
 # comments are not preserved by a rewrite.
 schema_version = 1
 name = "syn-p1"
-revision = 38
+revision = 44
 camera = "synth"
 lighting = "day"
+blend = [["turf", "turf"], ["turf", "paint"], ["paint", "paint"], ["turf", "endzone"], ["paint", "endzone"], ["turf", "logo"]]
 
 [[include]]
 label = "turf lit dark stripe"
+group = "turf"
 centre = [336, 422, 408]
 inner = [26.5, 10.0, 10.5]
 outer = [50.5, 34.0, 34.5]
 
 [[include]]
 label = "turf lit light stripe"
+group = "turf"
 centre = [385, 406, 390]
 inner = [38.0, 13.0, 14.5]
 outer = [62.0, 37.0, 38.5]
 
 [[include]]
 label = "turf lit mid"
+group = "turf"
 centre = [347, 418, 404]
 inner = [45.0, 15.25, 17.5]
 outer = [69.0, 39.25, 41.5]
 
 [[include]]
 label = "turf lit"
+group = "turf"
 centre = [343, 420, 406]
 inner = [44.0, 15.0, 17.0]
 outer = [68.0, 39.0, 41.0]
 
 [[include]]
 label = "end zone fill blue"
+group = "endzone"
 centre = [208, 674, 475]
-inner = [6.5, 4.0, 4.0]
-outer = [30.5, 28.0, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white lit"
+group = "paint"
 centre = [904, 507, 512]
 inner = [61.0, 14.0, 17.0]
 outer = [91.5, 38.0, 41.0]
 
 [[include]]
 label = "paint white lit 2"
+group = "paint"
 centre = [904, 507, 512]
-inner = [14.0, 7.0, 6.75]
-outer = [38.0, 31.0, 30.75]
+inner = [14.0, 8.0, 8.0]
+outer = [38.0, 32.0, 32.0]
 
 [[include]]
 label = "turf shadow dark"
+group = "turf"
 centre = [221, 460, 455]
 inner = [25.0, 9.0, 9.75]
 outer = [49.0, 33.0, 33.75]
 
 [[include]]
 label = "turf shadow light"
+group = "turf"
 centre = [249, 451, 445]
-inner = [15.0, 6.0, 6.25]
-outer = [39.0, 30.0, 30.25]
+inner = [15.0, 8.0, 8.0]
+outer = [39.0, 32.0, 32.0]
 
 [[include]]
 label = "turf penumbra"
+group = "turf"
 centre = [291, 437, 430]
 inner = [90.5, 30.0, 33.0]
 outer = [135.75, 54.0, 57.0]
 
 [[include]]
 label = "end zone fill brown shadow"
+group = "endzone"
 centre = [198, 452, 566]
-inner = [6.0, 4.0, 4.0]
-outer = [30.0, 28.0, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white shadow"
+group = "paint"
 centre = [697, 508, 512]
-inner = [56.0, 7.5, 8.0]
-outer = [84.0, 31.5, 32.0]
+inner = [56.0, 8.0, 8.0]
+outer = [84.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white penumbra"
+group = "paint"
 centre = [834, 508, 513]
-inner = [47.0, 4.0, 4.0]
-outer = [71.0, 28.0, 28.0]
+inner = [47.0, 8.0, 8.0]
+outer = [71.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white lit far"
+group = "paint"
 centre = [904, 507, 512]
-inner = [6.0, 4.0, 4.0]
-outer = [30.0, 28.0, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "turf shadow"
+group = "turf"
 centre = [214, 463, 459]
 inner = [32.0, 11.0, 12.0]
 outer = [56.0, 35.0, 36.0]
 
 [[include]]
 label = "turf penumbra near"
+group = "turf"
 centre = [317, 429, 423]
 inner = [40.5, 13.75, 14.5]
 outer = [64.5, 37.75, 38.5]
 
 [[include]]
 label = "turf lit"
+group = "turf"
 centre = [372, 411, 403]
 inner = [52.5, 17.5, 19.0]
 outer = [78.75, 41.5, 43.0]
 
 [[include]]
 label = "turf lit bright"
+group = "turf"
 centre = [394, 404, 395]
 inner = [29.0, 10.0, 10.75]
 outer = [53.0, 34.0, 34.75]
 
 [[include]]
 label = "turf shadow far"
+group = "turf"
 centre = [220, 461, 456]
-inner = [21.0, 7.75, 8.5]
-outer = [45.0, 31.75, 32.5]
+inner = [21.0, 8.0, 8.5]
+outer = [45.0, 32.0, 32.5]
 
 [[include]]
 label = "turf lit near"
+group = "turf"
 centre = [402, 401, 393]
 inner = [40.5, 14.0, 15.0]
 outer = [64.5, 38.0, 39.0]
 
 [[include]]
 label = "turf penumbra dark"
+group = "turf"
 centre = [247, 452, 447]
 inner = [53.5, 18.0, 19.0]
 outer = [80.25, 42.0, 43.0]
 
 [[include]]
 label = "turf penumbra light"
+group = "turf"
 centre = [324, 427, 420]
 inner = [68.0, 22.75, 24.25]
 outer = [102.0, 46.75, 48.25]
 
 [[include]]
 label = "logo ring yellow shadow"
+group = "logo"
 centre = [461, 346, 551]
-inner = [6.0, 4.25, 4.0]
-outer = [30.0, 28.25, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "logo diamond blue shadow"
+group = "logo"
 centre = [164, 616, 478]
-inner = [7.0, 4.0, 4.0]
-outer = [31.0, 28.0, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white shadow 2"
+group = "paint"
 centre = [605, 509, 512]
-inner = [18.5, 4.25, 5.25]
-outer = [42.5, 28.25, 29.25]
+inner = [18.5, 8.0, 8.0]
+outer = [42.5, 32.0, 32.0]
 
 [[include]]
 label = "paint white penumbra 2"
+group = "paint"
 centre = [646, 509, 513]
-inner = [18.0, 4.0, 4.0]
-outer = [42.0, 28.0, 28.0]
+inner = [18.0, 8.0, 8.0]
+outer = [42.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white lit 3"
+group = "paint"
 centre = [904, 507, 513]
 inner = [79.5, 18.5, 20.75]
 outer = [119.25, 42.5, 44.75]
 
 [[include]]
 label = "paint white full shadow near"
+group = "paint"
 centre = [525, 509, 512]
-inner = [7.0, 4.0, 4.0]
-outer = [31.0, 28.0, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white full shadow far"
+group = "paint"
 centre = [526, 509, 512]
-inner = [27.0, 6.5, 4.5]
-outer = [51.0, 30.5, 28.5]
+inner = [27.0, 8.0, 8.0]
+outer = [51.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white penumbra dark"
+group = "paint"
 centre = [529, 509, 513]
-inner = [13.0, 4.0, 5.0]
-outer = [37.0, 28.0, 29.0]
+inner = [13.0, 8.0, 8.0]
+outer = [37.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white full shadow 2"
+group = "paint"
 centre = [526, 510, 512]
-inner = [6.0, 4.5, 4.0]
-outer = [30.0, 28.5, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white penumbra 3"
+group = "paint"
 centre = [593, 509, 512]
-inner = [14.0, 4.0, 4.0]
-outer = [38.0, 28.0, 28.0]
+inner = [14.0, 8.0, 8.0]
+outer = [38.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white penumbra 4"
+group = "paint"
 centre = [677, 509, 513]
-inner = [16.0, 4.0, 4.0]
-outer = [40.0, 28.0, 28.0]
+inner = [16.0, 8.0, 8.0]
+outer = [40.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white full shadow 3"
+group = "paint"
 centre = [526, 509, 512]
-inner = [6.5, 4.0, 4.0]
-outer = [30.5, 28.0, 28.0]
+inner = [8.0, 8.0, 8.0]
+outer = [32.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white penumbra 5"
+group = "paint"
 centre = [564, 509, 512]
-inner = [14.0, 4.0, 5.0]
-outer = [38.0, 28.0, 29.0]
+inner = [14.0, 8.0, 8.0]
+outer = [38.0, 32.0, 32.0]
 
 [[include]]
 label = "paint white under contact shadow"
+group = "paint"
 centre = [583, 510, 512]
-inner = [90.5, 4.0, 5.0]
-outer = [135.75, 28.0, 29.0]
+inner = [90.5, 8.0, 8.0]
+outer = [135.75, 32.0, 32.0]
 
 [[include]]
 label = "turf lit far"
+group = "turf"
 centre = [396, 403, 392]
 inner = [36.5, 12.25, 13.5]
 outer = [60.5, 36.25, 37.5]
 
 [[include]]
 label = "turf lit far 2"
+group = "turf"
 centre = [397, 402, 392]
 inner = [37.0, 12.5, 14.0]
 outer = [61.0, 36.5, 38.0]
