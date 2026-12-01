@@ -65,6 +65,8 @@ pub enum ShapeError {
     TooFewVertices,
     /// The outline would need more than [`MAX_OUTLINE_PIECES`] pieces.
     TooLarge,
+    /// Curved shapes (arcs) are not drawn yet.
+    Curved,
 }
 
 impl fmt::Display for ShapeError {
@@ -78,6 +80,7 @@ impl fmt::Display for ShapeError {
             ShapeError::BadWidth => write!(f, "stripe width must be > 0"),
             ShapeError::TooFewVertices => write!(f, "area needs at least three vertices"),
             ShapeError::TooLarge => write!(f, "outline too long to tessellate"),
+            ShapeError::Curved => write!(f, "curved shapes are not drawn yet"),
         }
     }
 }
@@ -134,6 +137,8 @@ pub fn outline(anchor: &Anchor, shape: &Shape) -> Result<Vec<SurfacePoint>, Shap
             }
             Ok(vertices.iter().map(|p| place(*p)).collect())
         }
+        // M2-08 step B: arcs are not tessellated yet.
+        Shape::Arc { .. } => Err(ShapeError::Curved),
     }
 }
 

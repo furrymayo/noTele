@@ -181,6 +181,8 @@ fn geometry_json(g: &MarkingGeometry) -> Value {
             "shape": "polygon",
             "vertices": vertices.iter().map(|p| surface_point(*p)).collect::<Vec<_>>(),
         }),
+        // M2-08 step C: arcs are not emitted into truth files yet.
+        MarkingGeometry::Arc { .. } => json!(null),
     }
 }
 

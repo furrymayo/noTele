@@ -133,6 +133,8 @@ pub fn make_tile(planar: &Planar, matte: &[f64], scene: &Scene<'_>, cam: &Camera
             MarkingGeometry::Polygon { vertices } => {
                 draw_poly(&mut tile, vertices, true, OUTLINE_RGB)
             }
+            // M2-08 step C: arcs are not drawn on the sheet yet.
+            MarkingGeometry::Arc { .. } => {}
         }
     }
     for p in scene

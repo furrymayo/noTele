@@ -175,6 +175,8 @@ fn common_layout(d: &SportDefinition, l: &Layout) {
         let pts: Vec<SurfacePoint> = match &m.geometry {
             MarkingGeometry::Stripe { a, b, .. } => vec![*a, *b],
             MarkingGeometry::Polygon { vertices } => vertices.clone(),
+            // M2-08 step C: no preset emits arcs yet; nothing to locate.
+            MarkingGeometry::Arc { .. } => Vec::new(),
         };
         for p in pts {
             assert!(
@@ -659,6 +661,22 @@ fn field_model_digest(d: &SportDefinition) -> u64 {
                     h.f(p.x);
                     h.f(p.y);
                 }
+            }
+            // M2-08 step C: presets emit no arcs, so the golden digests are unchanged.
+            MarkingGeometry::Arc {
+                centre,
+                radius_m,
+                start_rad,
+                sweep_rad,
+                width_m,
+            } => {
+                h.bytes(&[2]);
+                h.f(centre.x);
+                h.f(centre.y);
+                h.f(*radius_m);
+                h.f(*start_rad);
+                h.f(*sweep_rad);
+                h.f(*width_m);
             }
         }
     }

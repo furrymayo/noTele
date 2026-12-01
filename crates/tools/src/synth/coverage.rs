@@ -595,6 +595,8 @@ pub fn build_paints(field: &FieldModel, dressing: &DressingSpec) -> Vec<Paint> {
             MarkingGeometry::Stripe { a, b, width_m } => {
                 vec![PaintPart::new(stripe_polygon(*a, *b, *width_m), 1.0)]
             }
+            // M2-08 step C: arcs produce no paint yet.
+            MarkingGeometry::Arc { .. } => Vec::new(),
             MarkingGeometry::Polygon { vertices } => {
                 let v: Vec<Xy> = vertices.iter().map(|p| Xy::from_surface(*p)).collect();
                 match (m.class, axis_rect(&v)) {
