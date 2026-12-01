@@ -4,7 +4,7 @@ Owned by card P0-D (outline); filled in from Phase 1 M4 to M6 (`docs/PLAN.md`). 
 
 ## 1. Game-day bypass
 
-Written by M6-04, rehearsed once before the first live use, with values from T-VCORE (docs/ACCEPTANCE.md).
+Written by M6-04, rehearsed once before the first live use, with values from T-VCORE (docs/ACCEPTANCE.md). The first-use version (locked camera, floor logo over NDI) is written and rehearsed by M6-06.
 
 - 1.1 What "bypass" means for each output mode (composited: route the clean camera to the switcher input; fill and key: drop the key on the switcher). SPEC §11.4, §15 row V1.
 - 1.2 Emergency clean from the Stream Deck and the API (`POST /api/v1/output/clean`), and what it does not cover (a video-core failure).
@@ -17,7 +17,7 @@ Written by M6-03. Packages through `scripts/bootstrap.sh`, systemd units, real-t
 
 ## 3. Venue setup
 
-Written by M5-04 (M2-03 tools until then). Field preset, surface and crown, camera mounts, lens profiles, keyer presets per lighting condition.
+Written by M5-04 (M2-03 tools until then). Field preset, surface and crown, camera mounts, lens profiles, keyer presets per lighting condition. For the court first use (M6-06): calibrating the locked camera and its stillness patches, capturing the floor plates, loading the graphics file.
 
 ### Annotating frames (M2-02, `notele-tools annotate`)
 
@@ -59,6 +59,22 @@ $B record-ndi --source 'MACHINE (SOURCE)' --out "$NOTELE_DATA/real/cam1-wide-001
 - On success it prints the `SHA256SUMS` line and a manifest row. Add both to `testdata/real/` (MANIFEST.md says how), fill in the camera, lens, lighting and shot columns, describe the shot and never the place, then run `bash scripts/check-testdata.sh` and commit only those two files.
 - The clip is 8-bit NDI widened to 10 bits (`c10 = c8 * 4`) and labelled `NDI, 8-bit`; it is evidence for the keyer, annotation and solvers on real pictures, never for a 10-bit SDI input.
 - Without the plugin or the runtime: `NDI unavailable: <why>`, exit 2.
+
+### Shooting court footage (D-030; for M2-13, M2-03, M2-15, M3-07)
+
+What the clips are for: calibration of the lens across its zoom range (M2-03), the hardwood keyer and its floor plates (M2-15), the stillness check (M3-07), annotation and accuracy (M2-13, `REAL-ANN-BB`), and segments that must gate off (`REAL-GATEOFF-BB`). The shot list, with how long and why, is in docs/STATUS.md, "Court footage". Record as in "Recording a clip from an NDI source" above, or on the camera as ProRes 422 HQ; either way 1080p59.94, clean (no graphics, no switcher), one file per item.
+
+Before rolling:
+
+- **Lock the exposure.** Manual iris, shutter, gain and white balance, unchanged for the whole session; note them. Changes during a take look like lighting changes to the keyer.
+- **Shutter and LED lights.** Many gym LED fixtures flicker at a multiple of the mains frequency. At 59.94 a 1/60 shutter usually hides it; if the picture pulses, try 1/120 and note which one was used. Flicker that gets into the footage shows up as false alarms in the plate key and the stillness check.
+- **Lock the head** for every "locked" item: pan and tilt locks on, drag off, nobody touching it. A locked shot is the first-use condition, so a locked clip that moved is useless as evidence of stillness (it is useful as a bump, if it is labelled).
+- **Extender.** Do the zoom sweeps once without and once with the extender; the extender changes the lens model, so each is calibrated separately.
+- **Zoom sweeps in steps.** Go wide to tight to wide in about 6 steps each way, holding about 2 s at each step, so every step has sharp, still frames for annotation; a smooth sweep is motion-blurred.
+- **Empty court first.** Record every locked shot for at least 30 s with the floor empty (lights at game level) before people walk on: those frames make the floor plates and the stillness reference.
+- **Label as you go**, in the manifest row or a note: camera number, lens, extender, zoom position (wide, medium, tight), locked or moving, empty or with players, anything that happened (a bump, a light change). Never the venue's name or the teams'.
+
+After: run `bash scripts/check-testdata.sh` with the clips present (it needs the `indoor` lighting value from M2-13; until then, keep the rows in a local note). Annotation follows in M2-13.
 
 ## 4. Pre-show checks
 

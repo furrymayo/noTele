@@ -13,7 +13,12 @@ Contents: 1 Scope · 2 Overview · 3 Processes and fault domains · 4 Coordinate
 
 ## 1. Scope
 
-Phase 1 (docs/PLAN.md M1 to M6): American football, cameras on fixed tripods, 1080p59.94 SDR, one camera channel proven, designed for several channels sharing one game state. First graphics: a first-down line and a line of scrimmage, then the M5 rule graphics. All of it runs on one general engine (brief §1, §2.6).
+Phase 1 (docs/PLAN.md M1 to M6): cameras on fixed tripods, 1080p59.94 SDR, one camera channel proven, designed for several channels sharing one game state. Two sports, as data (D-030):
+
+- **Basketball** is the real-footage sport and the first graphic target: a **static logo or ad on the court floor, under the players** (an image-filled field area, §9.1, §9.5). The first live use is one locked camera over NDI with a calibrated fixed pose (§7.6); tracking follows in M3.
+- **American football** keeps its M1 presets, synthetic suite and graphics (a first-down line and a line of scrimmage, then the M5 rule graphics); its real-footage validation moves to the next season (docs/PLAN.md M2-16).
+
+All of it runs on one general engine (brief §1, §2.6): nothing outside `data/sports/` and the show's graphics files knows which sport it is drawing.
 
 Not in Phase 1: moving cameras, encoder (FreeD) input, telestration, player tracking, UHD/HDR, ST 2110 implementation. The interfaces below leave room for each of them without a new code path.
 
@@ -129,6 +134,8 @@ The field is a 3D surface `z = h(x, y)` from day one (brief §4.3). Markings and
 
 The origin is on the surface (`h(0, 0) = 0`), so a crowned field has negative `z` toward the sidelines. Outside the model's `FieldExtent` the height is clamped to the nearest edge point. Crown values (docs/RESEARCH.md §5): none in the NCAA or NFL rules; NFHS recommends 1/4 in per foot on natural grass (about 20 in of rise); NFL guidance (non-binding) is a 0.25 to 1 % subgrade slope. So a crown is per venue and unknown until surveyed: it is measured by survey or fitted at venue calibration (M2-03), and `Flat` is never assumed for a real venue without evidence.
 
+Indoor courts (D-031 h): a court is built flat, so the court presets and `SYN-BB` use `Flat`. At a real court, M2-03 still fits the crown term from the annotated frames and reports it with its standard error; the venue file keeps `Flat` unless the fitted crown is significant (more than twice its standard error) and larger than 5 mm, in which case it keeps the fitted model. Either way the fit is the evidence this section asks for.
+
 ### 4.3 Camera frame
 
 Origin at the projection centre (entrance pupil). `+x` right, `+y` down, `+z` forward along the optical axis. A point is in front of the camera when `z > 0`. This is the usual computer-vision convention and the spike's (spike/src/camera.rs).
@@ -180,7 +187,7 @@ One implementation of the `Projection` trait (`crates/core/src/camera.rs`), in `
 
 ### 4.8 GPU precision
 
-The GPU gets `f32` only. Before upload, field geometry is made camera-relative on the CPU in `f64` (subtract the projection centre), and the rotation and lens parameters are uploaded per frame. Graphic shapes are tessellated along their length so that the chord between vertices differs from the true distorted, draped projection by at most 0.02 px. The GPU projection must agree with the `f64` reference within 0.05 px over the synthetic suite (T-CONV). (The spike measured < 1.5 px between its GPU line and its CPU reference; that check measured rasterised line centres, not vertex positions, and had no tessellation, so it is not evidence against this bound.)
+The GPU gets `f32` only. Before upload, field geometry is made camera-relative on the CPU in `f64` (subtract the projection centre), and the rotation and lens parameters are uploaded per frame. Graphic shapes are tessellated along their length so that the chord between vertices differs from the true distorted, draped projection by at most 0.02 px. This holds for arcs too (D-031 a): an arc is subdivided in angle until each chord meets the same 0.02 px bound against the projected arc (centre line and both edges), checked on the CPU in `f64` before upload; the tessellation reports its worst chord error per frame, and T-CONV includes arcs. An image fill (§11.2) adds no vertices: the image is sampled per pixel from the surface point under the pixel, so its placement error is the projection's, not a tessellation's. The GPU projection must agree with the `f64` reference within 0.05 px over the synthetic suite (T-CONV). (The spike measured < 1.5 px between its GPU line and its CPU reference; that check measured rasterised line centres, not vertex positions, and had no tessellation, so it is not evidence against this bound.)
 
 ## 5. Output clock and latency (brief §2.2)
 
@@ -266,6 +273,7 @@ One exception to "never converted", and only in bit depth: an 8-bit 4:2:2 NDI so
 
 - Video stays 10-bit Y'CbCr 4:2:2 from capture to output. Nothing converts it to RGB and back.
 - Graphics colours are specified as gamma-encoded BT.709 R'G'B' (`Rgb709`, 0 to 1 full scale), the way an operator picks colour. The render converts them once to limited-range Y'CbCr with the BT.709 matrix.
+- **Images** (D-031 b; the floor logo, §9.1, §9.5) are PNG files, 8 or 16 bits per channel, RGB or RGBA, read as gamma-encoded BT.709 R'G'B' with straight (not premultiplied) alpha; an embedded ICC profile, gamma or chromaticity chunk other than sRGB/BT.709 is refused with a located error rather than converted. Each texel is converted once at load, in `f64`, with the same matrix to limited-range Y'CbCr in 10-bit code units, then premultiplied by its alpha, and stored as a 16-bit-per-channel texture (Y', Cb, Cr excursions and alpha). Every later step (mipmaps, filtering, §11.2) works on premultiplied Y'CbCr, so no step converts video or graphics to RGB at frame rate. Fine colour detail in a logo is limited by 4:2:2 like everything else on the output: chroma is carried at half horizontal resolution (§11.3).
 - **Blending happens in gamma-encoded Y'CbCr**, as broadcast keyers do. Linear-light blending is not used in Phase 1.
 - Every sample the engine writes is clamped to codes 4 to 1019 (0 to 3 and 1020 to 1023 are SDI timing codes). Samples under a zero-alpha layer are passed through bit-exact (T-PASS).
 
@@ -317,6 +325,8 @@ Yard lines repeat every 5 yards and look identical. Identity is the labelling of
 
 `Identity.p_correct` combines them; any cue that disagrees with the accepted labelling collapses it below the gate threshold (§8.4). Every change of the accepted labelling increments `Identity.epoch`. A global re-initialisation after loss searches pan, tilt and focal from the known position over all labellings (WHP 168 style), and needs geometry plus at least one other cue before graphics may return. If only continuity holds (for example a long tight shot), continuity keeps the identity, but `p_correct` decays per frame without a second cue (decay rate set in M3-03).
 
+Courts have few repeated markings, but the two halves are mirror images and the lane and circle markings repeat once per half: a tight shot of one lane looks like the other. That is the court's identity trap (`SYN-BB-AMBIG`, M2-14, the court analogue of `SYN-AMBIG`), handled by the same cues. A fixed pose (§7.6) carries the identity confirmed by the operator at calibration: `p_correct = 1` and a constant epoch while the stillness check and the verifier pass.
+
 ### 7.5 Filter, prediction and the published estimate
 
 - State per channel: `(pan, tilt, ln focal)` and their rates, with covariance; a constant-velocity Kalman filter with process noise tuned on synthetic and real motion (M3-04). Measurements arrive irregularly when analysis skips frames.
@@ -324,9 +334,18 @@ Yard lines repeat every 5 yards and look identical. Identity is the labelling of
 - After each analysed frame it publishes a `PoseEstimate` (`crates/core/src/tracking.rs`): frame, source, pose, rate, covariance, solve quality and identity.
 - **Prediction** to a later frame is a pure function in `notele-core` (card M3-04) so the render process can run it without linking the vision stack: `pose(N) = pose(k) + (N - k) * rate`, covariance grown by the process noise for `N - k` frames. A prediction is always marked `Predicted { horizon_frames }`.
 
+### 7.6 Fixed pose for a locked camera (D-031 e; the first-use path)
+
+A camera that is locked off (pan, tilt and zoom do not move while graphics are on) needs no tracking: its pose is the one solved at venue calibration (M2-03). The render then uses a `PoseEstimate` with `source = PoseSource::Fixed { calibration_revision }`, zero rate, the calibration's covariance, `SolveQuality` from the calibration, and the identity confirmed at calibration (§7.4). No analysis process is needed. Rule 1 still holds because two live checks run on every frame in the render, against the pixels being aired:
+
+- **Verifier** (§8.3): for a fixed pose it samples every verifiable `Line` marking in view, not only those near the graphic, so a pose that no longer matches the floor is seen anywhere in the picture.
+- **Stillness check**: the image displacement of the floor between the calibrated view and the current frame, measured at up to 64 small patches of textured floor chosen at calibration (inside the field extent, away from the graphics), each patch used only on frames where the matte keys it paintable. Displacement per patch is found by normalised cross-correlation against the patch's reference crop, to 0.1 px; the frame's value is the median over usable patches. Thresholds (provisional, `notele-core` constants, tuned by M3-07 with evidence): above **0.5 px** the graphic fades out; above **1.5 px**, or with fewer than 8 usable patches for more than 15 frames, it is cut (`CutReason::CameraMoved`). It is a gate input only: it never moves the pose. A camera that was bumped therefore loses its graphics until it is put back or re-calibrated; it never carries them to a new place.
+
+The reference crops are captured once at calibration and refreshed only by the operator's re-calibration, never updated from live frames (§18, US 8,599,317 and US 11,887,289 notes). A fixed pose is valid only for the camera, lens and zoom it was calibrated with; any operator action that changes them (a different lens, an extender, a moved zoom ring) requires re-calibration, which the operator app states (docs/RUNBOOK.md, M6-06).
+
 ## 8. Confidence and gating (brief §2.1)
 
-The goal is a property of the output, not of the solver: **no aired frame shows a field graphic more than 6 inches (0.1524 m, `WRONG_LINE_LIMIT_M`) from where it belongs** (T-WRONG). A missing graphic is acceptable; a wrong or swimming one is not.
+The goal is a property of the output, not of the solver: **no aired frame shows a field graphic farther from where it belongs than its sport's wrong-graphic limit** (T-WRONG). The limit is sport data (`wrong_limit`, §9.3.1; D-031 d): **6 inches (0.1524 m, `WRONG_LINE_LIMIT_M`) for football** (brief §6) and the default when a sport file sets none; for the court, a proposal of **3 in (0.0762 m)** pending Caleb (docs/ACCEPTANCE.md §10.2). The distance is measured along the graphic's sensitive axis for a stripe (along `x` for a stripe across the field) and as the 2D distance on the surface for an area or an arc. A missing graphic is acceptable; a wrong or swimming one is not.
 
 ### 8.1 Per-frame confidence
 
@@ -334,35 +353,38 @@ For every field-anchored graphic, on every frame, the render computes a `Graphic
 
 ### 8.2 Expected error at the graphic (`e95_m`)
 
-Propagate the pose covariance to the image positions of sample points along the graphic (Jacobian of the projection with respect to pan, tilt and `ln focal`), then map each image error back to the field through the local field-to-image Jacobian, along the direction that matters for the graphic (for a stripe across the field: along `x`). Add a floor for model error in quadrature (the venue calibration's residual, converted the same way). `e95_m` is the largest 95th-percentile value over the sample points. The calibration of this estimate is itself tested: on the synthetic suites the true error must be at or below `e95_m` on at least 95 % of graphic-frames, and its tails must stay inside the gate's margin (§8.4, T-CONFCAL). The tails are the binding part. For Gaussian errors a tight 95th percentile is exceeded by 1.5 times on about 0.3 % of frames and by 2 times on about 0.01 %, far above the T-CONFCAL limits (1e-5 and none in 1 000 000). So `e95_m` is published with a safety factor over the propagated value, fitted on the tuning set by M3-05 (about 1.5 or more even for Gaussian errors; more if the measured tails are heavier) and reported; 95 % coverage is a floor, not a target.
+Propagate the pose covariance to the image positions of sample points along the graphic (Jacobian of the projection with respect to pan, tilt and `ln focal`), then map each image error back to the field through the local field-to-image Jacobian, along the direction that matters for the graphic (for a stripe across the field: along `x`; for an area or an arc, in 2D: the 2 x 2 field-error covariance at each sample point, taken as `sqrt(5.991) = 2.448` times the square root of its larger eigenvalue, the 95 % radius of a circular 2D Gaussian with that larger variance, which over-covers an elongated one). Sample points for an area: its outline every 0.1 m and an interior grid every 0.25 m. For a fixed pose (§7.6) the covariance is the calibration's. Add a floor for model error in quadrature (the venue calibration's residual, converted the same way). `e95_m` is the largest 95th-percentile value over the sample points. The calibration of this estimate is itself tested: on the synthetic suites the true error must be at or below `e95_m` on at least 95 % of graphic-frames, and its tails must stay inside the gate's margin (§8.4, T-CONFCAL). The tails are the binding part. For Gaussian errors a tight 95th percentile is exceeded by 1.5 times on about 0.3 % of frames and by 2 times on about 0.01 %, far above the T-CONFCAL limits (1e-5 and none in 1 000 000). So `e95_m` is published with a safety factor over the propagated value, fitted on the tuning set by M3-05 (about 1.5 or more even for Gaussian errors; more if the measured tails are heavier) and reported; 95 % coverage is a floor, not a target.
 
 ### 8.3 Verifier (independent check on the aired frame)
 
-The verifier checks the pose being aired against the pixels being aired, independently of the solver's own residual. Render projects the field-model `Line` markings near each visible graphic with that pose, and samples the frame's luma along each projected centre line against two parallel lines just outside the stripe. A sample is valid when both outside samples are keyed paintable (turf, not a player). It **hits** when the centre is brighter than both sides by the configured contrast. The score is hits over valid samples. With fewer valid samples than the configured minimum the score is `None` and the gate requires the tighter `unverified_e95_m`.
+The verifier checks the pose being aired against the pixels being aired, independently of the solver's own residual. Render projects the field-model `Line` markings near each visible graphic with that pose (for a fixed pose, every verifiable `Line` marking in view, §7.6), and samples the frame's luma along each projected centre line against two parallel lines just outside the stripe. A sample is valid when both outside samples are keyed paintable (field surface, not a player). It **hits** when the centre differs from both sides **in the same direction** by at least the configured contrast (D-031 f: polarity-free, because courts have dark and coloured lines on light wood as well as light lines on dark paint; a pose shifted off the line puts one outside sample on the line and breaks the same-direction test). Markings whose luma contrast against both neighbours at calibration is below twice the configured contrast are flagged not verifiable in the venue file and never sampled. The score is hits over valid samples. With fewer valid samples than the configured minimum the score is `None` and the gate requires the tighter `unverified_e95_m`.
+
+Sensitivity: a sample stops hitting once the pose moves the projected centre line by more than about half the line's width plus the outside offset; on a court with 2 in lines that is a shift of the order of the line width, below the proposed 3 in limit. M3-07 measures the verifier's score against injected pose shifts on `SYN-BB` and reports the shift at which the score drops below `min_verifier`, per shot width; if that shift exceeds the cut threshold in some shot width, that shot width is reported and the stillness check (§7.6) is what covers it.
 
 The verifier catches drift, a stale prediction, whip pans and solves that diverged. It **cannot** catch a wrong identity, because a pose shifted by exactly one repeated marking still lands on painted lines. Identity is guarded by §7.4 and the identity gate, not by the verifier.
 
 ### 8.4 Gate
 
-Per graphic and frame, a state machine (`GateState`, thresholds in `GateThresholds::DEFAULT`, `crates/core/src/gate.rs`). Defaults are provisional; they change only with evidence recorded in docs/ACCEPTANCE.md.
+Per graphic and frame, a state machine (`GateState`, thresholds in `GateThresholds`, `crates/core/src/gate.rs`). Defaults are provisional; they change only with evidence recorded in docs/ACCEPTANCE.md. The distance thresholds are fixed **fractions of the sport's wrong-graphic limit** `W` (D-031 d; `GateThresholds::for_limit(W)`, with `GateThresholds::DEFAULT = for_limit(WRONG_LINE_LIMIT_M)`): show `W/3`, fade `W/2`, cut `2W/3`, unverified `W/3`. For football (`W` = 6 in) that is exactly the 2, 3 and 4 in of the table; for the court proposal (`W` = 3 in) it is 1, 1.5 and 2 in. The frame-count thresholds do not scale.
 
 | Condition (checked every frame, in this order) | Effect on that same frame |
 |---|---|
 | operator or API emergency clean | **cut** (`Emergency`) |
 | no pose estimate, or input frame missing | **cut** (`NoPose`, `InputLost`) |
 | prediction horizon > 15 frames | **cut** (`PredictionTooLong`) |
+| fixed pose (§7.6): stillness displacement > 1.5 px, or fewer than 8 usable stillness patches for more than 15 frames | **cut** (`CameraMoved`) |
 | `identity_p < 0.999`, or identity epoch changed while visible | **cut** (`IdentityUncertain`) |
 | verifier score < 0.8 | **cut** (`VerifierFailed`) |
-| `e95_m > 0.1016` (4 in) | **cut** (`ErrorTooLarge`) |
-| `e95_m > 0.0762` (3 in), or no verifier result and `e95_m > 0.0508` | **fade out** over 3 frames |
-| otherwise, from `Off`: `e95_m <= 0.0508` (2 in) for 15 consecutive frames | **fade in** over 10 frames, then `On` |
+| `e95_m > 2W/3` (football: 0.1016 m, 4 in) | **cut** (`ErrorTooLarge`) |
+| `e95_m > W/2` (3 in), or no verifier result and `e95_m > W/3` (2 in); fixed pose: stillness displacement > 0.5 px, or no verifier result for 15 consecutive frames | **fade out** over 3 frames |
+| otherwise, from `Off`: `e95_m <= W/3` (2 in) for 15 consecutive frames (fixed pose: and a verifier result on the last of them) | **fade in** over 10 frames, then `On` |
 
 - A cut sets the graphic's alpha to zero on the frame where the condition is seen.
-- **Margin to the 6 in limit.** A visible graphic has `e95_m` at or below 3 in (`fade_e95_m`) on steady frames, and at most 4 in (`cut_e95_m`) on its fade-out frames. The 6 in limit is therefore at least 2 x `e95_m` on steady frames and at least 1.5 x `e95_m` on fade-out frames. T-CONFCAL bounds exactly those two tails: on the full synthetic suite (at least 1 000 000 graphic-frames), true error above 1.5 x `e95_m` on at most 1e-5 of graphic-frames, and never above 2 x `e95_m`.
-- The thresholds and these two factors are tied in code: a unit test in `crates/core/src/gate.rs` fails if a default threshold moves so that the 6 in limit is less than `CONFCAL_STEADY_TAIL_FACTOR x fade_e95_m` or `CONFCAL_FADE_TAIL_FACTOR x cut_e95_m`. Moving a threshold therefore means changing this paragraph and T-CONFCAL in the same pull request.
+- **Margin to the limit.** A visible graphic has `e95_m` at or below `W/2` (`fade_e95_m`; 3 in for football) on steady frames, and at most `2W/3` (`cut_e95_m`; 4 in) on its fade-out frames. The limit is therefore at least 2 x `e95_m` on steady frames and at least 1.5 x `e95_m` on fade-out frames, for every sport. T-CONFCAL bounds exactly those two tails: on the full synthetic suite (at least 1 000 000 graphic-frames), true error above 1.5 x `e95_m` on at most 1e-5 of graphic-frames, and never above 2 x `e95_m`.
+- The thresholds and these two factors are tied in code: a unit test in `crates/core/src/gate.rs` fails if `for_limit` moves a threshold so that the limit is less than `CONFCAL_STEADY_TAIL_FACTOR x fade_e95_m` or `CONFCAL_FADE_TAIL_FACTOR x cut_e95_m`, for the football limit and for every limit in `[1 in, 12 in]` (the range a sport file may set). Moving a ratio therefore means changing this paragraph and T-CONFCAL in the same pull request.
 - After a cut or a fade-out the graphic returns only through the 15-frame hysteresis and the 10-frame fade-in. With re-acquisition this has to fit the 1 s target (T-REACQ); the hysteresis and fade use 25 of the 60 frames.
 - The gate multiplies into the operator's take/out fade (§9.1): a graphic is visible only when both the operator and the gate say so.
-- Jitter is not a separate gate input: a swimming line shows up as filter covariance and verifier misses. T-JIT measures it directly on static shots.
+- Jitter is not a separate gate input for a tracked pose: a swimming line shows up as filter covariance and verifier misses. For a fixed pose the drawn graphic cannot jitter, but the floor can move under it (camera shake); the stillness check (§7.6) is that gate input. T-JIT measures both directly on static shots.
 - The gate runs in the render process, on the pose actually used for the frame, so it covers predicted frames and analysis outages too.
 
 ### 8.5 Re-acquire
@@ -377,19 +399,22 @@ One scene per channel (`crates/core/src/scene.rs`). Every graphic is a `Graphic`
 
 - an `Anchor`: `Field` (draped on the surface, local frame at an origin and heading), `Screen` (fractions of the raster) or `Tracked` (a tracked object plus an offset, Phase 3);
 - a `Plane`: `UnderForeground` (multiplied by the occlusion matte; all field graphics in Phase 1) or `OverAll`;
-- a `Shape`: `Stripe` (constant width on the surface) or `Area` (polygon on the surface) in Phase 1; Phase 2 adds shapes as new variants, not new paths;
+- a `Shape`: `Stripe` (constant width on the surface), `Area` (polygon on the surface, optionally filled with an image) or `Arc` (constant width along a circular arc on the surface: centre, radius of the centre line, start angle, signed sweep, width; angles in the local frame, counter-clockwise seen from `+z`, from local `+x`; `|sweep| <= 2π`, a full circle at `2π`; D-031 a). New shapes arrive as new variants, not new paths;
+- an optional **image fill** on an `Area` (`AreaImage`: the `ImageId` of an image listed in the scene snapshot, §9.4, and the local rectangle `x_min..x_max`, `y_min..y_max` in metres that the whole image covers; image column `u` runs along local `+x` and image row `v` toward local `-y`, so the image reads upright for a camera looking along local `+y`). The polygon clips the image; outside the rectangle the image is transparent. With an image the `Style` colour is ignored and the image's own colour and alpha are used (§11.2); opacity, texture-through and edge softness still apply;
 - a `Style`: colour, opacity, texture-through, edge softness;
 - the operator take state and take/out fade length.
 
-The first-down line is a `Stripe` across the field at the first-down spot, anchored to the field. Nothing in the engine knows that.
+The first-down line is a `Stripe` across the field at the first-down spot, anchored to the field. The first court graphic, a floor logo, is an `Area` rectangle with an image fill, `UnderForeground`, anchored to the field inside one of the logo regions of docs/RESEARCH.md §7.3. Nothing in the engine knows either.
 
 ### 9.2 Field model and venue file
 
-- A **sport definition** gives the nominal layout from the rule book (dimensions as facts in our own words, cited by edition and rule number, no rule text or diagrams, docs/RESEARCH.md §5). Football has one preset per rule book (NCAA, NFL, NFHS, brief §7 M5); the differences are data (hash-mark distance, numeral position, goal-line width).
-- A **venue file** (kept outside git, like footage: it describes a real place) holds: the reference sideline, the surface model, survey corrections to marking positions, logo regions and colours, camera mounts, lens profile references and keyer presets. It has a revision number that every `FieldModel` carries.
+- A **sport definition** gives the nominal layout from the rule book (dimensions as facts in our own words, cited by edition and rule number, no rule text or diagrams, docs/RESEARCH.md §5 and §7). Football has one preset per rule book (NCAA, NFL, NFHS, brief §7 M5); the differences are data (hash-mark distance, numeral position, goal-line width). Basketball is one parametric file with three presets (NCAA, NFHS, NBA; D-031 a2); the differences are parameter values (lane width, three-point radius and corner offset, restricted-area arc, court length).
+- A **venue file** (kept outside git, like footage: it describes a real place) holds: the reference sideline, the surface model, survey corrections to marking positions, the sport file, preset and any parameter overrides (for example a high-school court's measured length), logo regions and colours, markings flagged not verifiable (§8.3), camera mounts, lens profile references, fixed poses with their stillness patches (§7.6), keyer presets and floor plates (§10.4). It has a revision number that every `FieldModel` carries.
 - `FieldModel` = sport layout + venue corrections. Vision solves against it; render drapes graphics on its surface.
 
 Three football presets ship in `data/sports/` (card M1-03): `ncaa.toml`, `nfl.toml` and `nfhs.toml`. Their dimensions are restated from the rule books listed in docs/RESEARCH.md §5 and cited by edition and rule number in each constant's `source` and `rule`; nothing is copied from a rule book. Every literal constant carries a `basis` (§9.3): `documented` values are stated by the cited rule, `inferred` values were read from a diagram, derived by arithmetic or chosen where the rule is silent (which edge of a hash mark the distance is measured to, the numeral digit width in the NFL, the gap between a numeral's digits), and `choice` values are presentation. Inferred layout values, and the numeral boxes in particular, are placeholders for synthetic rendering: the venue survey (card M2-03) replaces them with measured positions. Numerals are modelled as one box per numeral, not as digit glyphs; nothing in a preset is a logo or a team, venue or league mark.
+
+The court ships as one file, `data/sports/basketball.toml` (card M2-10, D-031 a2), with presets `ncaa`, `nfhs` and `nba` (`bb-ncaa`, `bb-nfhs`, `bb-nba` on the command line) restated from docs/RESEARCH.md §7 with the same citation and basis rules. Distances are written in the units the books use (inches and feet); constants that are measured to a line edge say which in their name (`_outside`, `_inside`, `_centre`) and the families are built from centre lines derived from them; the three-point line is the arc from its radius plus two straights at the corner offset, and their junction is computed (`asin`, `leg`, §9.3.2). The court is flat (§4.2). The file also defines the default floor-logo regions of RESEARCH §7.3 as `choice` constants (two 10 x 10 ft boxes, one per half; the sideline and end-line ad strips), which the test graphics files and `SYN-BB` use. Line-space mark positions past the first block are `inferred` and low confidence (RESEARCH §7.2): they are placeholders for synthetic rendering, never calibration points, until a real court is measured (M2-03).
 
 ### 9.3 Sport as data
 
@@ -420,15 +445,18 @@ A sport file is TOML with `format = "notele-sport"` and `schema_version = 1`; an
 | `[enums]` | enumeration type -> non-empty list of unique variant identifiers |
 | `[constants]` | name -> expression string, or a table `{ value, basis, source, rule, note }` (see §9.3.6); constants may use units, enumerations and other constants in any order, never state or derived values; cycles are errors |
 | `[frame]` | `extent = { x_min, x_max, y_min, y_max }`, length expressions over constants, min < max |
-| `[[family]]` | a painted-marking family: `id` (unique, `[a-z0-9_]+`), `label` (opaque, becomes `Marking::label`), `class` (`line`, `short_mark`, `glyph`, `region`), optional `count` and `count_j` (1 to 1000; loop variables `i` and `j` run from 0), optional `when` (bool: the instance is kept when true), optional `ordinal` (number, integral, within `i32`; default `i` when `count` is set), `shape` = `stripe` (`a`, `b` points, `width` > 0), `rect` (`x_min`, `x_max`, `y_min`, `y_max`, min < max) or `polygon` (`vertices`, 3 to 64 points) |
+| `[[family]]` | a painted-marking family: `id` (unique, `[a-z0-9_]+`), `label` (opaque, becomes `Marking::label`), `class` (`line`, `short_mark`, `glyph`, `region`), optional `count` and `count_j` (1 to 1000; loop variables `i` and `j` run from 0), optional `when` (bool: the instance is kept when true), optional `ordinal` (number, integral, within `i32`; default `i` when `count` is set), `shape` = `stripe` (`a`, `b` points, `width` > 0), `rect` (`x_min`, `x_max`, `y_min`, `y_max`, min < max), `polygon` (`vertices`, 3 to 64 points) or `arc` (`centre` point, `radius` > `width / 2`, `start` and `sweep` numbers in radians, `0 < |sweep| <= 2π`, `width` > 0; D-031 a) |
+| `[parameter.<name>]` | zero or more (D-031 a2); declaration order kept: `type` (`length`, `number`, `bool`, `enum` with `enum = <type name>`), optional `integer`, `min`, `max` (as for state), `default` (constant expression that satisfies the declaration), `basis`, `source`, `rule`, `note` as for a constant (§9.3.6). A parameter is a constant whose value a preset, a venue file or a command-line flag (`--param name=value`) may set within its declaration; constants may use parameters, parameters may not use constants |
+| `[preset.<name>]` | zero or more; `name` `[a-z0-9-]+`; parameter name -> constant expression of its type. Loading with a preset applies its values over the defaults, then any venue or command-line overrides; every value is checked against its declaration. A file with presets is loaded with one (no preset is an error naming the choices) |
+| `[gate]` | optional (D-031 d): `wrong_limit`, a length expression over constants and parameters, `1 in <= wrong_limit <= 12 in`; absent means 6 in (`WRONG_LINE_LIMIT_M`, brief §6). The gate thresholds follow it (§8.4) |
 | `[state.<name>]` | one table per variable, declaration order kept: `type` (`length`, `number`, `bool`, `enum` with `enum = <type name>`), optional `integer` (number only), optional `min` and `max` (constant expressions of the variable's type, min <= max), `initial` (constant expression that satisfies the declaration) |
 | `[derived]` | name -> expression over constants, state and other derived values; cycles are errors |
-| `[[graphic]]` | `id` (`GraphicId`, >= 1, unique), `name` (unique), `plane` (`under_foreground`, `over_all`), `visible` (bool), `take_fade_frames` (0 to 600), optional `anchor = { x, y, heading }` (lengths and a number in radians; default origin and heading 0; always `Anchor::Field`), `shape` = `stripe` (`a`, `b`, `width`) or `area` (`vertices`, 3 to 64 points), `colour` (three numbers, each 0 to 1), `opacity` (0 to 1), `texture_through` (0 to 1), `edge_px` (>= 0) |
+| `[[graphic]]` | `id` (`GraphicId`, >= 1, unique), `name` (unique), `plane` (`under_foreground`, `over_all`), `visible` (bool), `take_fade_frames` (0 to 600), optional `anchor = { x, y, heading }` (lengths and a number in radians; default origin and heading 0; always `Anchor::Field`), `shape` = `stripe` (`a`, `b`, `width`), `area` (`vertices`, 3 to 64 points) or `arc` (as for a family), `colour` (three numbers, each 0 to 1), `opacity` (0 to 1), `texture_through` (0 to 1), `edge_px` (>= 0) |
 | `[[action]]` | `name` (unique), optional `params` (name -> a declaration like a state variable without `initial`), optional `require` (bool), `set` (state variable -> expression of its type) |
 
-Marking ids are `<family>` (no `count`), `<family>#<i>` or `<family>#<i>.<j>`, unique across the model. A file generates at most 10 000 markings. Every marking point lies inside the extent. Polygons are stored counter-clockwise seen from `+z` (a clockwise polygon is reversed; one with an area under 1e-9 m² is an error).
+Marking ids are `<family>` (no `count`), `<family>#<i>` or `<family>#<i>.<j>`, unique across the model. A file generates at most 10 000 markings. Every marking point lies inside the extent (for an arc, its whole outer edge). Polygons are stored counter-clockwise seen from `+z` (a clockwise polygon is reversed; one with an area under 1e-9 m² is an error). An arc with a negative sweep is stored with its start moved to the other end and a positive sweep (the same painted set).
 
-One namespace: units, enumeration types, constants, state variables, derived values, action parameters, the loop variables `i` and `j` and the keywords must not collide. Graphic names and action names are separate namespaces.
+One namespace: units, enumeration types, constants, parameters, state variables, derived values, action parameters, the loop variables `i` and `j` and the keywords must not collide. Graphic names, action names and preset names are separate namespaces.
 
 #### 9.3.2 Expression language
 
@@ -445,11 +473,12 @@ prod   := unary (('*'|'/') unary)*
 unary  := '-' unary | atom
 atom   := NUMBER UNIT? | 'true' | 'false' | IDENT | IDENT '.' IDENT
         | FUNC '(' expr (',' expr)* ')' | '(' expr ')'
-FUNC   := 'min' | 'max' (two arguments) | 'clamp' (three)
+FUNC   := 'min' | 'max' | 'atan2' | 'leg' (two arguments) | 'clamp' (three)
+        | 'sqrt' | 'sin' | 'cos' | 'asin' | 'acos' (one)
 IDENT  := [a-z_][a-z0-9_]*      NUMBER := [0-9]+ ('.' [0-9]+)? ([eE] [+-]? [0-9]+)?
 ```
 
-`NUMBER UNIT` (whitespace optional, `UNIT` a declared unit) is a length literal in metres. `T.v` with `T` an enumeration type is an enumeration literal. Keywords: `if then else and or not true false min max clamp`.
+`NUMBER UNIT` (whitespace optional, `UNIT` a declared unit) is a length literal in metres. `T.v` with `T` an enumeration type is an enumeration literal. `pi` is the number π. Keywords: `if then else and or not true false min max clamp sqrt sin cos asin acos atan2 leg pi` (the functions and `pi` added by D-031 a; no shipped file used them as names).
 
 | Operator | Operands | Result |
 |---|---|---|
@@ -462,8 +491,11 @@ IDENT  := [a-z_][a-z0-9_]*      NUMBER := [0-9]+ ('.' [0-9]+)? ([eE] [+-]? [0-9]
 | `and` `or` `not` | bools | bool |
 | `if c then a else b` | `c` bool, `a` and `b` of one type | that type |
 | `min` `max` `clamp` | all arguments of one numeric type | that type |
+| `sqrt` `sin` `cos` `asin` `acos` | number (angles in radians) | number |
+| `atan2(y, x)` | two numbers or two lengths | number (radians, `-π..π`) |
+| `leg(h, a)` | two lengths | length `sqrt(h² - a²)`: the other side of a right triangle with hypotenuse `h` (for example where an arc of radius `h` crosses a line at distance `a` from its centre) |
 
-Anything else (`length * length`, `number + length`, arithmetic on bools, comparing an enumeration with `<`) is a type error reported at the operator's column.
+Anything else (`length * length`, `number + length`, arithmetic on bools, comparing an enumeration with `<`) is a type error reported at the operator's column. `sqrt` of a negative number, `asin` or `acos` outside `[-1, 1]` and `leg` with `|a| > h` are not finite and fail as below.
 
 #### 9.3.3 Evaluation
 
@@ -489,13 +521,21 @@ A literal constant (one whose expression references no other constant) must use 
 
 The control process owns the game state and publishes a complete `SceneSnapshot` per channel on every change, with a monotonic revision. The render applies the newest revision on a frame boundary and ignores older ones. If control is down, the render keeps the last snapshot (§15 row C1).
 
+A snapshot lists the images its graphics use (`SceneImage`: `ImageId`, path on the render machine, SHA-256 of the file, width and height). The render loads and converts an image (§6.2) off the frame path when a snapshot first names it, checks the hash, and keeps it by id while any snapshot it holds uses it. Until an image is loaded, its graphic is not drawn (it is not blocked on, and not drawn with a placeholder); an image that fails to load, fails its hash or exceeds the limits (PNG, at most 4096 x 4096, at most 16 images and 256 MiB of textures per channel) leaves its graphic undrawn and raises an alarm. Nothing fails open.
+
+### 9.5 Static graphics files (D-031 c)
+
+Show graphics that are not rule graphics (the floor logo first) live in a **graphics file**: TOML, `format = "notele-graphics"`, `schema_version = 1`, unknown keys are errors, problems reported as in §9.3.5. It is loaded against a sport definition and preset (`GraphicsFile::from_toml_str(src, &sport)`), so positions may use the sport's units, constants and parameters (never state). Keys: `sport` (the sport file's `id` it was written for; a mismatch is an error), `[[image]]` (`id` `[a-z0-9-]+`, `path` relative to the graphics file, `sha256`), `[[graphic]]` with the keys of a sport `[[graphic]]` (§9.3.1) except that `visible` is a literal and `area` takes an optional `image = { id, x_min, x_max, y_min, y_max }`. Graphic ids must not collide with the sport's rule graphics. The control process merges the file's graphics into the scene; the operator takes them in and out like any graphic.
+
+Real logos and their graphics files describe a show, not the project: they stay outside git with the venue file. The repository holds only test graphics files under `data/graphics/`, whose images are generated by `notele-tools testimage` from a seed (colour patches at the edges of the BT.709 gamut, 1-texel lines, alpha ramps, corner fiducials; no text, no marks) and never committed.
+
 ## 10. Matte (brief §4.4)
 
 ### 10.1 Replaceable stage
 
 The matte decides per pixel whether field graphics may paint there (1.0: turf and field paint) or something is in front of the field (0.0: players, officials, ball). It is a stage behind the `MatteStage` trait (`crates/matte/src/lib.rs`), implemented inside the render process on the GPU. The trait does not name a GPU API: the render binds its own texture types. The stage receives the frame, the camera used for the frame (so it can limit work to the field area and to the tiles graphics cover) and the preset revision, and returns a matte plus `MatteStats`.
 
-Phase 1 implementation: the colour keyer (§10.2). Phase 3: a segmentation model that assists it (green uniforms, snow, hard shadows), combined with the keyer per pixel (for example the minimum of the two), selected per preset. The compositor does not change when the stage changes.
+Phase 1 implementation: the colour keyer (§10.2), plus, for graphics on a court floor, the reference-plate difference key (§10.4) combined with it per pixel. Phase 3: a segmentation model that assists them (green uniforms, snow, hard shadows), combined per pixel (for example the minimum of the two), selected per preset. The compositor does not change when the stage changes.
 
 ### 10.2 Colour keyer and presets
 
@@ -513,6 +553,19 @@ Implemented by card M2-04 (D-027): the CPU reference in `notele-matte` (`palette
 
 `MatteStats` (paintable and uncertain fractions inside the graphics footprint) go to the operator as alarms (§17): a sudden change usually means light changed under the preset. They do not feed the confidence gate. A keyer that paints over a player in a colour it was told is turf cannot detect that itself; that is the operator's preset, and §15 row M2 says so.
 
+### 10.4 Reference-plate difference key for floor graphics (D-031 i, D-032 c)
+
+A hardwood floor under a logo is several paint colours, wood grain and, under the clear finish, mirrored reflections of players and lights. A colour palette alone either includes jersey colours that match the paint or excludes paint. The court matte therefore adds a difference key against a plate of the empty floor, the off-patent recipe of US 5,953,076 (expired 2016) and docs/RESEARCH.md §7.4, combined with the colour keyer.
+
+- **Plate.** Per graphic region (the graphic's footprint plus a 0.5 m margin), a plate of the empty floor in field coordinates, at 5 mm per texel, stored in the venue file's data directory with a revision, like keyer presets (§10.2). It is built by an explicit operator action ("capture floor plate") from frames with the region unoccluded: the frames are drawn back onto the field through the frame's pose, averaged, and low-pass filtered (5 x 5 texel Gaussian) so that small registration errors do not show as differences. Painted lines in the region stay in the plate (unlike the published recipe, which removes them): the verifier needs them, and the difference key treats them like any floor detail. A plate is never updated from live frames per pixel; a new plate is a new operator capture.
+- **Lighting correction.** Per frame, a gain and offset per channel (Y', Cb, Cr) fitted by least squares between the plate and the frame over **sensor patches**: up to 16 small areas of the plate around the region chosen at capture, each used only when the colour keyer keys it paintable on that frame. With fewer than 4 usable patches the previous frame's correction is kept for up to 30 frames, then the correction is reset to identity and an alarm is raised.
+- **Difference key.** For each pixel in the footprint: draw the corrected plate into the frame's pose (same projection as the graphic, §4.7), compute `d` = the Y'CbCr distance between frame and plate with chroma weighted by `w_c` (default 2), and map it to a key with soft thresholds: `d <= d_lo` gives 1 (floor), `d >= d_hi` gives 0 (foreground), linear between. A 3 x 3 median removes isolated pixels (the same filter as §10.2; no clustering into segments, no pixel re-allocation, §18).
+- **Combination.** The matte inside a plate region is `min(colour key, difference key)` by default, or the difference key alone, selected per preset; outside plate regions the colour key alone. The preset records `d_lo`, `d_hi`, `w_c` and the combination.
+- **Reflections** of players are floor (they are under the finish and move with the player, not the floor), so they must key paintable: they show in the logo only as the luma texture-through carries them (§11.2). They are the known hard case for this key, because a strong reflection differs from the plate. `d_hi` is tuned on `SYN-BB-GLOSS` and real clips; T-MATTE reports reflection holes separately (docs/ACCEPTANCE.md §10).
+- **Stale plates.** Floors change over a season (painted areas crack along strip joints, finish wears); a plate is captured per event, and `MatteStats` alarm when the paintable fraction of an empty region drops.
+
+The plate path needs a pose for every frame it draws into; with a fixed pose (§7.6) the plate's draw is the same every frame and is cached.
+
 ## 11. Compositor and layer
 
 ### 11.1 Where compositing happens
@@ -522,9 +575,10 @@ The render produces a **layer**: premultiplied fill and key for this frame, over
 ### 11.2 Drawing a field graphic
 
 - Shape tessellated and draped on the surface, projected with the frame's pose (§4.7, §4.8). Correct perspective width follows from drawing in field metres.
-- Coverage: analytic anti-aliasing from the distance to the stripe edges in image space, ramp width `edge_px`.
-- Alpha = coverage x opacity x matte x gate x operator fade.
-- Texture-through: fill luma `Y'_g = Y'_colour + tau * (Y'_v - local mean of Y'_v)`, `tau = texture_through`, local mean over a 15 x 15 window; fill chroma is the colour's. Turf texture (mowing stripes, seams) shows in the line.
+- Coverage: analytic anti-aliasing from the distance to the stripe edges in image space, ramp width `edge_px` (for an arc, the distance to its two circular edges and its end caps; for an area, to the polygon's edges).
+- **Image fill** (§9.1): for each pixel, the surface point under the pixel centre is found by unprojecting through the frame's pose (§4.7) in the shader, converted to the graphic's local frame and then to image texel coordinates; the image is sampled there with trilinear mipmap filtering and up to 16x anisotropic filtering (a floor seen from a low camera is foreshortened several times over), from the premultiplied Y'CbCr texture of §6.2 with mipmaps built in premultiplied space. The texel footprint comes from the screen-space derivatives of the texel coordinates. Image alpha multiplies the coverage. Placement accuracy is the projection's (§4.8): T-LOGO tests it against a CPU `f64` reference.
+- Alpha = coverage x image alpha (1 without an image) x opacity x matte x gate x operator fade.
+- Texture-through: fill luma `Y'_g = Y'_fill + tau * (Y'_v - local mean of Y'_v)`, `tau = texture_through`, local mean over a 15 x 15 window; `Y'_fill` and the fill chroma are the colour's, or the image's un-premultiplied sample where the image has one. Turf texture (mowing stripes, seams), wood grain and the luma of floor reflections show through the graphic, as they would through paint under a clear finish.
 - The verifier (§8.3) and the gate (§8.4) run here, on the same pose and frame.
 
 ### 11.3 Layer format and mix
@@ -533,7 +587,7 @@ The render produces a **layer**: premultiplied fill and key for this frame, over
 - Why this size: the width is two v210 blocks (2 x 48 px = 256 bytes per row, §6.3), so on SDI channels the mixer reads and writes whole 6-pixel groups at every tile edge and never unpacks or repacks a partial group; 72 divides 1080, so there is no partial bottom row. (A 64-pixel tile would split a v210 group at two of every three tile edges.) The cost against 64 x 64 is about 1.7 times the area per tile, so a thin stripe reads back up to that much more; the §5.3 readback budget is checked with this size in M2-05 and M4-06.
 - Chroma alpha `A_c` (below) is computed on the GPU over the whole layer before it is cut into tiles, so a tile edge never changes it.
 - If tiles are read back with texture-to-buffer copies, wgpu requires 256-byte-aligned rows (`COPY_BYTES_PER_ROW_ALIGNMENT`); packing tiles into the layer buffer with a compute pass avoids that constraint. M2-05 chooses and records which.
-- Per pixel: alpha `A` (16-bit, 0 to 65535 for 0 to 1) at luma resolution; premultiplied luma excursion `P_Y = A * (Y'_g - 64)`; per chroma site, chroma alpha `A_c` = `[1 2 1] / 4` filter of luma alpha onto the co-sited position and `P_C = A_c * (C_g - 512)`.
+- Per pixel: alpha `A` (16-bit, 0 to 65535 for 0 to 1) at luma resolution; premultiplied luma excursion `P_Y = A * (Y'_g - 64)`; per chroma site, chroma alpha `A_c` = `[1 2 1] / 4` filter of luma alpha onto the co-sited position, and `P_C` = the same `[1 2 1] / 4` filter of the per-pixel premultiplied chroma excursion `A * (C_g - 512)` (D-031 b). Where the fill chroma `C_g` is the same at the three pixels (every flat-colour graphic) this equals `A_c * (C_g - 512)`, the Phase 1 formula; with an image fill it keeps colour edges inside the logo from bleeding into neighbouring colours in proportion to the wrong alpha. `P_C` is clamped so that `|P_C| <= A_c * 448` (the chroma excursion range).
 - Mix in the video core: `Y'_out = clamp(round(64 + (Y'_v - 64) * (1 - A) + P_Y), 4, 1019)`; `C_out = clamp(round(512 + (C_v - 512) * (1 - A_c) + P_C), 4, 1019)`. Where `A = 0` the input sample is copied, never recomputed, so passthrough is bit-exact (T-PASS).
 
 ### 11.4 Output modes
@@ -710,16 +764,19 @@ Off-patent and free to practise (expired): the classic recipe of a surveyed 3D f
 | US 10,080,066 (Disney, in force to 2036-08) | project a 3D model of a mark, take a foreground mask, exclude foreground pixels, **re-allocate pixels by partitioning the region into segments**, render the mark | matte and compositor | A per-pixel key multiplied into the graphic's alpha (§11.2, §11.3), with **no segment partitioning or pixel re-allocation step**. M2-04 note (D-027): the keyer's clean-up is a 3 x 3 median of the per-pixel key, a per-pixel spatial filter; nothing partitions the region into segments or re-allocates pixels. The blend rule (§10.2, D-027 l) is still a per-pixel colour key from operator palettes: it widens what the palette covers, with no segmentation and no pixel re-allocation. |
 | US 11,887,289 (Brandmagic, in force to 2043-05) | occlusion key from a pose-stabilised stream with NN foreground/background segmentation, a **per-pixel background colour history** and a smallest-enclosing-sphere test | matte | Keyer from operator-defined include/exclude palettes per preset (§10.2), **no learned per-pixel background colour history**. The Phase 3 segmentation stage must not add one without a recorded review against this note. M2-04 note (D-027): palettes come from operator-sampled rectangles (one ellipsoid per sample, from the rectangle's percentiles) and operator-declared blends between groups of them; the keyer keeps no per-pixel background colour history and no per-pixel state between frames. |
 | US 2025/0095157 A1 (pending, filed 2023-09-19; watch) | American-football candidate field lines with NN hash-mark and numeral detection; line confidence raised when a line intercepts them; line identity from intercepted numerals (claims 18 and 20 as summarised) | line identity | Identity from the **whole-field solve against the fixed field model from the known position** (geometry), continuity and operator seed (§7.4); the numeral classifier is a consistency check of a pose hypothesis, **not per-line intercept scoring**. Re-check if it is granted. |
+| US 11,979,620 (ITRI, in force to 2042-12; added by D-032 from the court research, docs/RESEARCH.md §7.4) | automatic virtual-ad placement as a **chain**: a shot-detection module using a trained model, background extraction giving a mask, a calibration module finding the frame-to-field-template transform with a second trained model, and placement of the transformed ad through the mask | tracking, gate, matte, compositor (the floor logo is an ad) | The floor-logo path has a mask and masked placement, so it keeps the other two out: **the camera solve is classical and geometric** (§7.3; on the first-use path no solve at all, a calibrated fixed pose, §7.6), and **no trained shot-type classifier gates or places a graphic** (the gate, §8.4, uses geometric confidence, the verifier, the stillness check and the operator). M3-01's learned detector, and any card that lets a trained model produce or refine the field transform, re-reads this note and records the design-around in DECISIONS before merging; until then it does not feed the pose of a frame that airs an image-filled graphic (D-032 b). The research recommends counsel look before the floor-ad work (docs/PLAN.md Q17). |
 
-Other in-force patents in the scan (ITRI US 11,979,620 on advertisement placement; Disney US 11,606,512 and US 8,805,007; SMT and SAP multi-view and projection patents) were rated medium to low. Sponsor-branded field graphics (Phase 2 virtual ads) are closest to US 11,979,620 and get their own note when Phase 2 is specified.
+Floor keying (D-031 i): the reference-plate difference key of §10.4 follows the expired US 5,953,076 (2016) and the expired include/exclude colour key (US 6,229,550, 2018). Against US 11,887,289 it keeps an operator-captured plate, never updated per pixel from live frames, and no enclosing-sphere test; against US 10,080,066 it has no segment partitioning or pixel re-allocation (a per-pixel key and a 3 x 3 median only). The stillness check (§7.6) compares live frames with reference crops captured at calibration only as a gate input, never to compute or refine a pose (US 8,599,317 note above). Card M2-15 and M3-07 re-read these notes.
 
-Code that must not be read, ported or used (clean room, brief §2.8; docs/RESEARCH.md §2 and §6): BroadTrack code (non-commercial research only: do not read the code, cite the paper), PnLCalib and No Bells Just Whistles (GPL: papers only), Robust Video Matting, `ndi-sdk-sys`, AJA `ntv2-gst` and sn-gamestate (GPL), Ultralytics and FULBO (AGPL), sportsfield_release (non-commercial), Slint (licence conflict), and unlicensed repositories and datasets. Weights trained on non-commercial or NDA datasets are never shipped. The full gate list is in docs/PLAN.md, "Dependency and licence gate".
+Other in-force patents in the scan (Disney US 11,606,512 and US 8,805,007; SMT and SAP multi-view and projection patents; a family on client-side interactive augmentations, docs/RESEARCH.md §7.4) were rated medium to low. US 11,979,620, rated medium in the Phase 0 scan, has its own row above since the first court graphic is an ad on the floor.
+
+Code that must not be read, ported or used (clean room, brief §2.8; docs/RESEARCH.md §2, §6 and §7.5): BroadTrack code (non-commercial research only: do not read the code, cite the paper), PnLCalib and No Bells Just Whistles (GPL: papers only), Robust Video Matting, `ndi-sdk-sys`, AJA `ntv2-gst` and sn-gamestate (GPL), Ultralytics and FULBO (AGPL), sportsfield_release (non-commercial), Slint (licence conflict), KaliCalib (copyleft: paper only), the calib3d and deepsport libraries and the DeepSportradar calibration code (GPL, non-commercial or unlicensed), and unlicensed repositories and datasets. Weights trained on non-commercial or NDA datasets (the DeepSport family and SportsMOT included) are never shipped. The full gate list is in docs/PLAN.md, "Dependency and licence gate".
 
 ## 19. Traceability: brief §2 rules -> SPEC -> ACCEPTANCE
 
 | Brief §2 rule | Encoded in | Acceptance tests |
 |---|---|---|
-| 1. Never air a wrong line | §8 (confidence, verifier, gate, cut vs fade), §7.4 (identity), §5.4 (prediction marked), §15 rows A1, A3, T1 to T4 | T-WRONG, T-CONFCAL, T-FADE, T-REACQ, T-JIT |
+| 1. Never air a wrong line | §8 (confidence, verifier, gate, cut vs fade, per-sport limit), §7.4 (identity), §7.6 (fixed pose, stillness check), §5.4 (prediction marked), §15 rows A1, A3, T1 to T4 | T-WRONG, T-CONFCAL, T-FADE, T-REACQ, T-JIT, T-LOGO, T-STILL |
 | 2. The output clock is sacred | §5 (fixed `L`, budget, deadline handling), §3.2 and §3.4 (video core never waits), §7.5 (prediction), §13 (no producer waits) | T-LAT, T-SOAK, T-LAYER, T-RTFILE |
 | 3. Video survives a crash | §3 (processes, supervisor, GPU-free video core), §13.4, §15, §16 (engine dependency rule) | T-CRASH, T-VCORE, T-INPUT, T-IPC, T-CRATES |
 | 4. Numbers, not "looks right" | §17 (per-frame records, counters, report format), docs/ACCEPTANCE.md | T-REPORT (every test writes values) |
@@ -741,6 +798,10 @@ These are implementation choices for Phase 1 cards, inside the contracts above; 
 - whether hot-standby analysis is needed (M4-05 measures restart time, §3.3);
 - which shared-GPU mitigation, if any, is needed (M4-06 measures it, §5.5; options 1 to 4 stay inside the contracts, option 5 would be a SPEC change);
 - whether a systemd watchdog kills a hung video core (M4-05, from T-VCORE values, §3.3);
-- the output device's lead, which decides `L = 4` or `L = 5` (M4-09 on SDI, §5.2).
+- the output device's lead, which decides `L = 4` or `L = 5` (M4-09 on SDI, §5.2);
+- the court's wrong-graphic limit (proposal 3 in; Caleb, docs/PLAN.md Q13);
+- the stillness-check thresholds and patch count (§7.6, provisional; M3-07 tunes them on `SYN-BB` and locked real clips);
+- the floor-plate key's thresholds and its combination with the colour keyer (§10.4; M2-15), and whether player reflections need more in the logo than luma texture-through (decided on the M2-15 and M2-05 contact sheets; a change would add a `Style` term, a SPEC change);
+- the image texture format (16-bit unorm or half float) and the anisotropy level actually available on the target adapter (M2-12 records them; the accuracy bounds of T-LOGO are what is fixed).
 
 Questions that need Caleb are in docs/PLAN.md, "Open questions for Caleb".
