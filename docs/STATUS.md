@@ -762,7 +762,7 @@ Also useful, not footage: the court's rule set and length if known (Q4), the cam
 |---|---|
 | Frame ring, 3 s at full writer speed, two readers on the newest and oldest slots | 222,000 frames written, 37,535 copies accepted, 211,182 torn copies detected and discarded, **0 torn copies accepted** |
 | Writer publish time (1920 x 64 Planar16 strip), alone / with a reader stalled 2 s inside a slot | p50 8.1 / 8.1 µs, p99 10.5 / 10.4 µs, max 36 / 139 µs; 20,000 frames published during the stall; the stalled copy was discarded |
-| Layer ring, 3 s, render committing at full speed, video core reading | 58,823 layers applied, 29,307 torn layers detected, **0 torn layers applied** |
+| Layer ring, 3 s, render committing every 20 µs (800 times real time), video core reading | 148,555 layers committed, 36,344 applied, 53,492 torn layers detected, **0 torn layers applied** |
 | Message sender, 100,000 sends to a peer that never reads | queue at most 4 messages, p99 0.4 µs, max 20 µs, 99,993 superseded |
 | Render process killed inside a layer slot | that frame reads busy (output clean); the next render's layer is used |
 | Ring of another protocol version | refused |

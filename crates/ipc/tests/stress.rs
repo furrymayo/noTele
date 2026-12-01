@@ -18,8 +18,8 @@
 //!   detected (`frame_torn_accepted == 0`, `frame_torn_detected > 0`);
 //! - frame ring: the writer's publish times alone and with a reader stalled
 //!   inside a slot copy (the stalled reader must not slow the writer);
-//! - layer ring: the same verification for a render committing at full speed
-//!   and the video core reading at its deadline;
+//! - layer ring: the same verification for a render committing every 20 µs
+//!   and the video core reading the oldest and newest layers;
 //! - messages: a sender to a peer that never reads keeps a bounded queue and
 //!   never waits;
 //! - a render process killed inside a layer slot: the video core outputs that
@@ -306,6 +306,7 @@ fn stress_layer_ring_torn_layers_are_never_applied() {
             let mut tile = vec![0u8; ls.tile_bytes as usize];
             let mut f = 0u64;
             while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
                 let mut s = w.begin(RunId(3), FrameId(f)).unwrap();
                 // A frame's set tiles and their bytes both derive from its id.
                 for t in (f % 7..300).step_by(6) {
@@ -317,6 +318,13 @@ fn stress_layer_ring_torn_layers_are_never_applied() {
                 s.commit(f).unwrap();
                 committed.store(f + 1, Ordering::Release);
                 f += 1;
+                // One commit per 20 µs at most (800 times real time): an
+                // unpaced render on a fast runner laps the 8 slots faster
+                // than one copy, so nothing but the newest layer would ever
+                // be read whole. The oldest slot still tears often.
+                while started.elapsed() < Duration::from_micros(20) {
+                    std::hint::spin_loop();
+                }
             }
             f
         })
