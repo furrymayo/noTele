@@ -15,13 +15,29 @@
 //! S2) and the caller drops the connection.
 //!
 //! **No producer waits for a consumer** (§13). The socket is non-blocking.
-//! [`Conn::send`] writes what the socket takes now and keeps the rest of
-//! that one message; a newer message of a kind the peer has not started to
-//! receive **replaces** the queued one (newest wins per kind, §13.3), and
-//! the replacement is counted. So a stalled or slow peer costs the sender a
-//! bounded queue (at most one message per kind plus one partly written) and
-//! never a wait. Call [`Conn::flush`] (or `send`) regularly to move queued
-//! bytes.
+//! [`Conn::send`] writes what the socket takes now and queues the rest. What
+//! happens to a queued message depends on its kind's [`Delivery`], assigned
+//! once in [`MsgKind::delivery`]:
+//!
+//! - [`Delivery::NewestWins`] (the §13.3 channels, kinds 1 to 6): a newer
+//!   message of a kind the peer has not started to receive **replaces** the
+//!   queued one ([`Sent::Superseded`], counted). At most one per kind waits.
+//! - [`Delivery::Ordered`] (the §13.4 requests and replies, and every kind
+//!   this build does not know): never replaced, delivered in order. At most
+//!   [`ORDERED_QUEUE_MAX`] wait; past that `send` returns [`Error::Full`]
+//!   and the message is not queued (counted as refused). The caller sees the
+//!   refusal; nothing is dropped silently.
+//!
+//! So a stalled or slow peer costs the sender a bounded queue and never a
+//! wait. Call [`Conn::flush`] (or `send`) regularly to move queued bytes.
+//! [`Conn::recv`] reads at most [`RECV_BUDGET`] bytes per call, so a peer
+//! that never stops writing cannot keep one call looping or grow the input
+//! buffer without bound.
+//!
+//! **Not for real-time threads.** `send`, `flush` and `recv` allocate (the
+//! framed copy of each message, the queue, the input buffer and each
+//! received payload) and make system calls. The video core calls them from
+//! its control thread, never from its real-time threads (SPEC §3.4).
 //!
 //! Why stream sockets and not `SOCK_SEQPACKET` (the SPEC's first choice):
 //! macOS has no `SOCK_SEQPACKET` for Unix sockets, and the standard library's
@@ -30,7 +46,7 @@
 
 use crate::{Error, PROTOCOL_VERSION};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -72,6 +88,39 @@ impl MsgKind {
     pub const VCORE_REPLY: MsgKind = MsgKind(17);
 }
 
+/// What happens to a message of one kind that the socket cannot take yet
+/// (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Only the newest queued message of the kind is kept (§13.3).
+    NewestWins,
+    /// Every message is delivered, in order, or refused at the bound (§13.4).
+    Ordered,
+}
+
+impl MsgKind {
+    /// The delivery policy of this kind. Kinds not listed here (a newer
+    /// peer's, or a mistake) are [`Delivery::Ordered`]: losing a message
+    /// silently is never the default.
+    pub fn delivery(self) -> Delivery {
+        match self {
+            MsgKind::POSE_ESTIMATE
+            | MsgKind::SCENE_SNAPSHOT
+            | MsgKind::GATE_THRESHOLDS
+            | MsgKind::KEYER_PRESET
+            | MsgKind::GATE_STATUS
+            | MsgKind::VIDEO_COUNTERS => Delivery::NewestWins,
+            _ => Delivery::Ordered,
+        }
+    }
+}
+
+/// Most [`Delivery::Ordered`] messages a connection queues; one more is
+/// refused with [`Error::Full`].
+pub const ORDERED_QUEUE_MAX: usize = 32;
+/// Most bytes [`Conn::recv`] reads from the socket in one call.
+pub const RECV_BUDGET: usize = 1 << 20;
+
 /// One received message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Msg {
@@ -87,7 +136,8 @@ pub enum Sent {
     Written,
     /// Queued behind earlier bytes.
     Queued,
-    /// Queued, replacing an unsent message of the same kind.
+    /// Queued, replacing an unsent message of the same kind (newest-wins
+    /// kinds only).
     Superseded,
 }
 
@@ -96,6 +146,8 @@ pub enum Sent {
 pub struct ConnStats {
     pub sent: u64,
     pub superseded: u64,
+    /// Ordered messages refused because [`ORDERED_QUEUE_MAX`] were queued.
+    pub refused: u64,
     pub received: u64,
 }
 
@@ -136,9 +188,12 @@ pub struct Conn {
     /// The message being written, and how much of it the socket took.
     partial: Vec<u8>,
     partial_pos: usize,
-    /// Whole messages not started yet, at most one per kind, oldest first.
+    /// Whole messages not started yet, oldest first: at most one per
+    /// newest-wins kind and [`ORDERED_QUEUE_MAX`] ordered ones.
     pending: Vec<(MsgKind, Vec<u8>)>,
     inbuf: Vec<u8>,
+    /// Bytes `recv` may read per call ([`RECV_BUDGET`]; tests lower it).
+    recv_budget: usize,
     stats: ConnStats,
 }
 
@@ -169,6 +224,7 @@ impl Conn {
             partial_pos: 0,
             pending: Vec::new(),
             inbuf: Vec::new(),
+            recv_budget: RECV_BUDGET,
             stats: ConnStats::default(),
         })
     }
@@ -188,8 +244,11 @@ impl Conn {
         self.pending.len() + usize::from(self.partial_pos < self.partial.len())
     }
 
-    /// Sends one message without waiting: newest wins per kind (module
-    /// docs).
+    /// Sends one message without waiting, by the kind's [`Delivery`]
+    /// (module docs). `Err(Full)` when an ordered message finds
+    /// [`ORDERED_QUEUE_MAX`] queued: it was not sent and will not be.
+    ///
+    /// Allocates (the framed copy): not for real-time threads.
     pub fn send(&mut self, kind: MsgKind, payload: &[u8]) -> Result<Sent, Error> {
         let f = frame(kind, payload)?;
         self.flush()?;
@@ -200,10 +259,28 @@ impl Conn {
             self.flush()?;
             return Ok(Sent::Written);
         }
-        if let Some(slot) = self.pending.iter_mut().find(|(k, _)| *k == kind) {
-            slot.1 = f;
-            self.stats.superseded += 1;
-            return Ok(Sent::Superseded);
+        match kind.delivery() {
+            Delivery::NewestWins => {
+                if let Some(slot) = self.pending.iter_mut().find(|(k, _)| *k == kind) {
+                    slot.1 = f;
+                    self.stats.superseded += 1;
+                    return Ok(Sent::Superseded);
+                }
+            }
+            Delivery::Ordered => {
+                let queued = self
+                    .pending
+                    .iter()
+                    .filter(|(k, _)| k.delivery() == Delivery::Ordered)
+                    .count();
+                if queued >= ORDERED_QUEUE_MAX {
+                    self.stats.refused += 1;
+                    return Err(Error::Full {
+                        kind: kind.0,
+                        queued,
+                    });
+                }
+            }
         }
         self.pending.push((kind, f));
         Ok(Sent::Queued)
@@ -231,21 +308,31 @@ impl Conn {
         }
     }
 
-    /// Reads everything available now and appends complete messages to
-    /// `out`, in order. Returns how many were added. `Err(Closed)` once the
-    /// peer has closed and nothing is left; `Err(VersionMismatch)` or
-    /// `Err(Protocol)` for a stream this build must not read (drop the
+    /// Reads what is available now, at most [`RECV_BUDGET`] bytes, and
+    /// appends complete messages to `out`, in order. Returns how many were
+    /// added; bytes past the budget wait for the next call. `Err(Closed)`
+    /// once the peer has closed and nothing is left; `Err(VersionMismatch)`
+    /// or `Err(Protocol)` for a stream this build must not read (drop the
     /// connection).
+    ///
+    /// The input buffer holds at most one incomplete message plus one
+    /// budget. Allocates (the buffer and each payload): not for real-time
+    /// threads.
     pub fn recv(&mut self, out: &mut Vec<Msg>) -> Result<usize, Error> {
         let mut eof = false;
         let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match self.stream.read(&mut chunk) {
+        let mut budget = self.recv_budget;
+        while budget > 0 {
+            let want = budget.min(chunk.len());
+            match self.stream.read(&mut chunk[..want]) {
                 Ok(0) => {
                     eof = true;
                     break;
                 }
-                Ok(n) => self.inbuf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    self.inbuf.extend_from_slice(&chunk[..n]);
+                    budget -= n;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(io_err("read", e)),
@@ -317,14 +404,26 @@ pub struct Listener {
 
 impl Listener {
     /// Binds `path`. A socket file left by a process that died is removed; a
-    /// live listener on `path` is an error.
+    /// live listener on `path` is an error, and so is anything at `path`
+    /// that is not a socket (it is never removed: a mistyped path must not
+    /// delete a file).
     pub fn bind(path: &Path) -> Result<Listener, Error> {
         let os = |op, e: io::Error| Error::Os {
             op,
             name: path.display().to_string(),
             source: e,
         };
-        if path.exists() {
+        // `symlink_metadata`: a symlink is judged as itself, not its target.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.file_type().is_socket() {
+                return Err(os(
+                    "bind",
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "path exists and is not a socket; not removing it",
+                    ),
+                ));
+            }
             if UnixStream::connect(path).is_ok() {
                 return Err(os(
                     "bind",
@@ -442,6 +541,165 @@ mod tests {
         assert_eq!(rx.stats().received, s.sent);
     }
 
+    /// Sends newest-wins filler until the socket stops taking bytes, so the
+    /// next message queues. Portable: assumes no socket buffer size.
+    fn fill_socket(tx: &mut Conn) {
+        for i in 0..100_000u32 {
+            let mut p = i.to_le_bytes().to_vec();
+            p.resize(4096, 0);
+            tx.send(MsgKind::SCENE_SNAPSHOT, &p).unwrap();
+            if tx.queued() > 0 {
+                return;
+            }
+        }
+        panic!("socket never filled");
+    }
+
+    /// Lets the peer read until the sender's queue is empty.
+    fn drain_all(tx: &mut Conn, rx: &mut Conn) -> Vec<Msg> {
+        let mut got = Vec::new();
+        for _ in 0..100_000 {
+            tx.flush().unwrap();
+            rx.recv(&mut got).unwrap();
+            if tx.queued() == 0 {
+                break;
+            }
+        }
+        assert_eq!(tx.queued(), 0, "queue drained");
+        rx.recv(&mut got).unwrap();
+        got
+    }
+
+    #[test]
+    fn control_requests_queued_behind_a_full_socket_are_all_delivered_in_order() {
+        // Review probe on 7e64fd2: "mix disable" was superseded by "status"
+        // and the video core received only "status".
+        let (mut tx, mut rx) = Conn::pair().unwrap();
+        fill_socket(&mut tx);
+        assert_eq!(
+            tx.send(MsgKind::VCORE_REQUEST, b"mix disable").unwrap(),
+            Sent::Queued
+        );
+        assert_eq!(
+            tx.send(MsgKind::VCORE_REQUEST, b"status").unwrap(),
+            Sent::Queued
+        );
+        let got = drain_all(&mut tx, &mut rx);
+        let reqs: Vec<&[u8]> = got
+            .iter()
+            .filter(|m| m.kind == MsgKind::VCORE_REQUEST)
+            .map(|m| m.payload.as_slice())
+            .collect();
+        assert_eq!(reqs, vec![&b"mix disable"[..], &b"status"[..]]);
+    }
+
+    #[test]
+    fn ordered_queue_refuses_past_its_bound_and_delivers_the_rest_in_order() {
+        let (mut tx, mut rx) = Conn::pair().unwrap();
+        fill_socket(&mut tx);
+        for i in 0..ORDERED_QUEUE_MAX as u32 {
+            assert_eq!(
+                tx.send(MsgKind::VCORE_REPLY, &i.to_le_bytes()).unwrap(),
+                Sent::Queued
+            );
+        }
+        let e = tx
+            .send(MsgKind::VCORE_REPLY, &u32::MAX.to_le_bytes())
+            .unwrap_err();
+        assert!(
+            matches!(e, Error::Full { kind: 17, queued } if queued == ORDERED_QUEUE_MAX),
+            "{e}"
+        );
+        // A kind this build does not know is ordered, so it is refused too.
+        assert!(matches!(
+            tx.send(MsgKind(999), b"x"),
+            Err(Error::Full { kind: 999, .. })
+        ));
+        // The bound is on ordered messages only: newest-wins kinds still go.
+        assert!(matches!(
+            tx.send(MsgKind::SCENE_SNAPSHOT, b"newest").unwrap(),
+            Sent::Queued | Sent::Superseded
+        ));
+        assert_eq!(tx.stats().refused, 2);
+        let got = drain_all(&mut tx, &mut rx);
+        let replies: Vec<u32> = got
+            .iter()
+            .filter(|m| m.kind == MsgKind::VCORE_REPLY)
+            .map(|m| u32::from_le_bytes(m.payload[..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(replies, (0..ORDERED_QUEUE_MAX as u32).collect::<Vec<_>>());
+        assert!(!got.iter().any(|m| m.kind == MsgKind(999)));
+        let last_scene = got
+            .iter()
+            .rev()
+            .find(|m| m.kind == MsgKind::SCENE_SNAPSHOT)
+            .unwrap();
+        assert_eq!(last_scene.payload, b"newest");
+        // Once drained, ordered messages are accepted again.
+        assert_eq!(
+            tx.send(MsgKind::VCORE_REPLY, b"again").unwrap(),
+            Sent::Written
+        );
+    }
+
+    #[test]
+    fn delivery_policy_per_kind() {
+        for k in 1..=6 {
+            assert_eq!(MsgKind(k).delivery(), Delivery::NewestWins, "kind {k}");
+        }
+        for k in [0, 7, 15, 16, 17, 18, 999, u16::MAX] {
+            assert_eq!(MsgKind(k).delivery(), Delivery::Ordered, "kind {k}");
+        }
+    }
+
+    #[test]
+    fn recv_returns_while_the_peer_never_stops_writing() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut rx = Conn::from_stream(a).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = stop.clone();
+        // A writer that keeps the socket full of valid messages until told
+        // to stop (blocking writes: it refills as fast as recv drains).
+        let w = std::thread::spawn(move || {
+            let f = frame(MsgKind::POSE_ESTIMATE, &[7; 1000]).unwrap();
+            while !stop_w.load(Ordering::Relaxed) {
+                if b.write_all(&f).is_err() {
+                    break;
+                }
+            }
+        });
+        let per_call_max = RECV_BUDGET / (HEADER_LEN + 1000) + 1;
+        let mut total = 0;
+        for _ in 0..50 {
+            let mut got = Vec::new();
+            let n = rx.recv(&mut got).unwrap();
+            total += n;
+            assert!(n <= per_call_max, "{n} messages in one call");
+            // Only the tail of one incomplete message stays buffered.
+            assert!(rx.inbuf.len() < HEADER_LEN + 1000, "{}", rx.inbuf.len());
+        }
+        // Deterministic cap: with a budget smaller than what the socket
+        // holds, one call reads exactly the budget and leaves the rest.
+        rx.recv_budget = 4096;
+        for _ in 0..20 {
+            // Let the writer refill the socket (it holds well over 4 KiB).
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let before = rx.inbuf.len();
+            let mut got = Vec::new();
+            rx.recv(&mut got).unwrap();
+            let consumed: usize = got.iter().map(|m| HEADER_LEN + m.payload.len()).sum();
+            let read = consumed + rx.inbuf.len() - before;
+            assert_eq!(read, 4096, "bytes read in one call");
+            total += got.len();
+        }
+        stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        w.join().unwrap();
+        assert!(total > 0);
+    }
+
     #[test]
     fn recv_newest_keeps_one_per_kind() {
         let (mut a, mut b) = Conn::pair().unwrap();
@@ -523,6 +781,32 @@ mod tests {
         drop(l);
         assert!(!path.exists());
         assert!(matches!(Conn::connect(&path), Err(Error::NotFound { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listener_never_removes_a_file_that_is_not_a_socket() {
+        let dir = std::env::temp_dir().join(format!("ntlf{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"keep me").unwrap();
+        let e = Listener::bind(&path).unwrap_err();
+        assert!(
+            matches!(&e, Error::Os { source, .. } if source.kind() == io::ErrorKind::AlreadyExists),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        // Nor a directory.
+        let sub = dir.join("d");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(Listener::bind(&sub).is_err());
+        assert!(sub.is_dir());
+        // Nor a symlink to a regular file, nor the file behind it.
+        let link = dir.join("l.sock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(Listener::bind(&link).is_err());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

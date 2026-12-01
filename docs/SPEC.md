@@ -655,7 +655,7 @@ The serialisation format is pinned in M4-01: `notele_ipc::wire`, little-endian a
 
 ### 13.4 Video-core local control socket
 
-The video core listens on one local Unix socket only, owned by the service user, with exactly these commands: status, mix enable, mix disable (emergency clean), and, on a channel with an NDI input, list sources and select source (§12.3). The control API's emergency clean (§14) uses it, so taking graphics off air does not depend on the render.
+The video core listens on one local Unix socket only, owned by the service user, with exactly these commands: status, mix enable, mix disable (emergency clean), and, on a channel with an NDI input, list sources and select source (§12.3). The control API's emergency clean (§14) uses it, so taking graphics off air does not depend on the render. Requests and replies on this socket are delivered in order and never replaced by a newer one; a sender whose queue is full gets an explicit refusal, never a silent drop or a wait (D-033).
 
 ## 14. Control API (outline for Companion; brief §3)
 

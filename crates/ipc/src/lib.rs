@@ -146,6 +146,9 @@ pub enum Error {
     Protocol(String),
     /// The peer closed the connection.
     Closed,
+    /// An ordered message was refused: `queued` ordered messages already
+    /// wait for a peer that is not reading (`msg::ORDERED_QUEUE_MAX`).
+    Full { kind: u16, queued: usize },
     /// A payload that does not decode.
     Wire(wire::WireError),
 }
@@ -186,6 +189,10 @@ impl fmt::Display for Error {
             }
             Error::Protocol(d) => write!(f, "message stream: {d}"),
             Error::Closed => write!(f, "peer closed the connection"),
+            Error::Full { kind, queued } => write!(
+                f,
+                "message kind {kind} refused: {queued} ordered messages already queued for a peer that is not reading"
+            ),
             Error::Wire(e) => write!(f, "payload: {e}"),
         }
     }

@@ -756,6 +756,8 @@ Also useful, not footage: the court's rule set and length if known (Q4), the cam
 
 `notele-ipc` carries the transport of SPEC §13: frame ring, layer ring, status blocks, framed messages and the pinned wire format, each object and message tagged with `PROTOCOL_VERSION`. `unsafe` lives in `crates/ipc/src/sys.rs` only. Messages run over non-blocking Unix stream sockets with explicit framing instead of `SOCK_SEQPACKET`, which macOS does not have (SPEC §13 now says so).
 
+After review round 1: delivery is per message kind (D-033 amendment). The §13.3 channels stay newest-wins; video-core requests and replies (§13.4) and unknown kinds are ordered and lossless, at most 32 queued, and past that `send` refuses with `Error::Full` instead of dropping. `recv` reads at most 1 MiB per call, and `Listener::bind` never removes a file that is not a socket.
+
 ### T-IPC measured (developer evidence, Mac worker host, 2026-12-01; CI evidence comes from the GitHub run)
 
 | Check | Value |
