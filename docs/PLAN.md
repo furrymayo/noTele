@@ -21,23 +21,23 @@ Every card: its own worktree and branch, CI green, hygiene check before push, co
 ```text
 M1  done (v0.1.0): M1-01 … M1-07
 M2  done: M2-01 M2-02 M2-04 M2-06            (court re-plan, D-030; * = first-use path)
-    M2-08* arcs ─┬─ M2-09* params, limit ─ M2-10* court presets ─┬─ M2-11* court synth ─ M2-14* SYN-BB ─┐
-                 │                                                └─ M2-13* court clips, annotation ─ M2-03* calibration ─┤
-    M2-04 ─ M2-05* compositor ─┴─ M2-12* image floor graphic (also after M2-09) ─────────────────────────────────────────┤
-                                  M2-15* hardwood keyer (after M2-03, M2-05, M2-12, M2-14) ───────────────────────────────┴─ M2-07* (v0.2.0)
+    M2-08* arcs ─ M2-09* params, limit ─ M2-10* court presets ─┬─ M2-13* court clips, annotation ─ M2-03* calibration ────┐
+                                                               └─ M2-11* court synth ─┬─ M2-14* SYN-BB ───────────────────┴─ M2-15* hardwood keyer ─ M2-07* (v0.2.0)
+    M2-04 ─ M2-05* compositor ─ M2-12* image floor graphic ───────────────────────────┘
+    (edges not drawn: M2-11, M2-13 after M2-08; M2-12 after M2-09; M2-15 after M2-05, M2-12; M2-07 after M2-03, M2-05, M2-12, M2-14)
                                   M2-16 football real footage (next season, after M2-07; not in v0.2.0)
-M3  M1-05 ─ M3-01 ─ M3-02 ─ M3-03 ─┐
-             M1-02 ─ M3-04 ─────────┼─ M3-05 ─ M3-06 (M3 tag)
+M3  M1-05, M2-13, M2-14 ─ M3-01 ─ M3-02 ─ M3-03 ──┐
+                          M1-02 ─ M3-04 ──────────┼─ M3-05 ─ M3-06 (M3 tag, on SYN-P1 + SYN-BB + REAL-ANN-BB held-out; D-030 g)
     M2-03, M2-14, M2-15 ─ M3-07* fixed-pose gate ─┘
-M4  M1-01 ─ M4-01* ─ M4-02* ─┬─ M4-04* (needs M2-12, M3-07) ─ M4-05* ─ M4-03 (needs M3-04) ─ M4-06 (bench) ─┐
-                             └─ M4-07* (NDI backend) ─────────────────────────────────────────────────────────┴─┬─ M4-08 (NDI live) ───┬─ M4-11 (soak, M4 tag)
-                                                                                                                 └─ M4-09 (SDI, Duo 2) ─┘   M4-10 (only if needed, after M4-09)
+M4  M1-01 ─ M4-01* ─ M4-02* ─┬─ M4-04* (needs M2-12, M3-07) ─ M4-05* ─ M4-03 (needs M3-04, M3-05) ─ M4-06 (bench) ─┐
+                             └─ M4-07* (NDI backend) ──────────────────────────────────────────────────────────────┴─┬─ M4-08 (NDI live) ───┬─ M4-11 (soak, M4 tag)
+                                                                                                                     └─ M4-09 (SDI, Duo 2) ─┘   M4-10 (only if needed, after M4-09)
     M2-07, M4-05, M4-07, M5-10 ─ M4-12* (locked camera live over NDI: the first live floor logo)
 M5  M4-02, M2-12 ─ M5-10* control core ─ M5-01 ─ M5-02 ─ M5-03 ─ M5-04..M5-08 ─ M5-09 (M5 tag);  M5-00 (design, done)
 M6  M6-01 ─ M6-02 ─ M6-03 ─ M6-04 ─ M6-05 (v1.0 tag);  M4-12 ─ M6-06* first-use runbook ─ M6-04
 ```
 
-Parallelism: M2 runs in three lanes after M2-08 (the M2 section's crate gate gives the order inside each crate): the preset and synthetic lane (M2-09, M2-10, M2-11, M2-14), the picture lane (M2-05, which can start now, then M2-12), and the footage lane (M2-13, M2-03), which also waits for Caleb's clips. M4-01 and M4-02 do not depend on M2 or M3 and can run alongside the M2 lanes; M4-07 (NDI backend) can start once M4-02 is merged; M5-10 once M4-02 and M2-12 are merged. M3-01 to M3-04 (tracking) are off the first-use path and can run after it or between its cards. M5-00 (design) is done (D-020). The engineering lane is one profile, so serial throughput is the main schedule risk (org plan); the first-use path below is the order to work in.
+Parallelism: M2 runs in three lanes after M2-08 (the M2 section's crate gate gives the order inside each crate): the preset and synthetic lane (M2-09, M2-10, M2-11, M2-14), the picture lane (M2-05, which can start now, then M2-12), and the footage lane (M2-13, M2-03), which also waits for Caleb's clips. M4-01 and M4-02 do not depend on M2 or M3 and can run alongside the M2 lanes; M4-07 (NDI backend) can start once M4-02 is merged; M5-10 once M4-02 and M2-12 are merged. M3-01 to M3-04 (tracking) are off the first-use path and can run after it or between its cards; M3-01 waits for the court data (M2-13, M2-14). M5-00 (design) is done (D-020). The engineering lane is one profile, so serial throughput is the main schedule risk (org plan); the first-use path below is the order to work in.
 
 ## Phase 1: Down & Distance v1 (brief §7)
 
@@ -219,22 +219,22 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - After: M2-03, M2-05, M2-12, M2-14. Lane: eng. **Caleb: sign-off on the court contact sheet.**
 
 **M2-16 Football on real footage (deferred to next season)** (new, D-030 c)
-- Outcome: what M2 meant for football before the re-plan, on Caleb's football clips when he has them: football footage intake, annotation on turf, M2-03's calibration at a football venue (lenses carry over), the turf keyer contact sheet and Caleb's sign-off, T-ACC-REAL and T-MATTE on turf, the first-down line offline on real football frames.
-- Accept: T-ACC-REAL (hand, football) and T-MATTE (turf) as ACCEPTANCE §2 and §6 define them; contact sheet; sign-off. Does not gate `v0.2.0`.
+- Outcome: what M2 meant for football before the re-plan, on Caleb's football clips when he has them: football footage intake, annotation on turf, M2-03's calibration at a football venue (lenses carry over), the turf keyer contact sheet and Caleb's sign-off, T-ACC-REAL and T-MATTE on turf, the first-down line offline on real football frames; and, once M3-06 is merged, the tracked football results on real footage that `v0.3.0` no longer gates on (T-ACC-REAL tracker, T-WRONG and T-CONFCAL on `REAL-ANN` and `REAL-GATEOFF`, D-030 g).
+- Accept: T-ACC-REAL (hand, football) and T-MATTE (turf) as ACCEPTANCE §2 and §6 define them; contact sheet; sign-off; when M3-06 is merged, the M3 football real-footage results reported with `eval m3 --sport data/sports/ncaa.toml`. Gates neither `v0.2.0` nor `v0.3.0`.
 - Prove: `cargo run -p notele-tools --release -- eval m2 --sport data/sports/ncaa.toml --venue <football venue> --out reports/m2-football`.
 - Crates / SPEC: tools, data / as M2-03, M2-05, M2-15.
 - After: M2-07. Lane: eng. **Caleb: football footage (next season).**
 
 ### M3: Automatic tracking and confidence gating
 
-*Done when* the section 6 targets pass on synthetic and real clips (brief §7). Locking on with no operator input is the goal; an operator seed is the fallback. Tag `v0.3.0`.
+*Done when* the section 6 targets pass on synthetic and real clips (brief §7). Since D-030 (g) that means `SYN-P1`, `SYN-BB` and the `REAL-ANN-BB` held-out set: the real clips are court clips, and the tracked football results on real footage join M2-16 next season instead of gating this tag. Locking on with no operator input is the goal; an operator seed is the fallback. Tag `v0.3.0`.
 
 **M3-01 Marking detector**
 - Outcome: detection to SPEC §7.2: a classical line detector near predicted positions, and a learned keypoint/line heatmap model trained offline (Python, `tools/train/`, outside the runtime) on `SYN-P1`-style and `SYN-BB`-style data plus Caleb's footage only (no third-party court dataset is usable, D-032 d), exported to ONNX, run through `ort` in the analysis path; weights stay outside git with their hash and training-data manifest recorded. Before merging, the card re-reads the SPEC §18 note on US 11,979,620 and records in DECISIONS how the learned detector stays outside that chain (D-032 b); until then its output does not feed the pose of a frame that airs an image-filled graphic.
-- Accept: detection precision and recall per marking class on `SYN-P1`, `SYN-BB`, `REAL-ANN` and `REAL-ANN-BB` reported; inference time on CPU EP and (target) GPU EP reported against the 7 ms budget; only allowed datasets used (licence gate below); the D-032 b DECISIONS entry exists.
+- Accept: detection precision and recall per marking class on `SYN-P1`, `SYN-BB` and `REAL-ANN-BB` reported (football `REAL-ANN` reported when it exists, M2-16; not required); inference time on CPU EP and (target) GPU EP reported against the 7 ms budget; only allowed datasets used (licence gate below); the D-032 b DECISIONS entry exists.
 - Prove: `cargo test -p notele-vision detect::`; `cargo run -p notele-tools --release -- eval detect --suite SYN-P1`; `python tools/train/train.py --config tools/train/m3-01.toml` (offline).
 - Crates / SPEC: vision, tools / §5.3, §7.2.
-- After: M1-05, M2-02. Lane: eng (ML). Caleb: footage (Q2).
+- After: M1-05, M2-02, M2-13, M2-14. Lane: eng (ML). Caleb: footage (Q2).
 
 **M3-02 Camera solve**
 - Outcome: robust per-frame solve of pan, tilt, `ln focal` (optionally `k1`) against the fixed field model with covariance and `SolveQuality` (SPEC §7.3); nodal-offset residual measured (SPEC §4.5).
@@ -265,7 +265,7 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - After: M3-03, M3-04, M3-07. Lane: eng. Caleb: —
 
 **M3-06 M3 evaluation and release**
-- Outcome: all brief §6 accuracy and gating targets reported on `SYN-P1` and the `REAL-ANN` held-out set: T-ACC-SYN, T-ACC-REAL, T-JIT, T-WRONG (full suite, >= 1 000 000 synthetic graphic-frames, with its statistical bound), T-CONFCAL, T-REACQ; availability per shot width (ACCEPTANCE §8); README; tag `v0.3.0`.
+- Outcome: all brief §6 accuracy and gating targets reported on `SYN-P1`, `SYN-BB` and the `REAL-ANN-BB` held-out set (D-030 g): T-ACC-SYN, T-ACC-REAL (tracker, court), T-JIT, T-WRONG (full suite, >= 1 000 000 synthetic graphic-frames, with its statistical bound), T-CONFCAL, T-REACQ; availability per shot width (ACCEPTANCE §8 and §10.2); README; tag `v0.3.0`. Football `REAL-ANN` and `REAL-GATEOFF` are not required: the tracked football results on real footage are M2-16's, next season.
 - Prove: `cargo run -p notele-tools --release -- eval m3 --out reports/m3`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-P1 --full` (on demand, not CI).
 - After: M3-05. Lane: eng + review. Caleb: approve tag; decide Q12 with the availability numbers.
 
@@ -296,9 +296,9 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 
 **M4-03 Analysis process**
 - Outcome: `notele-analysis` wraps M3 detection, solve, identity and filter around the frame ring; newest-frame policy; warm start. Also (moved here from M4-04 by D-031 g): the render's predicted-pose path (SPEC §5.4, §7.5) wired to analysis output, and the supervisor's analysis policy and hot-standby decision (SPEC §3.3).
-- Accept: in `Offline` mode results identical to M3-06's evaluation; in `RealTime` mode analysis rate reported; T-LAYER with analysis loaded; T-CRASH analysis cases; hot-standby decision recorded in DECISIONS.
+- Accept: in `Offline` mode results identical to the in-process evaluation at the merged head (M3-05's `eval wrong` on `SYN-P1` and `SYN-BB`, and `eval m3`); in `RealTime` mode analysis rate reported; T-LAYER with analysis loaded; T-CRASH analysis cases; hot-standby decision recorded in DECISIONS.
 - Prove: `cargo test -p notele-vision --features process`; `cargo run -p notele-tools --release -- eval m3 --via-processes`; `bash scripts/crash-test.sh --rounds 20 --systemd --only analysis`.
-- After: M4-02, M3-04, M4-05. Lane: eng. Caleb: —
+- After: M4-02, M3-04, M3-05, M4-05. Lane: eng. Caleb: —
 
 **M4-04 Render process**
 - Outcome: `notele-render` applies scene snapshots (with images, SPEC §9.4), draws, gates and publishes layers by the deadlines of SPEC §5.3. Ships the **fixed-pose path** (SPEC §7.6, D-031 e): the pose comes from the venue file, not from analysis. The predicted-pose path is M4-03's.

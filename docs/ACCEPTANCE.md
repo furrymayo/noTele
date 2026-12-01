@@ -10,6 +10,7 @@ Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-01
   - `SYN-P1`: the Phase 1 synthetic suite from `notele-tools synth` (M1-04/M1-05). Deterministic from a seed; exact camera, lens, surface and matte ground truth per frame. Sub-suites: `SYN-STATIC` (static camera, noise and turf variation only), `SYN-MOTION` (pans, zooms, whip pans), `SYN-OCCL` (moving occluders), `SYN-GATEOFF` (shots that must gate off: crowd, tight with no markings, whip pans, mount shift, extender), `SYN-AMBIG` (identity traps: tight shots where only repeated markings are visible).
   - `REAL-ANN`: Caleb's clean camera clips under `testdata/real/` (outside git; manifest and checksums in git), with frames annotated by `notele-tools annotate` (M2-02): field points and the true line positions. Split into a tuning set and a held-out set fixed before M3 tuning starts; held-out results are the ones reported.
   - `REAL-GATEOFF`: annotated real segments that must gate off (crowd, tight no-marking, whip pans).
+  - Since D-030 (g), `REAL-ANN` and `REAL-GATEOFF` are football footage that arrives next season (M2-16). Where an M2 or M3 test below names them, the gating run uses the court sets `REAL-ANN-BB` and `REAL-GATEOFF-BB` (§10.1); the football runs are reported by M2-16 and gate neither `v0.2.0` nor `v0.3.0`.
   - `HIL`: the production machine with its SDI hardware, run by Caleb with one command (`scripts/hil/*.sh`), writing a report he hands back.
   - `NDI-LIVE`: a live NDI source selected at run time (SPEC §12.3), received on the Linux + NVIDIA machine. Results are target class, labelled "input: NDI, 8-bit source" when the sender is 8-bit (D-017), and say whether the picture was a field view (line-placement results count only on one, D-019).
 - **Counting frames.** "Graphic-frame" = one field graphic on one output frame. Rates are per graphic-frame unless stated.
@@ -42,7 +43,7 @@ Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-01
 - Metric: as T-ACC-SYN, against annotated field points and annotated line positions in `REAL-ANN` (held-out set).
 - Threshold: RMS <= **2.5 px** (brief §6).
 - M2 variant: in M2 the pose comes from hand calibration (annotated points, no tracker). The same threshold applies to show the field model, lens model and compositor are right before tracking is added.
-- Evidence: developer or target (offline; timing does not matter). Built by M2-07 (hand calibration) and M3-06 (tracker). Gates M2 and M3. Needs Caleb's footage. Since D-030, M2 gates on the court variant (§10.3, `REAL-ANN-BB`); the football M2 variant moves to M2-16.
+- Evidence: developer or target (offline; timing does not matter). Built by M2-07 (hand calibration) and M3-06 (tracker). Gates M2 and M3. Needs Caleb's footage. Since D-030, both gate on the court variant (§10.3, `REAL-ANN-BB` held-out): M2 with hand calibration, M3 with the tracker (D-030 g). The football variants, hand and tracker, move to M2-16 and gate neither tag.
 
 ### T-JIT: jitter with a static camera
 
@@ -213,12 +214,12 @@ This is arithmetic, not a measurement. Pixel targets do not bound field error by
 | T-CRATES | M1-01 | M1+ | CI | — |
 | T-REPORT, T-EVIDENCE, T-LICENCE, T-HYGIENE | M1-01 | all | CI | — |
 | T-ONE-ENGINE | M1-03, M5-02 | M1, M5 | CI | — |
-| T-ACC-REAL (hand calibration) | M2-07 | M2 | developer | footage |
+| T-ACC-REAL (hand calibration, football) | M2-16 | — (next season) | developer | football footage |
 | T-MATTE | M2-04 | M2 | CI + developer + sign-off | footage, sign-off |
 | T-PASS | M2-05, M4-02 | M2, M4 | CI | — |
 | T-FILEIO | M2-06 | M2 | CI | — |
 | T-ACC-SYN | M3-06 | M3 | CI / target | — |
-| T-ACC-REAL (tracker) | M3-06 | M3 | developer | footage |
+| T-ACC-REAL (tracker; court `REAL-ANN-BB` held-out, D-030 g; football at M2-16) | M3-06 | M3 | developer | court footage |
 | T-JIT | M3-06 | M3 | CI / developer | footage |
 | T-WRONG | M3-05, M3-06, M4-06 | M3, M4 | CI / developer / target | footage |
 | T-CONFCAL | M3-05 | M3 | CI / developer | footage |
@@ -286,7 +287,7 @@ Same metric, method, report and evidence rules as the football test unless the r
 |---|---|---|---|---|---|
 | T-SYNLINE | lines **and arcs** of every preset; arcs sampled every 8 px along the arc | `SYN-BB` (CI: reduced set) | max <= 0.1 px | M2-08 (toy arc), M2-14 | M2 |
 | T-CONV | arcs: chord error against centre line and both edges; GPU against `f64` | `SYN-BB` poses | chord <= 0.02 px; GPU <= 0.05 px | M2-08 | M2 |
-| T-ACC-REAL | sample points every 0.25 m along every visible line and arc, and around each test logo's outline, hand-calibrated poses (fixed poses for locked shots); field error in 2D inches reported | `REAL-ANN-BB` held-out | RMS <= 2.5 px, per zoom position | M2-03, M2-07 | M2 |
+| T-ACC-REAL | sample points every 0.25 m along every visible line and arc, and around each test logo's outline, hand-calibrated poses (fixed poses for locked shots), and in M3 the tracker's poses; field error in 2D inches reported | `REAL-ANN-BB` held-out | RMS <= 2.5 px, per zoom position | M2-03, M2-07 (hand); M3-06 (tracker) | M2, M3 |
 | T-MATTE | footprint = the logo regions plus 0.5 m (and the whole court, reported); reflection holes = field holes inside the reflection mask, reported separately; by jersey colour against floor colour | `SYN-BB-OCCL`, `SYN-BB-GLOSS`; `REAL-ANN-BB` masks | synthetic: occluder-painted <= 0.5 %, field holes <= 2 %, reflection holes <= 5 % (provisional); real: reported per preset and light, provisional 2 % and 5 %, fixed with M2-15 evidence; plus **Caleb's sign-off** on the court contact sheet ("keeps players in front of the logo") | M2-15 | M2 |
 | T-WRONG | 2D error on the floor against `wrong_limit`; fixed-pose fault injection: calibration error (rotation up to 0.5°, focal up to 2 %), step bumps 0.02° to 1°, slow drift, shake, zoom moved, stillness patches covered | `SYN-BB` all sub-suites (full suite >= 1 000 000 graphic-frames on demand), `REAL-ANN-BB`, `REAL-GATEOFF-BB` | **0** wrong-graphic frames; availability per shot width reported | M3-07 (fixed pose), M3-05 and M3-06 (tracked), M4-12 (live sample) | M3, first use |
 | T-CONFCAL | fixed pose: `e95_m` from the calibration covariance, 2D rule (SPEC §8.2) | `REAL-ANN-BB` held-out locked shots; `SYN-BB-STATIC` with injected calibration error | coverage >= 95 %; above 2 x `e95_m` on none; above 1.5 x `e95_m` counted (the 1e-5 tail on the full synthetic suite) | M3-07 | first use |
