@@ -574,3 +574,116 @@ fn toy_layout() {
     assert_close(e.y_max_m, 10.05, "toy y_max");
     assert_eq!(d.enums().count(), 0);
 }
+
+/// FNV-1a 64-bit over the canonical byte encoding of a [`FieldModel`]
+/// (M2-08 micro-step A1). Any change to a preset's field model changes the
+/// digest and must be reviewed as an intentional spec change.
+struct Fnv(u64);
+
+impl Fnv {
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= u64::from(x);
+            self.0 = self.0.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+
+    fn f(&mut self, v: f64) {
+        self.bytes(&v.to_bits().to_le_bytes());
+    }
+}
+
+fn field_model_digest(d: &SportDefinition) -> u64 {
+    let fm = d.field_model(SurfaceModel::Flat, 0);
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    h.bytes(fm.sport.as_bytes());
+    h.bytes(&[0xFF]);
+    h.bytes(&fm.venue_revision.to_le_bytes());
+    h.f(fm.extent.x_min_m);
+    h.f(fm.extent.x_max_m);
+    h.f(fm.extent.y_min_m);
+    h.f(fm.extent.y_max_m);
+    match &fm.surface {
+        SurfaceModel::Flat => h.bytes(&[0]),
+        SurfaceModel::Crown(c) => {
+            h.bytes(&[1]);
+            h.f(c.crown_height_m);
+            h.f(c.half_width_m);
+        }
+        SurfaceModel::Grid(g) => {
+            h.bytes(&[2]);
+            h.f(g.origin.x);
+            h.f(g.origin.y);
+            h.f(g.spacing_x_m);
+            h.f(g.spacing_y_m);
+            h.bytes(&g.nodes_x.to_le_bytes());
+            h.bytes(&g.nodes_y.to_le_bytes());
+            for &z in &g.heights_m {
+                h.f(z);
+            }
+        }
+    }
+    h.bytes(&(fm.markings.len() as u64).to_le_bytes());
+    for m in &fm.markings {
+        h.bytes(m.id.as_bytes());
+        h.bytes(&[0xFF]);
+        let class = match m.class {
+            MarkingClass::Line => 0u8,
+            MarkingClass::ShortMark => 1,
+            MarkingClass::Glyph => 2,
+            MarkingClass::Region => 3,
+        };
+        h.bytes(&[class]);
+        h.bytes(m.label.as_bytes());
+        h.bytes(&[0xFF]);
+        match m.ordinal {
+            None => h.bytes(&[0]),
+            Some(o) => {
+                h.bytes(&[1]);
+                h.bytes(&o.to_le_bytes());
+            }
+        }
+        match &m.geometry {
+            MarkingGeometry::Stripe { a, b, width_m } => {
+                h.bytes(&[0]);
+                h.f(a.x);
+                h.f(a.y);
+                h.f(b.x);
+                h.f(b.y);
+                h.f(*width_m);
+            }
+            MarkingGeometry::Polygon { vertices } => {
+                h.bytes(&[1]);
+                h.bytes(&(vertices.len() as u64).to_le_bytes());
+                for p in vertices {
+                    h.f(p.x);
+                    h.f(p.y);
+                }
+            }
+        }
+    }
+    h.0
+}
+
+const GOLDEN_NCAA: u64 = 0x5395_c6fd_4b1c_4867;
+const GOLDEN_NFL: u64 = 0x4c17_4e8b_6f83_0578;
+const GOLDEN_NFHS: u64 = 0x7da7_57a8_40d7_3103;
+
+#[test]
+fn football_presets_field_models_are_golden() {
+    let digest = field_model_digest(&ncaa());
+    assert_eq!(
+        digest, GOLDEN_NCAA,
+        "football-ncaa field model digest {digest:#018x}"
+    );
+    let digest = field_model_digest(&nfl());
+    assert_eq!(
+        digest, GOLDEN_NFL,
+        "football-nfl field model digest {digest:#018x}"
+    );
+    let digest = field_model_digest(&nfhs());
+    assert_eq!(
+        digest, GOLDEN_NFHS,
+        "football-nfhs field model digest {digest:#018x}"
+    );
+}
