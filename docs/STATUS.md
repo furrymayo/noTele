@@ -751,3 +751,24 @@ For Caleb's session tonight (2026-12-01) and any later court session. How to sho
 | 10 | If the lights change during the session (warm-up level vs game level, scoreboard or ribbon boards reflecting on the floor) | 30 s per state | locked wide | keyer presets per light (M2-15) |
 
 Also useful, not footage: the court's rule set and length if known (Q4), the camera, lens and extender model (Q3), and whether the head or lens gives encoder data. Nothing that names the venue goes into git.
+
+## IPC crate (card M4-01, D-033)
+
+`notele-ipc` carries the transport of SPEC §13: frame ring, layer ring, status blocks, framed messages and the pinned wire format, each object and message tagged with `PROTOCOL_VERSION`. `unsafe` lives in `crates/ipc/src/sys.rs` only. Messages run over non-blocking Unix stream sockets with explicit framing instead of `SOCK_SEQPACKET`, which macOS does not have (SPEC §13 now says so).
+
+After review round 1: delivery is per message kind (D-033 amendment). The §13.3 channels stay newest-wins; video-core requests and replies (§13.4) and unknown kinds are ordered and lossless, at most 32 queued, and past that `send` refuses with `Error::Full` instead of dropping. `recv` reads at most 1 MiB per call, and `Listener::bind` never removes a file that is not a socket.
+
+### T-IPC measured (developer evidence, Mac worker host, 2026-12-01; CI evidence comes from the GitHub run)
+
+| Check | Value |
+|---|---|
+| Frame ring, 3 s at full writer speed, two readers on the newest and oldest slots | 222,000 frames written, 37,535 copies accepted, 211,182 torn copies detected and discarded, **0 torn copies accepted** |
+| Writer publish time (1920 x 64 Planar16 strip), alone / with a reader stalled 2 s inside a slot | p50 8.1 / 8.1 µs, p99 10.5 / 10.4 µs, max 36 / 139 µs; 20,000 frames published during the stall; the stalled copy was discarded |
+| Layer ring, 3 s, render committing every 20 µs (800 times real time), video core reading | 148,555 layers committed, 36,344 applied, 53,492 torn layers detected, **0 torn layers applied** |
+| Message sender, 100,000 sends to a peer that never reads | queue at most 4 messages, p99 0.4 µs, max 20 µs, 99,993 superseded |
+| Render process killed inside a layer slot | that frame reads busy (output clean); the next render's layer is used |
+| Ring of another protocol version | refused |
+
+These say that no producer waits for a consumer; they are not target timings (the target machine, Linux with an NVIDIA GPU, was not available to this card).
+
+Not built here (D-033 e): the payload encodings of `SceneSnapshot`, `PoseEstimate`, `GateThresholds`, `KeyerPreset`, gate states and `GraphicConfidence`; each lands with the card that first sends it (M4-03, M4-04, M5-10).

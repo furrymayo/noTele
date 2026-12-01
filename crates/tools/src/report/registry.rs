@@ -106,6 +106,16 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools --release -- eval matte <dir>",
     },
+    // T-IPC (card M4-01, D-033): torn reads detected and discarded under a
+    // stress writer, version mismatch refused, no producer blocked by a
+    // stalled reader or peer. The stress tests write their metrics and
+    // scripts/ci-local.sh emits the report from them.
+    Registered {
+        id: "T-IPC",
+        required: Ci,
+        in_ci: true,
+        command: "cargo test -p notele-ipc --release -- --ignored --test-threads=1 stress (reported by scripts/ci-local.sh)",
+    },
 ];
 
 pub fn lookup(id: &str) -> Result<&'static Registered, String> {

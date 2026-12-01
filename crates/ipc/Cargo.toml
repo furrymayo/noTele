@@ -7,6 +7,16 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+notele-core = { path = "../core" }
+libc.workspace = true
 
+# Scoped `unsafe` exception (docs/SPEC.md §16, D-033). The workspace lints
+# apply unchanged (`unsafe_code = "deny"`); exactly one module, `src/sys.rs`,
+# carries `#[allow(unsafe_code)]` on its `mod` line in `src/lib.rs`, because
+# POSIX shared memory needs `shm_open`, `mmap` and raw copies into the mapping,
+# and the monotonic clock needs `clock_gettime`. No `unsafe` anywhere else in
+# the crate: the test `unsafe_is_confined_to_sys` fails if that changes.
+# Every `unsafe` block in `sys.rs` has a `SAFETY:` comment
+# (`clippy::undocumented_unsafe_blocks` is denied there).
 [lints]
 workspace = true

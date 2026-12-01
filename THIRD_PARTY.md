@@ -56,7 +56,7 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | active (rust-lang) | transitive (`wgpu`, via `indexmap`) | — |
 | `indexmap` | 2.14.2 | Apache-2.0 OR MIT | active (indexmap-rs) | transitive (`wgpu`; also `toml`'s `preserve_order` feature, off) | — |
 | `js-sys` | 0.3.107 | MIT OR Apache-2.0 | transitive, not assessed | in `Cargo.lock` only (a `wgpu` dependency for another target or a disabled feature) | not compiled on Linux or macOS |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
+| `libc` | =0.2.191 | MIT OR Apache-2.0 | active (rust-lang) | direct (`notele-ipc`, only in `src/sys.rs`: POSIX shared memory and the monotonic clock, D-033); also transitive (`wgpu`) | — |
 | `libloading` | 0.8.9 | ISC | transitive, not assessed | transitive (`wgpu`) | — |
 | `libm` | 0.2.16 | MIT | transitive, not assessed | transitive (`wgpu`) | — |
 | `litrs` | 1.1.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | — |
