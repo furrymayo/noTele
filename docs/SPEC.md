@@ -631,7 +631,7 @@ D-019. The NDI input is not tied to a fixed sender:
 
 ## 13. IPC
 
-All IPC is local to one machine. POSIX shared memory for frames and layers, Unix-domain `SOCK_SEQPACKET` sockets for messages. Every shared object and message starts with a magic number and `PROTOCOL_VERSION`; a mismatch means the process refuses to attach and exits with an error (§15 row S2). No producer ever waits for a consumer: rings overwrite, and message channels keep only the newest message where that is the contract. The one exception is `Offline` mode (§3.5).
+All IPC is local to one machine. POSIX shared memory for frames and layers, Unix-domain stream sockets with explicit message framing for messages (D-033: macOS has no Unix `SOCK_SEQPACKET`; the framing restores message boundaries). Every shared object and message starts with a magic number and `PROTOCOL_VERSION`; a mismatch means the process refuses to attach and exits with an error (§15 row S2). No producer ever waits for a consumer: rings overwrite, and message channels keep only the newest message where that is the contract. The one exception is `Offline` mode (§3.5).
 
 ### 13.1 Frame ring (video core writes, others read)
 
@@ -651,7 +651,7 @@ One per channel, 8 slots, keyed by `FrameId`. Each slot: sequence lock, `RunId` 
 | video core -> control | counters (dropped, repeated, late, layer misses), signal and reference status | at 10 Hz |
 | every process -> supervisor | status block in shared memory: heartbeat, last `FrameId`, state | written every frame or 100 ms |
 
-The serialisation format is chosen and pinned in M4-01.
+The serialisation format is pinned in M4-01: `notele_ipc::wire`, little-endian and hand-written, with each message framed by magic, version, kind and length (D-033). Each shared type's encoding is added by the card that first sends it.
 
 ### 13.4 Video-core local control socket
 
@@ -726,7 +726,7 @@ Hard rules:
 
 - **`notele-engine` never depends on `notele-vision`, `notele-matte` or `notele-render`, directly or through another crate, and never on a GPU or ML crate.** This is what keeps the program path GPU-free (§3.2). Card M1-01 adds a CI check that fails on a forbidden edge.
 - `notele-core` has no third-party dependencies in its public interface. Maths libraries (for example `nalgebra` or `glam`, docs/RESEARCH.md §3) may be used inside a crate's implementation, pinned and recorded, never exposed in a shared type.
-- `unsafe` stays denied workspace-wide. Two scoped, documented exceptions are foreseen: `notele-ipc` (for `mmap`) and a vendor-SDK FFI crate if the SDI fallback is needed (M4-10). Each needs its own `Cargo.toml` lint override, a comment saying why, and reviewer sign-off.
+- `unsafe` stays denied workspace-wide. Two scoped, documented exceptions are foreseen: `notele-ipc` (for `mmap`) and a vendor-SDK FFI crate if the SDI fallback is needed (M4-10). Each needs a lint override no wider than the code that needs it, a comment saying why, and reviewer sign-off. `notele-ipc`'s (D-033) is one module: `#[allow(unsafe_code)]` on `mod sys` in `src/lib.rs`, documented in its `Cargo.toml`, with a test that fails if `unsafe` appears anywhere else in the crate.
 - `notele-ipc` is a new crate added by this card (P0-D); it was not in the brief's list. It exists so that the video core, analysis, render and control can share the transport without depending on each other.
 
 ## 17. Observability and evidence

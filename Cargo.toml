@@ -41,6 +41,10 @@ toml = { version = "=1.2.3", default-features = false, features = ["std", "parse
 gstreamer = { version = "=0.25.4", features = ["v1_24"] }
 gstreamer-app = { version = "=0.25.2", features = ["v1_24"] }
 gstreamer-video = { version = "=0.25.4", features = ["v1_24"] }
+# POSIX shared memory and the monotonic clock for notele-ipc (card M4-01,
+# docs/SPEC.md §13, §16): `shm_open`, `ftruncate`, `mmap`, `clock_gettime`.
+# Used only inside the crate's one `unsafe` module (D-033).
+libc = { version = "=0.2.191" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
