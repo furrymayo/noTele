@@ -1,6 +1,6 @@
 # Acceptance
 
-Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-015). Each test is built by the card named in its "Built by" field (docs/PLAN.md); the tests that gate M1 exist (T-ONE-ENGINE in its static part only), and their measured values are in docs/STATUS.md ("M1 release"). The later tests do not exist yet. The brief §6 starting targets are kept as written. Where this document adds a target or a tighter definition it says so and why. Nothing is relaxed.
+Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-015); §10 (the court, D-030) is a **proposal** pending Caleb (docs/PLAN.md Q13, Q16). Each test is built by the card named in its "Built by" field (docs/PLAN.md); the tests that gate M1 exist (T-ONE-ENGINE in its static part only), and their measured values are in docs/STATUS.md ("M1 release"). The later tests do not exist yet. The brief §6 starting targets are kept as written. Where this document adds a target or a tighter definition it says so and why. Nothing is relaxed.
 
 ## 1. Rules for every test
 
@@ -10,6 +10,7 @@ Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-01
   - `SYN-P1`: the Phase 1 synthetic suite from `notele-tools synth` (M1-04/M1-05). Deterministic from a seed; exact camera, lens, surface and matte ground truth per frame. Sub-suites: `SYN-STATIC` (static camera, noise and turf variation only), `SYN-MOTION` (pans, zooms, whip pans), `SYN-OCCL` (moving occluders), `SYN-GATEOFF` (shots that must gate off: crowd, tight with no markings, whip pans, mount shift, extender), `SYN-AMBIG` (identity traps: tight shots where only repeated markings are visible).
   - `REAL-ANN`: Caleb's clean camera clips under `testdata/real/` (outside git; manifest and checksums in git), with frames annotated by `notele-tools annotate` (M2-02): field points and the true line positions. Split into a tuning set and a held-out set fixed before M3 tuning starts; held-out results are the ones reported.
   - `REAL-GATEOFF`: annotated real segments that must gate off (crowd, tight no-marking, whip pans).
+  - Since D-030 (g), `REAL-ANN` and `REAL-GATEOFF` are football footage that arrives next season (M2-16). Where an M2 or M3 test below names them, the gating run uses the court sets `REAL-ANN-BB` and `REAL-GATEOFF-BB` (§10.1); the football runs are reported by M2-16 and gate neither `v0.2.0` nor `v0.3.0`.
   - `HIL`: the production machine with its SDI hardware, run by Caleb with one command (`scripts/hil/*.sh`), writing a report he hands back.
   - `NDI-LIVE`: a live NDI source selected at run time (SPEC §12.3), received on the Linux + NVIDIA machine. Results are target class, labelled "input: NDI, 8-bit source" when the sender is 8-bit (D-017), and say whether the picture was a field view (line-placement results count only on one, D-019).
 - **Counting frames.** "Graphic-frame" = one field graphic on one output frame. Rates are per graphic-frame unless stated.
@@ -42,7 +43,7 @@ Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-01
 - Metric: as T-ACC-SYN, against annotated field points and annotated line positions in `REAL-ANN` (held-out set).
 - Threshold: RMS <= **2.5 px** (brief §6).
 - M2 variant: in M2 the pose comes from hand calibration (annotated points, no tracker). The same threshold applies to show the field model, lens model and compositor are right before tracking is added.
-- Evidence: developer or target (offline; timing does not matter). Built by M2-07 (hand calibration) and M3-06 (tracker). Gates M2 and M3. Needs Caleb's footage.
+- Evidence: developer or target (offline; timing does not matter). Built by M2-07 (hand calibration) and M3-06 (tracker). Gates M2 and M3. Needs Caleb's footage. Since D-030, both gate on the court variant (§10.3, `REAL-ANN-BB` held-out): M2 with hand calibration, M3 with the tracker (D-030 g). The football variants, hand and tracker, move to M2-16 and gate neither tag.
 
 ### T-JIT: jitter with a static camera
 
@@ -54,7 +55,7 @@ Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-01
 
 ### T-WRONG: zero wrong-line frames
 
-- Definition (brief §6): a wrong-line frame is an output frame on which a visible field graphic (alpha above 1/255 anywhere) has any sample point more than **6 in (0.1524 m)** on the field from where it belongs. "On the field": the distance between the true field point under the drawn pixel and the graphic's true field position, along the graphic's sensitive axis (along `x` for a stripe across the field).
+- Definition (brief §6): a wrong-line frame is an output frame on which a visible field graphic (alpha above 1/255 anywhere) has any sample point more than **6 in (0.1524 m)** on the field from where it belongs. "On the field": the distance between the true field point under the drawn pixel and the graphic's true field position, along the graphic's sensitive axis (along `x` for a stripe across the field). The limit is the sport's `wrong_limit` (D-031 d; 6 in for football and by default); for an area or an arc the distance is 2D on the surface. The court variant is in §10.
 - Datasets: all of `SYN-P1` including `SYN-GATEOFF` and `SYN-AMBIG`; `REAL-ANN` and `REAL-GATEOFF`; plus `Offline`-mode fault injection (SPEC §3.5): analysis late by 1 to 20 frames, analysis killed mid-clip, a forced wrong identity hypothesis, a mount shifted by 0.1 to 1 degree.
 - Threshold: **0** wrong-line frames, over at least **1 000 000** synthetic graphic-frames (full suite) and every annotated real frame. Also reported: the fraction of frames on `SYN-GATEOFF` and `REAL-GATEOFF` where graphics were visible (should be 0) and the availability on normal shots (fraction of usable frames with graphics on; no threshold, reported so that a gate that never shows anything is visible).
 - Full suite (raised from 100 000 by review finding F4): at least 1 000 000 synthetic graphic-frames from at least 1 000 independently seeded clips, covering every sub-suite and every fault injection above. Frames are generated from their seeds and evaluated as a stream, never stored (a million 1080p 10-bit frames would be about 8 TB). It runs on demand (`cargo run -p notele-tools --release -- eval wrong --suite SYN-P1 --full`), on developer or target class, **not in CI**; CI runs the reduced set. M3 gates on a full-suite report at the reviewed commit; the real-time variant below uses its own clips.
@@ -172,7 +173,7 @@ Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-01
 - Metric: on `SYN-OCCL` (exact mattes) and on annotated real frames with occluder masks (M2-02 annotator), per-pixel error of the matte inside the graphics footprint: the fraction of occluder pixels keyed paintable (painted over a player) and of field pixels keyed foreground (holes in the line).
 - Definitions (clarified by D-027, card M2-04; the thresholds are unchanged). **Footprint**: the pixels whose centre ray, through the frame's truth camera (pose and lens from `truth.jsonl`, through `notele-core`'s projection, unprojection and surface intersection, occluders ignored), meets the surface inside the field model's extent (`clip.json`): everywhere a field graphic of the sport can be drawn; it is passed to the keyer as its footprint mask, so `MatteStats` are exercised too. Per pixel, `m` = truth matte value / 65535 = occluder weight (1 = occluder, D-022 c) and `k` = the GPU keyer's filtered matte / 65535. Summed over all footprint pixels of all frames (`F` = footprint pixel count), the **soft, weighted** metrics `occluder_painted = Σ m k / F` and `field_holes = Σ (1 - m)(1 - k) / F` are the gate; motion-blurred and anti-aliased edges count by their weight. Reported, not gated: `Σ m k / Σ m`, `Σ (1 - m)(1 - k) / Σ (1 - m)`, hard counts on pure pixels (`m` exactly 0 or 1) with `k >= 0.5` / `k < 0.5`, `occluder_px = Σ m`, the worst frame per clip, the share of `occluder_painted` by occluder colour, the keyer's rough GPU cost per frame, and the GPU `MatteStats` against a CPU recount (an integrity check: exact). Integrity failures fail the run whatever the numbers: a decoded frame whose hash differs from `truth.jsonl`, a missing truth or matte file, a size mismatch, an invalid preset, fewer than one footprint pixel in total. One committed preset (`data/keyer/syn-p1.toml`) serves all of `SYN-OCCL`; it is never tuned per clip.
 - Thresholds (added; the brief has no number): occluder-painted <= **0.5 %** and field-holes <= **2 %** of footprint pixels on synthetic; on real frames reported per preset and lighting condition, with a provisional threshold of 2 % and 5 % to be fixed with M2 evidence. Plus Caleb's visual sign-off on an M2 contact sheet ("keeps players in front of the line", brief §7 M2).
-- Evidence: CI (synthetic: the reduced set's `SYN-OCCL` clip on lavapipe, `notele-tools eval matte`; the full `SYN-OCCL` set at developer or target class), developer (real). Built by M2-04. Gates M2.
+- Evidence: CI (synthetic: the reduced set's `SYN-OCCL` clip on lavapipe, `notele-tools eval matte`; the full `SYN-OCCL` set at developer or target class), developer (real). Built by M2-04. Gates M2. Since D-030 the real-frame part and the sign-off gate M2 on the court (§10.3, M2-15); the turf real-frame part moves to M2-16.
 
 ## 7. One engine, conventions, process
 
@@ -202,7 +203,7 @@ Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-01
 
 ## 8. Where the brief's targets meet the wrong-line rule
 
-This is arithmetic, not a measurement. Pixel targets do not bound field error by themselves, because one pixel covers more of the field in a wide shot. A stripe across the field seen in a wide shot that spans 80 yd of the field in 1920 px has about 24 px per yard, so 6 in is about 4 px and the gate's 3 in fade threshold about 2 px. A pose that meets the real-footage target of 2.5 px RMS can therefore put the line on the fade threshold in very wide shots. The design answer is rule 1: those frames fade (missing is fine, wrong is not), and T-WRONG and T-CONFCAL prove the fade happens. The T-CONFCAL tails (SPEC §8.2, §8.4) make `e95_m` deliberately conservative, by a safety factor of about 1.5 even for Gaussian errors; the 3 in fade threshold then corresponds to about 2 in of tight 95th-percentile error, about 1.3 px in the 80 yd shot above, so the availability cost in wide shots is larger than the raw pixel numbers suggest. The cost is availability in very wide shots. T-WRONG reports availability per shot width so the trade-off is visible, and docs/PLAN.md asks Caleb whether that is acceptable for the first live use.
+This is arithmetic, not a measurement. Pixel targets do not bound field error by themselves, because one pixel covers more of the field in a wide shot. A stripe across the field seen in a wide shot that spans 80 yd of the field in 1920 px has about 24 px per yard, so 6 in is about 4 px and the gate's 3 in fade threshold about 2 px. A pose that meets the real-footage target of 2.5 px RMS can therefore put the line on the fade threshold in very wide shots. The design answer is rule 1: those frames fade (missing is fine, wrong is not), and T-WRONG and T-CONFCAL prove the fade happens. The T-CONFCAL tails (SPEC §8.2, §8.4) make `e95_m` deliberately conservative, by a safety factor of about 1.5 even for Gaussian errors; the 3 in fade threshold then corresponds to about 2 in of tight 95th-percentile error, about 1.3 px in the 80 yd shot above, so the availability cost in wide shots is larger than the raw pixel numbers suggest. The cost is availability in very wide shots. T-WRONG reports availability per shot width so the trade-off is visible, and docs/PLAN.md asks Caleb whether that is acceptable for the first live use. The court's version of this arithmetic, and its proposed limit, are in §10.2.
 
 ## 9. Index: test -> milestone
 
@@ -213,12 +214,12 @@ This is arithmetic, not a measurement. Pixel targets do not bound field error by
 | T-CRATES | M1-01 | M1+ | CI | — |
 | T-REPORT, T-EVIDENCE, T-LICENCE, T-HYGIENE | M1-01 | all | CI | — |
 | T-ONE-ENGINE | M1-03, M5-02 | M1, M5 | CI | — |
-| T-ACC-REAL (hand calibration) | M2-07 | M2 | developer | footage |
+| T-ACC-REAL (hand calibration, football) | M2-16 | — (next season) | developer | football footage |
 | T-MATTE | M2-04 | M2 | CI + developer + sign-off | footage, sign-off |
 | T-PASS | M2-05, M4-02 | M2, M4 | CI | — |
 | T-FILEIO | M2-06 | M2 | CI | — |
 | T-ACC-SYN | M3-06 | M3 | CI / target | — |
-| T-ACC-REAL (tracker) | M3-06 | M3 | developer | footage |
+| T-ACC-REAL (tracker; court `REAL-ANN-BB` held-out, D-030 g; football at M2-16) | M3-06 | M3 | developer | court footage |
 | T-JIT | M3-06 | M3 | CI / developer | footage |
 | T-WRONG | M3-05, M3-06, M4-06 | M3, M4 | CI / developer / target | footage |
 | T-CONFCAL | M3-05 | M3 | CI / developer | footage |
@@ -237,3 +238,78 @@ This is arithmetic, not a measurement. Pixel targets do not bound field error by
 | T-SOAK | M4-11 | M4 | HIL | 4 h run on hardware |
 | T-UI-HALF | M5-09 | M5 | target or HIL | recorded half, Caleb's run |
 | T-SETTINGS, T-DIAG | M6-01, M6-02 | M6 | CI | — |
+| T-SYNLINE, T-CONV (court, arcs; §10.3) | M2-08, M2-14 | M2 | CI | — |
+| T-ACC-REAL (court, hand; §10.3) | M2-03, M2-07 | M2 | developer | court footage |
+| T-MATTE (court, hardwood and reflections; §10.3) | M2-15 | M2 | CI + developer + sign-off | court footage, sign-off |
+| T-LOGO (§10.4) | M2-12 | M2 | CI / developer | — |
+| T-WRONG, T-CONFCAL, T-FADE, T-JIT (court, fixed pose; §10.3) | M3-07 (live sample: M4-12) | first use | CI / developer / target | court footage |
+| T-STILL (§10.4) | M3-07, M4-12 | first use | CI / developer / target | locked camera, staged bumps |
+| T-LAT (NDI), T-CRASH, T-INPUT, T-LAYER (first-use variants) | M4-12 | first use | target | court, NDI path, Linux + NVIDIA machine |
+
+"First use" (D-030): the live floor-logo run on one locked camera (docs/PLAN.md, "First-use path"). It is not a milestone tag; it is the set of results Caleb sees before the logo airs.
+
+## 10. The court (basketball; D-030, D-031, D-032)
+
+Proposal pending Caleb (docs/PLAN.md Q13, Q16). Basketball is the real-footage sport and the first graphic is a static floor logo under the players. This section gives the court datasets, the wrong-graphic limit for a floor logo, the court variants of the tests above, and two new tests. Football's tests and thresholds above are unchanged; football real-footage evidence moves to M2-16.
+
+### 10.1 Court datasets
+
+- `SYN-BB`: the court synthetic suite from `notele-tools synth` (M2-11, M2-14), over the `bb-ncaa`, `bb-nfhs` (84 and 94 ft) and `bb-nba` presets, with test images from `notele-tools testimage` in the default logo regions (docs/RESEARCH.md §7.3). Sub-suites: `SYN-BB-STATIC` (locked camera, noise, lighting flicker), `SYN-BB-MOTION` (pans, zooms, whips; for M3), `SYN-BB-OCCL` (players over painted areas and logo regions, jerseys in floor-paint colours on some seeds), `SYN-BB-GLOSS` (mirrored reflections of players and lights at several gloss levels, with a separate reflection mask), `SYN-BB-GATEOFF` (locked camera bumped, drifting, shaking, zoomed; crowd and bench shots; tight shots with no markings), `SYN-BB-AMBIG` (tight shots of one lane or one half, mirror-image traps). Ground truth as `SYN-P1` (D-022), plus per frame the true camera displacement against the calibrated view for the locked clips.
+- `REAL-ANN-BB`: Caleb's court clips (M2-13; manifest lighting `indoor`), annotated with marking points, points along lines and arcs, occluder masks over painted areas and logo regions, and outlines of strong floor reflections. Tuning and held-out split fixed before M2-03 tunes anything; held-out results are reported. Locked shots are marked as such.
+- `REAL-GATEOFF-BB`: annotated real court segments that must gate off: the camera touched, zoomed or whipped, crowd and bench shots.
+
+### 10.2 The wrong-graphic limit for a floor logo (proposal: 3 in)
+
+Football's limit is 6 in on the field (brief §6), for a line across the field. A logo is a different object in a different place, so the court gets its own number, carried as sport data (`[gate] wrong_limit`, D-031 d) with the gate thresholds at the same ratios as football (SPEC §8.4): **limit 3 in (0.0762 m); show at `e95_m` <= 1 in, fade above 1.5 in, cut above 2 in.** For a logo, the error is the 2D distance on the floor at every sample point of the outline and interior, so a rotation or scale error counts at the logo's far corner, not only at its centre.
+
+Arithmetic, not a measurement (the camera geometry is assumed; M2-07 reports the real figures per shot from Caleb's footage):
+
+| Shot | Field across the frame | Pixels per inch (about) | Court limit 3 in | Football limit 6 in |
+|---|---|---|---|---|
+| Football wide (§8) | 80 yd in 1920 px | 0.67 | — | 4 px |
+| Court full-court wide | 94 ft in about 1700 px | 1.5 | 4.5 px | — |
+| Court half-court medium | 47 ft in 1920 px | 3.4 | 10 px | — |
+| Court tight | about 20 ft in 1920 px | 8 | 24 px | — |
+
+Why 3 in:
+
+- **Scale.** The court is about a quarter the length of a football field with its end zones, and the cameras are correspondingly closer. The same field error is about twice the pixels in the widest shot each sport uses. At 3 in the court's widest shot has about the same on-screen tolerance (4.5 px) as football's widest (4 px), so the accuracy the camera model must deliver in pixels is the same as already planned.
+- **What a viewer notices.** A static logo that is a few inches off is invisible on its own: there is no true position to compare it with. Two things give it away: (a) **motion against the floor** (swimming), which this limit does not cover and T-JIT and T-STILL do; (b) **its relation to painted lines nearby.** The NCAA commercial-logo box sits 4.5 ft from a sideline and 8.5 ft from the division line, logos are framed against 2 in lines, and a centre logo sits inside the centre circle. An error of one or two line widths reads as paint applied slightly off; three line widths (6 in) reads as a logo that does not belong to the floor, and in a medium shot 6 in is about 20 px.
+- **Why not tighter.** At 1.5 in the show threshold would be 0.5 in, under 1 px of `e95_m` in the full-court wide shot. The hand-calibration target (T-ACC-REAL, 2.5 px RMS) cannot support that, and the logo would rarely be shown. A locked camera calibrated from many annotated frames should do much better than a single frame's 2.5 px, which is what M2-03 and M3-07 measure.
+
+The cost is the same kind as football's (§8): in the widest shots the gate holds the logo back more often. Availability per shot width is reported (T-WRONG, court). If Caleb prefers a different number, only the sport file's `wrong_limit` changes; T-CONFCAL's margins hold at any limit in `[1 in, 12 in]` (SPEC §8.4).
+
+### 10.3 Court variants of the tests above
+
+Same metric, method, report and evidence rules as the football test unless the row says otherwise. Limits use the court's `wrong_limit` (§10.2).
+
+| Test | Court variant | Dataset | Threshold | Built by | Gates |
+|---|---|---|---|---|---|
+| T-SYNLINE | lines **and arcs** of every preset; arcs sampled every 8 px along the arc | `SYN-BB` (CI: reduced set) | max <= 0.1 px | M2-08 (toy arc), M2-14 | M2 |
+| T-CONV | arcs: chord error against centre line and both edges; GPU against `f64` | `SYN-BB` poses | chord <= 0.02 px; GPU <= 0.05 px | M2-08 | M2 |
+| T-ACC-REAL | sample points every 0.25 m along every visible line and arc, and around each test logo's outline, hand-calibrated poses (fixed poses for locked shots), and in M3 the tracker's poses; field error in 2D inches reported | `REAL-ANN-BB` held-out | RMS <= 2.5 px, per zoom position | M2-03, M2-07 (hand); M3-06 (tracker) | M2, M3 |
+| T-MATTE | footprint = the logo regions plus 0.5 m (and the whole court, reported); reflection holes = field holes inside the reflection mask, reported separately; by jersey colour against floor colour | `SYN-BB-OCCL`, `SYN-BB-GLOSS`; `REAL-ANN-BB` masks | synthetic: occluder-painted <= 0.5 %, field holes <= 2 %, reflection holes <= 5 % (provisional); real: reported per preset and light, provisional 2 % and 5 %, fixed with M2-15 evidence; plus **Caleb's sign-off** on the court contact sheet ("keeps players in front of the logo") | M2-15 | M2 |
+| T-WRONG | 2D error on the floor against `wrong_limit`; fixed-pose fault injection: calibration error (rotation up to 0.5°, focal up to 2 %), step bumps 0.02° to 1°, slow drift, shake, zoom moved, stillness patches covered | `SYN-BB` all sub-suites (full suite >= 1 000 000 graphic-frames on demand), `REAL-ANN-BB`, `REAL-GATEOFF-BB` | **0** wrong-graphic frames; availability per shot width reported | M3-07 (fixed pose), M3-05 and M3-06 (tracked), M4-12 (live sample) | M3, first use |
+| T-CONFCAL | fixed pose: `e95_m` from the calibration covariance, 2D rule (SPEC §8.2) | `REAL-ANN-BB` held-out locked shots; `SYN-BB-STATIC` with injected calibration error | coverage >= 95 %; above 2 x `e95_m` on none; above 1.5 x `e95_m` counted (the 1e-5 tail on the full synthetic suite) | M3-07 | first use |
+| T-FADE | scripted sequences with `for_limit(3 in)` and the fixed-pose rows (stillness fade and cut, 15 frames without a verifier result) | scripted | all match exactly | M3-07 | first use |
+| T-JIT | for a fixed pose the drawn logo cannot move, so jitter is the floor moving under it: RMS of the stillness displacement over frames with the logo visible | `SYN-BB-STATIC`, locked `REAL-ANN-BB` clips | RMS < 0.25 px | M3-07 | first use |
+| T-ONE-ENGINE | the basketball file draws arcs, presets and an image area with no code change; `lint-sport` finds no court words in engine crates | CI | pass | M2-08, M2-10, M2-12 | M2 |
+
+T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI and fixed-pose variants (M4-12), labelled "input: NDI, 8-bit source" and "no analysis". They do not replace the SDI and loaded-analysis runs that gate M4.
+
+### 10.4 New tests
+
+#### T-LOGO: the image is where it belongs, in the right colour
+
+- Placement: draw a fiducial test image (corner and edge fiducials, 1-texel lines; `notele-tools testimage`) as an image area on court poses. (a) For every pixel inside the area, the texel coordinate the GPU sampled (written to a debug target) against the CPU `f64` reference (unproject through `notele-core`, surface, local frame, texel), converted back to image pixels: max <= **0.05 px** (as T-CONV GPU). (b) Fiducial centroids in the drawn output against their `f64` projections: max <= **0.1 px** on noise-free frames. (c) Area edges against the analytic polygon edges: max <= 0.1 px (as T-SYNLINE.analytic).
+- Colour: with texture-through 0 and opacity 1, flat patches at the edges of the BT.709 gamut come out within **1 code** of the `f64` conversion (SPEC §6.2) on Y', Cb and Cr; alpha ramps give monotonic output alpha; at an alpha edge between two flat colours, chroma matches the SPEC §11.3 CPU reference bit-exactly (no wider fringe than the `[1 2 1] / 4` filter).
+- Refusals: a PNG with an ICC profile or non-sRGB colour chunk is refused with a located error; a missing, oversized or hash-mismatched image leaves its graphic undrawn, raises an alarm and never blocks a frame.
+- T-PASS holds outside the logo.
+- Evidence: CI (lavapipe) on the reduced `SYN-BB` poses; developer on the full set. Built by M2-12. Gates M2.
+
+#### T-STILL: a locked camera that moves loses its graphics
+
+- Method: `SYN-BB-GATEOFF` locked clips with ground-truth displacement against the calibrated view: step bumps (0.02° to 1°), slow drifts (0.002° to 0.05° per second), sinusoidal shake (0.1 to 2 px amplitude, 1 to 10 Hz), zoom moved by 0.5 % to 10 %, and stillness patches covered by players (up to all of them); and the same events, staged by Caleb, in M4-12's live run, judged from the recorded output and his notes.
+- Thresholds: the graphic starts its fade no later than the first frame on which the true median patch displacement exceeds **0.75 px**, and is cut no later than the first frame on which it exceeds **2.0 px** (the SPEC §7.6 thresholds of 0.5 and 1.5 px plus measurement margin); with fewer than 8 usable patches for more than 15 frames it is cut; with the camera truly still (displacement below 0.2 px) and players crossing the patches, **0 cuts**, and fade frames reported (target under 0.1 % of frames). Every event also counts in T-WRONG (0 wrong-graphic frames).
+- Reported: measured against true displacement per frame (bias and spread), and the share of frames each patch was usable.
+- Evidence: CI (reduced synthetic), developer (full synthetic), target (M4-12 live). Built by M3-07; live part M4-12. Gates the first use.

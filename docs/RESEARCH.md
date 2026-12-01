@@ -170,3 +170,54 @@ Labels: `sideline`, `end_line`, `goal_line`, `yard_line`, `hash`, `sideline_tick
   - NDI, DeckLink and CUDA/TensorRT: proprietary runtimes, loaded at run time and never committed.
 - **Conflicting (do not use or port):** GPL code (PnLCalib, NBJW, RVM, ndi-sdk-sys, ntv2-gst, sn-gamestate), AGPL (Ultralytics, FULBO), non-commercial code (BroadTrack, sportsfield_release), unlicensed repos and datasets, Slint, and weights trained on non-commercial datasets.
 - **Patents:** Apache-2.0's patent grant covers contributors only. The third-party patents in §1.2 are unaffected by our licence.
+
+## 7. Basketball court (D-030; court research report, 2026-12-01)
+
+Restated in our own words from the court research report (2026-12-01; card "basketball court dimensions"), which read the rule books below. No rule text or diagram is reproduced. Basis: **R** the rule text states it; **D** read from the official diagram (NCAA calls its diagram not to scale; NFHS calls its diagram suggestive unless a rule says otherwise); **C** computed from R and D values. FIBA is out of scope. Values feed `data/sports/basketball.toml` (card M2-10), where each constant carries the same citation and a `documented`, `inferred` or `choice` basis (SPEC §9.3.6; a diagram reading or a computation is `inferred`).
+
+### 7.1 Sources
+
+| Code | Edition | Source | Rule references |
+|---|---|---|---|
+| NCAA | 2026-27 NCAA Men's Basketball Rules (Aug 2026); 2025-26 and 2026-27 Women's Rules (online, updated 2026-11-05) | https://ncaaorg.s3.amazonaws.com/championships/sports/basketball/rules/men/PRMBB_RulesBook.pdf ; https://ncaaorg.s3.amazonaws.com/championships/sports/basketball/rules/women/PRWBB_RulesBook.pdf | Rule 1, Sections 2 to 9, 13, 14, 17; court diagram (book pp. 15 to 17) |
+| NFHS | NFHS Basketball Rules Book 2025-26, Rule 1 and Diagram 1 (sold; the 2026-27 change list has no Rule 1 dimension change) | https://www.nfhs.org/ ; court diagram https://assets.nfhs.org/umbraco/media/7213108/basketball-court-diagram.pdf | 1-1 to 1-8, 1-13, 1-17, Table 1 |
+| NBA | 2026-27 Official NBA Playing Rules (Oct 2026) | https://official.nba.com/rule-no-1-court-dimensions-equipment/ | Rule No. 1, Sections I and II; court diagram |
+
+All three books are copyrighted; NFHS sells its book. We cite edition and rule number only.
+
+### 7.2 Dimensions
+
+Distances are to the inside edge of the boundary lines unless stated. Lines are 2 in wide in all three books (NFHS: boundary lines at least 2 in).
+
+| Value | NCAA (men and women) | NFHS | NBA |
+|---|---|---|---|
+| Court | 94 x 50 ft (R, 1-2.2) | at most 94 x 50 ft, 84 x 50 ft ideal (R, 1-1): a **parameter**, default 84 ft | 94 x 50 ft (R, 1-I-a) |
+| Basket centre from end line | 63 in: board face 48 in, ring centre 15 in in front of it (D) | 63 in (D) | 63 in (R + D: board 4 ft, ring 18 in inside diameter, 6 in from the face) |
+| Lane width, outside to outside | 12 ft (R, 1-6.1) | 12 ft (R, 1-5-1) | 16 ft (D) |
+| Free-throw line | far edge 15 ft from the board face, so 19 ft from the end line to its outside edge (R, 1-6.5) | same (R, 1-6) | same (R, 1-I-c) |
+| Free-throw circle | radius 6 ft to the outside edge (R) | same (R) | same; the half inside the lane is dashed (D) |
+| Centre circle | radius 6 ft to the outside edge (R, 1-4.1) | same; line 1/4 to 2 in (R, 1-3-1, 1-3-3) | outer 6 ft to the outside edge, inner 2 ft to the inside edge (D) |
+| Three-point arc radius (basket centre to outside edge) | 265.75 in, 6.750 m (R, 1-7.1) | 237 in, 6.020 m (R, 1-4-1) | 285 in, 7.239 m (R, 1-I-d) |
+| Three-point corner (basket centre to outside edge of the straight) | 259.875 in, 6.601 m; 40 1/8 in from the sideline (R, D) | the straights run 63 in from the end line, so the arc is a true semicircle (R + C) | 264 in, 6.706 m: straights 3 ft in from the sideline (R, D) |
+| Arc meets straight, from the end line | 118.57 in computed (C); the diagram prints a value about 0.2 in shorter | 63 in (C) | 170.37 in computed (C); the diagram prints a round 14 ft |
+| Restricted-area arc | men only: 4 ft to the **inside** edge, straight back to the board face (R, men 1-8); none for women (women 1-8.1) | none (R, absence) | 4 ft to the inside edge (R, 1-I-i) |
+| Lane-space marks | marks 2 x 8 in, blocks 12 x 8 in, spaces 36 in (R, 1-6.2, 1-6.4); positions from the diagram, low confidence past the first block | marks 2 x 8 in, three 36 in spaces a side (R, 1-5-2); first mark 7 ft 10 in from the end line (D) | marks 2 x 6 in, neutral zones 1 ft, contrasting the lane lines (R, D); positions low confidence |
+| Other marks | 28 ft bench-side mark (D); coaching box to the 38 ft line (R, 1-9); end-line throw-in ticks recommended (R, women 1-3.7); restraining line 6 ft behind each end line (R, 1-3.3) | coaching-box line 28 ft from the end line (R, 1-13-2); broken restraining line at least 6 ft outside the end line, recommended (Table 1) | sideline hashes 28 ft, end-line hashes, lane-side hashes 13 ft (R, 1-I-e to g); stanchion areas (D) |
+
+Modelling rules for the presets (from the report): keep the edge reference of every value explicit (arcs are dimensioned to the outside edge except the restricted area, to the inside edge); build the three-point line from the radius and the corner offset and compute where they meet, never from a diagram's printed junction; allow optional extra line sets (two restricted-area arcs, two three-point lines, secondary-sport lines in a contrasting colour that break at basketball lines).
+
+### 7.3 Floor logos and ads
+
+- **NCAA:** team, conference and association logos are unlimited as long as no required line is hidden (1-17.4); a centre logo may use an alternative circle style where it hides the circle (1-4.1). **At most two commercial logos on the playing court, each within a 10 x 10 ft box placed 8 1/2 ft from the division line and 4 1/2 ft from the sideline, at most one per half** (1-17.5). Ads are also allowed in the strip outside each sideline and between each end line and the restraining line (1-17.6). These regions are the default test-logo positions (M2-10, M2-12, M2-14).
+- **NFHS:** no limit on commercial floor logos in Rule 1; a centre logo should not hide the division line or centre circle (1-3-3). **NBA:** no floor-logo rule in the book.
+- Lines and logos are painted under the clear finish, so every painted area has the same gloss; painted areas crack along strip joints seasonally (flooring-industry guidance, secondary). For keying this means player reflections show across every colour region, mirrored and darker, and a reference plate goes stale over a season.
+
+### 7.4 Keying prior art and patent notes (engineering notes, not legal advice)
+
+- Off-patent recipes that fit a floor: a low-pass reference image of the insertion region with lines removed, drawn into the live pose, brightness and colour corrected from sensor points, a soft difference key with a cluster filter, mixed with the logo key and a transparency so floor texture shows through (US 5,953,076, expired 2016); the include/exclude colour key (US 6,229,550, expired 2018). Floor ads with colour occlusion were published by 2010 (US 2010/0251287, US 2011/0216167; grant status not checked).
+- Reflection removal on shiny indoor floors from chromatic properties: Conte et al., ICIAP 2011 (paper, read at abstract level).
+- **US 11,979,620** (ITRI, in force to 2042-12-29): claim 1, as read, chains a trained shot detector, a background mask, trained-model calibration to a field template and ad placement through the mask. Rated high for floor ads. Design-around in D-032. Already tracked: US 10,080,066, US 11,887,289, US 8,599,317 (§1.2, SPEC §18). A family on client-side interactive augmentations (in force to about 2035, in litigation) reads on client-side or data-triggered augmentations, low for a broadcast-side static floor key.
+
+### 7.5 Datasets and code
+
+No commercially usable basketball court-registration or player-mask dataset was found. Not usable: the DeepSport dataset (CC BY-NC-ND 4.0 or BY-NC-SA, non-commercial either way), DeepSportradar Basketball Instants (CC BY-NC-SA 4.0 or BY-NC-ND, non-commercial), the DeepSportradar calibration-challenge code (no licence), the calib3d and deepsport libraries (GPL-3.0 and non-commercial), KaliCalib (CeCILL-2.1 copyleft: paper only), SportsMOT (CC BY-NC 4.0). The DeepSportradar instance-segmentation code is Apache-2.0 but its data is non-commercial: design reference only. Community-labelled court sets on hosted dataset sites have per-set licences that must be checked one by one before any use. Recommendation adopted (D-032 d): synthetic courts from the presets plus Caleb's own footage.

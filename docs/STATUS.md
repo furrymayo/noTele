@@ -717,3 +717,37 @@ The worker host has GStreamer 1.28.8 with the NDI plugin (gst-plugin-ndi 0.15.4,
 - **The live recording test, pending Caleb's NDI source.** Needs Caleb to install the NDI runtime on the recording machine (accepting NDI's licence, THIRD_PARTY.md) and a 1080p59.94 sender on the network. Then: `record-ndi --list` shows it, `record-ndi --source '<name>' --out "$NOTELE_DATA/real/cam1-<shot>-001.mov" --seconds 60` passes, the manifest row names the source `NDI, 8-bit`, `check-testdata.sh` passes with the clip present. Until then discovery, the NDI receive path, the plugin's caps from a real sender (colour, rate as sent), timecode continuity over a real network and whether this Mac keeps up at real time are unproven.
 - The gate footage list (Open questions Q2) and Caleb's clips are not part of this card's PR; their manifest rows arrive with the clips.
 - When the first real clips land: retune the M2-02 snap thresholds on real paint and say so here (M2-02 above); pick sharp frames for annotation (`--frames`); run the real-frame T-MATTE contact sheet (`contact-sheet matte --clips "$NOTELE_DATA/real"`, M2-04 above).
+
+## Basketball re-plan (2026-12-01, docs only; D-030, D-031, D-032)
+
+Caleb's decision (2026-11-30): basketball is the real-footage sport and the first graphic is a static floor logo under the players; football stays in the plan with its real-footage work next season (M2-16). This PR changes docs only, no code:
+
+- docs/DECISIONS.md: D-030 (the decision), D-031 (shared-type and plan changes: arcs, sport parameters and presets, image-filled areas, graphics files, a per-sport wrong-graphic limit, the fixed pose for a locked camera, a polarity-free verifier, flat courts unless measured, the floor-plate key, manifest lighting `indoor`), D-032 (the US 11,979,620 design-around and the basketball training-data rule).
+- docs/SPEC.md: §1, §4.2, §4.8, §6.2, §7.4, new §7.6 (fixed pose, stillness check), §8.1 to §8.4, §9.1 to §9.4, new §9.5 (graphics files), new §10.4 (floor-plate key), §11.2, §11.3, §18, §19, §20.
+- docs/PLAN.md: M2 re-planned around the court (M2-01, -02, -04, -06 done; M2-03, -05, -07 re-pointed; new M2-08 to M2-16), first-use cards M3-07, M4-12, M5-10, M6-06, re-wired edges, the graph, the M2 crate gate, the first-use path with what it cuts, the licence gate's basketball entries, Q13 to Q17.
+- docs/ACCEPTANCE.md: new §10 (court datasets, the 3 in wrong-graphic proposal with its reasoning, court variants of the tests, new T-LOGO and T-STILL) and index rows.
+- docs/RESEARCH.md: new §7, the court research restated in our own words (dimensions per rule book, floor-logo rules, keying prior art and patents, datasets).
+- docs/RUNBOOK.md: "Shooting court footage".
+
+Moved by this re-plan: M2-04's pending real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off (above) now happen on court clips in M2-15. The M2-02 snap thresholds are retuned on real court paint in M2-13.
+
+Needs Caleb: Q13 (court limit, proposal 3 in), Q14 (first-use court, camera and NDI path), Q15 (the logo and his clearance to air it), Q16 (approve the re-plan and open M2-05 and M2-08), Q17 (counsel on US 11,979,620 before a logo airs outside a test).
+
+### Court footage: shot list
+
+For Caleb's session tonight (2026-12-01) and any later court session. How to shoot (exposure, LED flicker, locks, extender, stepped zoom, empty court first, labels) is in docs/RUNBOOK.md, "Shooting court footage". One locked camera on the high side is the first-use camera (Q14); a second position is a bonus. Every item 1080p59.94, clean, one file each.
+
+| # | Item | Length | Camera | What it feeds |
+|---|---|---|---|---|
+| 1 | Empty court, locked wide (whole court or as wide as the lens goes), lights at game level | 60 s | locked | floor plates, stillness reference, calibration, keyer preset (M2-03, M2-15, M3-07) |
+| 2 | Empty court, locked medium (half court) and locked tight (one lane or the centre circle) | 30 s each | locked | as 1, per zoom position |
+| 3 | Zoom sweep wide to tight to wide, about 6 steps each way, 2 s hold per step, **without extender** | 2 x 30 s | locked head, zoom moves | lens profile across the zoom range (M2-03) |
+| 4 | Same sweep **with extender** | 2 x 30 s | locked head, zoom moves | lens profile with extender (M2-03) |
+| 5 | Locked wide, medium and tight with play or people walking across lines, the centre circle, the lanes and the logo regions (the NCAA commercial-logo boxes: about 8.5 ft from the division line and 4.5 ft from the sideline, one per half) | 2 to 5 min each | locked | matte on hardwood, occlusion over painted areas, reflections, jerseys against paint (M2-13, M2-15) |
+| 6 | Slow pans end to end at wide and medium | 2 x 60 s | moving | annotation variety, tracking later (M3) |
+| 7 | Whip pans away and back | 30 s | moving | gate-off and re-acquire (`REAL-GATEOFF-BB`, M3) |
+| 8 | Crowd and bench shots, and tight shots with no lines | 60 s | either | gate-off (`REAL-GATEOFF-BB`) |
+| 9 | On a locked wide: one deliberate light tap on the head, then a small zoom nudge, then back; labelled | 60 s | locked, then disturbed | stillness check and T-STILL on real pictures (M3-07) |
+| 10 | If the lights change during the session (warm-up level vs game level, scoreboard or ribbon boards reflecting on the floor) | 30 s per state | locked wide | keyer presets per light (M2-15) |
+
+Also useful, not footage: the court's rule set and length if known (Q4), the camera, lens and extender model (Q3), and whether the head or lens gives encoder data. Nothing that names the venue goes into git.

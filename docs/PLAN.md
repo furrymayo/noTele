@@ -19,24 +19,25 @@ Every card: its own worktree and branch, CI green, hygiene check before push, co
 ## Graph at a glance
 
 ```text
-M1  M1-01 ─┬─ M1-02 ─┬─ M1-04 ─ M1-05 ─┐
-           │         ├─ M1-06 ─────────┼─ M1-07 (M1 tag)
-           └─ M1-03 ─┘                 │
-M2  M2-01 (footage) ─ M2-02 ─ M2-03 ─┬─ M2-07 (M2 tag)
-    M1-06 ─ M2-04 ─ M2-05 ───────────┤
-    M1-01 ─ M2-06 ───────────────────┘
-M3  M1-05 ─ M3-01 ─ M3-02 ─ M3-03 ─┐
-             M1-02 ─ M3-04 ─────────┼─ M3-05 ─ M3-06 (M3 tag)
-                                    │
-M4  M1-01 ─ M4-01 ─ M4-02 ─┬─ M4-03 (needs M3-04) ─────────┬─ M4-05 ─ M4-06 (bench) ─┐
-                           ├─ M4-04 (needs M2-05, M3-05) ──┘                         │
-                           └─ M4-07 (NDI backend) ───────────────────────────────────┴─┬─ M4-08 (NDI live) ───┬─ M4-11 (soak, M4 tag)
-                                                                                       └─ M4-09 (SDI, Duo 2) ─┘   M4-10 (only if needed, after M4-09)
-M5  M5-00 (design, done) ─ M5-01 ─ M5-02 ─ M5-03 ─ M5-04..M5-08 ─ M5-09 (M5 tag)
-M6  M6-01 ─ M6-02 ─ M6-03 ─ M6-04 ─ M6-05 (v1.0 tag)
+M1  done (v0.1.0): M1-01 … M1-07
+M2  done: M2-01 M2-02 M2-04 M2-06            (court re-plan, D-030; * = first-use path)
+    M2-08* arcs ─ M2-09* params, limit ─ M2-10* court presets ─┬─ M2-13* court clips, annotation ─ M2-03* calibration ────┐
+                                                               └─ M2-11* court synth ─┬─ M2-14* SYN-BB ───────────────────┴─ M2-15* hardwood keyer ─ M2-07* (v0.2.0)
+    M2-04 ─ M2-05* compositor ─ M2-12* image floor graphic ───────────────────────────┘
+    (edges not drawn: M2-11, M2-13 after M2-08; M2-12 after M2-09; M2-15 after M2-05, M2-12; M2-07 after M2-03, M2-05, M2-12, M2-14)
+                                  M2-16 football real footage (next season, after M2-07; not in v0.2.0)
+M3  M1-05, M2-13, M2-14 ─ M3-01 ─ M3-02 ─ M3-03 ──┐
+                          M1-02 ─ M3-04 ──────────┼─ M3-05 ─ M3-06 (M3 tag, on SYN-P1 + SYN-BB + REAL-ANN-BB held-out; D-030 g)
+    M2-03, M2-14, M2-15 ─ M3-07* fixed-pose gate ─┘
+M4  M1-01 ─ M4-01* ─ M4-02* ─┬─ M4-04* (needs M2-12, M3-07) ─ M4-05* ─ M4-03 (needs M3-04, M3-05) ─ M4-06 (bench) ─┐
+                             └─ M4-07* (NDI backend) ──────────────────────────────────────────────────────────────┴─┬─ M4-08 (NDI live) ───┬─ M4-11 (soak, M4 tag)
+                                                                                                                     └─ M4-09 (SDI, Duo 2) ─┘   M4-10 (only if needed, after M4-09)
+    M2-07, M4-05, M4-07, M5-10 ─ M4-12* (locked camera live over NDI: the first live floor logo)
+M5  M4-02, M2-12 ─ M5-10* control core ─ M5-01 ─ M5-02 ─ M5-03 ─ M5-04..M5-08 ─ M5-09 (M5 tag);  M5-00 (design, done)
+M6  M6-01 ─ M6-02 ─ M6-03 ─ M6-04 ─ M6-05 (v1.0 tag);  M4-12 ─ M6-06* first-use runbook ─ M6-04
 ```
 
-Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04 to M2-06) runs alongside M2-01 to M2-03; M4-01 and M4-02 can start once M1 is tagged, alongside M3; M4-07 (NDI backend) can start once M4-02 is merged, alongside M4-03 to M4-06; M5-00 (design) is done (D-020). The engineering lane is one profile, so serial throughput is the main schedule risk (org plan); the graph is ordered so that the hardware-dependent cards (M4-06 onward) are reached early enough to surface hardware gaps.
+Parallelism: M2 runs in three lanes after M2-08 (the M2 section's crate gate gives the order inside each crate): the preset and synthetic lane (M2-09, M2-10, M2-11, M2-14), the picture lane (M2-05, which can start now, then M2-12), and the footage lane (M2-13, M2-03), which also waits for Caleb's clips. M4-01 and M4-02 do not depend on M2 or M3 and can run alongside the M2 lanes; M4-07 (NDI backend) can start once M4-02 is merged; M5-10 once M4-02 and M2-12 are merged. M3-01 to M3-04 (tracking) are off the first-use path and can run after it or between its cards; M3-01 waits for the court data (M2-13, M2-14). M5-00 (design) is done (D-020). The engineering lane is one profile, so serial throughput is the main schedule risk (org plan); the first-use path below is the order to work in.
 
 ## Phase 1: Down & Distance v1 (brief §7)
 
@@ -91,67 +92,149 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - Prove: the README commands, verbatim, on a clean clone.
 - After: M1-05, M1-06. Lane: eng + review. Caleb: approve tag.
 
-### M2: Line on real footage, calibrated by hand, offline
+### M2: The court, offline: a floor logo on real basketball footage, calibrated by hand
 
-*Done when* annotated frames from Caleb's clips meet the accuracy target and the keyer keeps players in front of the line (brief §7). Tag `v0.2.0`.
+*Re-planned around basketball (D-030, D-031, D-032; 2026-12-01).* *Done when* a static image logo is placed on the court floor under the players in Caleb's own basketball clips with hand-calibrated poses: annotated court frames meet the accuracy target (T-ACC-REAL, court), the hardwood matte keeps players and their reflections right (T-MATTE, court; Caleb's sign-off on the contact sheet), and the logo is where it belongs (T-LOGO). Tag `v0.2.0`. Football's real-footage evidence (the brief's M2 wording) moves to M2-16, next season, and does not gate this tag.
 
-**M2-01 Real footage intake**
+Done (merged before the re-plan, kept as they are): **M2-01** (NDI recorder and footage intake, D-029), **M2-02** (annotation tool, D-028), **M2-04** (colour keyer and presets, D-027; its real-frame contact sheet and Caleb's sign-off move to M2-15), **M2-06** (file I/O backend, D-026). Their card blocks below are unchanged except for a **Done** marker.
+
+**Crate gate for M2 (cards that touch the same crate are ordered by `After:`, except where a pair is marked as disjoint modules; the second of such a pair to merge rebases).**
+
+| Crate / area | Cards, in merge order |
+|---|---|
+| `notele-core` field, scene, sport format | M2-08 -> M2-09 -> M2-12 |
+| `notele-core` camera, venue, lens fit | M2-03 (disjoint from M2-12's scene and graphics modules) |
+| `notele-core` tracking, gate | M2-09 (`GateThresholds::for_limit`) -> M3-07 |
+| `notele-render` | M2-05 (compositor) and M2-08 (`drape`) disjoint, in parallel; then M2-12 (draw, image) -> M2-15 (keyer plate) -> M3-07 (gate, verifier) |
+| `notele-matte` | M2-15 |
+| `notele-tools` synth | M2-08 -> M2-11 -> M2-14 |
+| `notele-tools` annotate, calibrate, testdata | M2-13 -> M2-03 |
+| `notele-tools` image tools, plate tools, eval | M2-12 (`testimage`, `eval logo`); M2-15 (`plate`, `eval matte` court) |
+| `data/sports` | M2-08 (arc in the toy sport only) -> M2-09 -> M2-10 |
+
+Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; **(b)** M2-05 (can start now; it needs nothing new) -> M2-12 (also after M2-09); **(c)** M2-13 (after M2-10, so after lane a's second step). M2-03 joins (c). M2-15 waits for M2-05, M2-12, M2-03 and M2-14. One engineering profile works the lanes, so parallel here means no ordering constraint, not simultaneous people.
+
+**M2-01 Real footage intake** (**Done**, D-029)
 - Outcome: Caleb's clips placed under `testdata/real/` (outside git), `MANIFEST.md` and checksums in git, each clip described by camera, lens, shot types, lighting and source (camera recording or NDI), no venue or organisation names (AGENTS.md rule 9). Plus a recorder for Caleb's live source (D-019): `notele-tools record-ndi` lists the NDI senders on the network (or takes a source name or address by hand), records a clean clip from the selected source as 1080p59.94 10-bit 4:2:2 ProRes 422 HQ (8-bit NDI codes widened to 10 bits, SPEC §12.3), refuses any other source format, and checks frame count, rate and colour tags of what it wrote (T-FILEIO checks). It uses the NDI path of D-009 (NDI runtime loaded at run time) and reports "NDI unavailable" without the runtime. Clips recorded this way feed `REAL-ANN` and are marked "source: NDI, 8-bit" in the manifest (D-017).
 - Accept: `sha256sum -c` passes; manifest covers the gate footage list (Open questions Q2); a clip recorded from an NDI source passes the T-FILEIO checks and its manifest entry names the source type; without the runtime the recorder exits cleanly with "NDI unavailable".
 - Prove: `bash scripts/check-testdata.sh` (and `--self-test`); `bash scripts/check-hygiene.sh`; `cargo test -p notele-io --features ndi ndi::`; `cargo test -p notele-tools --features ndi record_ndi`; `cargo run -p notele-tools --release --features ndi -- record-ndi --list`; with Caleb's source, `record-ndi --source ... --out "$NOTELE_DATA/real/<clip>.mov" --seconds 60` (docs/RUNBOOK.md).
 - Crates / SPEC: tools, testdata / §6.1, §12.3.
 - After: gate approval. Lane: eng. **Caleb: footage**; for the recorder, an NDI source on the network and the NDI runtime on the recording machine.
 
-**M2-02 Annotation tool**
+**M2-02 Annotation tool** (**Done**, D-028)
 - Outcome: `notele-tools annotate`: click field points (marking intersections by marking id), true line positions and occluder masks on chosen frames; saves annotations as JSON next to the manifest (outside git).
 - Accept: round-trip tests; annotation of a synthetic frame reproduces ground truth within 0.5 px; usable without a config file.
 - Prove: `cargo test -p notele-tools annotate::`; `cargo run -p notele-tools --release -- annotate "$NOTELE_DATA/synth/SYN-P1/SYN-STATIC/<clip>"` (for example `ncaa-static-flat-s101`).
 - Crates / SPEC: tools / §4.4, §9.2.
 - After: M1-03. Lane: eng. Caleb: annotate a few frames per clip if he wants to; otherwise agents annotate and Caleb spot-checks.
 
-**M2-03 Venue, mount and lens calibration (offline)**
-- Outcome: solve `CameraMount` (rotation centre, attitude, nodal offset) and `LensProfile` (principal point, distortion versus focal) from annotated frames across the zoom range, fit the crown, write the venue file (outside git).
-- Accept: residual on calibration frames reported; hand-calibrated per-frame poses meet T-ACC-REAL (2.5 px RMS) on held-out annotated frames; extender range handled if the lens has one.
-- Prove: `cargo run -p notele-tools --release -- calibrate venue --annotations "$NOTELE_DATA/real/ann" --out "$NOTELE_DATA/venues/v1.toml"`; `cargo run -p notele-tools --release -- eval acc-real --hand`.
-- Crates / SPEC: core, tools / §4.2, §4.5, §4.6, §9.2.
-- After: M2-01, M2-02. Lane: eng. Caleb: camera positions and lenses (Q3), field details (Q4).
+**M2-03 Venue, mount and lens calibration on the court (offline)** (re-scoped by D-030, D-031)
+- Outcome: from Caleb's annotated court clips (M2-13), solve `CameraMount` (rotation centre, attitude, nodal offset) and `LensProfile` (principal point, distortion versus focal) across the zoom range, with and without the extender, from the zoom sweeps; fit the crown term and keep `Flat` unless the fit is significant (SPEC §4.2, D-031 h), reporting the fit either way; solve a **fixed pose** with its covariance for each locked shot and choose its stillness patches (SPEC §7.6); flag markings whose contrast is too low to verify (SPEC §8.3); write the venue file (outside git), whose format this card records in SPEC §9.2 and DECISIONS. A lens profile belongs to the lens, not the venue, and carries to football next season.
+- Accept: residual on calibration frames reported; hand-calibrated poses meet T-ACC-REAL (court, 2.5 px RMS) on held-out annotated frames, per zoom position; the extender range handled; lens profile reported as a function of focal with its residual per zoom step; crown fit and decision reported; every fixed pose re-projects its held-out annotations within T-ACC-REAL.
+- Prove: `cargo test -p notele-core venue::`; `cargo run -p notele-tools --release -- calibrate venue --sport data/sports/basketball.toml --preset <ncaa|nfhs|nba> --annotations "$NOTELE_DATA/real/ann" --out "$NOTELE_DATA/venues/court1.toml"`; `cargo run -p notele-tools --release -- eval acc-real --hand --venue "$NOTELE_DATA/venues/court1.toml"`.
+- Crates / SPEC: core (camera, venue), tools / §4.2, §4.5, §4.6, §7.6, §8.3, §9.2.
+- After: M2-13. Lane: eng. Caleb: camera, lens and extender model (Q3), which rule set the court is painted to and its length if it is a short court (Q4).
 
-**M2-04 Colour keyer and presets**
+**M2-04 Colour keyer and presets** (**Done**, D-027; real-frame contact sheet and sign-off moved to M2-15)
 - Outcome: `MatteStage` colour keyer on the GPU (SPEC §10.2) with include/exclude palettes, LUT, spatial clean-up, `MatteStats`; presets saved per venue, camera and lighting; a sampling tool.
 - Accept: T-MATTE synthetic thresholds; contact sheet on real frames (day, night, shadow); Caleb's visual sign-off.
 - Prove: `cargo test -p notele-matte`; `cargo test -p notele-render -- --ignored keyer`; `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL"`; `cargo run -p notele-tools --release -- contact-sheet matte --clips "$NOTELE_DATA/real" --out <file.ppm>` (exits 2 with "no clips under" until M2-01 footage exists).
 - Crates / SPEC: matte, render / §10, §18 (US 10,080,066 and US 11,887,289 notes).
-- After: M1-06. Lane: eng. Caleb: sign-off on the contact sheet.
+- After: M1-06. Lane: eng. Caleb: sign-off on the contact sheet (now in M2-15).
 
-**M2-05 Offline compositor and layer**
-- Outcome: texture-through fill, matte x gate x fade alpha, 96 x 72 tile layer (SPEC §11.3), Y'CbCr mix exactly as SPEC §11.3, in an offline file-to-file tool, on both frame layouts (`Planar16` and `V210`).
-- Accept: T-PASS on both layouts, including the V210 tile-edge case; mix matches a CPU reference bit-exactly; layer readback time at this tile size reported; contact sheet.
-- Prove: `cargo test -p notele-render compositor::`; `cargo run -p notele-tools --release -- composite --venue "$NOTELE_DATA/venues/v1.toml" --in <clip> --out <file>`.
-- Crates / SPEC: render / §6.2, §11.
+**M2-05 Offline compositor and layer** (re-pointed at the court by D-030)
+- Outcome: texture-through fill, matte x gate x fade alpha, 96 x 72 tile layer (SPEC §11.3), Y'CbCr mix exactly as SPEC §11.3, including the chroma premultiplication of D-031 b (filter of the per-pixel premultiplied chroma), in an offline file-to-file tool, on both frame layouts (`Planar16` and `V210`). Graphics come from the sport file and, once M2-12 lands, a graphics file; the contact sheet uses a flat-colour floor `Area` on Caleb's court clips (the image fill is M2-12's).
+- Accept: T-PASS on both layouts, including the V210 tile-edge case; mix matches a CPU reference bit-exactly, with a test where chroma differs across a chroma pair; layer readback time at this tile size reported; contact sheet on a court clip.
+- Prove: `cargo test -p notele-render compositor::`; `cargo run -p notele-tools --release -- composite --sport data/sports/toy.toml --venue <venue.toml> --in <clip> --out <file>` (court venue file once M2-03 is merged; a synthetic clip's ground-truth camera until then).
+- Crates / SPEC: render (compositor module), tools / §6.2, §11.
 - After: M2-04. Lane: eng. Caleb: —
 
-**M2-06 File I/O backend (GStreamer)**
+**M2-06 File I/O backend (GStreamer)** (**Done**, D-026)
 - Outcome: `VideoInput`/`VideoOutput` for files in `notele-io` (D-009), with frame count, rate and colour-tag checks at every boundary; the D-012 end-of-stream frame loss reproduced on GStreamer 1.24 and fixed or reported upstream with a workaround.
 - Accept: T-FILEIO including the EOS regression test, on CI (Ubuntu 24.04 GStreamer) and the Mac.
 - Prove: `cargo test -p notele-io --features file`; `bash scripts/ci-local.sh`.
 - Crates / SPEC: io / §6, §12.
 - After: M1-01. Lane: eng. Caleb: approve `bootstrap.sh` tier-2 packages (Q8).
 
-**M2-07 M2 evaluation and release**
-- Outcome: offline line on real footage with hand-calibrated poses: T-ACC-REAL (hand) and T-MATTE reports, contact sheet, README, tag `v0.2.0`.
-- Prove: `cargo run -p notele-tools --release -- eval m2 --out reports/m2`.
-- After: M2-03, M2-05, M2-06. Lane: eng + review. Caleb: approve tag.
+**M2-07 M2 evaluation and release (court)** (re-pointed by D-030)
+- Outcome: the static floor logo, offline, on Caleb's court clips with hand-calibrated fixed poses and the hardwood matte: T-ACC-REAL (court, hand), T-MATTE (court, with the reflection figures), T-LOGO, T-PASS reports; a contact sheet of locked wide, medium and tight shots with players crossing the logo; README "how to try it" for M2; tag `v0.2.0`.
+- Accept: every listed test passes on its dataset at the reviewed commit; the README commands run on a clean clone with the footage directory present.
+- Prove: `cargo run -p notele-tools --release -- eval m2 --sport data/sports/basketball.toml --venue "$NOTELE_DATA/venues/court1.toml" --out reports/m2`.
+- After: M2-03, M2-05, M2-12, M2-14, M2-15. Lane: eng + review. Caleb: approve tag.
+
+**M2-08 Curved markings: arcs in the sport format, the generator and the GPU** (new, D-031 a)
+- Outcome: core first: `MarkingGeometry::Arc` and `Shape::Arc` in `notele-core` (SPEC §9.1), with the arc's point, edge and inside tests in `f64`; the sport format's `shape = "arc"` for families and rule graphics and the new expression functions (`sqrt`, `sin`, `cos`, `asin`, `acos`, `atan2`, `leg`, `pi`; SPEC §9.3.1, §9.3.2); the toy sport gains one arc family and one arc graphic (T-ONE-ENGINE); the generator renders arcs by the same area accounting as stripes; the GPU path tessellates arcs in `f64` before upload to the 0.02 px chord bound against the centre line and both edges, reporting the worst chord error per frame (SPEC §4.8).
+- Accept: unit tests of arc geometry (full circle, half circle, negative sweep normalised, arc crossing a stripe); football presets load to bit-identical `FieldModel`s (golden hashes from before the change); invalid arcs give located errors; T-CONV extended to arcs (GPU against `f64`, 0.05 px), chord error <= 0.02 px on every frame; T-SYNLINE on the toy sport's arc (<= 0.1 px against the generator); `lint-sport` clean.
+- Prove: `cargo test -p notele-core field:: sport::`; `cargo run -p notele-tools -- sport check data/sports/*.toml`; `cargo run -p notele-tools --release -- render-check --arcs`; `cargo run -p notele-tools --release -- synth --preset toy --seed 3 --frames 60 --out "$NOTELE_DATA/synth/toy-arc"`; `cargo run -p notele-tools --release -- eval synline "$NOTELE_DATA/synth/toy-arc"`; `cargo run -p notele-tools -- lint-sport`.
+- Crates / SPEC: core (field, scene, sport), tools (synth), render (drape), data/sports (toy only) / §4.8, §9.1, §9.3.
+- After: M1-07. Lane: eng. Caleb: —
+
+**M2-09 Sport parameters, presets and the per-sport wrong-graphic limit** (new, D-031 a2, d)
+- Outcome: the sport format's `[parameter.<name>]`, `[preset.<name>]` and `[gate] wrong_limit` (SPEC §9.3.1), loading with a preset plus venue and `--param` overrides, every value checked against its declaration; `GateThresholds::for_limit(W)` in `notele-core` with the SPEC §8.4 ratios and the tied-ratio unit test over the 1 to 12 in range; the limit carried on the loaded sport for the gate; `sport check --preset`.
+- Accept: football files unchanged in output (golden hashes) and their limit is 6 in by default; `for_limit(WRONG_LINE_LIMIT_M) == GateThresholds::DEFAULT` exactly; a file with presets loaded without one is an error naming the choices; out-of-range values, unknown parameters and parameters that use constants give located errors; fuzzed parameter values never panic.
+- Prove: `cargo test -p notele-core sport:: gate::`; `cargo run -p notele-tools -- sport check data/sports/*.toml`.
+- Crates / SPEC: core (sport, gate), tools / §8.4, §9.3.
+- After: M2-08. Lane: eng. Caleb: —
+
+**M2-10 Basketball presets: NCAA, NFHS, NBA** (new, D-031 a2; from the court research)
+- Outcome: `data/sports/basketball.toml`, one parametric court with presets `ncaa`, `nfhs` and `nba` restated from docs/RESEARCH.md §7 in our own words (edition and rule cited per constant, `basis` per constant, no rule text or diagram): book units (inches and feet), edge references explicit in constant names, centre lines derived, the three-point line built from radius and corner offset with the junction computed, the NFHS court length a parameter (default 84 ft, at most 94 ft), the NCAA restricted-area arc a boolean parameter (men's rules: on; women's: off), the court flat; the default logo regions of RESEARCH §7.3 as `choice` constants; `wrong_limit` set to the proposal (3 in, `choice`, until Caleb decides Q13); command-line names `bb-ncaa`, `bb-nfhs`, `bb-nba`; `THIRD_PARTY.md` unchanged (no assets).
+- Accept: unit tests check every RESEARCH §7.2 value per preset, including the computed junctions (NCAA 118.57 in and NBA 170.37 in from the end line, within 0.01 in) and the NFHS arc as a true semicircle at the 63 in straights; every marking lies inside the extent at 84 and 94 ft; the logo regions lie inside the court and clear of every line by at least the line width; `lint-sport` clean; low-confidence lane-space positions are `inferred` and flagged in a comment.
+- Prove: `cargo test -p notele-core sport::basketball`; `cargo run -p notele-tools -- sport check --preset ncaa --preset nfhs --preset nba data/sports/basketball.toml`; `cargo run -p notele-tools -- sport check --preset nfhs --param court_length=94ft data/sports/basketball.toml`.
+- Crates / SPEC: data/sports, core (tests only) / §9.2, §9.3; docs/RESEARCH.md §7.
+- After: M2-09 (and the court research, card "basketball court dimensions", done 2026-12-01). Lane: eng. Caleb: —
+
+**M2-11 Court generator: hardwood, paint, gloss and players** (new)
+- Outcome: `notele-tools synth` renders a court from a preset: hardwood strips with grain and per-strip tone, painted regions in several colours (lane, centre circle, three-point area, generated logo shapes with no text or marks), lines in light, dark and coloured paint, the restraining line; indoor lighting (several overhead sources, no hard shadows, gentle falloff); **gloss**: mirrored, darkened and blurred reflections of the players and of the lights on the floor, which the ground-truth matte counts as floor (they are under the finish, SPEC §10.4), with a separate reflection mask; players as occluders with jerseys drawn from floor-paint colours on some seeds; the same parametric camera and lens as football, from high side and low end positions.
+- Accept: ground-truth camera reprojects rendered marking centres (arcs included) within 0.05 px on noise-free frames; deterministic for a seed (bit-identical rerun); output passes T-FILEIO; the reflection mask is never part of the occluder matte; a contact sheet of every preset.
+- Prove: `cargo test -p notele-tools synth::court`; `cargo run -p notele-tools --release -- synth --preset bb-ncaa --seed 1 --frames 120 --gloss 0.3 --occluders 6 --out "$NOTELE_DATA/synth/bb-smoke" --contact-sheet <file.ppm>`.
+- Crates / SPEC: tools (synth) / §4, §6, §9, §10.4.
+- After: M2-08, M2-10. Lane: eng. Caleb: —
+
+**M2-12 Image-textured floor graphic (logo or ad)** (new, D-031 b, c; pulls brief Phase 2's logo item forward for the image graphic only)
+- Outcome: `AreaImage`, `ImageId` and `SceneImage` in `notele-core` (SPEC §9.1, §9.4); the graphics file (`notele-graphics`, SPEC §9.5) and its loader against a sport and preset; PNG load and the one-time conversion to premultiplied limited-range Y'CbCr in `f64` with colour-metadata refusal (SPEC §6.2), off the frame path; render samples the image per pixel through the frame's pose with trilinear and anisotropic filtering, under the matte, with texture-through (SPEC §11.2); `notele-tools testimage` writes licence-clean test images from a seed; test graphics files under `data/graphics/` place test images in the default logo regions of each basketball preset; image crate dependency (for example `png`, MIT OR Apache-2.0) recorded in `THIRD_PARTY.md`.
+- Accept: T-LOGO (ACCEPTANCE §10.4): placement of image texels against a CPU `f64` reference within 0.1 px on court poses from SYN-BB-style cameras, colour of flat patches within 1 code of the `f64` conversion, alpha ramps monotonic, no colour fringes at alpha edges beyond the chroma-filter bound; a PNG with an ICC profile or non-sRGB chunk is refused with a located error; a missing, oversized or hash-mismatched image leaves the graphic undrawn and raises an alarm; T-PASS unchanged; `lint-sport` clean; contact sheet on synthetic court frames.
+- Prove: `cargo test -p notele-core scene:: graphics::`; `cargo test -p notele-render -- --include-ignored image`; `cargo run -p notele-tools --release -- testimage --seed 1 --out "$NOTELE_DATA/images/test-1.png"`; `cargo run -p notele-tools --release -- eval logo --sport data/sports/basketball.toml --preset ncaa --graphics data/graphics/bb-test.toml`.
+- Crates / SPEC: core (scene, graphics), render (draw, image), tools / §4.8, §6.2, §9.1, §9.4, §9.5, §11.2, §11.3.
+- After: M2-05, M2-09. Lane: eng. Caleb: —
+
+**M2-13 Court footage intake and annotation** (new)
+- Outcome: Caleb's court clips from the shot list (docs/STATUS.md, "Court footage") in the manifest with checksums; lighting value `indoor` added to `scripts/check-testdata.sh` and its self-test (D-031 j); the annotation tool picks arcs (points along an arc, and crossings of an arc with a line) and works with presets (`--sport bb-ncaa`); annotated frames for `REAL-ANN-BB` (tuning and held-out split fixed before tuning) and `REAL-GATEOFF-BB`, including occluder masks for players over painted areas and, separately, outlines of strong floor reflections (ACCEPTANCE §10.1).
+- Accept: `check-testdata.sh` passes with the clips present; annotation of a synthetic court frame reproduces ground truth within 0.5 px, arcs included; the split is recorded in the annotation directory before M2-03 tunes anything; the M2-02 snap thresholds retuned on real court paint (dark and coloured lines on wood) and the values recorded in STATUS.
+- Prove: `bash scripts/check-testdata.sh --self-test`; `bash scripts/check-testdata.sh --require-footage`; `cargo test -p notele-tools annotate::`; `cargo run -p notele-tools --release -- annotate --sport bb-ncaa testdata/real/<clip>.mov`.
+- Crates / SPEC: tools (annotate), scripts, testdata / §4.4, §9.2.
+- After: M2-08, M2-10. Lane: eng. **Caleb: the court footage (shot list); spot-checks the annotations.**
+
+**M2-14 Synthetic court suite `SYN-BB`** (new)
+- Outcome: one command produces the court sub-suites of ACCEPTANCE §10.1 (`SYN-BB-STATIC`, `SYN-BB-MOTION`, `SYN-BB-OCCL`, `SYN-BB-GATEOFF`, `SYN-BB-GLOSS`, `SYN-BB-AMBIG`) across the three presets and the NFHS length range, with test logos in the default logo regions, a manifest, checksums and a reduced CI set; `eval synline`, `eval matte` and `eval logo` accept the suite.
+- Accept: manifest lists every clip with seed and ground truth; rerun reproduces checksums (generating host scope, D-022 e); CI set runs in under 5 min on `ubuntu-latest`; T-SYNLINE (court) <= 0.1 px on the reduced set; the locked-camera clips include bumps and slow drifts with their ground truth for M3-07.
+- Prove: `cargo run -p notele-tools --release -- synth suite SYN-BB --out "$NOTELE_DATA/synth/SYN-BB"`; `cargo run -p notele-tools -- synth verify "$NOTELE_DATA/synth/SYN-BB/MANIFEST.json"`; `cargo run -p notele-tools --release -- eval synline "$NOTELE_DATA/synth/SYN-BB"`.
+- Crates / SPEC: tools (synth, eval) / ACCEPTANCE §10.1.
+- After: M2-11, M2-12. Lane: eng. Caleb: —
+
+**M2-15 Keyer on hardwood: floor plate key, presets per venue and light** (new, D-031 i, D-032 c; takes over M2-04's pending real-frame work)
+- Outcome: the reference-plate difference key of SPEC §10.4 in `notele-matte` and render: plate capture from unoccluded frames through the fixed pose (`notele-tools plate capture`), sensor-patch lighting correction, soft difference key, the combination with the colour keyer per preset; colour-keyer presets for hardwood (several paint colours, wood, jerseys that match paint) per venue, camera and lighting; the real-frame contact sheet on court clips (players over the logo regions, reflections, jerseys in floor colours) and **Caleb's visual sign-off** ("keeps players in front of the logo"), which M2-04 left pending; SPEC §18 notes re-read and the design-around recorded in this card's DECISIONS entry.
+- Accept: T-MATTE (court) on `SYN-BB-OCCL` and `SYN-BB-GLOSS` within ACCEPTANCE §10.3's thresholds, with reflection holes reported separately; real-frame T-MATTE on `REAL-ANN-BB` occluder masks reported per preset (thresholds fixed with this evidence); `MatteStats` alarm when an empty plate region's paintable fraction drops; no per-pixel state carried between frames (unit test); the plate never changes without an operator capture (unit test).
+- Prove: `cargo test -p notele-matte`; `cargo test -p notele-render -- --ignored keyer plate`; `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-BB/SYN-BB-OCCL"`; `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-BB/SYN-BB-GLOSS"`; `cargo run -p notele-tools --release -- contact-sheet matte --clips "$NOTELE_DATA/real" --venue "$NOTELE_DATA/venues/court1.toml" --out <file.ppm>`.
+- Crates / SPEC: matte, render (keyer, plate), tools / §10, §18.
+- After: M2-03, M2-05, M2-12, M2-14. Lane: eng. **Caleb: sign-off on the court contact sheet.**
+
+**M2-16 Football on real footage (deferred to next season)** (new, D-030 c)
+- Outcome: what M2 meant for football before the re-plan, on Caleb's football clips when he has them: football footage intake, annotation on turf, M2-03's calibration at a football venue (lenses carry over), the turf keyer contact sheet and Caleb's sign-off, T-ACC-REAL and T-MATTE on turf, the first-down line offline on real football frames; and, once M3-06 is merged, the tracked football results on real footage that `v0.3.0` no longer gates on (T-ACC-REAL tracker, T-WRONG and T-CONFCAL on `REAL-ANN` and `REAL-GATEOFF`, D-030 g).
+- Accept: T-ACC-REAL (hand, football) and T-MATTE (turf) as ACCEPTANCE §2 and §6 define them; contact sheet; sign-off; when M3-06 is merged, the M3 football real-footage results reported with `eval m3 --sport data/sports/ncaa.toml`. Gates neither `v0.2.0` nor `v0.3.0`.
+- Prove: `cargo run -p notele-tools --release -- eval m2 --sport data/sports/ncaa.toml --venue <football venue> --out reports/m2-football`.
+- Crates / SPEC: tools, data / as M2-03, M2-05, M2-15.
+- After: M2-07. Lane: eng. **Caleb: football footage (next season).**
 
 ### M3: Automatic tracking and confidence gating
 
-*Done when* the section 6 targets pass on synthetic and real clips (brief §7). Locking on with no operator input is the goal; an operator seed is the fallback. Tag `v0.3.0`.
+*Done when* the section 6 targets pass on synthetic and real clips (brief §7). Since D-030 (g) that means `SYN-P1`, `SYN-BB` and the `REAL-ANN-BB` held-out set: the real clips are court clips, and the tracked football results on real footage join M2-16 next season instead of gating this tag. Locking on with no operator input is the goal; an operator seed is the fallback. Tag `v0.3.0`.
 
 **M3-01 Marking detector**
-- Outcome: detection to SPEC §7.2: a classical line detector near predicted positions, and a learned keypoint/line heatmap model trained offline (Python, `tools/train/`, outside the runtime) on `SYN-P1`-style data plus Caleb's footage, exported to ONNX, run through `ort` in the analysis path; weights stay outside git with their hash and training-data manifest recorded.
-- Accept: detection precision and recall per marking class on `SYN-P1` and `REAL-ANN` reported; inference time on CPU EP and (target) GPU EP reported against the 7 ms budget; only allowed datasets used (licence gate below).
+- Outcome: detection to SPEC §7.2: a classical line detector near predicted positions, and a learned keypoint/line heatmap model trained offline (Python, `tools/train/`, outside the runtime) on `SYN-P1`-style and `SYN-BB`-style data plus Caleb's footage only (no third-party court dataset is usable, D-032 d), exported to ONNX, run through `ort` in the analysis path; weights stay outside git with their hash and training-data manifest recorded. Before merging, the card re-reads the SPEC §18 note on US 11,979,620 and records in DECISIONS how the learned detector stays outside that chain (D-032 b); until then its output does not feed the pose of a frame that airs an image-filled graphic.
+- Accept: detection precision and recall per marking class on `SYN-P1`, `SYN-BB` and `REAL-ANN-BB` reported (football `REAL-ANN` reported when it exists, M2-16; not required); inference time on CPU EP and (target) GPU EP reported against the 7 ms budget; only allowed datasets used (licence gate below); the D-032 b DECISIONS entry exists.
 - Prove: `cargo test -p notele-vision detect::`; `cargo run -p notele-tools --release -- eval detect --suite SYN-P1`; `python tools/train/train.py --config tools/train/m3-01.toml` (offline).
 - Crates / SPEC: vision, tools / §5.3, §7.2.
-- After: M1-05, M2-02. Lane: eng (ML). Caleb: footage (Q2).
+- After: M1-05, M2-02, M2-13, M2-14. Lane: eng (ML). Caleb: footage (Q2).
 
 **M3-02 Camera solve**
 - Outcome: robust per-frame solve of pan, tilt, `ln focal` (optionally `k1`) against the fixed field model with covariance and `SolveQuality` (SPEC §7.3); nodal-offset residual measured (SPEC §4.5).
@@ -174,17 +257,24 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - Crates / SPEC: core, vision / §7.5, §18 (re-read the US 8,599,317 note first).
 - After: M1-02, M3-02. Lane: eng. Caleb: —
 
-**M3-05 Confidence, verifier and gate**
-- Outcome: `e95_m` propagation with its safety factor fitted on the tuning set (SPEC §8.2), the verifier, the gate state machine (SPEC §8), in render.
-- Accept: T-FADE, T-CONFCAL (coverage and both tails, SPEC §8.4 margin), T-WRONG (synthetic, fault injection).
-- Prove: `cargo test -p notele-render gate::`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-P1 --inject all`.
+**M3-05 Confidence for tracked poses**
+- Outcome: `e95_m` propagation for measured and predicted poses with its safety factor fitted on the tuning set (SPEC §8.2), feeding the verifier and gate that M3-07 built; tracked-pose cut conditions (prediction horizon, identity) exercised end to end in render.
+- Accept: T-FADE (tracked-pose sequences), T-CONFCAL (coverage and both tails, SPEC §8.4 margin) on `SYN-P1` and `SYN-BB`, T-WRONG (synthetic, fault injection).
+- Prove: `cargo test -p notele-render gate::`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-P1 --inject all`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-BB --inject all`.
 - Crates / SPEC: render, core / §8.
-- After: M3-03, M3-04, M2-05. Lane: eng. Caleb: —
+- After: M3-03, M3-04, M3-07. Lane: eng. Caleb: —
 
 **M3-06 M3 evaluation and release**
-- Outcome: all brief §6 accuracy and gating targets reported on `SYN-P1` and the `REAL-ANN` held-out set: T-ACC-SYN, T-ACC-REAL, T-JIT, T-WRONG (full suite, >= 1 000 000 synthetic graphic-frames, with its statistical bound), T-CONFCAL, T-REACQ; availability per shot width (ACCEPTANCE §8); README; tag `v0.3.0`.
+- Outcome: all brief §6 accuracy and gating targets reported on `SYN-P1`, `SYN-BB` and the `REAL-ANN-BB` held-out set (D-030 g): T-ACC-SYN, T-ACC-REAL (tracker, court), T-JIT, T-WRONG (full suite, >= 1 000 000 synthetic graphic-frames, with its statistical bound), T-CONFCAL, T-REACQ; availability per shot width (ACCEPTANCE §8 and §10.2); README; tag `v0.3.0`. Football `REAL-ANN` and `REAL-GATEOFF` are not required: the tracked football results on real footage are M2-16's, next season.
 - Prove: `cargo run -p notele-tools --release -- eval m3 --out reports/m3`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-P1 --full` (on demand, not CI).
 - After: M3-05. Lane: eng + review. Caleb: approve tag; decide Q12 with the availability numbers.
+
+**M3-07 Fixed-pose gate, verifier and stillness check** (new, D-031 e, f; on the first-use path, needs no tracking)
+- Outcome: `PoseSource::Fixed` and `CutReason::CameraMoved` in `notele-core` (SPEC §7.6); in render: the polarity-free verifier (SPEC §8.3, every verifiable line in view for a fixed pose), the stillness check against the reference crops chosen at calibration, the gate state machine of SPEC §8.4 with `GateThresholds::for_limit` and the fixed-pose rows, and `e95_m` for a fixed pose from the calibration covariance with the 2D area rule (SPEC §8.2). This card builds the verifier and gate that M3-05 then feeds with tracked poses. Re-reads the SPEC §18 notes (US 8,599,317 for the stillness reference crops, US 11,979,620: no trained classifier in the gate).
+- Accept: T-FADE (fixed-pose sequences: stillness fade and cut, 15 frames without a verifier result, operator fade); T-STILL (ACCEPTANCE §10.4): bumps, drifts and shakes on `SYN-BB` locked clips cut or fade on the frames ACCEPTANCE gives, and a still camera with players crossing every patch never cuts; verifier sensitivity: injected pose shifts against score per shot width, reported, with every shot width where the verifier alone would miss the cut threshold named (SPEC §8.3); T-WRONG (court, fixed pose) on `SYN-BB` with injected calibration error, bumps and a moved zoom: 0 wrong-graphic frames; T-CONFCAL (fixed pose) on `REAL-ANN-BB` held-out locked shots and on `SYN-BB` with injected calibration error; stillness thresholds tuned on `SYN-BB` and Caleb's locked clips, with the values and evidence recorded in DECISIONS.
+- Prove: `cargo test -p notele-core tracking:: gate::`; `cargo test -p notele-render gate:: verifier:: stillness::`; `cargo run -p notele-tools --release -- eval wrong --suite SYN-BB --pose fixed --inject all`; `cargo run -p notele-tools --release -- eval still --suite SYN-BB`; `cargo run -p notele-tools --release -- eval confcal --pose fixed --venue "$NOTELE_DATA/venues/court1.toml"`.
+- Crates / SPEC: core (tracking, gate), render (gate, verifier, stillness), tools (eval) / §7.6, §8, §18.
+- After: M2-03, M2-14, M2-15. Lane: eng. Caleb: —
 
 ### M4: Real-time engine and live I/O
 
@@ -205,28 +295,28 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - After: M4-01, M2-06. Lane: eng. Caleb: —
 
 **M4-03 Analysis process**
-- Outcome: `notele-analysis` wraps M3 detection, solve, identity and filter around the frame ring; newest-frame policy; warm start.
-- Accept: in `Offline` mode results identical to M3-06's evaluation; in `RealTime` mode analysis rate reported.
-- Prove: `cargo test -p notele-vision --features process`; `cargo run -p notele-tools --release -- eval m3 --via-processes`.
-- After: M4-02, M3-04. Lane: eng. Caleb: —
+- Outcome: `notele-analysis` wraps M3 detection, solve, identity and filter around the frame ring; newest-frame policy; warm start. Also (moved here from M4-04 by D-031 g): the render's predicted-pose path (SPEC §5.4, §7.5) wired to analysis output, and the supervisor's analysis policy and hot-standby decision (SPEC §3.3).
+- Accept: in `Offline` mode results identical to the in-process evaluation at the merged head (M3-05's `eval wrong` on `SYN-P1` and `SYN-BB`, and `eval m3`); in `RealTime` mode analysis rate reported; T-LAYER with analysis loaded; T-CRASH analysis cases; hot-standby decision recorded in DECISIONS.
+- Prove: `cargo test -p notele-vision --features process`; `cargo run -p notele-tools --release -- eval m3 --via-processes`; `bash scripts/crash-test.sh --rounds 20 --systemd --only analysis`.
+- After: M4-02, M3-04, M3-05, M4-05. Lane: eng. Caleb: —
 
 **M4-04 Render process**
-- Outcome: `notele-render` applies scene snapshots, predicts the pose, draws, gates and publishes layers by the deadlines of SPEC §5.3.
-- Accept: T-LAYER; per-stage timing records (SPEC §17.1).
-- Prove: `cargo test -p notele-render --features process`; `cargo run -p notele-tools --release -- bench layer --inject-delays`.
-- After: M4-02, M2-05, M3-05. Lane: eng. Caleb: —
+- Outcome: `notele-render` applies scene snapshots (with images, SPEC §9.4), draws, gates and publishes layers by the deadlines of SPEC §5.3. Ships the **fixed-pose path** (SPEC §7.6, D-031 e): the pose comes from the venue file, not from analysis. The predicted-pose path is M4-03's.
+- Accept: T-LAYER (with analysis absent, labelled so; the loaded run is M4-03's); per-stage timing records (SPEC §17.1); image load never blocks a frame (a scripted slow load leaves the graphic undrawn and the layer on time).
+- Prove: `cargo test -p notele-render --features process`; `cargo run -p notele-tools --release -- bench layer --inject-delays --pose fixed`.
+- After: M4-02, M2-12, M3-07. Lane: eng. Caleb: —
 
 **M4-05 Supervisor and crash behaviour**
-- Outcome: `notele-supervisor` with the SPEC §3.3 policies; the systemd units of SPEC §3.3 (`notele-video@.service` per channel, `notele-supervisor.service`, `notele.target`) and their lint; discovery of running video cores through their status blocks (never as children); hot-standby analysis only if measured restart > 1.0 s; the video-core watchdog decision.
-- Accept: T-CRASH on file I/O (target class) including the systemd cases (`systemctl restart` of the supervisor leaves output ticking) and the unit-file lint in CI; restart times reported; hot-standby and watchdog decisions recorded in DECISIONS.
+- Outcome: `notele-supervisor` with the SPEC §3.3 policies; the systemd units of SPEC §3.3 (`notele-video@.service` per channel, `notele-supervisor.service`, `notele.target`) and their lint; discovery of running video cores through their status blocks (never as children); the video-core watchdog decision. It supervises render and control first; analysis joins in M4-03 (with the hot-standby decision, D-031 g).
+- Accept: T-CRASH on file I/O (target class) for render, control and supervisor, including the systemd cases (`systemctl restart` of the supervisor leaves output ticking) and the unit-file lint in CI; restart times reported; watchdog decision recorded in DECISIONS.
 - Prove: `bash scripts/check-units.sh`; `bash scripts/crash-test.sh --rounds 20 --systemd`.
-- After: M4-03, M4-04. Lane: eng. Caleb: —
+- After: M4-04. Lane: eng. Caleb: —
 
 **M4-06 Target timing on the Linux + NVIDIA machine**
 - Outcome: the first target-class numbers: T-RTFILE, T-LAYER, T-CRASH and T-WRONG real-time variant on the bench or dev machine; per-stage budget table of SPEC §5.3 filled with measured values; CUDA/TensorRT EP measured; the shared-GPU measurement of SPEC §5.5: render stage p99 and max (`RenderLayer`, and `RenderUpload` to `LayerPublish`) with analysis idle vs loaded at full rate vs detection forced to overrun into the render window; budgets changed only through a SPEC PR with this evidence. Before the T-RTFILE pass run, the file-output encoder options are measured on the machine (D-018: the spike on the dev machine was limited by the ProRes encode, not the GPU): in-process encode (GStreamer element) against a child process, encoder thread count, and a lossless or raw test output for the real-time check; the report names the output codec of every run. The host's power profile and AC state are recorded with every timing run.
 - Accept: the listed tests pass on target class; with analysis loaded the render chain meets its SPEC §5.3 deadlines at p99; if not, the SPEC §5.5 mitigations are evaluated in order and the chosen one is recorded in DECISIONS; any budget miss becomes a recorded decision and a follow-up card, never a silent change.
 - Prove: `bash scripts/bench/target.sh` (one command, writes `reports/target/<run>`).
-- After: M4-05. Lane: eng (runs on the machine through the agreed access, or Caleb runs the one command). **Caleb: Linux + NVIDIA machine access (Q1); the CUDA 13 runtime libraries and TensorRT installed by hand on it (tier 3, D-018).**
+- After: M4-03. Lane: eng (runs on the machine through the agreed access, or Caleb runs the one command). **Caleb: Linux + NVIDIA machine access (Q1); the CUDA 13 runtime libraries and TensorRT installed by hand on it (tier 3, D-018).**
 
 **M4-07 NDI backend: the initial build's live input, and NDI output**
 - Outcome: `ndi:` `VideoInput` and `VideoOutput` in `notele-io` behind the `ndi` Cargo feature, with the NDI runtime loaded at run time (D-009); without the runtime the video core runs and reports "NDI unavailable". Per SPEC §12.3 (D-019): the input is **any NDI sender on the network, chosen at run time**: discovery lists the senders the runtime finds, and a source can be given by name or address by hand for networks where discovery does not cross subnets; selection by command-line flag now (`notele-video --ndi-source <name or address>`, `--ndi-list`) and through the control API and the operator UI later (M5-01; docs/design/UI.md §5.2); re-selection on a running video core through its control socket (SPEC §13.4), without a restart. The input takes whatever the sender offers and reports it: 1080p59.94 is the expected format and the only one accepted for on-air output; anything else goes the wrong-format path (SPEC §6.1, §15 V3: alarm, black output at the same timing, graphics cut, no crash) and recovers when the format returns or another source is selected. 8-bit sources feed the 10-bit internal path unchanged: codes are widened to 10 bits at the input (D-017). NDI audio is carried per frame; NDI has no SMPTE ancillary data, which is reported, not faked.
@@ -256,6 +346,13 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - Prove: `bash scripts/hil/soak.sh --hours 4` (Caleb runs it).
 - After: M4-08, M4-09. Lane: eng + review. **Caleb: a 4-hour run on the hardware.**
 
+**M4-12 Locked-camera live run over NDI: the first live floor logo** (new, D-031 e, g; the first-use path's live card)
+- Outcome: the engine live from one locked camera's NDI source on the Linux + NVIDIA machine: video core, render (fixed pose), control (M5-10) and supervisor under systemd, output over NDI to the switcher's NDI input (or an NDI-to-SDI converter); the static floor logo taken and cleared from Companion buttons; the stillness check and verifier live; `scripts/hil/fixed-live.sh` (one command: preflight, run, report). Measures on that machine what the first use needs from M4-06: render stage p95, p99 and max with the logo up, layer misses, and the image-load path. **Not** a tracking run: the camera must not pan, tilt or zoom while the logo is up.
+- Accept: T-LAT (NDI, timestamp); T-CRASH with NDI input for render, control and supervisor; T-INPUT (NDI variant); T-LAYER on that machine (logo up, no analysis, labelled so); a 1-hour NDI run with 0 frames missed by the engine (slips against the sender's clock counted and reported, SPEC §5.1); live fault injection: bump the camera, move the zoom and cover the stillness patches with people, each giving a cut or fade on the frames ACCEPTANCE §10.4 gives and **0 wrong-graphic frames** in the recorded output (T-WRONG, court, live, checked offline against a re-annotated sample); a contact sheet from the run; every result labelled "input: NDI, 8-bit source".
+- Prove: `bash scripts/hil/fixed-live.sh --venue <venue.toml> --graphics <show graphics.toml> --minutes 60` (Caleb runs it, or the engineering lane through agreed access; report returned).
+- Crates / SPEC: engine, render, api, scripts / §3.3, §5, §7.6, §8.4, §12.3.
+- After: M2-07, M4-05, M4-07, M5-10. Lane: eng. **Caleb: the court with the locked camera on an NDI path, the Linux + NVIDIA machine (Q1), the logo image he is cleared to use, and the run.**
+
 ### M5: Operator app
 
 *Done when* Caleb runs a recorded half from the UI and a Stream Deck without editing a config file (brief §7). Tag `v0.5.0`.
@@ -270,7 +367,14 @@ Parallelism: M1-02 and M1-03 run in parallel after M1-01; M2 offline work (M2-04
 - Outcome: `notele-control` with the SPEC §14 surface, OpenAPI document, event socket, persistence, emergency clean through the video-core socket; the additions docs/design/UI.md §9 asks for (staged game state with TAKE/OUT, shared entry buffer, undo, per-graphic toggle, rule overrides, UI hints, alarm acknowledge, keyer trial, setup resources, key-feedback events), each accepted or answered with a recorded reason; NDI source listing and selection for the video core (SPEC §12.3).
 - Accept: API contract tests from the OpenAPI document; emergency clean takes graphics off within one frame even with render stopped.
 - Prove: `cargo test -p notele-api`; `bash scripts/api-smoke.sh`.
-- After: M4-02, M5-00. Lane: eng. Caleb: —
+- After: M4-02, M5-00, M5-10. Lane: eng. Caleb: —
+
+**M5-10 Control core for the first use** (new, D-031 g; the first-use subset of M5-01, which then extends it)
+- Outcome: `notele-control` with the part of SPEC §14 the first use needs: load a show (sport file and preset, venue file, graphics file with its images), publish scene snapshots, take and out per graphic with fades, emergency clean through the video-core socket, NDI source listing and selection, status and alarms (gate state and cut reason per graphic, stillness, image load, input); the OpenAPI document for that subset; a documented Companion button set over Companion's generic HTTP actions (TAKE, OUT, CLEAN, with the gate state as feedback by polling), no Companion module. The full API, persistence and the operator app's needs stay in M5-01.
+- Accept: API contract tests from the OpenAPI document; emergency clean takes graphics off within one frame even with render stopped; a show with a missing image or a graphics file for another sport is refused with a located error; the button set drives a recorded clip end to end in a scripted test.
+- Prove: `cargo test -p notele-api`; `bash scripts/api-smoke.sh --subset first-use`.
+- Crates / SPEC: api, tools / §9.4, §9.5, §14, §12.3.
+- After: M4-02, M2-12. Lane: eng. Caleb: a Companion host and Stream Deck to try the buttons.
 
 **M5-02 Football rule graphics as data**
 - Outcome: game state, actions and rule graphics for football in the sport file: first-down line, line of scrimmage, goal-to-go (no first-down line), fourth-down colour, red-zone tint, nudge; snapshot publication. The state holds the line to gain as a variable and derives the distance (docs/design/UI.md §4.2 data-model note), so NEXT DOWN keeps the line to gain while the ball moves.
@@ -299,22 +403,35 @@ Tag `v1.0.0` when done.
 - **M6-01 Versioned settings with atomic writes and migration** (T-SETTINGS). After: M5-07.
 - **M6-02 Diagnostics bundle** (T-DIAG). After: M6-01.
 - **M6-03 Installer**: packages, systemd units, real-time limits (`rtkit` or `CAP_SYS_NICE`), model and GPU-kernel caches prepared at install, version-consistency check (SPEC §15 S2). Prove: install on a clean machine from the README, then `bash scripts/hil/latency.sh --minutes 2`. After: M6-02. Caleb: a clean install target.
-- **M6-04 Game-day runbook** including the bypass (docs/RUNBOOK.md), rehearsed once with T-VCORE values. After: M6-03, M4-09. Caleb: rehearses it.
+- **M6-04 Game-day runbook** including the bypass (docs/RUNBOOK.md), rehearsed once with T-VCORE values; extends M6-06's first-use runbook to the full system. After: M6-03, M4-09, M6-06. Caleb: rehearses it.
 - **M6-05 v1.0.0 release**: full ACCEPTANCE index rerun on target and HIL, contact sheets, tag. After: M6-04. Lane: eng + review. Caleb: approve release.
+- **M6-06 First-use runbook (locked camera, floor logo)** (new, D-031 g): docs/RUNBOOK.md sections for the first use: install by hand on the one machine, calibrating the locked camera and choosing its stillness patches (M2-03 tools), capturing the floor plate and keyer preset per light (M2-15), loading the show, pre-show checks (input, `L`, calibration valid, verifier and stillness green on the empty court, a test take), the bypass (the switcher's clean camera input), what the operator must not do (touch the camera, lens or zoom with the logo up), what a cut means (the camera moved: re-calibrate before the logo returns), and returning from bypass; rehearsed once with Caleb on the court. Prove: the rehearsal log and Caleb's sign-off. After: M4-12. Caleb: rehearses it.
 
 Lanes for M6: eng, except deployment onto the production machine, which is handed to whoever operates that machine (to be named at the gate, Q1).
 
-## First-use finish line
+## First-use path: a static floor logo live on one locked camera (D-030 e)
 
-The first live use needs less than all of Phase 1. Minimum, in this order:
+No hard date: Caleb wants it "soon". This is the shortest card set from here to a live static floor logo, under the players, on one locked camera over NDI, with rule 1 intact. Cards marked `*` in the graph; in working order:
 
-1. M1 to M3 complete: tracking, identity and the gate proven on synthetic and on Caleb's real footage (T-WRONG = 0, T-CONFCAL, T-REACQ).
-2. M4-01 to M4-09 and M4-11: the real-time engine live from an NDI source first (M4-08, the initial build), then on the production machine through SDI on the DeckLink Duo 2, composited (D-017), with T-LAT, T-CRASH and T-SOAK passed on that machine.
-3. From M5: M5-01 (API with emergency clean), M5-02 limited to the **first-down line and line of scrimmage**, and M5-08 (Stream Deck control through Companion). The full operator app (M5-03 to M5-07) can follow; setup can be done with the M2-03 tools and an agent's help for the first venue.
-4. From M6: M6-04, the game-day runbook with a rehearsed bypass. On air, the engine output goes to a switcher input whose fallback is the clean camera (composited mode; fill and key needs a card that keys at 10-bit, which the Duo 2 does not, D-017).
-5. Cameras: only the cameras Caleb names for the first use (Q6), each calibrated (M2-03) and soaked.
+1. **Court data and the logo, offline:** M2-08 (arcs), M2-09 (parameters, presets, per-sport limit), M2-10 (court presets), M2-05 (compositor), M2-12 (image floor graphic).
+2. **Evidence on synthetic and on Caleb's court:** M2-11 and M2-14 (court generator and `SYN-BB`), M2-13 (his clips and annotation), M2-03 (calibration and fixed poses), M2-15 (hardwood keyer, his sign-off), M2-07 (offline logo on his clips, `v0.2.0`).
+3. **Rule 1 without tracking:** M3-07 (fixed-pose gate, polarity-free verifier, stillness check). A camera that moves loses the logo; it never carries it somewhere wrong.
+4. **Live:** M4-01, M4-02 (IPC, video core), M4-04 (render, fixed-pose path), M4-05 (supervisor), M4-07 (NDI backend), M5-10 (control core and Companion buttons), M4-12 (the live run on the Linux + NVIDIA machine, 1 hour, with live fault injection).
+5. **Runbook:** M6-06, rehearsed once on the court with Caleb.
 
-Not needed for the first use: the SDK shim unless required (M4-10), goal-to-go, fourth-down colour, red-zone tint and nudge (useful, low risk to add next), the M6 installer (a manual install is acceptable once, with the runbook). NDI is no longer on this list: it is the initial build's live input (D-017, D-019).
+**Cut from the first use, plainly:**
+
+- **No tracking.** The camera is locked off: no pan, tilt or zoom while the logo is up. Touching the camera cuts the logo until it is re-calibrated. Operated cameras wait for M3 (M3-01 to M3-06) and M4-03.
+- **One camera.** Multi-camera and switching between calibrated cameras are later. Graphics are whatever the show's graphics file places in that camera's view (for an NCAA court, at most the two commercial logo regions plus the ad strips).
+- **NDI only.** No SDI, no DeckLink Duo 2 (M4-09, M4-10), no SDI soak (M4-11); M4-12's 1-hour NDI run stands in for it and is labelled so. No connector-to-connector latency figure: NDI latency is host timestamps only. The switcher takes the engine's NDI output (or a converter's SDI), with the clean camera as the bypass.
+- **No target benchmark** (M4-06) and no analysis process (M4-03); M4-12 measures the render on the one machine it runs on.
+- **No operator app.** Control is Companion buttons over HTTP and the API (M5-10); setup uses the M2-03 and M2-15 tools with an agent's help. M5-01 to M5-09 follow.
+- **No installer, settings migration or diagnostics bundle** (M6-01 to M6-03): a manual install on one machine with the runbook.
+- **No football graphics live**, no shot-clock floor graphic (needs a data feed, D-030 d), no other Phase 2 graphics.
+- **No fill and key**: composited output only (D-017).
+- **Court wrong-graphic limit**: the gate runs at the proposed 3 in unless Caleb decides otherwise (Q13).
+
+The football first use keeps its own path, after tracking: M1 to M3 complete (T-WRONG = 0, T-CONFCAL, T-REACQ on football footage, including M2-16); M4-01 to M4-09 and M4-11 (NDI first, then SDI on the Duo 2, composited, D-017, with T-LAT, T-CRASH and T-SOAK on the production machine); M5-01, M5-02 limited to the **first-down line and line of scrimmage**, and M5-08 (Stream Deck through Companion); M6-04 with a rehearsed bypass; only the cameras Caleb names (Q6), each calibrated and soaked. Not needed for it: the SDK shim unless required (M4-10), goal-to-go, fourth-down colour, red-zone tint and nudge, and the M6 installer.
 
 ## Dependency and licence gate (brief §2.8, D-005)
 
@@ -325,14 +442,15 @@ Applies to every crate, library, model, dataset and asset, recorded in `THIRD_PA
 - Pin exact versions for anything pre-1.0 or release-candidate (`ort` =2.0.0-rc.15, `wgpu` =30.0.2, `gstreamer` =0.25.4; D-007, D-008). Read the pinned version's docs or source; never write against an API from memory (brief §5).
 - ONNX Runtime binaries: vendored with their hash or built from a pinned mirror before anything ships (D-008).
 - Models: our own weights only, trained on allowed data. Training-data manifest and weight hash recorded; weights stored outside git (brief rule 9).
-- **Do not use, port or read** (docs/RESEARCH.md §2, §6; SPEC §18): Slint (licence conflict); BroadTrack code (non-commercial; cite the paper only, do not read the code); PnLCalib, No Bells Just Whistles, sn-gamestate (GPL: papers only); Ultralytics YOLO and FULBO (AGPL); Robust Video Matting, `ndi-sdk-sys`, AJA `ntv2-gst` (GPL); sportsfield_release (non-commercial); unlicensed repositories and datasets; NFL Kaggle data (competition terms); any weights trained on non-commercial or NDA datasets (SoccerNet-trained weights included).
+- **Do not use, port or read** (docs/RESEARCH.md §2, §6; SPEC §18): Slint (licence conflict); BroadTrack code (non-commercial; cite the paper only, do not read the code); PnLCalib, No Bells Just Whistles, sn-gamestate (GPL: papers only); Ultralytics YOLO and FULBO (AGPL); Robust Video Matting, `ndi-sdk-sys`, AJA `ntv2-gst` (GPL); sportsfield_release (non-commercial); unlicensed repositories and datasets; NFL Kaggle data (competition terms); any weights trained on non-commercial or NDA datasets (SoccerNet-trained weights included). Basketball (D-032 d, docs/RESEARCH.md §7.5): the DeepSport and DeepSportradar datasets and the DeepSportradar calibration code, the calib3d and deepsport libraries, KaliCalib (paper only), SportsMOT; community-labelled court sets only after a per-set licence check recorded in `THIRD_PARTY.md`. Court models train on `SYN-BB` and Caleb's own footage only.
 - Datasets with non-commercial or no-derivatives licences (for example SportsMOT, DeepSportRadar, Cityscapes) may not be used to train shipped weights. Research use for comparison only, if at all, with a recorded decision.
 - Rule books: cite edition and rule number, restate dimensions in our own words, never copy text or diagrams (docs/RESEARCH.md §5).
 - Clean room: no code, assets, UI or names copied from Ross, Sportvision or other vendors (brief §2.8). Patent engineering notes in SPEC §18 are re-read by the cards named there.
+- Images: only images generated by `notele-tools testimage` are used in tests; a real logo or ad is a show asset, kept outside git with the venue file, and Caleb confirms he is cleared to air it (Q15). No team, league, venue or sponsor mark is ever committed.
 
 ## Phase 2: field-tied toolkit and telestrator
 
-Headings only; specified after Phase 1 (brief §7).
+Headings only; specified after Phase 1 (brief §7). One item is pulled forward by D-030: an image-filled field area (the floor logo, M2-12). The rest of "logos ... and virtual ads on the field" (animated or video fills, ads that track sponsors' schedules, perspective-correct ads on non-floor surfaces) stays here.
 
 ## Phase 3: player-aware effects
 
@@ -381,3 +499,20 @@ SPEC §5.2 fixes `L = 4` frames (about 67 ms) by default, inside the brief's lim
 
 **Q12. Availability in very wide shots.**
 The brief's pixel accuracy targets do not by themselves keep the line within 6 in on very wide shots (docs/ACCEPTANCE.md §8): at the real-footage target of 2.5 px RMS, the gate will fade the line on the widest shots rather than risk a wrong one. The conservative `e95_m` that T-CONFCAL now requires (SPEC §8.2, about 1.5 times the propagated value) widens that loss. Recommendation: accept that (rule 1 wins), and decide at M3-06 with measured availability per shot width, using the shot widths actually in Caleb's footage, whether to invest in more accuracy for wide shots.
+
+Q13 to Q17 come from the basketball re-plan (D-030, D-031, D-032; 2026-12-01).
+
+**Q13. The court's wrong-graphic limit.**
+Football's is 6 in (brief §6). For a floor logo the proposal is **3 in** (0.0762 m), with the gate at 1 in show, 1.5 in fade, 2 in cut (SPEC §8.4 ratios). Reasoning, docs/ACCEPTANCE.md §10.2: a court is a quarter the length of a football field, so the camera is closer and the same field error is about twice the pixels; 3 in on the court in a full-court wide shot is about the same on-screen size as football's 6 in in an 80 yd wide shot; logos sit next to 2 in painted lines, so a 6 in error would read as a logo sitting over or off a line it should frame. Cost: less availability in the widest shots. Recommendation: approve 3 in for the first use; revisit with M2-07 and M4-12 numbers.
+
+**Q14. The first-use court, camera and path.**
+Which court (and which rule set it is painted to: NCAA, NFHS or NBA lines, and its length if it is a short high-school court); which camera and lens stays locked for the first use (and whether its zoom can be taped or locked); where the NDI comes from (camera with native NDI, or an SDI-to-NDI converter) and where the engine's output goes (an NDI input on the switcher or an NDI-to-SDI converter); which machine runs it (the Framework 16 or the bench box, Q1). Recommendation: the high-side wide camera, locked on a full-court or half-court wide, through the same NDI path Caleb records with tonight.
+
+**Q15. The logo itself.**
+The first logo is a show asset: a PNG with alpha, outside git, that Caleb is cleared to air (venue, team or sponsor permission is his to secure, not the project's). Recommendation: start with a plain house graphic Caleb owns, placed in one of the NCAA commercial-logo regions (docs/RESEARCH.md §7.3) whatever the court's rule set, so a real painted logo is never covered; confirm placement with whoever books the floor.
+
+**Q16. Approve the re-plan and open the M2 cards.**
+D-002 keeps later phases off the board until Caleb approves. Recommendation: approve D-030 to D-032 and this M2 re-plan, and open M2-05 and M2-08 now (they need nothing else), then the rest of the first-use path as each card's `After:` clears. M3 to M6 cards stay on paper except the first-use cards (M3-07, M4-01, M4-02, M4-04, M4-05, M4-07, M5-10, M4-12, M6-06), which open when their parents merge.
+
+**Q17. Counsel on US 11,979,620 before the floor logo airs.**
+The research rates this patent high for floor ads and recommends a counsel look before the floor-ad work (docs/RESEARCH.md §7.4). The design-around (D-032: geometric camera solve, no trained shot classifier gating the ad) is an engineering note, not a legal opinion. Recommendation: the engineering work goes ahead (it is offline and does not air anything); before M4-12's live run airs a logo outside a test, Caleb decides whether counsel looks at it.
