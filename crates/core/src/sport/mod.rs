@@ -24,6 +24,13 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
+// The court file's tests (card M2-10) run under `sport::basketball::`, the
+// docs/PLAN.md Prove filter; the file lives under `tests/`, which
+// `lint-sport` skips, and may name the sport.
+#[cfg(test)]
+#[path = "tests/basketball.rs"]
+mod basketball;
+
 use std::collections::BTreeSet;
 use std::fmt;
 

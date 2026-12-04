@@ -162,6 +162,12 @@ fn parse_surface(v: &str) -> Result<SurfaceChoice, String> {
 
 /// Resolves `--preset`: a name under `data/sports/` of the workspace, or a
 /// path to a `.toml` file. Returns `(display name, path)`.
+///
+/// The court names `bb-ncaa`, `bb-nfhs` and `bb-nba` (docs/SPEC.md §9.2:
+/// `data/sports/basketball.toml` with `--preset ncaa`, `nfhs` or `nba`) are
+/// not resolved here yet; card M2-11 wires presets and `--param` into
+/// `synth` and `annotate`. Until then a name that is a file with presets
+/// fails to load with the loader's "load it with one of" error.
 pub fn resolve_preset(preset: &str) -> Result<(String, PathBuf), String> {
     let p = Path::new(preset);
     if preset.ends_with(".toml") || p.is_file() {
