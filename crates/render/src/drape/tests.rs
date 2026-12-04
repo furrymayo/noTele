@@ -4,6 +4,7 @@ use notele_core::camera::{CameraMount, CameraPose, MountAttitude, Ptz, RadialDis
 use notele_core::conformance::{SplitMix64, random_camera};
 use notele_core::field::{CrownProfile, FieldExtent, FieldModel, SurfaceModel, SurveyGrid};
 use notele_core::geometry::{ImageSize, NormalisedPoint};
+use std::f64::consts::FRAC_PI_2;
 
 /// A level camera at `centre` looking at `target`.
 pub(crate) fn aim(centre: FieldPoint, target: FieldPoint, focal_px: f64, k1: f64) -> CameraModel {
@@ -199,7 +200,9 @@ fn stripe_in_view_is_all_outline_and_within_tolerance() {
     let d = drape(&cam, &SurfaceModel::Flat, &r, &xy).unwrap();
     assert!(!d.is_empty());
     assert!(d.kinds.iter().all(|k| *k == EdgeKind::Outline));
-    assert_eq!(d.stats, DrapeStats::default());
+    assert!(d.curves.iter().all(|c| *c == EdgeCurve::Line));
+    assert_eq!((d.stats.depth_capped, d.stats.unprojectable), (0, 0));
+    assert!(d.stats.chord_max_px > 0.0 && d.stats.chord_max_px <= TESSELLATION_TOLERANCE_PX);
     let (worst, skipped) = chord_error(&cam, &SurfaceModel::Flat, &d, 15);
     assert_eq!(skipped, 0);
     assert!(worst <= TESSELLATION_LIMIT_PX, "chord error {worst}");
@@ -336,13 +339,370 @@ fn tessellation_meets_spec_bound_over_random_poses_and_surfaces() {
                 continue;
             }
             outlines += 1;
-            assert_eq!(d.stats, DrapeStats::default(), "pose {i}");
+            assert_eq!(
+                (d.stats.depth_capped, d.stats.unprojectable),
+                (0, 0),
+                "pose {i}"
+            );
+            assert!(
+                d.stats.chord_max_px <= TESSELLATION_TOLERANCE_PX,
+                "pose {i}"
+            );
             let (e, _) = chord_error(&cam, surface.as_ref(), &d, 7);
             worst = worst.max(e);
         }
     }
     assert!(outlines > 300, "{outlines} outlines");
     assert!(worst <= TESSELLATION_LIMIT_PX, "chord error {worst} px");
+}
+
+// ---- arcs (card M2-08) -------------------------------------------------------
+
+fn arc(centre: (f64, f64), radius_m: f64, start_rad: f64, sweep_rad: f64, width_m: f64) -> Shape {
+    Shape::Arc {
+        centre: SurfacePoint::new(centre.0, centre.1),
+        radius_m,
+        start_rad,
+        sweep_rad,
+        width_m,
+    }
+}
+
+/// The pre-subdivision count of one arc edge (shape_outline's rule).
+fn expected_pieces(sweep: f64, r: f64) -> usize {
+    let step = (PI / 16.0).min((8.0 * ARC_PRESUBDIVIDE_SAGITTA_M / r).sqrt());
+    (sweep * r / PRESUBDIVIDE_M)
+        .ceil()
+        .max((sweep / step).ceil())
+        .max(1.0) as usize
+}
+
+fn signed_area(xy: &[SurfacePoint]) -> f64 {
+    let n = xy.len();
+    0.5 * (0..n)
+        .map(|i| {
+            let (a, b) = (xy[i], xy[(i + 1) % n]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum::<f64>()
+}
+
+/// Every vertex that ends an arc edge lies on that edge's circle.
+fn assert_arc_vertices_on_circles(xy: &[SurfacePoint], curves: &[EdgeCurve], tol: f64) {
+    let n = xy.len();
+    for i in 0..n {
+        if let EdgeCurve::Arc { centre, radius_m } = curves[i] {
+            for p in [xy[i], xy[(i + 1) % n]] {
+                let r = p.distance(centre);
+                assert!(
+                    (r - radius_m).abs() <= tol,
+                    "vertex {p:?}: r {r} vs {radius_m}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_arc_outline_is_an_annular_sector() {
+    let (r, w, start, sweep) = (6.0, 0.4, 0.3, 2.0);
+    let o = shape_outline(&field(0.0, 0.0), &arc((1.0, -2.0), r, start, sweep, w)).unwrap();
+    let (r_out, r_in) = (r + w / 2.0, r - w / 2.0);
+    let (n_out, n_in) = (expected_pieces(sweep, r_out), expected_pieces(sweep, r_in));
+    assert_eq!(o.xy.len(), n_out + n_in + 2);
+    assert_eq!(o.curves.len(), o.xy.len());
+    assert_eq!(o.kinds.len(), o.xy.len());
+    assert!(o.kinds.iter().all(|k| *k == EdgeKind::Outline));
+    let c = SurfacePoint::new(1.0, -2.0);
+    let is_arc = |e: &EdgeCurve, want: f64| matches!(e, EdgeCurve::Arc { centre, radius_m } if *centre == c && *radius_m == want);
+    assert!(o.curves[..n_out].iter().all(|e| is_arc(e, r_out)));
+    assert_eq!(o.curves[n_out], EdgeCurve::Line);
+    assert!(
+        o.curves[n_out + 1..n_out + 1 + n_in]
+            .iter()
+            .all(|e| is_arc(e, r_in))
+    );
+    assert_eq!(o.curves[n_out + 1 + n_in], EdgeCurve::Line);
+    assert_arc_vertices_on_circles(&o.xy, &o.curves, 1e-9);
+    // Counter-clockwise, with the area of the sector.
+    let area = signed_area(&o.xy);
+    let want = 0.5 * sweep * (r_out * r_out - r_in * r_in);
+    assert!(
+        area > 0.0 && (area - want).abs() < 1e-3 * want,
+        "{area} vs {want}"
+    );
+    // Ends: outer at start, outer at end, then inner at end, inner at start.
+    let at =
+        |rad: f64, theta: f64| SurfacePoint::new(c.x + rad * theta.cos(), c.y + rad * theta.sin());
+    let close = |p: SurfacePoint, q: SurfacePoint| p.distance(q) < 1e-12;
+    assert!(close(o.xy[0], at(r_out, start)));
+    assert!(close(o.xy[n_out], at(r_out, start + sweep)));
+    assert!(close(o.xy[n_out + 1], at(r_in, start + sweep)));
+    assert!(close(o.xy[n_out + 1 + n_in], at(r_in, start)));
+    // The polygon view refuses it.
+    assert_eq!(
+        outline(&field(0.0, 0.0), &arc((1.0, -2.0), r, start, sweep, w)),
+        Err(ShapeError::Curved)
+    );
+}
+
+#[test]
+fn full_ring_outline_is_a_keyhole_with_two_seams() {
+    let (r, w, start) = (3.0, 0.1, 0.0);
+    let o = shape_outline(&field(0.0, 0.0), &arc((0.0, 0.0), r, start, TAU, w)).unwrap();
+    let (r_out, r_in) = (r + w / 2.0, r - w / 2.0);
+    let (n_out, n_in) = (expected_pieces(TAU, r_out), expected_pieces(TAU, r_in));
+    assert_eq!(o.xy.len(), n_out + n_in + 2);
+    let seams: Vec<usize> = (0..o.kinds.len())
+        .filter(|i| o.kinds[*i] == EdgeKind::Seam)
+        .collect();
+    assert_eq!(seams, vec![n_out, n_out + 1 + n_in]);
+    assert!(o.kinds.iter().filter(|k| **k == EdgeKind::Outline).count() == n_out + n_in);
+    // The outer loop closes on itself and the two seams coincide.
+    assert!(o.xy[0].distance(o.xy[n_out]) < 1e-12);
+    assert!(o.xy[n_out + 1].distance(o.xy[n_out + 1 + n_in]) < 1e-12);
+    assert_arc_vertices_on_circles(&o.xy, &o.curves, 1e-9);
+    let area = signed_area(&o.xy);
+    let want = PI * (r_out * r_out - r_in * r_in);
+    assert!(
+        area > 0.0 && (area - want).abs() < 1e-3 * want,
+        "{area} vs {want}"
+    );
+    // A negative full sweep is the same ring.
+    let neg = shape_outline(&field(0.0, 0.0), &arc((0.0, 0.0), r, start, -TAU, w)).unwrap();
+    assert_eq!(neg.xy.len(), o.xy.len());
+    assert_eq!(neg.kinds, o.kinds);
+}
+
+#[test]
+fn negative_sweep_gives_the_same_outline() {
+    let a = shape_outline(&field(2.0, 1.0), &arc((0.5, 0.0), 4.0, 1.0, -2.0, 0.3)).unwrap();
+    let b = shape_outline(&field(2.0, 1.0), &arc((0.5, 0.0), 4.0, -1.0, 2.0, 0.3)).unwrap();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn arc_through_a_rotated_anchor_lands_where_the_maths_says() {
+    let anchor = Anchor::Field {
+        origin: SurfacePoint::new(5.0, 1.0),
+        heading_rad: std::f64::consts::FRAC_PI_2,
+    };
+    let shape = arc((2.0, 0.0), 1.0, 0.0, std::f64::consts::FRAC_PI_2, 0.2);
+    let band = placed_arc(&anchor, &shape).unwrap().unwrap();
+    assert!(band.centre.distance(SurfacePoint::new(5.0, 3.0)) < 1e-12);
+    assert!((band.start_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    let o = shape_outline(&anchor, &shape).unwrap();
+    // First outer vertex: local (2 + 1.1, 0) -> field (5, 3 + 1.1).
+    assert!(o.xy[0].distance(SurfacePoint::new(5.0, 4.1)).abs() < 1e-12);
+    // Last outer vertex at the end angle π: local (2 - 0, 1.1) -> (5 - 1.1, 3).
+    let n_out = expected_pieces(std::f64::consts::FRAC_PI_2, 1.1);
+    assert!(o.xy[n_out].distance(SurfacePoint::new(3.9, 3.0)).abs() < 1e-12);
+    assert!(matches!(
+        o.curves[0],
+        EdgeCurve::Arc { centre, radius_m } if centre.distance(SurfacePoint::new(5.0, 3.0)) < 1e-12 && radius_m == 1.1
+    ));
+    assert_eq!(placed_arc(&anchor, &stripe(0.0, 1.0)), Ok(None));
+}
+
+#[test]
+fn bad_arcs_are_errors() {
+    let f = field(0.0, 0.0);
+    assert_eq!(
+        shape_outline(&f, &arc((0.0, 0.0), 2.0, 0.0, 1.0, 0.0)),
+        Err(ShapeError::BadWidth)
+    );
+    assert_eq!(
+        shape_outline(&f, &arc((0.0, 0.0), 0.4, 0.0, 1.0, 1.0)),
+        Err(ShapeError::RadiusTooSmall)
+    );
+    assert_eq!(
+        shape_outline(&f, &arc((0.0, 0.0), 2.0, 0.0, 0.0, 0.2)),
+        Err(ShapeError::BadSweep)
+    );
+    assert_eq!(
+        shape_outline(&f, &arc((0.0, 0.0), 2.0, 0.0, 7.0, 0.2)),
+        Err(ShapeError::BadSweep)
+    );
+    assert_eq!(
+        shape_outline(&f, &arc((f64::NAN, 0.0), 2.0, 0.0, 1.0, 0.2)),
+        Err(ShapeError::NotFinite)
+    );
+    assert_eq!(
+        shape_outline(&f, &arc((0.0, 0.0), f64::INFINITY, 0.0, 1.0, 0.2)),
+        Err(ShapeError::NotFinite)
+    );
+    let screen = Anchor::Screen {
+        origin: notele_core::scene::ScreenPoint { x: 0.0, y: 0.0 },
+    };
+    assert_eq!(
+        shape_outline(&screen, &arc((0.0, 0.0), 2.0, 0.0, 1.0, 0.2)),
+        Err(ShapeError::AnchorNotDrawn)
+    );
+}
+
+/// A close, strongly barrel-distorted camera over the origin (the
+/// strongest `k1` of the conformance generator; the focal length keeps the
+/// raster corners inside the lens's conditioned radius).
+fn distorted() -> CameraModel {
+    aim(
+        FieldPoint::new(0.0, -10.0, 4.0),
+        FieldPoint::new(0.0, 0.0, 0.0),
+        1600.0,
+        -0.25,
+    )
+}
+
+#[test]
+fn arc_refinement_meets_the_chord_bound_on_a_distorted_pose() {
+    let cam = distorted();
+    let r = ViewRegion::for_frame(&cam).unwrap();
+    let crown = SurfaceModel::Crown(CrownProfile {
+        crown_height_m: 0.5,
+        half_width_m: 26.0,
+    });
+    let surfaces: [&dyn Surface; 2] = [&SurfaceModel::Flat, &crown];
+    let mut outer_samples = 0;
+    let mut inner_samples = 0;
+    for surface in surfaces {
+        for shape in [
+            arc((0.0, 0.0), 1.0, 0.0, TAU, 0.1),
+            arc((0.0, 0.0), 3.0, 0.5, -TAU, 0.3),
+            arc((0.0, 2.0), 8.0, -2.0, 4.5, 0.5),
+            arc((-1.0, 0.0), 2.0, -FRAC_PI_2, PI, 0.15),
+        ] {
+            let o = shape_outline(&field(0.0, 0.0), &shape).unwrap();
+            let d = drape_outline(&cam, surface, &r, &o).unwrap();
+            assert!(!d.is_empty());
+            assert_eq!((d.stats.depth_capped, d.stats.unprojectable), (0, 0));
+            assert!(d.stats.chord_max_px <= TESSELLATION_TOLERANCE_PX);
+            assert_arc_vertices_on_circles(&d.xy, &d.curves, 1e-9);
+            let e = chord_error_by_curve(&cam, surface, &d, 15);
+            assert_eq!(e.skipped, 0);
+            assert!(
+                e.arc_outer.max <= TESSELLATION_LIMIT_PX,
+                "outer {}",
+                e.arc_outer.max
+            );
+            assert!(
+                e.arc_inner.max <= TESSELLATION_LIMIT_PX,
+                "inner {}",
+                e.arc_inner.max
+            );
+            assert!(
+                e.straight.max <= TESSELLATION_LIMIT_PX,
+                "caps {}",
+                e.straight.max
+            );
+            assert!(e.arc_outer.count > 0 && e.arc_inner.count > 0);
+            outer_samples += e.arc_outer.count;
+            inner_samples += e.arc_inner.count;
+            // The distortion bends the circles beyond the pre-subdivision.
+            assert!(
+                d.rel.len() > o.xy.len(),
+                "{} vs {}",
+                d.rel.len(),
+                o.xy.len()
+            );
+        }
+    }
+    assert!(outer_samples > 1000 && inner_samples > 1000);
+}
+
+#[test]
+fn clipped_arc_vertices_lie_on_their_circle() {
+    // A tight shot into the middle of a 10 m ring: the clip cuts both
+    // circles and the cut vertices are put back on them.
+    let cam = aim(
+        FieldPoint::new(0.0, -60.0, 20.0),
+        FieldPoint::new(0.0, 0.0, 0.0),
+        20_000.0,
+        -0.2,
+    );
+    let r = ViewRegion::for_frame(&cam).unwrap();
+    let o = shape_outline(&field(0.0, 9.9), &arc((0.0, 0.0), 10.0, 0.0, TAU, 0.6)).unwrap();
+    let d = drape_outline(&cam, &SurfaceModel::Flat, &r, &o).unwrap();
+    assert!(!d.is_empty());
+    assert!(d.kinds.contains(&EdgeKind::Clip));
+    assert!(
+        !d.kinds.contains(&EdgeKind::Seam),
+        "the seam is far off the picture"
+    );
+    let n = d.rel.len();
+    let mut cut = 0;
+    for i in 0..n {
+        let (next, prev) = (d.kinds[i], d.kinds[(i + n - 1) % n]);
+        if next != prev {
+            cut += 1;
+        }
+    }
+    assert!(cut >= 4, "{cut} cut vertices");
+    assert_arc_vertices_on_circles(&d.xy, &d.curves, 1e-9);
+    assert_eq!((d.stats.depth_capped, d.stats.unprojectable), (0, 0));
+    let e = chord_error_by_curve(&cam, &SurfaceModel::Flat, &d, 9);
+    assert!(e.max_px() <= TESSELLATION_LIMIT_PX, "{}", e.max_px());
+}
+
+#[test]
+fn centre_line_tessellation_meets_the_chord_bound() {
+    let cam = distorted();
+    let r = ViewRegion::for_frame(&cam).unwrap();
+    let crown = SurfaceModel::Crown(CrownProfile {
+        crown_height_m: 0.5,
+        half_width_m: 26.0,
+    });
+    let c = SurfacePoint::new(0.5, 1.0);
+    for radius in [1.5, 4.0, 9.0] {
+        let curve = EdgeCurve::Arc {
+            centre: c,
+            radius_m: radius,
+        };
+        let at =
+            |theta: f64| SurfacePoint::new(c.x + radius * theta.cos(), c.y + radius * theta.sin());
+        let mut pieces = 0;
+        for k in 0..4 {
+            let (t0, t1) = (f64::from(k) * FRAC_PI_2, f64::from(k + 1) * FRAC_PI_2);
+            let (runs, stats) = tessellate_curve(&cam, &crown, &r, &curve, at(t0), at(t1));
+            assert_eq!((stats.depth_capped, stats.unprojectable), (0, 0));
+            assert!(stats.chord_max_px <= TESSELLATION_TOLERANCE_PX);
+            for run in &runs {
+                assert_eq!(run.xy.len(), run.image.len());
+                assert!(run.xy.len() >= 2);
+                for p in &run.xy {
+                    assert!((p.distance(c) - radius).abs() < 1e-9);
+                }
+                pieces += run.xy.len() - 1;
+            }
+            let (e, skipped) = chord_error_runs(&cam, &crown, &curve, &runs, 15);
+            assert_eq!(skipped, 0);
+            assert!(e.max <= TESSELLATION_LIMIT_PX, "radius {radius}: {}", e.max);
+        }
+        assert!(pieces > 50, "radius {radius}: {pieces} pieces");
+    }
+    // A straight curve: one run, the metre pre-subdivision refined.
+    let line = EdgeCurve::Line;
+    let (runs, stats) = tessellate_curve(
+        &cam,
+        &SurfaceModel::Flat,
+        &r,
+        &line,
+        SurfacePoint::new(-4.0, -2.0),
+        SurfacePoint::new(4.0, 3.0),
+    );
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].xy.len() > 10);
+    assert_eq!((stats.depth_capped, stats.unprojectable), (0, 0));
+    let (e, _) = chord_error_runs(&cam, &SurfaceModel::Flat, &line, &runs, 15);
+    assert!(e.max <= TESSELLATION_LIMIT_PX);
+    // Entirely out of view: no runs.
+    let (runs, _) = tessellate_curve(
+        &cam,
+        &SurfaceModel::Flat,
+        &r,
+        &line,
+        SurfacePoint::new(400.0, -2.0),
+        SurfacePoint::new(400.0, 3.0),
+    );
+    assert!(runs.is_empty());
 }
 
 #[test]
