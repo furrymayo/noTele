@@ -40,6 +40,8 @@ What each step does:
 
 Results on a clean clone, and what each number proves, are in [`docs/STATUS.md`](docs/STATUS.md) under "M1 release". Numbers from a Mac are developer evidence; CI (lavapipe) numbers are CI evidence; neither says anything about the target machine (Linux with an NVIDIA GPU).
 
+The basketball court (Phase 1 M2, card M2-10) is one parametric file, `data/sports/basketball.toml`, with presets `ncaa`, `nfhs` and `nba`; a file with presets must be loaded with one, and an NFHS court's measured length is a parameter: `cargo run -q -p notele-tools -- sport check --preset ncaa --preset nfhs --preset nba data/sports/basketball.toml` and `... sport check --preset nfhs --param court_length=90ft data/sports/basketball.toml`. The command-line preset names `bb-ncaa`, `bb-nfhs` and `bb-nba` mean this file with `--preset ncaa`, `nfhs` or `nba`; `synth` and `annotate` take them from card M2-11 (until then `synth --preset` knows only the football files and `toy`).
+
 `cargo run -p notele-app` prints "skeleton only" and exits with status 2 on purpose.
 
 ## Layout

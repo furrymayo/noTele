@@ -1,0 +1,566 @@
+# Basketball court, one parametric file with presets ncaa, nfhs and nba
+# (docs/SPEC.md §9.2, §9.3; docs/RESEARCH.md §7; docs/PLAN.md M2-10;
+# D-031 a2, D-036 a and b).
+#
+# Dimensions are restated in our own numbers from docs/RESEARCH.md §7.2 and
+# cited by edition and rule number; no rule text or diagram is reproduced.
+# Each literal constant and parameter says whether the rule states it
+# (documented), it was read from a diagram or derived (inferred), or it is
+# our presentation choice (choice). Inferred values are placeholders for
+# synthetic rendering until a real court is measured (card M2-03).
+#
+# Frame (docs/SPEC.md §4.1): origin at the court centre, x along the length,
+# y across it, the reference sideline at y = -court_half_width_inside. The
+# court is flat (§4.2). Inside edges of the end lines at
+# x = +-court_half_length_inside, inside edges of the sidelines at
+# y = +-court_half_width_inside; boundary lines are painted outside the
+# court. Baskets are on the +-x ends. The extent covers the apron out to the
+# restraining line behind each end line and a sideline apron, because the
+# restraining line is a marking and the ad strips of RESEARCH §7.3 lie there.
+#
+# Edge references: every book value is named by the edge it is measured to
+# (`_outside`, `_inside`; `_centre` for a stripe or arc centre line) and the
+# families are built from centre lines derived from them. Arcs are dimensioned
+# to the outside edge except the restricted area (inside edge). The
+# three-point line is the arc from its radius plus two straights at the
+# corner offset; where they meet is computed (`leg`, `asin`), never read from
+# a diagram. The baskets are not markings; they place the arcs.
+#
+# The presets differ only in parameter values (court length, lane width,
+# three-point radius and corner offset, restricted-area arc, NBA inner centre
+# circle and dashed free-throw half, lane-space mark length and block,
+# restraining line). Command-line names (`synth`, `annotate`, card M2-11):
+# bb-ncaa, bb-nfhs, bb-nba = this file with --preset ncaa, nfhs, nba.
+#
+# LOW CONFIDENCE (inferred, replaced by the venue survey): the lane-space
+# mark positions past the first block, the dash pattern of the NBA
+# free-throw circle, the sideline-mark length, the edge the restraining line
+# and the lane-space block are measured to.
+#
+# Omitted on purpose: the NCAA coaching-box line at 38 ft and the women's
+# end-line throw-in ticks, the NFHS broken restraining line (recommended
+# only), the NBA end-line, lane-side (13 ft) and stanchion markings, the
+# baskets and boards, logos and team, venue or league marks. The optional
+# extra line sets of RESEARCH §7.2 (a second three-point line, secondary-sport
+# lines) are venue facts, not part of the nominal layout.
+
+format = "notele-sport"
+schema_version = 1
+id = "basketball"
+name = "Basketball court (NCAA, NFHS and NBA presets)"
+description = "Nominal court layouts for the three rule books as one parametric file; the floor logo is a graphics file, not a rule graphic"
+
+[[source]]
+id = "decisions"
+edition = "docs/DECISIONS.md (noTele decision log)"
+
+[[source]]
+id = "ncaa"
+edition = "2026-27 NCAA Men's Basketball Rules (Aug 2026); 2025-26 and 2026-27 NCAA Women's Basketball Rules (online, updated 2026-11-05)"
+url = "https://ncaaorg.s3.amazonaws.com/championships/sports/basketball/rules/men/PRMBB_RulesBook.pdf"
+
+[[source]]
+id = "nfhs"
+edition = "NFHS Basketball Rules Book 2025-26, Rule 1 and Diagram 1"
+url = "https://www.nfhs.org/"
+
+[[source]]
+id = "nba"
+edition = "2026-27 Official NBA Playing Rules (Oct 2026), Rule No. 1"
+url = "https://official.nba.com/rule-no-1-court-dimensions-equipment/"
+
+[units]
+ft = 0.3048
+in = 0.0254
+
+# Parameters (docs/SPEC.md §9.3.1): the values the presets set. Defaults are
+# the NCAA values except the court length, whose default is the NFHS ideal.
+# Values may use only numbers and units; the constants below derive the
+# centre lines from them.
+
+[parameter.court_length]
+type = "length"
+min = "74 ft"
+max = "94 ft"
+default = "84 ft"
+basis = "documented"
+source = "nfhs"
+rule = "1-1"
+note = "inside edges of the end lines; NFHS: at most 94 ft, 84 ft ideal (the default). NCAA 1-2.2 and NBA 1-I-a state 94 ft (set by those presets). The rule states no minimum; 74 ft keeps the three-point arcs clear of the centre circle"
+
+[parameter.lane_width_outside]
+type = "length"
+min = "8 ft"
+max = "20 ft"
+default = "12 ft"
+basis = "documented"
+source = "ncaa"
+rule = "1-6.1"
+note = "outside edge to outside edge of the lane lines; NFHS 1-5-1 states the same 12 ft; the NBA diagram shows 16 ft"
+
+[parameter.three_point_radius_outside]
+type = "length"
+min = "200 in"
+max = "290 in"
+default = "265.75 in"
+basis = "documented"
+source = "ncaa"
+rule = "1-7.1"
+note = "basket centre to the outside edge of the arc; NFHS 1-4-1: 237 in; NBA 1-I-d: 285 in"
+
+[parameter.three_point_corner_outside]
+type = "length"
+min = "100 in"
+max = "290 in"
+default = "259.875 in"
+basis = "documented"
+source = "ncaa"
+rule = "1-7.1"
+note = "basket centre to the outside edge of each straight (40 1/8 in from the sideline on a 50 ft court; rule and diagram); NFHS: the straights run 63 in from the end line, so the offset equals the radius and the arc is a semicircle (rule, computed); NBA 1-I-d: 264 in (3 ft from the sideline). A value above the radius is a located error (asin out of range)"
+
+[parameter.restricted_area]
+type = "bool"
+default = "true"
+basis = "documented"
+source = "ncaa"
+rule = "men 1-8"
+note = "the no-charge semicircle under the basket: men's rules have it, women's rules (women 1-8.1) do not (load the ncaa preset with --param restricted_area=false); NFHS: none; NBA 1-I-i: present"
+
+[parameter.centre_circle_inner]
+type = "bool"
+default = "false"
+basis = "inferred"
+source = "ncaa"
+rule = "1-4.1"
+note = "the rule gives one centre circle (none inside it); the NBA diagram adds an inner circle (preset nba)"
+
+[parameter.free_throw_circle_lane_half_dashed]
+type = "bool"
+default = "false"
+basis = "inferred"
+source = "ncaa"
+rule = "Rule 1 (free-throw circle; docs/RESEARCH.md §7.2 records the circle without a section number)"
+note = "NCAA and NFHS draw the whole circle; the NBA diagram dashes the half inside the lane (preset nba)"
+
+[parameter.lane_space_mark_length]
+type = "length"
+min = "4 in"
+max = "12 in"
+default = "8 in"
+basis = "documented"
+source = "ncaa"
+rule = "1-6.2"
+note = "how far a lane-space mark (and the block) reaches out from the lane line; NFHS 1-5-2: 8 in; NBA: 6 in (rule and diagram)"
+
+[parameter.lane_space_block]
+type = "bool"
+default = "true"
+basis = "documented"
+source = "ncaa"
+rule = "1-6.4"
+note = "the 12 in block nearest the end line (NBA: the 1 ft neutral zone); NFHS 1-5-2 has marks only, the first where the block's far edge would be"
+
+[parameter.restraining_line]
+type = "bool"
+default = "true"
+basis = "documented"
+source = "ncaa"
+rule = "1-3.3"
+note = "6 ft behind each end line; NFHS Table 1 only recommends a broken one (off); the NBA book has none (off)"
+
+# Per-preset citations (docs/RESEARCH.md §7.2): the declarations above name
+# the NCAA rule; the NFHS and NBA values are cited in the notes and here.
+
+# NCAA (men's and women's): 94 x 50 ft (1-2.2); lane 12 ft (1-6.1);
+# three-point 265.75 in radius and 259.875 in corner (1-7.1); restricted area
+# men only (men 1-8; women 1-8.1 none, see the parameter); marks 2 x 8 in and
+# blocks 12 x 8 in (1-6.2, 1-6.4); restraining line 6 ft (1-3.3).
+[preset.ncaa]
+court_length = "94 ft"
+lane_width_outside = "12 ft"
+three_point_radius_outside = "265.75 in"
+three_point_corner_outside = "259.875 in"
+restricted_area = "true"
+centre_circle_inner = "false"
+free_throw_circle_lane_half_dashed = "false"
+lane_space_mark_length = "8 in"
+lane_space_block = "true"
+restraining_line = "true"
+
+# NFHS: at most 94 x 50 ft, 84 x 50 ft ideal (1-1; a court's measured length
+# is a venue override, --param court_length=<value>); lane 12 ft (1-5-1);
+# three-point 237 in radius, straights 63 in from the end line so the corner
+# offset equals the radius (1-4-1, computed); no restricted area; marks
+# 2 x 8 in, three 36 in spaces a side, no block (1-5-2); the restraining line
+# is recommended only (Table 1), so off.
+[preset.nfhs]
+court_length = "84 ft"
+lane_width_outside = "12 ft"
+three_point_radius_outside = "237 in"
+three_point_corner_outside = "237 in"
+restricted_area = "false"
+centre_circle_inner = "false"
+free_throw_circle_lane_half_dashed = "false"
+lane_space_mark_length = "8 in"
+lane_space_block = "false"
+restraining_line = "false"
+
+# NBA (data only, D-036 b): 94 x 50 ft (1-I-a); lane 16 ft (diagram);
+# three-point 285 in radius and 264 in corner (1-I-d); restricted area 4 ft
+# (1-I-i); inner centre circle and dashed free-throw half (diagram); marks
+# 2 x 6 in with 1 ft neutral zones (rule and diagram; positions low
+# confidence); no restraining line in the book.
+[preset.nba]
+court_length = "94 ft"
+lane_width_outside = "16 ft"
+three_point_radius_outside = "285 in"
+three_point_corner_outside = "264 in"
+restricted_area = "true"
+centre_circle_inner = "true"
+free_throw_circle_lane_half_dashed = "true"
+lane_space_mark_length = "6 in"
+lane_space_block = "true"
+restraining_line = "false"
+
+[constants]
+# Wrong-graphic limit (docs/SPEC.md §8.4; D-036 a, Caleb's Q13): a decision
+# of the project, cited to the decision log, not a choice.
+wrong_graphic_limit = { value = "3 in", basis = "documented", source = "decisions", rule = "D-036 a" }
+
+# Court and boundary lines
+court_half_width_inside = { value = "25 ft", basis = "documented", source = "ncaa", rule = "1-2.2", note = "50 ft wide between the inside edges of the sidelines; NFHS 1-1 and NBA 1-I-a state the same width" }
+court_half_length_inside = "court_length / 2"
+line_width = { value = "2 in", basis = "documented", source = "ncaa", rule = "Rule 1 (line width; docs/RESEARCH.md §7.2 records 2 in for all three books without a section number)", note = "all lines; NFHS boundary lines are at least 2 in" }
+half_line = "line_width / 2"
+sideline_centre_y = "court_half_width_inside + half_line"
+end_line_centre_x = "court_half_length_inside + half_line"
+boundary_outside_x = "court_half_length_inside + line_width"
+boundary_outside_y = "court_half_width_inside + line_width"
+
+# Apron and restraining line
+restraining_line_from_end_line_outside = { value = "6 ft", basis = "inferred", source = "ncaa", rule = "1-3.3", note = "the rule puts the restraining line 6 ft behind the end line; taken from the end line's outside edge to the restraining line's near edge (the edges are not recorded in docs/RESEARCH.md §7.2)" }
+restraining_line_centre_x = "boundary_outside_x + restraining_line_from_end_line_outside + half_line"
+end_apron_depth = "restraining_line_from_end_line_outside + line_width"
+sideline_apron_depth = { value = "6 ft", basis = "choice", note = "apron outside each sideline that the extent, the surface model and the sideline ad strip cover; the venue survey sets the real apron" }
+
+# Baskets (not markings; they place the arcs)
+basket_centre_from_end_line = { value = "63 in", basis = "inferred", source = "ncaa", rule = "court diagram", note = "inside edge of the end line to the ring centre: board face 48 in and ring centre 15 in in front of it (diagram reading); the NFHS diagram and NBA 1-I (4 ft board, 18 in ring 6 in from the face) give the same 63 in" }
+board_face_from_end_line = { value = "48 in", basis = "inferred", source = "ncaa", rule = "court diagram", note = "inside edge of the end line to the face of the board (diagram reading); NBA 1-I states 4 ft" }
+basket_centre_x = "court_half_length_inside - basket_centre_from_end_line"
+board_face_x = "court_half_length_inside - board_face_from_end_line"
+
+# Centre circle
+centre_circle_radius_outside = { value = "6 ft", basis = "documented", source = "ncaa", rule = "1-4.1", note = "to the outside edge; NFHS 1-3-1 states the same; NBA diagram: outer circle 6 ft to the outside edge" }
+centre_circle_radius_centre = "centre_circle_radius_outside - half_line"
+centre_circle_inner_radius_inside = { value = "2 ft", basis = "inferred", source = "nba", rule = "court diagram", note = "NBA inner centre circle, to the inside edge; drawn when centre_circle_inner is set" }
+centre_circle_inner_radius_centre = "centre_circle_inner_radius_inside + half_line"
+
+# Lane and free-throw line
+free_throw_line_from_end_line_outside = { value = "19 ft", basis = "documented", source = "ncaa", rule = "1-6.5", note = "inside edge of the end line to the far (outside) edge of the free-throw line: 15 ft from the board face plus the 48 in board offset; NFHS 1-6 and NBA 1-I-c state the same" }
+free_throw_line_centre_x = "court_half_length_inside - free_throw_line_from_end_line_outside + half_line"
+lane_half_width_outside = "lane_width_outside / 2"
+lane_line_centre_y = "lane_half_width_outside - half_line"
+
+# Free-throw circle
+free_throw_circle_radius_outside = { value = "6 ft", basis = "documented", source = "ncaa", rule = "Rule 1 (free-throw circle; docs/RESEARCH.md §7.2 records the radius without a section number)", note = "to the outside edge; NFHS and NBA state the same" }
+free_throw_circle_radius_centre = "free_throw_circle_radius_outside - half_line"
+free_throw_dash_segments = { value = 11, basis = "inferred", source = "nba", rule = "court diagram", note = "LOW CONFIDENCE: the lane half of the NBA free-throw circle is dashed; the dash count and spacing are not in docs/RESEARCH.md §7.2. The half circle is split into 11 equal angular segments, dashes on the even ones (six dashes, five gaps, symmetric about the lane axis), until a court is measured" }
+
+# Three-point line: arc of three_point_radius_outside about the basket
+# centre, two straights parallel to the sidelines at
+# three_point_corner_outside from the basket centre, from the end line to
+# where their outside edges meet the arc's outside edge (computed).
+three_point_radius_centre = "three_point_radius_outside - half_line"
+three_point_straight_centre_y = "three_point_corner_outside - half_line"
+three_point_junction_from_end_line = "basket_centre_from_end_line + leg(three_point_radius_outside, three_point_corner_outside)"
+three_point_junction_x = "court_half_length_inside - three_point_junction_from_end_line"
+three_point_half_angle = "asin(three_point_corner_outside / three_point_radius_outside)"
+
+# Restricted area: semicircle about the basket centre, inside edge at
+# restricted_area_radius_inside, straights back to the board face.
+restricted_area_radius_inside = { value = "4 ft", basis = "documented", source = "ncaa", rule = "men 1-8", note = "basket centre to the inside edge of the arc, the straights running to the board face; NBA 1-I-i states the same 4 ft (its straights to the board face are a diagram reading)" }
+restricted_area_radius_centre = "restricted_area_radius_inside + half_line"
+
+# Lane-space marks: a block nearest the end line (when lane_space_block),
+# then marks separated by lane_space, all reaching lane_space_mark_length out
+# from the lane line's outside edge. The first mark sits where the block's
+# far edge would be (NFHS: 7 ft 10 in from the end line, diagram), so the
+# block and the marks share one position rule.
+lane_space_mark_width = { value = "2 in", basis = "documented", source = "ncaa", rule = "1-6.2", note = "along the lane line; NFHS 1-5-2 and the NBA rule state the same 2 in" }
+lane_block_width = { value = "12 in", basis = "documented", source = "ncaa", rule = "1-6.4", note = "along the lane line; NBA: 1 ft neutral zone (rule and diagram)" }
+lane_space = { value = "36 in", basis = "documented", source = "ncaa", rule = "1-6.4", note = "between a block or mark and the next mark; NFHS 1-5-2 states three 36 in spaces a side" }
+lane_block_from_end_line = { value = "7 ft", basis = "inferred", source = "ncaa", rule = "court diagram", note = "LOW CONFIDENCE (docs/RESEARCH.md §7.2: positions past the first block are low confidence): inside edge of the end line to the near edge of the block; consistent with the NFHS diagram's first mark at 7 ft 10 in and three 36 in spaces ending 18 in short of the free-throw line" }
+lane_space_mark_first_from_end_line = "lane_block_from_end_line + lane_block_width - lane_space_mark_width"
+lane_space_mark_pitch = "lane_space + lane_space_mark_width"
+
+# Sideline marks at 28 ft (NCAA bench-side mark, NFHS coaching-box line,
+# NBA hash marks), painted outside both sidelines in both halves: which
+# sideline holds the benches is a venue fact.
+sideline_mark_from_end_line = { value = "28 ft", basis = "documented", source = "nfhs", rule = "1-13-2", note = "inside edge of the end line to the near edge of the mark; the NCAA diagram shows a 28 ft bench-side mark and NBA 1-I-e states 28 ft hash marks" }
+sideline_mark_length = { value = "24 in", basis = "inferred", source = "nfhs", rule = "1-13-2", note = "LOW CONFIDENCE: how far the mark reaches out from the sideline is not recorded in docs/RESEARCH.md §7.2; 2 ft placeholder for synthetic rendering" }
+
+# Default test-logo regions (docs/RESEARCH.md §7.3; docs/SPEC.md §9.2, §9.5;
+# D-036 c): presentation choices for the test graphics files and SYN-BB; a
+# show's venue file sets the real regions. Two boxes, one per half, both on
+# the +y side (away from the reference sideline), sized and placed as the
+# NCAA commercial-logo box (1-17.5); on a short NFHS court the box's far edge
+# stops one line width short of the three-point arc. Ad strips: outside each
+# sideline between the 28 ft marks, and between each end line and the
+# restraining line (1-17.6); the constants give the +y strip and the +x
+# strip, the others are their mirror images.
+logo_box_size = { value = "10 ft", basis = "choice", note = "test-logo box side (NCAA 1-17.5: a commercial logo fits a 10 x 10 ft box)" }
+logo_box_from_division_line = { value = "8.5 ft", basis = "choice", note = "division line to the near edge of the test-logo box (NCAA 1-17.5 placement)" }
+logo_box_from_sideline = { value = "4.5 ft", basis = "choice", note = "inside edge of the sideline to the far edge of the test-logo box (NCAA 1-17.5 placement)" }
+logo_box_y_min = "court_half_width_inside - logo_box_from_sideline - logo_box_size"
+logo_box_y_max = "court_half_width_inside - logo_box_from_sideline"
+# The far edge a box may reach and still be one line width clear of the
+# three-point arc's outside edge at its near corner (radial distance).
+logo_box_x_far_clear_of_arc = "basket_centre_x - leg(three_point_radius_outside + line_width, logo_box_y_min)"
+logo_box_x_near = "logo_box_from_division_line"
+logo_box_x_far = "min(logo_box_from_division_line + logo_box_size, logo_box_x_far_clear_of_arc)"
+logo_box_1_x_min = "logo_box_x_near"
+logo_box_1_x_max = "logo_box_x_far"
+logo_box_1_y_min = "logo_box_y_min"
+logo_box_1_y_max = "logo_box_y_max"
+logo_box_2_x_min = "-logo_box_x_far"
+logo_box_2_x_max = "-logo_box_x_near"
+logo_box_2_y_min = "logo_box_y_min"
+logo_box_2_y_max = "logo_box_y_max"
+ad_strip_sideline_x_min = "-(court_half_length_inside - sideline_mark_from_end_line - 2 * line_width)"
+ad_strip_sideline_x_max = "court_half_length_inside - sideline_mark_from_end_line - 2 * line_width"
+ad_strip_sideline_y_min = "boundary_outside_y + line_width"
+ad_strip_sideline_y_max = "boundary_outside_y + sideline_apron_depth - line_width"
+ad_strip_end_x_min = "boundary_outside_x + line_width"
+ad_strip_end_x_max = "boundary_outside_x + restraining_line_from_end_line_outside - line_width"
+ad_strip_end_y_min = "-court_half_width_inside"
+ad_strip_end_y_max = "court_half_width_inside"
+
+[gate]
+wrong_limit = "wrong_graphic_limit"
+
+[frame]
+extent = { x_min = "-(boundary_outside_x + end_apron_depth)", x_max = "boundary_outside_x + end_apron_depth", y_min = "-(boundary_outside_y + sideline_apron_depth)", y_max = "boundary_outside_y + sideline_apron_depth" }
+
+# In two-instance families, (2 * i - 1) is -1 for i = 0 (the -x or -y side)
+# and +1 for i = 1. Four-instance families (both ends, both sides) use j:
+# j < 2 is the -x end, j = 0 or 2 the -y side.
+
+[[family]]
+id = "sideline"
+label = "sideline"
+class = "line"
+count = 2
+shape = "stripe"
+a = { x = "-boundary_outside_x", y = "(2 * i - 1) * sideline_centre_y" }
+b = { x = "boundary_outside_x", y = "(2 * i - 1) * sideline_centre_y" }
+width = "line_width"
+
+[[family]]
+id = "end_line"
+label = "end_line"
+class = "line"
+count = 2
+shape = "stripe"
+a = { x = "(2 * i - 1) * end_line_centre_x", y = "-court_half_width_inside" }
+b = { x = "(2 * i - 1) * end_line_centre_x", y = "court_half_width_inside" }
+width = "line_width"
+
+[[family]]
+id = "division_line"
+label = "division_line"
+class = "line"
+shape = "stripe"
+a = { x = "0 in", y = "-court_half_width_inside" }
+b = { x = "0 in", y = "court_half_width_inside" }
+width = "line_width"
+
+[[family]]
+id = "centre_circle"
+label = "centre_circle"
+class = "line"
+shape = "arc"
+centre = { x = "0 in", y = "0 in" }
+radius = "centre_circle_radius_centre"
+start = "0"
+sweep = "2 * pi"
+width = "line_width"
+
+[[family]]
+id = "centre_circle_inner"
+label = "centre_circle_inner"
+class = "line"
+when = "centre_circle_inner"
+shape = "arc"
+centre = { x = "0 in", y = "0 in" }
+radius = "centre_circle_inner_radius_centre"
+start = "0"
+sweep = "2 * pi"
+width = "line_width"
+
+[[family]]
+id = "free_throw_line"
+label = "free_throw_line"
+class = "line"
+count = 2
+shape = "stripe"
+a = { x = "(2 * i - 1) * free_throw_line_centre_x", y = "-lane_half_width_outside" }
+b = { x = "(2 * i - 1) * free_throw_line_centre_x", y = "lane_half_width_outside" }
+width = "line_width"
+
+# Lane lines from the inside edge of the end line to the far edge of the
+# free-throw line; i is the end, j the side.
+[[family]]
+id = "lane_line"
+label = "lane_line"
+class = "line"
+count = 2
+count_j = 2
+ordinal = "2 * i + j"
+shape = "stripe"
+a = { x = "(2 * i - 1) * court_half_length_inside", y = "(2 * j - 1) * lane_line_centre_y" }
+b = { x = "(2 * i - 1) * (court_half_length_inside - free_throw_line_from_end_line_outside)", y = "(2 * j - 1) * lane_line_centre_y" }
+width = "line_width"
+
+# Free-throw circle, centred on the free-throw line's centre line: the whole
+# circle, or (dashed lane half) only the solid half towards the centre of
+# the court. Angles are counter-clockwise from +x seen from above.
+[[family]]
+id = "free_throw_circle"
+label = "free_throw_circle"
+class = "line"
+count = 2
+shape = "arc"
+centre = { x = "(2 * i - 1) * free_throw_line_centre_x", y = "0 in" }
+radius = "free_throw_circle_radius_centre"
+start = "if free_throw_circle_lane_half_dashed then (if i == 0 then -pi / 2 else pi / 2) else 0"
+sweep = "if free_throw_circle_lane_half_dashed then pi else 2 * pi"
+width = "line_width"
+
+# Dashes on the lane half of the free-throw circle (NBA): j-th dash of six,
+# positions LOW CONFIDENCE (see free_throw_dash_segments).
+[[family]]
+id = "free_throw_circle_dash"
+label = "free_throw_circle_dash"
+class = "short_mark"
+count = 2
+count_j = 6
+ordinal = "6 * i + j"
+when = "free_throw_circle_lane_half_dashed"
+shape = "arc"
+centre = { x = "(2 * i - 1) * free_throw_line_centre_x", y = "0 in" }
+radius = "free_throw_circle_radius_centre"
+start = "(if i == 0 then pi / 2 else -pi / 2) + 2 * j * pi / free_throw_dash_segments"
+sweep = "pi / free_throw_dash_segments"
+width = "line_width"
+
+# Three-point straights from the inside edge of the end line to the computed
+# junction; i is the end, j the side.
+[[family]]
+id = "three_point_straight"
+label = "three_point_straight"
+class = "line"
+count = 2
+count_j = 2
+ordinal = "2 * i + j"
+shape = "stripe"
+a = { x = "(2 * i - 1) * court_half_length_inside", y = "(2 * j - 1) * three_point_straight_centre_y" }
+b = { x = "(2 * i - 1) * three_point_junction_x", y = "(2 * j - 1) * three_point_straight_centre_y" }
+width = "line_width"
+
+# Three-point arc, opening towards the centre of the court, between the two
+# junctions (a semicircle when the corner offset equals the radius).
+[[family]]
+id = "three_point_arc"
+label = "three_point_arc"
+class = "line"
+count = 2
+shape = "arc"
+centre = { x = "(2 * i - 1) * basket_centre_x", y = "0 in" }
+radius = "three_point_radius_centre"
+start = "if i == 0 then -three_point_half_angle else pi - three_point_half_angle"
+sweep = "2 * three_point_half_angle"
+width = "line_width"
+
+[[family]]
+id = "restricted_area_arc"
+label = "restricted_area_arc"
+class = "line"
+count = 2
+when = "restricted_area"
+shape = "arc"
+centre = { x = "(2 * i - 1) * basket_centre_x", y = "0 in" }
+radius = "restricted_area_radius_centre"
+start = "if i == 0 then -pi / 2 else pi / 2"
+sweep = "pi"
+width = "line_width"
+
+[[family]]
+id = "restricted_area_straight"
+label = "restricted_area_straight"
+class = "line"
+count = 2
+count_j = 2
+ordinal = "2 * i + j"
+when = "restricted_area"
+shape = "stripe"
+a = { x = "(2 * i - 1) * basket_centre_x", y = "(2 * j - 1) * restricted_area_radius_centre" }
+b = { x = "(2 * i - 1) * board_face_x", y = "(2 * j - 1) * restricted_area_radius_centre" }
+width = "line_width"
+
+# Lane-space block nearest the end line, outside the lane line; i is the
+# end, j the side. Position LOW CONFIDENCE (lane_block_from_end_line).
+[[family]]
+id = "lane_space_block"
+label = "lane_space_block"
+class = "short_mark"
+count = 2
+count_j = 2
+ordinal = "2 * i + j"
+when = "lane_space_block"
+shape = "polygon"
+vertices = [
+  { x = "(2 * i - 1) * (court_half_length_inside - lane_block_from_end_line)", y = "(2 * j - 1) * lane_half_width_outside" },
+  { x = "(2 * i - 1) * (court_half_length_inside - lane_block_from_end_line - lane_block_width)", y = "(2 * j - 1) * lane_half_width_outside" },
+  { x = "(2 * i - 1) * (court_half_length_inside - lane_block_from_end_line - lane_block_width)", y = "(2 * j - 1) * (lane_half_width_outside + lane_space_mark_length)" },
+  { x = "(2 * i - 1) * (court_half_length_inside - lane_block_from_end_line)", y = "(2 * j - 1) * (lane_half_width_outside + lane_space_mark_length)" },
+]
+
+# Lane-space marks: i counts positions from the end line (i = 0 is where the
+# block's far edge would be and is painted only without a block), j the end
+# and side. Positions past the first block LOW CONFIDENCE.
+[[family]]
+id = "lane_space_mark"
+label = "lane_space_mark"
+class = "short_mark"
+count = 4
+count_j = 4
+ordinal = "4 * j + i"
+when = "i > 0 or not lane_space_block"
+shape = "stripe"
+a = { x = "(if j < 2 then -1 else 1) * (court_half_length_inside - lane_space_mark_first_from_end_line - i * lane_space_mark_pitch - lane_space_mark_width / 2)", y = "(if j == 0 or j == 2 then -1 else 1) * lane_half_width_outside" }
+b = { x = "(if j < 2 then -1 else 1) * (court_half_length_inside - lane_space_mark_first_from_end_line - i * lane_space_mark_pitch - lane_space_mark_width / 2)", y = "(if j == 0 or j == 2 then -1 else 1) * (lane_half_width_outside + lane_space_mark_length)" }
+width = "lane_space_mark_width"
+
+# 28 ft sideline marks outside both sidelines; i is the end, j the side.
+[[family]]
+id = "sideline_mark"
+label = "sideline_mark"
+class = "short_mark"
+count = 2
+count_j = 2
+ordinal = "2 * i + j"
+shape = "stripe"
+a = { x = "(2 * i - 1) * (court_half_length_inside - sideline_mark_from_end_line - half_line)", y = "(2 * j - 1) * boundary_outside_y" }
+b = { x = "(2 * i - 1) * (court_half_length_inside - sideline_mark_from_end_line - half_line)", y = "(2 * j - 1) * (boundary_outside_y + sideline_mark_length)" }
+width = "line_width"
+
+[[family]]
+id = "restraining_line"
+label = "restraining_line"
+class = "line"
+count = 2
+when = "restraining_line"
+shape = "stripe"
+a = { x = "(2 * i - 1) * restraining_line_centre_x", y = "-boundary_outside_y" }
+b = { x = "(2 * i - 1) * restraining_line_centre_x", y = "boundary_outside_y" }
+width = "line_width"
