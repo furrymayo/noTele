@@ -38,6 +38,7 @@ pub mod gpu;
 pub mod image;
 pub mod keyer;
 pub mod synline;
+pub mod testimage;
 
 pub use draw::{DrawError, DrawItem, FieldGraphicsRenderer, ItemStats, Layer};
 pub use gpu::{GpuContext, GpuError};
