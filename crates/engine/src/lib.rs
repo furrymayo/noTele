@@ -1,11 +1,19 @@
-//! `notele-engine`: output clock, frame pipeline and supervision.
+//! `notele-engine`: the video core and, later, the supervisor (SPEC §3).
 //!
-//! SKELETON ONLY. This crate has no functionality yet and nothing in it is done.
-//! TODO(docs/SPEC.md §3, §5, §15): the video core (delay line, output clock,
-//! mixer, audio and ancillary passthrough) and the supervisor are specified in
-//! `docs/SPEC.md` §3 (processes), §5 (clock and budget) and §15 (failures);
-//! cards M4-02 and M4-05 implement them. This crate must never depend on
-//! `notele-vision`, `notele-matte` or `notele-render` (SPEC §16).
+//! The video core ([`video`], card M4-02) is the one process that touches
+//! video: it captures frames, publishes them to the frame ring, holds them
+//! for the fixed latency, mixes the render's layer tiles into them at the
+//! layer deadline and hands them to the output on every tick of the output
+//! clock (SPEC §3.2, §5, §11.3, §13). Its rules (brief §2): a frame leaves
+//! on every tick; a late layer means a clean frame, never a late or frozen
+//! one; its real-time threads never allocate, lock or do I/O once running
+//! (SPEC §3.4).
+//!
+//! The supervisor (SPEC §3.3, §15) is card M4-05 and is not in this crate
+//! yet. This crate never depends on `notele-vision`, `notele-matte` or
+//! `notele-render` (SPEC §16): the `lint-crates` gate checks it.
+
+pub mod video;
 
 #[cfg(test)]
 mod tests {

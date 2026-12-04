@@ -688,6 +688,12 @@ dependencies = [
 [[package]]
 name = "notele-engine"
 version = "0.0.0"
+dependencies = [
+ "notele-core",
+ "notele-io",
+ "notele-ipc",
+ "toml",
+]
 
 [[package]]
 name = "notele-io"

@@ -88,7 +88,7 @@ The video core itself is the remaining single point of failure in composited mod
 
 ### 3.4 Real-time behaviour of the video core
 
-- Threads: capture, output (driven by the output device's tick), and mix. Each runs `SCHED_FIFO` (through `rtkit` or `CAP_SYS_NICE`, set up by the installer, never by agents), pinned to cores kept free of the GPU processes. Memory is locked (`mlockall`) and pre-allocated at start-up.
+- Threads: capture, output (driven by the output device's tick), and mix. Each runs `SCHED_FIFO` (through `rtkit` or `CAP_SYS_NICE`, set up by the installer, never by agents), pinned to cores kept free of the GPU processes. Memory is locked (`mlockall`) and pre-allocated at start-up. `SCHED_FIFO`, pinning and `mlockall` are applied by the video core from its `[rt]` configuration (D-035).
 - Real-time threads never block on I/O, locks held by non-real-time code, logging or allocation. Logs and metrics leave through bounded lock-free queues; when a queue is full, entries are dropped and the drop is counted.
 - GPU processes run at normal priority. They are the ones that may be late; the clock does not wait for them.
 
@@ -242,7 +242,7 @@ The detection budget is the tightest and least known. The spike showed a 5 GFLOP
 
 - **Analysis late for frame N:** at the pose-wait deadline render uses the newest estimate `k < N` and predicts it to N (`PoseSource::Predicted { horizon_frames: N - k }`). The gate sees the larger uncertainty (§8.2).
 - **Render late for frame N:** at the layer deadline the video core outputs frame N clean. The miss is counted (T-LAYER). After three misses within one second the render enters "degraded": it keeps graphics off for 1 s and then re-shows them through the normal fade-in. A late layer is never applied to a later frame.
-- **Mix or hand-off late:** a hard fault of the video core: counted, alarmed, and the frame is still handed over (late) rather than dropped; the device then repeats or slips one frame, which T-SOAK counts.
+- **Mix late at the tick:** the output presents that frame clean from the delay line on its tick (counted, alarmed); a mix that finishes after its tick is discarded, never applied to a later frame. **Hand-off late** (the device call returns after the next tick): counted and alarmed; the device repeats or slips one frame, which T-SOAK counts.
 - No stage ever extends `L`.
 
 ### 5.5 Two processes on one GPU
@@ -589,6 +589,7 @@ The render produces a **layer**: premultiplied fill and key for this frame, over
 - Tiles are packed into the layer buffer by a compute pass, not by texture-to-buffer copies (M2-05's choice, D-034): three passes (per-pixel terms and the active-tile marks; slot assignment; chroma filter and packing) write only the active tiles, contiguous by slot, so the readback copies `count x TILE_BYTES` with no 256-byte row padding (`COPY_BYTES_PER_ROW_ALIGNMENT` does not apply to buffer copies) and the tile count is decided on the GPU. The readback is two steps: the slot table (4 bytes per tile plus the count), then the active tiles.
 - Per pixel: alpha `A` (16-bit, 0 to 65535 for 0 to 1) at luma resolution; premultiplied luma excursion `P_Y = A * (Y'_g - 64)`; per chroma site, chroma alpha `A_c` = `[1 2 1] / 4` filter of luma alpha onto the co-sited position, and `P_C` = the same `[1 2 1] / 4` filter of the per-pixel premultiplied chroma excursion `A * (C_g - 512)` (D-031 b). Where the fill chroma `C_g` is the same at the three pixels (every flat-colour graphic) this equals `A_c * (C_g - 512)`, the Phase 1 formula; with an image fill it keeps colour edges inside the logo from bleeding into neighbouring colours in proportion to the wrong alpha. `P_C` is clamped so that `|P_C| <= A_c * 448` (the chroma excursion range). In the layer the fill codes are held in 1/16 of a code (`FILL_SCALE`, D-034), the filter's `/ 4` is left undone (`A_c` runs 0 to 4 x 65535) and every term is an exact integer, so the mix needs no floating point and the CPU and GPU statements agree bit for bit.
 - Mix in the video core: `Y'_out = clamp(round(64 + (Y'_v - 64) * (1 - A) + P_Y), 4, 1019)`; `C_out = clamp(round(512 + (C_v - 512) * (1 - A_c) + P_C), 4, 1019)`, with `round` = floor of the half-up quotient in integers. Where `A = 0` the input sample is copied, never recomputed, so passthrough is bit-exact (T-PASS).
+- **The layer ring carries these tiles as published** (D-035 a): the ring's `tile_bytes` is the compositor's `TILE_BYTES = 82,944` (20,736 little-endian `u32` words in the D-034 d order: alpha `u16` pairs, `P_Y`, then `A_c`, `P_Cb`, `P_Cr` per chroma site). The video core's mixer (`crates/engine/src/video/{layer,mix}.rs`) decodes that layout and evaluates the formulas above with the same integer `round_div` as `crates/render/src/compositor/mix.rs` (`d = 65535 x 16` luma, `262140 x 16` chroma), so the real-time mix and the offline compositor agree sample for sample.
 
 ### 11.4 Output modes
 

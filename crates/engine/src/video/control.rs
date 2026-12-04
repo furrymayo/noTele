@@ -1,0 +1,399 @@
+//! The video core's local control socket (SPEC §13.4): status, mix enable
+//! and disable (emergency clean), and the source commands card M4-07 fills
+//! in. One non-RT thread (`notele-ctl`); nothing here touches an RT thread.
+//!
+//! Request (`MsgKind::VCORE_REQUEST`, [`wire`] payload): `u32 request_id,
+//! u8 command`, then for [`command::SELECT_SOURCE`] a string. Reply
+//! (`MsgKind::VCORE_REPLY`): `u32 request_id, u8 result`, then for status
+//! and the mix commands a [`VcoreStatus`]. Every 100 ms each client that has
+//! sent a request also gets `MsgKind::VIDEO_COUNTERS` (newest wins):
+//! `u64 run, 16 x u64 counters`.
+//!
+//! `Error::Full` on a reply is never ignored: counter 12 is bumped, a line
+//! is logged and that client is closed. An ordered reply is never dropped
+//! silently and the core never waits for a client.
+
+use std::path::Path;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use notele_ipc::msg::Msg;
+use notele_ipc::status::STATUS_COUNTERS;
+use notele_ipc::wire::{Reader, WireError, Writer};
+use notele_ipc::{Conn, Error, Listener, MsgKind};
+
+use super::core::{CoreError, CoreHandle, counter, log_code};
+
+/// Request commands.
+pub mod command {
+    pub const STATUS: u8 = 1;
+    pub const MIX_ENABLE: u8 = 2;
+    pub const MIX_DISABLE: u8 = 3;
+    pub const LIST_SOURCES: u8 = 4;
+    pub const SELECT_SOURCE: u8 = 5;
+}
+
+/// Reply results.
+pub mod result {
+    pub const OK: u8 = 0;
+    /// Not available on this channel (no NDI input; card M4-07).
+    pub const NOT_AVAILABLE: u8 = 1;
+    pub const BAD_REQUEST: u8 = 2;
+}
+
+/// Most clients at once; a further one is closed at once.
+pub const MAX_CLIENTS: usize = 8;
+/// How often the thread polls its clients.
+pub const POLL: Duration = Duration::from_millis(5);
+/// How often counters are pushed to active clients.
+pub const COUNTERS_PERIOD: Duration = Duration::from_millis(100);
+
+/// A decoded request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub request_id: u32,
+    pub command: u8,
+    /// The source name of a select command.
+    pub arg: Option<String>,
+}
+
+/// The core's state as a reply carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VcoreStatus {
+    pub run: u64,
+    pub state: u32,
+    pub latency_frames: u32,
+    pub mix_enabled: bool,
+    /// 0 valid, 1 no signal, 2 wrong format.
+    pub input_signal: u8,
+    pub last_frame_plus_1: u64,
+    pub counters: [u64; STATUS_COUNTERS],
+}
+
+/// A decoded reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub request_id: u32,
+    pub result: u8,
+    pub status: Option<VcoreStatus>,
+}
+
+/// The 10 Hz counters push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountersMsg {
+    pub run: u64,
+    pub counters: [u64; STATUS_COUNTERS],
+}
+
+pub fn encode_request(request_id: u32, command: u8, arg: Option<&str>) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(request_id).u8(command);
+    if let Some(a) = arg {
+        w.str(a);
+    }
+    w.into_bytes()
+}
+
+pub fn decode_request(payload: &[u8]) -> Result<Request, WireError> {
+    let mut r = Reader::new(payload);
+    let request_id = r.u32()?;
+    let command = r.u8()?;
+    let arg = if command == command::SELECT_SOURCE {
+        Some(r.string()?)
+    } else {
+        None
+    };
+    r.finish()?;
+    Ok(Request {
+        request_id,
+        command,
+        arg,
+    })
+}
+
+fn put_status(w: &mut Writer, s: &VcoreStatus) {
+    w.u64(s.run)
+        .u32(s.state)
+        .u32(s.latency_frames)
+        .bool(s.mix_enabled)
+        .u8(s.input_signal)
+        .u64(s.last_frame_plus_1);
+    for c in &s.counters {
+        w.u64(*c);
+    }
+}
+
+fn get_counters(r: &mut Reader<'_>) -> Result<[u64; STATUS_COUNTERS], WireError> {
+    let mut counters = [0u64; STATUS_COUNTERS];
+    for c in counters.iter_mut() {
+        *c = r.u64()?;
+    }
+    Ok(counters)
+}
+
+pub fn encode_reply(reply: &Reply) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(reply.request_id).u8(reply.result);
+    if let Some(s) = &reply.status {
+        put_status(&mut w, s);
+    }
+    w.into_bytes()
+}
+
+pub fn decode_reply(payload: &[u8]) -> Result<Reply, WireError> {
+    let mut r = Reader::new(payload);
+    let request_id = r.u32()?;
+    let result = r.u8()?;
+    let status = if r.remaining() > 0 {
+        let run = r.u64()?;
+        let state = r.u32()?;
+        let latency_frames = r.u32()?;
+        let mix_enabled = r.bool()?;
+        let input_signal = r.u8()?;
+        let last_frame_plus_1 = r.u64()?;
+        let counters = get_counters(&mut r)?;
+        Some(VcoreStatus {
+            run,
+            state,
+            latency_frames,
+            mix_enabled,
+            input_signal,
+            last_frame_plus_1,
+            counters,
+        })
+    } else {
+        None
+    };
+    r.finish()?;
+    Ok(Reply {
+        request_id,
+        result,
+        status,
+    })
+}
+
+pub fn encode_counters(m: &CountersMsg) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u64(m.run);
+    for c in &m.counters {
+        w.u64(*c);
+    }
+    w.into_bytes()
+}
+
+pub fn decode_counters(payload: &[u8]) -> Result<CountersMsg, WireError> {
+    let mut r = Reader::new(payload);
+    let run = r.u64()?;
+    let counters = get_counters(&mut r)?;
+    r.finish()?;
+    Ok(CountersMsg { run, counters })
+}
+
+fn status_of(h: &CoreHandle) -> VcoreStatus {
+    VcoreStatus {
+        run: h.run().0,
+        state: h.state() as u32,
+        latency_frames: h.latency_frames(),
+        mix_enabled: h.mix_enabled(),
+        input_signal: h.input_signal().min(2) as u8,
+        last_frame_plus_1: h.last_frame_plus_1(),
+        counters: h.counters(),
+    }
+}
+
+/// Answers one request; the reply is encoded by the caller.
+pub fn handle_request(h: &CoreHandle, req: &Request) -> Reply {
+    let (result, status) = match req.command {
+        command::STATUS => (result::OK, Some(status_of(h))),
+        command::MIX_ENABLE => {
+            h.set_mix_enabled(true);
+            (result::OK, Some(status_of(h)))
+        }
+        command::MIX_DISABLE => {
+            h.set_mix_enabled(false);
+            (result::OK, Some(status_of(h)))
+        }
+        command::LIST_SOURCES | command::SELECT_SOURCE => (result::NOT_AVAILABLE, None),
+        _ => (result::BAD_REQUEST, None),
+    };
+    Reply {
+        request_id: req.request_id,
+        result,
+        status,
+    }
+}
+
+struct Client {
+    conn: Conn,
+    /// Has sent at least one request: gets the counters push.
+    active: bool,
+    id: u64,
+}
+
+/// Binds the socket now (so a bad path fails the start) and runs the thread.
+pub fn spawn_control(
+    path: &Path,
+    handle: CoreHandle,
+) -> Result<JoinHandle<Result<(), CoreError>>, CoreError> {
+    let listener = Listener::bind(path)?;
+    std::thread::Builder::new()
+        .name("notele-ctl".into())
+        .spawn(move || run_control(listener, &handle))
+        .map_err(|e| CoreError::Thread(format!("spawning notele-ctl: {e}")))
+}
+
+/// The control loop: returns when the core stops. Dropping the listener
+/// removes the socket file.
+pub fn run_control(listener: Listener, h: &CoreHandle) -> Result<(), CoreError> {
+    let mut clients: Vec<Client> = Vec::new();
+    let mut next_id = 1u64;
+    let mut msgs: Vec<Msg> = Vec::new();
+    let mut last_push = std::time::Instant::now();
+    while !h.aux_stopped() {
+        // New clients.
+        loop {
+            match listener.accept() {
+                Ok(Some(conn)) => {
+                    if clients.len() >= MAX_CLIENTS {
+                        eprintln!(
+                            "notele-video: {}",
+                            log_code::format([
+                                log_code::CONTROL_CLIENT_LIMIT,
+                                MAX_CLIENTS as u64 + 1,
+                                0,
+                                0
+                            ])
+                        );
+                        drop(conn);
+                    } else {
+                        clients.push(Client {
+                            conn,
+                            active: false,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(CoreError::Ipc(e)),
+            }
+        }
+        // Requests.
+        let push_counters = last_push.elapsed() >= COUNTERS_PERIOD;
+        if push_counters {
+            last_push = std::time::Instant::now();
+        }
+        let counters_payload = push_counters.then(|| {
+            encode_counters(&CountersMsg {
+                run: h.run().0,
+                counters: h.counters(),
+            })
+        });
+        let mut i = 0;
+        while i < clients.len() {
+            let keep = serve(h, &mut clients[i], &mut msgs, counters_payload.as_deref());
+            if keep {
+                i += 1;
+            } else {
+                clients.swap_remove(i);
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+    drop(listener);
+    Ok(())
+}
+
+/// One client's turn; `false` = drop the client.
+fn serve(h: &CoreHandle, c: &mut Client, msgs: &mut Vec<Msg>, counters: Option<&[u8]>) -> bool {
+    msgs.clear();
+    match c.conn.recv(msgs) {
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    for m in msgs.iter() {
+        if m.kind != MsgKind::VCORE_REQUEST {
+            continue;
+        }
+        c.active = true;
+        let reply = match decode_request(&m.payload) {
+            Ok(req) => handle_request(h, &req),
+            Err(_) => Reply {
+                request_id: Reader::new(&m.payload).u32().unwrap_or(0),
+                result: result::BAD_REQUEST,
+                status: None,
+            },
+        };
+        match c.conn.send(MsgKind::VCORE_REPLY, &encode_reply(&reply)) {
+            Ok(_) => {}
+            Err(Error::Full { queued, .. }) => {
+                h.bump(counter::CONTROL_REFUSED);
+                eprintln!(
+                    "notele-video: {}",
+                    log_code::format([log_code::CONTROL_REFUSED, queued as u64, c.id, 0])
+                );
+                return false;
+            }
+            Err(_) => return false,
+        }
+    }
+    if c.active
+        && let Some(p) = counters
+        && c.conn.send(MsgKind::VIDEO_COUNTERS, p).is_err()
+    {
+        return false;
+    }
+    c.conn.flush().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_and_reply_round_trip() {
+        let r = decode_request(&encode_request(7, command::STATUS, None)).unwrap();
+        assert_eq!(
+            r,
+            Request {
+                request_id: 7,
+                command: command::STATUS,
+                arg: None
+            }
+        );
+        let r = decode_request(&encode_request(8, command::SELECT_SOURCE, Some("cam 2"))).unwrap();
+        assert_eq!(r.arg.as_deref(), Some("cam 2"));
+        // A select without its string, or trailing bytes, is malformed.
+        assert!(decode_request(&encode_request(9, command::SELECT_SOURCE, None)).is_err());
+        assert!(decode_request(&encode_request(9, command::STATUS, Some("x"))).is_err());
+        assert!(decode_request(&[1, 2]).is_err());
+
+        let mut counters = [0u64; STATUS_COUNTERS];
+        counters[12] = 3;
+        let reply = Reply {
+            request_id: 7,
+            result: result::OK,
+            status: Some(VcoreStatus {
+                run: 99,
+                state: 2,
+                latency_frames: 4,
+                mix_enabled: false,
+                input_signal: 1,
+                last_frame_plus_1: 120,
+                counters,
+            }),
+        };
+        let bytes = encode_reply(&reply);
+        assert_eq!(bytes.len(), 4 + 1 + 8 + 4 + 4 + 1 + 1 + 8 + 16 * 8);
+        assert_eq!(decode_reply(&bytes).unwrap(), reply);
+        let bare = Reply {
+            request_id: 1,
+            result: result::NOT_AVAILABLE,
+            status: None,
+        };
+        assert_eq!(decode_reply(&encode_reply(&bare)).unwrap(), bare);
+        assert!(decode_reply(&bytes[..bytes.len() - 1]).is_err());
+        let cm = CountersMsg { run: 5, counters };
+        assert_eq!(decode_counters(&encode_counters(&cm)).unwrap(), cm);
+    }
+}
