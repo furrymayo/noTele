@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use super::def::{
     ActionDef, AnchorComp, ArcComp, Comp, ConstDef, DerivedDef, FamilyDef, FamilyShape,
-    GraphicTemplate, ParamDef, PointComp, PresetDef, StateDecl, StripeTemplate, TemplateShape,
-    VarDecl,
+    GraphicTemplate, ImageComp, ParamDef, PointComp, PresetDef, StateDecl, StripeTemplate,
+    TemplateShape, VarDecl,
 };
 use super::error::{LoadErrors, Sink, Span};
 use super::expr::check::{self, CheckFail, EnumDecl, NameKind, Names, Scope};
@@ -84,7 +84,7 @@ impl Raw {
     }
 }
 
-struct Loader<'s, 't> {
+pub(super) struct Loader<'s, 't> {
     sink: &'s mut Sink<'t>,
     names: Names,
     /// Parameter values, then constant values, by `Slot::Const` index.
@@ -92,6 +92,71 @@ struct Loader<'s, 't> {
     /// How many parameters lead `consts` (the constants start there).
     param_count: usize,
     sources: Vec<Source>,
+}
+
+/// How `[[graphic]]` tables are read: in a sport file (rule graphics, with
+/// state in scope) or in a graphics file (docs/SPEC.md §9.5: constants and
+/// parameters only, `visible` a literal, `area.image` allowed).
+pub(super) enum GraphicsMode<'a> {
+    Sport,
+    File(&'a GraphicsFileContext),
+}
+
+/// What a graphics file's `[[graphic]]` tables may refer to.
+pub(super) struct GraphicsFileContext {
+    /// `[[image]]` ids in file order, each with the `ImageId` it was given.
+    pub images: Vec<(String, crate::scene::ImageId)>,
+    /// The sport's rule graphics (id, name): a collision is an error.
+    pub sport_graphics: Vec<(GraphicId, String)>,
+}
+
+impl<'s, 't> Loader<'s, 't> {
+    /// A loader whose names and values are a loaded sport's units,
+    /// parameters and constants (for graphics files, docs/SPEC.md §9.5).
+    pub(super) fn for_sport(sink: &'s mut Sink<'t>, sport: &SportDefinition) -> Self {
+        let mut names = Names::with_loop_vars();
+        for (u, m) in &sport.units {
+            let _ = names.declare(u, NameKind::Unit(*m));
+        }
+        for (i, e) in sport.enums.iter().enumerate() {
+            let _ = names.declare(&e.name, NameKind::EnumType(i));
+        }
+        names.enums = sport.enums.clone();
+        let base = sport.parameters.len();
+        for (i, p) in sport.parameters.iter().enumerate() {
+            let _ = names.declare(&p.name, NameKind::Param(i));
+            names
+                .const_ty
+                .push(Some(ty_of_value(&sport.enums, &p.value)));
+        }
+        for (i, c) in sport.constants.iter().enumerate() {
+            let _ = names.declare(&c.name, NameKind::Const(base + i));
+            names
+                .const_ty
+                .push(Some(ty_of_value(&sport.enums, &c.value)));
+        }
+        Loader {
+            sink,
+            names,
+            consts: sport.const_values.clone(),
+            param_count: base,
+            sources: Vec::new(),
+        }
+    }
+
+    pub(super) fn consts(&self) -> &[f64] {
+        &self.consts
+    }
+}
+
+/// The expression type of a public value.
+fn ty_of_value(enums: &[EnumDecl], v: &super::Value) -> Ty {
+    match v {
+        super::Value::Number(_) => Ty::Number,
+        super::Value::Length(_) => Ty::Length,
+        super::Value::Bool(_) => Ty::Bool,
+        super::Value::Enum(e) => Ty::Enum(enums.iter().position(|d| d.name == e.ty).unwrap_or(0)),
+    }
 }
 
 /// Reads an expression's text. Numbers and booleans are accepted as
@@ -742,6 +807,56 @@ impl Loader<'_, '_> {
         let path = t.key_path(key);
         let item = t.require(key, self.sink)?;
         self.expr(item, &path, scope, Want::Exactly(Ty::Length))
+    }
+
+    /// The optional `image = { id, x_min, x_max, y_min, y_max }` of an area
+    /// in a graphics file (docs/SPEC.md §9.5). `Some(None)` when absent,
+    /// `None` when present and bad.
+    fn area_image(
+        &mut self,
+        t: &mut TableReader<'_>,
+        scope: &Scope<'_>,
+        ctx: &GraphicsFileContext,
+    ) -> Option<Option<ImageComp>> {
+        let Some(item) = t.get("image") else {
+            return Some(None);
+        };
+        let path = t.key_path("image");
+        let mut it = TableReader::new(item, &path, self.sink)?;
+        let id = it
+            .require("id", self.sink)
+            .and_then(|v| as_str(v, &join(&path, "id"), self.sink).map(|s| (v, s)))
+            .and_then(
+                |(v, s)| match ctx.images.iter().find(|(name, _)| name == s) {
+                    Some((_, id)) => Some(*id),
+                    None => {
+                        self.sink.span(
+                            v.span,
+                            &join(&path, "id"),
+                            format!("no [[image]] has id '{s}'"),
+                        );
+                        None
+                    }
+                },
+            );
+        let len = |it: &mut TableReader<'_>, key: &str, this: &mut Self| {
+            let k = join(&path, key);
+            let item = it.require(key, this.sink)?;
+            this.expr(item, &k, scope, Want::Exactly(Ty::Length))
+        };
+        let x_min = len(&mut it, "x_min", self);
+        let x_max = len(&mut it, "x_max", self);
+        let y_min = len(&mut it, "y_min", self);
+        let y_max = len(&mut it, "y_max", self);
+        it.finish(self.sink);
+        Some(Some(ImageComp {
+            id: id?,
+            x_min: x_min?,
+            x_max: x_max?,
+            y_min: y_min?,
+            y_max: y_max?,
+            key: path,
+        }))
     }
 
     /// The keys of `shape = "arc"`: `centre`, `radius`, `start`, `sweep`,
@@ -1444,14 +1559,21 @@ impl Loader<'_, '_> {
         self.expr(item, &path, scope, Want::Exactly(Ty::Number))
     }
 
-    fn graphics(&mut self, item: Option<&Item>) -> Vec<GraphicTemplate> {
+    pub(super) fn graphics(
+        &mut self,
+        item: Option<&Item>,
+        mode: &GraphicsMode<'_>,
+    ) -> Vec<GraphicTemplate> {
         let mut out: Vec<GraphicTemplate> = Vec::new();
         let Some(item) = item else { return out };
         let Some(arr) = as_array(item, "graphic", self.sink) else {
             return out;
         };
         let names = self.names.clone();
-        let scope = Scope::rules(&names);
+        let scope = match mode {
+            GraphicsMode::Sport => Scope::rules(&names),
+            GraphicsMode::File(_) => Scope::constants(&names),
+        };
         for (i, it) in arr.iter().enumerate() {
             let path = indexed("graphic", i);
             let Some(mut t) = TableReader::new(it, &path, self.sink) else {
@@ -1483,8 +1605,19 @@ impl Loader<'_, '_> {
                         Plane::UnderForeground
                     }
                 });
-            let visible = t.require("visible", self.sink).and_then(|v| {
-                self.expr(v, &t.key_path("visible"), &scope, Want::Exactly(Ty::Bool))
+            let visible = t.require("visible", self.sink).and_then(|v| match mode {
+                GraphicsMode::Sport => {
+                    self.expr(v, &t.key_path("visible"), &scope, Want::Exactly(Ty::Bool))
+                }
+                // A graphics file has no state: `visible` is a literal.
+                GraphicsMode::File(_) => as_bool(v, &t.key_path("visible"), self.sink).map(|b| {
+                    Comp::synthetic(
+                        Node::Lit(if b { 1.0 } else { 0.0 }),
+                        Ty::Bool,
+                        &t.key_path("visible"),
+                        v.span,
+                    )
+                }),
             });
             let fade = t
                 .require("take_fade_frames", self.sink)
@@ -1568,9 +1701,20 @@ impl Loader<'_, '_> {
                 Some("arc") => self
                     .arc(&mut t, &scope)
                     .map(|arc| TemplateShape::Arc(Box::new(arc))),
-                Some(_) => self
-                    .vertices(&mut t, &scope)
-                    .map(|vertices| TemplateShape::Area { vertices }),
+                Some(_) => {
+                    let vertices = self.vertices(&mut t, &scope);
+                    let image = match mode {
+                        GraphicsMode::Sport => Some(None),
+                        GraphicsMode::File(ctx) => self.area_image(&mut t, &scope, ctx),
+                    };
+                    match (vertices, image) {
+                        (Some(vertices), Some(image)) => Some(TemplateShape::Area {
+                            vertices,
+                            image: image.map(Box::new),
+                        }),
+                        _ => None,
+                    }
+                }
                 None => None,
             };
             let colour = {
@@ -1626,6 +1770,26 @@ impl Loader<'_, '_> {
                     format!("graphic name '{name}' is already used"),
                 );
                 continue;
+            }
+            if let GraphicsMode::File(ctx) = mode {
+                if let Some((_, taken)) = ctx.sport_graphics.iter().find(|(sid, _)| *sid == id) {
+                    let span = id_item.map_or(it.span, |v| v.span);
+                    self.sink.span(
+                        span,
+                        &join(&path, "id"),
+                        format!("graphic id {} is the sport's rule graphic '{taken}'", id.0),
+                    );
+                    continue;
+                }
+                if ctx.sport_graphics.iter().any(|(_, n)| *n == name) {
+                    let span = name_item.map_or(it.span, |v| v.span);
+                    self.sink.span(
+                        span,
+                        &join(&path, "name"),
+                        format!("graphic name '{name}' is one of the sport's rule graphics"),
+                    );
+                    continue;
+                }
             }
             let (
                 Some(plane),
@@ -2031,7 +2195,7 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
     let families = ld.families(top.get("family"));
     let state = ld.state(top.get("state"));
     let derived = ld.derived(top.get("derived"));
-    let graphics = ld.graphics(top.get("graphic"));
+    let graphics = ld.graphics(top.get("graphic"), &GraphicsMode::Sport);
     let actions = ld.actions(top.get("action"), &state);
     top.finish(ld.sink);
 

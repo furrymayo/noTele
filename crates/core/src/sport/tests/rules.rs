@@ -218,7 +218,7 @@ fn red_zone_tint_in_both_directions() {
     assert_eq!(colour(tint), (0.90, 0.10, 0.10));
     assert_eq!(tint.style.opacity, 0.25);
     match &tint.shape {
-        Shape::Area { vertices } => {
+        Shape::Area { vertices, .. } => {
             assert_eq!(vertices.len(), 4);
             let xs: Vec<f64> = vertices.iter().map(|p| p.x).collect();
             assert!(
@@ -250,7 +250,7 @@ fn red_zone_tint_in_both_directions() {
     let b = d.graphics(&s, &none());
     let tint = graphic(&b, 3);
     match &tint.shape {
-        Shape::Area { vertices } => {
+        Shape::Area { vertices, .. } => {
             let xs: Vec<f64> = vertices.iter().map(|p| p.x).collect();
             assert!(
                 xs.iter().any(|x| close(*x, -30.0 * YD))
@@ -484,7 +484,7 @@ fn toy_sport_runs_with_no_code_change() {
     let b = d.graphics(&s, &none());
     assert_eq!(b.graphics.len(), 3);
     match &graphic(&b, 2).shape {
-        Shape::Area { vertices } => {
+        Shape::Area { vertices, .. } => {
             let (x0, x1) = vertices
                 .iter()
                 .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {

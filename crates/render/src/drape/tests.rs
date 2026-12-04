@@ -118,6 +118,7 @@ fn anchor_heading_rotates_about_origin() {
             SurfacePoint::new(2.0, 0.0),
             SurfacePoint::new(0.0, 1.0),
         ],
+        image: None,
     };
     let o = outline(&anchor, &area).unwrap();
     assert!((o[1].x - 5.0).abs() < 1e-12 && (o[1].y - 3.0).abs() < 1e-12);
@@ -152,6 +153,7 @@ fn bad_shapes_are_errors() {
     );
     let two = Shape::Area {
         vertices: vec![SurfacePoint::new(0.0, 0.0), SurfacePoint::new(1.0, 0.0)],
+        image: None,
     };
     assert_eq!(
         outline(&field(0.0, 0.0), &two),
@@ -275,6 +277,7 @@ fn area_around_the_whole_view_becomes_the_view_region() {
             SurfacePoint::new(50.0, 30.0),
             SurfacePoint::new(-50.0, 30.0),
         ],
+        image: None,
     };
     let xy = outline(&field(0.0, 0.0), &big).unwrap();
     let d = drape(&cam, &SurfaceModel::Flat, &r, &xy).unwrap();
@@ -331,6 +334,7 @@ fn tessellation_meets_spec_bound_over_random_poses_and_surfaces() {
                     SurfacePoint::new(7.0, -3.0),
                     SurfacePoint::new(0.0, 8.0),
                 ],
+                image: None,
             },
         ] {
             let xy = outline(&field(c.x, c.y), &shape).unwrap();

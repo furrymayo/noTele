@@ -35,6 +35,7 @@ pub mod compositor;
 pub mod drape;
 pub mod draw;
 pub mod gpu;
+pub mod image;
 pub mod keyer;
 pub mod synline;
 

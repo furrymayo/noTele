@@ -18,7 +18,7 @@ use super::{
 };
 use crate::field::ArcBand;
 use crate::geometry::SurfacePoint;
-use crate::scene::{Anchor, Graphic, GraphicId, Rgb709, Shape, Style};
+use crate::scene::{Anchor, AreaImage, Graphic, GraphicId, Rgb709, Shape, Style};
 
 /// A value rejected by a state variable or parameter declaration.
 #[derive(Clone, Debug, PartialEq)]
@@ -469,7 +469,7 @@ fn unit_range(c: &Comp, env: &Env<'_>, what: &str) -> Result<f32, String> {
 }
 
 /// `Ok(None)` when not visible.
-fn evaluate_template(
+pub(crate) fn evaluate_template(
     g: &super::def::GraphicTemplate,
     env: &Env<'_>,
 ) -> Result<Option<Graphic>, String> {
@@ -508,7 +508,7 @@ fn evaluate_template(
                 width_m: w,
             }
         }
-        TemplateShape::Area { vertices } => {
+        TemplateShape::Area { vertices, image } => {
             let mut pts = Vec::with_capacity(vertices.len());
             for v in vertices {
                 pts.push(SurfacePoint {
@@ -519,7 +519,29 @@ fn evaluate_template(
             if let Err(area) = normalise_ccw(&mut pts) {
                 return Err(format!("area polygon is degenerate (area {area:e} m^2)"));
             }
-            Shape::Area { vertices: pts }
+            let image = match image {
+                None => None,
+                Some(im) => {
+                    let ai = AreaImage {
+                        image: im.id,
+                        x_min_m: ev(&im.x_min, env)?,
+                        x_max_m: ev(&im.x_max, env)?,
+                        y_min_m: ev(&im.y_min, env)?,
+                        y_max_m: ev(&im.y_max, env)?,
+                    };
+                    if !ai.is_valid() {
+                        return Err(format!(
+                            "image rectangle is empty or not finite (x {}..{} m, y {}..{} m; {})",
+                            ai.x_min_m, ai.x_max_m, ai.y_min_m, ai.y_max_m, im.key
+                        ));
+                    }
+                    Some(ai)
+                }
+            };
+            Shape::Area {
+                vertices: pts,
+                image,
+            }
         }
         TemplateShape::Arc(arc) => {
             let centre = SurfacePoint {

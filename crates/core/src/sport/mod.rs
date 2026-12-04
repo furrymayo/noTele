@@ -15,6 +15,7 @@
 mod def;
 mod error;
 mod expr;
+pub mod graphics;
 mod layout;
 mod load;
 mod reader;

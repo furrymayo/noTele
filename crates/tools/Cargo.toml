@@ -24,6 +24,7 @@ notele-io = { path = "../io", optional = true }
 # exact value the writer printed (docs/DECISIONS.md D-022); the default parser
 # can be off by one ulp. No extra crates.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+png.workspace = true
 
 [lints]
 workspace = true

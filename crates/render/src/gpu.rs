@@ -164,19 +164,22 @@ impl GpuContext {
 }
 
 /// Size in bytes of one `Frame` record of `field.wgsl` (six `vec4<f32>`).
-pub const FRAME_UNIFORM_BYTES: usize = 6 * 16;
+pub const FRAME_UNIFORM_BYTES: usize = 7 * 16;
 
 /// The `f32` per-frame values the GPU projection needs, in `field.wgsl`'s
 /// `Frame` layout: the rotation rows, focal length, principal point,
-/// distortion and raster (SPEC §4.8). The projection centre is not
-/// uploaded: geometry arrives already relative to it.
-pub fn frame_uniform(cam: &CameraModel) -> [f32; 24] {
+/// distortion, raster (SPEC §4.8), and for image fills (SPEC §11.2) the
+/// projection centre and the surface's closed form `z = -k y^2`
+/// (`k_per_m`, 0 for a flat field). Vertex geometry still arrives relative
+/// to the centre; only the per-pixel unprojection reads it.
+pub fn frame_uniform_with(cam: &CameraModel, k_per_m: f64) -> [f32; 28] {
     let r = cam.rotation();
     let f = cam.pose.ptz.focal_px;
     let pp = cam.principal_point;
     let k = cam.pose.distortion;
+    let c = cam.centre();
     let row = |i: usize| [r.m[i][0] as f32, r.m[i][1] as f32, r.m[i][2] as f32, 0.0];
-    let [a, b, c] = [row(0), row(1), row(2)];
+    let [a, b, cc] = [row(0), row(1), row(2)];
     [
         a[0],
         a[1],
@@ -186,10 +189,10 @@ pub fn frame_uniform(cam: &CameraModel) -> [f32; 24] {
         b[1],
         b[2],
         b[3],
-        c[0],
-        c[1],
-        c[2],
-        c[3],
+        cc[0],
+        cc[1],
+        cc[2],
+        cc[3],
         f as f32,
         pp.u as f32,
         pp.v as f32,
@@ -202,7 +205,16 @@ pub fn frame_uniform(cam: &CameraModel) -> [f32; 24] {
         cam.raster.height as f32,
         0.0,
         0.0,
+        c.x as f32,
+        c.y as f32,
+        c.z as f32,
+        k_per_m as f32,
     ]
+}
+
+/// [`frame_uniform_with`] for a flat surface (`k = 0`).
+pub fn frame_uniform(cam: &CameraModel) -> [f32; 28] {
+    frame_uniform_with(cam, 0.0)
 }
 
 /// Little-endian bytes of a slice of `f32`.
@@ -335,7 +347,7 @@ mod tests {
 
     #[test]
     fn frame_uniform_matches_the_wgsl_layout() {
-        assert_eq!(FRAME_UNIFORM_BYTES, 24 * 4);
+        assert_eq!(FRAME_UNIFORM_BYTES, 28 * 4);
         let mut rng = notele_core::conformance::SplitMix64::new(3);
         let cam = notele_core::conformance::random_camera(&mut rng);
         let u = frame_uniform(&cam);

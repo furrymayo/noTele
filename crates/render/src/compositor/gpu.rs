@@ -342,12 +342,40 @@ impl LayerBuilder {
         matte: Option<&Matte>,
         gain: f32,
     ) -> Result<(TileLayer, Readback, Vec<ItemStats>), BuildError> {
+        self.build_with(
+            gpu,
+            renderer,
+            cam,
+            surface,
+            items,
+            &crate::image::ImageStore::new(),
+            frame,
+            matte,
+            gain,
+        )
+    }
+
+    /// [`LayerBuilder::build`] with the images the items' fills refer to
+    /// (card M2-12).
+    #[allow(clippy::too_many_arguments, reason = "one frame's inputs")]
+    pub fn build_with(
+        &self,
+        gpu: &GpuContext,
+        renderer: &FieldGraphicsRenderer,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+        images: &crate::image::ImageStore,
+        frame: &Frame,
+        matte: Option<&Matte>,
+        gain: f32,
+    ) -> Result<(TileLayer, Readback, Vec<ItemStats>), BuildError> {
         let mut enc = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("compositor frame"),
             });
-        let stats = renderer.encode(gpu, &mut enc, cam, surface, items)?;
+        let stats = renderer.encode_with(gpu, &mut enc, cam, surface, items, images)?;
         self.encode(gpu, &mut enc, renderer, frame, matte, gain)?;
         let (layer, readback) = self.read_back(gpu, enc)?;
         Ok((layer, readback, stats))

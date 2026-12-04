@@ -6,10 +6,83 @@
 
 use crate::field::{ArcBand, ArcError};
 use crate::geometry::{FieldVector, SurfacePoint};
+use std::path::PathBuf;
 
 /// Identifies a graphic within a show. Stable across scene revisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GraphicId(pub u32);
+
+/// Identifies an image a scene's graphics use (SPEC §9.1, §9.4). Stable
+/// across scene revisions; the render keeps the loaded texture by this id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ImageId(pub u32);
+
+/// Largest image side the render accepts, texels (SPEC §9.4).
+pub const MAX_IMAGE_SIDE: u32 = 4096;
+/// Most images one channel's scene may name (SPEC §9.4).
+pub const MAX_IMAGES_PER_CHANNEL: usize = 16;
+/// Texture memory budget per channel, bytes (SPEC §9.4).
+pub const MAX_IMAGE_TEXTURE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// One image a scene snapshot names (SPEC §9.4): where the render process
+/// finds the PNG, the SHA-256 the file must have and the size it must
+/// decode to. The render loads it once, off the frame path; a file that is
+/// missing, fails the hash, exceeds the limits or carries colour metadata
+/// other than sRGB/BT.709 (SPEC §6.2) leaves its graphics undrawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneImage {
+    pub id: ImageId,
+    /// Path on the render machine.
+    pub path: PathBuf,
+    /// SHA-256 of the file's bytes.
+    pub sha256: [u8; 32],
+    pub width: u32,
+    pub height: u32,
+}
+
+/// An image fill on an [`Shape::Area`] (SPEC §9.1): the whole image covers
+/// the local rectangle `x_min..x_max`, `y_min..y_max` (metres in the
+/// anchor's frame); image column `u` runs along local `+x`, image row `v`
+/// toward local `-y`, so it reads upright for a camera looking along local
+/// `+y`. The polygon clips the image; outside the rectangle the image is
+/// transparent. With an image the style colour is ignored (SPEC §11.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaImage {
+    pub image: ImageId,
+    pub x_min_m: f64,
+    pub x_max_m: f64,
+    pub y_min_m: f64,
+    pub y_max_m: f64,
+}
+
+impl AreaImage {
+    /// The rectangle is finite and non-empty.
+    pub fn is_valid(&self) -> bool {
+        [self.x_min_m, self.x_max_m, self.y_min_m, self.y_max_m]
+            .iter()
+            .all(|v| v.is_finite())
+            && self.x_min_m < self.x_max_m
+            && self.y_min_m < self.y_max_m
+    }
+
+    /// Image-normalised coordinates `(s, t)` of a local point: `s` runs
+    /// `0..1` from `x_min` to `x_max`, `t` from `y_max` (top row) to
+    /// `y_min`. Outside `0..1` the point is off the image.
+    pub fn normalised(&self, local: SurfacePoint) -> (f64, f64) {
+        (
+            (local.x - self.x_min_m) / (self.x_max_m - self.x_min_m),
+            (self.y_max_m - local.y) / (self.y_max_m - self.y_min_m),
+        )
+    }
+
+    /// Texel coordinates of a local point for an image of `width` x
+    /// `height` texels (SPEC §4.4 convention: texel `(i, j)` is centred on
+    /// `(i + 0.5, j + 0.5)`).
+    pub fn texel(&self, local: SurfacePoint, width: u32, height: u32) -> (f64, f64) {
+        let (s, t) = self.normalised(local);
+        (s * f64::from(width), t * f64::from(height))
+    }
+}
 
 /// Identifies a tracked object (Phase 3: players, ball). Declared now so the
 /// anchor model is complete; no tracker produces one in Phase 1.
@@ -70,8 +143,12 @@ pub enum Shape {
         b: SurfacePoint,
         width_m: f64,
     },
-    /// A filled polygon on the surface, counter-clockwise from above.
-    Area { vertices: Vec<SurfacePoint> },
+    /// A filled polygon on the surface, counter-clockwise from above,
+    /// optionally filled with an image (SPEC §9.1).
+    Area {
+        vertices: Vec<SurfacePoint>,
+        image: Option<AreaImage>,
+    },
     /// A circular band in anchor-local coordinates (SPEC §9.1); the sweep may be negative.
     Arc {
         centre: SurfacePoint,
@@ -95,6 +172,14 @@ impl Shape {
             } => Some(ArcBand::new(
                 *centre, *radius_m, *start_rad, *sweep_rad, *width_m,
             )),
+            _ => None,
+        }
+    }
+
+    /// The image fill of an area, `None` for other shapes and plain areas.
+    pub fn image(&self) -> Option<&AreaImage> {
+        match self {
+            Shape::Area { image, .. } => image.as_ref(),
             _ => None,
         }
     }
@@ -136,4 +221,6 @@ pub struct SceneSnapshot {
     /// Monotonic per show; the render process ignores older revisions.
     pub revision: u64,
     pub graphics: Vec<Graphic>,
+    /// The images the graphics' fills refer to (SPEC §9.4).
+    pub images: Vec<SceneImage>,
 }

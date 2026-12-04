@@ -272,7 +272,7 @@ pub fn shape_outline(anchor: &Anchor, shape: &Shape) -> Result<ShapeOutline, Sha
                 SurfacePoint::new(a.x + nx, a.y + ny),
             ]))
         }
-        Shape::Area { vertices } => {
+        Shape::Area { vertices, .. } => {
             if vertices.len() < 3 {
                 return Err(ShapeError::TooFewVertices);
             }

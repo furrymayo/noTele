@@ -46,6 +46,31 @@ pub trait Surface {
     fn intersect(&self, ray: &FieldRay) -> Option<FieldPoint> {
         march_intersect(self, ray)
     }
+
+    /// The surface as a closed form the GPU can intersect per pixel (SPEC
+    /// §11.2 image fill): `z = -k y^2` for a flat (`k = 0`) or crowned
+    /// field, `None` (the default) when there is no such form (a surveyed
+    /// grid). Where it is `Some`, it must equal `height_m` inside the
+    /// venue's extent; the per-pixel unprojection is only used there.
+    fn quadric(&self) -> Option<SurfaceQuadric> {
+        None
+    }
+}
+
+/// `z = -k_per_m * y^2`: the closed form of a flat or crowned surface
+/// (SPEC §4.2) for per-pixel unprojection on the GPU (SPEC §11.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceQuadric {
+    /// `crown_height_m / half_width_m^2`; zero for a flat field.
+    pub k_per_m: f64,
+}
+
+impl SurfaceQuadric {
+    pub const FLAT: SurfaceQuadric = SurfaceQuadric { k_per_m: 0.0 };
+
+    pub fn height_m(&self, y: f64) -> f64 {
+        -self.k_per_m * y * y
+    }
 }
 
 /// Rays are followed at most this far, metres (much larger than any venue).
@@ -364,6 +389,16 @@ impl Surface for SurfaceModel {
         let p = ray.at(t);
         Some(self.point(p.surface_point()))
     }
+
+    fn quadric(&self) -> Option<SurfaceQuadric> {
+        match self {
+            SurfaceModel::Flat => Some(SurfaceQuadric::FLAT),
+            SurfaceModel::Crown(cp) => cp.valid().then(|| SurfaceQuadric {
+                k_per_m: cp.crown_height_m / (cp.half_width_m * cp.half_width_m),
+            }),
+            SurfaceModel::Grid(_) => None,
+        }
+    }
 }
 
 impl FieldExtent {
@@ -421,6 +456,13 @@ impl Surface for FieldModel {
             SurfaceModel::Flat => self.surface.intersect(ray),
             _ => march_intersect(self, ray),
         }
+    }
+
+    /// The model's closed form; exact inside the extent, which is where
+    /// image fills are drawn. `None` for a malformed extent.
+    fn quadric(&self) -> Option<SurfaceQuadric> {
+        self.extent.check().ok()?;
+        self.surface.quadric()
     }
 }
 
