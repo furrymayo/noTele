@@ -963,7 +963,7 @@ What shipped. `notele-core`: `ImageId`, `AreaImage` (the local rectangle an imag
 
 **Texture format and anisotropy (SPEC §19 open item):** `wgpu::TextureFormat::Rgba16Float`, premultiplied gamma-encoded BT.709 R'G'B'A, full mip chain built in `f64`; sampler trilinear, clamp-to-edge, `anisotropy_clamp = 16` (wgpu needs no feature for it; the adapter clamps silently to what it has). SPEC §6.2 used to describe the texture as premultiplied Y'CbCr; the M2-05 layer (D-034) is premultiplied R'G'B'A and this card's decision was that image fills ride it unchanged, so the image stays R'G'B'A and the compositor's `cs_pixel` makes the one Y'CbCr conversion per pixel, exactly as for flat colours (D-031 b's per-pixel chroma premultiplication holds; the mixed-code comparison below is bit-exact). SPEC §6.2, §11.2 and §19 now say so. The production adapter's actual anisotropy is still to be recorded here when the Linux render host exists.
 
-Measured (Mac worker host, Apple M4 Max, Metal; developer evidence; CI evidence is the lavapipe run of the same commands):
+Measured (Mac worker host, Apple M4 Max, Metal; developer evidence). CI evidence (lavapipe, llvmpipe Mesa 26.2.4, PR #26 run 47290439874): `eval logo` texel placement max 0.00075 px over 12 poses, 0 misses, 18 draws; all 23 render GPU tests pass; report verify 15 reports, 0 problems.
 
 | Check | Limit | Value |
 |---|---|---|
