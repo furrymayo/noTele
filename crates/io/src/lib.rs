@@ -21,6 +21,9 @@ pub mod file;
 #[cfg(feature = "ndi")]
 pub mod ndi;
 
+pub mod sim;
+pub mod v210;
+
 /// A writable frame buffer, normally a frame-ring slot (SPEC §13.1). Plane
 /// offsets and strides for each [`PixelLayout`] are defined in SPEC §6.3.
 pub struct FrameBufMut<'a> {
@@ -28,6 +31,11 @@ pub struct FrameBufMut<'a> {
     pub video: &'a mut [u8],
     /// Interleaved audio, 24-bit samples left-justified in `i32`.
     pub audio: &'a mut [i32],
+    /// Ancillary packets of this frame; the Vec's length is the count.
+    /// Inputs reuse the elements and capacity already in `anc` (overwrite a
+    /// packet in place, `clear` and `extend` its `user_data`, push only when
+    /// the Vec is too short), so a steady stream allocates nothing
+    /// (SPEC §3.4).
     pub anc: &'a mut Vec<AncPacket>,
 }
 

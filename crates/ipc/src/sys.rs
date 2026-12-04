@@ -1,7 +1,9 @@
 //! The only `unsafe` code in `notele-ipc` (docs/SPEC.md §16, D-033): POSIX
 //! shared memory (`shm_open`, `ftruncate`, `mmap`, `munmap`, `shm_unlink`),
 //! raw byte copies into and out of a mapping, atomic views of 8-byte words in
-//! it, and `clock_gettime(CLOCK_MONOTONIC)`.
+//! it, `clock_gettime(CLOCK_MONOTONIC)`, and the real-time thread setup the
+//! video core applies to its capture, mix and output threads (D-035:
+//! [`set_thread_fifo`], [`pin_thread`], [`lock_memory`]).
 //!
 //! Everything here is wrapped in a safe, bounds-checked interface. No Rust
 //! reference to mapped bytes ever leaves this module: callers copy in and out
@@ -42,6 +44,112 @@ pub fn now() -> MonoNs {
     let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
     MonoNs(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("{what} is applied on Linux only"),
+    )
+}
+
+/// Puts the calling thread under `SCHED_FIFO` at `priority` (1..=99) with
+/// `pthread_setschedparam` (SPEC §3.4, D-035). Linux only; elsewhere
+/// `ErrorKind::Unsupported`. Without the capability the kernel answers
+/// `EPERM`, which comes back as `ErrorKind::PermissionDenied`.
+pub fn set_thread_fifo(priority: i32) -> Result<(), io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        if !(1..=99).contains(&priority) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("SCHED_FIFO priority {priority} is outside 1..=99"),
+            ));
+        }
+        let param = libc::sched_param {
+            sched_priority: priority,
+        };
+        // SAFETY: `pthread_self()` is the calling thread, which is alive;
+        // `param` is a valid, initialised `sched_param` that outlives the
+        // call and is only read.
+        let rc =
+            unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            // pthread functions return the errno value instead of setting it.
+            Err(io::Error::from_raw_os_error(rc))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = priority;
+        Err(unsupported("SCHED_FIFO"))
+    }
+}
+
+/// Pins the calling thread to `cpus` with `sched_setaffinity` (D-035).
+/// Linux only; elsewhere `ErrorKind::Unsupported`. An empty list or a CPU
+/// index at or above `CPU_SETSIZE` is `ErrorKind::InvalidInput`.
+pub fn pin_thread(cpus: &[usize]) -> Result<(), io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        if cpus.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no CPUs given to pin the thread to",
+            ));
+        }
+        let limit = usize::try_from(libc::CPU_SETSIZE).unwrap_or(0);
+        // SAFETY: `cpu_set_t` is a plain bit array; all-zero is the empty set.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for &cpu in cpus {
+            if cpu >= limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("CPU index {cpu} is at or above CPU_SETSIZE {limit}"),
+                ));
+            }
+            // SAFETY: `cpu < CPU_SETSIZE` (checked above), so `CPU_SET` writes a
+            // bit inside `set`, a valid, exclusively borrowed `cpu_set_t`.
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+        // SAFETY: pid 0 names the calling thread; `set` is a valid
+        // `cpu_set_t` of exactly the size passed, read only by the call.
+        let rc =
+            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpus;
+        Err(unsupported("CPU pinning"))
+    }
+}
+
+/// Locks every current and future page of the process in memory with
+/// `mlockall(MCL_CURRENT | MCL_FUTURE)` (D-035). Linux only; elsewhere
+/// `ErrorKind::Unsupported`. Tests never call this.
+pub fn lock_memory() -> Result<(), io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `mlockall` takes flags only and touches no memory of ours.
+        let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(unsupported("mlockall"))
+    }
 }
 
 /// Checks a shared-memory object name: a leading `/`, then 1 to 29 of
@@ -375,5 +483,50 @@ mod tests {
         let a = now();
         let b = now();
         assert!(a.0 > 0 && b >= a);
+    }
+
+    /// D-035: on Linux the call either succeeds (a host that grants
+    /// `SCHED_FIFO`) or is refused with `EPERM`; it never panics. A bad
+    /// priority is refused before the kernel is asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fifo_is_granted_or_denied_never_a_panic() {
+        let r = std::thread::spawn(|| set_thread_fifo(1)).join().unwrap();
+        match r {
+            Ok(()) => {}
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}"),
+        }
+        assert_eq!(
+            set_thread_fifo(0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            pin_thread(&[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            pin_thread(&[usize::MAX]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // Pinning to the CPU we already run on is always allowed.
+        let r = std::thread::spawn(|| pin_thread(&[0])).join().unwrap();
+        if let Err(e) = r {
+            assert_ne!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+        }
+    }
+
+    /// Off Linux every real-time setting is reported as unsupported, so the
+    /// video core records it and goes on (D-035).
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn rt_setup_is_unsupported_off_linux() {
+        for e in [
+            set_thread_fifo(50).unwrap_err(),
+            pin_thread(&[0]).unwrap_err(),
+            lock_memory().unwrap_err(),
+        ] {
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+            assert!(e.to_string().contains("Linux only"), "{e}");
+        }
     }
 }

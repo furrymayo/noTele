@@ -180,6 +180,10 @@ if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/de
   cargo clippy -p notele-io --features file --all-targets --locked -- -D warnings
   cargo clippy -p notele-tools --features fileio --all-targets --locked -- -D warnings
   NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-io --features file --locked -- --nocapture
+  # The video core's file input and output (card M4-02, D-035) build on the
+  # same backend.
+  cargo clippy -p notele-engine --features file --all-targets --locked -- -D warnings
+  cargo test -p notele-engine --features file --locked video::
   # NDI input and record-ndi (card M2-01, D-029): build on what `file`
   # builds on. Without GStreamer's NDI plugin or the NDI runtime (CI) the
   # tests prove the "NDI unavailable" exit; the format check, widening and
@@ -291,6 +295,19 @@ else
   gates_rc=1
 fi
 rm -rf "$ipc_dir"
+# The video core's Prove run (card M4-02, D-035; T-PASS, T-AV, T-INPUT on
+# the test signal): RealTime at the house raster with input faults and a
+# late, then dead, test render; every presented frame is checked. A
+# non-zero exit (a bad frame, a changed sample outside the layer, wrong
+# audio or ancillary data, or a start error) fails the gates.
+echo "--- video core Prove run (notele-video --config tests/rtfile.toml, release)"
+video_t0=$(date +%s)
+if cargo run -q -p notele-engine --release --locked --bin notele-video -- --config tests/rtfile.toml; then
+  echo "notele-video rtfile: PASS ($(( $(date +%s) - video_t0 )) s)"
+else
+  echo "notele-video rtfile: FAIL (exit $?)" >&2
+  gates_rc=1
+fi
 # T-FILEIO (card M2-06, D-026): the file backend's boundaries on fresh
 # files, including the D-012 end-of-stream case. Without GStreamer (a dev
 # box only; CI requires it) the report records that it did not run; its
