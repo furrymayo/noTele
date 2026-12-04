@@ -231,11 +231,14 @@ if tools synth suite SYN-P1 --set ci --out "$syn_dir" \
   tools eval matte "$syn_dir" || gates_rc=1
   # T-PASS (card M2-05): the offline compositor on the reduced set's SYN-OCCL
   # clip, both frame layouts mixed every frame and checked against each other
-  # and the CPU reference; the output file is discarded with the set.
+  # and the CPU reference on every frame (--reference-every 1: the clip is
+  # 3 frames, so the default 15 would check frame 0 only and the gate would
+  # depend on which clip sorts first); the output file is discarded with the
+  # set.
   echo "--- T-PASS (composite on the reduced set's SYN-OCCL clip)"
   occl_clip=$(find "$syn_dir/SYN-OCCL" -mindepth 1 -maxdepth 1 -type d | sort | head -n 1)
   if [ -n "$occl_clip" ]; then
-    tools composite "$occl_clip" --out "$syn_dir/t-pass.mov" --markings || gates_rc=1
+    tools composite "$occl_clip" --out "$syn_dir/t-pass.mov" --markings --reference-every 1 || gates_rc=1
   else
     echo "T-PASS: no SYN-OCCL clip under $syn_dir" >&2
     gates_rc=1

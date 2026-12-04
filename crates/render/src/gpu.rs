@@ -241,9 +241,85 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
+/// `f32` to IEEE 754 binary16, round to nearest even (layer upload for
+/// hand-made layers; the inverse of [`f16_to_f32`] on every binary16
+/// value). NaN becomes a quiet NaN, out-of-range magnitudes infinity.
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp == 0xff {
+        // Infinity or NaN.
+        return sign | 0x7c00 | if frac != 0 { 0x200 } else { 0 };
+    }
+    // Unbiased exponent in binary16 terms (bias 15 vs 127).
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    // Round `mant` (with `shift` bits to drop) to nearest even.
+    let round = |mant: u32, shift: u32| -> u32 {
+        let half = 1u32 << (shift - 1);
+        let rest = mant & ((1u32 << shift) - 1);
+        let mut out = mant >> shift;
+        if rest > half || (rest == half && out & 1 == 1) {
+            out += 1;
+        }
+        out
+    };
+    if e <= 0 {
+        // Subnormal (or zero) in binary16: the value is
+        // (1.frac) x 2^(e - 1) x 2^-14 relative to the subnormal unit 2^-24.
+        if e < -10 {
+            return sign;
+        }
+        let mant = frac | 0x80_0000;
+        let shift = (13 + 1 - e) as u32;
+        return sign | round(mant, shift) as u16;
+    }
+    let rounded = round(frac, 13);
+    // A carry out of the fraction bumps the exponent (and may overflow).
+    let h = ((e as u32) << 10) + rounded;
+    if h >= 0x7c00 {
+        return sign | 0x7c00;
+    }
+    sign | h as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f16_encoding_round_trips_every_finite_half() {
+        for h in 0..=0xffffu16 {
+            let v = f16_to_f32(h);
+            if v.is_nan() {
+                assert!(f16_to_f32(f32_to_f16(v)).is_nan());
+                continue;
+            }
+            let back = f32_to_f16(v);
+            // -0 and +0 both decode to 0.0; otherwise bit-exact.
+            assert!(
+                back == h || (v == 0.0 && back & 0x7fff == 0),
+                "{h:#06x} -> {v} -> {back:#06x}"
+            );
+        }
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(70000.0), 0x7c00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xfc00);
+        // Round to nearest even: 1 + 2^-11 is the midpoint between 1 and
+        // 1 + 2^-10; it rounds to the even 1.0. 1 + 3 x 2^-11 rounds up.
+        assert_eq!(f32_to_f16(1.0 + 2.0f32.powi(-11)), 0x3c00);
+        assert_eq!(f32_to_f16(1.0 + 3.0 * 2.0f32.powi(-11)), 0x3c02);
+        // Tiny values underflow to zero; the smallest subnormal survives.
+        assert_eq!(f32_to_f16(1e-9), 0);
+        assert_eq!(f32_to_f16(2.0f32.powi(-24)), 0x0001);
+    }
 
     #[test]
     fn f16_decoding() {

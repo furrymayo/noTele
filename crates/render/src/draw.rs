@@ -13,7 +13,9 @@
 //! share of its alpha that the occlusion matte applies to (`Plane`).
 
 use crate::drape::{DrapeStats, DrapedOutline, EdgeKind, ShapeError, ViewRegion, drape, outline};
-use crate::gpu::{GpuContext, GpuError, f16_to_f32, f32_bytes, frame_uniform, u32_bytes};
+use crate::gpu::{
+    GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform, u32_bytes,
+};
 use notele_core::camera::CameraModel;
 use notele_core::field::Surface;
 use notele_core::geometry::{ImagePoint, ImageSize};
@@ -211,11 +213,14 @@ impl FieldGraphicsRenderer {
                 view_formats: &[],
             })
         };
+        // COPY_DST: `write_layer` uploads a hand-made layer for tests of the
+        // passes that read these textures.
         let layer = texture(
             "layer",
             LAYER_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let aux = texture(
@@ -223,6 +228,7 @@ impl FieldGraphicsRenderer {
             AUX_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let distance = texture(
@@ -712,6 +718,56 @@ impl FieldGraphicsRenderer {
             stats.push(st);
         }
         Ok(stats)
+    }
+
+    /// Replaces the layer and auxiliary textures with `layer` (as half
+    /// floats, round to nearest even), as if an encode had drawn exactly
+    /// it. For tests and tools that run the compositor's passes on a
+    /// hand-made layer; the next [`FieldGraphicsRenderer::encode`] clears
+    /// it. The write is queued and runs before later submissions.
+    pub fn write_layer(&self, gpu: &GpuContext, layer: &Layer) -> Result<(), DrawError> {
+        let pixels = (self.raster.width * self.raster.height) as usize;
+        if layer.raster != self.raster || layer.rgba.len() != pixels || layer.aux.len() != pixels {
+            return Err(DrawError::RasterMismatch {
+                renderer: self.raster,
+                camera: layer.raster,
+            });
+        }
+        let mut rgba = Vec::with_capacity(pixels * 8);
+        for p in &layer.rgba {
+            for c in p {
+                rgba.extend_from_slice(&f32_to_f16(*c).to_le_bytes());
+            }
+        }
+        let mut aux = Vec::with_capacity(pixels * 8);
+        for p in &layer.aux {
+            for c in [p[0], p[1], 0.0, 0.0] {
+                aux.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+            }
+        }
+        let extent = wgpu::Extent3d {
+            width: self.raster.width,
+            height: self.raster.height,
+            depth_or_array_layers: 1,
+        };
+        for (texture, bytes) in [(&self.layer, &rgba), (&self.aux, &aux)] {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.raster.width * 8),
+                    rows_per_image: Some(self.raster.height),
+                },
+                extent,
+            );
+        }
+        Ok(())
     }
 
     /// Reads the layer and `tau x alpha` textures back after `enc` has

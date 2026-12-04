@@ -747,6 +747,131 @@ mod gpu {
         assert!(gpu2.alpha_at(963, 400) > 0);
     }
 
+    /// The spill in `cs_pixel`: a drawn pixel in a tile's last column must
+    /// store the tile to its right too (its first chroma site reads that
+    /// pixel), with zero alpha of its own and `ac` at site 0. The hand-made
+    /// layer goes straight into the renderer's textures so the GPU build
+    /// path is tested on exactly the CPU test's layer. Fails with the
+    /// `atomicMax(&tile_slot[t + 1u], 1u)` mark removed from the shader.
+    #[test]
+    #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+    fn gpu_tile_edge_spill_activates_the_next_tile() {
+        let g = gpu();
+        // 3 x 2 tiles.
+        let r = raster(3 * TILE_W, 2 * TILE_H);
+        let renderer = FieldGraphicsRenderer::new(&g, r).unwrap();
+        let builder = LayerBuilder::new(&g, r).unwrap();
+        let mut drawn = blank_layer(r);
+        // Tile (0, 0): alpha only on its last column, x = 95.
+        for y in 20..30 {
+            paint(&mut drawn, 95, y, [1.0, 1.0, 1.0], 0.5, 0.0, 1.0);
+        }
+        // Tile (1, 1): alpha only on x = 191, half-alpha blue.
+        for y in 100..110 {
+            paint(&mut drawn, 191, y, [0.0, 0.0, 1.0], 0.5, 0.0, 1.0);
+        }
+        // Tile (2, 0): the raster's last column; nothing to spill into.
+        for y in 20..30 {
+            paint(&mut drawn, 287, y, [1.0, 0.0, 0.0], 0.5, 0.0, 1.0);
+        }
+        let mut rng = Lcg(5);
+        let video = Planes::random(r.width, r.height, &mut rng);
+        let cpu_layer = build_reference(&LayerInputs {
+            layer: &drawn,
+            matte: None,
+            frame: &video.view(),
+            gain: 1.0,
+        })
+        .unwrap();
+        let v210_bytes = video.v210();
+        for layout in [
+            video.view(),
+            FrameView::V210(V210Frame {
+                width: r.width,
+                height: r.height,
+                bytes: &v210_bytes,
+            }),
+        ] {
+            let frame = Frame::upload(&g, &layout, None).unwrap();
+            renderer.write_layer(&g, &drawn).unwrap();
+            let mut enc = g.device.create_command_encoder(&Default::default());
+            builder
+                .encode(&g, &mut enc, &renderer, &frame, None, 1.0)
+                .unwrap();
+            let (gpu_layer, rb) = builder.read_back(&g, enc).unwrap();
+            eprintln!(
+                "tile edge ({:?}): {} tiles; gpu {:.3} ms, header {:.3} ms, tiles {:.3} ms",
+                frame.layout, rb.tiles, rb.gpu_ms, rb.header_ms, rb.tiles_ms
+            );
+            // The spilled-into tiles are stored: (1, 0) for x = 95 and
+            // (2, 1) for x = 191; (2, 0) spills nowhere.
+            assert_eq!(gpu_layer.active_tiles(), 5, "{:?}", gpu_layer.slots());
+            for (col, row) in [(0, 0), (1, 0), (1, 1), (2, 1), (2, 0)] {
+                assert!(
+                    gpu_layer.is_active(col, row),
+                    "tile ({col}, {row}) not stored"
+                );
+            }
+            assert!(!gpu_layer.is_active(0, 1));
+            for ((col, row), (x, y0)) in [((1, 0), (95, 20)), ((2, 1), (191, 100))] {
+                let t = gpu_layer.tile(col, row).unwrap();
+                assert!(
+                    (0..TILE_W).all(|x| (0..TILE_H).all(|y| t.alpha(x, y) == 0)),
+                    "tile ({col}, {row}) has alpha of its own"
+                );
+                for y in 0..TILE_H {
+                    let a = gpu_layer.alpha_at(x, row * TILE_H + y);
+                    let drawn_row = (y0..y0 + 10).contains(&(row * TILE_H + y));
+                    assert_eq!(a > 0, drawn_row);
+                    // Site 0 of the right-hand tile: one tap of that pixel.
+                    assert_eq!(t.ac(0, y), a, "tile ({col}, {row}) ac at row {y}");
+                    assert_eq!(gpu_layer.chroma_at(x.div_ceil(2), row * TILE_H + y).0, a);
+                }
+            }
+            // Same slot table as the reference, same layer within rounding,
+            // same mix within one code.
+            assert_eq!(gpu_layer.slots(), cpu_layer.slots());
+            compare("tile edge", &gpu_layer, &cpu_layer, &video);
+            // T-PASS on the GPU layer, both layouts (the V210 tile-edge
+            // case: the site at x = 96 is the third 48-pixel block's first
+            // chroma word).
+            let mut p = Planes::flat(r.width, r.height, 0, 0, 0);
+            p.y.copy_from_slice(&video.y);
+            p.cb.copy_from_slice(&video.cb);
+            p.cr.copy_from_slice(&video.cr);
+            let s = mix_planar16(
+                &gpu_layer, r.width, r.height, &mut p.y, &mut p.cb, &mut p.cr,
+            )
+            .unwrap();
+            assert_eq!(s.luma_written, 30);
+            assert_eq!(s.chroma_sites_written, 50);
+            let check = pass_check(&gpu_layer, &video.view(), &p.view());
+            assert!(check.pass(), "{check:?}");
+            let mut v = video.v210();
+            let before = v.clone();
+            mix_v210(&gpu_layer, r.width, r.height, &mut v).unwrap();
+            let got = unpack(&v, r.width, r.height);
+            assert!(got.y == p.y && got.cb == p.cb && got.cr == p.cr);
+            let bv = FrameView::V210(V210Frame {
+                width: r.width,
+                height: r.height,
+                bytes: &before,
+            });
+            let av = FrameView::V210(V210Frame {
+                width: r.width,
+                height: r.height,
+                bytes: &v,
+            });
+            let check = pass_check(&gpu_layer, &bv, &av);
+            assert!(check.pass(), "{check:?}");
+            // The spilled site was written.
+            assert!(
+                p.cb[25 * 144 + 48] != video.cb[25 * 144 + 48]
+                    || p.cr[25 * 144 + 48] != video.cr[25 * 144 + 48]
+            );
+        }
+    }
+
     #[test]
     #[ignore = "needs a GPU adapter (lavapipe in CI)"]
     fn gpu_empty_layer_has_no_tiles() {
