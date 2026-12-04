@@ -291,15 +291,42 @@ mod tests {
         }
     }
 
+    /// Membership in a straight stripe from `a` to `b` of full width `w`:
+    /// distance from the segment's centre line at most `w / 2`.
+    fn in_stripe(a: SurfacePoint, b: SurfacePoint, w: f64, p: SurfacePoint) -> bool {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        let (cx, cy) = (a.x + t * dx, a.y + t * dy);
+        ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt() <= w / 2.0
+    }
+
     #[test]
     fn quarter_arc_crosses_a_stripe() {
+        // Quarter ring of radius 5 in the first quadrant, width 0.2, crossed
+        // by a vertical stripe on x = 3 (width 0.2). They meet at (3, 4).
         let band = ArcBand::new(C, 5.0, 0.0, FRAC_PI_2, 0.2).expect("valid");
+        let (sa, sb, sw) = (pt(3.0, -10.0), pt(3.0, 10.0), 0.2);
+        let stripe = |p| in_stripe(sa, sb, sw, p);
+
+        // Inside both: the crossing point.
+        let cross = pt(3.0, 4.0);
+        assert!(band.contains(cross) && stripe(cross));
+        // Inside both, just off both centre lines but within both half widths.
+        let near = pt(3.06, 4.0 - 0.06);
+        assert!(band.contains(near) && stripe(near));
+        // On the arc, outside the stripe.
         let theta: f64 = 0.5;
-        let p = pt(5.0 * theta.cos(), 5.0 * theta.sin());
-        assert!(band.contains(p));
-        // A vertical stripe through the same point: membership by |x - x0|.
-        let x0 = 5.0 * theta.cos();
-        assert!((p.x - x0).abs() <= 0.1, "inside a width-0.2 stripe at x0");
+        let on_arc = pt(5.0 * theta.cos(), 5.0 * theta.sin());
+        assert!(band.contains(on_arc) && !stripe(on_arc));
+        // On the stripe, off the arc (radius 3, band spans 4.9..5.1).
+        let on_stripe = pt(3.0, 0.0);
+        assert!(stripe(on_stripe) && !band.contains(on_stripe));
+        // On the stripe, past the arc's end (y < 0 is outside the sweep).
+        let below = pt(3.0, -4.0);
+        assert!(stripe(below) && !band.contains(below));
+        // Outside both.
+        let out = pt(3.3, 4.6);
+        assert!(!band.contains(out) && !stripe(out));
     }
 
     #[test]
