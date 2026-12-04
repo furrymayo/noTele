@@ -2,7 +2,7 @@
 //! nanoseconds, computed in `u128` integer math from the exact frame period
 //! (`FrameRate::period_ns_ratio`), never accumulated, so there is no drift.
 //! [`sleep_until`] sleeps coarsely (one `nanosleep`; chunked on macOS only,
-//! see [`SLEEP_CHUNK_NS`]) and then spins the last [`SPIN_NS`] nanoseconds,
+//! see `SLEEP_CHUNK_NS`) and then spins the last [`SPIN_NS`] nanoseconds,
 //! so a tick is never woken late by the sleeper's granularity.
 
 use notele_core::time::{FrameRate, MonoNs, STAGE_DEADLINES_US, Stage};
@@ -92,12 +92,20 @@ impl HostClock {
 /// load there.
 #[cfg(target_os = "macos")]
 pub const SLEEP_CHUNK_NS: u64 = 250_000;
-/// No chunking off macOS: one sleep for the whole remainder.
+
+/// The length of the next sleep for `remaining` nanoseconds: one chunk on
+/// macOS, the whole remainder elsewhere (see [`SLEEP_CHUNK_NS`] on macOS).
+#[cfg(target_os = "macos")]
+fn sleep_slice(remaining: u64) -> u64 {
+    remaining.min(SLEEP_CHUNK_NS)
+}
 #[cfg(not(target_os = "macos"))]
-pub const SLEEP_CHUNK_NS: u64 = u64::MAX;
+fn sleep_slice(remaining: u64) -> u64 {
+    remaining
+}
 
 /// Sleeps until `t`: `std::thread::sleep` for what remains beyond `spin_ns`
-/// (one sleep; in chunks of [`SLEEP_CHUNK_NS`] on macOS only), then spins
+/// (one sleep; in chunks on macOS only, see [`sleep_slice`]), then spins
 /// (`std::hint::spin_loop`) until `now() >= t`. Returns at once if `t` has
 /// passed. Nothing here allocates or locks (SPEC §3.4).
 pub fn sleep_until(t: MonoNs, spin_ns: u64) {
@@ -107,9 +115,7 @@ pub fn sleep_until(t: MonoNs, spin_ns: u64) {
             break;
         }
         let remaining = t.0 - n.0 - spin_ns;
-        std::thread::sleep(std::time::Duration::from_nanos(
-            remaining.min(SLEEP_CHUNK_NS),
-        ));
+        std::thread::sleep(std::time::Duration::from_nanos(sleep_slice(remaining)));
     }
     while now().0 < t.0 {
         std::hint::spin_loop();
