@@ -21,7 +21,7 @@
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
 #      render-check (T-CONV GPU part, T-SYNLINE.analytic), the reduced
 #      SYN-P1 set (synth suite --set ci, synth verify, one clip regenerated)
-#      and T-SYNLINE on it (eval synline), T-MATTE, the notele-ipc stress
+#      and T-SYNLINE on it (eval synline), T-MATTE, T-PASS (composite), the notele-ipc stress
 #      tests (T-IPC, M4-01), the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
@@ -229,11 +229,25 @@ if tools synth suite SYN-P1 --set ci --out "$syn_dir" \
   # reduced set's SYN-OCCL clip, inside the graphics footprint.
   echo "--- T-MATTE (eval matte on the reduced set's SYN-OCCL clip)"
   tools eval matte "$syn_dir" || gates_rc=1
+  # T-PASS (card M2-05): the offline compositor on the reduced set's SYN-OCCL
+  # clip, both frame layouts mixed every frame and checked against each other
+  # and the CPU reference on every frame (--reference-every 1: the clip is
+  # 3 frames, so the default 15 would check frame 0 only and the gate would
+  # depend on which clip sorts first); the output file is discarded with the
+  # set.
+  echo "--- T-PASS (composite on the reduced set's SYN-OCCL clip)"
+  occl_clip=$(find "$syn_dir/SYN-OCCL" -mindepth 1 -maxdepth 1 -type d | sort | head -n 1)
+  if [ -n "$occl_clip" ]; then
+    tools composite "$occl_clip" --out "$syn_dir/t-pass.mov" --markings --reference-every 1 || gates_rc=1
+  else
+    echo "T-PASS: no SYN-OCCL clip under $syn_dir" >&2
+    gates_rc=1
+  fi
 else
-  echo "SYN-P1 reduced set: generation or verification failed; T-SYNLINE and T-MATTE not run" >&2
+  echo "SYN-P1 reduced set: generation or verification failed; T-SYNLINE, T-MATTE and T-PASS not run" >&2
   gates_rc=1
 fi
-echo "SYN-P1 reduced set + T-SYNLINE + T-MATTE: $(( $(date +%s) - syn_t0 )) s"
+echo "SYN-P1 reduced set + T-SYNLINE + T-MATTE + T-PASS: $(( $(date +%s) - syn_t0 )) s"
 rm -rf "$syn_dir"
 # T-IPC (card M4-01, D-033): the notele-ipc stress tests, in release, one at
 # a time so the timing phases do not share the CPU with each other. Each test
