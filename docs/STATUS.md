@@ -773,9 +773,50 @@ These say that no producer waits for a consumer; they are not target timings (th
 
 Not built here (D-033 e): the payload encodings of `SceneSnapshot`, `PoseEstimate`, `GateThresholds`, `KeyerPreset`, gate states and `GraphicConfidence`; each lands with the card that first sends it (M4-03, M4-04, M5-10).
 
-## Video core (card M4-02, D-034)
+## Offline compositor and tile layer (card M2-05, D-034)
 
-`notele-engine` now holds the video core: `notele-video --config <toml>` captures the test signal (or a file, `--features file`), publishes every frame to the frame ring, mixes the layer ring's tiles into the delayed frame at the layer deadline (20 ms after capture) and hands a frame to the output on every tick of a host clock at the fixed latency (`D = L - lead` ticks after capture, D-034 b). A missing or late layer gives a clean frame, a non-valid input gives black, a late mix gives the clean frame from the delay line on its tick (D-034 c); nothing waits. Real-time threads (`notele-cap`, `notele-mix`, `notele-out`) allocate nothing, take no lock and do no I/O once their loop runs: `tests/video_rt_alloc.rs` counts allocations with a test-only global allocator and finds zero. A local control socket (SPEC §13.4) answers status, mix enable and mix disable; a client that stops reading is closed and counted, never waited for. The check sink recomputes every presented frame (picture, audio, ancillary data, frame identity, T-PASS) from the frame number alone.
+What exists (docs/SPEC.md §11.2, §11.3; docs/DECISIONS.md D-034):
+
+- `notele-render::draw`: the cover pass writes a second target (`tau x alpha`, `under x alpha`); `encode()` records the draw into a caller's encoder so the compositor's passes follow it in one submission; `read_layer()` returns `Layer { rgba, aux }`.
+- `notele-render::compositor`: `layer` (the 96 x 72 tile layer as exact integers, the packed word layout shared with the shader, `TILE_BYTES = 82 944`), `gpu` + `compositor.wgsl` (three compute passes: per-pixel terms with matte x gain and texture-through, slot assignment, chroma filter and packing; two-step readback with `Readback` timing), `reference` (the `f64` CPU build of the same layer from the drawn layer, matte and frame), `mix` (`mix_planar16`, `mix_v210` in place, `mix_reference`, `pass_check` = T-PASS). `frame_fetch.wgsl` is the keyer's frame fetch, now shared.
+- `notele-tools composite`: a line across the field through the picture centre (first-down-line stand-in; colour, opacity, texture-through, width) and optionally the clip's stripe markings, under the keyer's matte, on every frame of a synthetic clip; **both** layouts mixed and compared every frame; the named layout written as v210 QuickTime; the CPU reference every `--reference-every` frames; T-PASS report (registered at class `ci`, run by `scripts/ci-local.sh` on the reduced set's `SYN-OCCL` clip with `--markings`); `--contact-sheet`.
+- Contact sheet: `docs/img/m2-05-compositor-contact-sheet.png` (synthetic `nfl-pan-crown-s302`, six frames: input | composited | layer alpha; the yellow line passes under the occluders, the alpha shows the matte's holes; 1080 px wide). The court contact sheet the card asks for waits for court footage (M2-07/M2-15).
+
+Measured on the worker host (Apple M4 Max, macOS 26.3, wgpu on Metal; **developer evidence**, 2026-12-03, release build). No number here is target evidence; CI (lavapipe) values come from the PR's CI run. The compute passes read the frame from the same buffer the keyer uses, so the layer cost below includes no upload.
+
+| Check | Limit | Value |
+|---|---|---|
+| `mix_planar16` and `mix_v210` vs `mix_reference`, random layers (4 x 384 x 216, 3 to 4 tiles each, 20 to 100 % fill, chroma different at every pixel) | bit-exact | identical, both layouts; T-PASS holds |
+| v210 padding bits (both set before the mix) | untouched | untouched |
+| Chroma differs across a 4:2:2 pair (blue/red alternate, full alpha): site `P_Cb` | `2 A (Cb_red - 512) + 2 A (Cb_blue - 512)` at 1/16 code, not `A_c (Cb_blue - 512)` | exact; both mixers agree; mixed Cb within 1 code of the mean |
+| Soft edge ending on a tile column edge (alpha only at x = 95): tile 1 stored, its site 0 `A_c` = that alpha, both layouts' mixes equal, T-PASS on both | required | holds (`soft_edge_ending_on_a_tile_boundary_activates_the_next_tile`) |
+| The same on the GPU build path (review F-1): a hand-made layer uploaded into the renderer's textures (`write_layer`) with alpha only in column 95 of tile (0, 0), column 191 of tile (1, 1) and the raster's last column (288 x 144, 3 x 2 tiles), both frame layouts: 5 tiles stored, the two spilled-into tiles have zero alpha and site 0 `A_c` = the spilling pixel's alpha, slot table equals `build_reference`'s, layer within 1 LSB, mix within 1 code, T-PASS on both layouts (`gpu_tile_edge_spill_activates_the_next_tile`) | required; must fail with the `t + 1u` mark removed from `compositor.wgsl` | holds; with the mark removed the test fails (3 tiles stored, not 5), the other 15 compositor tests still pass |
+| GPU layer vs CPU reference, 1080p, two stripes (one with texture-through 0.6) + a half-opaque `OverAll` area, matte with a 200 x 200 hole, gain 0.9 (`gpu_layer_matches_cpu_reference_and_reports_readback`) | same tiles; alpha within 1 LSB; mixed samples within 1 code | 30 tiles both; **max alpha diff 1 / 65535**; 722 of 4 147 200 samples differ by 1 code (163 Y', 559 Cb, 0 Cr), **max 1 code**; the matte hole leaves alpha 0 under the player |
+| same, no matte, V210 frame upload, gain 1 | as above | 34 tiles both; max alpha diff 0; 1 sample off by 1 code |
+| Layer readback, 30 tiles (2 488 320 bytes), Metal, **not a timing result** | §5.3 budget checked again in M4-06 | gpu (draw + 3 passes to idle) 1.5 to 2.4 ms; slot table 0.18 ms; tiles 0.28 to 0.87 ms |
+| `cargo test -p notele-render` | — | 27 passed, 14 ignored (GPU); `-- --include-ignored`: 41 passed (Metal) |
+| `cargo test -p notele-tools composite::` | — | 3 passed |
+
+### T-PASS on `SYN-OCCL` (full set, 3 clips, 270 frames, 1 119 744 000 samples per layout; `composite ... --markings`, V210 written)
+
+Every frame: both layouts mixed, compared with each other and checked against the layer; the CPU reference on frames 0, 15, 30, 45, 60, 75 (6 per clip).
+
+| Clip | changed samples | under zero alpha / outside tiles / illegal / V210 vs Planar16 / padding | reference: tile mismatches / alpha max diff / mix max diff (samples off by one) | tiles mean / max | layer readback ms mean / max (tiles step) | wall |
+|---|---|---|---|---|---|---|
+| ncaa-static-crown-s301 | 15 807 509 | 0 / 0 / 0 / 0 / 0 | 0 / 1 / 1 code (2) | 193.8 / 194 | 1.06 / 2.65 (0.69 / 2.45) | 7.5 s |
+| nfl-pan-crown-s302 (line only, the contact sheet) | 3 981 714 | 0 / 0 / 0 / 0 / 0 | 0 / 1 / 0 code (0) | 26.1 / 28 | 0.85 / 1.79 (0.57 / 1.21) | 5.4 s |
+| nfhs-mixed-flat-s303 | 14 238 583 | 0 / 0 / 0 / 0 / 0 | 0 / 1 / 1 code (5) | 153.5 / 169 | 1.48 / 2.41 (0.85 / 2.08) | 5.8 s |
+| reduced set `nfhs-static-flat-s1301` (3 frames; the CI case), also `--layout planar16 --texture-through 1.0 --opacity 0.7` and `--no-matte --gain 0.5 --width-m 1.0` | 384 780 / 83 378 / 255 094 | 0 everywhere | 0 / 1 / 0 (0); 0 / 1 / 0; 0 / 0 / 0 | 141 / 20 / 24 | 1.5 / 0.74 / 1.57 | 0.2 to 0.4 s |
+
+The CI hook (`scripts/ci-local.sh`) passes `--reference-every 1`, so every one of the reduced clip's 3 frames is checked against the CPU reference (review F-2; about 1 s). Control with the GPU spill mark removed from `compositor.wgsl`, `--frames 3 --reference-every 1`: tile mismatches 3 on `ncaa-static-crown-s301`, 5 on `nfhs-mixed-flat-s303`, **0 on `nfl-pan-crown-s302` and 0 on the reduced `nfhs-static-flat-s1301`** (their first 3 frames have no drawn pixel in a tile's last column whose neighbour is otherwise empty). So the data hook is a broader check, not the gate for that defect; the gate is the GPU unit test above, which CI runs on lavapipe.
+
+Output files: `ffprobe` reports v210, 1920 x 1080, yuv422p10le, 60000/1001, bt709 primaries, transfer and matrix, 90 frames (`nfl-pan-crown-s302.mov`); not a T-FILEIO run (that is the GStreamer backend's test).
+
+Not proven here: anything on the Linux target or on lavapipe (the PR's CI run gives the `ci` class); the §5.3 readback budget under the real-time layer ring (M4-04, M4-06); the court contact sheet and Caleb's sign-off (M2-07, M2-15); image fills (M2-12). The "mix max diff 1 code" between GPU and CPU is the `f32` vs `f64` quantisation of alpha and fill before the integer mix (D-034 b), not a mixer difference: the two mixers agree bit for bit on any one layer.
+
+## Video core (card M4-02, D-035)
+
+`notele-engine` now holds the video core: `notele-video --config <toml>` captures the test signal (or a file, `--features file`), publishes every frame to the frame ring, mixes the layer ring's tiles into the delayed frame at the layer deadline (20 ms after capture) and hands a frame to the output on every tick of a host clock at the fixed latency (`D = L - lead` ticks after capture, D-035 b). A missing or late layer gives a clean frame, a non-valid input gives black, a late mix gives the clean frame from the delay line on its tick (D-035 c); nothing waits. Real-time threads (`notele-cap`, `notele-mix`, `notele-out`) allocate nothing, take no lock and do no I/O once their loop runs: `tests/video_rt_alloc.rs` counts allocations with a test-only global allocator and finds zero. A local control socket (SPEC §13.4) answers status, mix enable and mix disable; a client that stops reading is closed and counted, never waited for. The check sink recomputes every presented frame (picture, audio, ancillary data, frame identity, T-PASS) from the frame number alone.
 
 ### Measured (developer evidence, macOS, Apple silicon; target Linux + NVIDIA not measured)
 

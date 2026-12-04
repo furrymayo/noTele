@@ -142,10 +142,11 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - Crates / SPEC: matte, render / §10, §18 (US 10,080,066 and US 11,887,289 notes).
 - After: M1-06. Lane: eng. Caleb: sign-off on the contact sheet (now in M2-15).
 
-**M2-05 Offline compositor and layer** (re-pointed at the court by D-030)
+**M2-05 Offline compositor and layer** (re-pointed at the court by D-030; **Done** on synthetic, D-034; the court contact sheet is pending M2-07/M2-15)
 - Outcome: texture-through fill, matte x gate x fade alpha, 96 x 72 tile layer (SPEC §11.3), Y'CbCr mix exactly as SPEC §11.3, including the chroma premultiplication of D-031 b (filter of the per-pixel premultiplied chroma), in an offline file-to-file tool, on both frame layouts (`Planar16` and `V210`). Graphics come from the sport file and, once M2-12 lands, a graphics file; the contact sheet uses a flat-colour floor `Area` on Caleb's court clips (the image fill is M2-12's).
 - Accept: T-PASS on both layouts, including the V210 tile-edge case; mix matches a CPU reference bit-exactly, with a test where chroma differs across a chroma pair; layer readback time at this tile size reported; contact sheet on a court clip.
-- Prove: `cargo test -p notele-render compositor::`; `cargo run -p notele-tools --release -- composite --sport data/sports/toy.toml --venue <venue.toml> --in <clip> --out <file>` (court venue file once M2-03 is merged; a synthetic clip's ground-truth camera until then).
+- Prove: `cargo test -p notele-render compositor::` (and `-- --include-ignored compositor::` on a GPU); `cargo run -p notele-tools --release -- composite "$NOTELE_DATA/synth/SYN-P1/SYN-OCCL/nfl-pan-crown-s302" --out <file.mov> --contact-sheet <file.ppm>` (a synthetic clip's ground-truth camera; `--sport`/`--venue` on a court clip once M2-03 is merged).
+- Delivered (2026-12-03): `notele-render::compositor` (`layer`, `gpu` + `compositor.wgsl`, `reference`, `mix`), the draw pass's aux target, `notele-tools composite` with the T-PASS report (registered, in CI on the reduced `SYN-OCCL` clip), `docs/img/m2-05-compositor-contact-sheet.png` (synthetic). Not delivered: the court contact sheet (no court footage yet; M2-07/M2-15), `--sport`/`--venue` inputs (M2-03's venue file).
 - Crates / SPEC: render (compositor module), tools / §6.2, §11.
 - After: M2-04. Lane: eng. Caleb: —
 

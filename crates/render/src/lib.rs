@@ -19,13 +19,18 @@
 //! 3 x 3 median, packed 16-bit matte and `MatteStats`, tested against the
 //! CPU reference in `notele-matte`.
 //!
-//! Not here yet (other cards): texture-through, the matte multiplied into
-//! the alpha, gate and fades per pixel, the 96 x 72 tile layer and the
-//! Y'CbCr mix (SPEC §11.2, §11.3; M2-05), the verifier and gate (§8.3,
-//! §8.4), the live render process (M4-04), screen- and tracked-anchored
+//! Implemented (card M2-05): [`compositor`], the offline compositor:
+//! texture-through, the matte, gate and fade multiplied into the alpha, the
+//! 96 x 72 tile layer built and packed on the GPU, and the integer Y'CbCr
+//! mix for both memory layouts (SPEC §11.2, §11.3; D-031 b), bit-exact
+//! against its CPU reference.
+//!
+//! Not here yet (other cards): the verifier and gate (§8.3, §8.4), the live
+//! render process (M4-04), image fills (M2-12), screen- and tracked-anchored
 //! graphics (drawing one is an error, not a silent skip).
 
 pub mod agreement;
+pub mod compositor;
 pub mod drape;
 pub mod draw;
 pub mod gpu;
