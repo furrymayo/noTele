@@ -402,23 +402,48 @@ fn gpu_image_colour_alpha_and_chroma_match_the_references() {
         }
         assert!((got[3] - 1.0).abs() < 1e-3, "patch alpha {}", got[3]);
     }
-    // Alpha ramp: output alpha falls monotonically along +x (at 4 px per
-    // texel, sampled at texel centres).
+    // Alpha ramp: output alpha falls monotonically along +x, and every
+    // sample matches the bilinear filter of the ramp's texel alphas at the
+    // texel coordinate actually under the sampled pixel's centre (the pixel
+    // nearest a texel centre is up to 0.5 px = 0.125 texel off at 4 px per
+    // texel; the texel to the ramp's right is the opaque patch, so the last
+    // ramp texel reads a little above its own 1/n).
     let ramp = img.ramp;
     let y = f64::from(ramp[1] + ramp[3]) / 2.0;
-    let alphas: Vec<f32> = (ramp[0]..ramp[2])
-        .map(|x| {
-            let p = texel_to_pixel(f64::from(x) + 0.5, y);
-            layer.rgba[p.v as usize * w + p.u as usize][3]
-        })
-        .collect();
+    let ramp_texel_alpha = |i: i64| -> f64 {
+        if i >= i64::from(ramp[2]) {
+            1.0
+        } else {
+            1.0 - (i - i64::from(ramp[0])) as f64 / f64::from(ramp[2] - ramp[0])
+        }
+    };
+    let mut alphas = Vec::new();
+    let mut worst = 0.0f64;
+    for x in ramp[0] + 1..ramp[2] {
+        let tx = f64::from(x) + 0.5;
+        let p = texel_to_pixel(tx, y);
+        let (pu, pv) = (p.u.floor() as usize, p.v.floor() as usize);
+        let got = f64::from(layer.rgba[pv * w + pu][3]);
+        // Texel coordinate under the pixel centre, from the local scale.
+        let px_per_texel = texel_to_pixel(tx + 1.0, y).u - p.u;
+        let tx_actual = tx + ((pu as f64 + 0.5) - p.u) / px_per_texel;
+        let i = (tx_actual - 0.5).floor();
+        let f = tx_actual - 0.5 - i;
+        let want = ramp_texel_alpha(i as i64) * (1.0 - f) + ramp_texel_alpha(i as i64 + 1) * f;
+        worst = worst.max((got - want).abs());
+        alphas.push((got, want));
+    }
     assert!(
-        alphas.windows(2).all(|p| p[0] >= p[1] - 1e-4),
+        alphas.windows(2).all(|p| p[0].0 >= p[1].0 - 1e-4),
         "alpha ramp not monotonic: {alphas:?}"
     );
     assert!(
-        alphas[0] > 0.95 && *alphas.last().unwrap() < 0.05,
-        "{alphas:?}"
+        worst <= 0.01,
+        "alpha ramp off the bilinear reference by {worst}: {alphas:?}"
+    );
+    eprintln!(
+        "alpha ramp: {} samples, worst {worst:.4} vs the bilinear reference",
+        alphas.len()
     );
     // Chroma at alpha edges: the GPU compositor against the CPU reference
     // from the same drawn layer (SPEC 11.3), on a flat video frame.
