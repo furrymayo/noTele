@@ -24,6 +24,7 @@
 //! 2 = usage or internal error (nothing was judged).
 
 mod annotate;
+mod composite;
 mod conv;
 mod eval;
 mod fileio;
@@ -112,6 +113,19 @@ evaluation (docs/ACCEPTANCE.md):
                    field_holes <= 2 % (T-MATTE; default preset
                    data/keyer/syn-p1.toml; needs a GPU adapter)
 
+offline compositor (docs/SPEC.md §11.2, §11.3, docs/DECISIONS.md D-034; needs a GPU adapter):
+  composite <synth clip dir> --out <file.mov> [--layout v210|planar16] [--frames <n>]
+            [--preset <keyer preset>] [--no-matte] [--gain <0..1>]
+            [--colour <r,g,b>] [--opacity <0..1>] [--texture-through <0..1>] [--width-m <m>]
+            [--markings] [--reference-every <n>] [--contact-sheet <file.ppm>] [--threads <n>]
+                   a line across the field through the picture centre (and with
+                   --markings the clip's stripe markings) under the keyer's matte,
+                   drawn, built into the 96 x 72 tile layer on the GPU and mixed
+                   into every frame in both layouts; the named layout is written
+                   as v210 QuickTime. T-PASS on both layouts, V210 = Planar16,
+                   the GPU layer vs the CPU reference every --reference-every
+                   frames (default 15); layer readback time reported
+
 colour keyer (docs/SPEC.md §10.2, docs/DECISIONS.md D-027):
   matte sample --clip <clip-dir-or-file> --frame <n> --rect <x,y,w,h>
                --into include|exclude --preset <file> [--label <text>]
@@ -174,6 +188,7 @@ fn run(args: &[String]) -> u8 {
         "lint-sport" => lint::sport::main(rest),
         "lint-licences" => lint::licences::main(rest),
         "conv" => conv::main(rest),
+        "composite" => composite::main(rest),
         "render-check" => render::main(rest),
         "report" => report::cli::main(rest),
         "sport" => sport::main(rest),

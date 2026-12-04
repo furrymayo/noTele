@@ -106,6 +106,17 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools --release -- eval matte <dir>",
     },
+    // T-PASS (card M2-05): the offline compositor on a synthetic clip, both
+    // frame layouts mixed every frame: nothing changed under zero alpha or
+    // outside the stored tiles, every output code legal, V210 equal to
+    // Planar16 (the tile-edge case), the GPU layer against the CPU
+    // reference. CI runs it on the reduced set's SYN-OCCL clip with lavapipe.
+    Registered {
+        id: "T-PASS",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools --release -- composite <clip dir> --out <file.mov>",
+    },
     // T-IPC (card M4-01, D-033): torn reads detected and discarded under a
     // stress writer, version mismatch refused, no producer blocked by a
     // stalled reader or peer. The stress tests write their metrics and

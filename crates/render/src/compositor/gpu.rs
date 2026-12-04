@@ -8,9 +8,11 @@
 //! time of each step; the figure the §5.3 budget wants is `tiles_ms`.
 
 use super::layer::{LayerError, NO_SLOT, TILE_BYTES, TileLayer, tile_grid};
-use crate::draw::FieldGraphicsRenderer;
+use crate::draw::{DrawError, DrawItem, FieldGraphicsRenderer, ItemStats};
 use crate::gpu::{GpuContext, GpuError, u32_bytes};
 use crate::keyer::{Frame, Matte};
+use notele_core::camera::CameraModel;
+use notele_core::field::Surface;
 use notele_core::geometry::ImageSize;
 use notele_core::video::PixelLayout;
 use std::time::Instant;
@@ -52,6 +54,7 @@ impl Readback {
 pub enum BuildError {
     Layer(LayerError),
     Gpu(GpuError),
+    Draw(DrawError),
     /// The frame, matte or renderer is not the builder's raster.
     Raster(String),
 }
@@ -61,6 +64,7 @@ impl std::fmt::Display for BuildError {
         match self {
             BuildError::Layer(e) => write!(f, "{e}"),
             BuildError::Gpu(e) => write!(f, "{e}"),
+            BuildError::Draw(e) => write!(f, "{e}"),
             BuildError::Raster(s) => write!(f, "layer build: {s}"),
         }
     }
@@ -77,6 +81,12 @@ impl From<LayerError> for BuildError {
 impl From<GpuError> for BuildError {
     fn from(e: GpuError) -> Self {
         BuildError::Gpu(e)
+    }
+}
+
+impl From<DrawError> for BuildError {
+    fn from(e: DrawError) -> Self {
+        BuildError::Draw(e)
     }
 }
 
@@ -315,6 +325,32 @@ impl LayerBuilder {
             pass.dispatch_workgroups((w / 2).div_ceil(8), h.div_ceil(8), 1);
         }
         Ok(())
+    }
+
+    /// Draws `items` and builds their layer in one submission: the whole
+    /// offline frame path. Returns the layer, the readback timing and the
+    /// draw's per-item statistics.
+    #[allow(clippy::too_many_arguments, reason = "one frame's inputs")]
+    pub fn build(
+        &self,
+        gpu: &GpuContext,
+        renderer: &FieldGraphicsRenderer,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+        frame: &Frame,
+        matte: Option<&Matte>,
+        gain: f32,
+    ) -> Result<(TileLayer, Readback, Vec<ItemStats>), BuildError> {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("compositor frame"),
+            });
+        let stats = renderer.encode(gpu, &mut enc, cam, surface, items)?;
+        self.encode(gpu, &mut enc, renderer, frame, matte, gain)?;
+        let (layer, readback) = self.read_back(gpu, enc)?;
+        Ok((layer, readback, stats))
     }
 
     /// Submits `enc` and reads the active tiles back.
