@@ -508,6 +508,57 @@ fn gpu_rings_match_the_analytic_band() {
 
 #[test]
 #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_arc_agreement_within_limit() {
+    let g = gpu();
+    let s = AgreementSettings {
+        arcs: true,
+        ..AgreementSettings::quick(1)
+    };
+    let m = agreement::measure(&g, s).unwrap();
+    let a = &m.arcs;
+    eprintln!(
+        "arcs: {} measured ({} out of view); agreement max {:e} rms {:e} px over {}; chord max outer {:e} inner {:e} centre {:e} caps {:e} px (n {} {} {} {}); frame worst {:e} px; shortfalls {} non-finite {}",
+        a.arcs_measured,
+        a.arcs_out_of_view,
+        a.agreement_px.max,
+        a.agreement_px.rms(),
+        a.agreement_px.count,
+        a.chord.arc_outer.max,
+        a.chord.arc_inner.max,
+        a.chord_centre_px.max,
+        a.chord.straight.max,
+        a.chord.arc_outer.count,
+        a.chord.arc_inner.count,
+        a.chord_centre_px.count,
+        a.chord.straight.count,
+        a.chord_frame_max_px,
+        a.shortfalls,
+        a.non_finite
+    );
+    // The stripe and point numbers are the same with and without arcs.
+    let plain = agreement::measure(&g, AgreementSettings::quick(1)).unwrap();
+    assert_eq!(plain.agreement_px, m.agreement_px);
+    assert_eq!(plain.chord_max_px, m.chord_max_px);
+    assert_eq!(plain.chord_samples, m.chord_samples);
+    assert!(a.arcs_measured > 100);
+    assert!(a.agreement_px.count > 1000);
+    assert_eq!(a.non_finite, 0);
+    assert_eq!(a.shortfalls, 0);
+    assert!(a.agreement_px.max <= GPU_AGREEMENT_LIMIT_PX);
+    for (name, e) in [
+        ("outer", &a.chord.arc_outer),
+        ("inner", &a.chord.arc_inner),
+        ("centre", &a.chord_centre_px),
+        ("caps", &a.chord.straight),
+    ] {
+        assert!(e.count > 1000, "{name}: {} samples", e.count);
+        assert!(e.max <= TESSELLATION_LIMIT_PX, "{name}: {}", e.max);
+    }
+    assert!(a.chord_frame_max_px <= TESSELLATION_LIMIT_PX);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
 fn gpu_ring_crossing_a_stripe_composites_as_a_union() {
     let g = gpu();
     let cam = overhead(1000.0);

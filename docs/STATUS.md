@@ -772,3 +772,25 @@ After review round 1: delivery is per message kind (D-033 amendment). The §13.3
 These say that no producer waits for a consumer; they are not target timings (the target machine, Linux with an NVIDIA GPU, was not available to this card).
 
 Not built here (D-033 e): the payload encodings of `SceneSnapshot`, `PoseEstimate`, `GateThresholds`, `KeyerPreset`, gate states and `GraphicConfidence`; each lands with the card that first sends it (M4-03, M4-04, M5-10).
+
+## Arcs on the GPU path (card M2-08, step B; render and render-check)
+
+`notele-render` draws `Shape::Arc` (SPEC §9.1, D-031 a): `drape::shape_outline` lays an arc band out as an annular sector (outer edge counter-clockwise, straight end cap, inner edge clockwise, closing cap) or, for a full ring, as a keyhole whose two coincident `Seam` edges cancel in the even-odd fill. Every edge carries its true curve (`EdgeCurve::Line` or `::Arc`); arc edges are pre-subdivided in angle (sagitta <= 1 mm, pieces <= 1 m and <= π/16) with every vertex exactly on its circle, the clip keeps a cut vertex on its circle, and refinement samples and splits arc edges in angle to the same 0.01 px tolerance as straight edges. `DrapeStats::chord_max_px` is the tessellation's own worst accepted chord per outline (SPEC §4.8). The centre line is not a drawn edge: `drape::tessellate_curve` tessellates it on its own for the check. No WGSL change.
+
+`notele-tools render-check --arcs` adds report `T-CONV.gpu-arcs` (ACCEPTANCE §10.3 T-CONV arcs row; registered on demand, not yet in `scripts/ci-local.sh`): one full ring and one partial arc per pose (random start and sweep sign, radius 1 to 12 m, width 0.05 to 0.6 m) centred under the picture centre, GPU against `f64` at the tessellated vertices and chord error per curve. The arc parameters come from their own random stream, so `T-CONV.gpu` and `T-SYNLINE.analytic` are byte-identical with and without `--arcs` (checked at 300 poses against the run before this change).
+
+Measured (developer evidence, Mac worker host, Metal, 2026-12-03; `render-check --arcs --poses 300`, seed 1, 547 arcs, 33 out of view):
+
+| Metric | Limit | Value |
+|---|---|---|
+| GPU vs `f64` at arc vertices | 0.05 px | max 3.1e-3 px, RMS 2.9e-4 px, n 263 830 |
+| chord, outer edge | 0.02 px | max 1.00e-2 px, RMS 4.1e-3 px, n 923 524 |
+| chord, inner edge | 0.02 px | max 1.00e-2 px, RMS 4.1e-3 px, n 904 855 |
+| chord, centre line | 0.02 px | max 1.00e-2 px, RMS 4.1e-3 px, n 914 746 |
+| chord, end caps (reported) | — | max 6.5e-3 px, n 3 311 |
+| worst per-outline accepted chord (self-reported) | — | 1.00e-2 px |
+| depth-capped pieces, unprojectable or non-finite results | 0 | 0 |
+
+GPU tests (`cargo test -p notele-render -- --ignored`): a drawn full ring and half ring against the analytic band, coverage-weighted radial edge positions within 0.1 px of the `f64` projected edges (measured 0.026 px), a ring crossing a half-opaque stripe (union alpha), an oblique crowned ring whose pixel membership agrees with `ArcBand` away from the ramps.
+
+Not in step B: the generator's arcs, `eval synline` on the toy arc and the arc contact sheet (step C); `--arcs` in `scripts/ci-local.sh` so `T-CONV.gpu-arcs` becomes CI evidence.

@@ -672,8 +672,10 @@ fn centre_line_tessellation_meets_the_chord_bound() {
                 }
                 pieces += run.xy.len() - 1;
             }
-            let (e, skipped) = chord_error_runs(&cam, &crown, &curve, &runs, 15);
+            let mut e = ErrorStats::default();
+            let skipped = chord_error_runs(&cam, &crown, &curve, &runs, 15, &mut e);
             assert_eq!(skipped, 0);
+            assert!(e.count > 0);
             assert!(e.max <= TESSELLATION_LIMIT_PX, "radius {radius}: {}", e.max);
         }
         assert!(pieces > 50, "radius {radius}: {pieces} pieces");
@@ -691,8 +693,9 @@ fn centre_line_tessellation_meets_the_chord_bound() {
     assert_eq!(runs.len(), 1);
     assert!(runs[0].xy.len() > 10);
     assert_eq!((stats.depth_capped, stats.unprojectable), (0, 0));
-    let (e, _) = chord_error_runs(&cam, &SurfaceModel::Flat, &line, &runs, 15);
-    assert!(e.max <= TESSELLATION_LIMIT_PX);
+    let mut e = ErrorStats::default();
+    chord_error_runs(&cam, &SurfaceModel::Flat, &line, &runs, 15, &mut e);
+    assert!(e.count > 0 && e.max <= TESSELLATION_LIMIT_PX);
     // Entirely out of view: no runs.
     let (runs, _) = tessellate_curve(
         &cam,

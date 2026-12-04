@@ -943,6 +943,19 @@ pub fn chord_error_by_curve(
     samples: u32,
 ) -> ChordErrors {
     let mut out = ChordErrors::default();
+    chord_errors_into(cam, surface, d, samples, &mut out);
+    out
+}
+
+/// [`chord_error_by_curve`] accumulated into `out` (for a measurement over
+/// many outlines).
+pub fn chord_errors_into(
+    cam: &CameraModel,
+    surface: &dyn Surface,
+    d: &DrapedOutline,
+    samples: u32,
+    out: &mut ChordErrors,
+) {
     let m = d.rel.len();
     for i in 0..m {
         if d.kinds[i] != EdgeKind::Outline {
@@ -966,7 +979,6 @@ pub fn chord_error_by_curve(
             &mut out.skipped,
         );
     }
-    out
 }
 
 /// The largest distance, px, between the tessellated outline and the true
@@ -1128,16 +1140,16 @@ pub fn tessellate_curve(
 }
 
 /// Chord errors of tessellated runs of `curve` (from [`tessellate_curve`]),
-/// `samples` test points inside each piece; the second value counts test
-/// points that did not project.
+/// `samples` test points inside each piece, accumulated into `stats`;
+/// returns the number of test points that did not project.
 pub fn chord_error_runs(
     cam: &CameraModel,
     surface: &dyn Surface,
     curve: &EdgeCurve,
     runs: &[CurveRun],
     samples: u32,
-) -> (ErrorStats, u64) {
-    let mut stats = ErrorStats::default();
+    stats: &mut ErrorStats,
+) -> u64 {
     let mut skipped = 0;
     for run in runs {
         for i in 0..run.xy.len().saturating_sub(1) {
@@ -1147,12 +1159,12 @@ pub fn chord_error_runs(
                 curve,
                 ((run.xy[i], run.image[i]), (run.xy[i + 1], run.image[i + 1])),
                 samples,
-                &mut stats,
+                stats,
                 &mut skipped,
             );
         }
     }
-    (stats, skipped)
+    skipped
 }
 
 #[cfg(test)]
