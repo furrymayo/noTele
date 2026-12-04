@@ -468,13 +468,21 @@ fn toy_sport_runs_with_no_code_change() {
     assert_eq!(s.get("marker"), Some(&Value::Length(0.0)));
     assert_eq!(s.get("zone_on"), Some(&Value::Bool(false)));
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 1);
+    assert_eq!(b.graphics.len(), 2, "marker line and marker arc");
     assert!(b.failures.is_empty());
     assert_close(stripe_x(graphic(&b, 1)), 0.0, "marker at the centre");
+    let (cx, cy, r, start, sweep, w) = arc_shape(graphic(&b, 3));
+    assert_eq!((cx, cy, r), (0.0, 0.0, 2.0));
+    assert_eq!(start, -std::f64::consts::FRAC_PI_2);
+    assert_eq!(sweep, std::f64::consts::PI);
+    assert_close(w, 0.1, "marker arc width");
+    assert_eq!(colour(graphic(&b, 3)), (0.20, 0.85, 0.40));
+    assert_eq!(graphic(&b, 3).plane, Plane::UnderForeground);
+    assert_eq!(graphic(&b, 3).take_fade_frames, 4);
     let s = d.apply(&s, "toggle_zone", &[]).unwrap();
     assert_eq!(s.get("zone_on"), Some(&Value::Bool(true)));
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 2);
+    assert_eq!(b.graphics.len(), 3);
     match &graphic(&b, 2).shape {
         Shape::Area { vertices } => {
             let (x0, x1) = vertices
@@ -491,6 +499,11 @@ fn toy_sport_runs_with_no_code_change() {
         .apply(&s, "move_marker", &[("amount", Value::Length(3.5))])
         .unwrap();
     assert_eq!(s.get("marker"), Some(&Value::Length(3.5)));
+    assert_eq!(
+        arc_shape(graphic(&d.graphics(&s, &none()), 3)).0,
+        3.5,
+        "the arc follows the marker"
+    );
     assert!(matches!(
         d.apply(&s, "move_marker", &[("amount", Value::Length(5.5))]),
         Err(ActionError::Parameter { .. })
@@ -522,7 +535,8 @@ fn degenerate_area_fails_closed() {
     let s = d.apply(&s, "toggle_zone", &[]).unwrap();
     let s = d.with_value(&s, "marker", Value::Length(-20.0)).unwrap();
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 1, "marker line only");
+    assert_eq!(b.graphics.len(), 2, "marker line and marker arc only");
+    assert!(has(&b, 1) && has(&b, 3) && !has(&b, 2));
     assert_eq!(b.failures.len(), 1);
     assert_eq!(b.failures[0].id, GraphicId(2));
     assert_eq!(b.failures[0].name, "zone");

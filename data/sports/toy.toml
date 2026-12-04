@@ -1,7 +1,8 @@
 # Toy sport for T-ONE-ENGINE (docs/ACCEPTANCE.md): an invented game on a
-# 40 m x 20 m rectangle with lane lines, a movable marker stripe and a zone
-# tint. It exists to prove that a second sport is data, not a code path
-# (docs/SPEC.md §9.3). Nothing here is a real sport.
+# 40 m x 20 m rectangle with lane lines, a centre ring and an end half
+# circle, a movable marker stripe, a marker arc and a zone tint. It exists to
+# prove that a second sport is data, not a code path (docs/SPEC.md §9.3).
+# Nothing here is a real sport.
 
 format = "notele-sport"
 schema_version = 1
@@ -22,7 +23,9 @@ half_length = { value = "20 m", basis = "choice", note = "invented field: 40 m l
 half_width = { value = "10 m", basis = "choice", note = "invented field: 20 m wide" }
 lane_pitch = { value = "4 m", basis = "choice", note = "invented: nine lane lines every 4 m" }
 line_width = { value = "5 cm", basis = "choice", note = "invented painted line width" }
-marker_width = { value = "10 cm", basis = "choice", note = "on-air width of the marker stripe" }
+ring_radius = { value = "3 m", basis = "choice", note = "invented: full circle at the centre of the field" }
+end_arc_radius = { value = "2.5 m", basis = "choice", note = "invented: half circle on the -x end line, opening into the field" }
+marker_width = { value = "10 cm", basis = "choice", note = "on-air width of the marker stripe and the marker arc" }
 
 [frame]
 extent = { x_min = "-(half_length + line_width)", x_max = "half_length + line_width", y_min = "-(half_width + line_width)", y_max = "half_width + line_width" }
@@ -48,6 +51,22 @@ count = 4
 shape = "stripe"
 a = { x = "if i < 2 then -(half_length + line_width) else (if i == 2 then -1 else 1) * (half_length + line_width / 2)", y = "if i < 2 then (if i == 0 then -1 else 1) * (half_width + line_width / 2) else -half_width" }
 b = { x = "if i < 2 then half_length + line_width else (if i == 2 then -1 else 1) * (half_length + line_width / 2)", y = "if i < 2 then (if i == 0 then -1 else 1) * (half_width + line_width / 2) else half_width" }
+width = "line_width"
+
+# Curved markings (docs/SPEC.md §9.1): i = 0 is the full centre ring, i = 1
+# the half circle centred on the -x end line and opening into the field
+# (angles -pi/2 to pi/2, counter-clockwise from above).
+[[family]]
+id = "ring"
+label = "ring"
+class = "line"
+count = 2
+ordinal = "i + 1"
+shape = "arc"
+centre = { x = "if i == 0 then 0 m else -half_length", y = "0 m" }
+radius = "if i == 0 then ring_radius else end_arc_radius"
+start = "if i == 0 then 0 else -pi / 2"
+sweep = "if i == 0 then 2 * pi else pi"
 width = "line_width"
 
 [state.marker]
@@ -91,6 +110,24 @@ vertices = [
 colour = [0.10, 0.60, 0.90]
 opacity = 0.3
 texture_through = 0.3
+edge_px = 1.0
+
+# A half circle that follows the marker, opening towards +x.
+[[graphic]]
+id = 3
+name = "marker_arc"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 4
+shape = "arc"
+centre = { x = "marker", y = "0 m" }
+radius = "2 m"
+start = "-pi / 2"
+sweep = "pi"
+width = "marker_width"
+colour = [0.20, 0.85, 0.40]
+opacity = 0.9
+texture_through = 0.2
 edge_px = 1.0
 
 [[action]]

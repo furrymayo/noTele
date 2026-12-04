@@ -559,9 +559,10 @@ fn constants_carry_their_basis_and_citations() {
 fn toy_layout() {
     let d = toy();
     assert_eq!(d.id(), "toy-lanes");
-    assert_eq!(d.markings().len(), 13);
+    assert_eq!(d.markings().len(), 15);
     assert_eq!(family_count(&d, "lane_line"), 9);
     assert_eq!(family_count(&d, "boundary"), 4);
+    assert_eq!(family_count(&d, "ring"), 2);
     for k in 0..9 {
         let m = marking(&d, &format!("lane_line#{k}"));
         assert_vertical(m, -20.0 + 4.0 * f64::from(k + 1), -10.0, 10.0, 0.05);
@@ -571,6 +572,45 @@ fn toy_layout() {
     assert_horizontal(marking(&d, "boundary#1"), 10.025, -20.05, 20.05, 0.05);
     assert_vertical(marking(&d, "boundary#2"), -20.025, -10.0, 10.0, 0.05);
     assert_vertical(marking(&d, "boundary#3"), 20.025, -10.0, 10.0, 0.05);
+    // The centre ring and the end half circle (M2-08), stored normalised.
+    let ring = marking(&d, "ring#0");
+    assert_eq!(ring.class, MarkingClass::Line);
+    assert_eq!(ring.label, "ring");
+    assert_eq!(ring.ordinal, Some(1));
+    match &ring.geometry {
+        MarkingGeometry::Arc {
+            centre,
+            radius_m,
+            start_rad,
+            sweep_rad,
+            width_m,
+        } => {
+            assert_eq!((centre.x, centre.y), (0.0, 0.0));
+            assert_eq!(*radius_m, 3.0);
+            assert_eq!(*start_rad, 0.0);
+            assert_eq!(*sweep_rad, std::f64::consts::TAU);
+            assert_close(*width_m, 0.05, "ring width");
+        }
+        other => panic!("ring#0 is not an arc: {other:?}"),
+    }
+    let band = ring.geometry.arc_band().unwrap().unwrap();
+    assert!(band.is_full());
+    let half = marking(&d, "ring#1");
+    assert_eq!(half.ordinal, Some(2));
+    let band = half.geometry.arc_band().unwrap().unwrap();
+    assert_eq!((band.centre.x, band.centre.y), (-20.0, 0.0));
+    assert_eq!(band.radius_m, 2.5);
+    assert_eq!(band.start_rad, -std::f64::consts::FRAC_PI_2);
+    assert_eq!(band.sweep_rad, std::f64::consts::PI);
+    assert!(!band.is_full());
+    // It opens into the field: the +x axis is inside, the -x axis is not.
+    assert!(band.contains_angle(0.0));
+    assert!(!band.contains_angle(std::f64::consts::PI));
+    let b = band.bounds();
+    assert_close(b.x_min_m, -20.0, "half circle x_min: the end caps");
+    assert_close(b.y_min_m, -2.525, "half circle y_min");
+    assert_close(b.y_max_m, 2.525, "half circle y_max");
+    assert_close(b.x_max_m, -17.475, "half circle x_max");
     let e = d.extent();
     assert_close(e.x_min_m, -20.05, "toy x_min");
     assert_close(e.y_max_m, 10.05, "toy y_max");
