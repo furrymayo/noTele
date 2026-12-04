@@ -1392,6 +1392,52 @@ dir = "target/notele-video/t"
         assert_eq!(e.problems[1].key, "latency_frames");
     }
 
+    /// The repo's Prove configurations parse and validate (DESIGN §11).
+    #[test]
+    fn repo_prove_configs_parse() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests");
+        let c = Config::load(&root.join("rtfile.toml")).unwrap();
+        assert_eq!(
+            (c.mode, c.frames, c.latency.frames()),
+            (Mode::RealTime, 900, 4)
+        );
+        assert_eq!(c.input.layout, PixelLayout::Planar16);
+        assert_eq!(c.input.raster, ImageSize::HD_1080);
+        assert_eq!((c.input.audio_channels, c.input.anc), (16, true));
+        let f = c.input.faults.clone().unwrap();
+        assert_eq!(f.no_signal, vec![(300, 330)]);
+        assert_eq!(f.wrong_format, vec![(450, 460)]);
+        assert_eq!(f.timeout, vec![(520, 522)]);
+        assert_eq!(c.output.kind, OutputKind::Check);
+        assert_eq!(c.layers.source, LayerSource::Test);
+        assert_eq!(c.test_render.late_every, 13);
+        assert_eq!(c.test_render.die_at_frame, Some(700));
+        assert!(c.control.socket.is_some());
+        assert_eq!(c.handoff_ticks(), 3);
+        let v = Config::load(&root.join("rtfile-v210.toml")).unwrap();
+        assert_eq!(v.input.layout, PixelLayout::V210);
+        assert_eq!(v.frames, 600);
+        assert_eq!(v.input.faults, None);
+        assert_eq!(v.test_render.die_at_frame, None);
+        assert_ne!(v.shm_prefix, c.shm_prefix, "runs never share a ring");
+        // The file-output configuration parses with the feature and is
+        // refused without it, naming the feature.
+        let m = Config::load(&root.join("rtfile-mov.toml"));
+        if cfg!(feature = "file") {
+            let m = m.unwrap();
+            assert_eq!(
+                (m.output.kind, m.input.audio_channels),
+                (OutputKind::File, 0)
+            );
+        } else {
+            let e = m.unwrap_err();
+            assert!(
+                e.to_string().contains("built without the `file` feature"),
+                "{e}"
+            );
+        }
+    }
+
     #[test]
     fn load_reports_a_missing_file() {
         let e = Config::load(Path::new("/nonexistent/notele-video.toml")).unwrap_err();

@@ -386,6 +386,7 @@ fn scripted_ranges_and_frame_advance() {
                     frame_code(&bufs.video, s.layout, s.raster),
                     Some(inner_count)
                 );
+                assert_eq!(n - script.faulted_before(n), inner_count);
                 assert_eq!(bufs.anc.len(), 2);
                 inner_count += 1;
                 assert!(!faulted);
@@ -394,6 +395,18 @@ fn scripted_ranges_and_frame_advance() {
         assert_eq!(input.inner().frames_delivered(), inner_count);
     }
     assert_eq!(inner_count, 14 - 5);
+    assert_eq!(script.faulted_before(0), 0);
+    assert_eq!(script.faulted_before(4), 1);
+    assert_eq!(script.faulted_before(100), 5);
+    // Overlapping ranges count each frame once.
+    let overlap = FaultScript {
+        no_signal: vec![(2, 6)],
+        wrong_format: vec![(4, 8)],
+        timeout: vec![(7, 9), (20, 30)],
+        end_at: None,
+    };
+    assert_eq!(overlap.faulted_before(9), 7);
+    assert_eq!(overlap.faulted_before(25), 12);
     assert_eq!(
         input.capture(bufs.frame(s.layout), Duration::ZERO),
         Err(IoError::EndOfStream)

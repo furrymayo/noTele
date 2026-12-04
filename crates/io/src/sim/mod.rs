@@ -504,6 +504,32 @@ impl FaultScript {
             || in_ranges(&self.wrong_format, n)
             || in_ranges(&self.timeout, n)
     }
+
+    /// How many frames below `n` are faulted (each counted once even if
+    /// ranges overlap). The wrapped input is not called on a faulted frame,
+    /// so its own frame number behind wrapper frame `n` is
+    /// `n - faulted_before(n)`.
+    pub fn faulted_before(&self, n: u64) -> u64 {
+        let mut ranges: Vec<(u64, u64)> = self
+            .no_signal
+            .iter()
+            .chain(&self.wrong_format)
+            .chain(&self.timeout)
+            .map(|&(a, b)| (a, b.min(n)))
+            .filter(|&(a, b)| a < b)
+            .collect();
+        ranges.sort_unstable();
+        let mut total = 0u64;
+        let mut end = 0u64;
+        for (a, b) in ranges {
+            let a = a.max(end);
+            if b > a {
+                total += b - a;
+                end = b;
+            }
+        }
+        total
+    }
 }
 
 /// The format reported during a `wrong_format` range: 720p in the house

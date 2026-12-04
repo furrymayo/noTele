@@ -4,11 +4,29 @@
 //! [`sleep_until`] sleeps coarsely and then spins the last [`SPIN_NS`]
 //! nanoseconds, so a tick is never woken late by the sleeper's granularity.
 
-use notele_core::time::{FrameRate, MonoNs};
+use notele_core::time::{FrameRate, MonoNs, STAGE_DEADLINES_US, Stage};
 use notele_ipc::now;
 
 /// Nanoseconds [`sleep_until`] spins instead of sleeping.
 pub const SPIN_NS: u64 = 500_000;
+
+/// The budget of `stage` in nanoseconds after capture completes
+/// (SPEC §5.3, `STAGE_DEADLINES_US`); 0 for a stage without a row.
+pub fn stage_deadline_ns(stage: Stage) -> u64 {
+    STAGE_DEADLINES_US
+        .iter()
+        .find(|d| d.stage == stage)
+        .map_or(0, |d| u64::from(d.deadline_us) * 1_000)
+}
+
+/// The layer deadline: the last moment a layer is accepted for a frame.
+pub fn layer_deadline(captured_at: MonoNs) -> MonoNs {
+    MonoNs(
+        captured_at
+            .0
+            .saturating_add(stage_deadline_ns(Stage::LayerDeadline)),
+    )
+}
 
 /// The output clock of one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,17 +81,29 @@ impl HostClock {
     }
 }
 
-/// Sleeps until `t`: `std::thread::sleep` for what remains beyond `spin_ns`,
-/// then spins (`std::hint::spin_loop`) until `now() >= t`. Returns at once if
-/// `t` has passed. Nothing here allocates or locks (SPEC §3.4).
+/// Longest single `std::thread::sleep` inside [`sleep_until`]. A sleep is
+/// taken in chunks of at most this because a non-privileged thread's
+/// `nanosleep` overshoots in proportion to its length on a loaded macOS host
+/// (measured: a 16 ms sleep woke 15 ms late at the median and 70 ms late at
+/// worst; 250 µs chunks woke within 0.5 ms at p90). On Linux under
+/// `SCHED_FIFO` the chunks cost a few extra wake-ups per frame and nothing
+/// else.
+pub const SLEEP_CHUNK_NS: u64 = 250_000;
+
+/// Sleeps until `t`: `std::thread::sleep` (in chunks of [`SLEEP_CHUNK_NS`])
+/// for what remains beyond `spin_ns`, then spins (`std::hint::spin_loop`)
+/// until `now() >= t`. Returns at once if `t` has passed. Nothing here
+/// allocates or locks (SPEC §3.4).
 pub fn sleep_until(t: MonoNs, spin_ns: u64) {
-    let n = now();
-    if n.0 >= t.0 {
-        return;
-    }
-    let remaining = t.0 - n.0;
-    if remaining > spin_ns {
-        std::thread::sleep(std::time::Duration::from_nanos(remaining - spin_ns));
+    loop {
+        let n = now();
+        if n.0.saturating_add(spin_ns) >= t.0 {
+            break;
+        }
+        let remaining = t.0 - n.0 - spin_ns;
+        std::thread::sleep(std::time::Duration::from_nanos(
+            remaining.min(SLEEP_CHUNK_NS),
+        ));
     }
     while now().0 < t.0 {
         std::hint::spin_loop();
@@ -112,6 +142,13 @@ mod tests {
             assert_eq!(c.tick_at(MonoNs(c.tick_time(k + 1).0 - 1)), k);
         }
         assert_eq!(c.tick_at(MonoNs(0)), 0);
+    }
+
+    #[test]
+    fn layer_deadline_is_20_ms_after_capture() {
+        assert_eq!(stage_deadline_ns(Stage::LayerDeadline), 20_000_000);
+        assert_eq!(layer_deadline(MonoNs(5)), MonoNs(20_000_005));
+        assert_eq!(layer_deadline(MonoNs(u64::MAX)), MonoNs(u64::MAX));
     }
 
     #[test]

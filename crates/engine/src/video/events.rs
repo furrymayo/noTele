@@ -88,6 +88,82 @@ impl<const W: usize> EventQueue<W> {
     }
 }
 
+/// A byte or sample buffer shared between two threads through atomics: the
+/// producer stores every word (Relaxed) and then publishes a flag with
+/// Release; the consumer sees the flag with Acquire and loads the words. No
+/// `unsafe`, no lock, no allocation after construction. The output buffers
+/// between the mix and output threads and the check sink's copies are
+/// `WordBuf`s.
+pub struct WordBuf {
+    words: Box<[AtomicU64]>,
+}
+
+impl WordBuf {
+    /// Room for `bytes` bytes (rounded up to whole words).
+    pub fn with_bytes(bytes: usize) -> WordBuf {
+        WordBuf {
+            words: (0..bytes.div_ceil(8)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Room for `n` `i32` samples (one per word).
+    pub fn with_samples(n: usize) -> WordBuf {
+        WordBuf {
+            words: (0..n).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    pub fn words(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Stores `src` as little-endian words; bytes past the capacity are
+    /// not stored (the caller sized the buffer).
+    pub fn store_bytes(&self, src: &[u8]) {
+        let (chunks, tail) = src.as_chunks::<8>();
+        for (w, c) in self.words.iter().zip(chunks) {
+            w.store(u64::from_le_bytes(*c), Ordering::Relaxed);
+        }
+        if !tail.is_empty()
+            && let Some(w) = self.words.get(chunks.len())
+        {
+            let mut b = [0u8; 8];
+            b[..tail.len()].copy_from_slice(tail);
+            w.store(u64::from_le_bytes(b), Ordering::Relaxed);
+        }
+    }
+
+    /// Loads `dst.len()` bytes.
+    pub fn load_bytes(&self, dst: &mut [u8]) {
+        let (chunks, tail) = dst.as_chunks_mut::<8>();
+        for (c, w) in chunks.iter_mut().zip(self.words.iter()) {
+            *c = w.load(Ordering::Relaxed).to_le_bytes();
+        }
+        if !tail.is_empty()
+            && let Some(w) = self.words.get(chunks.len())
+        {
+            let b = w.load(Ordering::Relaxed).to_le_bytes();
+            tail.copy_from_slice(&b[..tail.len()]);
+        }
+    }
+
+    /// Stores `src` one sample per word; returns how many fit.
+    pub fn store_samples(&self, src: &[i32]) -> usize {
+        let n = src.len().min(self.words.len());
+        for (w, s) in self.words.iter().zip(&src[..n]) {
+            w.store(u64::from(*s as u32), Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// Loads `dst.len()` samples.
+    pub fn load_samples(&self, dst: &mut [i32]) {
+        for (s, w) in dst.iter_mut().zip(self.words.iter()) {
+            *s = w.load(Ordering::Relaxed) as u32 as i32;
+        }
+    }
+}
+
 /// Words in a [`FrameRecord`].
 pub const FRAME_RECORD_WORDS: usize = 12;
 /// Words in a log line: a code and three arguments.
@@ -417,6 +493,29 @@ mod tests {
             q.dropped() > 0,
             "the consumer stall should have filled the queue"
         );
+    }
+
+    #[test]
+    fn word_buf_round_trips_bytes_and_samples() {
+        let b = WordBuf::with_bytes(13);
+        assert_eq!(b.words(), 2);
+        let src: Vec<u8> = (1..=13).collect();
+        b.store_bytes(&src);
+        let mut out = vec![0u8; 13];
+        b.load_bytes(&mut out);
+        assert_eq!(out, src);
+        // A shorter load reads a prefix; a longer store is clipped.
+        let mut short = vec![0u8; 5];
+        b.load_bytes(&mut short);
+        assert_eq!(short, &src[..5]);
+        b.store_bytes(&[9u8; 40]);
+        b.load_bytes(&mut out);
+        assert_eq!(out, vec![9u8; 13]);
+        let s = WordBuf::with_samples(3);
+        assert_eq!(s.store_samples(&[-1, i32::MIN, 7, 8]), 3);
+        let mut got = [0i32; 3];
+        s.load_samples(&mut got);
+        assert_eq!(got, [-1, i32::MIN, 7]);
     }
 
     #[test]

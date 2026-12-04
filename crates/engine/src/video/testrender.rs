@@ -6,13 +6,94 @@
 //!
 //! The box never touches rows 0..71 (the frame-code row stays clean) and
 //! stays inside the raster, which must be at least 384 x 288.
+//!
+//! [`run_test_render`] is the render thread: it attaches to the frame and
+//! layer rings like a real render, draws the layer of every new frame and
+//! commits it, with two scripted faults (a late commit every k-th frame, and
+//! dying inside a slot) so the core's clean fallbacks can be tested.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use notele_core::geometry::ImageSize;
+use notele_core::time::{FrameId, MonoNs};
+use notele_ipc::{FrameRingReader, LayerRingSpec, LayerRingWriter};
 
+use super::clock::{SPIN_NS, layer_deadline, sleep_until};
+use super::config::TestRenderConfig;
 use super::layer::{
-    ChromaSite, TILE_H, TILE_W, TILE_WORDS, chroma_word_index, luma_word, luma_word_index,
-    tile_index, tiles_for,
+    ChromaSite, TILE_BYTES, TILE_H, TILE_W, TILE_WORDS, chroma_word_index, luma_word,
+    luma_word_index, tile_index, tiles_for,
 };
+
+/// How long after the layer deadline a scripted late commit lands.
+pub const LATE_BY_NS: u64 = 2_000_000;
+
+/// What the render thread needs.
+#[derive(Clone, Debug)]
+pub struct RenderArgs {
+    pub frame_ring: String,
+    pub layer_ring: String,
+    pub spec: LayerRingSpec,
+    pub raster: ImageSize,
+    pub faults: TestRenderConfig,
+}
+
+/// The test render thread (DESIGN §10.3). Returns when `stop` is set, when
+/// the scripted death frame is reached (the slot is left open, which the
+/// core reads as `Busy`), or with the first ring error.
+pub fn run_test_render(args: &RenderArgs, stop: &AtomicBool) -> Result<(), String> {
+    let mut reader = FrameRingReader::open(&args.frame_ring).map_err(|e| e.to_string())?;
+    let mut writer =
+        LayerRingWriter::attach(&args.layer_ring, &args.spec).map_err(|e| e.to_string())?;
+    let run = writer.run();
+    let tile_count = args.spec.tile_count as usize;
+    let mut words = vec![0u32; tile_count * TILE_WORDS];
+    let mut mask: Vec<u32> = Vec::new();
+    let mut tile = vec![0u8; TILE_BYTES as usize];
+    let mut last: Option<FrameId> = None;
+    while !stop.load(Ordering::Acquire) {
+        let Some(f) = reader.latest() else {
+            std::thread::sleep(Duration::from_micros(500));
+            continue;
+        };
+        if last == Some(f) {
+            std::thread::sleep(Duration::from_micros(500));
+            continue;
+        }
+        last = Some(f);
+        let n = f.0;
+        let captured_at = reader
+            .read_with(f, |v| v.info().meta.captured_at)
+            .map_or(MonoNs(0), |(_, t)| t);
+        if args.faults.die_at_frame == Some(n) {
+            // Begin and never commit: the slot stays odd.
+            let _open = writer.begin(run, f).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        layer_for(n, args.raster, &mut words, &mut mask);
+        let mut slot = writer.begin(run, f).map_err(|e| e.to_string())?;
+        for &t in &mask {
+            let s = t as usize * TILE_WORDS;
+            for (dst, w) in tile
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&words[s..s + TILE_WORDS])
+            {
+                *dst = w.to_le_bytes();
+            }
+            slot.write_tile(t, &tile).map_err(|e| e.to_string())?;
+        }
+        let k = args.faults.late_every;
+        if k > 0 && n % k == k - 1 {
+            let late = MonoNs(layer_deadline(captured_at).0.saturating_add(LATE_BY_NS));
+            sleep_until(late, SPIN_NS);
+        }
+        slot.commit(0).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 
 /// Box width in pixels.
 pub const BOX_W: u32 = 160;

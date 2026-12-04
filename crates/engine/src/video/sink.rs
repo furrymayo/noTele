@@ -32,6 +32,7 @@ use notele_ipc::frame_ring::HOUSE_ANC_CAPACITY;
 
 use super::avcodec::{self, ANC_POOL_PACKETS};
 use super::config::Mode;
+use super::events::WordBuf;
 use super::layer::{MaskRef, TileSet};
 use super::layer::{
     TILE_H, TILE_WORDS, chroma_word_index, decode_luma, luma_word_index, tile_index, tiles_for,
@@ -516,10 +517,11 @@ impl FrameChecker {
         }
     }
 
-    /// The expected mixed picture: the input with the loaded layer applied
-    /// by `mix_reference` over the tile rows the layer touches.
-    fn expected_mixed(&self, n: u64) -> Planes {
-        let mut p = self.expected_planar(n);
+    /// The expected mixed picture: the input (sim frame `sn`) with the
+    /// loaded layer applied by `mix_reference` over the tile rows the layer
+    /// touches.
+    fn expected_mixed(&self, sn: u64) -> Planes {
+        let mut p = self.expected_planar(sn);
         let Some((&t0, &t1)) = self.layer_mask.first().zip(self.layer_mask.last()) else {
             return p;
         };
@@ -724,16 +726,21 @@ impl FrameChecker {
             self.bad(tick, Some(n), "input not valid but the frame is not black");
             return;
         }
-        self.build_expected(n);
+        // The picture, audio and ancillary data are the sim's frame `sn`:
+        // a `Scripted` fault does not advance the wrapped input (its
+        // documented behaviour), so after a fault range the content lags by
+        // the faulted frames. The layer is the render's, keyed by `n`.
+        let sn = self.sim_frame(n);
+        self.build_expected(sn);
         let clean = picture == &self.expected[..];
         if clean {
             self.results.frames_clean += 1;
         } else {
             let got = to_planar(picture, self.spec.sim.layout, self.w, self.h);
-            let input = self.expected_planar(n);
+            let input = self.expected_planar(sn);
             let mixed = if self.spec.test_render {
                 self.load_layer(n);
-                self.expected_mixed(n) == got
+                self.expected_mixed(sn) == got
             } else {
                 false
             };
@@ -753,11 +760,20 @@ impl FrameChecker {
             self.pass_through_check(picture, &got, &input);
         }
         match frame_code(picture, self.spec.sim.layout, self.spec.sim.raster) {
-            Some(code) if code == n => {}
-            other => self.bad(tick, Some(n), format!("frame code {other:?}, expected {n}")),
+            Some(code) if code == sn => {}
+            other => self.bad(
+                tick,
+                Some(n),
+                format!("frame code {other:?}, expected {sn}"),
+            ),
         }
-        self.check_audio(n, audio);
-        self.check_anc(tick, n, anc);
+        self.check_audio(sn, audio);
+        self.check_anc(tick, sn, anc);
+    }
+
+    /// The wrapped sim's frame number behind ring frame `n`.
+    fn sim_frame(&self, n: u64) -> u64 {
+        n - self.spec.faults.as_ref().map_or(0, |f| f.faulted_before(n))
     }
 }
 
@@ -767,40 +783,9 @@ struct CopySlot {
     tick_at: AtomicU64,
     audio_len: AtomicU64,
     anc_bytes: AtomicU64,
-    picture: Box<[AtomicU64]>,
-    audio: Box<[AtomicU64]>,
-    anc: Box<[AtomicU64]>,
-}
-
-fn words(n: usize) -> Box<[AtomicU64]> {
-    (0..n).map(|_| AtomicU64::new(0)).collect()
-}
-
-fn store_bytes(dst: &[AtomicU64], src: &[u8]) {
-    let (chunks, tail) = src.as_chunks::<8>();
-    for (w, c) in dst.iter().zip(chunks) {
-        w.store(u64::from_le_bytes(*c), Ordering::Relaxed);
-    }
-    if !tail.is_empty()
-        && let Some(w) = dst.get(chunks.len())
-    {
-        let mut b = [0u8; 8];
-        b[..tail.len()].copy_from_slice(tail);
-        w.store(u64::from_le_bytes(b), Ordering::Relaxed);
-    }
-}
-
-fn load_bytes(src: &[AtomicU64], dst: &mut [u8]) {
-    let (chunks, tail) = dst.as_chunks_mut::<8>();
-    for (c, w) in chunks.iter_mut().zip(src) {
-        *c = w.load(Ordering::Relaxed).to_le_bytes();
-    }
-    if !tail.is_empty()
-        && let Some(w) = src.get(chunks.len())
-    {
-        let b = w.load(Ordering::Relaxed).to_le_bytes();
-        tail.copy_from_slice(&b[..tail.len()]);
-    }
+    picture: WordBuf,
+    audio: WordBuf,
+    anc: WordBuf,
 }
 
 /// The checking output (module docs). `present` copies into a free slot
@@ -825,8 +810,6 @@ impl CheckSink {
         let lead_frames = spec.lead_frames;
         let checker = FrameChecker::new(spec)?;
         let picture_bytes = checker.picture_bytes();
-        let pic_words = picture_bytes.div_ceil(8);
-        let anc_words = (HOUSE_ANC_CAPACITY as usize).div_ceil(8);
         let slots: Vec<CopySlot> = (0..CHECK_COPIES)
             .map(|_| CopySlot {
                 state: AtomicU8::new(FREE),
@@ -834,9 +817,9 @@ impl CheckSink {
                 tick_at: AtomicU64::new(0),
                 audio_len: AtomicU64::new(0),
                 anc_bytes: AtomicU64::new(0),
-                picture: words(pic_words),
-                audio: words(AUDIO_CAPACITY_SAMPLES),
-                anc: words(anc_words),
+                picture: WordBuf::with_bytes(picture_bytes),
+                audio: WordBuf::with_samples(AUDIO_CAPACITY_SAMPLES),
+                anc: WordBuf::with_bytes(HOUSE_ANC_CAPACITY as usize),
             })
             .collect();
         let slots: Arc<[CopySlot]> = Arc::from(slots);
@@ -878,19 +861,17 @@ impl CheckSink {
             self.unchecked.fetch_add(1, Ordering::Relaxed);
             return Ok(report(tick, CHECK_COPIES as u32));
         }
-        if frame.audio.len() > slot.audio.len() {
+        if frame.audio.len() > slot.audio.words() {
             return Err(IoError::Device(format!(
                 "{} audio samples, the sink copies at most {}",
                 frame.audio.len(),
-                slot.audio.len()
+                slot.audio.words()
             )));
         }
-        store_bytes(&slot.picture, frame.video);
-        for (w, s) in slot.audio.iter().zip(frame.audio) {
-            w.store(u64::from(*s as u32), Ordering::Relaxed);
-        }
+        slot.picture.store_bytes(frame.video);
+        slot.audio.store_samples(frame.audio);
         let enc = avcodec::encode_anc(frame.anc, &mut self.anc_scratch);
-        store_bytes(&slot.anc, &self.anc_scratch[..enc.bytes]);
+        slot.anc.store_bytes(&self.anc_scratch[..enc.bytes]);
         slot.audio_len
             .store(frame.audio.len() as u64, Ordering::Relaxed);
         slot.anc_bytes.store(enc.bytes as u64, Ordering::Relaxed);
@@ -923,13 +904,11 @@ fn checker_loop(mut checker: FrameChecker, slots: &[CopySlot], stop: &AtomicBool
     loop {
         let slot = &slots[(read % CHECK_COPIES as u64) as usize];
         if slot.state.load(Ordering::Acquire) == FILLED {
-            load_bytes(&slot.picture, &mut picture);
+            slot.picture.load_bytes(&mut picture);
             let alen = (slot.audio_len.load(Ordering::Relaxed) as usize).min(audio.len());
-            for (s, w) in audio.iter_mut().zip(slot.audio.iter()).take(alen) {
-                *s = w.load(Ordering::Relaxed) as u32 as i32;
-            }
+            slot.audio.load_samples(&mut audio[..alen]);
             let nbytes = (slot.anc_bytes.load(Ordering::Relaxed) as usize).min(anc_bytes.len());
-            load_bytes(&slot.anc, &mut anc_bytes[..nbytes]);
+            slot.anc.load_bytes(&mut anc_bytes[..nbytes]);
             let tick = slot.tick.load(Ordering::Relaxed);
             slot.state.store(FREE, Ordering::Release);
             read += 1;
@@ -1160,7 +1139,9 @@ mod tests {
         // frame 5 is faulted: black with nothing attached is right.
         c.check(D + 5, &black, &[], &[]);
         // frame 6: clean again (timecode continuity resumes after a gap).
-        let f6 = clean_frame(&s, 6);
+        // The fault did not advance the wrapped sim, so ring frame 6 carries
+        // sim frame 5.
+        let f6 = clean_frame(&s, 5);
         c.check(D + 6, &f6.picture, &f6.audio, &f6.anc);
         c.into_results()
     }
@@ -1211,22 +1192,24 @@ mod tests {
         c.check(D + 5, &f5.picture, &f5.audio, &f5.anc);
         // Black where the input was valid: counted, not bad.
         c.check(D + 6, &black_frame(&s), &[], &[]);
-        // Frame 8's picture at frame 7's tick: identity fails.
-        let f8 = clean_frame(&s, 8);
+        // After the fault at 5, ring frame n carries sim frame n - 1. Sim
+        // frame 7's picture at ring frame 7 (sim 6): identity fails.
+        let f8 = clean_frame(&s, 7);
         c.check(D + 7, &f8.picture, &f8.audio, &f8.anc);
-        // Frame 8 again with its audio shifted by two samples: offset 2,
-        // and an ATC payload that repeats 8 -> a timecode break.
+        // The same picture at ring frame 8 (sim 7) with its audio shifted by
+        // two samples: offset 2, and an ATC payload that repeats 7 -> a
+        // timecode break.
         let mut shifted = f8.audio.clone();
         shifted.rotate_right(2 * usize::from(s.audio_channels));
         c.check(D + 8, &f8.picture, &shifted, &f8.anc);
         // Without a test render any change is bad.
-        let mut f9 = clean_frame(&s, 9);
+        let mut f9 = clean_frame(&s, 8);
         f9.picture[1000] ^= 0xFF;
         c.check(D + 9, &f9.picture, &f9.audio, &f9.anc);
         let r = c.into_results();
-        // Frame 8 at frame 7's tick fails the byte compare and the frame
-        // code but counts once; its audio is frame 8's, so two frames have
-        // wrong audio and the last measured offset is the shift of two.
+        // Sim 7 at ring frame 7 fails the byte compare and the frame code
+        // but counts once; its audio is sim 7's, so two frames have wrong
+        // audio and the last measured offset is the shift of two.
         assert_eq!(r.frames_bad, 3, "{r}");
         assert_eq!(r.frames_black, 1);
         assert_eq!(r.frames_black_unexpected, 1);

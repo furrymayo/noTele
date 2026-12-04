@@ -1,0 +1,31 @@
+# As tests/rtfile.toml with the v210 frame-ring layout, no input faults.
+channel = 1
+mode = "realtime"
+latency_frames = 4
+frames = 600
+shm_prefix = "ntlv210"
+
+[input]
+kind = "sim"
+layout = "v210"
+width = 1920
+height = 1080
+audio_channels = 16
+anc = true
+
+[output]
+kind = "check"
+lead_frames = 1
+
+[layers]
+source = "test"
+
+[test_render]
+late_every = 13
+die_at_frame = -1
+
+[control]
+socket = "/tmp/notele-video-rtfile-v210.sock"
+
+[report]
+dir = "target/notele-video/rtfile-v210"

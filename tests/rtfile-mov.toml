@@ -1,0 +1,29 @@
+# File output (needs `--features file` and GStreamer): the test signal
+# without audio or ancillary data (file output carries video only,
+# SPEC §6.4) through the test render into an uncompressed v210 QuickTime
+# file.
+channel = 1
+mode = "realtime"
+latency_frames = 4
+frames = 300
+shm_prefix = "ntlmov"
+
+[input]
+kind = "sim"
+layout = "planar16"
+width = 1920
+height = 1080
+audio_channels = 0
+anc = false
+
+[output]
+kind = "file"
+path = "target/notele-video/rtfile.mov"
+codec = "v210"
+lead_frames = 1
+
+[layers]
+source = "test"
+
+[report]
+dir = "target/notele-video/rtfile-mov"

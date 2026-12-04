@@ -1,0 +1,38 @@
+# The Prove run of card M4-02 (docs/ACCEPTANCE.md T-PASS, T-AV, T-INPUT):
+# RealTime, the house raster, 16 audio channels and ancillary data, input
+# faults, a test render that is late every 13th frame and dies at frame 700,
+# every frame checked.
+channel = 1
+mode = "realtime"
+latency_frames = 4
+frames = 900
+shm_prefix = "ntlrt"
+
+[input]
+kind = "sim"
+layout = "planar16"
+width = 1920
+height = 1080
+audio_channels = 16
+anc = true
+[input.faults]
+no_signal = [[300, 330]]
+wrong_format = [[450, 460]]
+timeout = [[520, 522]]
+
+[output]
+kind = "check"
+lead_frames = 1
+
+[layers]
+source = "test"
+
+[test_render]
+late_every = 13
+die_at_frame = 700
+
+[control]
+socket = "/tmp/notele-video-rtfile.sock"
+
+[report]
+dir = "target/notele-video/rtfile"
