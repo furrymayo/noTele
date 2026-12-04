@@ -1,9 +1,10 @@
 //! The runtime: game state, derived values, actions and rule graphics
 //! (docs/SPEC.md §9.3 "evaluation", §9.4).
 //!
-//! Fail closed: a graphic whose expressions cannot be evaluated, or whose
-//! style values fall outside their ranges, is left out of the scene and
-//! listed as a failure. Nothing is clamped into range (brief §2.1).
+//! Fail closed: a graphic whose expressions cannot be evaluated, whose arc
+//! is not a valid band, or whose style values fall outside their ranges, is
+//! left out of the scene and listed as a failure. Nothing is clamped into
+//! range (brief §2.1).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -15,6 +16,7 @@ use super::layout::normalise_ccw;
 use super::{
     EnumValue, GameState, GraphicFailure, GraphicsBuild, SportDefinition, Value, ValueType,
 };
+use crate::field::ArcBand;
 use crate::geometry::SurfacePoint;
 use crate::scene::{Anchor, Graphic, GraphicId, Rgb709, Shape, Style};
 
@@ -518,6 +520,30 @@ fn evaluate_template(
                 return Err(format!("area polygon is degenerate (area {area:e} m^2)"));
             }
             Shape::Area { vertices: pts }
+        }
+        TemplateShape::Arc(arc) => {
+            let centre = SurfacePoint {
+                x: ev(&arc.centre.x, env)?,
+                y: ev(&arc.centre.y, env)?,
+            };
+            let radius_m = ev(&arc.radius, env)?;
+            let start_rad = ev(&arc.start, env)?;
+            let sweep_rad = ev(&arc.sweep, env)?;
+            let width_m = ev(&arc.width, env)?;
+            // Validated as a band; the drawn shape keeps the signed sweep.
+            if let Err(e) = ArcBand::new(centre, radius_m, start_rad, sweep_rad, width_m) {
+                return Err(format!(
+                    "{e} (radius = {radius_m} m, sweep = {sweep_rad} rad, width = {width_m} m; {})",
+                    arc.radius.key
+                ));
+            }
+            Shape::Arc {
+                centre,
+                radius_m,
+                start_rad,
+                sweep_rad,
+                width_m,
+            }
         }
     };
     let r = unit_range(&g.colour[0], env, "colour[0]")?;
