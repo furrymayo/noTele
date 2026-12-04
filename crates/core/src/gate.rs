@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn for_limit_applies_the_spec_ratios() {
-        // The court limit (3 in, D-035): 1 in show, 1.5 in fade, 2 in cut.
+        // The court limit (3 in, D-036): 1 in show, 1.5 in fade, 2 in cut.
         let t = GateThresholds::for_limit(0.0762);
         let eps = 1e-12;
         assert!((t.show_e95_m - 0.0254).abs() < eps);

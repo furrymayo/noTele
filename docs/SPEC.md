@@ -345,7 +345,7 @@ The reference crops are captured once at calibration and refreshed only by the o
 
 ## 8. Confidence and gating (brief §2.1)
 
-The goal is a property of the output, not of the solver: **no aired frame shows a field graphic farther from where it belongs than its sport's wrong-graphic limit** (T-WRONG). The limit is sport data (`wrong_limit`, §9.3.1; D-031 d): **6 inches (0.1524 m, `WRONG_LINE_LIMIT_M`) for football** (brief §6) and the default when a sport file sets none; **3 in (0.0762 m) for the court** (D-035 a; docs/ACCEPTANCE.md §10.2). The distance is measured along the graphic's sensitive axis for a stripe (along `x` for a stripe across the field) and as the 2D distance on the surface for an area or an arc. A missing graphic is acceptable; a wrong or swimming one is not.
+The goal is a property of the output, not of the solver: **no aired frame shows a field graphic farther from where it belongs than its sport's wrong-graphic limit** (T-WRONG). The limit is sport data (`wrong_limit`, §9.3.1; D-031 d): **6 inches (0.1524 m, `WRONG_LINE_LIMIT_M`) for football** (brief §6) and the default when a sport file sets none; **3 in (0.0762 m) for the court** (D-036 a; docs/ACCEPTANCE.md §10.2). The distance is measured along the graphic's sensitive axis for a stripe (along `x` for a stripe across the field) and as the 2D distance on the surface for an area or an arc. A missing graphic is acceptable; a wrong or swimming one is not.
 
 ### 8.1 Per-frame confidence
 

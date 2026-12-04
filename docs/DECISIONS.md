@@ -385,7 +385,7 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 - Why: (a) keeps one draw pass and one blend; (b) makes "bit-exact against a CPU reference" a statement about integers, not about two floating-point implementations; (d) keeps the readback proportional to the drawn area with no row padding and lets the GPU decide the count; (e) tests the layout equivalence where it matters, on real tile edges in real frames, not only in a unit test.
 - Not decided here: the real-time layer publication (M4-04 writes these tiles into the IPC layer ring; the tile bytes are already the ring's opaque payload), fill-and-key output (§11.4, M4-09), image fills (M2-12 adds the image's un-premultiplied sample as the fill; the layer format does not change), and the court contact sheet (M2-07/M2-15; this card's sheet is synthetic).
 
-## D-035: Court wrong-graphic limit 3 in, first-use court and levels, the test logo, re-plan approved (Caleb's Q13 to Q16)
+## D-036: Court wrong-graphic limit 3 in, first-use court and levels, the test logo, re-plan approved (Caleb's Q13 to Q16)
 
 - Date: 2026-12-01 (Caleb's answers, relayed by Rayleigh); recorded by franky in card M2-09 (2026-12-04).
 - Decider: Caleb.
