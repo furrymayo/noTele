@@ -772,3 +772,32 @@ After review round 1: delivery is per message kind (D-033 amendment). The §13.3
 These say that no producer waits for a consumer; they are not target timings (the target machine, Linux with an NVIDIA GPU, was not available to this card).
 
 Not built here (D-033 e): the payload encodings of `SceneSnapshot`, `PoseEstimate`, `GateThresholds`, `KeyerPreset`, gate states and `GraphicConfidence`; each lands with the card that first sends it (M4-03, M4-04, M5-10).
+
+## Video core (card M4-02, D-034)
+
+`notele-engine` now holds the video core: `notele-video --config <toml>` captures the test signal (or a file, `--features file`), publishes every frame to the frame ring, mixes the layer ring's tiles into the delayed frame at the layer deadline (20 ms after capture) and hands a frame to the output on every tick of a host clock at the fixed latency (`D = L - lead` ticks after capture, D-034 b). A missing or late layer gives a clean frame, a non-valid input gives black, a late mix gives the clean frame from the delay line on its tick (D-034 c); nothing waits. Real-time threads (`notele-cap`, `notele-mix`, `notele-out`) allocate nothing, take no lock and do no I/O once their loop runs: `tests/video_rt_alloc.rs` counts allocations with a test-only global allocator and finds zero. A local control socket (SPEC §13.4) answers status, mix enable and mix disable; a client that stops reading is closed and counted, never waited for. The check sink recomputes every presented frame (picture, audio, ancillary data, frame identity, T-PASS) from the frame number alone.
+
+### Measured (developer evidence, macOS, Apple silicon; target Linux + NVIDIA not measured)
+
+`cargo run -q -p notele-engine --release --bin notele-video -- --config tests/rtfile.toml` (RealTime, 1920 x 1080 Planar16, 16 audio channels, ancillary data, input faults at frames 300..330 no signal, 450..460 wrong format, 520..522 timeout, test render late every 13th frame and dead from frame 700, 900 frames) and `tests/rtfile-v210.toml` (v210, 600 frames, no faults), both exit 0, from `target/notele-video/*/summary.json`, 2026-12-04:
+
+| Value | rtfile.toml (Planar16) | rtfile-v210.toml (v210) |
+|---|---|---|
+| frames in / out | 900 / 900 | 600 / 600 |
+| tick jitter (output thread wake-up after its tick), µs mean / p99 / max | 105 / 489 / 502 | 80 / 476 / 496 |
+| present end after the tick, µs p99 / max | 1,592 / 2,994 | 825 / 946 |
+| latency in frames, min / max (must both be `D` = 3) | 3 / 3 | 3 / 3 |
+| dropped / repeated frames | 0 / 0 | 0 / 0 |
+| layer results | used 608, not-yet 175, busy 75, input-not-valid 42 | used 554, busy 46 |
+| mix time (includes the wait for the layer), µs p50 / p99 / max | 1,671 / 20,367 / 20,835 | 1,350 / 20,362 / 20,813 |
+| check: frames checked / unchecked | 903 / 0 | 603 / 0 |
+| check: black / clean / mixed / bad | 45 / 250 / 608 / 0 | 3 / 46 / 554 / 0 |
+| T-PASS changed outside the layer / illegal codes | 0 / 0 | 0 / 0 |
+| T-AV audio mismatch / anc mismatch / timecode breaks | 0 / 0 / 0 | 0 / 0 / 0 |
+| input counters: no signal / wrong format / timeouts | 30 / 10 / 2 | 0 / 0 / 0 |
+
+The 42 black frames of the first run are the 42 faulted input frames (plus the 3 black lead-in ticks before the first frame reaches the output); the clean frames are the frames whose layer was late (busy) or missing (not-yet, the render dead from frame 700). The mix time p99 of 20 ms is the wait up to the layer deadline when the render is late or dead, not mixing work; the mixing itself is the p50. Jitter numbers are from a developer Mac with other agents building on it; `SCHED_FIFO`, pinning and `mlockall` are not applied there (recorded as "not requested" in the summary) and the target machine's timing is card M4-06's.
+
+`sleep_until` sleeps in 250 µs chunks before its final spin because a plain `nanosleep` of a frame period on this host woke 15 ms late at the median and 70 ms late at worst under load; with the chunks the output thread's p99 wake-up is under 0.5 ms (above). On Linux under `SCHED_FIFO` this costs a few extra wake-ups per frame.
+
+End-to-end tests (`cargo test -p notele-engine video::`, DESIGN §13): clean pass-through in both layouts, mixed runs, a late and dying test render going clean, input loss going black and recovering with the counters 10 / 5 / 2, a deterministic Offline run (same records and picture hash twice), the Offline layer timeout as an error, and the control socket (status, mix off and on, a deaf client refused). Not measured here: a real device's lead (M4-07, M4-09); the target machine's jitter (M4-06); file output end to end on this host needs `--features file` with GStreamer (`tests/rtfile-mov.toml`).

@@ -88,7 +88,7 @@ The video core itself is the remaining single point of failure in composited mod
 
 ### 3.4 Real-time behaviour of the video core
 
-- Threads: capture, output (driven by the output device's tick), and mix. Each runs `SCHED_FIFO` (through `rtkit` or `CAP_SYS_NICE`, set up by the installer, never by agents), pinned to cores kept free of the GPU processes. Memory is locked (`mlockall`) and pre-allocated at start-up.
+- Threads: capture, output (driven by the output device's tick), and mix. Each runs `SCHED_FIFO` (through `rtkit` or `CAP_SYS_NICE`, set up by the installer, never by agents), pinned to cores kept free of the GPU processes. Memory is locked (`mlockall`) and pre-allocated at start-up. `SCHED_FIFO`, pinning and `mlockall` are applied by the video core from its `[rt]` configuration (D-034).
 - Real-time threads never block on I/O, locks held by non-real-time code, logging or allocation. Logs and metrics leave through bounded lock-free queues; when a queue is full, entries are dropped and the drop is counted.
 - GPU processes run at normal priority. They are the ones that may be late; the clock does not wait for them.
 
@@ -242,7 +242,7 @@ The detection budget is the tightest and least known. The spike showed a 5 GFLOP
 
 - **Analysis late for frame N:** at the pose-wait deadline render uses the newest estimate `k < N` and predicts it to N (`PoseSource::Predicted { horizon_frames: N - k }`). The gate sees the larger uncertainty (§8.2).
 - **Render late for frame N:** at the layer deadline the video core outputs frame N clean. The miss is counted (T-LAYER). After three misses within one second the render enters "degraded": it keeps graphics off for 1 s and then re-shows them through the normal fade-in. A late layer is never applied to a later frame.
-- **Mix or hand-off late:** a hard fault of the video core: counted, alarmed, and the frame is still handed over (late) rather than dropped; the device then repeats or slips one frame, which T-SOAK counts.
+- **Mix late at the tick:** the output presents that frame clean from the delay line on its tick (counted, alarmed); a mix that finishes after its tick is discarded, never applied to a later frame. **Hand-off late** (the device call returns after the next tick): counted and alarmed; the device repeats or slips one frame, which T-SOAK counts.
 - No stage ever extends `L`.
 
 ### 5.5 Two processes on one GPU
@@ -589,6 +589,7 @@ The render produces a **layer**: premultiplied fill and key for this frame, over
 - If tiles are read back with texture-to-buffer copies, wgpu requires 256-byte-aligned rows (`COPY_BYTES_PER_ROW_ALIGNMENT`); packing tiles into the layer buffer with a compute pass avoids that constraint. M2-05 chooses and records which.
 - Per pixel: alpha `A` (16-bit, 0 to 65535 for 0 to 1) at luma resolution; premultiplied luma excursion `P_Y = A * (Y'_g - 64)`; per chroma site, chroma alpha `A_c` = `[1 2 1] / 4` filter of luma alpha onto the co-sited position, and `P_C` = the same `[1 2 1] / 4` filter of the per-pixel premultiplied chroma excursion `A * (C_g - 512)` (D-031 b). Where the fill chroma `C_g` is the same at the three pixels (every flat-colour graphic) this equals `A_c * (C_g - 512)`, the Phase 1 formula; with an image fill it keeps colour edges inside the logo from bleeding into neighbouring colours in proportion to the wrong alpha. `P_C` is clamped so that `|P_C| <= A_c * 448` (the chroma excursion range).
 - Mix in the video core: `Y'_out = clamp(round(64 + (Y'_v - 64) * (1 - A) + P_Y), 4, 1019)`; `C_out = clamp(round(512 + (C_v - 512) * (1 - A_c) + P_C), 4, 1019)`. Where `A = 0` the input sample is copied, never recomputed, so passthrough is bit-exact (T-PASS).
+- **Layer tile encoding** (D-034 a; written by M2-05's GPU layer, read by the video core's mixer in `crates/engine/src/video/{layer,mix}.rs`): a tile is `72 * 240 = 17,280` little-endian `u32` words (69,120 bytes, the layer ring's `tile_bytes`). Tile index `t = (y / 72) * (width / 96) + x / 96`; in tile `t`, row `r = y % 72` starts at word `r * 240`. The luma word of column `c = x % 96` is at `r * 240 + c`: `a_q | (y_g << 16)` with `a_q` the alpha `A` as 0..=65535 and `y_g` the 10-bit graphic luma. Chroma site `j = c / 2` (0..48) is three words at `r * 240 + 96 + 3 * j`: `a_c4` (`u32`, `A(x-1) + 2 A(x) + A(x+1)` in `a_q` units, 0..=262140, clamp-to-edge at the raster border), `p_cb4` and `p_cr4` (`i32` bit patterns, `Σ w A (C_g - 512)` with weights `[1 2 1]`, clamped by the writer to `±448 * a_c4`). The mixer computes in integers: luma with `a_q = 0` is untouched, else `num = (Y'_v - 64) * (65535 - a_q) + a_q * (y_g - 64)` and `Y'_out = clamp(64 + floor((2 num + 65535) / 131070), 4, 1019)`; chroma with `a_c4 = 0` is untouched, else `num = (C_v - 512) * (262140 - a_c4) + p_c4` and `C_out = clamp(512 + floor((2 num + 262140) / 524280), 4, 1019)`. Only tiles in the mask are read; in v210 a 16-byte group with no mixed sample is left byte-identical.
 
 ### 11.4 Output modes
 
