@@ -51,6 +51,11 @@ pub struct SummaryInputs {
     pub run: RunId,
     pub frames_in: u64,
     pub counters: [u64; STATUS_COUNTERS],
+    /// Output-buffer claim collisions seen by the mixer (`MIX_BUFFER_BUSY`).
+    pub mix_buffer_busy: u64,
+    /// Output-buffer claim collisions seen by the output
+    /// (`OUT_BUFFER_CLAIMED`).
+    pub out_buffer_claimed: u64,
     pub records: Vec<FrameRecord>,
     pub check: Option<CheckResults>,
     pub rt_setups: Vec<(String, String)>,
@@ -68,6 +73,10 @@ pub struct RunSummary {
     pub frames_in: u64,
     pub frames_out: u64,
     pub counters: [u64; STATUS_COUNTERS],
+    /// Mixer-side output-buffer claim collisions; 0 in every healthy run.
+    pub mix_buffer_busy: u64,
+    /// Output-side output-buffer claim collisions; 0 in every healthy run.
+    pub out_buffer_claimed: u64,
     /// `tick_actual - tick_ideal`.
     pub tick_jitter: UsStats,
     /// `present_end - tick_ideal`.
@@ -81,7 +90,8 @@ pub struct RunSummary {
     pub repeated: u64,
     /// Ticks that presented black for a non-valid input or a ring miss.
     pub black_ticks: u64,
-    pub layer_results: [u64; 11],
+    /// Records per `layer_result` code (`events::layer_result`).
+    pub layer_results: [u64; layer_result::COUNT],
     pub mix_time: UsStats,
     pub check: Option<CheckResults>,
     pub rt_setups: Vec<(String, String)>,
@@ -106,7 +116,7 @@ pub fn summarize(inp: SummaryInputs) -> RunSummary {
     let mut jitter = Vec::with_capacity(inp.records.len());
     let mut lag = Vec::with_capacity(inp.records.len());
     let mut mix = Vec::with_capacity(inp.records.len());
-    let mut layer_results = [0u64; 11];
+    let mut layer_results = [0u64; layer_result::COUNT];
     let (mut lat_min, mut lat_max) = (None, None);
     let mut repeated = 0u64;
     let mut black_ticks = 0u64;
@@ -148,6 +158,8 @@ pub fn summarize(inp: SummaryInputs) -> RunSummary {
         frames_in: inp.frames_in,
         frames_out: inp.counters[counter::FRAMES_OUTPUT],
         counters: inp.counters,
+        mix_buffer_busy: inp.mix_buffer_busy,
+        out_buffer_claimed: inp.out_buffer_claimed,
         tick_jitter: UsStats::from_ns(jitter),
         present_lag: UsStats::from_ns(lag),
         latency_min: lat_min,
@@ -246,6 +258,11 @@ impl RunSummary {
             .map(|(n, v)| format!("{n} {v}"))
             .collect();
         let _ = writeln!(s, "counters: {}", cs.join(", "));
+        let _ = writeln!(
+            s,
+            "output buffer claims: mix_buffer_busy {} out_buffer_claimed {}",
+            self.mix_buffer_busy, self.out_buffer_claimed
+        );
         match &self.check {
             Some(c) => {
                 let _ = writeln!(s, "check: {c}");
@@ -310,6 +327,8 @@ impl RunSummary {
             );
         }
         j.push_str("  },\n");
+        kv_num(&mut j, "mix_buffer_busy", self.mix_buffer_busy);
+        kv_num(&mut j, "out_buffer_claimed", self.out_buffer_claimed);
         stats(&mut j, "tick_jitter_us", &self.tick_jitter);
         stats(&mut j, "present_lag_us", &self.present_lag);
         stats(&mut j, "mix_time_us", &self.mix_time);
@@ -544,6 +563,8 @@ mod tests {
             run: RunId(1),
             frames_in: 10,
             counters,
+            mix_buffer_busy: 0,
+            out_buffer_claimed: 0,
             records,
             check: None,
             rt_setups: vec![("notele-out".into(), "fifo ok".into())],
@@ -596,6 +617,8 @@ mod tests {
             run: RunId(2),
             frames_in: 3,
             counters: [0; STATUS_COUNTERS],
+            mix_buffer_busy: 0,
+            out_buffer_claimed: 0,
             records: Vec::new(),
             check: Some(check),
             rt_setups: Vec::new(),
@@ -608,5 +631,60 @@ mod tests {
         assert!(j.contains("\"reason\": \"x \\\"y\\\"\""), "{j}");
         assert!(j.contains("\"passed\": false"), "{j}");
         assert!(s.text().contains("check result: FAIL"));
+    }
+
+    /// Review round 4, F2: a frame the mixer never noted (mix late at the
+    /// tick) is "not-mixed", never "used"; and the buffer claim counts reach
+    /// the text and the JSON.
+    #[test]
+    fn a_mix_late_frame_without_a_note_is_not_mixed_not_used() {
+        let mut records: Vec<FrameRecord> = (0..6u64)
+            .map(|n| rec(n, n + 3, 1000, layer_result::USED))
+            .collect();
+        // The output thread's record for a mix-late tick: the flag and the
+        // code `present_tick` writes when `mix_table.load(n)` is `None`.
+        records[2].flags = flags::MIX_LATE;
+        records[2].layer_result = layer_result::NOT_MIXED;
+        records[2].mix_start = 0;
+        records[2].mix_end = 0;
+        let mut counters = [0u64; STATUS_COUNTERS];
+        counters[counter::FRAMES_OUTPUT] = 6;
+        counters[counter::MIX_LATE] = 1;
+        let s = summarize(SummaryInputs {
+            info: info(),
+            run: RunId(3),
+            frames_in: 6,
+            counters,
+            mix_buffer_busy: 2,
+            out_buffer_claimed: 1,
+            records,
+            check: None,
+            rt_setups: Vec::new(),
+            notes: Vec::new(),
+        });
+        assert_eq!(s.layer_results.len(), layer_result::COUNT);
+        assert_eq!(s.layer_results[layer_result::USED as usize], 5);
+        assert_eq!(s.layer_results[layer_result::NOT_MIXED as usize], 1);
+        assert!(
+            s.records
+                .iter()
+                .filter(|r| r.flags & flags::MIX_LATE != 0)
+                .all(|r| r.layer_result != layer_result::USED)
+        );
+        assert_eq!(s.mix_time.count, 5, "no mix time for the unnoted frame");
+        let t = s.text();
+        assert!(t.contains("layer results: used 5, not-mixed 1"), "{t}");
+        assert!(
+            t.contains("output buffer claims: mix_buffer_busy 2 out_buffer_claimed 1"),
+            "{t}"
+        );
+        let j = s.json();
+        assert!(j.contains("\"not-mixed\": 1\n"), "{j}");
+        assert!(j.contains("\"used\": 5,"), "{j}");
+        assert!(j.contains("\"mix_buffer_busy\": 2,"), "{j}");
+        assert!(j.contains("\"out_buffer_claimed\": 1,"), "{j}");
+        // The CSV carries the code as a number in column 5.
+        let line = s.csv().lines().nth(3).unwrap().to_owned();
+        assert_eq!(line.split(',').nth(4), Some("11"), "{line}");
     }
 }

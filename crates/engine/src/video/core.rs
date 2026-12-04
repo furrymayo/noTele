@@ -4,15 +4,16 @@
 //! RealTime mode runs three real-time threads over one [`HostClock`]:
 //!
 //! - `notele-cap` sleeps to the end of each frame period, captures frame `n`,
-//!   stamps `captured_at` and publishes it to the frame ring (D-034);
+//!   stamps `captured_at` and publishes it to the frame ring (D-035);
 //! - `notele-mix` reads frame `N` back from the ring, waits for its layer
 //!   until the layer deadline (20 ms after capture) and mixes it into one of
-//!   `K = 4` output buffers; a missing or late layer means a clean frame;
+//!   [`OUT_BUFFERS`] output buffers, each claimed FREE -> MIX -> FREE while
+//!   it is written; a missing or late layer means a clean frame;
 //! - `notele-out` wakes on every tick `k`, presents frame `N = k - D`
-//!   (`D = L - lead`) from the mixed buffer if it is ready, else clean from
-//!   the delay line, else black. It never waits for the mix thread or a
-//!   layer (brief §2.2), beats the status block and pushes one
-//!   [`FrameRecord`] per tick.
+//!   (`D = L - lead`) from the mixed buffer if it is ready (claimed FREE ->
+//!   OUT -> FREE while it is read), else clean from the delay line, else
+//!   black. It never waits for the mix thread or a layer (brief §2.2),
+//!   beats the status block and pushes one [`FrameRecord`] per tick.
 //!
 //! Offline mode runs capture, mix (waiting for the layer as long as the
 //! configuration allows) and present for every frame on the calling thread.
@@ -28,12 +29,12 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use notele_core::geometry::ImageSize;
-use notele_core::time::{FrameId, FrameRate, MonoNs, RunId};
+use notele_core::time::{FrameId, FrameRate, MAX_LATENCY_FRAMES, MonoNs, RunId};
 use notele_core::video::{AncPacket, PixelLayout};
 use notele_io::sim::{Scripted, SimInput, SimSpec};
 use notele_io::{FrameBuf as IoFrame, FrameBufMut, IoError, SignalStatus, Tick, VideoInput};
@@ -59,7 +60,25 @@ use super::sink::{CheckSink, CheckSpec, NullSink, Sink, SinkReport};
 use super::testrender;
 
 /// Output buffers between the mix and output threads.
-pub const OUT_BUFFERS: usize = 4;
+///
+/// Capacity rule. While the output presents frame `n - handoff` at tick `n`,
+/// the mixer works on some frame `m` with `n - handoff < m <= n + 1`: it
+/// skips every frame whose tick has passed, and capture can be one frame
+/// ahead of the output's tick. Frame `f` uses buffer `f % OUT_BUFFERS`, so
+/// the two threads touch different buffers for every legal configuration
+/// iff `OUT_BUFFERS > handoff + 1`, that is `OUT_BUFFERS >=
+/// MAX_HANDOFF_TICKS + 2`. Eight buffers cost 8 pictures (about 8.3 MB each
+/// at 1080p Planar16), accepted in review round 4 of card M4-02.
+pub const OUT_BUFFERS: usize = 8;
+/// The largest `Config::handoff_ticks()` (`latency_frames - lead_frames`) a
+/// valid configuration can have: `latency_frames` is at most
+/// `MAX_LATENCY_FRAMES` (5, `config.rs` checks `3..=5`) and `lead_frames`
+/// at least 0, so 5.
+pub const MAX_HANDOFF_TICKS: u64 = MAX_LATENCY_FRAMES as u64;
+const _: () = assert!(
+    OUT_BUFFERS >= MAX_HANDOFF_TICKS as usize + 2,
+    "OUT_BUFFERS must exceed the largest handoff by two: the mixer and the output never share a buffer"
+);
 /// Most interleaved audio samples per frame (801 x 16).
 pub const AUDIO_SAMPLES_MAX: usize = 801 * 16;
 /// Lead-in before tick 0 so every thread is running when the clock starts.
@@ -81,11 +100,16 @@ pub const LOG_MIX: usize = 1;
 /// Log queue of the output thread.
 pub const LOG_OUT: usize = 2;
 
-/// Counter indices of the status block and the summary (DESIGN §8).
+/// Counter indices of the status block and the summary (DESIGN §8). All 16
+/// slots of the status block are taken; the output-buffer claim counts live
+/// in `Shared` and the summary instead.
 pub mod counter {
     pub const FRAMES_CAPTURED: usize = 0;
     pub const FRAMES_OUTPUT: usize = 1;
     pub const INPUT_DROPPED: usize = 2;
+    /// Frames published as no-signal: the input said so, or `capture`
+    /// failed (disconnected, unsupported format, device error; the
+    /// `CAPTURE_ERROR` log line names the kind).
     pub const INPUT_NO_SIGNAL: usize = 3;
     pub const INPUT_WRONG_FORMAT: usize = 4;
     pub const LAYER_USED: usize = 5;
@@ -98,6 +122,8 @@ pub mod counter {
     pub const CONTROL_REFUSED: usize = 12;
     pub const INPUT_TIMEOUTS: usize = 13;
     pub const RING_MISS: usize = 14;
+    /// The sink's `present` returned an error (capture errors are not
+    /// counted here: see `INPUT_NO_SIGNAL`).
     pub const OUTPUT_ERRORS: usize = 15;
 
     pub const NAMES: [&str; 16] = [
@@ -150,12 +176,19 @@ pub mod log_code {
     pub const RING_MISS: u64 = 5;
     pub const MIX_SKIPPED_LATE: u64 = 6;
     pub const CONTROL_CLIENT_LIMIT: u64 = 7;
+    /// The output found its buffer ready but claimed by the mixer: a clean
+    /// frame went out (structurally impossible with the `OUT_BUFFERS`
+    /// capacity rule; counted in the summary so it can never pass silently).
+    pub const OUT_BUFFER_CLAIMED: u64 = 8;
 
     pub fn format(rec: [u64; 4]) -> String {
         let [code, a, b, c] = rec;
         match code {
             CAPTURE_ERROR => format!("capture error on frame {a} (kind {b}); published no-signal"),
             MIX_BUFFER_BUSY => format!("frame {a}: output buffer {b} busy, frame not mixed"),
+            OUT_BUFFER_CLAIMED => {
+                format!("tick {a}: frame {b} buffer claimed by the mixer, clean frame")
+            }
             PRESENT_ERROR => format!("tick {a} (frame {b}): the output refused the frame"),
             CONTROL_REFUSED => format!(
                 "control client not reading its replies: {a} queued, connection closed (client {b})"
@@ -351,6 +384,16 @@ const KIND_NONE: u64 = 0;
 const KIND_PICTURE: u64 = 1;
 const KIND_BLACK: u64 = 2;
 
+/// The claim word of one output buffer (`Shared::claim`): who may touch its
+/// words right now. Both RT threads take it with a compare-exchange from
+/// `FREE` and give it back with a store of `FREE`; a failed exchange is a
+/// structural collision, logged and counted, never a wait.
+mod claim {
+    pub const FREE: u8 = 0;
+    pub const MIX: u8 = 1;
+    pub const OUT: u8 = 2;
+}
+
 /// One mixed frame on its way from the mix thread to the output thread.
 struct OutBuf {
     kind: AtomicU64,
@@ -399,8 +442,18 @@ pub(crate) struct Shared {
     /// One single-producer log queue per RT thread (`LOG_CAP`, `LOG_MIX`,
     /// `LOG_OUT`); the logger drains all three.
     pub logs: [LogQueue; 3],
+    /// The mixer found its buffer claimed by the output and skipped the
+    /// frame (`MIX_BUFFER_BUSY`). Structurally impossible; 0 in every
+    /// healthy run.
+    pub mix_buffer_busy: AtomicU64,
+    /// The output found a ready buffer claimed by the mixer and presented
+    /// clean (`OUT_BUFFER_CLAIMED`). Structurally impossible; 0 in every
+    /// healthy run.
+    pub out_buffer_claimed: AtomicU64,
+    /// `frame + 1` of the frame in each buffer, stored last by the mixer.
     ready: [AtomicU64; OUT_BUFFERS],
-    out_busy: [AtomicBool; OUT_BUFFERS],
+    /// Per-buffer [`claim`] word.
+    claim: [AtomicU8; OUT_BUFFERS],
     out: [OutBuf; OUT_BUFFERS],
 }
 
@@ -424,8 +477,10 @@ impl Shared {
             mix_table: MixTable::new(),
             frames: FrameQueue::new(FRAME_QUEUE_LEN),
             logs: std::array::from_fn(|_| LogQueue::new(LOG_QUEUE_LEN)),
+            mix_buffer_busy: AtomicU64::new(0),
+            out_buffer_claimed: AtomicU64::new(0),
             ready: std::array::from_fn(|_| AtomicU64::new(0)),
-            out_busy: std::array::from_fn(|_| AtomicBool::new(false)),
+            claim: std::array::from_fn(|_| AtomicU8::new(claim::FREE)),
             out: std::array::from_fn(|_| OutBuf::new(picture_bytes)),
         }
     }
@@ -650,7 +705,9 @@ impl Capturer {
                 self.prev_seq = None;
             }
             Err(e) => {
-                sh.bump(counter::OUTPUT_ERRORS);
+                // A capture fault is an input fault: published and counted
+                // as no-signal, with the kind in the log line. Counter 15
+                // (`output_errors`) is the sink's alone.
                 sh.log(LOG_CAP, log_code::CAPTURE_ERROR, n, io_error_kind(&e), 0);
                 sh.bump(counter::INPUT_NO_SIGNAL);
                 self.prev_seq = None;
@@ -995,13 +1052,19 @@ fn present_tick(
             if p.load_out(out) {
                 black = false;
             }
-            if let Some(note) = sh.mix_table.load(n) {
-                rec.captured_at = note.captured_at;
-                rec.layer_deadline = layer_deadline(MonoNs(note.captured_at)).0;
-                rec.layer_result = note.layer_result;
-                rec.mix_start = note.mix_start;
-                rec.mix_end = note.mix_end;
-                rec.signal = note.signal;
+            match sh.mix_table.load(n) {
+                Some(note) => {
+                    rec.captured_at = note.captured_at;
+                    rec.layer_deadline = layer_deadline(MonoNs(note.captured_at)).0;
+                    rec.layer_result = note.layer_result;
+                    rec.mix_start = note.mix_start;
+                    rec.mix_end = note.mix_end;
+                    rec.signal = note.signal;
+                }
+                // The buffer was ready but its note is gone (overwritten by
+                // a frame `MIX_TABLE_SLOTS` later; structurally excluded):
+                // never report "used" for a frame nobody noted.
+                None => rec.layer_result = layer_result::NOT_MIXED,
             }
         }
         None => {
@@ -1019,9 +1082,16 @@ fn present_tick(
                     sh.log(LOG_OUT, log_code::RING_MISS, k, n, miss_code(m));
                 }
             }
+            // What went out is the clean frame from the delay line, so no
+            // layer was applied to it: `NOT_MIXED` whatever the mixer did or
+            // does later (D-035 c: a mix that finishes after its tick is
+            // discarded). A note that did arrive still gives the timing.
+            rec.layer_result = layer_result::NOT_MIXED;
             if let Some(note) = sh.mix_table.load(n) {
                 rec.captured_at = note.captured_at;
-                rec.layer_result = note.layer_result;
+                rec.layer_deadline = layer_deadline(MonoNs(note.captured_at)).0;
+                rec.mix_start = note.mix_start;
+                rec.mix_end = note.mix_end;
                 rec.signal = note.signal;
             } else if rec.signal != signal::MISSING {
                 // The mix thread left no note: the ring told us the signal.
@@ -1151,8 +1221,16 @@ fn mix_loop(mixer: &mut Mixer, sh: &Shared, handoff: u64) -> Result<(), CoreErro
         }
         let n = next;
         let b = (n % OUT_BUFFERS as u64) as usize;
-        if sh.out_busy[b].load(Ordering::Acquire) {
+        // Claim the buffer. The output holds it only while presenting frame
+        // `n - k * OUT_BUFFERS`, which the capacity rule on `OUT_BUFFERS`
+        // excludes; a failure is a structural collision, logged and
+        // counted, and the frame goes out clean from the delay line.
+        if sh.claim[b]
+            .compare_exchange(claim::FREE, claim::MIX, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             sh.log(LOG_MIX, log_code::MIX_BUFFER_BUSY, n, b as u64, 0);
+            sh.mix_buffer_busy.fetch_add(1, Ordering::Relaxed);
             next += 1;
             continue;
         }
@@ -1166,6 +1244,10 @@ fn mix_loop(mixer: &mut Mixer, sh: &Shared, handoff: u64) -> Result<(), CoreErro
             mix_end: m.mix_end.0,
             signal: m.signal,
         });
+        // Give the buffer back before announcing it, so an output that sees
+        // `ready == n + 1` always finds it FREE (unless the mixer is back on
+        // this buffer at frame `n + OUT_BUFFERS`, excluded above).
+        sh.claim[b].store(claim::FREE, Ordering::Release);
         sh.ready[b].store(n + 1, Ordering::Release);
         next += 1;
     }
@@ -1216,9 +1298,21 @@ fn output_thread(
         }
         let b = (n % OUT_BUFFERS as u64) as usize;
         if sh.ready[b].load(Ordering::Acquire) == n + 1 {
-            sh.out_busy[b].store(true, Ordering::Release);
-            present_tick(&mut p, &sh, k, n, tick_ideal, tick_actual, Some(&sh.out[b]));
-            sh.out_busy[b].store(false, Ordering::Release);
+            // The mixer stored FREE before `ready`, so this succeeds unless
+            // the mixer is back on this buffer (frame `n + OUT_BUFFERS`),
+            // which the capacity rule excludes. On a collision the clean
+            // frame goes out and the event is logged and counted.
+            if sh.claim[b]
+                .compare_exchange(claim::FREE, claim::OUT, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                present_tick(&mut p, &sh, k, n, tick_ideal, tick_actual, Some(&sh.out[b]));
+                sh.claim[b].store(claim::FREE, Ordering::Release);
+            } else {
+                sh.log(LOG_OUT, log_code::OUT_BUFFER_CLAIMED, k, n, 0);
+                sh.out_buffer_claimed.fetch_add(1, Ordering::Relaxed);
+                present_tick(&mut p, &sh, k, n, tick_ideal, tick_actual, None);
+            }
         } else {
             present_tick(&mut p, &sh, k, n, tick_ideal, tick_actual, None);
         }
@@ -1678,10 +1772,74 @@ impl VideoCore {
             run: sh.run,
             frames_in: if end == u64::MAX { 0 } else { end },
             counters: sh.counters(),
+            mix_buffer_busy: sh.mix_buffer_busy.load(Ordering::Relaxed),
+            out_buffer_claimed: sh.out_buffer_claimed.load(Ordering::Relaxed),
             records,
             check: report.check,
             rt_setups,
             notes,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notele_core::time::{MIN_LATENCY_FRAMES, OutputLatency};
+
+    /// The capacity rule behind `OUT_BUFFERS`, checked for every legal
+    /// `(latency_frames, lead_frames)` pair: the buffer of any frame the
+    /// mixer can be on differs from the buffer the output presents. With
+    /// `OUT_BUFFERS = 4` (the value before review round 4) this test fails
+    /// at `latency_frames = 5, lead_frames = 0` (handoff 5), and so would the
+    /// `const` assertion next to the constant.
+    #[test]
+    fn out_buffers_exceed_every_legal_handoff() {
+        assert_eq!(MAX_HANDOFF_TICKS, 5);
+        assert!(OUT_BUFFERS >= MAX_HANDOFF_TICKS as usize + 2);
+        let mut pairs = 0;
+        for l in MIN_LATENCY_FRAMES..=MAX_LATENCY_FRAMES {
+            for lead in (0..l).filter(|lead| lead + 1 < l) {
+                let mut cfg = Config {
+                    latency: OutputLatency::new(l).expect("legal latency"),
+                    ..Config::default()
+                };
+                cfg.output.lead_frames = lead;
+                let handoff = cfg.handoff_ticks();
+                assert!(handoff <= MAX_HANDOFF_TICKS, "L{l}/lead{lead}");
+                // Output at tick n presents frame n - handoff; the mixer is
+                // on some m in (n - handoff, n + 1].
+                for n in handoff..handoff + 4 * OUT_BUFFERS as u64 {
+                    let presenting = (n - handoff) % OUT_BUFFERS as u64;
+                    for m in (n - handoff + 1)..=(n + 1) {
+                        assert_ne!(
+                            m % OUT_BUFFERS as u64,
+                            presenting,
+                            "L{l}/lead{lead}: tick {n} presents frame {} while the mixer is on {m}",
+                            n - handoff
+                        );
+                    }
+                }
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 9, "3/0 3/1 4/0 4/1 4/2 5/0 5/1 5/2 5/3");
+    }
+
+    #[test]
+    fn log_lines_name_the_capture_kind_and_the_claimed_buffer() {
+        // The capture `Err` arm of `Capturer::step` bumps `INPUT_NO_SIGNAL`
+        // only and leaves the kind in this line (the sim input cannot fail
+        // `capture`, so the arm itself has no end-to-end test here).
+        assert_eq!(
+            log_code::format([log_code::CAPTURE_ERROR, 7, 3, 0]),
+            "capture error on frame 7 (kind 3); published no-signal"
+        );
+        assert_eq!(counter::NAMES[counter::OUTPUT_ERRORS], "output_errors");
+        assert_eq!(counter::NAMES[counter::INPUT_NO_SIGNAL], "input_no_signal");
+        assert_eq!(
+            log_code::format([log_code::OUT_BUFFER_CLAIMED, 9, 4, 0]),
+            "tick 9: frame 4 buffer claimed by the mixer, clean frame"
+        );
     }
 }

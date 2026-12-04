@@ -933,6 +933,19 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
             ),
         );
     }
+    // Always true for 3..=5 and lead >= 0; kept as a rule so the output
+    // buffer capacity (`core::OUT_BUFFERS`) can never be outrun by a
+    // configuration (review round 4, F1).
+    if cfg.handoff_ticks() > super::core::MAX_HANDOFF_TICKS {
+        sink.rule(
+            "latency_frames",
+            format!(
+                "handoff {} (latency_frames - lead_frames) exceeds MAX_HANDOFF_TICKS {}",
+                cfg.handoff_ticks(),
+                super::core::MAX_HANDOFF_TICKS
+            ),
+        );
+    }
     if ShmNames::new(&cfg.shm_prefix).is_err() {
         sink.rule(
             "shm_prefix",

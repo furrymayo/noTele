@@ -15,6 +15,7 @@ mod video {
     use std::time::{Duration, Instant};
 
     use notele_core::geometry::ImageSize;
+    use notele_core::time::{MAX_LATENCY_FRAMES, MIN_LATENCY_FRAMES, OutputLatency};
     use notele_core::video::PixelLayout;
     use notele_engine::video::config::{Config, LayerSource, Mode, OutputKind};
     use notele_engine::video::control::{self, Reply, command, result};
@@ -214,14 +215,25 @@ mod video {
             // slot changed under the last read at the deadline; never
             // applied. A frame the mixer never reached by its tick (flag
             // MIX_LATE, host scheduling) went out clean from the delay line
-            // and carries no layer result, so it was not applied either.
+            // and reads NOT_MIXED (review round 4, F2), so it was not applied
+            // either.
             let late_or_missing = matches!(
                 r.layer_result,
                 layer_result::LATE
                     | layer_result::BUSY
                     | layer_result::NOT_YET
                     | layer_result::TORN
+                    | layer_result::NOT_MIXED
             ) || r.flags & flags::MIX_LATE != 0;
+            // A mix-late tick presented the clean frame: its record can
+            // never claim the layer was used.
+            if r.flags & flags::MIX_LATE != 0 {
+                assert_ne!(
+                    r.layer_result,
+                    layer_result::USED,
+                    "frame {n}: mix late at the tick but recorded as used"
+                );
+            }
             if n % 4 == 3 && n < 60 {
                 assert!(late_or_missing, "frame {n}: {}", r.layer_result);
             } else if n >= 60 {
@@ -249,6 +261,93 @@ mod video {
             c.frames_mixed, c.frames_clean
         );
         assert!(s.passed());
+    }
+
+    /// Every legal `(latency_frames, lead_frames)` pair, from the same rule
+    /// as `config.rs` (`3..=5`, `lead + 1 < latency`): 3/0, 3/1, 4/0, 4/1,
+    /// 4/2, 5/0, 5/1, 5/2, 5/3.
+    fn legal_latency_lead_pairs() -> Vec<(u32, u32)> {
+        (MIN_LATENCY_FRAMES..=MAX_LATENCY_FRAMES)
+            .flat_map(|l| {
+                (0..l)
+                    .filter(move |lead| lead + 1 < l)
+                    .map(move |lead| (l, lead))
+            })
+            .collect()
+    }
+
+    /// Review round 4, F1: with four output buffers the handoff of 5 ticks
+    /// (L5/lead0) made the mixer write the buffer the output was presenting;
+    /// the frame was skipped (`MIX_BUFFER_BUSY`) and went out clean. Now
+    /// every legal pair mixes with no claim collision, and every clean frame
+    /// is explained by a verdict in its record.
+    #[test]
+    fn realtime_every_legal_latency_lead_pair_mixes() {
+        let _g = serial();
+        let pairs = legal_latency_lead_pairs();
+        assert_eq!(pairs.len(), 9, "{pairs:?}");
+        for (l, lead) in pairs {
+            let mut cfg = base(
+                &format!("realtime_every_legal_latency_lead_pair_mixes_{l}_{lead}"),
+                PixelLayout::Planar16,
+                120,
+            );
+            cfg.latency = OutputLatency::new(l).unwrap();
+            cfg.output.lead_frames = lead;
+            cfg.layers.source = LayerSource::Test;
+            cfg.test_render.late_every = 0;
+            cfg.test_render.die_at_frame = None;
+            assert_eq!(cfg.handoff_ticks(), u64::from(l - lead));
+            let s = run(&cfg);
+            let c = s.check.as_ref().unwrap();
+            let tag = format!("L{l}/lead{lead}: {}", s.text());
+            assert_eq!(s.mix_buffer_busy, 0, "{tag}");
+            assert_eq!(s.out_buffer_claimed, 0, "{tag}");
+            assert_eq!(s.counters[counter::FRAMES_OUTPUT], 120, "{tag}");
+            assert_eq!(c.frames_bad, 0, "{tag}");
+            assert_eq!(c.frames_unchecked, 0, "{tag}");
+            assert_eq!(c.frames_mixed + c.frames_clean, 120, "{tag}");
+            assert_eq!(
+                (s.latency_min, s.latency_max),
+                (Some(u64::from(l - lead)), Some(u64::from(l - lead))),
+                "{tag}"
+            );
+            assert_eq!((s.dropped, s.repeated), (0, 0), "{tag}");
+            // Every clean frame has a reason in its record: the mix was
+            // late at the tick (flag MIX_LATE, code NOT_MIXED) or the layer
+            // missed its deadline (a miss code); nothing is unexplained. The
+            // split between mixed and clean is host scheduling (the 4-vCPU
+            // debug CI runner misses the 20 ms layer deadline), reported.
+            let mix_late = s.counters[counter::MIX_LATE];
+            let late_records = s
+                .records
+                .iter()
+                .filter(|r| r.flags & flags::MIX_LATE != 0)
+                .count() as u64;
+            assert_eq!(late_records, mix_late, "{tag}");
+            let explained_clean = s
+                .records
+                .iter()
+                .filter(|r| r.flags & flags::MIX_LATE != 0 || layer_result::is_miss(r.layer_result))
+                .count() as u64;
+            assert_eq!(c.frames_clean, explained_clean, "{tag}");
+            let used = s
+                .records
+                .iter()
+                .filter(|r| r.layer_result == layer_result::USED)
+                .count() as u64;
+            assert_eq!(c.frames_mixed, used, "{tag}");
+            assert!(c.frames_mixed >= 1, "{tag}");
+            assert!(s.passed(), "{tag}");
+            eprintln!(
+                "L{l}/lead{lead} (D={}): mixed/clean/frames {}/{}/120 (mix_late {mix_late}, busy {}, claimed {})",
+                l - lead,
+                c.frames_mixed,
+                c.frames_clean,
+                s.mix_buffer_busy,
+                s.out_buffer_claimed
+            );
+        }
     }
 
     #[test]

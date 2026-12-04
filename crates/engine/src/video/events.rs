@@ -187,6 +187,12 @@ pub mod layer_result {
     pub const CORRUPT: u64 = 8;
     pub const MIX_DISABLED: u64 = 9;
     pub const INPUT_NOT_VALID: u64 = 10;
+    /// The mixer never noted this frame: the mix was late at the tick or
+    /// the frame was skipped, and the clean frame from the delay line went
+    /// out (flag `MIX_LATE`). Never "used".
+    pub const NOT_MIXED: u64 = 11;
+    /// Number of codes (`0..COUNT`), the length of the summary histogram.
+    pub const COUNT: usize = 12;
 
     /// Codes that count as a missed layer while mixing is enabled and a
     /// source is configured (counter 6).
@@ -207,6 +213,7 @@ pub mod layer_result {
             CORRUPT => "corrupt",
             MIX_DISABLED => "mix-disabled",
             INPUT_NOT_VALID => "input-not-valid",
+            NOT_MIXED => "not-mixed",
             _ => "unknown",
         }
     }
@@ -558,6 +565,13 @@ mod tests {
         assert!(layer_result::is_miss(layer_result::BUSY));
         assert!(!layer_result::is_miss(layer_result::USED));
         assert!(!layer_result::is_miss(layer_result::MIX_DISABLED));
+        // Not mixed is not a layer miss (the mixer never judged the layer)
+        // and never "used"; it is the last code and the histogram holds it.
+        assert!(!layer_result::is_miss(layer_result::NOT_MIXED));
+        assert_ne!(layer_result::NOT_MIXED, layer_result::USED);
+        assert_eq!(layer_result::name(layer_result::NOT_MIXED), "not-mixed");
+        assert_eq!(layer_result::COUNT as u64, layer_result::NOT_MIXED + 1);
+        assert_eq!(layer_result::name(layer_result::COUNT as u64), "unknown");
         assert_eq!(layer_result::name(layer_result::TORN), "torn");
         assert_eq!(signal::name(signal::MISSING), "missing");
     }
