@@ -213,8 +213,15 @@ pub mod layer_result {
 }
 
 /// `flags` bits of a [`FrameRecord`].
+///
+/// `MIX_LATE` and `PRESENT_LATE` are verdicts against the output clock and
+/// exist only in RealTime mode. Offline mode has no output clock (SPEC
+/// §3.5): it never sets either bit and never bumps the matching counters;
+/// its `tick_actual` and `present_end` are informational, so an Offline
+/// run's `(frame, layer_result, flags, signal)` is deterministic.
 pub mod flags {
-    /// Mix late at the tick: the frame went out clean from the delay line.
+    /// Mix late at the tick: the frame went out clean from the delay line
+    /// (RealTime only).
     pub const MIX_LATE: u64 = 1;
     /// The frame was not in the ring: black went out.
     pub const RING_MISS: u64 = 1 << 1;
@@ -222,7 +229,7 @@ pub mod flags {
     pub const INPUT_BLACK: u64 = 1 << 2;
     /// The sink's `present` returned an error.
     pub const OUTPUT_ERROR: u64 = 1 << 3;
-    /// `present_end > tick_ideal + T`.
+    /// `present_end > tick_ideal + T` (RealTime only).
     pub const PRESENT_LATE: u64 = 1 << 4;
 }
 

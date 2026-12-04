@@ -199,18 +199,25 @@ impl RunSummary {
             self.frames_out,
             self.records.len()
         );
-        let j = &self.tick_jitter;
-        let _ = writeln!(
-            s,
-            "tick jitter us: mean {} p50 {} p99 {} max {} (n {})",
-            j.mean, j.p50, j.p99, j.max, j.count
-        );
-        let p = &self.present_lag;
-        let _ = writeln!(
-            s,
-            "present end after tick us: mean {} p99 {} max {}",
-            p.mean, p.p99, p.max
-        );
+        if i.mode == super::config::Mode::Offline {
+            let _ = writeln!(
+                s,
+                "timing: none (Offline has no output clock; mix_late and present_late are never set, tick_actual and present_end are informational)"
+            );
+        } else {
+            let j = &self.tick_jitter;
+            let _ = writeln!(
+                s,
+                "tick jitter us: mean {} p50 {} p99 {} max {} (n {})",
+                j.mean, j.p50, j.p99, j.max, j.count
+            );
+            let p = &self.present_lag;
+            let _ = writeln!(
+                s,
+                "present end after tick us: mean {} p99 {} max {}",
+                p.mean, p.p99, p.max
+            );
+        }
         let _ = writeln!(
             s,
             "latency frames: min {} max {} (D = {}, latency_frames = {}); dropped {} repeated {} black_ticks {}",

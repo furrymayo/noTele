@@ -1,8 +1,9 @@
 //! The host output clock (SPEC §5.1): tick `k` is at `t0 + k * num / den`
 //! nanoseconds, computed in `u128` integer math from the exact frame period
 //! (`FrameRate::period_ns_ratio`), never accumulated, so there is no drift.
-//! [`sleep_until`] sleeps coarsely and then spins the last [`SPIN_NS`]
-//! nanoseconds, so a tick is never woken late by the sleeper's granularity.
+//! [`sleep_until`] sleeps coarsely (one `nanosleep`; chunked on macOS only,
+//! see [`SLEEP_CHUNK_NS`]) and then spins the last [`SPIN_NS`] nanoseconds,
+//! so a tick is never woken late by the sleeper's granularity.
 
 use notele_core::time::{FrameRate, MonoNs, STAGE_DEADLINES_US, Stage};
 use notele_ipc::now;
@@ -81,19 +82,24 @@ impl HostClock {
     }
 }
 
-/// Longest single `std::thread::sleep` inside [`sleep_until`]. A sleep is
-/// taken in chunks of at most this because a non-privileged thread's
-/// `nanosleep` overshoots in proportion to its length on a loaded macOS host
-/// (measured: a 16 ms sleep woke 15 ms late at the median and 70 ms late at
-/// worst; 250 µs chunks woke within 0.5 ms at p90). On Linux under
-/// `SCHED_FIFO` the chunks cost a few extra wake-ups per frame and nothing
-/// else.
+/// Longest single `std::thread::sleep` inside [`sleep_until`] on macOS. A
+/// sleep is taken in chunks of at most this there because a non-privileged
+/// thread's `nanosleep` overshoots in proportion to its length on a loaded
+/// macOS host (measured: a 16 ms sleep woke 15 ms late at the median and
+/// 70 ms late at worst; 250 µs chunks woke within 0.5 ms at p90). Other
+/// targets sleep once: Linux `nanosleep` wakes within well under 100 µs, and
+/// 60 or more wake-ups per frame per real-time thread would be needless
+/// load there.
+#[cfg(target_os = "macos")]
 pub const SLEEP_CHUNK_NS: u64 = 250_000;
+/// No chunking off macOS: one sleep for the whole remainder.
+#[cfg(not(target_os = "macos"))]
+pub const SLEEP_CHUNK_NS: u64 = u64::MAX;
 
-/// Sleeps until `t`: `std::thread::sleep` (in chunks of [`SLEEP_CHUNK_NS`])
-/// for what remains beyond `spin_ns`, then spins (`std::hint::spin_loop`)
-/// until `now() >= t`. Returns at once if `t` has passed. Nothing here
-/// allocates or locks (SPEC §3.4).
+/// Sleeps until `t`: `std::thread::sleep` for what remains beyond `spin_ns`
+/// (one sleep; in chunks of [`SLEEP_CHUNK_NS`] on macOS only), then spins
+/// (`std::hint::spin_loop`) until `now() >= t`. Returns at once if `t` has
+/// passed. Nothing here allocates or locks (SPEC §3.4).
 pub fn sleep_until(t: MonoNs, spin_ns: u64) {
     loop {
         let n = now();

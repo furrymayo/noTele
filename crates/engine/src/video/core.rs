@@ -16,6 +16,8 @@
 //!
 //! Offline mode runs capture, mix (waiting for the layer as long as the
 //! configuration allows) and present for every frame on the calling thread.
+//! It has no output clock, so it records no timing verdicts: the `MIX_LATE`
+//! and `PRESENT_LATE` flags and counters stay zero (SPEC §3.5).
 //!
 //! Allocation happens in [`VideoCore::start`] only. On an RT thread after
 //! its loop starts there is no allocation, no lock, no I/O and no logging
@@ -249,8 +251,16 @@ fn sim_spec(cfg: &Config) -> SimSpec {
     }
 }
 
-/// Builds the input and sink the configuration names.
+/// Builds the input and sink the configuration names (a check sink with its
+/// default `CHECK_COPIES` slots).
 pub fn io_from_config(cfg: &Config) -> Result<CoreIo, CoreError> {
+    io_with_check_copies(cfg, 0)
+}
+
+/// [`io_from_config`] with the check sink's copy slots set to `check_copies`
+/// (`0` = the default). Tests size it to the whole run so a slow checker can
+/// never leave a frame unchecked; the binary keeps the default.
+pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo, CoreError> {
     cfg.validate("config")?;
     let input: Box<dyn VideoInput> = match cfg.input.kind {
         InputKind::Sim => {
@@ -280,6 +290,7 @@ pub fn io_from_config(cfg: &Config) -> Result<CoreIo, CoreError> {
                 test_render: cfg.layers.source == LayerSource::Test,
                 lead_frames: cfg.output.lead_frames,
                 hash_pictures: cfg.mode == Mode::Offline,
+                copies: check_copies,
             })?)
         }
         OutputKind::File => file_sink(cfg, layout, raster)?,
@@ -752,6 +763,18 @@ impl Mixer {
     }
 
     /// Waits for frame `n`'s layer and mixes it; returns the layer result.
+    ///
+    /// `NotYet`, `Busy` and `Torn` are transient and are retried while
+    /// `now() < until`. A torn read (the slot's sequence changed while the
+    /// tiles were being copied, for example because the render began a new
+    /// frame on that slot while the stale one was still being read) is
+    /// counted (`counter::LAYER_TORN`) and read again; the next read sees
+    /// the committed frame or a definite miss. Only when `until` passes with
+    /// one of the three as the last result does the wait end: in RealTime
+    /// the frame goes out clean with that result; in Offline the run fails
+    /// with [`CoreError::OfflineLayerTimeout`], so an Offline run is
+    /// deterministic. `Late`, `OtherRun`, `Overwritten` and `Corrupt` are
+    /// final at once.
     fn apply_layer(
         &mut self,
         n: u64,
@@ -780,17 +803,16 @@ impl Mixer {
                     }
                 }
             });
+            if matches!(r, Err(ReadMiss::Torn)) {
+                sh.bump(counter::LAYER_TORN);
+            }
             match r {
                 Ok((info, ())) => break Ok(info),
-                Err(ReadMiss::NotYet | ReadMiss::Busy) if now() < until => {
-                    if sh.should_abort() {
-                        break Err(ReadMiss::NotYet);
+                Err(m @ (ReadMiss::NotYet | ReadMiss::Busy | ReadMiss::Torn)) => {
+                    if now() >= until || sh.should_abort() {
+                        break Err(m);
                     }
                     std::thread::sleep(poll);
-                }
-                Err(ReadMiss::Torn) => {
-                    sh.bump(counter::LAYER_TORN);
-                    break Err(ReadMiss::Torn);
                 }
                 Err(m) => break Err(m),
             }
@@ -799,7 +821,7 @@ impl Mixer {
             Ok(info) => info,
             Err(m) => {
                 if matches!(wait, LayerWait::Until(_))
-                    && matches!(m, ReadMiss::NotYet | ReadMiss::Busy)
+                    && matches!(m, ReadMiss::NotYet | ReadMiss::Busy | ReadMiss::Torn)
                 {
                     return Err(CoreError::OfflineLayerTimeout { frame: n });
                 }
@@ -870,6 +892,12 @@ struct Presenter {
     fallback_signal: u64,
     fallback_captured_at: u64,
     period_ns: u64,
+    /// RealTime: the output clock exists, so "mix late" and "present late"
+    /// are judged and counted. Offline has no output clock (SPEC §3.5): the
+    /// flags bits 0 and 4 are never set and counters `MIX_LATE` and
+    /// `PRESENT_LATE` never move; `tick_actual` and `present_end` are
+    /// recorded for information only.
+    timing_verdicts: bool,
 }
 
 impl Presenter {
@@ -977,8 +1005,10 @@ fn present_tick(
             }
         }
         None => {
-            rec.flags |= flags::MIX_LATE;
-            sh.bump(counter::MIX_LATE);
+            if p.timing_verdicts {
+                rec.flags |= flags::MIX_LATE;
+                sh.bump(counter::MIX_LATE);
+            }
             match p.load_fallback(n) {
                 Ok(true) => black = false,
                 Ok(false) => {}
@@ -1021,7 +1051,7 @@ fn present_tick(
     }
     let present_end = now();
     rec.present_end = present_end.0;
-    if present_end.0 > tick_ideal.0.saturating_add(p.period_ns) {
+    if p.timing_verdicts && present_end.0 > tick_ideal.0.saturating_add(p.period_ns) {
         rec.flags |= flags::PRESENT_LATE;
         sh.bump(counter::PRESENT_LATE);
     }
@@ -1407,6 +1437,7 @@ impl VideoCore {
             fallback_signal: signal::VALID,
             fallback_captured_at: 0,
             period_ns,
+            timing_verdicts: cfg.mode == Mode::RealTime,
         };
         let shared = Arc::new(Shared::new(run, cfg.latency.frames(), picture_bytes));
         let handoff = cfg.handoff_ticks();

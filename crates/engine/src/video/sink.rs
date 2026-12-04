@@ -5,9 +5,11 @@
 //!
 //! - [`NullSink`] checks sizes and discards.
 //! - [`CheckSink`] (tests and the Prove run) copies each frame into one of
-//!   `Q = 8` preallocated slots and hands it through atomics to a non-RT
-//!   checker thread; `present` never waits and never allocates. If no slot
-//!   is free the frame is counted as unchecked. The checker knows the tick
+//!   `Q` preallocated slots (`CheckSpec::copies`, 8 by default) and hands it
+//!   through atomics to a non-RT checker thread; `present` never waits and
+//!   never allocates. If no slot is free the frame is counted as unchecked;
+//!   a test that must check every frame sizes `Q` to the run. The checker
+//!   knows the tick
 //!   and computes what the frame must contain (T-PASS, T-AV, frame
 //!   identity), see [`FrameChecker`].
 //! - [`FileSink`] (feature `file`) wraps `notele_io::file::FileOutput`,
@@ -217,6 +219,24 @@ pub struct CheckSpec {
     /// Fold every presented picture into `picture_hash` (FNV-1a 64). Costs
     /// about a frame period at 1080p, so RealTime runs leave it off.
     pub hash_pictures: bool,
+    /// Preallocated frame copies between `present` and the checker thread
+    /// (RealTime only; Offline checks inline). `0` means [`CHECK_COPIES`]
+    /// (8), which the binary and `io_from_config` use. A test that must
+    /// never see an unchecked frame on a slow host sizes this to hold every
+    /// tick of the run (`frames + handoff_ticks + 1`); at 384 x 288 one copy
+    /// is about 0.5 MB (picture, audio words and ancillary bytes).
+    pub copies: usize,
+}
+
+impl CheckSpec {
+    /// The copy slots this spec asks for (`copies`, or [`CHECK_COPIES`]).
+    pub fn copies(&self) -> usize {
+        if self.copies == 0 {
+            CHECK_COPIES
+        } else {
+            self.copies
+        }
+    }
 }
 
 /// One frame the checker could not accept.
@@ -813,6 +833,7 @@ impl CheckSink {
         let layout = spec.sim.layout;
         let lead_frames = spec.lead_frames;
         let inline_mode = spec.mode == Mode::Offline;
+        let copies = spec.copies();
         let checker = FrameChecker::new(spec)?;
         let picture_bytes = checker.picture_bytes();
         if inline_mode {
@@ -830,7 +851,7 @@ impl CheckSink {
                 presented: 0,
             });
         }
-        let slots: Vec<CopySlot> = (0..CHECK_COPIES)
+        let slots: Vec<CopySlot> = (0..copies)
             .map(|_| CopySlot {
                 state: AtomicU8::new(FREE),
                 tick: AtomicU64::new(0),
@@ -881,10 +902,11 @@ impl CheckSink {
             c.check(tick.index, frame.video, frame.audio, frame.anc);
             return Ok(report(tick, 0));
         }
-        let slot = &self.slots[(self.write_seq % CHECK_COPIES as u64) as usize];
+        let copies = self.slots.len().max(1);
+        let slot = &self.slots[(self.write_seq % copies as u64) as usize];
         if slot.state.load(Ordering::Acquire) != FREE {
             self.unchecked.fetch_add(1, Ordering::Relaxed);
-            return Ok(report(tick, CHECK_COPIES as u32));
+            return Ok(report(tick, copies as u32));
         }
         if frame.audio.len() > slot.audio.words() {
             return Err(IoError::Device(format!(
@@ -929,8 +951,9 @@ fn checker_loop(mut checker: FrameChecker, slots: &[CopySlot], stop: &AtomicBool
     let mut audio = vec![0i32; AUDIO_CAPACITY_SAMPLES];
     let mut anc_bytes = vec![0u8; HOUSE_ANC_CAPACITY as usize];
     let mut anc = avcodec::anc_pool(ANC_POOL_PACKETS);
+    let copies = slots.len().max(1);
     loop {
-        let slot = &slots[(read % CHECK_COPIES as u64) as usize];
+        let slot = &slots[(read % copies as u64) as usize];
         if slot.state.load(Ordering::Acquire) == FILLED {
             slot.picture.load_bytes(&mut picture);
             let alen = (slot.audio_len.load(Ordering::Relaxed) as usize).min(audio.len());
@@ -1046,6 +1069,7 @@ mod tests {
             test_render,
             lead_frames: 1,
             hash_pictures: true,
+            copies: 0,
         }
     }
 

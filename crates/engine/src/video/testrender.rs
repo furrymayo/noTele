@@ -40,8 +40,9 @@ pub struct RenderArgs {
 }
 
 /// The test render thread (DESIGN §10.3). Returns when `stop` is set, when
-/// the scripted death frame is reached (the slot is left open, which the
-/// core reads as `Busy`), or with the first ring error.
+/// the first frame at or after the scripted death frame is reached (the
+/// slot is left open, which the core reads as `Busy`), or with the first
+/// ring error.
 pub fn run_test_render(args: &RenderArgs, stop: &AtomicBool) -> Result<(), String> {
     let mut reader = FrameRingReader::open(&args.frame_ring).map_err(|e| e.to_string())?;
     let mut writer =
@@ -66,7 +67,11 @@ pub fn run_test_render(args: &RenderArgs, stop: &AtomicBool) -> Result<(), Strin
         let captured_at = reader
             .read_with(f, |v| v.info().meta.captured_at)
             .map_or(MonoNs(0), |(_, t)| t);
-        if args.faults.die_at_frame == Some(n) {
+        // The first frame at or after the scripted one: the render draws
+        // only the latest captured frame, so on a stalled host the exact
+        // frame may never be seen (a late commit of frame N-1 lands after
+        // frame N+1 was captured), and the death must still happen.
+        if args.faults.die_at_frame.is_some_and(|d| n >= d) {
             // Begin and never commit: the slot stays odd.
             let _open = writer.begin(run, f).map_err(|e| e.to_string())?;
             return Ok(());

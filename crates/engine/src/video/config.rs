@@ -37,7 +37,7 @@
 //!
 //! [test_render]               # only with layers.source = "test"
 //! late_every = 0              # every k-th frame commits after the layer deadline; 0 = never
-//! die_at_frame = -1           # the test render dies in frame N's slot; -1 = never
+//! die_at_frame = -1           # the test render dies in the slot of the first frame >= N; -1 = never
 //!
 //! [control]
 //! socket = "/tmp/notele-video-1.sock"   # omit = no control socket
@@ -156,7 +156,8 @@ pub struct TestRenderConfig {
     /// Every k-th frame (`N % k == k - 1`) commits after the layer deadline;
     /// 0 = never.
     pub late_every: u64,
-    /// The test render begins this frame's slot and exits without a commit.
+    /// The test render begins the slot of the first frame it sees at or
+    /// after this one and exits without a commit.
     pub die_at_frame: Option<u64>,
 }
 
