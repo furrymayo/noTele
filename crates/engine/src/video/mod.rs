@@ -36,7 +36,7 @@ pub use clock::{HostClock, SPIN_NS, sleep_until};
 pub use config::{Config, ConfigError, InputKind, LayerSource, Mode, OutputKind, RtPolicy};
 pub use core::{CoreError, CoreHandle, CoreIo, RunInfo, VideoCore, io_from_config};
 pub use events::{EventQueue, FrameRecord, MixNote, MixTable};
-pub use layer::{MaskRef, TILE_BYTES, TILE_WORDS, TileSet};
+pub use layer::{MaskRef, TILE_BYTES, TILE_WORDS, TileMut, TileRef, TileSet};
 pub use mix::{MixStats, mix_planar16, mix_reference, mix_v210};
 pub use report::RunSummary;
 pub use rt::{

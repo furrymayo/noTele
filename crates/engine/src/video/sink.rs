@@ -36,9 +36,7 @@ use super::avcodec::{self, ANC_POOL_PACKETS};
 use super::config::Mode;
 use super::events::WordBuf;
 use super::layer::{MaskRef, TileSet};
-use super::layer::{
-    TILE_H, TILE_WORDS, chroma_word_index, decode_luma, luma_word_index, tile_index, tiles_for,
-};
+use super::layer::{TILE_H, TILE_W, TILE_WORDS, TileRef, tile_index, tiles_for};
 use super::mix::{bytes_to_planar, mix_reference, v210_to_planar};
 use super::testrender::layer_for;
 
@@ -513,26 +511,28 @@ impl FrameChecker {
         }
     }
 
-    fn tile_words(&self, t: u32) -> Option<&[u32]> {
+    /// Tile `t` of the loaded layer, if it is in the mask.
+    fn tile(&self, t: u32) -> Option<TileRef<'_>> {
         if !self.spec.test_render || self.layer_mask.binary_search(&t).is_err() {
             return None;
         }
-        let s = t as usize * TILE_WORDS;
-        self.layer_words.get(s..s + TILE_WORDS)
+        self.layer_words
+            .get(t as usize * TILE_WORDS..)
+            .and_then(TileRef::new)
     }
 
     /// Luma alpha of pixel `(x, y)` in the loaded layer (0 without one).
     fn alpha_luma(&self, x: u32, y: u32) -> u32 {
-        match self.tile_words(tile_index(x, y, self.tiles_x)) {
-            Some(tile) => decode_luma(tile[luma_word_index(x, y)]).0,
+        match self.tile(tile_index(x, y, self.tiles_x)) {
+            Some(tile) => tile.alpha(x % TILE_W, y % TILE_H),
             None => 0,
         }
     }
 
     /// Chroma alpha of chroma site `cx` in row `y`.
     fn alpha_chroma(&self, cx: u32, y: u32) -> u32 {
-        match self.tile_words(tile_index(cx * 2, y, self.tiles_x)) {
-            Some(tile) => tile[chroma_word_index(cx, y)],
+        match self.tile(tile_index(cx * 2, y, self.tiles_x)) {
+            Some(tile) => tile.ac(cx % (TILE_W / 2), y % TILE_H),
             None => 0,
         }
     }

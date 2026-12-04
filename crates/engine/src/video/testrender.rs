@@ -22,8 +22,7 @@ use notele_ipc::{FrameRingReader, LayerRingSpec, LayerRingWriter};
 use super::clock::{SPIN_NS, layer_deadline, sleep_until};
 use super::config::TestRenderConfig;
 use super::layer::{
-    ChromaSite, TILE_BYTES, TILE_H, TILE_W, TILE_WORDS, chroma_word_index, luma_word,
-    luma_word_index, tile_index, tiles_for,
+    FILL_SCALE, TILE_BYTES, TILE_H, TILE_W, TILE_WORDS, TileMut, clamp_pc, tile_index, tiles_for,
 };
 
 /// How long after the layer deadline a scripted late commit lands.
@@ -106,12 +105,20 @@ pub const BOX_W: u32 = 160;
 pub const BOX_H: u32 = 100;
 /// Pixels over which the left and right edges ramp from 0 to full alpha.
 pub const RAMP_PX: u32 = 6;
-/// Graphic luma.
+/// Graphic luma (10-bit code).
 pub const BOX_Y: u32 = 700;
-/// Graphic Cb.
+/// Graphic Cb (10-bit code).
 pub const BOX_CB: i64 = 300;
-/// Graphic Cr.
+/// Graphic Cr (10-bit code).
 pub const BOX_CR: i64 = 800;
+
+/// `Y'_g16 - 64 * 16`: the box's luma excursion in 1/16 codes; `P_Y` of a
+/// pixel is `A_q * BOX_Y_EXCURSION16`.
+pub const BOX_Y_EXCURSION16: i32 = (BOX_Y as i32 - 64) * FILL_SCALE;
+/// `Cb_g16 - 512 * 16`.
+pub const BOX_CB_EXCURSION16: i64 = (BOX_CB - 512) * FILL_SCALE as i64;
+/// `Cr_g16 - 512 * 16`.
+pub const BOX_CR_EXCURSION16: i64 = (BOX_CR - 512) * FILL_SCALE as i64;
 
 /// Top-left corner of frame `n`'s box.
 pub fn box_origin(n: u64, raster: ImageSize) -> (u32, u32) {
@@ -137,7 +144,14 @@ pub fn box_alpha(x: u32, x0: u32) -> u32 {
 }
 
 /// Writes frame `n`'s layer into `words` (tile `t` at `t * TILE_WORDS`) and
-/// the sorted indices of the tiles it touches into `mask`. Tiles it touches
+/// the sorted indices of the tiles it touches into `mask`, in the merged
+/// tile layout (D-035 a) exactly as the compositor writes it: per pixel
+/// `alpha = A_q` and `py = A_q * (Y'_g16 - 64 * 16)`; per chroma site
+/// `ac = A(x-1) + 2 A(x) + A(x+1)` (alpha 0 outside the raster, the
+/// neighbour's alpha across a tile edge) and `pc = Σ [1 2 1] A (C_g16 -
+/// 512 * 16)` clamped to `|pc| <= ac * 448 * 16`. A tile is in the mask when
+/// any of its words is non-zero, so a drawn pixel in a tile's last column
+/// marks the tile to its right too (D-034 d). Tiles in the box's footprint
 /// are cleared first; other tiles are left alone (they are not in the mask
 /// and are never read). Does nothing if the raster is not whole tiles or
 /// `words` is too small.
@@ -165,33 +179,43 @@ pub fn layer_for(n: u64, raster: ImageSize, words: &mut [u32], mask: &mut Vec<u3
             words[t * TILE_WORDS..(t + 1) * TILE_WORDS].fill(0);
         }
     }
-    let alpha = |x: u32| box_alpha(x, x0);
+    // Alpha of column `x`; 0 outside the raster.
+    let alpha = |x: i64| -> u32 {
+        if x < 0 || x >= i64::from(raster.width) {
+            0
+        } else {
+            box_alpha(x as u32, x0)
+        }
+    };
+    fn tile_of(words: &mut [u32], x: u32, y: u32, tiles_x: u32) -> Option<TileMut<'_>> {
+        let t = tile_index(x, y, tiles_x) as usize;
+        TileMut::new(&mut words[t * TILE_WORDS..])
+    }
     for y in y0..y1 {
         for x in x0..x1 {
-            let a = alpha(x);
+            let a = alpha(i64::from(x));
             if a == 0 {
                 continue;
             }
-            let t = tile_index(x, y, tiles_x) as usize;
-            words[t * TILE_WORDS + luma_word_index(x, y)] = luma_word(a, BOX_Y);
+            let Some(mut tile) = tile_of(words, x, y, tiles_x) else {
+                continue;
+            };
+            tile.set_alpha(x % TILE_W, y % TILE_H, a);
+            tile.set_py(x % TILE_W, y % TILE_H, a as i32 * BOX_Y_EXCURSION16);
         }
-        for cx in fx0 / 2..fx1.div_ceil(2) {
-            let xc = cx * 2;
-            let xl = xc.saturating_sub(1);
-            let xr = (xc + 1).min(raster.width - 1);
-            let sum = i64::from(alpha(xl)) + 2 * i64::from(alpha(xc)) + i64::from(alpha(xr));
-            if sum == 0 {
+        for k in fx0 / 2..fx1.div_ceil(2) {
+            let xc = i64::from(k * 2);
+            let ac = alpha(xc - 1) + 2 * alpha(xc) + alpha(xc + 1);
+            if ac == 0 {
                 continue;
             }
-            let a_c4 = sum as u32;
-            let site = ChromaSite {
-                a_c4,
-                p_cb4: ChromaSite::clamp_p(a_c4, sum * (BOX_CB - 512)),
-                p_cr4: ChromaSite::clamp_p(a_c4, sum * (BOX_CR - 512)),
+            // A flat fill: the filter of `A (C - 512)` is `ac (C - 512)`.
+            let pcb = clamp_pc(ac, i64::from(ac) * BOX_CB_EXCURSION16);
+            let pcr = clamp_pc(ac, i64::from(ac) * BOX_CR_EXCURSION16);
+            let Some(mut tile) = tile_of(words, k * 2, y, tiles_x) else {
+                continue;
             };
-            let t = tile_index(xc, y, tiles_x) as usize;
-            let i = t * TILE_WORDS + chroma_word_index(cx, y);
-            words[i..i + 3].copy_from_slice(&site.to_words());
+            tile.set_chroma(k % (TILE_W / 2), y % TILE_H, ac, pcb, pcr);
         }
     }
     for ty in ty0..=ty1 {
@@ -208,7 +232,7 @@ pub fn layer_for(n: u64, raster: ImageSize, words: &mut [u32], mask: &mut Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::layer::{ALPHA4_MAX, MaskRef, TILE_ROW_WORDS, TileSet, decode_luma};
+    use crate::video::layer::{CHROMA_ALPHA_FULL, CHROMA_EXCURSION, MaskRef, TileRef, TileSet};
     use crate::video::mix::mix_reference;
     use notele_core::conformance::SplitMix64;
     use notele_core::video::{MAX_LEGAL_CODE_10, MIN_LEGAL_CODE_10};
@@ -245,62 +269,69 @@ mod tests {
         let mut luma_nonzero = 0u64;
         let mut chroma_nonzero = 0u64;
         for &t in &mask {
-            let tile = &words[t as usize * TILE_WORDS..(t as usize + 1) * TILE_WORDS];
+            let tile = TileRef::new(&words[t as usize * TILE_WORDS..]).unwrap();
             let (tx, ty) = (t % tiles_x, t / tiles_x);
             for r in 0..TILE_H {
                 let y = ty * TILE_H + r;
-                let row = &tile[(r as usize) * TILE_ROW_WORDS..(r as usize + 1) * TILE_ROW_WORDS];
-                for (c, &w) in row[..TILE_W as usize].iter().enumerate() {
-                    let x = tx * TILE_W + c as u32;
-                    let (a, yg) = decode_luma(w);
+                for c in 0..TILE_W {
+                    let x = tx * TILE_W + c;
+                    let a = tile.alpha(c, r);
+                    let py = tile.py(c, r);
                     assert_eq!(
                         a,
                         box_alpha(x, x0) * u32::from((y0..y0 + BOX_H).contains(&y)),
                         "frame {n} ({x},{y})"
                     );
                     if a != 0 {
-                        assert_eq!(yg, BOX_Y);
+                        // The writer's exact P_Y at scale 65535 * 16.
+                        assert_eq!(py, a as i32 * ((BOX_Y as i32 - 64) * 16));
                         assert!(
                             (x0..x0 + BOX_W).contains(&x) && (y0..y0 + BOX_H).contains(&y),
                             "luma outside the box"
                         );
                         luma_nonzero += 1;
                     } else {
-                        assert_eq!(w, 0, "zero alpha words are all-zero");
+                        assert_eq!(py, 0, "zero alpha carries zero P_Y");
                     }
                 }
-                for (j, s) in row[TILE_W as usize..].as_chunks::<3>().0.iter().enumerate() {
-                    let site = ChromaSite::from_words(s);
-                    assert!(site.a_c4 <= ALPHA4_MAX);
-                    let bound = 448 * i64::from(site.a_c4);
+                for j in 0..TILE_W / 2 {
+                    let (ac, pcb, pcr) = (tile.ac(j, r), tile.pcb(j, r), tile.pcr(j, r));
+                    assert!(ac <= CHROMA_ALPHA_FULL);
+                    let bound = i64::from(ac) * i64::from(CHROMA_EXCURSION) * 16;
                     assert!(
-                        i64::from(site.p_cb4).abs() <= bound,
-                        "frame {n}: p_cb4 outside the clamp"
+                        i64::from(pcb).abs() <= bound,
+                        "frame {n}: pcb outside the clamp"
                     );
                     assert!(
-                        i64::from(site.p_cr4).abs() <= bound,
-                        "frame {n}: p_cr4 outside the clamp"
+                        i64::from(pcr).abs() <= bound,
+                        "frame {n}: pcr outside the clamp"
                     );
-                    if site.a_c4 != 0 {
+                    if ac != 0 {
                         chroma_nonzero += 1;
-                        let cx = tx * (TILE_W / 2) + j as u32;
+                        let cx = tx * (TILE_W / 2) + j;
                         let xc = cx * 2;
                         assert!(
                             xc + 1 >= x0 && xc <= x0 + BOX_W,
                             "chroma outside the box footprint"
                         );
                         assert!((y0..y0 + BOX_H).contains(&y));
-                        // The writer's exact words.
-                        let xl = xc.saturating_sub(1);
-                        let xr = (xc + 1).min(raster.width - 1);
-                        let sum = i64::from(box_alpha(xl, x0))
-                            + 2 * i64::from(box_alpha(xc, x0))
-                            + i64::from(box_alpha(xr, x0));
-                        assert_eq!(i64::from(site.a_c4), sum);
-                        assert_eq!(i64::from(site.p_cb4), sum * (BOX_CB - 512));
-                        assert_eq!(i64::from(site.p_cr4), sum * (BOX_CR - 512));
+                        // The writer's exact words: the [1 2 1] filter of
+                        // the box alpha (0 outside the raster) and of the
+                        // premultiplied flat-fill excursion at 1/16 code.
+                        let a_at = |x: i64| -> i64 {
+                            if x < 0 || x >= i64::from(raster.width) {
+                                0
+                            } else {
+                                i64::from(box_alpha(x as u32, x0))
+                            }
+                        };
+                        let xc = i64::from(xc);
+                        let sum = a_at(xc - 1) + 2 * a_at(xc) + a_at(xc + 1);
+                        assert_eq!(i64::from(ac), sum);
+                        assert_eq!(i64::from(pcb), sum * (BOX_CB - 512) * 16);
+                        assert_eq!(i64::from(pcr), sum * (BOX_CR - 512) * 16);
                     } else {
-                        assert_eq!(*s, [0, 0, 0]);
+                        assert_eq!((pcb, pcr), (0, 0));
                     }
                 }
             }
@@ -343,12 +374,23 @@ mod tests {
         }
         // Row 0 identical (frame code row untouched).
         assert_eq!(&oy[..raster.width as usize], &y[..raster.width as usize]);
-        // Inside the box the luma became the graphic.
+        // Inside the box the picture became the graphic, exactly.
         let w = raster.width as usize;
         let mid = (y0 as usize + 50) * w + x0 as usize + 80;
         assert_eq!(oy[mid], BOX_Y as u16);
         assert_eq!(ocb[mid / 2], BOX_CB as u16);
         assert_eq!(ocr[mid / 2], BOX_CR as u16);
+        // Every full-alpha column of the box reads the fill; the edge
+        // pixels (alpha 0) keep the video.
+        let row = (y0 as usize + 20) * w;
+        for x in x0 + RAMP_PX..x0 + BOX_W - RAMP_PX {
+            assert_eq!(oy[row + x as usize], BOX_Y as u16, "frame {n} x {x}");
+        }
+        assert_eq!(oy[row + x0 as usize], y[row + x0 as usize]);
+        assert_eq!(
+            oy[row + (x0 + BOX_W - 1) as usize],
+            y[row + (x0 + BOX_W - 1) as usize]
+        );
     }
 
     #[test]
