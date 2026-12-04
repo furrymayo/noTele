@@ -1,20 +1,21 @@
 //! Evaluation of checked expressions (docs/SPEC.md §9.3 "evaluation").
 //!
 //! Pure and total: every arithmetic result is checked finite and a
-//! non-finite result (division by zero, overflow) is the only error. `and`
-//! and `or` short-circuit; `if` evaluates only the taken branch; `clamp(x,
-//! lo, hi)` is `min(max(x, lo), hi)` by definition, so reversed bounds give
-//! `hi` rather than a panic.
+//! non-finite result (division by zero, overflow, a function outside its
+//! domain such as `sqrt(-1)`) is the only error. `and` and `or`
+//! short-circuit; `if` evaluates only the taken branch; `clamp(x, lo, hi)`
+//! is `min(max(x, lo), hi)` by definition, so reversed bounds give `hi`
+//! rather than a panic.
 
-use super::{BinOp, CmpOp, Node, Slot};
+use super::{BinOp, CmpOp, Func, Node, Slot};
 use std::fmt;
 
 /// A runtime evaluation failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
-    /// An arithmetic operator produced an infinite or NaN result.
-    /// `key` is the TOML path of the expression; `col` the 1-based character
-    /// column of the operator inside it.
+    /// An arithmetic operator or a function produced an infinite or NaN
+    /// result. `key` is the TOML path of the expression; `col` the 1-based
+    /// character column of the operator or function name inside it.
     NonFinite { key: String, col: u32 },
     /// `derived()` was asked for a name the sport does not define.
     UnknownDerived(String),
@@ -28,7 +29,7 @@ impl fmt::Display for EvalError {
             EvalError::NonFinite { key, col } => {
                 write!(
                     f,
-                    "{key}: operator at column {col} gave a non-finite result"
+                    "{key}: operator or function at column {col} gave a non-finite result"
                 )
             }
             EvalError::UnknownDerived(n) => write!(f, "no derived value named '{n}'"),
@@ -88,14 +89,7 @@ pub(crate) fn eval(node: &Node, env: &Env<'_>, key: &str) -> Result<f64, EvalErr
                 BinOp::Mul => a * b,
                 BinOp::Div => a / b,
             };
-            if v.is_finite() {
-                Ok(v)
-            } else {
-                Err(EvalError::NonFinite {
-                    key: key.to_owned(),
-                    col: *col,
-                })
-            }
+            finite(v, key, *col)
         }
         Node::Cmp { op, lhs, rhs } => {
             let a = eval(lhs, env, key)?;
@@ -136,6 +130,40 @@ pub(crate) fn eval(node: &Node, env: &Env<'_>, key: &str) -> Result<f64, EvalErr
             let hi = eval(hi, env, key)?;
             Ok(fmin(fmax(x, lo), hi))
         }
+        Node::Math { func, args, col } => {
+            let mut vals = [0.0; 2];
+            for (slot, a) in vals.iter_mut().zip(args) {
+                *slot = eval(a, env, key)?;
+            }
+            let [x, y] = vals;
+            let v = match func {
+                Func::Sqrt => x.sqrt(),
+                Func::Sin => x.sin(),
+                Func::Cos => x.cos(),
+                Func::Asin => x.asin(),
+                Func::Acos => x.acos(),
+                Func::Atan2 => x.atan2(y),
+                // `leg(h, a)`: the other side of a right triangle, written to
+                // keep its precision when `a` is close to `h`.
+                Func::Leg => ((x - y) * (x + y)).sqrt(),
+                // Checked by the type checker; never built as `Math`.
+                Func::Min | Func::Max | Func::Clamp => f64::NAN,
+            };
+            finite(v, key, *col)
+        }
+    }
+}
+
+/// `Ok(v)` when finite, else the `NonFinite` error of the operator or
+/// function at `col`.
+fn finite(v: f64, key: &str, col: u32) -> Result<f64, EvalError> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(EvalError::NonFinite {
+            key: key.to_owned(),
+            col,
+        })
     }
 }
 

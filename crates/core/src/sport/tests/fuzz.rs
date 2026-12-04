@@ -150,6 +150,8 @@ const NUM_LEAVES: &[&str] = &[
     "d",
     "123456789",
     "1e15",
+    "pi",
+    "1.5",
 ];
 const LEN_LEAVES: &[&str] = &[
     "0 m", "1 m", "2 yd", "1e300 m", "1e-300 m", "l", "c_len", "dl", "0.5m", "100 m",
@@ -205,7 +207,35 @@ impl Gen<'_> {
         let b = budget - 2;
         use GTy::*;
         match ty {
-            Num => match self.rng.below(10) {
+            Num => match self.rng.below(17) {
+                10 => {
+                    let k = self.kids(&[Num], b);
+                    format!("sqrt({})", k[0])
+                }
+                11 => {
+                    let k = self.kids(&[Num], b);
+                    format!("sin({})", k[0])
+                }
+                12 => {
+                    let k = self.kids(&[Num], b);
+                    format!("cos({})", k[0])
+                }
+                13 => {
+                    let k = self.kids(&[Num], b);
+                    format!("asin({})", k[0])
+                }
+                14 => {
+                    let k = self.kids(&[Num], b);
+                    format!("acos({})", k[0])
+                }
+                15 => {
+                    let k = self.kids(&[Num, Num], b);
+                    format!("atan2({}, {})", k[0], k[1])
+                }
+                16 => {
+                    let k = self.kids(&[Len, Len], b);
+                    format!("atan2({}, {})", k[0], k[1])
+                }
                 0 => {
                     let k = self.kids(&[Num, Num], b);
                     format!("({} + {})", k[0], k[1])
@@ -247,7 +277,11 @@ impl Gen<'_> {
                     format!("clamp({}, {}, {})", k[0], k[1], k[2])
                 }
             },
-            Len => match self.rng.below(10) {
+            Len => match self.rng.below(11) {
+                10 => {
+                    let k = self.kids(&[Len, Len], b);
+                    format!("leg({}, {})", k[0], k[1])
+                }
                 0 => {
                     let k = self.kids(&[Len, Len], b);
                     format!("({} + {})", k[0], k[1])
@@ -485,6 +519,14 @@ const SOUP_TOKENS: &[&str] = &[
     "min",
     "max",
     "clamp",
+    "sqrt",
+    "sin",
+    "cos",
+    "asin",
+    "acos",
+    "atan2",
+    "leg",
+    "pi",
     "i",
     "j",
     "0",

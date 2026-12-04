@@ -1464,7 +1464,8 @@ pub(crate) fn report_eval_error(
     let (off, msg) = match e {
         super::EvalError::NonFinite { col, .. } => (
             comp.file_offset_of_col(*col),
-            "result is not finite (division by zero or overflow)".to_owned(),
+            "result is not finite (division by zero, overflow or a function outside its domain)"
+                .to_owned(),
         ),
         other => (comp.span.start, other.to_string()),
     };
@@ -1734,6 +1735,7 @@ fn collect_derived_refs(node: &Node, out: &mut Vec<usize>) {
             collect_derived_refs(b, out);
             collect_derived_refs(c, out);
         }
+        Node::Math { args, .. } => args.iter().for_each(|a| collect_derived_refs(a, out)),
     }
 }
 
