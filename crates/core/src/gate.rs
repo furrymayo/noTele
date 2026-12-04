@@ -13,6 +13,14 @@ use crate::time::FrameId;
 /// keep a safety margin under it.
 pub const WRONG_LINE_LIMIT_M: f64 = 0.1524;
 
+/// The smallest wrong-graphic limit a sport file may set (1 in; SPEC §9.3.1
+/// `[gate] wrong_limit`, D-031 d). The tied-ratio test below covers every
+/// limit from here to [`WRONG_LIMIT_MAX_M`].
+pub const WRONG_LIMIT_MIN_M: f64 = 0.0254;
+
+/// The largest wrong-graphic limit a sport file may set (12 in).
+pub const WRONG_LIMIT_MAX_M: f64 = 0.3048;
+
 /// The gate's margin on steady frames (SPEC §8.4, ACCEPTANCE T-CONFCAL): the
 /// wrong-line limit is at least this many times `fade_e95_m`, and true error
 /// above this many times `e95_m` must never occur on the full synthetic suite.
@@ -73,20 +81,37 @@ pub struct GateThresholds {
 }
 
 impl GateThresholds {
-    /// Provisional defaults (SPEC §8.4): show at 2 in, fade at 3 in, cut at
-    /// 4 in; the wrong-line limit is 6 in.
-    pub const DEFAULT: GateThresholds = GateThresholds {
-        show_e95_m: 0.0508,
-        fade_e95_m: 0.0762,
-        cut_e95_m: 0.1016,
-        min_identity_p: 0.999,
-        min_verifier: 0.8,
-        unverified_e95_m: 0.0508,
-        reshow_frames: 15,
-        fade_in_frames: 10,
-        fade_out_frames: 3,
-        max_prediction_frames: 15,
-    };
+    /// The thresholds for a sport whose wrong-graphic limit is `wrong_limit_m`
+    /// (SPEC §8.4, D-031 d): show at `W/3`, fade at `W/2`, cut at `2W/3`,
+    /// unverified at `W/3`. The identity, verifier and frame-count
+    /// thresholds do not scale. The ratios keep the T-CONFCAL margins for
+    /// every limit (`CONFCAL_STEADY_TAIL_FACTOR x fade <= W`,
+    /// `CONFCAL_FADE_TAIL_FACTOR x cut <= W`); the unit test below checks
+    /// them over the whole `[WRONG_LIMIT_MIN_M, WRONG_LIMIT_MAX_M]` range, so
+    /// moving a ratio means changing SPEC §8.4 and T-CONFCAL in the same
+    /// pull request.
+    ///
+    /// The limit's range is checked where it is read (the sport loader);
+    /// this function only applies the ratios.
+    pub const fn for_limit(wrong_limit_m: f64) -> GateThresholds {
+        GateThresholds {
+            show_e95_m: wrong_limit_m / 3.0,
+            fade_e95_m: wrong_limit_m / 2.0,
+            cut_e95_m: wrong_limit_m * 2.0 / 3.0,
+            min_identity_p: 0.999,
+            min_verifier: 0.8,
+            unverified_e95_m: wrong_limit_m / 3.0,
+            reshow_frames: 15,
+            fade_in_frames: 10,
+            fade_out_frames: 3,
+            max_prediction_frames: 15,
+        }
+    }
+
+    /// Provisional defaults (SPEC §8.4): the ratios applied to the 6 in
+    /// wrong-line limit, so show at 2 in, fade at 3 in, cut at 4 in. This is
+    /// what a sport file without `[gate] wrong_limit` gets.
+    pub const DEFAULT: GateThresholds = Self::for_limit(WRONG_LINE_LIMIT_M);
 }
 
 /// Why a graphic was cut on the same frame instead of faded (SPEC §8.4).
@@ -163,5 +188,87 @@ mod tests {
         // fade-in may use at most half of it; the solve needs the rest.
         let t = GateThresholds::DEFAULT;
         assert!(t.reshow_frames + t.fade_in_frames <= 30);
+    }
+
+    #[test]
+    fn for_limit_of_the_wrong_line_limit_is_the_default_exactly() {
+        // Accept (docs/PLAN.md M2-09): `for_limit(WRONG_LINE_LIMIT_M) ==
+        // GateThresholds::DEFAULT` exactly, and the ratios land on the SPEC
+        // §8.4 table (2, 3 and 4 in) to within floating-point noise.
+        let t = GateThresholds::for_limit(WRONG_LINE_LIMIT_M);
+        assert_eq!(t, GateThresholds::DEFAULT);
+        let eps = 1e-12;
+        assert!((t.show_e95_m - 0.0508).abs() < eps, "{}", t.show_e95_m);
+        assert!((t.fade_e95_m - 0.0762).abs() < eps, "{}", t.fade_e95_m);
+        assert!((t.cut_e95_m - 0.1016).abs() < eps, "{}", t.cut_e95_m);
+        assert!((t.unverified_e95_m - 0.0508).abs() < eps);
+    }
+
+    #[test]
+    fn for_limit_applies_the_spec_ratios() {
+        // The court limit (3 in, D-035): 1 in show, 1.5 in fade, 2 in cut.
+        let t = GateThresholds::for_limit(0.0762);
+        let eps = 1e-12;
+        assert!((t.show_e95_m - 0.0254).abs() < eps);
+        assert!((t.fade_e95_m - 0.0381).abs() < eps);
+        assert!((t.cut_e95_m - 0.0508).abs() < eps);
+        assert!((t.unverified_e95_m - 0.0254).abs() < eps);
+        // Nothing but the four distance thresholds moves.
+        let d = GateThresholds::DEFAULT;
+        assert_eq!(t.min_identity_p, d.min_identity_p);
+        assert_eq!(t.min_verifier, d.min_verifier);
+        assert_eq!(t.reshow_frames, d.reshow_frames);
+        assert_eq!(t.fade_in_frames, d.fade_in_frames);
+        assert_eq!(t.fade_out_frames, d.fade_out_frames);
+        assert_eq!(t.max_prediction_frames, d.max_prediction_frames);
+    }
+
+    #[test]
+    fn every_allowed_limit_keeps_the_confcal_margins() {
+        // SPEC §8.4 "tied in code": for the football limit and for every
+        // limit a sport file may set (1 in to 12 in), the limit is at least
+        // CONFCAL_STEADY_TAIL_FACTOR x fade (and x unverified) and at least
+        // CONFCAL_FADE_TAIL_FACTOR x cut, and the thresholds stay ordered.
+        // If this fails, a ratio moved: change SPEC §8.4 and ACCEPTANCE
+        // T-CONFCAL in the same pull request.
+        let inch = 0.0254;
+        let mut limits: Vec<f64> = (0..=1100)
+            .map(|k| inch + f64::from(k) * 0.01 * inch)
+            .collect();
+        limits.push(WRONG_LIMIT_MIN_M);
+        limits.push(WRONG_LIMIT_MAX_M);
+        limits.push(WRONG_LINE_LIMIT_M);
+        limits.push(0.0762);
+        assert!((limits[0] - WRONG_LIMIT_MIN_M).abs() < 1e-15);
+        assert!((limits[1100] - WRONG_LIMIT_MAX_M).abs() < 1e-12);
+        for w in limits {
+            let eps = w * 1e-12;
+            let t = GateThresholds::for_limit(w);
+            assert!(t.show_e95_m < t.fade_e95_m, "limit {w}");
+            assert!(t.fade_e95_m < t.cut_e95_m, "limit {w}");
+            assert!(t.cut_e95_m < w, "limit {w}");
+            assert!(t.unverified_e95_m <= t.show_e95_m, "limit {w}");
+            assert!(
+                CONFCAL_STEADY_TAIL_FACTOR * t.fade_e95_m <= w + eps,
+                "limit {w}"
+            );
+            assert!(
+                CONFCAL_FADE_TAIL_FACTOR * t.cut_e95_m <= w + eps,
+                "limit {w}"
+            );
+            assert!(
+                CONFCAL_STEADY_TAIL_FACTOR * t.unverified_e95_m <= w + eps,
+                "limit {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_limit_range_brackets_the_football_limit() {
+        const {
+            assert!(WRONG_LIMIT_MIN_M < WRONG_LINE_LIMIT_M);
+            assert!(WRONG_LINE_LIMIT_M < WRONG_LIMIT_MAX_M);
+        }
+        assert!((WRONG_LIMIT_MIN_M * 12.0 - WRONG_LIMIT_MAX_M).abs() < 1e-15);
     }
 }

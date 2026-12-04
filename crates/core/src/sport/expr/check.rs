@@ -32,6 +32,11 @@ pub(crate) enum NameKind {
     Unit(f64),
     EnumType(usize),
     Const(usize),
+    /// A `[parameter.<name>]` (docs/SPEC.md §9.3.1). Parameters are stored in
+    /// the constant slots *before* the constants (`Slot::Const(i)`), so one
+    /// `Env::consts` array serves both; the kind is kept apart for messages
+    /// and for the parameter-value scope, which may use neither.
+    Param(usize),
     State(usize),
     Derived(usize),
     /// The loop variables `i` and `j`, reserved everywhere.
@@ -44,6 +49,7 @@ impl NameKind {
             NameKind::Unit(_) => "a unit",
             NameKind::EnumType(_) => "an enumeration type",
             NameKind::Const(_) => "a constant",
+            NameKind::Param(_) => "a parameter",
             NameKind::State(_) => "a state variable",
             NameKind::Derived(_) => "a derived value",
             NameKind::Loop(_) => "a loop variable",
@@ -103,6 +109,10 @@ impl Names {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Scope<'a> {
     pub names: &'a Names,
+    /// Constants and parameters may be referenced. False only for parameter
+    /// values (defaults, preset values, overrides), which may use nothing but
+    /// literals, units and enumerations (docs/SPEC.md §9.3.1).
+    pub consts: bool,
     pub state: bool,
     pub derived: bool,
     /// Action parameters, in declaration order.
@@ -112,15 +122,24 @@ pub(crate) struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    /// Constants, units and enumerations only.
+    /// Constants, parameters, units and enumerations only.
     pub(crate) fn constants(names: &'a Names) -> Self {
         Scope {
             names,
+            consts: true,
             state: false,
             derived: false,
             params: None,
             loop_i: false,
             loop_j: false,
+        }
+    }
+
+    /// Literals, units and enumerations only: the value of a parameter.
+    pub(crate) fn parameter_values(names: &'a Names) -> Self {
+        Scope {
+            consts: false,
+            ..Scope::constants(names)
         }
     }
 
@@ -457,6 +476,14 @@ impl Checker<'_, '_> {
         }
         let names = self.names();
         let Some(kind) = names.map.get(name) else {
+            if !self.scope.consts {
+                return err(
+                    pos,
+                    format!(
+                        "unknown name '{name}'; a parameter value may use only numbers, units and enumerations (constants are not in scope here)"
+                    ),
+                );
+            }
             return err(pos, format!("unknown name '{name}'"));
         };
         match kind {
@@ -468,13 +495,24 @@ impl Checker<'_, '_> {
                 pos,
                 format!("'{name}' is an enumeration type; write {name}.<variant>"),
             ),
-            NameKind::Const(i) => match names.const_ty.get(*i).copied().flatten() {
-                Some(ty) => Ok(Compiled {
-                    node: Node::Ref(Slot::Const(*i)),
-                    ty,
-                }),
-                None => Err(CheckFail::Poisoned),
-            },
+            NameKind::Const(i) | NameKind::Param(i) => {
+                if !self.scope.consts {
+                    return err(
+                        pos,
+                        format!(
+                            "'{name}' is {}; a parameter value may use only numbers, units and enumerations",
+                            kind.describe()
+                        ),
+                    );
+                }
+                match names.const_ty.get(*i).copied().flatten() {
+                    Some(ty) => Ok(Compiled {
+                        node: Node::Ref(Slot::Const(*i)),
+                        ty,
+                    }),
+                    None => Err(CheckFail::Poisoned),
+                }
+            }
             NameKind::State(i) => {
                 if !self.scope.state {
                     return err(pos, format!("state variable '{name}' cannot be used here"));

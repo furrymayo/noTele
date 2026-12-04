@@ -178,7 +178,7 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - After: M2-08. Lane: eng. Caleb: —
 
 **M2-10 Basketball presets: NCAA, NFHS, NBA** (new, D-031 a2; from the court research)
-- Outcome: `data/sports/basketball.toml`, one parametric court with presets `ncaa`, `nfhs` and `nba` restated from docs/RESEARCH.md §7 in our own words (edition and rule cited per constant, `basis` per constant, no rule text or diagram): book units (inches and feet), edge references explicit in constant names, centre lines derived, the three-point line built from radius and corner offset with the junction computed, the NFHS court length a parameter (default 84 ft, at most 94 ft), the NCAA restricted-area arc a boolean parameter (men's rules: on; women's: off), the court flat; the default logo regions of RESEARCH §7.3 as `choice` constants; `wrong_limit` set to the proposal (3 in, `choice`, until Caleb decides Q13); command-line names `bb-ncaa`, `bb-nfhs`, `bb-nba`; `THIRD_PARTY.md` unchanged (no assets).
+- Outcome: `data/sports/basketball.toml`, one parametric court with presets `ncaa`, `nfhs` and `nba` restated from docs/RESEARCH.md §7 in our own words (edition and rule cited per constant, `basis` per constant, no rule text or diagram): book units (inches and feet), edge references explicit in constant names, centre lines derived, the three-point line built from radius and corner offset with the junction computed, the NFHS court length a parameter (default 84 ft, at most 94 ft), the NCAA restricted-area arc a boolean parameter (men's rules: on; women's: off), the court flat; the default logo regions of RESEARCH §7.3 as `choice` constants; `wrong_limit = "3 in"` (D-035 a, Caleb's Q13; cite this decision, not a `choice`); presets in the order the first use needs them (D-035 b): `ncaa` first and fully tested, `nfhs` must work, `nba` as data only if cheap, with no NBA-specific acceptance work; command-line names `bb-ncaa`, `bb-nfhs`, `bb-nba`; `THIRD_PARTY.md` unchanged (no assets).
 - Accept: unit tests check every RESEARCH §7.2 value per preset, including the computed junctions (NCAA 118.57 in and NBA 170.37 in from the end line, within 0.01 in) and the NFHS arc as a true semicircle at the 63 in straights; every marking lies inside the extent at 84 and 94 ft; the logo regions lie inside the court and clear of every line by at least the line width; `lint-sport` clean; low-confidence lane-space positions are `inferred` and flagged in a comment.
 - Prove: `cargo test -p notele-core sport::basketball`; `cargo run -p notele-tools -- sport check --preset ncaa --preset nfhs --preset nba data/sports/basketball.toml`; `cargo run -p notele-tools -- sport check --preset nfhs --param court_length=94ft data/sports/basketball.toml`.
 - Crates / SPEC: data/sports, core (tests only) / §9.2, §9.3; docs/RESEARCH.md §7.
@@ -430,7 +430,7 @@ No hard date: Caleb wants it "soon". This is the shortest card set from here to 
 - **No installer, settings migration or diagnostics bundle** (M6-01 to M6-03): a manual install on one machine with the runbook.
 - **No football graphics live**, no shot-clock floor graphic (needs a data feed, D-030 d), no other Phase 2 graphics.
 - **No fill and key**: composited output only (D-017).
-- **Court wrong-graphic limit**: the gate runs at the proposed 3 in unless Caleb decides otherwise (Q13).
+- **Court wrong-graphic limit**: 3 in (D-035 a; Caleb, Q13).
 
 The football first use keeps its own path, after tracking: M1 to M3 complete (T-WRONG = 0, T-CONFCAL, T-REACQ on football footage, including M2-16); M4-01 to M4-09 and M4-11 (NDI first, then SDI on the Duo 2, composited, D-017, with T-LAT, T-CRASH and T-SOAK on the production machine); M5-01, M5-02 limited to the **first-down line and line of scrimmage**, and M5-08 (Stream Deck through Companion); M6-04 with a rehearsed bypass; only the cameras Caleb names (Q6), each calibrated and soaked. Not needed for it: the SDK shim unless required (M4-10), goal-to-go, fourth-down colour, red-zone tint and nudge, and the M6 installer.
 
@@ -501,18 +501,18 @@ SPEC §5.2 fixes `L = 4` frames (about 67 ms) by default, inside the brief's lim
 **Q12. Availability in very wide shots.**
 The brief's pixel accuracy targets do not by themselves keep the line within 6 in on very wide shots (docs/ACCEPTANCE.md §8): at the real-footage target of 2.5 px RMS, the gate will fade the line on the widest shots rather than risk a wrong one. The conservative `e95_m` that T-CONFCAL now requires (SPEC §8.2, about 1.5 times the propagated value) widens that loss. Recommendation: accept that (rule 1 wins), and decide at M3-06 with measured availability per shot width, using the shot widths actually in Caleb's footage, whether to invest in more accuracy for wide shots.
 
-Q13 to Q17 come from the basketball re-plan (D-030, D-031, D-032; 2026-12-01).
+Q13 to Q17 come from the basketball re-plan (D-030, D-031, D-032; 2026-12-01). **Q13, Q15 and Q16 are answered and Q14 in part (Caleb, 2026-12-01; recorded as D-035 by M2-09).** Each answer is under its question; Q14's remainder and Q17 stay open.
 
-**Q13. The court's wrong-graphic limit.**
+**Q13. The court's wrong-graphic limit.** — **Answered: 3 in approved (D-035 a).**
 Football's is 6 in (brief §6). For a floor logo the proposal is **3 in** (0.0762 m), with the gate at 1 in show, 1.5 in fade, 2 in cut (SPEC §8.4 ratios). Reasoning, docs/ACCEPTANCE.md §10.2: a court is a quarter the length of a football field, so the camera is closer and the same field error is about twice the pixels; 3 in on the court in a full-court wide shot is about the same on-screen size as football's 6 in in an 80 yd wide shot; logos sit next to 2 in painted lines, so a 6 in error would read as a logo sitting over or off a line it should frame. Cost: less availability in the widest shots. Recommendation: approve 3 in for the first use; revisit with M2-07 and M4-12 numbers.
 
-**Q14. The first-use court, camera and path.**
+**Q14. The first-use court, camera and path.** — **Answered in part (D-035 b): the first-use court is painted to NCAA lines; the system may be used at every level except the NBA (presets: `ncaa` first, `nfhs` must work, `nba` data only).** Still open: camera and lens, the NDI in and out path, the machine.
 Which court (and which rule set it is painted to: NCAA, NFHS or NBA lines, and its length if it is a short high-school court); which camera and lens stays locked for the first use (and whether its zoom can be taped or locked); where the NDI comes from (camera with native NDI, or an SDI-to-NDI converter) and where the engine's output goes (an NDI input on the switcher or an NDI-to-SDI converter); which machine runs it (the Framework 16 or the bench box, Q1). Recommendation: the high-side wide camera, locked on a full-court or half-court wide, through the same NDI path Caleb records with tonight.
 
-**Q15. The logo itself.**
+**Q15. The logo itself.** — **Answered (D-035 c): any logo for now, a PNG with alpha; the test and first-use logo is a licence-clean generic image the project makes itself, outside git when it is a show asset, in an NCAA commercial-logo region.**
 The first logo is a show asset: a PNG with alpha, outside git, that Caleb is cleared to air (venue, team or sponsor permission is his to secure, not the project's). Recommendation: start with a plain house graphic Caleb owns, placed in one of the NCAA commercial-logo regions (docs/RESEARCH.md §7.3) whatever the court's rule set, so a real painted logo is never covered; confirm placement with whoever books the floor.
 
-**Q16. Approve the re-plan and open the M2 cards.**
+**Q16. Approve the re-plan and open the M2 cards.** — **Answered (D-035 d): approved; the first-use cards in M3 to M6 open as their parents merge.**
 D-002 keeps later phases off the board until Caleb approves. Recommendation: approve D-030 to D-032 and this M2 re-plan, and open M2-05 and M2-08 now (they need nothing else), then the rest of the first-use path as each card's `After:` clears. M3 to M6 cards stay on paper except the first-use cards (M3-07, M4-01, M4-02, M4-04, M4-05, M4-07, M5-10, M4-12, M6-06), which open when their parents merge.
 
 **Q17. Counsel on US 11,979,620 before the floor logo airs.**

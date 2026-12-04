@@ -345,7 +345,7 @@ The reference crops are captured once at calibration and refreshed only by the o
 
 ## 8. Confidence and gating (brief §2.1)
 
-The goal is a property of the output, not of the solver: **no aired frame shows a field graphic farther from where it belongs than its sport's wrong-graphic limit** (T-WRONG). The limit is sport data (`wrong_limit`, §9.3.1; D-031 d): **6 inches (0.1524 m, `WRONG_LINE_LIMIT_M`) for football** (brief §6) and the default when a sport file sets none; for the court, a proposal of **3 in (0.0762 m)** pending Caleb (docs/ACCEPTANCE.md §10.2). The distance is measured along the graphic's sensitive axis for a stripe (along `x` for a stripe across the field) and as the 2D distance on the surface for an area or an arc. A missing graphic is acceptable; a wrong or swimming one is not.
+The goal is a property of the output, not of the solver: **no aired frame shows a field graphic farther from where it belongs than its sport's wrong-graphic limit** (T-WRONG). The limit is sport data (`wrong_limit`, §9.3.1; D-031 d): **6 inches (0.1524 m, `WRONG_LINE_LIMIT_M`) for football** (brief §6) and the default when a sport file sets none; **3 in (0.0762 m) for the court** (D-035 a; docs/ACCEPTANCE.md §10.2). The distance is measured along the graphic's sensitive axis for a stripe (along `x` for a stripe across the field) and as the 2D distance on the surface for an area or an arc. A missing graphic is acceptable; a wrong or swimming one is not.
 
 ### 8.1 Per-frame confidence
 
@@ -799,7 +799,6 @@ These are implementation choices for Phase 1 cards, inside the contracts above; 
 - which shared-GPU mitigation, if any, is needed (M4-06 measures it, §5.5; options 1 to 4 stay inside the contracts, option 5 would be a SPEC change);
 - whether a systemd watchdog kills a hung video core (M4-05, from T-VCORE values, §3.3);
 - the output device's lead, which decides `L = 4` or `L = 5` (M4-09 on SDI, §5.2);
-- the court's wrong-graphic limit (proposal 3 in; Caleb, docs/PLAN.md Q13);
 - the stillness-check thresholds and patch count (§7.6, provisional; M3-07 tunes them on `SYN-BB` and locked real clips);
 - the floor-plate key's thresholds and its combination with the colour keyer (§10.4; M2-15), and whether player reflections need more in the logo than luma texture-through (decided on the M2-15 and M2-05 contact sheets; a change would add a `Style` term, a SPEC change);
 - the image texture format (16-bit unorm or half float) and the anisotropy level actually available on the target adapter (M2-12 records them; the accuracy bounds of T-LOGO are what is fixed).

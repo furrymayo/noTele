@@ -1,6 +1,6 @@
 # Acceptance
 
-Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-015); §10 (the court, D-030) is a **proposal** pending Caleb (docs/PLAN.md Q13, Q16). Each test is built by the card named in its "Built by" field (docs/PLAN.md); the tests that gate M1 exist (T-ONE-ENGINE in its static part only), and their measured values are in docs/STATUS.md ("M1 release"). The later tests do not exist yet. The brief §6 starting targets are kept as written. Where this document adds a target or a tighter definition it says so and why. Nothing is relaxed.
+Owned by card P0-D (brief §9.5). Status: **approved at the Phase 0 gate** (D-015); §10 (the court, D-030) **approved by Caleb** (docs/PLAN.md Q13, Q16; D-035). Each test is built by the card named in its "Built by" field (docs/PLAN.md); the tests that gate M1 exist (T-ONE-ENGINE in its static part only), and their measured values are in docs/STATUS.md ("M1 release"). The later tests do not exist yet. The brief §6 starting targets are kept as written. Where this document adds a target or a tighter definition it says so and why. Nothing is relaxed.
 
 ## 1. Rules for every test
 
@@ -250,7 +250,7 @@ This is arithmetic, not a measurement. Pixel targets do not bound field error by
 
 ## 10. The court (basketball; D-030, D-031, D-032)
 
-Proposal pending Caleb (docs/PLAN.md Q13, Q16). Basketball is the real-footage sport and the first graphic is a static floor logo under the players. This section gives the court datasets, the wrong-graphic limit for a floor logo, the court variants of the tests above, and two new tests. Football's tests and thresholds above are unchanged; football real-footage evidence moves to M2-16.
+Approved by Caleb (docs/PLAN.md Q13, Q16; D-035). Basketball is the real-footage sport and the first graphic is a static floor logo under the players. This section gives the court datasets, the wrong-graphic limit for a floor logo, the court variants of the tests above, and two new tests. Football's tests and thresholds above are unchanged; football real-footage evidence moves to M2-16.
 
 ### 10.1 Court datasets
 
@@ -258,9 +258,9 @@ Proposal pending Caleb (docs/PLAN.md Q13, Q16). Basketball is the real-footage s
 - `REAL-ANN-BB`: Caleb's court clips (M2-13; manifest lighting `indoor`), annotated with marking points, points along lines and arcs, occluder masks over painted areas and logo regions, and outlines of strong floor reflections. Tuning and held-out split fixed before M2-03 tunes anything; held-out results are reported. Locked shots are marked as such.
 - `REAL-GATEOFF-BB`: annotated real court segments that must gate off: the camera touched, zoomed or whipped, crowd and bench shots.
 
-### 10.2 The wrong-graphic limit for a floor logo (proposal: 3 in)
+### 10.2 The wrong-graphic limit for a floor logo (3 in, D-035 a)
 
-Football's limit is 6 in on the field (brief §6), for a line across the field. A logo is a different object in a different place, so the court gets its own number, carried as sport data (`[gate] wrong_limit`, D-031 d) with the gate thresholds at the same ratios as football (SPEC §8.4): **limit 3 in (0.0762 m); show at `e95_m` <= 1 in, fade above 1.5 in, cut above 2 in.** For a logo, the error is the 2D distance on the floor at every sample point of the outline and interior, so a rotation or scale error counts at the logo's far corner, not only at its centre.
+Football's limit is 6 in on the field (brief §6), for a line across the field. A logo is a different object in a different place, so the court gets its own number, carried as sport data (`[gate] wrong_limit`, D-031 d; `GateThresholds::for_limit`, M2-09) with the gate thresholds at the same ratios as football (SPEC §8.4): **limit 3 in (0.0762 m); show at `e95_m` <= 1 in, fade above 1.5 in, cut above 2 in** (approved by Caleb 2026-12-01, D-035 a). For a logo, the error is the 2D distance on the floor at every sample point of the outline and interior, so a rotation or scale error counts at the logo's far corner, not only at its centre.
 
 Arithmetic, not a measurement (the camera geometry is assumed; M2-07 reports the real figures per shot from Caleb's footage):
 

@@ -6,7 +6,8 @@ use std::collections::HashSet;
 
 use super::def::{
     ActionDef, AnchorComp, ArcComp, Comp, ConstDef, DerivedDef, FamilyDef, FamilyShape,
-    GraphicTemplate, PointComp, StateDecl, StripeTemplate, TemplateShape, VarDecl,
+    GraphicTemplate, ParamDef, PointComp, PresetDef, StateDecl, StripeTemplate, TemplateShape,
+    VarDecl,
 };
 use super::error::{LoadErrors, Sink, Span};
 use super::expr::check::{self, CheckFail, EnumDecl, NameKind, Names, Scope};
@@ -17,8 +18,12 @@ use super::reader::{
     indexed, join,
 };
 use super::tree::{self, Entry, Item, Node as TNode};
-use super::{Basis, Citation, FamilyInfo, SCHEMA_VERSION, Source, SportDefinition, layout};
+use super::{
+    Basis, Citation, FamilyInfo, LoadOptions, ParameterInfo, ParameterSource, PresetInfo,
+    SCHEMA_VERSION, Source, SportDefinition, layout,
+};
 use crate::field::{FieldExtent, MarkingClass};
+use crate::gate::{WRONG_LIMIT_MAX_M, WRONG_LIMIT_MIN_M, WRONG_LINE_LIMIT_M};
 use crate::scene::{GraphicId, Plane};
 
 /// Largest sport file, bytes.
@@ -29,9 +34,13 @@ pub(crate) const MAX_MARKINGS: usize = 10_000;
 pub(crate) const MAX_POLYGON_VERTICES: usize = 64;
 pub(crate) const MAX_FADE_FRAMES: i64 = 600;
 
-pub(crate) fn load(origin: &str, text: &str) -> Result<SportDefinition, LoadErrors> {
+pub(crate) fn load(
+    origin: &str,
+    text: &str,
+    options: &LoadOptions,
+) -> Result<SportDefinition, LoadErrors> {
     let mut sink = Sink::new(origin, text);
-    let def = load_inner(&mut sink);
+    let def = load_inner(&mut sink, options);
     match def {
         Some(d) if sink.is_clean() => Ok(d),
         _ => {
@@ -78,7 +87,10 @@ impl Raw {
 struct Loader<'s, 't> {
     sink: &'s mut Sink<'t>,
     names: Names,
+    /// Parameter values, then constant values, by `Slot::Const` index.
     consts: Vec<f64>,
+    /// How many parameters lead `consts` (the constants start there).
+    param_count: usize,
     sources: Vec<Source>,
 }
 
@@ -202,7 +214,24 @@ impl Loader<'_, '_> {
     }
 
     fn const_expr(&mut self, item: &Item, key: &str, want: Want) -> Option<(Comp, f64)> {
-        let scope = Scope::constants(&self.names);
+        self.const_expr_in(item, key, want, false)
+    }
+
+    /// A constant expression evaluated now. With `values_only` it is a
+    /// parameter value (docs/SPEC.md §9.3.1): literals, units and
+    /// enumerations only, no constants and no parameters.
+    fn const_expr_in(
+        &mut self,
+        item: &Item,
+        key: &str,
+        want: Want,
+        values_only: bool,
+    ) -> Option<(Comp, f64)> {
+        let scope = if values_only {
+            Scope::parameter_values(&self.names)
+        } else {
+            Scope::constants(&self.names)
+        };
         let comp = expr_in(self.sink, item, key, &scope, want)?;
         let v = self.eval_const(&comp)?;
         Some((comp, v))
@@ -342,6 +371,91 @@ impl Loader<'_, '_> {
         out
     }
 
+    /// Reads `basis`, `source`, `rule` and `note` of a cited literal (the
+    /// table form of a constant, or a parameter; docs/SPEC.md §9.3.6) from
+    /// `ct`, whose dotted path is `key`. `basis` is required; `documented`
+    /// and `inferred` need a declared `source` and a `rule`; `choice` needs
+    /// a `note`. The caller finishes `ct`.
+    fn citation(
+        &mut self,
+        ct: &mut TableReader<'_>,
+        key: &str,
+    ) -> (Option<Basis>, Option<Citation>, Option<String>) {
+        let basis_key = ct.key_path("basis");
+        let basis_item = ct.require("basis", self.sink);
+        let basis = basis_item.and_then(|b| {
+            as_choice(
+                b,
+                &basis_key,
+                &["documented", "inferred", "choice"],
+                self.sink,
+            )
+        });
+        let source = ct
+            .get("source")
+            .map(|s| (s, as_text(s, &ct.key_path("source"), self.sink)));
+        let rule = ct
+            .get("rule")
+            .and_then(|r| as_text(r, &ct.key_path("rule"), self.sink));
+        let note = ct
+            .get("note")
+            .and_then(|n| as_text(n, &ct.key_path("note"), self.sink))
+            .map(str::to_owned);
+        let mut out_basis = None;
+        let mut cite = None;
+        if let (Some(basis), Some(bi)) = (basis, basis_item) {
+            out_basis = Some(match basis {
+                "documented" => Basis::Documented,
+                "inferred" => Basis::Inferred,
+                _ => Basis::Choice,
+            });
+            match basis {
+                "documented" | "inferred" => match (source, rule) {
+                    (Some((_, Some(src))), Some(rule)) => {
+                        if self.sources.iter().any(|s| s.id == src) {
+                            cite = Some(Citation {
+                                source: src.to_owned(),
+                                rule: rule.to_owned(),
+                            });
+                        } else {
+                            let ids: Vec<&str> =
+                                self.sources.iter().map(|s| s.id.as_str()).collect();
+                            let span = source.map_or(bi.span, |(s, _)| s.span);
+                            self.sink.span(
+                                span,
+                                &join(key, "source"),
+                                format!(
+                                    "unknown source id '{src}'; declared: {}",
+                                    if ids.is_empty() {
+                                        "none".to_owned()
+                                    } else {
+                                        ids.join(", ")
+                                    }
+                                ),
+                            );
+                        }
+                    }
+                    (Some((_, None)), _) => {}
+                    _ => self.sink.span(
+                        bi.span,
+                        &basis_key,
+                        format!("basis \"{basis}\" needs a source and a rule"),
+                    ),
+                },
+                _ => {
+                    if note.is_none() {
+                        self.sink.span(
+                            bi.span,
+                            &basis_key,
+                            "basis \"choice\" needs a note saying why",
+                        );
+                    }
+                }
+            }
+        }
+        (out_basis, cite, note)
+    }
+
     fn constants(&mut self, item: Option<&Item>) -> Vec<ConstDef> {
         struct Pending<'a> {
             entry: &'a Entry,
@@ -352,8 +466,12 @@ impl Loader<'_, '_> {
             note: Option<String>,
             table_form: bool,
             ast: Option<Ast>,
+            /// Constants this one uses, as indices into `pending`.
             deps: Vec<usize>,
+            /// Uses a parameter, so it is not a literal.
+            uses_param: bool,
         }
+        let base = self.param_count;
         let Some(item) = item else { return Vec::new() };
         let Some(mut t) = TableReader::new(item, "constants", self.sink) else {
             return Vec::new();
@@ -372,7 +490,7 @@ impl Loader<'_, '_> {
                 continue;
             }
             let idx = pending.len();
-            let declared = self.declare(&e.key, NameKind::Const(idx), e.key_span, &key);
+            let declared = self.declare(&e.key, NameKind::Const(base + idx), e.key_span, &key);
             let mut p = Pending {
                 entry: e,
                 key: key.clone(),
@@ -383,6 +501,7 @@ impl Loader<'_, '_> {
                 table_form: false,
                 ast: None,
                 deps: Vec::new(),
+                uses_param: false,
             };
             match &e.value.node {
                 TNode::Table(_) => {
@@ -394,77 +513,11 @@ impl Loader<'_, '_> {
                     p.raw = ct
                         .require("value", self.sink)
                         .and_then(|v| read_raw(self.sink, v, &value_key));
-                    let basis_key = ct.key_path("basis");
-                    let basis_item = ct.require("basis", self.sink);
-                    let basis = basis_item.and_then(|b| {
-                        as_choice(
-                            b,
-                            &basis_key,
-                            &["documented", "inferred", "choice"],
-                            self.sink,
-                        )
-                    });
-                    let source = ct
-                        .get("source")
-                        .map(|s| (s, as_text(s, &ct.key_path("source"), self.sink)));
-                    let rule = ct
-                        .get("rule")
-                        .and_then(|r| as_text(r, &ct.key_path("rule"), self.sink));
-                    p.note = ct
-                        .get("note")
-                        .and_then(|n| as_text(n, &ct.key_path("note"), self.sink))
-                        .map(str::to_owned);
+                    let (basis, cite, note) = self.citation(&mut ct, &key);
                     ct.finish(self.sink);
-                    if let (Some(basis), Some(bi)) = (basis, basis_item) {
-                        p.basis = Some(match basis {
-                            "documented" => Basis::Documented,
-                            "inferred" => Basis::Inferred,
-                            _ => Basis::Choice,
-                        });
-                        match basis {
-                            "documented" | "inferred" => match (source, rule) {
-                                (Some((_, Some(src))), Some(rule)) => {
-                                    if self.sources.iter().any(|s| s.id == src) {
-                                        p.cite = Some(Citation {
-                                            source: src.to_owned(),
-                                            rule: rule.to_owned(),
-                                        });
-                                    } else {
-                                        let ids: Vec<&str> =
-                                            self.sources.iter().map(|s| s.id.as_str()).collect();
-                                        let span = source.map_or(bi.span, |(s, _)| s.span);
-                                        self.sink.span(
-                                            span,
-                                            &join(&key, "source"),
-                                            format!(
-                                                "unknown source id '{src}'; declared: {}",
-                                                if ids.is_empty() {
-                                                    "none".to_owned()
-                                                } else {
-                                                    ids.join(", ")
-                                                }
-                                            ),
-                                        );
-                                    }
-                                }
-                                (Some((_, None)), _) => {}
-                                _ => self.sink.span(
-                                    bi.span,
-                                    &basis_key,
-                                    format!("basis \"{basis}\" needs a source and a rule"),
-                                ),
-                            },
-                            _ => {
-                                if p.note.is_none() {
-                                    self.sink.span(
-                                        bi.span,
-                                        &basis_key,
-                                        "basis \"choice\" needs a note saying why",
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    p.basis = basis;
+                    p.cite = cite;
+                    p.note = note;
                 }
                 _ => p.raw = read_raw(self.sink, &e.value, &key),
             }
@@ -482,15 +535,23 @@ impl Loader<'_, '_> {
                 let mut used = Vec::new();
                 ast.names(&mut used);
                 for n in used {
-                    if let Some(NameKind::Const(k)) = self.names.map.get(&n)
-                        && !p.deps.contains(k)
-                    {
-                        p.deps.push(*k);
+                    match self.names.map.get(&n) {
+                        Some(NameKind::Const(k)) => {
+                            let local = k.saturating_sub(base);
+                            if !p.deps.contains(&local) {
+                                p.deps.push(local);
+                            }
+                        }
+                        Some(NameKind::Param(_)) => p.uses_param = true,
+                        _ => {}
                     }
                 }
             }
         }
-        let literal: Vec<bool> = pending.iter().map(|p| p.deps.is_empty()).collect();
+        let literal: Vec<bool> = pending
+            .iter()
+            .map(|p| p.deps.is_empty() && !p.uses_param)
+            .collect();
         for (p, lit) in pending.iter().zip(&literal) {
             if *lit && p.ast.is_some() {
                 if !p.table_form {
@@ -522,9 +583,14 @@ impl Loader<'_, '_> {
                 format!("constant cycle: {}", path.join(" -> ")),
             );
         }
-        // Pass 2: check and evaluate in dependency order.
-        self.names.const_ty = vec![None; pending.len()];
-        self.consts = vec![0.0; pending.len()];
+        // Pass 2: check and evaluate in dependency order. The parameters keep
+        // their slots before the constants.
+        self.names.const_ty.truncate(base);
+        self.names
+            .const_ty
+            .extend(std::iter::repeat_n(None, pending.len()));
+        self.consts.truncate(base);
+        self.consts.extend(std::iter::repeat_n(0.0, pending.len()));
         let mut defs: Vec<Option<ConstDef>> = (0..pending.len()).map(|_| None).collect();
         for idx in order {
             let p = &pending[idx];
@@ -538,8 +604,8 @@ impl Loader<'_, '_> {
             let Some(v) = self.eval_const(&comp) else {
                 continue;
             };
-            self.names.const_ty[idx] = Some(comp.ty);
-            self.consts[idx] = v;
+            self.names.const_ty[base + idx] = Some(comp.ty);
+            self.consts[base + idx] = v;
             defs[idx] = Some(ConstDef {
                 name: p.entry.key.clone(),
                 ty: comp.ty,
@@ -844,6 +910,17 @@ impl Loader<'_, '_> {
     /// Reads `type`, `enum`, `integer`, `min`, `max` of a state variable or
     /// parameter declaration. `initial` is read by the caller.
     fn var_decl(&mut self, t: &mut TableReader<'_>, name: &str) -> Option<VarDecl> {
+        self.var_decl_in(t, name, false)
+    }
+
+    /// [`var_decl`](Self::var_decl); with `values_only` the bounds may use
+    /// only numbers, units and enumerations (a parameter declaration).
+    fn var_decl_in(
+        &mut self,
+        t: &mut TableReader<'_>,
+        name: &str,
+        values_only: bool,
+    ) -> Option<VarDecl> {
         let ty_key = t.key_path("type");
         let ty_word = t.require("type", self.sink).and_then(|v| {
             as_choice(v, &ty_key, &["length", "number", "bool", "enum"], self.sink)
@@ -908,7 +985,7 @@ impl Loader<'_, '_> {
                 );
                 return None;
             }
-            this.const_expr(item, &path, Want::Exactly(ty))
+            this.const_expr_in(item, &path, Want::Exactly(ty), values_only)
                 .map(|(_, v)| v)
         };
         let min = bound(self, t, "min");
@@ -929,6 +1006,283 @@ impl Loader<'_, '_> {
             min,
             max,
         })
+    }
+
+    /// `[parameter.<name>]` (docs/SPEC.md §9.3.1): declared and evaluated
+    /// before the constants, so constants may use them. Each takes its slot
+    /// `Slot::Const(i)` with `i` its position here. The default is checked
+    /// against the declaration like a preset value would be.
+    fn parameters(&mut self, item: Option<&Item>) -> Vec<ParamDef> {
+        let mut out: Vec<ParamDef> = Vec::new();
+        let Some(item) = item else { return out };
+        let Some(mut pt) = TableReader::new(item, "parameter", self.sink) else {
+            return out;
+        };
+        for e in pt.all() {
+            let path = join("parameter", &e.key);
+            if !reader::is_ident(&e.key) {
+                self.sink.span(
+                    e.key_span,
+                    &path,
+                    format!("'{}' is not an identifier", e.key),
+                );
+                continue;
+            }
+            let idx = out.len();
+            let declared = self.declare(&e.key, NameKind::Param(idx), e.key_span, &path);
+            let Some(mut t) = TableReader::new(&e.value, &path, self.sink) else {
+                if declared {
+                    self.names.const_ty.push(None);
+                    self.consts.push(0.0);
+                    out.push(placeholder_param(&e.key, &path, e.value.span));
+                }
+                continue;
+            };
+            let decl = self.var_decl_in(&mut t, &e.key, true);
+            let default = match (&decl, t.require("default", self.sink)) {
+                (Some(d), Some(init)) => {
+                    let dkey = t.key_path("default");
+                    self.const_expr_in(init, &dkey, Want::Exactly(d.ty), true)
+                        .and_then(|(_, v)| match super::rules::check_bounds(d, v) {
+                            Ok(()) => Some(v),
+                            Err(msg) => {
+                                self.sink.span(init.span, &dkey, msg);
+                                None
+                            }
+                        })
+                }
+                _ => None,
+            };
+            let (basis, cite, note) = self.citation(&mut t, &path);
+            let span = t.span();
+            t.finish(self.sink);
+            if !declared {
+                continue;
+            }
+            match decl {
+                Some(decl) => {
+                    self.names.const_ty.push(Some(decl.ty));
+                    self.consts.push(default.unwrap_or(0.0));
+                    out.push(ParamDef {
+                        decl,
+                        default: default.unwrap_or(0.0),
+                        basis,
+                        cite,
+                        note,
+                        key: path,
+                        span,
+                    });
+                }
+                None => {
+                    // Keep the slot; the file is rejected anyway.
+                    self.names.const_ty.push(None);
+                    self.consts.push(0.0);
+                    out.push(placeholder_param(&e.key, &path, span));
+                }
+            }
+        }
+        self.param_count = out.len();
+        out
+    }
+
+    /// One parameter value from a preset or an override: a value-only
+    /// expression of the parameter's type, within its bounds.
+    fn param_value(
+        &mut self,
+        params: &[ParamDef],
+        pidx: usize,
+        item: &Item,
+        key: &str,
+    ) -> Option<f64> {
+        let d = params[pidx].decl.clone();
+        let (_, v) = self.const_expr_in(item, key, Want::Exactly(d.ty), true)?;
+        match super::rules::check_bounds(&d, v) {
+            Ok(()) => Some(v),
+            Err(msg) => {
+                self.sink.span(item.span, key, msg);
+                None
+            }
+        }
+    }
+
+    /// `[preset.<name>]` (docs/SPEC.md §9.3.1): every value is checked
+    /// against its parameter's declaration whether or not the preset is the
+    /// one chosen; a name that is not a parameter is an error.
+    fn presets(&mut self, item: Option<&Item>, params: &[ParamDef]) -> Vec<PresetDef> {
+        let mut out: Vec<PresetDef> = Vec::new();
+        let Some(item) = item else { return out };
+        let Some(mut pt) = TableReader::new(item, "preset", self.sink) else {
+            return out;
+        };
+        for e in pt.all() {
+            let path = join("preset", &e.key);
+            if !reader::is_slug(&e.key) {
+                self.sink.span(
+                    e.key_span,
+                    &path,
+                    format!("'{}' is not a valid preset name ([a-z0-9-]+)", e.key),
+                );
+                continue;
+            }
+            if out.iter().any(|p: &PresetDef| p.name == e.key) {
+                self.sink.span(
+                    e.key_span,
+                    &path,
+                    format!("preset '{}' is declared twice", e.key),
+                );
+                continue;
+            }
+            let Some(mut t) = TableReader::new(&e.value, &path, self.sink) else {
+                continue;
+            };
+            let mut values = Vec::new();
+            for v in t.all() {
+                let vkey = join(&path, &v.key);
+                let Some(pidx) = params.iter().position(|p| p.decl.name == v.key) else {
+                    let names: Vec<&str> = params.iter().map(|p| p.decl.name.as_str()).collect();
+                    self.sink.span(
+                        v.key_span,
+                        &vkey,
+                        format!(
+                            "'{}' is not a parameter; declared: {}",
+                            v.key,
+                            if names.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                names.join(", ")
+                            }
+                        ),
+                    );
+                    continue;
+                };
+                if let Some(val) = self.param_value(params, pidx, &v.value, &vkey) {
+                    values.push((pidx, val));
+                }
+            }
+            t.finish(self.sink);
+            out.push(PresetDef {
+                name: e.key.clone(),
+                values,
+            });
+        }
+        out
+    }
+
+    /// Applies the chosen preset and then the overrides to the parameter
+    /// slots, in that order, and returns where each parameter's value came
+    /// from. Reported at the `[parameter]` table (or the file head when there
+    /// is none), since the request comes from outside the file.
+    fn apply_options(
+        &mut self,
+        options: &LoadOptions,
+        params: &[ParamDef],
+        presets: &[PresetDef],
+        at: Span,
+    ) -> (Vec<ParameterSource>, Option<String>) {
+        let mut set_by = vec![ParameterSource::Default; params.len()];
+        let mut chosen = None;
+        match (&options.preset, presets.is_empty()) {
+            (None, true) => {}
+            (None, false) => {
+                let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+                self.sink.span(
+                    at,
+                    "preset",
+                    format!(
+                        "this sport has presets; load it with one of: {}",
+                        names.join(", ")
+                    ),
+                );
+            }
+            (Some(want), true) => {
+                self.sink.span(
+                    at,
+                    "preset",
+                    format!("preset '{want}' requested, but this sport declares no presets"),
+                );
+            }
+            (Some(want), false) => match presets.iter().find(|p| &p.name == want) {
+                Some(p) => {
+                    for &(pidx, v) in &p.values {
+                        self.consts[pidx] = v;
+                        set_by[pidx] = ParameterSource::Preset;
+                    }
+                    chosen = Some(p.name.clone());
+                }
+                None => {
+                    let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+                    self.sink.span(
+                        at,
+                        "preset",
+                        format!(
+                            "unknown preset '{want}'; this sport has: {}",
+                            names.join(", ")
+                        ),
+                    );
+                }
+            },
+        }
+        for (name, text) in &options.overrides {
+            let key = format!("param.{name}");
+            let Some(pidx) = params.iter().position(|p| p.decl.name == *name) else {
+                let names: Vec<&str> = params.iter().map(|p| p.decl.name.as_str()).collect();
+                self.sink.span(
+                    at,
+                    &key,
+                    format!(
+                        "'{name}' is not a parameter of this sport; declared: {}",
+                        if names.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            names.join(", ")
+                        }
+                    ),
+                );
+                continue;
+            };
+            // The override text is parsed like a file value, but it has no
+            // span in the file: report at the parameter's declaration.
+            let span = params[pidx].span;
+            let item = Item {
+                node: TNode::Str(text.clone()),
+                span,
+            };
+            if let Some(v) = self.param_value(params, pidx, &item, &key) {
+                self.consts[pidx] = v;
+                set_by[pidx] = ParameterSource::Override;
+            }
+        }
+        (set_by, chosen)
+    }
+
+    /// `[gate] wrong_limit` (docs/SPEC.md §8.4, §9.3.1; D-031 d): a length
+    /// expression over constants and parameters, within
+    /// `[WRONG_LIMIT_MIN_M, WRONG_LIMIT_MAX_M]`; `WRONG_LINE_LIMIT_M` (6 in)
+    /// when the table is absent. Read after the constants.
+    fn gate(&mut self, item: Option<&Item>) -> f64 {
+        let Some(item) = item else {
+            return WRONG_LINE_LIMIT_M;
+        };
+        let Some(mut t) = TableReader::new(item, "gate", self.sink) else {
+            return WRONG_LINE_LIMIT_M;
+        };
+        let key = t.key_path("wrong_limit");
+        let limit = t.require("wrong_limit", self.sink).and_then(|v| {
+            let (_, w) = self.const_expr(v, &key, Want::Exactly(Ty::Length))?;
+            if !(WRONG_LIMIT_MIN_M..=WRONG_LIMIT_MAX_M).contains(&w) {
+                self.sink.span(
+                    v.span,
+                    &key,
+                    format!(
+                        "wrong_limit {w} m is outside [{WRONG_LIMIT_MIN_M} m, {WRONG_LIMIT_MAX_M} m] (1 in to 12 in)"
+                    ),
+                );
+                return None;
+            }
+            Some(w)
+        });
+        t.finish(self.sink);
+        limit.unwrap_or(WRONG_LINE_LIMIT_M)
     }
 
     fn state(&mut self, item: Option<&Item>) -> Vec<StateDecl> {
@@ -1466,6 +1820,18 @@ fn placeholder_state(name: &str) -> StateDecl {
     }
 }
 
+fn placeholder_param(name: &str, key: &str, span: Span) -> ParamDef {
+    ParamDef {
+        decl: placeholder_state(name).var,
+        default: 0.0,
+        basis: None,
+        cite: None,
+        note: None,
+        key: key.to_owned(),
+        span,
+    }
+}
+
 /// A single-line `"..."` without escapes, or a single-line `'...'`.
 fn is_simple_string(raw: &str) -> bool {
     if raw.contains('\n') || raw.contains('\r') {
@@ -1554,7 +1920,7 @@ pub(crate) fn topo(deps: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
     (order, cycles)
 }
 
-fn load_inner(sink: &mut Sink<'_>) -> Option<SportDefinition> {
+fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinition> {
     let text = sink.text();
     if text.len() > MAX_FILE_BYTES {
         sink.at(
@@ -1643,13 +2009,23 @@ fn load_inner(sink: &mut Sink<'_>) -> Option<SportDefinition> {
         sink,
         names: Names::with_loop_vars(),
         consts: Vec::new(),
+        param_count: 0,
         sources: Vec::new(),
     };
     ld.sources = ld.sources(top.get("source"));
     let units = ld.units(top.get("units"));
     let enums = ld.enums(top.get("enums"));
     ld.names.enums = enums.clone();
+    // Parameters take their values (default, preset, overrides) before the
+    // constants are evaluated, so a constant may use a parameter.
+    let param_item = top.get("parameter");
+    let params = ld.parameters(param_item);
+    let presets = ld.presets(top.get("preset"), &params);
+    let options_at = param_item.map_or(Span::default(), |i| i.span);
+    let (set_by, chosen_preset) = ld.apply_options(options, &params, &presets, options_at);
+    let param_values: Vec<f64> = ld.consts[..params.len()].to_vec();
     let constants = ld.constants(top.get("constants"));
+    let wrong_limit_m = ld.gate(top.get("gate"));
     let frame_item = top.require("frame", ld.sink);
     let extent = ld.frame(frame_item);
     let families = ld.families(top.get("family"));
@@ -1715,6 +2091,41 @@ fn load_inner(sink: &mut Sink<'_>) -> Option<SportDefinition> {
             literal: c.literal,
         })
         .collect();
+    let param_infos: Vec<ParameterInfo> = params
+        .iter()
+        .zip(&param_values)
+        .zip(&set_by)
+        .map(|((p, &v), &set_by)| {
+            let ty = p.decl.ty;
+            ParameterInfo {
+                name: p.decl.name.clone(),
+                ty: super::value_of(&enums, ty, 0.0).value_type(),
+                integer: p.decl.integer,
+                min: p.decl.min.map(|m| super::value_of(&enums, ty, m)),
+                max: p.decl.max.map(|m| super::value_of(&enums, ty, m)),
+                default: super::value_of(&enums, ty, p.default),
+                value: super::value_of(&enums, ty, v),
+                set_by,
+                basis: p.basis,
+                cite: p.cite.clone(),
+                note: p.note.clone(),
+            }
+        })
+        .collect();
+    let preset_infos: Vec<PresetInfo> = presets
+        .iter()
+        .map(|p| PresetInfo {
+            name: p.name.clone(),
+            values: p
+                .values
+                .iter()
+                .map(|&(i, v)| {
+                    let d = &params[i].decl;
+                    (d.name.clone(), super::value_of(&enums, d.ty, v))
+                })
+                .collect(),
+        })
+        .collect();
 
     let (Some(id), Some(name), Some(extent)) = (id, name, extent) else {
         return None;
@@ -1726,8 +2137,12 @@ fn load_inner(sink: &mut Sink<'_>) -> Option<SportDefinition> {
         sources: ld.sources,
         units,
         enums,
+        parameters: param_infos,
+        presets: preset_infos,
+        preset: chosen_preset,
         constants: const_infos,
-        const_values: constants.iter().map(|c| c.value).collect(),
+        const_values: ld.consts.clone(),
+        wrong_limit_m,
         extent,
         families: family_infos,
         markings,
