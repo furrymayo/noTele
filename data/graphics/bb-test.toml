@@ -1,0 +1,66 @@
+# noTele test graphics file (docs/SPEC.md §9.5, card M2-12): a generated
+# test image in each in-court NCAA commercial-logo region of the basketball
+# court (docs/RESEARCH.md §7.3, NCAA 1-17.5), on whichever preset the court
+# file is loaded with (`ncaa`, `nfhs`, `nba` all define the regions; on an
+# NFHS court shorter than 84 ft the box yields to the three-point arc).
+#
+# Images are never committed (SPEC §9.5, D-036 c). Regenerate them with
+#   notele-tools testimage --seed 1 --out <dir>/test-1.png              (256 x 256)
+#   notele-tools testimage --seed 2 --out <dir>/test-2.png --size 192x192
+# and point `eval logo --images <dir>` at them (default: this directory).
+# The hashes below are those of exactly those files.
+
+format = "notele-graphics"
+schema_version = 1
+sport = "basketball"
+
+[[image]]
+id = "test-1"
+path = "test-1.png"
+sha256 = "e301760e281ea944366859989446dd59d9663cdb86a54b949a92f07f72b91eec"
+
+[[image]]
+id = "test-2"
+path = "test-2.png"
+sha256 = "c6fd8fea93ade61b9d82c225458c8c8eb3e1d28a7c234d49487a4a492b25433f"
+
+# Logo box 1: +x half, +y side; reads upright for a camera on the -y side
+# (image rows run toward -y, SPEC §9.1).
+[[graphic]]
+id = 1001
+name = "test_logo_1"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 12
+shape = "area"
+vertices = [
+  { x = "logo_box_1_x_min", y = "logo_box_1_y_min" },
+  { x = "logo_box_1_x_max", y = "logo_box_1_y_min" },
+  { x = "logo_box_1_x_max", y = "logo_box_1_y_max" },
+  { x = "logo_box_1_x_min", y = "logo_box_1_y_max" },
+]
+image = { id = "test-1", x_min = "logo_box_1_x_min", x_max = "logo_box_1_x_max", y_min = "logo_box_1_y_min", y_max = "logo_box_1_y_max" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0.2
+edge_px = 1.5
+
+# Logo box 2: the -x mirror, the second image, a little texture-through.
+[[graphic]]
+id = 1002
+name = "test_logo_2"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 12
+shape = "area"
+vertices = [
+  { x = "logo_box_2_x_min", y = "logo_box_2_y_min" },
+  { x = "logo_box_2_x_max", y = "logo_box_2_y_min" },
+  { x = "logo_box_2_x_max", y = "logo_box_2_y_max" },
+  { x = "logo_box_2_x_min", y = "logo_box_2_y_max" },
+]
+image = { id = "test-2", x_min = "logo_box_2_x_min", x_max = "logo_box_2_x_max", y_min = "logo_box_2_y_min", y_max = "logo_box_2_y_max" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0.35
+edge_px = 1.5

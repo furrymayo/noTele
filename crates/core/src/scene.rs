@@ -224,3 +224,100 @@ pub struct SceneSnapshot {
     /// The images the graphics' fills refer to (SPEC §9.4).
     pub images: Vec<SceneImage>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill() -> AreaImage {
+        AreaImage {
+            image: ImageId(7),
+            x_min_m: 1.0,
+            x_max_m: 4.0,
+            y_min_m: -2.0,
+            y_max_m: 0.0,
+        }
+    }
+
+    #[test]
+    fn area_image_validity_needs_a_finite_non_empty_rectangle() {
+        assert!(fill().is_valid());
+        for bad in [
+            AreaImage {
+                x_max_m: 1.0,
+                ..fill()
+            },
+            AreaImage {
+                y_min_m: 0.0,
+                ..fill()
+            },
+            AreaImage {
+                x_min_m: f64::NAN,
+                ..fill()
+            },
+            AreaImage {
+                y_max_m: f64::INFINITY,
+                ..fill()
+            },
+        ] {
+            assert!(!bad.is_valid(), "{bad:?}");
+        }
+    }
+
+    /// Image column `u` runs along local `+x`, row `v` toward local `-y`
+    /// (SPEC §9.1): the top-left texel sits at `(x_min, y_max)`.
+    #[test]
+    fn area_image_maps_local_metres_to_texels_upright() {
+        let f = fill();
+        let (w, h) = (300, 100);
+        assert_eq!(f.texel(SurfacePoint::new(1.0, 0.0), w, h), (0.0, 0.0));
+        assert_eq!(f.texel(SurfacePoint::new(4.0, -2.0), w, h), (300.0, 100.0));
+        let (s, t) = f.normalised(SurfacePoint::new(2.5, -1.0));
+        assert!((s - 0.5).abs() < 1e-12 && (t - 0.5).abs() < 1e-12);
+        // Off the rectangle: outside 0..1, never clamped.
+        let (s, t) = f.normalised(SurfacePoint::new(0.0, 1.0));
+        assert!(s < 0.0 && t < 0.0);
+    }
+
+    #[test]
+    fn shape_image_is_the_area_fill_only() {
+        let area = Shape::Area {
+            vertices: vec![
+                SurfacePoint::new(1.0, -2.0),
+                SurfacePoint::new(4.0, -2.0),
+                SurfacePoint::new(4.0, 0.0),
+                SurfacePoint::new(1.0, 0.0),
+            ],
+            image: Some(fill()),
+        };
+        assert_eq!(area.image().map(|i| i.image), Some(ImageId(7)));
+        let plain = Shape::Area {
+            vertices: Vec::new(),
+            image: None,
+        };
+        assert!(plain.image().is_none());
+        let stripe = Shape::Stripe {
+            a: SurfacePoint::new(0.0, 0.0),
+            b: SurfacePoint::new(1.0, 0.0),
+            width_m: 0.1,
+        };
+        assert!(stripe.image().is_none());
+    }
+
+    #[test]
+    fn scene_image_limits_are_the_spec_values() {
+        // SPEC §9.4: at most 4096 x 4096, 16 images and 256 MiB per channel.
+        assert_eq!(MAX_IMAGE_SIDE, 4096);
+        assert_eq!(MAX_IMAGES_PER_CHANNEL, 16);
+        assert_eq!(MAX_IMAGE_TEXTURE_BYTES, 256 * 1024 * 1024);
+        let im = SceneImage {
+            id: ImageId(1),
+            path: PathBuf::from("/show/logo.png"),
+            sha256: [0; 32],
+            width: 256,
+            height: 128,
+        };
+        assert_eq!(im.id, ImageId(1));
+        assert!(im.width <= MAX_IMAGE_SIDE && im.height <= MAX_IMAGE_SIDE);
+    }
+}

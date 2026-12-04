@@ -186,8 +186,9 @@ pub fn decode_png_bytes(path: &Path, bytes: &[u8]) -> Result<DecodedImage, Image
         path: path.to_path_buf(),
         message: e.to_string(),
     };
-    let mut limits = png::Limits::default();
-    limits.bytes = (MAX_PNG_BYTES as usize).saturating_mul(2);
+    let limits = png::Limits {
+        bytes: (MAX_PNG_BYTES as usize).saturating_mul(2),
+    };
     let mut decoder = png::Decoder::new_with_limits(io::Cursor::new(bytes), limits);
     decoder.set_transformations(png::Transformations::IDENTITY);
     decoder.set_ignore_text_chunk(true);
