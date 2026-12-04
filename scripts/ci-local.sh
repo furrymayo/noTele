@@ -19,7 +19,7 @@
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
-#      render-check (T-CONV GPU part, T-SYNLINE.analytic), the reduced
+#      render-check --arcs (T-CONV GPU part, T-CONV.gpu-arcs, T-SYNLINE.analytic), the reduced
 #      SYN-P1 set (synth suite --set ci, synth verify, one clip regenerated)
 #      and T-SYNLINE on it (eval synline), T-MATTE, the notele-ipc stress
 #      tests (T-IPC, M4-01), the T-HYGIENE report
@@ -206,9 +206,10 @@ step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
 tools() { cargo run -q -p notele-tools --locked -- "$@"; }
 gates_rc=0
-for g in lint-crates lint-types lint-sport lint-licences conv render-check; do
+for g in lint-crates lint-types lint-sport lint-licences conv "render-check --arcs"; do
   echo "--- $g"
-  tools "$g" || gates_rc=1
+  # shellcheck disable=SC2086  # $g may carry a flag (render-check --arcs, M2-08)
+  tools $g || gates_rc=1
 done
 # T-SYNLINE (card M1-05, D-024): the reduced SYN-P1 set, generated fresh on
 # this host (checksums are host-scoped, D-022 e: never compared with another

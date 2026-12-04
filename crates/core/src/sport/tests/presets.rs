@@ -586,7 +586,7 @@ fn toy_layout() {
             width_m,
         } => {
             assert_eq!((centre.x, centre.y), (0.0, 0.0));
-            assert_eq!(*radius_m, 3.0);
+            assert_eq!(*radius_m, 3.6);
             assert_eq!(*start_rad, 0.0);
             assert_eq!(*sweep_rad, std::f64::consts::TAU);
             assert_close(*width_m, 0.05, "ring width");

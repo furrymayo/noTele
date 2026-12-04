@@ -23,7 +23,7 @@ half_length = { value = "20 m", basis = "choice", note = "invented field: 40 m l
 half_width = { value = "10 m", basis = "choice", note = "invented field: 20 m wide" }
 lane_pitch = { value = "4 m", basis = "choice", note = "invented: nine lane lines every 4 m" }
 line_width = { value = "5 cm", basis = "choice", note = "invented painted line width" }
-ring_radius = { value = "3 m", basis = "choice", note = "invented: full circle at the centre of the field" }
+ring_radius = { value = "3.6 m", basis = "choice", note = "invented: full circle at the centre of the field; clear of the synthetic generator's centre logo (2.5 to 3.2 m) and of the lane lines at 4 m, so T-SYNLINE can sample it" }
 end_arc_radius = { value = "2.5 m", basis = "choice", note = "invented: half circle on the -x end line, opening into the field" }
 marker_width = { value = "10 cm", basis = "choice", note = "on-air width of the marker stripe and the marker arc" }
 
