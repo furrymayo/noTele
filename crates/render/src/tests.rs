@@ -19,7 +19,7 @@ fn gpu() -> GpuContext {
     g
 }
 
-fn graphic(id: u32, shape: Shape, edge_px: f32, colour: Rgb709) -> Graphic {
+pub(crate) fn graphic(id: u32, shape: Shape, edge_px: f32, colour: Rgb709) -> Graphic {
     Graphic {
         id: GraphicId(id),
         anchor: Anchor::Field {
@@ -39,12 +39,12 @@ fn graphic(id: u32, shape: Shape, edge_px: f32, colour: Rgb709) -> Graphic {
     }
 }
 
-const YELLOW: Rgb709 = Rgb709 {
+pub(crate) const YELLOW: Rgb709 = Rgb709 {
     r: 1.0,
     g: 1.0,
     b: 0.0,
 };
-const BLUE: Rgb709 = Rgb709 {
+pub(crate) const BLUE: Rgb709 = Rgb709 {
     r: 0.0,
     g: 0.0,
     b: 1.0,
@@ -52,7 +52,7 @@ const BLUE: Rgb709 = Rgb709 {
 
 /// A camera straight above the origin looking down: field x maps to image
 /// u and field y to image -v, at `focal / height` px per metre.
-fn overhead(focal_px: f64) -> notele_core::camera::CameraModel {
+pub(crate) fn overhead(focal_px: f64) -> notele_core::camera::CameraModel {
     let mut c = aim(
         FieldPoint::new(0.0, -1e-9, 100.0),
         FieldPoint::new(0.0, 0.0, 0.0),

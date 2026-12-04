@@ -89,9 +89,35 @@ impl GpuKeyer {
         footprint: Option<&[u8]>,
         frame: u64,
     ) -> Result<Keyed, String> {
-        let raster = ImageSize {
+        let view = FrameView::Planar16(PlanarFrame {
             width: planar.width,
             height: planar.height,
+            y: &planar.y,
+            cb: &planar.cb,
+            cr: &planar.cr,
+        });
+        let f = Frame::upload(&self.gpu, &view, footprint).map_err(|e| e.to_string())?;
+        let (m, stats, counts, gpu_ms) = self.key_frame(&f, frame)?;
+        let matte = m.read_back(&self.gpu).map_err(|e| e.to_string())?;
+        Ok(Keyed {
+            matte,
+            stats,
+            counts,
+            gpu_ms,
+        })
+    }
+
+    /// Keys an uploaded frame; the matte stays on the GPU (the compositor
+    /// binds it). Returns the matte, the stats, the counts and the rough
+    /// submission time.
+    pub fn key_frame(
+        &mut self,
+        f: &Frame,
+        frame: u64,
+    ) -> Result<(Matte, MatteStats, Counts, f64), String> {
+        let raster = ImageSize {
+            width: f.width,
+            height: f.height,
         };
         if self.keyer.as_ref().is_none_or(|k| k.raster() != raster) {
             let mut k = ColourKeyer::new(&self.gpu, raster).map_err(|e| e.to_string())?;
@@ -101,28 +127,19 @@ impl GpuKeyer {
         let Some(keyer) = self.keyer.as_mut() else {
             return Err("keyer unavailable".into());
         };
-        let view = FrameView::Planar16(PlanarFrame {
-            width: planar.width,
-            height: planar.height,
-            y: &planar.y,
-            cb: &planar.cb,
-            cr: &planar.cr,
-        });
-        let f = Frame::upload(&self.gpu, &view, footprint).map_err(|e| e.to_string())?;
         let mut m = Matte::new(&self.gpu, raster).map_err(|e| e.to_string())?;
         let ctx = MatteContext {
             frame: notele_core::time::FrameId(frame),
             camera: None,
             preset_revision: self.preset.revision,
         };
-        let stats = keyer.compute(&f, &ctx, &mut m).map_err(|e| e.to_string())?;
-        let matte = m.read_back(&self.gpu).map_err(|e| e.to_string())?;
-        Ok(Keyed {
-            matte,
+        let stats = keyer.compute(f, &ctx, &mut m).map_err(|e| e.to_string())?;
+        Ok((
+            m,
             stats,
-            counts: keyer.last_counts(),
-            gpu_ms: keyer.last_submission_ms().unwrap_or(f64::NAN),
-        })
+            keyer.last_counts(),
+            keyer.last_submission_ms().unwrap_or(f64::NAN),
+        ))
     }
 }
 

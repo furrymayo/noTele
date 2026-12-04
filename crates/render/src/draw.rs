@@ -3,21 +3,32 @@
 //!
 //! Alpha here is `coverage x opacity x gain`. `gain` is the caller's product
 //! of the other SPEC §11.2 factors that are not per pixel (confidence gate,
-//! operator fade); the per-pixel matte and texture-through belong to the
-//! compositor (card M2-05) and are not applied here.
+//! operator fade); the per-pixel matte and texture-through are applied by
+//! the compositor (card M2-05, [`crate::compositor`]), which reads the two
+//! textures this pass leaves on the GPU: the premultiplied R'G'B'A layer
+//! and an auxiliary target carrying, premultiplied and blended "over" like
+//! a colour, the texture-through weight `tau x alpha` (red) and the
+//! under-foreground share `under x alpha` (green). Dividing by alpha gives
+//! the alpha-weighted mean `tau` of the styles covering the pixel and the
+//! share of its alpha that the occlusion matte applies to (`Plane`).
 
 use crate::drape::{
     DrapeStats, DrapedOutline, EdgeKind, ShapeError, ViewRegion, drape_outline, shape_outline,
 };
-use crate::gpu::{GpuContext, GpuError, f16_to_f32, f32_bytes, frame_uniform, u32_bytes};
+use crate::gpu::{
+    GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform, u32_bytes,
+};
 use notele_core::camera::CameraModel;
 use notele_core::field::Surface;
 use notele_core::geometry::{ImagePoint, ImageSize};
-use notele_core::scene::{Graphic, GraphicId, Style};
+use notele_core::scene::{Graphic, GraphicId, Plane, Style};
 use std::fmt;
 use wgpu::util::DeviceExt;
 
 const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// The second cover target: `tau x alpha` in red, alpha in alpha (so the
+/// "over" blend matches the layer's), green and blue unused.
+const AUX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DISTANCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Stencil8;
 /// Cleared distance: "no outline segment within reach".
@@ -104,11 +115,15 @@ pub struct ItemStats {
 }
 
 /// A layer read back to the CPU: premultiplied R'G'B'A, row-major, `f32`
-/// values of the GPU's half floats.
+/// values of the GPU's half floats, plus per pixel the premultiplied
+/// texture-through weight `tau x alpha` and under-foreground share
+/// `under x alpha` (`aux[0]`, `aux[1]`; SPEC §11.2; read by the
+/// compositor's CPU reference).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     pub raster: ImageSize,
     pub rgba: Vec<[f32; 4]>,
+    pub aux: Vec<[f32; 2]>,
 }
 
 impl Layer {
@@ -151,6 +166,7 @@ fn style_ok(s: &Style, gain: f32) -> bool {
         && unit(s.colour.g)
         && unit(s.colour.b)
         && unit(s.opacity)
+        && unit(s.texture_through)
         && unit(gain)
         && s.edge_px.is_finite()
         && (0.0..=MAX_EDGE_PX).contains(&s.edge_px)
@@ -161,6 +177,8 @@ pub struct FieldGraphicsRenderer {
     raster: ImageSize,
     layer: wgpu::Texture,
     layer_view: wgpu::TextureView,
+    aux: wgpu::Texture,
+    aux_view: wgpu::TextureView,
     distance_view: wgpu::TextureView,
     stencil_view: wgpu::TextureView,
     frame_buf: wgpu::Buffer,
@@ -199,10 +217,23 @@ impl FieldGraphicsRenderer {
                 view_formats: &[],
             })
         };
+        // COPY_DST: `write_layer` uploads a hand-made layer for tests of the
+        // passes that read these textures.
         let layer = texture(
             "layer",
             LAYER_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let aux = texture(
+            "layer aux",
+            AUX_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let distance = texture(
             "edge distance",
@@ -215,6 +246,7 @@ impl FieldGraphicsRenderer {
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
         let layer_view = layer.create_view(&wgpu::TextureViewDescriptor::default());
+        let aux_view = aux.create_view(&wgpu::TextureViewDescriptor::default());
         let distance_view = distance.create_view(&wgpu::TextureViewDescriptor::default());
         let stencil_view = stencil.create_view(&wgpu::TextureViewDescriptor::default());
         let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -375,11 +407,18 @@ impl FieldGraphicsRenderer {
                     module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: LAYER_FORMAT,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: LAYER_FORMAT,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: AUX_FORMAT,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                    ],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -400,6 +439,8 @@ impl FieldGraphicsRenderer {
             raster,
             layer,
             layer_view,
+            aux,
+            aux_view,
             distance_view,
             stencil_view,
             frame_buf,
@@ -414,6 +455,18 @@ impl FieldGraphicsRenderer {
 
     pub fn raster(&self) -> ImageSize {
         self.raster
+    }
+
+    /// The premultiplied R'G'B'A layer texture as left by the last
+    /// [`FieldGraphicsRenderer::encode`] (for the compositor's passes).
+    pub fn layer_view(&self) -> &wgpu::TextureView {
+        &self.layer_view
+    }
+
+    /// The auxiliary texture of the last encode: `tau x alpha` in red,
+    /// `under x alpha` in green (see the module doc).
+    pub fn aux_view(&self) -> &wgpu::TextureView {
+        &self.aux_view
     }
 
     /// Drapes, clips and tessellates every item for `cam` on `surface`
@@ -456,24 +509,46 @@ impl FieldGraphicsRenderer {
         surface: &dyn Surface,
         items: &[DrawItem<'_>],
     ) -> Result<(Layer, Vec<ItemStats>), DrawError> {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("field graphics"),
+            });
+        let stats = self.encode(gpu, &mut enc, cam, surface, items)?;
+        let layer = self.read_layer(gpu, enc)?;
+        Ok((layer, stats))
+    }
+
+    /// Records the drawing of one frame into `enc` (clear, then every item
+    /// in order, each over the ones before) without submitting; the layer
+    /// and `tau x alpha` textures hold the result once `enc` has run. The
+    /// compositor appends its own passes to the same encoder.
+    pub fn encode(
+        &self,
+        gpu: &GpuContext,
+        enc: &mut wgpu::CommandEncoder,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+    ) -> Result<Vec<ItemStats>, DrawError> {
         let prepared = self.prepare(cam, surface, items)?;
         let device = &gpu.device;
         gpu.queue
             .write_buffer(&self.frame_buf, 0, &f32_bytes(&frame_uniform(cam)));
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("field graphics"),
-        });
-        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clear layer"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.layer_view,
+        let clear = |view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
-            })],
+            })
+        };
+        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear layer"),
+            color_attachments: &[clear(&self.layer_view), clear(&self.aux_view)],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -530,8 +605,11 @@ impl FieldGraphicsRenderer {
                 style.opacity * item.gain,
                 style.edge_px,
                 band,
-                0.0,
-                0.0,
+                style.texture_through,
+                match item.graphic.plane {
+                    Plane::UnderForeground => 1.0,
+                    Plane::OverAll => 0.0,
+                },
                 bounds[0] as f32,
                 bounds[1] as f32,
                 bounds[2] as f32,
@@ -616,17 +694,20 @@ impl FieldGraphicsRenderer {
                 }
             }
             {
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("cover"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.layer_view,
+                let attach = |view| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         },
-                    })],
+                    })
+                };
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("cover"),
+                    color_attachments: &[attach(&self.layer_view), attach(&self.aux_view)],
                     depth_stencil_attachment: Some(stencil_attachment(wgpu::LoadOp::Load)),
                     timestamp_writes: None,
                     occlusion_query_set: None,
@@ -642,58 +723,122 @@ impl FieldGraphicsRenderer {
             }
             stats.push(st);
         }
-        let layer = self.read_layer(gpu, enc)?;
-        Ok((layer, stats))
+        Ok(stats)
     }
 
-    fn read_layer(
+    /// Replaces the layer and auxiliary textures with `layer` (as half
+    /// floats, round to nearest even), as if an encode had drawn exactly
+    /// it. For tests and tools that run the compositor's passes on a
+    /// hand-made layer; the next [`FieldGraphicsRenderer::encode`] clears
+    /// it. The write is queued and runs before later submissions.
+    pub fn write_layer(&self, gpu: &GpuContext, layer: &Layer) -> Result<(), DrawError> {
+        let pixels = (self.raster.width * self.raster.height) as usize;
+        if layer.raster != self.raster || layer.rgba.len() != pixels || layer.aux.len() != pixels {
+            return Err(DrawError::RasterMismatch {
+                renderer: self.raster,
+                camera: layer.raster,
+            });
+        }
+        let mut rgba = Vec::with_capacity(pixels * 8);
+        for p in &layer.rgba {
+            for c in p {
+                rgba.extend_from_slice(&f32_to_f16(*c).to_le_bytes());
+            }
+        }
+        let mut aux = Vec::with_capacity(pixels * 8);
+        for p in &layer.aux {
+            for c in [p[0], p[1], 0.0, 0.0] {
+                aux.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+            }
+        }
+        let extent = wgpu::Extent3d {
+            width: self.raster.width,
+            height: self.raster.height,
+            depth_or_array_layers: 1,
+        };
+        for (texture, bytes) in [(&self.layer, &rgba), (&self.aux, &aux)] {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.raster.width * 8),
+                    rows_per_image: Some(self.raster.height),
+                },
+                extent,
+            );
+        }
+        Ok(())
+    }
+
+    /// Reads the layer and `tau x alpha` textures back after `enc` has
+    /// drawn them (submits `enc`).
+    pub fn read_layer(
         &self,
         gpu: &GpuContext,
         mut enc: wgpu::CommandEncoder,
     ) -> Result<Layer, GpuError> {
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let bpr = self.raster.width * 8;
-        let padded =
-            bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = bpr.div_ceil(align) * align;
         let size = u64::from(padded) * u64::from(self.raster.height);
         let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("layer readback"),
-            size,
+            size: 2 * size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.layer,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(self.raster.height),
+        let extent = wgpu::Extent3d {
+            width: self.raster.width,
+            height: self.raster.height,
+            depth_or_array_layers: 1,
+        };
+        for (texture, offset) in [(&self.layer, 0), (&self.aux, size)] {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            },
-            wgpu::Extent3d {
-                width: self.raster.width,
-                height: self.raster.height,
-                depth_or_array_layers: 1,
-            },
-        );
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(self.raster.height),
+                    },
+                },
+                extent,
+            );
+        }
         gpu.queue.submit([enc.finish()]);
         let bytes = gpu.map_staging(&staging)?;
-        let mut rgba = Vec::with_capacity((self.raster.width * self.raster.height) as usize);
-        for row in bytes.chunks_exact(padded as usize) {
+        let pixels = (self.raster.width * self.raster.height) as usize;
+        let mut rgba = Vec::with_capacity(pixels);
+        let mut aux = Vec::with_capacity(pixels);
+        let (layer_bytes, aux_bytes) = bytes.split_at(size as usize);
+        for row in layer_bytes.chunks_exact(padded as usize) {
             for px in row[..bpr as usize].as_chunks::<8>().0 {
                 let c = |k: usize| f16_to_f32(u16::from_le_bytes([px[2 * k], px[2 * k + 1]]));
                 rgba.push([c(0), c(1), c(2), c(3)]);
             }
         }
+        for row in aux_bytes.chunks_exact(padded as usize) {
+            for px in row[..bpr as usize].as_chunks::<8>().0 {
+                let c = |k: usize| f16_to_f32(u16::from_le_bytes([px[2 * k], px[2 * k + 1]]));
+                aux.push([c(0), c(1)]);
+            }
+        }
         Ok(Layer {
             raster: self.raster,
             rgba,
+            aux,
         })
     }
 }
