@@ -647,6 +647,10 @@ dependencies = [
 [[package]]
 name = "notele-ipc"
 version = "0.0.0"
+dependencies = [
+ "libc",
+ "notele-core",
+]
 
 [[package]]
 name = "notele-matte"

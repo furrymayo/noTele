@@ -283,7 +283,7 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 **M4-01 IPC crate**
 - Outcome: frame ring, layer ring, status blocks, message channels, protocol versioning (SPEC §13), with the scoped `unsafe` exception documented.
 - Accept: T-IPC.
-- Prove: `cargo test -p notele-ipc`; `cargo test -p notele-ipc --release -- --ignored stress`.
+- Prove: `cargo test -p notele-ipc`; `cargo test -p notele-ipc --release -- --ignored --test-threads=1 stress` (ci-local.sh emits the T-IPC report from it, D-033).
 - Crates / SPEC: ipc / §13, §16.
 - After: M1-01. Lane: eng. Caleb: —
 

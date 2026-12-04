@@ -21,7 +21,8 @@
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
 #      render-check (T-CONV GPU part, T-SYNLINE.analytic), the reduced
 #      SYN-P1 set (synth suite --set ci, synth verify, one clip regenerated)
-#      and T-SYNLINE on it (eval synline), the T-HYGIENE report
+#      and T-SYNLINE on it (eval synline), T-MATTE, the notele-ipc stress
+#      tests (T-IPC, M4-01), the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
@@ -234,6 +235,47 @@ else
 fi
 echo "SYN-P1 reduced set + T-SYNLINE + T-MATTE: $(( $(date +%s) - syn_t0 )) s"
 rm -rf "$syn_dir"
+# T-IPC (card M4-01, D-033): the notele-ipc stress tests, in release, one at
+# a time so the timing phases do not share the CPU with each other. Each test
+# writes its metrics (name=value lines); the report carries all of them, and
+# the thresholds below are the T-IPC checks. Timing values are whatever this
+# host gives; the thresholds only say that no producer waited a frame period.
+echo "--- T-IPC (notele-ipc stress, release)"
+ipc_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/ipc-metrics-$NOTELE_RUN"
+rm -rf "$ipc_dir"
+ipc_rc=0
+NOTELE_IPC_METRICS="$ipc_dir" cargo test -p notele-ipc --release --locked -- --ignored --test-threads=1 --nocapture stress || ipc_rc=$?
+ipc_args=()
+for f in frame_ring_torn frame_ring_stalled_reader layer_ring_torn msg_stalled_peer render_killed_mid_slot version_mismatch; do
+  if [ -f "$ipc_dir/$f.txt" ]; then
+    while IFS= read -r line; do ipc_args+=(--metric "$line"); done < "$ipc_dir/$f.txt"
+  else
+    ipc_rc=1
+    echo "T-IPC: no metrics from $f" >&2
+  fi
+done
+if [ "$ipc_rc" -eq 0 ]; then
+  tools report emit --test T-IPC --metric "stress_exit_status=0" --threshold "stress_exit_status==0" \
+    "${ipc_args[@]}" \
+    --threshold "frame_torn_accepted==0" --threshold "frame_torn_detected>0" \
+    --threshold "layer_torn_accepted==0" --threshold "layer_torn_detected>0" \
+    --threshold "stalled_reader_copy_discarded==1" \
+    --threshold "writer_publish_max_ns_stalled_reader<16683333" \
+    --threshold "msg_max_queued<=4" --threshold "msg_send_max_ns<16683333" \
+    --threshold "killed_slot_output_clean==1" --threshold "next_render_layer_used==1" \
+    --threshold "version_mismatch_refused==1" \
+    --unit "writer_publish_p50_ns_alone=ns" --unit "writer_publish_p99_ns_alone=ns" \
+    --unit "writer_publish_max_ns_alone=ns" --unit "writer_publish_p50_ns_stalled_reader=ns" \
+    --unit "writer_publish_p99_ns_stalled_reader=ns" --unit "writer_publish_max_ns_stalled_reader=ns" \
+    --unit "msg_send_p50_ns=ns" --unit "msg_send_p99_ns=ns" --unit "msg_send_max_ns=ns" \
+    --unit "writer_ms_for_frames_during_stall=ms" \
+    --note "timing values are from this host; the target machine's are not measured here (M4-02 onward)" || gates_rc=1
+else
+  tools report emit --test T-IPC --metric "stress_exit_status=1" --threshold "stress_exit_status==0" \
+    --note "the notele-ipc stress tests failed or wrote no metrics; see the log above" || true
+  gates_rc=1
+fi
+rm -rf "$ipc_dir"
 # T-FILEIO (card M2-06, D-026): the file backend's boundaries on fresh
 # files, including the D-012 end-of-stream case. Without GStreamer (a dev
 # box only; CI requires it) the report records that it did not run; its
