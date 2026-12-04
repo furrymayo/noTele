@@ -320,6 +320,110 @@ fn every_preset_reprojects_within_limit() {
     }
 }
 
+/// Card M2-08: the toy sport's arcs (full centre ring, end half circle) are
+/// measured by the same estimator as stripes, within 0.05 px of the clean
+/// render, from static shots held on each of them; the half ring's samples
+/// within `2 * width + 8 px` of its ends are left out, a full ring has no
+/// end.
+#[test]
+fn toy_arcs_reproject_within_limit_and_half_ring_ends_are_excluded() {
+    let sport = preset("toy");
+    let opts = Options {
+        motion: Motion::Static,
+        occluders: 0,
+        surface: SurfaceChoice::Flat,
+        blur: false,
+        shadows: false,
+        noise_sigma_y: 0.0,
+    };
+    let (mut spec, field) = prepare(&sport, 3, 6, &opts);
+    let ring_ids: Vec<&str> = field
+        .markings
+        .iter()
+        .filter(|m| matches!(m.geometry, notele_core::field::MarkingGeometry::Arc { .. }))
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(ring_ids.len(), 2, "{ring_ids:?}");
+    let w = Window::full(spec.raster);
+    for (aim, full_ring) in [((0.0, 0.0), true), ((-20.0, 0.0), false)] {
+        for k in &mut spec.path.keys {
+            k.aim = Xy::new(aim.0, aim.1);
+            k.ln_focal = 6000.0_f64.ln();
+        }
+        let scene = Scene::new(&spec, &field);
+        let (_, m, _) = super::measure_clean(&scene, 0, w, 0).unwrap();
+        println!(
+            "aim {aim:?}: arcs {} n={} max={:.5} rms={:.5} thin n={}; all n={} max={:.5}; excluded {:?}",
+            m.arcs,
+            m.arc_error_px.count,
+            m.arc_error_px.max,
+            m.arc_error_px.rms(),
+            m.arc_thin_error_px.count,
+            m.error_px.count,
+            m.error_px.max,
+            m.excluded
+        );
+        assert_eq!(m.arcs, 2);
+        assert!(m.arc_error_px.count >= 50, "{}", m.arc_error_px.count);
+        assert!(
+            m.arc_error_px.max <= measure::MAX_ERROR_PX,
+            "arc max {} px",
+            m.arc_error_px.max
+        );
+        assert!(m.passes(), "all max {} px", m.error_px.max);
+        // Arc samples are in the totals.
+        assert!(m.error_px.count >= m.arc_error_px.count + 50);
+
+        // Sections of the arc in view alone: the half ring loses samples
+        // near its two ends and keeps none within the exclusion radius; the
+        // full ring loses none.
+        let cam = spec.camera_at(frame_time_s(0)).unwrap();
+        let mut only = field.clone();
+        let keep = if full_ring { ring_ids[0] } else { ring_ids[1] };
+        only.markings.retain(|m| m.id == keep);
+        let band = only.markings[0].geometry.arc_band().unwrap().unwrap();
+        assert_eq!(band.is_full(), full_ring);
+        let one = Scene::new(&spec, &only);
+        let mut ex = measure::Exclusions::default();
+        let (mut stripes, mut arcs) = (0u64, 0u64);
+        let secs = measure::sections(&one, &cam, &w, &mut ex, &mut stripes, &mut arcs);
+        assert_eq!((stripes, arcs), (0, 1));
+        assert!(
+            secs.len() >= 50 && secs.iter().all(|s| s.curved),
+            "{}",
+            secs.len()
+        );
+        if full_ring {
+            assert_eq!(ex.near_end, 0, "{ex:?}");
+        } else {
+            assert!(ex.near_end >= 2, "{ex:?}");
+            let ends: Vec<ImagePoint> = [band.start_rad, band.end_rad()]
+                .iter()
+                .map(|&t| {
+                    cam.project(spec.surface.point(band.centre_point(t)))
+                        .unwrap()
+                })
+                .collect();
+            for s in &secs {
+                let p = match s.axis {
+                    measure::Axis::Row(j) => ImagePoint::new(s.truth, j as f64 + 0.5),
+                    measure::Axis::Col(i) => ImagePoint::new(i as f64 + 0.5, s.truth),
+                };
+                for e in &ends {
+                    // The truth is the edge midpoint, within a pixel of the
+                    // centre-line point the rule was applied to.
+                    assert!(
+                        e.distance(p) >= 4.0 * s.half_w + 8.0 - 1.0,
+                        "section at {p:?} is {} px from an end (half width {})",
+                        e.distance(p),
+                        s.half_w
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// D7 estimator against a deliberately wrong camera: a pose nudged by a
 /// fraction of a pixel must show up as error of about that size (the check
 /// is not vacuous).

@@ -451,8 +451,15 @@ fn eval_clip(
                 "eval synline: {id} frame {n}: re-rendered clean pass differs from the suite's ({want})"
             );
         }
-        let mut stripes = 0u64;
-        let secs = measure::sections(&scene, &cam, &window, &mut t.excluded, &mut stripes);
+        let (mut stripes, mut arcs) = (0u64, 0u64);
+        let secs = measure::sections(
+            &scene,
+            &cam,
+            &window,
+            &mut t.excluded,
+            &mut stripes,
+            &mut arcs,
+        );
         let layer: Layer = match r.draw(gpu, &cam, &spec.surface, &items) {
             Ok((layer, _)) => layer,
             Err(DrawError::NoViewRegion) => {
@@ -869,6 +876,7 @@ mod tests {
             truth,
             centre_line_truth: truth,
             half_w: 3.0,
+            curved: false,
         }
     }
 
