@@ -37,9 +37,10 @@ pub mod layer_ring;
 pub mod msg;
 pub mod names;
 pub mod status;
-// Scoped `unsafe` exception (docs/SPEC.md §16, D-033): POSIX shared memory and
-// the monotonic clock. The only module with this attribute; see
-// `crates/ipc/Cargo.toml` and the test `unsafe_is_confined_to_sys`.
+// Scoped `unsafe` exception (docs/SPEC.md §16, D-033): POSIX shared memory,
+// the monotonic clock and the real-time thread setup calls (D-034). The only
+// module with this attribute; see `crates/ipc/Cargo.toml` and the test
+// `unsafe_is_confined_to_sys`.
 #[allow(unsafe_code)]
 pub mod sys;
 pub mod wire;
@@ -52,7 +53,7 @@ pub use layer_ring::{LayerMask, LayerRingOwner, LayerRingSpec, LayerRingWriter, 
 pub use msg::{Conn, Listener, MsgKind};
 pub use names::ShmNames;
 pub use status::{Heartbeat, ProcessRole, StatusAttach, StatusReader, StatusWriter};
-pub use sys::now;
+pub use sys::{lock_memory, now, pin_thread, set_thread_fifo};
 
 /// The version of every shared-memory layout and message framing in this
 /// crate. Bumped by any change a process built from an older commit could

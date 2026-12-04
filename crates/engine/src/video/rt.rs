@@ -1,0 +1,216 @@
+//! Real-time thread setup and the RT flag (SPEC §3.4, D-034).
+//!
+//! The video core's capture, mix and output threads call [`apply_rt`] with
+//! the `[rt]` configuration when they start and [`mark_current_thread_rt`]
+//! right before their steady loop begins. From then on they allocate
+//! nothing, take no lock and do no I/O; the allocation-counting test
+//! (`tests/video_rt_alloc.rs`) reads [`is_rt_thread`] from inside the global
+//! allocator to prove it, and [`rt_threads_marked`] proves the flag was set.
+//!
+//! The scheduling calls themselves live in `notele_ipc::sys` (the one
+//! `unsafe` module, D-033 extended by D-034); this module only applies them
+//! and records what happened.
+
+use std::cell::Cell;
+use std::fmt;
+use std::io;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::config::{RtConfig, RtPolicy};
+
+thread_local! {
+    static RT: Cell<bool> = const { Cell::new(false) };
+}
+
+static MARKED: AtomicU64 = AtomicU64::new(0);
+static MEMORY_LOCK: OnceLock<RtOutcome> = OnceLock::new();
+
+/// Marks the calling thread as real-time: its steady loop begins now.
+pub fn mark_current_thread_rt() {
+    RT.with(|f| f.set(true));
+    MARKED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `true` on a thread that called [`mark_current_thread_rt`]. Safe to call
+/// from a global allocator: a thread-local read and nothing else.
+pub fn is_rt_thread() -> bool {
+    RT.try_with(|f| f.get()).unwrap_or(false)
+}
+
+/// How many threads have been marked real-time in this process.
+pub fn rt_threads_marked() -> u64 {
+    MARKED.load(Ordering::Relaxed)
+}
+
+/// What one real-time setting came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RtOutcome {
+    /// The configuration did not ask for it.
+    NotRequested,
+    /// Applied.
+    Ok,
+    /// This host cannot do it (not Linux).
+    Unsupported,
+    /// The host refused: the errno text.
+    Denied(String),
+}
+
+impl RtOutcome {
+    fn from_result(r: Result<(), io::Error>) -> RtOutcome {
+        match r {
+            Ok(()) => RtOutcome::Ok,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => RtOutcome::Unsupported,
+            Err(e) => RtOutcome::Denied(e.to_string()),
+        }
+    }
+
+    /// `true` unless the setting was requested and refused or unsupported.
+    pub fn is_satisfied(&self) -> bool {
+        matches!(self, RtOutcome::NotRequested | RtOutcome::Ok)
+    }
+}
+
+impl fmt::Display for RtOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RtOutcome::NotRequested => f.write_str("not requested"),
+            RtOutcome::Ok => f.write_str("ok"),
+            RtOutcome::Unsupported => f.write_str("unsupported"),
+            RtOutcome::Denied(e) => write!(f, "denied: {e}"),
+        }
+    }
+}
+
+/// The outcome of [`apply_rt`] on one thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtSetup {
+    pub fifo: RtOutcome,
+    pub pin: RtOutcome,
+    pub lock_memory: RtOutcome,
+}
+
+impl RtSetup {
+    /// `true` when every requested setting was applied.
+    pub fn all_satisfied(&self) -> bool {
+        self.fifo.is_satisfied() && self.pin.is_satisfied() && self.lock_memory.is_satisfied()
+    }
+}
+
+impl fmt::Display for RtSetup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "fifo {}; pin {}; lock_memory {}",
+            self.fifo, self.pin, self.lock_memory
+        )
+    }
+}
+
+/// Applies the `[rt]` settings to the calling thread: `SCHED_FIFO` at the
+/// configured priority, CPU pinning, and `mlockall` at most once per process
+/// (every later caller sees the first outcome). Nothing here panics; the
+/// caller decides whether a refusal is fatal (`rt.require`).
+pub fn apply_rt(cfg: &RtConfig) -> RtSetup {
+    let fifo = match cfg.policy {
+        RtPolicy::None => RtOutcome::NotRequested,
+        RtPolicy::Fifo => RtOutcome::from_result(notele_ipc::set_thread_fifo(cfg.priority)),
+    };
+    let pin = if cfg.cpus.is_empty() {
+        RtOutcome::NotRequested
+    } else {
+        RtOutcome::from_result(notele_ipc::pin_thread(&cfg.cpus))
+    };
+    let lock_memory = if cfg.lock_memory {
+        MEMORY_LOCK
+            .get_or_init(|| RtOutcome::from_result(notele_ipc::lock_memory()))
+            .clone()
+    } else {
+        RtOutcome::NotRequested
+    };
+    RtSetup {
+        fifo,
+        pin,
+        lock_memory,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_is_per_thread_and_counted() {
+        let before = rt_threads_marked();
+        assert!(!is_rt_thread());
+        let seen = std::thread::spawn(|| {
+            let a = is_rt_thread();
+            mark_current_thread_rt();
+            (a, is_rt_thread())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seen, (false, true));
+        assert!(!is_rt_thread(), "the flag does not leak across threads");
+        assert!(rt_threads_marked() > before);
+    }
+
+    #[test]
+    fn nothing_requested_is_satisfied() {
+        let cfg = RtConfig {
+            policy: RtPolicy::None,
+            priority: 70,
+            cpus: Vec::new(),
+            lock_memory: false,
+            require: true,
+        };
+        let s = apply_rt(&cfg);
+        assert_eq!(
+            s,
+            RtSetup {
+                fifo: RtOutcome::NotRequested,
+                pin: RtOutcome::NotRequested,
+                lock_memory: RtOutcome::NotRequested,
+            }
+        );
+        assert!(s.all_satisfied());
+        assert_eq!(
+            s.to_string(),
+            "fifo not requested; pin not requested; lock_memory not requested"
+        );
+    }
+
+    #[test]
+    fn refusals_are_recorded_not_panicked() {
+        // FIFO and pinning are refused (unsupported here, or EPERM on a
+        // Linux box without the capability) or granted; either way the
+        // outcome is a value. Memory locking is never requested by a test.
+        let cfg = RtConfig {
+            policy: RtPolicy::Fifo,
+            priority: 1,
+            cpus: vec![0],
+            lock_memory: false,
+            require: false,
+        };
+        let s = std::thread::spawn(move || apply_rt(&cfg)).join().unwrap();
+        for o in [&s.fifo, &s.pin] {
+            assert!(
+                matches!(
+                    o,
+                    RtOutcome::Ok | RtOutcome::Unsupported | RtOutcome::Denied(_)
+                ),
+                "{o}"
+            );
+        }
+        if cfg!(not(target_os = "linux")) {
+            assert_eq!(s.fifo, RtOutcome::Unsupported);
+            assert_eq!(s.pin, RtOutcome::Unsupported);
+            assert!(!s.all_satisfied());
+        }
+        assert_eq!(s.lock_memory, RtOutcome::NotRequested);
+        assert_eq!(
+            RtOutcome::from_result(Err(io::Error::from_raw_os_error(1))).to_string(),
+            format!("denied: {}", io::Error::from_raw_os_error(1))
+        );
+    }
+}
