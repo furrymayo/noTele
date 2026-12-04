@@ -69,6 +69,16 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools -- render-check",
     },
+    // T-CONV arcs row (card M2-08, docs/ACCEPTANCE.md §10.3): a ring and a
+    // partial arc per pose, GPU against f64 and chord error against the
+    // outer edge, inner edge and centre line. scripts/ci-local.sh runs
+    // `render-check --arcs`.
+    Registered {
+        id: "T-CONV.gpu-arcs",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools -- render-check --arcs",
+    },
     // Supplementary to T-SYNLINE (D-024): drawn stripes against their
     // analytic f64 edges, independent of the generator. It was the
     // stand-in until card M1-05 registered T-SYNLINE itself.

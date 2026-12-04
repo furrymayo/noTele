@@ -12,8 +12,15 @@
 //! measurement render, D4.3); only shading inputs differ.
 
 use super::shot::{DressingSpec, LogoShape};
-use notele_core::field::{FieldExtent, FieldModel, MarkingClass, MarkingGeometry};
+use notele_core::field::{
+    ArcBand, ArcSide, FieldExtent, FieldModel, MarkingClass, MarkingGeometry,
+};
 use notele_core::geometry::SurfacePoint;
+
+/// Largest sagitta of an arc paint piece's outer edge, metres (card M2-08):
+/// an arc band is painted as annular-sector quads whose outer chord departs
+/// from the true circle by at most this much (1e-3 px at 1 cm per pixel).
+pub const ARC_PAINT_SAGITTA_M: f64 = 1e-5;
 
 /// A position in the surface `(x, y)` plane, metres.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -539,6 +546,46 @@ fn rect_polygon(b: &Bbox) -> Vec<Xy> {
     ]
 }
 
+/// The number of annular-sector pieces an arc band is painted as: the
+/// smallest count whose outer-edge sagitta is at most
+/// [`ARC_PAINT_SAGITTA_M`].
+pub fn arc_piece_count(band: &ArcBand) -> usize {
+    let r = band.outer_radius_m();
+    // Sagitta of a chord over angle t: r (1 - cos(t / 2)); solve for t.
+    let max_step = 2.0 * (1.0 - ARC_PAINT_SAGITTA_M / r).clamp(-1.0, 1.0).acos();
+    if max_step.is_nan() || max_step <= 0.0 {
+        return 1;
+    }
+    let n = (band.sweep_rad / max_step).ceil();
+    if n.is_finite() && n >= 1.0 {
+        n as usize
+    } else {
+        1
+    }
+}
+
+/// The paint pieces of an arc band: one convex quad per angular step,
+/// vertices outer `θk`, outer `θk+1`, inner `θk+1`, inner `θk`
+/// (counter-clockwise), every vertex exactly on its circle. A full ring's
+/// last piece closes on the first piece's vertices, so the ring is exactly
+/// closed.
+pub fn arc_pieces(band: &ArcBand) -> Vec<Vec<Xy>> {
+    let n = arc_piece_count(band);
+    let at = |k: usize, side: ArcSide| {
+        let theta = band.start_rad + band.sweep_rad * k as f64 / n as f64;
+        Xy::from_surface(band.edge_point(theta, side))
+    };
+    let mut outer: Vec<Xy> = (0..=n).map(|k| at(k, ArcSide::Outer)).collect();
+    let mut inner: Vec<Xy> = (0..=n).map(|k| at(k, ArcSide::Inner)).collect();
+    if band.is_full() {
+        outer[n] = outer[0];
+        inner[n] = inner[0];
+    }
+    (0..n)
+        .map(|k| vec![outer[k], outer[k + 1], inner[k + 1], inner[k]])
+        .collect()
+}
+
 /// A regular polygon approximating a disc (48 sides).
 pub fn disc_polygon(centre: Xy, radius_m: f64) -> Vec<Xy> {
     const SIDES: usize = 48;
@@ -595,6 +642,16 @@ pub fn build_paints(field: &FieldModel, dressing: &DressingSpec) -> Vec<Paint> {
             MarkingGeometry::Stripe { a, b, width_m } => {
                 vec![PaintPart::new(stripe_polygon(*a, *b, *width_m), 1.0)]
             }
+            // An arc band is a fan of annular-sector quads (card M2-08); the
+            // same clipping and area accounting as a stripe serves it. A
+            // band the sport loader would have refused paints nothing.
+            MarkingGeometry::Arc { .. } => match m.geometry.arc_band() {
+                Some(Ok(band)) => arc_pieces(&band)
+                    .into_iter()
+                    .map(|v| PaintPart::new(v, 1.0))
+                    .collect(),
+                _ => Vec::new(),
+            },
             MarkingGeometry::Polygon { vertices } => {
                 let v: Vec<Xy> = vertices.iter().map(|p| Xy::from_surface(*p)).collect();
                 match (m.class, axis_rect(&v)) {
@@ -865,6 +922,112 @@ mod tests {
             "{a}"
         );
         assert!(signed_area(&d) > 0.0);
+    }
+
+    /// The area of an arc paint against the analytic annular sector. A fan
+    /// of `n` quads over a sweep `s` has area `(n/2) sin(s/n) (ro² − ri²)`,
+    /// so its relative deficit is `1 − sin(t)/t ≈ t²/6 = 4 S / (3 ro)` for
+    /// the sagitta `S` of [`ARC_PAINT_SAGITTA_M`]: 4.4e-6 on the toy ring
+    /// (ro 3.025 m), under 1e-6 from ro 13.4 m. Every vertex lies on its
+    /// circle and every piece is a counter-clockwise convex quad.
+    fn check_arc_paint(band: &ArcBand, tol_rel: f64) {
+        let pieces = arc_pieces(band);
+        assert_eq!(pieces.len(), arc_piece_count(band));
+        let (ro, ri) = (band.outer_radius_m(), band.inner_radius_m());
+        let want = 0.5 * band.sweep_rad * (ro * ro - ri * ri);
+        let mut area = 0.0;
+        for p in &pieces {
+            let a = signed_area(p);
+            assert!(a > 0.0, "piece is not counter-clockwise: {p:?}");
+            assert!(Quad::new([p[0], p[1], p[2], p[3]]).is_some(), "{p:?}");
+            area += a;
+            for (k, v) in p.iter().enumerate() {
+                let r = (v.x - band.centre.x).hypot(v.y - band.centre.y);
+                let on = if k < 2 { ro } else { ri };
+                assert!(
+                    (r - on).abs() <= 1e-12 * on,
+                    "vertex {k} off its circle by {}",
+                    r - on
+                );
+            }
+        }
+        let rel = (area - want) / want;
+        let bound = 4.0 * ARC_PAINT_SAGITTA_M / (3.0 * ro);
+        assert!(
+            rel <= 0.0 && -rel <= bound * 1.01 + 1e-12,
+            "area {area} vs {want}: relative {rel:e}, bound {bound:e}"
+        );
+        assert!(-rel <= tol_rel, "relative {rel:e} exceeds {tol_rel:e}");
+        // The outer chord's sagitta is within the constant.
+        let (a, b) = (pieces[0][0], pieces[0][1]);
+        let mid = Xy::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        let sag = ro - (mid.x - band.centre.x).hypot(mid.y - band.centre.y);
+        assert!(sag <= ARC_PAINT_SAGITTA_M * (1.0 + 1e-9), "{sag}");
+        // Adjacent pieces share their radial edge exactly.
+        for w in pieces.windows(2) {
+            assert_eq!(w[0][1], w[1][0]);
+            assert_eq!(w[0][2], w[1][3]);
+        }
+    }
+
+    #[test]
+    fn arc_paint_area_of_the_toy_rings() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        // The toy sport's full centre ring and end half circle.
+        let ring = ArcBand::new(SurfacePoint::new(0.0, 0.0), 3.0, 0.0, TAU, 0.05).unwrap();
+        check_arc_paint(&ring, 1e-5);
+        let pieces = arc_pieces(&ring);
+        // Exactly closed: the last piece ends on the first piece's vertices.
+        let (first, last) = (&pieces[0], &pieces[pieces.len() - 1]);
+        assert_eq!(last[1], first[0]);
+        assert_eq!(last[2], first[3]);
+        let half = ArcBand::new(SurfacePoint::new(-20.0, 0.0), 2.5, -FRAC_PI_2, PI, 0.05).unwrap();
+        check_arc_paint(&half, 1e-5);
+        let pieces = arc_pieces(&half);
+        let end = &pieces[pieces.len() - 1];
+        assert!((end[1].x - (-20.0)).abs() < 1e-12 && (end[1].y - 2.525).abs() < 1e-12);
+        // A large ring meets the 1e-6 relative figure outright.
+        let big = ArcBand::new(SurfacePoint::new(1.0, -2.0), 20.0, 0.3, TAU, 0.1).unwrap();
+        check_arc_paint(&big, 1e-6);
+        // A quarter arc of a sport-sized circle.
+        let quarter = ArcBand::new(SurfacePoint::new(5.0, 5.0), 1.8, 1.0, FRAC_PI_2, 0.05).unwrap();
+        check_arc_paint(&quarter, 1e-5);
+    }
+
+    #[test]
+    fn arc_paint_coverage_is_one_inside_and_zero_in_the_hole() {
+        use std::f64::consts::TAU;
+        let band = ArcBand::new(SurfacePoint::new(0.0, 0.0), 3.0, 0.0, TAU, 0.2).unwrap();
+        let paint = Paint::new(
+            "ring".into(),
+            PaintSource::Marking(0),
+            PaintLayer::White,
+            [1.0; 3],
+            arc_pieces(&band)
+                .into_iter()
+                .map(|v| PaintPart::new(v, 1.0))
+                .collect(),
+        );
+        let mut cl = Clipper::default();
+        // A 2 cm pixel well inside the band at angle 1 rad.
+        let (c, s) = (1.0_f64.cos(), 1.0_f64.sin());
+        let q = |cx: f64, cy: f64| {
+            quad([
+                (cx - 0.01, cy - 0.01),
+                (cx + 0.01, cy - 0.01),
+                (cx + 0.01, cy + 0.01),
+                (cx - 0.01, cy + 0.01),
+            ])
+        };
+        let inside = paint.coverage(&mut cl, &q(3.0 * c, 3.0 * s));
+        assert!((inside - 1.0).abs() < 1e-9, "{inside}");
+        assert_eq!(paint.coverage(&mut cl, &q(2.0 * c, 2.0 * s)), 0.0);
+        assert_eq!(paint.coverage(&mut cl, &q(0.0, 0.0)), 0.0);
+        // Straddling the outer edge: about half.
+        let half = paint.coverage(&mut cl, &q(3.1 * c, 3.1 * s));
+        assert!((half - 0.5).abs() < 0.02, "{half}");
+        assert_eq!(paint.contains(Xy::new(3.0 * c, 3.0 * s)), 1.0);
+        assert_eq!(paint.contains(Xy::new(2.0, 0.0)), 0.0);
     }
 
     #[test]

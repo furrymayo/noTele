@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 
 use super::def::{
-    ActionDef, AnchorComp, Comp, ConstDef, DerivedDef, FamilyDef, FamilyShape, GraphicTemplate,
-    PointComp, StateDecl, StripeTemplate, TemplateShape, VarDecl,
+    ActionDef, AnchorComp, ArcComp, Comp, ConstDef, DerivedDef, FamilyDef, FamilyShape,
+    GraphicTemplate, PointComp, StateDecl, StripeTemplate, TemplateShape, VarDecl,
 };
 use super::error::{LoadErrors, Sink, Span};
 use super::expr::check::{self, CheckFail, EnumDecl, NameKind, Names, Scope};
@@ -678,6 +678,24 @@ impl Loader<'_, '_> {
         self.expr(item, &path, scope, Want::Exactly(Ty::Length))
     }
 
+    /// The keys of `shape = "arc"`: `centre`, `radius`, `start`, `sweep`,
+    /// `width`. Every key is read (so a stripe key on an arc is unknown),
+    /// every error reported, and `None` returned when any is missing or bad.
+    fn arc(&mut self, t: &mut TableReader<'_>, scope: &Scope<'_>) -> Option<ArcComp> {
+        let centre = self.point(t, "centre", scope);
+        let radius = self.length_opt(t, "radius", scope);
+        let start = self.unit_number(t, "start", scope);
+        let sweep = self.unit_number(t, "sweep", scope);
+        let width = self.length_opt(t, "width", scope);
+        Some(ArcComp {
+            centre: centre?,
+            radius: radius?,
+            start: start?,
+            sweep: sweep?,
+            width: width?,
+        })
+    }
+
     fn families(&mut self, item: Option<&Item>) -> Vec<FamilyDef> {
         let mut out: Vec<FamilyDef> = Vec::new();
         let Some(item) = item else { return out };
@@ -746,7 +764,7 @@ impl Loader<'_, '_> {
                 as_choice(
                     v,
                     &t.key_path("shape"),
-                    &["stripe", "rect", "polygon"],
+                    &["stripe", "rect", "polygon", "arc"],
                     self.sink,
                 )
             });
@@ -779,6 +797,7 @@ impl Loader<'_, '_> {
                         _ => None,
                     }
                 }
+                Some("arc") => self.arc(&mut t, &scope).map(FamilyShape::Arc),
                 Some(_) => {
                     let key = t.key_path("vertices");
                     let span = t.get("vertices").map_or(it.span, |v| v.span);
@@ -1168,9 +1187,14 @@ impl Loader<'_, '_> {
                     })
                 }
             };
-            let shape_kind = t
-                .require("shape", self.sink)
-                .and_then(|v| as_choice(v, &t.key_path("shape"), &["stripe", "area"], self.sink));
+            let shape_kind = t.require("shape", self.sink).and_then(|v| {
+                as_choice(
+                    v,
+                    &t.key_path("shape"),
+                    &["stripe", "area", "arc"],
+                    self.sink,
+                )
+            });
             let shape = match shape_kind {
                 Some("stripe") => {
                     let a = self.point(&mut t, "a", &scope);
@@ -1187,6 +1211,9 @@ impl Loader<'_, '_> {
                         _ => None,
                     }
                 }
+                Some("arc") => self
+                    .arc(&mut t, &scope)
+                    .map(|arc| TemplateShape::Arc(Box::new(arc))),
                 Some(_) => self
                     .vertices(&mut t, &scope)
                     .map(|vertices| TemplateShape::Area { vertices }),
@@ -1464,7 +1491,8 @@ pub(crate) fn report_eval_error(
     let (off, msg) = match e {
         super::EvalError::NonFinite { col, .. } => (
             comp.file_offset_of_col(*col),
-            "result is not finite (division by zero or overflow)".to_owned(),
+            "result is not finite (division by zero, overflow or a function outside its domain)"
+                .to_owned(),
         ),
         other => (comp.span.start, other.to_string()),
     };
@@ -1734,6 +1762,7 @@ fn collect_derived_refs(node: &Node, out: &mut Vec<usize>) {
             collect_derived_refs(b, out);
             collect_derived_refs(c, out);
         }
+        Node::Math { args, .. } => args.iter().for_each(|a| collect_derived_refs(a, out)),
     }
 }
 

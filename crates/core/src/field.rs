@@ -3,6 +3,10 @@
 //! nothing here names a sport, a marking type or a rule; the sport definition
 //! file supplies labels and ordinals.
 
+pub mod arc;
+
+pub use arc::{ArcBand, ArcError, ArcSide};
+
 use crate::geometry::{FieldPoint, FieldRay, SurfacePoint};
 use std::fmt;
 
@@ -502,6 +506,32 @@ pub enum MarkingGeometry {
     },
     /// A closed polygon, vertices counter-clockwise seen from above (`+z`).
     Polygon { vertices: Vec<SurfacePoint> },
+    /// A circular band (SPEC §9.1); stored normalised (0 < sweep <= TAU).
+    Arc {
+        centre: SurfacePoint,
+        radius_m: f64,
+        start_rad: f64,
+        sweep_rad: f64,
+        width_m: f64,
+    },
+}
+
+impl MarkingGeometry {
+    /// The arc as an [`ArcBand`], `None` for other shapes.
+    pub fn arc_band(&self) -> Option<Result<ArcBand, ArcError>> {
+        match self {
+            MarkingGeometry::Arc {
+                centre,
+                radius_m,
+                start_rad,
+                sweep_rad,
+                width_m,
+            } => Some(ArcBand::new(
+                *centre, *radius_m, *start_rad, *sweep_rad, *width_m,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// One painted marking of a venue's field model (SPEC §9.2).

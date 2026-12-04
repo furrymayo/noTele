@@ -75,6 +75,8 @@ impl FieldIndex {
                 MarkingGeometry::Polygon { vertices } => {
                     (None, vertices.iter().map(|p| (p.x, p.y)).collect())
                 }
+                // arcs are not intersection points
+                MarkingGeometry::Arc { .. } => (None, Vec::new()),
             };
             by_id.insert(m.id.clone(), markings.len());
             markings.push(MarkingInfo {

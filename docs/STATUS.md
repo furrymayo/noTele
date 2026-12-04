@@ -814,6 +814,58 @@ Output files: `ffprobe` reports v210, 1920 x 1080, yuv422p10le, 60000/1001, bt70
 
 Not proven here: anything on the Linux target or on lavapipe (the PR's CI run gives the `ci` class); the §5.3 readback budget under the real-time layer ring (M4-04, M4-06); the court contact sheet and Caleb's sign-off (M2-07, M2-15); image fills (M2-12). The "mix max diff 1 code" between GPU and CPU is the `f32` vs `f64` quantisation of alpha and fill before the integer mix (D-034 b), not a mixer difference: the two mixers agree bit for bit on any one layer.
 
+## Arcs on the GPU path (card M2-08, step B; render and render-check)
+
+`notele-render` draws `Shape::Arc` (SPEC §9.1, D-031 a): `drape::shape_outline` lays an arc band out as an annular sector (outer edge counter-clockwise, straight end cap, inner edge clockwise, closing cap) or, for a full ring, as a keyhole whose two coincident `Seam` edges cancel in the even-odd fill. Every edge carries its true curve (`EdgeCurve::Line` or `::Arc`); arc edges are pre-subdivided in angle (sagitta <= 1 mm, pieces <= 1 m and <= π/16) with every vertex exactly on its circle, the clip keeps a cut vertex on its circle, and refinement samples and splits arc edges in angle to the same 0.01 px tolerance as straight edges. `DrapeStats::chord_max_px` is the tessellation's own worst accepted chord per outline (SPEC §4.8). The centre line is not a drawn edge: `drape::tessellate_curve` tessellates it on its own for the check. No WGSL change.
+
+`notele-tools render-check --arcs` adds report `T-CONV.gpu-arcs` (ACCEPTANCE §10.3 T-CONV arcs row; run by `scripts/ci-local.sh`, see the step C section): one full ring and one partial arc per pose (random start and sweep sign, radius 1 to 12 m, width 0.05 to 0.6 m) centred under the picture centre, GPU against `f64` at the tessellated vertices and chord error per curve. The arc parameters come from their own random stream, so `T-CONV.gpu` and `T-SYNLINE.analytic` are byte-identical with and without `--arcs` (checked at 300 poses against the run before this change).
+
+Measured (developer evidence, Mac worker host, Metal, 2026-12-03; `render-check --arcs --poses 300`, seed 1, 547 arcs, 33 out of view):
+
+| Metric | Limit | Value |
+|---|---|---|
+| GPU vs `f64` at arc vertices | 0.05 px | max 3.1e-3 px, RMS 2.9e-4 px, n 263 830 |
+| chord, outer edge | 0.02 px | max 1.00e-2 px, RMS 4.1e-3 px, n 923 524 |
+| chord, inner edge | 0.02 px | max 1.00e-2 px, RMS 4.1e-3 px, n 904 855 |
+| chord, centre line | 0.02 px | max 1.00e-2 px, RMS 4.1e-3 px, n 914 746 |
+| chord, end caps (reported) | — | max 6.5e-3 px, n 3 311 |
+| worst per-outline accepted chord (self-reported) | — | 1.00e-2 px |
+| depth-capped pieces, unprojectable or non-finite results | 0 | 0 |
+
+GPU tests (`cargo test -p notele-render -- --ignored`): a drawn full ring and half ring against the analytic band, coverage-weighted radial edge positions within 0.1 px of the `f64` projected edges (measured 0.026 px), a ring crossing a half-opaque stripe (union alpha), an oblique crowned ring whose pixel membership agrees with `ArcBand` away from the ramps.
+
+Not in step B: the generator's arcs, `eval synline` on the toy arc and the arc contact sheet (step C, below).
+
+## Arcs in the generator and `eval synline` (card M2-08, step C; notele-tools synth and eval)
+
+The generator paints `MarkingGeometry::Arc` as a fan of annular-sector quads (outer `θk`, outer `θk+1`, inner `θk+1`, inner `θk`, counter-clockwise) whose outer-edge sagitta is at most `ARC_PAINT_SAGITTA_M` = 1e-5 m, through the same clipping and area accounting as stripes (D-022 b); a full ring closes exactly on its first piece. `clip.json` records an arc as `{ "shape": "arc", "centre": {x_m, y_m}, "radius_m", "start_rad", "sweep_rad", "width_m" }` (the stripe and polygon entries' style, not the `kind` / `[x, y]` form of the design note), and the contact sheet draws arc centre lines in the stripe colour.
+
+The generator's self-check (D-022 d) measures arcs by the stripe estimator: cross-sections about every 8 px along the projected centre-line arc, the axis by the local projected tangent, the truth the midpoint of the outer- and inner-edge circles' crossings of that row or column solved in angle (safeguarded Newton with a sign-change bracket and bisection fallback), the error through the local normal; a section within 2 × width + 8 px of an end of a partial arc is `near_end`. Arc results are in the totals and tallied again on their own (`arc_error`, `arc_thin_centroid_informational`, `arcs_visited` in `summary.json`).
+
+`eval synline` draws every arc marking as a white `Shape::Arc` (opacity 1, edge ramp 1 px), samples it with the same arc sections, and reports arc max, RMS, wide and thin counts apart from stripes as well as in the judged total; a sport with arcs must judge at least one arc sample (`arc_samples >= 1`). It also takes a single `synth` clip directory (`clip.json` and `truth.jsonl`, no `MANIFEST.json`): the scene is rebuilt from `clip.json`'s preset, seed, frame count and options exactly as `synth` built it (a seed-drawn crown height is recorded and reproduces the draw), the recorded shot must equal the rebuilt one, every frame's clean-pass hash is checked against `truth.jsonl`, and the result is reported under the clip's directory name with `eval-synline.json` beside it. Arc fields appear only where the sport has arcs: on the reduced `SYN-P1` CI set, stdout, stderr, `eval-synline.json`, the report's metrics and the contact sheet are identical to the run before this change (timing fields aside).
+
+Measured (developer evidence, Mac worker host, Metal, 2026-12-03; `synth --preset toy --seed 3 --frames 60`, then `eval synline` on it, at the final head with the toy ring at 3.6 m):
+
+| Check | Limit | Value |
+|---|---|---|
+| paint area of the toy ring and half ring against the analytic annular sector (unit test) | relative deficit <= 4 S / (3 r_out) | 4.4e-6 and 5.3e-6 (bound met; a 20 m ring is within 1e-6) |
+| generator self-check, all markings | 0.05 px | max 0.00222 px, RMS 0.00046 px, n 48 842; PASS |
+| generator self-check, arcs only | 0.05 px | max 0.00222 px, RMS 0.00086 px, n 9 389 (thin 1 221 by centroid, informational) |
+| T-FILEIO on the clip | pass | PASS, 60 of 60 hashes matched |
+| `eval synline`, all markings, GPU vs generator | 0.1 px | max 0.0618 px, RMS 0.0122 px, n 61 893 (wide 46 964, thin 14 929) |
+| `eval synline`, arcs, GPU vs generator | 0.1 px; >= 1 sample | max 0.0617 px, RMS 0.0142 px, n 10 610 (wide 9 387, thin 1 223 max 0.0408) |
+| `eval synline`, integrity (shot, cameras, clean-pass hashes, truth lines) | 0 | 0, 0, 0, 0 |
+
+Contact sheet: `docs/img/m2-08-arc-contact-sheet.png` (six frames of the seed-3 toy clip, GPU-drawn stripes and arcs in red at 70 % over the generator's full picture, 1440 px wide, 256-colour PNG; from `eval synline <clip> --contact-sheet <file.ppm>`).
+
+Toy ring moved (lead's decision, data only): the toy centre ring was first invented at radius 3 m, which lies wholly inside the generator's centre logo (dressing D6, radius 2.5 to 3.2 m at the origin on every shot). T-SYNLINE leaves out every window touched by any other paint of the generator, marking or dressing (D-024 c), so that clip had **0 arc samples** in `eval synline` (every arc window `other_paint`) while the GPU drew the ring correctly (the generator's own check, which excludes other markings only, measured it at 0.00225 px). The alternatives changed recorded decisions or CI numbers: relaxing `eval synline` to "other marking paint" moves D-024 (c) and the `SYN-P1` sample counts (16 399 to 17 244, maxima unchanged); moving the generator's logos changes every `SYN-P1` render and checksum. `data/sports/toy.toml` `ring_radius` is now 3.6 m (clear of the logo and of the lane lines at 4 m, note in the file); the toy sport is not in `SYN-P1`, so no CI number moved. In the seed-3 clip only the centre ring is in view; the end half circle at x = -20 m has no coverage in any of the 60 frames, so its GPU-against-generator evidence is the held-shot unit tests below and `T-CONV.gpu-arcs`.
+
+Unit tests: arc paint pieces (area, vertices on their circles, exact closure, convex counter-clockwise quads, shared radial edges, coverage 1 inside and 0 in the hole), truth geometry round-trip, `solve_angle`, the toy rings measured from held shots (191 and 76 arc samples at max 0.0020 and 0.0024 px, half-ring ends excluded, full ring without `near_end`), `clip.json` rebuilding the recorded shot for every option and detecting an edited suite clip, clip-directory detection, arc sections in the eval tallies.
+
+`scripts/ci-local.sh` now runs `render-check --arcs`, so `T-CONV.gpu-arcs` is CI evidence from this card's merge on (about 20 s more in the debug build on the Mac host). Measured at 2 000 poses (developer evidence, Mac, Metal, 2026-12-03, debug build): 3 608 arcs, agreement max 3.9e-3 px (RMS 3.1e-4, n 1 778 609), chord max outer 1.00e-2 / inner 1.00e-2 / centre 1.00e-2 px, caps 1.00e-2 px, 0 depth-capped, unprojectable or non-finite; `T-CONV.gpu` and `T-SYNLINE.analytic` unchanged by the flag.
+
+Not in M2-08 (other cards): the court file and presets (M2-10), the court generator (M2-11), the compositor (M2-05).
+
 ## Video core (card M4-02, D-035)
 
 `notele-engine` now holds the video core: `notele-video --config <toml>` captures the test signal (or a file, `--features file`), publishes every frame to the frame ring, mixes the layer ring's tiles into the delayed frame at the layer deadline (20 ms after capture) and hands a frame to the output on every tick of a host clock at the fixed latency (`D = L - lead` ticks after capture, D-035 b). A missing or late layer gives a clean frame, a non-valid input gives black, a late mix gives the clean frame from the delay line on its tick (D-035 c); nothing waits. Real-time threads (`notele-cap`, `notele-mix`, `notele-out`) allocate nothing, take no lock and do no I/O once their loop runs: `tests/video_rt_alloc.rs` counts allocations with a test-only global allocator and finds zero. A local control socket (SPEC §13.4) answers status, mix enable and mix disable; a client that stops reading is closed and counted, never waited for. The check sink recomputes every presented frame (picture, audio, ancillary data, frame identity, T-PASS) from the frame number alone.

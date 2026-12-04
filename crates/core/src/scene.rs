@@ -4,6 +4,7 @@
 //! graphic whose parameters come from the sport definition and the game
 //! state (SPEC §9.3); nothing here knows a sport.
 
+use crate::field::{ArcBand, ArcError};
 use crate::geometry::{FieldVector, SurfacePoint};
 
 /// Identifies a graphic within a show. Stable across scene revisions.
@@ -59,8 +60,8 @@ pub struct Rgb709 {
 }
 
 /// The geometry of a graphic in its anchor's local coordinates (SPEC §9.1).
-/// Phase 1 needs only the first two; more shapes arrive with Phase 2 as new
-/// variants, not new code paths.
+/// Stripes, areas and arcs exist; further shapes arrive as new variants, not
+/// new code paths.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// A stripe of constant width on the surface from `a` to `b`.
@@ -71,6 +72,32 @@ pub enum Shape {
     },
     /// A filled polygon on the surface, counter-clockwise from above.
     Area { vertices: Vec<SurfacePoint> },
+    /// A circular band in anchor-local coordinates (SPEC §9.1); the sweep may be negative.
+    Arc {
+        centre: SurfacePoint,
+        radius_m: f64,
+        start_rad: f64,
+        sweep_rad: f64,
+        width_m: f64,
+    },
+}
+
+impl Shape {
+    /// The arc as an [`ArcBand`], `None` for other shapes.
+    pub fn arc_band(&self) -> Option<Result<ArcBand, ArcError>> {
+        match self {
+            Shape::Arc {
+                centre,
+                radius_m,
+                start_rad,
+                sweep_rad,
+                width_m,
+            } => Some(ArcBand::new(
+                *centre, *radius_m, *start_rad, *sweep_rad, *width_m,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// How a graphic is drawn (SPEC §11.2).

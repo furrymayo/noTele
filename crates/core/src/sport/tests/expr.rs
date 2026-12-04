@@ -277,6 +277,196 @@ fn unknown_names_units_and_variants() {
 }
 
 #[test]
+fn functions_and_pi() {
+    let d = sport();
+    let eps = 1e-12;
+    let pi = std::f64::consts::PI;
+    assert_eq!(num(ok(&d, "pi")), pi);
+    assert_eq!(num(ok(&d, "2 * pi")), 2.0 * pi);
+    assert_eq!(ty(&d, "pi"), ValueType::Number);
+    assert_eq!(num(ok(&d, "sqrt(16)")), 4.0);
+    assert_eq!(num(ok(&d, "sqrt(0)")), 0.0);
+    assert_eq!(num(ok(&d, "sin(pi / 2)")), 1.0);
+    assert!((num(ok(&d, "sin(pi)"))).abs() < eps);
+    assert_eq!(num(ok(&d, "cos(0)")), 1.0);
+    assert_eq!(num(ok(&d, "cos(pi)")), -1.0);
+    assert_eq!(num(ok(&d, "asin(1)")), pi / 2.0);
+    assert_eq!(num(ok(&d, "asin(0)")), 0.0);
+    assert_eq!(num(ok(&d, "acos(1)")), 0.0);
+    assert_eq!(num(ok(&d, "acos(-1)")), pi);
+    assert_eq!(num(ok(&d, "atan2(1, 1)")), pi / 4.0);
+    assert_eq!(num(ok(&d, "atan2(1 m, 1 m)")), pi / 4.0);
+    assert_eq!(num(ok(&d, "atan2(0, -1)")), pi);
+    assert_eq!(num(ok(&d, "atan2(-1 m, 0 m)")), -pi / 2.0);
+    assert_eq!(len(ok(&d, "leg(5 m, 3 m)")), 4.0);
+    assert_eq!(len(ok(&d, "leg(5 m, -3 m)")), 4.0);
+    assert_eq!(len(ok(&d, "leg(l, 6 m)")), 0.0);
+    assert_eq!(len(ok(&d, "leg(c_len * 5 / 3, c_len)")), 4.0);
+    // Types.
+    assert_eq!(ty(&d, "sqrt(n)"), ValueType::Number);
+    assert_eq!(ty(&d, "atan2(l, c_len)"), ValueType::Number);
+    assert_eq!(ty(&d, "atan2(n, c_num)"), ValueType::Number);
+    assert_eq!(ty(&d, "leg(l, c_len)"), ValueType::Length);
+    assert_eq!(ty(&d, "leg(l, 1 m) * 2"), ValueType::Length);
+    // Functions nest and mix with the rest of the language.
+    assert_eq!(num(ok(&d, "if b then sqrt(max(9, 4)) else cos(pi)")), 3.0);
+    assert!((len(ok(&d, "leg(c_len, 0 m) * cos(acos(0.5))")) - 1.5).abs() < eps);
+    // `2 pi` is not a length literal: `pi` is a keyword, not a unit.
+    let (o, m) = err(&d, "2 pi");
+    assert_eq!(o, 2);
+    assert!(m.contains("expected end of expression"), "{m}");
+}
+
+#[test]
+fn function_type_errors_point_at_the_function() {
+    let d = sport();
+    let cases: &[(&str, usize, &str)] = &[
+        ("sqrt(1 m)", 0, "sqrt needs a number, found length"),
+        ("1 + sin(b)", 4, "sin needs a number, found bool"),
+        ("cos(e)", 0, "cos needs a number, found enumeration kind"),
+        ("asin(l)", 0, "asin needs a number, found length"),
+        ("acos(true)", 0, "acos needs a number, found bool"),
+        (
+            "atan2(1, 1 m)",
+            0,
+            "atan2 needs two numbers or two lengths, found number, length",
+        ),
+        (
+            "atan2(l, n)",
+            0,
+            "atan2 needs two numbers or two lengths, found length, number",
+        ),
+        (
+            "atan2(b, b)",
+            0,
+            "atan2 needs two numbers or two lengths, found bool, bool",
+        ),
+        (
+            "leg(5, 3)",
+            0,
+            "leg needs two lengths, found number, number",
+        ),
+        (
+            "leg(5 m, 3)",
+            0,
+            "leg needs two lengths, found length, number",
+        ),
+        (
+            " leg(b, 3 m)",
+            1,
+            "leg needs two lengths, found bool, length",
+        ),
+        ("sqrt(1, 2)", 0, "sqrt takes 1 argument, found 2"),
+        ("atan2(1)", 0, "atan2 takes 2 arguments, found 1"),
+        ("leg(1 m)", 0, "leg takes 2 arguments, found 1"),
+        ("sqrt", 4, "expected '(', found end of expression"),
+        ("pi(1)", 2, "expected end of expression"),
+        ("pi.x", 2, "expected end of expression"),
+        (
+            "leg(1 m, 1 m) + 1",
+            14,
+            "'+' cannot combine length and number",
+        ),
+    ];
+    for (src, off, msg) in cases {
+        let (o, m) = err(&d, src);
+        assert_eq!(o, *off, "{src}: {m}");
+        assert!(m.contains(msg), "{src}: {m:?} should contain {msg:?}");
+    }
+}
+
+#[test]
+fn function_domain_errors_are_non_finite_at_the_function_column() {
+    let d = sport();
+    let s = d.initial_state();
+    for (src, col) in [
+        ("sqrt(-1)", 1),
+        ("sqrt(0 - n)", 1),
+        ("1 + asin(1.5)", 5),
+        ("asin(-1.0001)", 1),
+        ("acos(2)", 1),
+        ("acos(-2)", 1),
+        ("leg(3 m, 5 m)", 1),
+        ("leg(3 m, -5 m)", 1),
+        ("  leg(0 m, 1 m)", 3),
+        ("sin(1 / 0)", 7),
+        ("sqrt(1e300 * 1e300)", 12),
+        ("leg(1e300 m, 0 m)", 1),
+    ] {
+        let c = d.compile_for_test(src).unwrap();
+        assert_eq!(
+            d.eval_for_test(&c, &s),
+            Err(EvalError::NonFinite {
+                key: "test".into(),
+                col
+            }),
+            "{src}"
+        );
+    }
+    // The edges of the domains are finite.
+    assert_eq!(num(ok(&d, "asin(-1)")), -std::f64::consts::FRAC_PI_2);
+    assert_eq!(num(ok(&d, "acos(1)")), 0.0);
+    assert_eq!(len(ok(&d, "leg(1 m, 1 m)")), 0.0);
+    assert_eq!(len(ok(&d, "leg(1 m, -1 m)")), 0.0);
+    assert_eq!(num(ok(&d, "atan2(0, 0)")), 0.0);
+    assert!(num(ok(&d, "sin(1e300)")).is_finite());
+    // A function in an untaken branch is never evaluated.
+    assert_eq!(num(ok(&d, "if true then 1 else sqrt(-1)")), 1.0);
+    assert_eq!(ok(&d, "false and sqrt(-1) > 0"), Value::Bool(false));
+}
+
+#[test]
+fn pi_and_functions_cannot_be_names() {
+    for kw in ["pi", "sqrt", "sin", "cos", "asin", "acos", "atan2", "leg"] {
+        let text = SPORT.replace(
+            "c_num = {",
+            &format!("{kw} = {{ value = 1, basis = \"choice\", note = \"t\" }}\nc_num = {{"),
+        );
+        let e = SportDefinition::from_toml_str("k.toml", &text).unwrap_err();
+        let key = format!("constants.{kw}");
+        assert!(
+            e.errors.iter().any(|e| e.key == key
+                && e.message
+                    .contains(&format!("'{kw}' is a keyword of the expression language"))),
+            "{kw}: {e}"
+        );
+    }
+    let text = format!("{SPORT}[state.pi]\ntype = \"number\"\ninitial = 3\n");
+    let e = SportDefinition::from_toml_str("k.toml", &text).unwrap_err();
+    assert!(
+        e.errors
+            .iter()
+            .any(|e| e.key == "state.pi" && e.message.contains("is a keyword")),
+        "{e}"
+    );
+    let text = format!("{SPORT}leg = \"1 m\"\n");
+    let e = SportDefinition::from_toml_str("k.toml", &text).unwrap_err();
+    assert!(
+        e.errors
+            .iter()
+            .any(|e| e.key == "derived.leg" && e.message.contains("is a keyword")),
+        "{e}"
+    );
+    let text = format!(
+        "{SPORT}[[action]]\nname = \"a\"\nparams = {{ pi = {{ type = \"number\" }} }}\nset = {{ n = \"pi\" }}\n"
+    );
+    let e = SportDefinition::from_toml_str("k.toml", &text).unwrap_err();
+    assert!(
+        e.errors
+            .iter()
+            .any(|e| e.key == "action[0].params.pi" && e.message.contains("is a keyword")),
+        "{e}"
+    );
+    // The same words work as expressions in a file.
+    let text = format!("{SPORT}angle = \"atan2(l, c_len) + pi\"\nside = \"leg(l, c_len)\"\n");
+    let d = load("k.toml", &text);
+    let s = d.initial_state();
+    let a = num(d.derived(&s, "angle").unwrap());
+    assert!((a - (2.0f64.atan() + std::f64::consts::PI)).abs() < 1e-12);
+    assert!((len(d.derived(&s, "side").unwrap()) - 27.0f64.sqrt()).abs() < 1e-12);
+}
+
+#[test]
 fn keywords_cannot_be_names() {
     let text = SPORT.replace(
         "c_num = {",

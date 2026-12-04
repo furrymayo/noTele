@@ -12,7 +12,9 @@
 //! the alpha-weighted mean `tau` of the styles covering the pixel and the
 //! share of its alpha that the occlusion matte applies to (`Plane`).
 
-use crate::drape::{DrapeStats, DrapedOutline, EdgeKind, ShapeError, ViewRegion, drape, outline};
+use crate::drape::{
+    DrapeStats, DrapedOutline, EdgeKind, ShapeError, ViewRegion, drape_outline, shape_outline,
+};
 use crate::gpu::{
     GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform, u32_bytes,
 };
@@ -107,6 +109,8 @@ pub struct ItemStats {
     pub vertices: usize,
     /// Anti-aliased outline edges uploaded.
     pub edges: usize,
+    /// Tessellation shortfalls and the item's worst accepted chord, px
+    /// (`chord_max_px`, SPEC §4.8).
     pub drape: DrapeStats,
 }
 
@@ -490,8 +494,8 @@ impl FieldGraphicsRenderer {
                 graphic: g.id,
                 error,
             };
-            let xy = outline(&g.anchor, &g.shape).map_err(shape)?;
-            out.push(drape(cam, surface, &region, &xy).map_err(shape)?);
+            let o = shape_outline(&g.anchor, &g.shape).map_err(shape)?;
+            out.push(drape_outline(cam, surface, &region, &o).map_err(shape)?);
         }
         Ok(out)
     }
@@ -582,6 +586,8 @@ impl FieldGraphicsRenderer {
             for i in 1..n - 1 {
                 fan.extend_from_slice(&[0, i as u32, (i + 1) as u32]);
             }
+            // Only outline edges get the anti-aliased ramp: clip edges lie
+            // off the picture and a ring's two seam edges cancel in the fill.
             let mut edges: Vec<f32> = Vec::new();
             for i in 0..n {
                 if d.kinds[i] == EdgeKind::Outline {

@@ -181,6 +181,54 @@ fn geometry_json(g: &MarkingGeometry) -> Value {
             "shape": "polygon",
             "vertices": vertices.iter().map(|p| surface_point(*p)).collect::<Vec<_>>(),
         }),
+        MarkingGeometry::Arc {
+            centre,
+            radius_m,
+            start_rad,
+            sweep_rad,
+            width_m,
+        } => json!({
+            "shape": "arc",
+            "centre": surface_point(*centre),
+            "radius_m": radius_m,
+            "start_rad": start_rad,
+            "sweep_rad": sweep_rad,
+            "width_m": width_m,
+        }),
+    }
+}
+
+#[allow(dead_code, reason = "readers for tests and downstream tools")]
+fn surface_point_from_json(v: &Value) -> Option<SurfacePoint> {
+    Some(SurfacePoint::new(number(v, "x_m")?, number(v, "y_m")?))
+}
+
+/// Reads a marking geometry back (for tests and downstream tools): the
+/// inverse of the `geometry` object of `clip.json`'s markings.
+#[allow(dead_code, reason = "readers for tests and downstream tools")]
+pub fn geometry_from_json(v: &Value) -> Option<MarkingGeometry> {
+    match v.get("shape")?.as_str()? {
+        "stripe" => Some(MarkingGeometry::Stripe {
+            a: surface_point_from_json(v.get("a")?)?,
+            b: surface_point_from_json(v.get("b")?)?,
+            width_m: number(v, "width_m")?,
+        }),
+        "polygon" => Some(MarkingGeometry::Polygon {
+            vertices: v
+                .get("vertices")?
+                .as_array()?
+                .iter()
+                .map(surface_point_from_json)
+                .collect::<Option<Vec<_>>>()?,
+        }),
+        "arc" => Some(MarkingGeometry::Arc {
+            centre: surface_point_from_json(v.get("centre")?)?,
+            radius_m: number(v, "radius_m")?,
+            start_rad: number(v, "start_rad")?,
+            sweep_rad: number(v, "sweep_rad")?,
+            width_m: number(v, "width_m")?,
+        }),
+        _ => None,
     }
 }
 
@@ -513,5 +561,29 @@ mod tests {
         let s = shot_json(&spec);
         assert_eq!(s["occluders"].as_array().unwrap().len(), 8);
         assert_eq!(s["motion"], "mixed");
+    }
+
+    /// Every marking geometry of the toy sport (stripes and both arcs)
+    /// round-trips bit-exactly through its `clip.json` object.
+    #[test]
+    fn marking_geometries_round_trip_through_json() {
+        let root = crate::workspace::root().unwrap();
+        let sport = crate::synth::load_sport(&root.join("data/sports/toy.toml")).unwrap();
+        let field = sport.field_model(SurfaceModel::Flat, 0);
+        let mut arcs = 0;
+        for m in &field.markings {
+            let text = serde_json::to_string(&geometry_json(&m.geometry)).unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            let back = geometry_from_json(&v).expect("readable geometry");
+            assert_eq!(back, m.geometry, "{}", m.id);
+            if let MarkingGeometry::Arc { sweep_rad, .. } = &m.geometry {
+                arcs += 1;
+                assert_eq!(v["shape"], "arc");
+                assert!(*sweep_rad > 0.0, "stored normalised");
+            }
+        }
+        assert_eq!(arcs, 2, "the toy sport has a ring and a half circle");
+        assert!(geometry_from_json(&json!({ "shape": "blob" })).is_none());
+        assert!(geometry_from_json(&json!(null)).is_none());
     }
 }

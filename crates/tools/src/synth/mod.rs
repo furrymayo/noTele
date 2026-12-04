@@ -9,8 +9,8 @@
 //! (`clip.json`) and the run's measured values (`summary.json`).
 //!
 //! After writing, it measures itself: the ground-truth camera must
-//! reproject every rendered stripe centre within 0.05 px on the clean
-//! render ([`measure`]), and the file must pass the T-FILEIO checks
+//! reproject every rendered stripe and arc centre within 0.05 px on the
+//! clean render ([`measure`]), and the file must pass the T-FILEIO checks
 //! ([`fileio`]). Exit 1 if either fails; exit 2 for usage errors or a
 //! missing `ffprobe`/`ffmpeg`.
 //!
@@ -652,6 +652,9 @@ fn summary_json(
             },
             "thin_centroid_informational": stats_json(&r.reprojection.thin_error_px),
             "centre_line_informational": stats_json(&r.reprojection.centre_line_px),
+            "arcs_visited": r.reprojection.arcs,
+            "arc_error": stats_json(&r.reprojection.arc_error_px),
+            "arc_thin_centroid_informational": stats_json(&r.reprojection.arc_thin_error_px),
         },
         "fileio": fileio,
         "sizes": sizes,
@@ -667,11 +670,15 @@ fn report(
     let e = &m.excluded;
     let _ = writeln!(
         log,
-        "synth: reprojection n={} max={:.5} px rms={:.5} px (limit {}; against the centre line, informational: max {:.4} rms {:.4}) excluded: raster {} radius {} second {} end {} no-crossing {} zero-coverage {} thin {} (thin centroid n={} max={:.4} rms={:.4}); fallback px {} unusable px {}; subframes {}",
+        "synth: reprojection n={} max={:.5} px rms={:.5} px (limit {}; of which arcs n={} max={:.5} rms={:.5}, arc thin n={}; against the centre line, informational: max {:.4} rms {:.4}) excluded: raster {} radius {} second {} end {} no-crossing {} zero-coverage {} thin {} (thin centroid n={} max={:.4} rms={:.4}); fallback px {} unusable px {}; subframes {}",
         m.error_px.count,
         m.error_px.max,
         m.error_px.rms(),
         measure::MAX_ERROR_PX,
+        m.arc_error_px.count,
+        m.arc_error_px.max,
+        m.arc_error_px.rms(),
+        m.arc_thin_error_px.count,
         m.centre_line_px.max,
         m.centre_line_px.rms(),
         e.off_raster,

@@ -51,11 +51,24 @@
 //!
 //! So a max of about 0.005 to 0.01 px is expected for the acceptance
 //! number; 0.05 px is the acceptance.
+//!
+//! Arc markings (card M2-08, SPEC §9.1) are measured by the same estimator:
+//! cross-sections about every 8 px of image along the projected centre-line
+//! arc, each along the image row when the local projected tangent is within
+//! 45 degrees of vertical and along the column otherwise. The truth is the
+//! midpoint of the outer- and inner-edge circles' crossings of that row
+//! (column), each solved in angle near the section's angle by safeguarded
+//! Newton iteration with a sign-change bracket and bisection fallback
+//! ([`solve_angle`]), and the error is the perpendicular distance through
+//! the local normal. The same exclusions apply; a section within
+//! `2 * width + 8 px` of image of an end of a partial arc is left out as
+//! `near_end` (a full ring has no end). Arc results are tallied in the
+//! totals and again on their own (`arc_error_px`, `arc_thin_error_px`).
 
 use super::coverage::PaintSource;
 use super::raster::{CLEAN_PAINT_RGB, CLEAN_TURF_RGB, Scene, Touch, Window};
 use notele_core::camera::{CameraModel, Projection};
-use notele_core::field::{MarkingGeometry, Surface};
+use notele_core::field::{ArcBand, ArcSide, MarkingGeometry, Surface, SurfaceModel};
 use notele_core::geometry::{ImagePoint, SurfacePoint};
 
 /// Count, max and root-mean-square of a non-negative error (mergeable).
@@ -109,7 +122,8 @@ pub struct Exclusions {
     pub off_radius: u64,
     /// Another marking's coverage touches the window.
     pub second_marking: u64,
-    /// Within (projected half width + 2 px) of the stripe's end.
+    /// Within (projected half width + 2 px) of the stripe's end, or within
+    /// (2 x projected width + 8 px) of an end of a partial arc.
     pub near_end: u64,
     /// The pixel-centre row or column does not cross the segment inside
     /// its extent (the solve leaves `[0, 1]`).
@@ -149,6 +163,14 @@ pub struct Measurement {
     pub centre_line_px: Stats,
     /// Stripes visited.
     pub stripes: u64,
+    /// Arc markings only (card M2-08): the sections of every arc, which are
+    /// also in `error_px`.
+    pub arc_error_px: Stats,
+    /// Arc markings only: thin sections by centroid, also in
+    /// `thin_error_px`.
+    pub arc_thin_error_px: Stats,
+    /// Arc markings visited.
+    pub arcs: u64,
 }
 
 impl Measurement {
@@ -156,6 +178,9 @@ impl Measurement {
         self.error_px.merge(&o.error_px);
         self.thin_error_px.merge(&o.thin_error_px);
         self.centre_line_px.merge(&o.centre_line_px);
+        self.arc_error_px.merge(&o.arc_error_px);
+        self.arc_thin_error_px.merge(&o.arc_thin_error_px);
+        self.arcs += o.arcs;
         let a = &mut self.excluded;
         let b = &o.excluded;
         a.off_raster += b.off_raster;
@@ -225,8 +250,8 @@ impl Axis {
     }
 }
 
-/// One cross-section of a stripe marking, before any pixel is read: where
-/// it is, which way it runs, and the analytic truth along it.
+/// One cross-section of a stripe or arc marking, before any pixel is read:
+/// where it is, which way it runs, and the analytic truth along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Section {
     /// Index of the marking in `FieldModel::markings` (= its paint index).
@@ -242,42 +267,79 @@ pub struct Section {
     pub centre_line_truth: f64,
     /// Projected half width of the stripe here, px.
     pub half_w: f64,
+    /// The marking is an arc (card M2-08): tallied on its own as well.
+    pub curved: bool,
 }
 
-/// Every cross-section of every stripe marking, about every
+/// Every cross-section of every stripe and arc marking, about every
 /// [`SAMPLE_SPACING_PX`] of image. Samples left out on geometry alone (off
 /// the raster, off the valid radius, near an end, no crossing) are counted
-/// in `excluded`; `stripes` counts the stripe markings visited.
+/// in `excluded`; `stripes` and `arcs` count the markings visited.
 pub fn sections(
     scene: &Scene<'_>,
     cam: &CameraModel,
     window: &Window,
     excluded: &mut Exclusions,
     stripes: &mut u64,
+    arcs: &mut u64,
 ) -> Vec<Section> {
     let mut out = Vec::new();
-    let w = i64::from(window.width);
-    let h = i64::from(window.height);
-    let wx0 = i64::from(window.x0);
-    let wy0 = i64::from(window.y0);
     let surface = &scene.spec.surface;
-
     for (k, marking) in scene.field.markings.iter().enumerate() {
-        let MarkingGeometry::Stripe { a, b, width_m } = &marking.geometry else {
-            continue;
-        };
         if u16::try_from(k).is_err() {
             continue;
         }
-        *stripes += 1;
-        let (a, b, width_m) = (*a, *b, *width_m);
+        match &marking.geometry {
+            MarkingGeometry::Stripe { a, b, width_m } => {
+                *stripes += 1;
+                stripe_sections(
+                    cam, surface, window, k, *a, *b, *width_m, excluded, &mut out,
+                );
+            }
+            MarkingGeometry::Arc { .. } => {
+                // A band the sport loader would have refused has no paint
+                // either, so there is nothing to measure.
+                if let Some(Ok(band)) = marking.geometry.arc_band() {
+                    *arcs += 1;
+                    arc_sections(cam, surface, window, k, &band, excluded, &mut out);
+                }
+            }
+            MarkingGeometry::Polygon { .. } => {}
+        }
+    }
+    out
+}
+
+/// Whether image point `p` lies inside the rendered window.
+fn in_window(window: &Window, p: ImagePoint) -> bool {
+    let (wx0, wy0) = (f64::from(window.x0), f64::from(window.y0));
+    p.u >= wx0
+        && p.u < wx0 + f64::from(window.width)
+        && p.v >= wy0
+        && p.v < wy0 + f64::from(window.height)
+}
+
+/// The cross-sections of one stripe marking (see [`sections`]).
+#[allow(clippy::too_many_arguments, reason = "one marking's context")]
+fn stripe_sections(
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    window: &Window,
+    k: usize,
+    a: SurfacePoint,
+    b: SurfacePoint,
+    width_m: f64,
+    excluded: &mut Exclusions,
+    out: &mut Vec<Section>,
+) {
+    {
         let seg = |u: f64| SurfacePoint::new(a.x + u * (b.x - a.x), a.y + u * (b.y - a.y));
         let proj = |u: f64| cam.project(surface.point(seg(u)));
         // Field normal of the stripe (unit, in the surface plane).
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let len = dx.hypot(dy);
         if len <= 0.0 {
-            continue;
+            return;
         }
         let nf = (-dy / len, dx / len);
 
@@ -293,7 +355,7 @@ pub fn sections(
             prev = p;
         }
         if arc <= 0.0 {
-            continue;
+            return;
         }
         let n = ((arc / SAMPLE_SPACING_PX).ceil() as usize).max(1);
         let end_a = proj(0.0);
@@ -307,11 +369,7 @@ pub fn sections(
                 excluded.off_raster += 1;
                 continue;
             };
-            if p.u < wx0 as f64
-                || p.u >= (wx0 + w) as f64
-                || p.v < wy0 as f64
-                || p.v >= (wy0 + h) as f64
-            {
+            if !in_window(window, p) {
                 excluded.off_raster += 1;
                 continue;
             }
@@ -408,10 +466,249 @@ pub fn sections(
                 truth: 0.5 * (edge_truth[0] + edge_truth[1]),
                 centre_line_truth,
                 half_w,
+                curved: false,
             });
         }
     }
-    out
+}
+
+/// Chords used to estimate the image length of an arc's centre line.
+const ARC_LENGTH_STEPS: usize = 256;
+/// Angle step of the arc tangent's central difference, radians.
+const ARC_TANGENT_STEP_RAD: f64 = 1e-4;
+
+/// The cross-sections of one arc marking (see [`sections`] and the module
+/// doc): about every [`SAMPLE_SPACING_PX`] along the projected centre-line
+/// arc; a full ring's sample at the end angle is the one at the start and
+/// is not taken twice.
+fn arc_sections(
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    window: &Window,
+    k: usize,
+    band: &ArcBand,
+    excluded: &mut Exclusions,
+    out: &mut Vec<Section>,
+) {
+    let full = band.is_full();
+    let (start, sweep, end) = (band.start_rad, band.sweep_rad, band.end_rad());
+    // The angle range the solves and tangents may use: the whole arc, or
+    // unbounded for a ring.
+    let (lo_arc, hi_arc) = if full {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else {
+        (start, end)
+    };
+    let centre = |theta: f64| cam.project(surface.point(band.centre_point(theta)));
+    let edge = |theta: f64, side: ArcSide| cam.project(surface.point(band.edge_point(theta, side)));
+
+    // Image length of the centre line, then samples about every 8 px.
+    let mut arc = 0.0;
+    let mut prev = centre(start);
+    for s in 1..=ARC_LENGTH_STEPS {
+        let p = centre(start + sweep * s as f64 / ARC_LENGTH_STEPS as f64);
+        if let (Some(p0), Some(p1)) = (prev, p) {
+            arc += p0.distance(p1);
+        }
+        prev = p;
+    }
+    if arc <= 0.0 {
+        return;
+    }
+    let n = ((arc / SAMPLE_SPACING_PX).ceil() as usize).max(1);
+    let dtheta = sweep / n as f64;
+    let last = if full { n - 1 } else { n };
+    let ends: Vec<ImagePoint> = if full {
+        Vec::new()
+    } else {
+        [centre(start), centre(end)].into_iter().flatten().collect()
+    };
+
+    for s in 0..=last {
+        let theta0 = start + sweep * s as f64 / n as f64;
+        let Some(p) = centre(theta0) else {
+            excluded.off_raster += 1;
+            continue;
+        };
+        if !in_window(window, p) {
+            excluded.off_raster += 1;
+            continue;
+        }
+        let Some(t) = arc_tangent(&centre, theta0, lo_arc, hi_arc) else {
+            excluded.no_crossing += 1;
+            continue;
+        };
+        let axis = if t.1.abs() >= t.0.abs() {
+            Axis::Row(p.v.floor() as i64)
+        } else {
+            Axis::Col(p.u.floor() as i64)
+        };
+        let target = match axis {
+            Axis::Row(j) => j as f64 + 0.5,
+            Axis::Col(i) => i as f64 + 0.5,
+        };
+        let coord = |q: ImagePoint| match axis {
+            Axis::Row(_) => q.v,
+            Axis::Col(_) => q.u,
+        };
+        let along = |q: ImagePoint| match axis {
+            Axis::Row(_) => q.u,
+            Axis::Col(_) => q.v,
+        };
+        // The crossing of the pixel-centre line lies within a pixel of the
+        // sample along the arc: well inside one sample spacing in angle.
+        let (lo, hi) = ((theta0 - dtheta).max(lo_arc), (theta0 + dtheta).min(hi_arc));
+        let g_centre = |theta: f64| centre(theta).map(|q| coord(q) - target);
+        let Some(theta_star) = solve_angle(&g_centre, theta0, lo, hi) else {
+            excluded.no_crossing += 1;
+            continue;
+        };
+        let (Some(p_star), Some(t)) = (
+            centre(theta_star),
+            arc_tangent(&centre, theta_star, lo_arc, hi_arc),
+        ) else {
+            excluded.no_crossing += 1;
+            continue;
+        };
+        let tn = t.0.hypot(t.1);
+        let perp = match axis {
+            Axis::Row(_) => t.1.abs() / tn,
+            Axis::Col(_) => t.0.abs() / tn,
+        };
+        let centre_line_truth = along(p_star);
+        // Projected half width at this angle (radial cross-section).
+        let (Some(q1), Some(q2)) = (
+            edge(theta_star, ArcSide::Outer),
+            edge(theta_star, ArcSide::Inner),
+        ) else {
+            excluded.off_radius += 1;
+            continue;
+        };
+        let half_w = 0.5 * q1.distance(q2);
+        if ends
+            .iter()
+            .any(|e| e.distance(p_star) < 2.0 * (2.0 * half_w) + SAMPLE_SPACING_PX)
+        {
+            excluded.near_end += 1;
+            continue;
+        }
+        // The two edge circles' crossings of the same row (column). Their
+        // angles differ from the centre line's by up to about half the
+        // width over the radius (a 45 degree cut), so the bracket allows
+        // that on top of the sample spacing.
+        let slack = band.width_m / band.radius_m;
+        let (lo_e, hi_e) = (
+            (theta_star - dtheta - slack).max(lo_arc),
+            (theta_star + dtheta + slack).min(hi_arc),
+        );
+        let mut edge_truth = [0.0; 2];
+        let mut edges_ok = true;
+        for (e, side) in [ArcSide::Outer, ArcSide::Inner].into_iter().enumerate() {
+            let g_edge = |theta: f64| edge(theta, side).map(|q| coord(q) - target);
+            match solve_angle(&g_edge, theta_star, lo_e, hi_e).and_then(|th| edge(th, side)) {
+                Some(pe) => edge_truth[e] = along(pe),
+                None => edges_ok = false,
+            }
+        }
+        if !edges_ok {
+            excluded.no_crossing += 1;
+            continue;
+        }
+        out.push(Section {
+            marking: k,
+            axis,
+            perp,
+            truth: 0.5 * (edge_truth[0] + edge_truth[1]),
+            centre_line_truth,
+            half_w,
+            curved: true,
+        });
+    }
+}
+
+/// Image tangent of a projected arc at angle `theta` (central difference
+/// in angle, one-sided at the ends of a partial arc).
+fn arc_tangent(
+    proj: &impl Fn(f64) -> Option<ImagePoint>,
+    theta: f64,
+    lo: f64,
+    hi: f64,
+) -> Option<(f64, f64)> {
+    let t0 = (theta - ARC_TANGENT_STEP_RAD).max(lo);
+    let t1 = (theta + ARC_TANGENT_STEP_RAD).min(hi);
+    if t1.is_nan() || t0.is_nan() || t1 <= t0 {
+        return None;
+    }
+    let (p0, p1) = (proj(t0)?, proj(t1)?);
+    let t = (p1.u - p0.u, p1.v - p0.v);
+    (t.0.hypot(t.1) > 0.0).then_some(t)
+}
+
+/// Solves `g(theta) = 0` for the root nearest `theta0` within `[lo, hi]`:
+/// a sign-change bracket is grown about `theta0` (doubling from a 64th of
+/// the range), then safeguarded Newton iteration with a numerical derivative
+/// keeps the bracket and bisects whenever a step would leave it or the
+/// slope is unusable. `None` when `g` fails anywhere it is evaluated or
+/// changes sign nowhere in the range.
+pub fn solve_angle(g: &dyn Fn(f64) -> Option<f64>, theta0: f64, lo: f64, hi: f64) -> Option<f64> {
+    const TOL: f64 = 1e-10;
+    // Every comparison is written so that a NaN anywhere refuses.
+    let in_range = lo <= theta0 && theta0 <= hi && hi > lo;
+    if !in_range {
+        return None;
+    }
+    let g0 = g(theta0)?;
+    if g0.abs() < TOL {
+        return Some(theta0);
+    }
+    let mut h = (hi - lo) / 64.0;
+    let (mut a, mut b, mut ga);
+    loop {
+        a = (theta0 - h).max(lo);
+        b = (theta0 + h).min(hi);
+        ga = g(a)?;
+        let gb = g(b)?;
+        if ga.abs() < TOL {
+            return Some(a);
+        }
+        if gb.abs() < TOL {
+            return Some(b);
+        }
+        if (ga < 0.0) != (gb < 0.0) {
+            break;
+        }
+        if a <= lo && b >= hi {
+            return None;
+        }
+        h *= 2.0;
+    }
+    let mut x = theta0;
+    let mut gx = g0;
+    for _ in 0..100 {
+        if gx.abs() < TOL {
+            return Some(x);
+        }
+        if (gx < 0.0) == (ga < 0.0) {
+            a = x;
+            ga = gx;
+        } else {
+            b = x;
+        }
+        if b - a <= 4.0 * f64::EPSILON * (1.0 + x.abs()) {
+            break;
+        }
+        let d = 1e-6_f64.min(0.25 * (b - a));
+        let (xa, xb) = ((x - d).max(lo), (x + d).min(hi));
+        let slope = (g(xb)? - g(xa)?) / (xb - xa);
+        let newton = x - gx / slope;
+        x = if slope.is_finite() && slope.abs() > 1e-12 && newton > a && newton < b {
+            newton
+        } else {
+            0.5 * (a + b)
+        };
+        gx = g(x)?;
+    }
+    (gx.abs() < 1e-6).then_some(x)
 }
 
 /// Why a cross-section's pixel window could not be formed.
@@ -520,8 +817,8 @@ pub fn section_centre(cov: &[f64], l: i64, truth: f64) -> Option<(f64, bool)> {
     }
 }
 
-/// Measures every stripe marking of the scene on the clean pass's Y'
-/// plane of `window` (`y_plane` is row-major over the window).
+/// Measures every stripe and arc marking of the scene on the clean pass's
+/// Y' plane of `window` (`y_plane` is row-major over the window).
 pub fn measure_frame(
     scene: &Scene<'_>,
     cam: &CameraModel,
@@ -547,7 +844,14 @@ pub fn measure_frame(
     };
     let pixel_index = |u: i64, v: i64| -> u32 { ((v - wy0) * w + (u - wx0)) as u32 };
 
-    let secs = sections(scene, cam, window, &mut m.excluded, &mut m.stripes);
+    let secs = sections(
+        scene,
+        cam,
+        window,
+        &mut m.excluded,
+        &mut m.stripes,
+        &mut m.arcs,
+    );
     for sec in &secs {
         let own = sec.marking as u16;
         let at = |i: i64| {
@@ -583,10 +887,18 @@ pub fn measure_frame(
             None => m.excluded.zero_coverage += 1,
             Some((centre, false)) => {
                 m.excluded.thin += 1;
-                m.thin_error_px.add(((centre - sec.truth) * sec.perp).abs());
+                let e = ((centre - sec.truth) * sec.perp).abs();
+                m.thin_error_px.add(e);
+                if sec.curved {
+                    m.arc_thin_error_px.add(e);
+                }
             }
             Some((centre, true)) => {
-                m.error_px.add(((centre - sec.truth) * sec.perp).abs());
+                let e = ((centre - sec.truth) * sec.perp).abs();
+                m.error_px.add(e);
+                if sec.curved {
+                    m.arc_error_px.add(e);
+                }
                 m.centre_line_px
                     .add(((centre - sec.centre_line_truth) * sec.perp).abs());
             }
@@ -699,5 +1011,32 @@ mod tests {
         let mut n = Stats::default();
         n.add(f64::NAN);
         assert!(n.max.is_nan());
+    }
+
+    #[test]
+    fn solve_angle_finds_the_nearest_root_and_refuses_none() {
+        // sin(theta) = 0.3 near 0.2: asin(0.3).
+        let g = |t: f64| Some(t.sin() - 0.3);
+        let root = solve_angle(&g, 0.2, -1.0, 1.5).unwrap();
+        assert!((root - 0.3_f64.asin()).abs() < 1e-9, "{root}");
+        // The other root of the same equation, from a start near it.
+        let root = solve_angle(&g, 2.9, 1.6, 3.5).unwrap();
+        assert!((root - (std::f64::consts::PI - 0.3_f64.asin())).abs() < 1e-9);
+        // Already at the root.
+        assert_eq!(
+            solve_angle(&g, 0.3_f64.asin(), -1.0, 1.0),
+            Some(0.3_f64.asin())
+        );
+        // No sign change in the range: none.
+        assert_eq!(solve_angle(&g, 0.0, -0.2, 0.2), None);
+        // A failing evaluation anywhere: none.
+        let partial = |t: f64| (t < 0.25).then(|| t.sin() - 0.3);
+        assert_eq!(solve_angle(&partial, 0.2, -1.0, 1.5), None);
+        // A starting angle outside the range: none.
+        assert_eq!(solve_angle(&g, 2.0, -1.0, 1.0), None);
+        // A function with a flat-ish start (cubic): bisection fallback.
+        let cubic = |t: f64| Some((t - 0.7).powi(3));
+        let root = solve_angle(&cubic, 0.1, -1.0, 2.0).unwrap();
+        assert!((root - 0.7).abs() < 1e-3, "{root}");
     }
 }

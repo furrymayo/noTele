@@ -101,7 +101,7 @@ mod tests {
             "{}",
             lines[2]
         );
-        assert!(lines[3].contains("toy-lanes (schema 1): 13 markings in 2 families, 2 state, 0 derived, 2 rule graphics, 2 actions; 5 literal constants (0 documented, 0 inferred, 5 choice)"), "{}", lines[3]);
+        assert!(lines[3].contains("toy-lanes (schema 1): 15 markings in 3 families, 2 state, 0 derived, 3 rule graphics, 2 actions; 7 literal constants (0 documented, 0 inferred, 7 choice)"), "{}", lines[3]);
         for l in &lines[..3] {
             assert!(
                 l.contains("literal constants (") && !l.contains("(0 documented"),

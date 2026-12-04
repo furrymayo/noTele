@@ -175,6 +175,8 @@ fn common_layout(d: &SportDefinition, l: &Layout) {
         let pts: Vec<SurfacePoint> = match &m.geometry {
             MarkingGeometry::Stripe { a, b, .. } => vec![*a, *b],
             MarkingGeometry::Polygon { vertices } => vertices.clone(),
+            // M2-08 step C: no preset emits arcs yet; nothing to locate.
+            MarkingGeometry::Arc { .. } => Vec::new(),
         };
         for p in pts {
             assert!(
@@ -557,9 +559,10 @@ fn constants_carry_their_basis_and_citations() {
 fn toy_layout() {
     let d = toy();
     assert_eq!(d.id(), "toy-lanes");
-    assert_eq!(d.markings().len(), 13);
+    assert_eq!(d.markings().len(), 15);
     assert_eq!(family_count(&d, "lane_line"), 9);
     assert_eq!(family_count(&d, "boundary"), 4);
+    assert_eq!(family_count(&d, "ring"), 2);
     for k in 0..9 {
         let m = marking(&d, &format!("lane_line#{k}"));
         assert_vertical(m, -20.0 + 4.0 * f64::from(k + 1), -10.0, 10.0, 0.05);
@@ -569,8 +572,176 @@ fn toy_layout() {
     assert_horizontal(marking(&d, "boundary#1"), 10.025, -20.05, 20.05, 0.05);
     assert_vertical(marking(&d, "boundary#2"), -20.025, -10.0, 10.0, 0.05);
     assert_vertical(marking(&d, "boundary#3"), 20.025, -10.0, 10.0, 0.05);
+    // The centre ring and the end half circle (M2-08), stored normalised.
+    let ring = marking(&d, "ring#0");
+    assert_eq!(ring.class, MarkingClass::Line);
+    assert_eq!(ring.label, "ring");
+    assert_eq!(ring.ordinal, Some(1));
+    match &ring.geometry {
+        MarkingGeometry::Arc {
+            centre,
+            radius_m,
+            start_rad,
+            sweep_rad,
+            width_m,
+        } => {
+            assert_eq!((centre.x, centre.y), (0.0, 0.0));
+            assert_eq!(*radius_m, 3.6);
+            assert_eq!(*start_rad, 0.0);
+            assert_eq!(*sweep_rad, std::f64::consts::TAU);
+            assert_close(*width_m, 0.05, "ring width");
+        }
+        other => panic!("ring#0 is not an arc: {other:?}"),
+    }
+    let band = ring.geometry.arc_band().unwrap().unwrap();
+    assert!(band.is_full());
+    let half = marking(&d, "ring#1");
+    assert_eq!(half.ordinal, Some(2));
+    let band = half.geometry.arc_band().unwrap().unwrap();
+    assert_eq!((band.centre.x, band.centre.y), (-20.0, 0.0));
+    assert_eq!(band.radius_m, 2.5);
+    assert_eq!(band.start_rad, -std::f64::consts::FRAC_PI_2);
+    assert_eq!(band.sweep_rad, std::f64::consts::PI);
+    assert!(!band.is_full());
+    // It opens into the field: the +x axis is inside, the -x axis is not.
+    assert!(band.contains_angle(0.0));
+    assert!(!band.contains_angle(std::f64::consts::PI));
+    let b = band.bounds();
+    assert_close(b.x_min_m, -20.0, "half circle x_min: the end caps");
+    assert_close(b.y_min_m, -2.525, "half circle y_min");
+    assert_close(b.y_max_m, 2.525, "half circle y_max");
+    assert_close(b.x_max_m, -17.475, "half circle x_max");
     let e = d.extent();
     assert_close(e.x_min_m, -20.05, "toy x_min");
     assert_close(e.y_max_m, 10.05, "toy y_max");
     assert_eq!(d.enums().count(), 0);
+}
+
+/// FNV-1a 64-bit over the canonical byte encoding of a [`FieldModel`]
+/// (M2-08 micro-step A1). Any change to a preset's field model changes the
+/// digest and must be reviewed as an intentional spec change.
+struct Fnv(u64);
+
+impl Fnv {
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= u64::from(x);
+            self.0 = self.0.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+
+    fn f(&mut self, v: f64) {
+        self.bytes(&v.to_bits().to_le_bytes());
+    }
+}
+
+fn field_model_digest(d: &SportDefinition) -> u64 {
+    let fm = d.field_model(SurfaceModel::Flat, 0);
+    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    h.bytes(fm.sport.as_bytes());
+    h.bytes(&[0xFF]);
+    h.bytes(&fm.venue_revision.to_le_bytes());
+    h.f(fm.extent.x_min_m);
+    h.f(fm.extent.x_max_m);
+    h.f(fm.extent.y_min_m);
+    h.f(fm.extent.y_max_m);
+    match &fm.surface {
+        SurfaceModel::Flat => h.bytes(&[0]),
+        SurfaceModel::Crown(c) => {
+            h.bytes(&[1]);
+            h.f(c.crown_height_m);
+            h.f(c.half_width_m);
+        }
+        SurfaceModel::Grid(g) => {
+            h.bytes(&[2]);
+            h.f(g.origin.x);
+            h.f(g.origin.y);
+            h.f(g.spacing_x_m);
+            h.f(g.spacing_y_m);
+            h.bytes(&g.nodes_x.to_le_bytes());
+            h.bytes(&g.nodes_y.to_le_bytes());
+            for &z in &g.heights_m {
+                h.f(z);
+            }
+        }
+    }
+    h.bytes(&(fm.markings.len() as u64).to_le_bytes());
+    for m in &fm.markings {
+        h.bytes(m.id.as_bytes());
+        h.bytes(&[0xFF]);
+        let class = match m.class {
+            MarkingClass::Line => 0u8,
+            MarkingClass::ShortMark => 1,
+            MarkingClass::Glyph => 2,
+            MarkingClass::Region => 3,
+        };
+        h.bytes(&[class]);
+        h.bytes(m.label.as_bytes());
+        h.bytes(&[0xFF]);
+        match m.ordinal {
+            None => h.bytes(&[0]),
+            Some(o) => {
+                h.bytes(&[1]);
+                h.bytes(&o.to_le_bytes());
+            }
+        }
+        match &m.geometry {
+            MarkingGeometry::Stripe { a, b, width_m } => {
+                h.bytes(&[0]);
+                h.f(a.x);
+                h.f(a.y);
+                h.f(b.x);
+                h.f(b.y);
+                h.f(*width_m);
+            }
+            MarkingGeometry::Polygon { vertices } => {
+                h.bytes(&[1]);
+                h.bytes(&(vertices.len() as u64).to_le_bytes());
+                for p in vertices {
+                    h.f(p.x);
+                    h.f(p.y);
+                }
+            }
+            // M2-08 step C: presets emit no arcs, so the golden digests are unchanged.
+            MarkingGeometry::Arc {
+                centre,
+                radius_m,
+                start_rad,
+                sweep_rad,
+                width_m,
+            } => {
+                h.bytes(&[2]);
+                h.f(centre.x);
+                h.f(centre.y);
+                h.f(*radius_m);
+                h.f(*start_rad);
+                h.f(*sweep_rad);
+                h.f(*width_m);
+            }
+        }
+    }
+    h.0
+}
+
+const GOLDEN_NCAA: u64 = 0x5395_c6fd_4b1c_4867;
+const GOLDEN_NFL: u64 = 0x4c17_4e8b_6f83_0578;
+const GOLDEN_NFHS: u64 = 0x7da7_57a8_40d7_3103;
+
+#[test]
+fn football_presets_field_models_are_golden() {
+    let digest = field_model_digest(&ncaa());
+    assert_eq!(
+        digest, GOLDEN_NCAA,
+        "football-ncaa field model digest {digest:#018x}"
+    );
+    let digest = field_model_digest(&nfl());
+    assert_eq!(
+        digest, GOLDEN_NFL,
+        "football-nfl field model digest {digest:#018x}"
+    );
+    let digest = field_model_digest(&nfhs());
+    assert_eq!(
+        digest, GOLDEN_NFHS,
+        "football-nfhs field model digest {digest:#018x}"
+    );
 }

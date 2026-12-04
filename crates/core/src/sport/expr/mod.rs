@@ -72,25 +72,61 @@ impl CmpOp {
     }
 }
 
+/// The built-in functions (docs/SPEC.md §9.3.2 `FUNC`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Func {
     Min,
     Max,
     Clamp,
+    Sqrt,
+    Sin,
+    Cos,
+    Asin,
+    Acos,
+    /// `atan2(y, x)`.
+    Atan2,
+    /// `leg(h, a)`: `sqrt((h - a) * (h + a))`, the other side of a right
+    /// triangle with hypotenuse `h`.
+    Leg,
 }
 
 impl Func {
+    pub(crate) const ALL: [Func; 10] = [
+        Func::Min,
+        Func::Max,
+        Func::Clamp,
+        Func::Sqrt,
+        Func::Sin,
+        Func::Cos,
+        Func::Asin,
+        Func::Acos,
+        Func::Atan2,
+        Func::Leg,
+    ];
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Func::Min => "min",
             Func::Max => "max",
             Func::Clamp => "clamp",
+            Func::Sqrt => "sqrt",
+            Func::Sin => "sin",
+            Func::Cos => "cos",
+            Func::Asin => "asin",
+            Func::Acos => "acos",
+            Func::Atan2 => "atan2",
+            Func::Leg => "leg",
         }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Func> {
+        Func::ALL.into_iter().find(|f| f.name() == name)
     }
 
     pub(crate) fn arity(self) -> usize {
         match self {
-            Func::Min | Func::Max => 2,
+            Func::Sqrt | Func::Sin | Func::Cos | Func::Asin | Func::Acos => 1,
+            Func::Min | Func::Max | Func::Atan2 | Func::Leg => 2,
             Func::Clamp => 3,
         }
     }
@@ -246,6 +282,14 @@ pub(crate) enum Node {
     Min(Box<Node>, Box<Node>),
     Max(Box<Node>, Box<Node>),
     Clamp(Box<Node>, Box<Node>, Box<Node>),
+    /// `sqrt sin cos asin acos atan2 leg`, whose result can be non-finite
+    /// (domain errors). `col` is the 1-based character column of the function
+    /// name, reported like an operator's.
+    Math {
+        func: Func,
+        args: Vec<Node>,
+        col: u32,
+    },
 }
 
 /// A checked expression with its type.

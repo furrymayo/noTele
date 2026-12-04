@@ -9,7 +9,10 @@
 //! - `< <= > >=` on two numbers or two lengths; `== !=` on two values of one
 //!   type (enumerations: the same enumeration);
 //! - `and` / `or` on bools; `if` needs a bool condition and branches of one
-//!   type; `min` / `max` / `clamp` need arguments of one numeric type.
+//!   type; `min` / `max` / `clamp` need arguments of one numeric type;
+//! - `sqrt` / `sin` / `cos` / `asin` / `acos` take a number and give a
+//!   number; `atan2(y, x)` takes two numbers or two lengths and gives a
+//!   number; `leg(h, a)` takes two lengths and gives a length.
 
 use std::collections::HashMap;
 
@@ -378,6 +381,9 @@ impl Checker<'_, '_> {
                 for a in args {
                     cs.push(self.node(a)?);
                 }
+                if !matches!(func, Func::Min | Func::Max | Func::Clamp) {
+                    return self.math(*func, cs, *pos);
+                }
                 let ty = cs.first().map_or(Ty::Number, |c| c.ty);
                 if !ty.is_numeric() || cs.iter().any(|c| c.ty != ty) {
                     let found: Vec<String> = cs.iter().map(|c| self.ty(c.ty)).collect();
@@ -405,6 +411,39 @@ impl Checker<'_, '_> {
                 Ok(Compiled { node, ty })
             }
         }
+    }
+
+    /// `sqrt sin cos asin acos atan2 leg` (the parser has checked the arity).
+    fn math(&self, func: Func, args: Vec<Compiled>, pos: usize) -> Result<Compiled, CheckFail> {
+        let tys: Vec<Ty> = args.iter().map(|c| c.ty).collect();
+        let (ok, ty, want) = match func {
+            Func::Atan2 => (
+                matches!(tys[..], [Ty::Number, Ty::Number] | [Ty::Length, Ty::Length]),
+                Ty::Number,
+                "two numbers or two lengths",
+            ),
+            Func::Leg => (
+                matches!(tys[..], [Ty::Length, Ty::Length]),
+                Ty::Length,
+                "two lengths",
+            ),
+            _ => (matches!(tys[..], [Ty::Number]), Ty::Number, "a number"),
+        };
+        if !ok {
+            let found: Vec<String> = tys.iter().map(|t| self.ty(*t)).collect();
+            return err(
+                pos,
+                format!("{} needs {want}, found {}", func.name(), found.join(", ")),
+            );
+        }
+        Ok(Compiled {
+            node: Node::Math {
+                func,
+                args: args.into_iter().map(|c| c.node).collect(),
+                col: column(self.src, pos),
+            },
+            ty,
+        })
     }
 
     fn name(&self, name: &str, pos: usize) -> Result<Compiled, CheckFail> {

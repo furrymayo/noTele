@@ -468,13 +468,21 @@ fn toy_sport_runs_with_no_code_change() {
     assert_eq!(s.get("marker"), Some(&Value::Length(0.0)));
     assert_eq!(s.get("zone_on"), Some(&Value::Bool(false)));
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 1);
+    assert_eq!(b.graphics.len(), 2, "marker line and marker arc");
     assert!(b.failures.is_empty());
     assert_close(stripe_x(graphic(&b, 1)), 0.0, "marker at the centre");
+    let (cx, cy, r, start, sweep, w) = arc_shape(graphic(&b, 3));
+    assert_eq!((cx, cy, r), (0.0, 0.0, 2.0));
+    assert_eq!(start, -std::f64::consts::FRAC_PI_2);
+    assert_eq!(sweep, std::f64::consts::PI);
+    assert_close(w, 0.1, "marker arc width");
+    assert_eq!(colour(graphic(&b, 3)), (0.20, 0.85, 0.40));
+    assert_eq!(graphic(&b, 3).plane, Plane::UnderForeground);
+    assert_eq!(graphic(&b, 3).take_fade_frames, 4);
     let s = d.apply(&s, "toggle_zone", &[]).unwrap();
     assert_eq!(s.get("zone_on"), Some(&Value::Bool(true)));
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 2);
+    assert_eq!(b.graphics.len(), 3);
     match &graphic(&b, 2).shape {
         Shape::Area { vertices } => {
             let (x0, x1) = vertices
@@ -491,6 +499,11 @@ fn toy_sport_runs_with_no_code_change() {
         .apply(&s, "move_marker", &[("amount", Value::Length(3.5))])
         .unwrap();
     assert_eq!(s.get("marker"), Some(&Value::Length(3.5)));
+    assert_eq!(
+        arc_shape(graphic(&d.graphics(&s, &none()), 3)).0,
+        3.5,
+        "the arc follows the marker"
+    );
     assert!(matches!(
         d.apply(&s, "move_marker", &[("amount", Value::Length(5.5))]),
         Err(ActionError::Parameter { .. })
@@ -522,7 +535,8 @@ fn degenerate_area_fails_closed() {
     let s = d.apply(&s, "toggle_zone", &[]).unwrap();
     let s = d.with_value(&s, "marker", Value::Length(-20.0)).unwrap();
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 1, "marker line only");
+    assert_eq!(b.graphics.len(), 2, "marker line and marker arc only");
+    assert!(has(&b, 1) && has(&b, 3) && !has(&b, 2));
     assert_eq!(b.failures.len(), 1);
     assert_eq!(b.failures[0].id, GraphicId(2));
     assert_eq!(b.failures[0].name, "zone");
@@ -531,6 +545,149 @@ fn degenerate_area_fails_closed() {
         "{}",
         b.failures[0].message
     );
+}
+
+/// A sport with one arc graphic whose centre and radius come from state.
+const ARC_SPORT: &str = r#"
+format = "notele-sport"
+schema_version = 1
+id = "arc-rules"
+name = "arc rules"
+
+[[source]]
+id = "s"
+edition = "e"
+
+[units]
+m = 1.0
+
+[constants]
+w = { value = "0.5 m", basis = "choice", note = "test" }
+
+[frame]
+extent = { x_min = "-10 m", x_max = "10 m", y_min = "-5 m", y_max = "5 m" }
+
+[state.cx]
+type = "length"
+min = "-10 m"
+max = "10 m"
+initial = "1 m"
+
+[state.rad]
+type = "length"
+min = "0 m"
+max = "5 m"
+initial = "2 m"
+
+[state.turns]
+type = "number"
+initial = 0.5
+
+[[graphic]]
+id = 1
+name = "ring"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 4
+shape = "arc"
+centre = { x = "cx", y = "0 m" }
+radius = "rad"
+start = "pi / 2"
+sweep = "-2 * pi * turns"
+width = "w"
+colour = [1, 1, 1]
+opacity = 1
+texture_through = 0
+edge_px = 1
+"#;
+
+fn arc_shape(g: &Graphic) -> (f64, f64, f64, f64, f64, f64) {
+    match &g.shape {
+        Shape::Arc {
+            centre,
+            radius_m,
+            start_rad,
+            sweep_rad,
+            width_m,
+        } => (
+            centre.x, centre.y, *radius_m, *start_rad, *sweep_rad, *width_m,
+        ),
+        other => panic!("not an arc: {other:?}"),
+    }
+}
+
+#[test]
+fn arc_graphic_follows_state_and_keeps_its_signed_sweep() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let d = load("arc.toml", ARC_SPORT);
+    let s = d.initial_state();
+    let b = d.graphics(&s, &none());
+    assert!(b.failures.is_empty(), "{:?}", b.failures);
+    assert_eq!(b.graphics.len(), 1);
+    let g = graphic(&b, 1);
+    let (cx, cy, r, start, sweep, w) = arc_shape(g);
+    assert_eq!((cx, cy, r, w), (1.0, 0.0, 2.0, 0.5));
+    assert_eq!(start, FRAC_PI_2);
+    assert_eq!(sweep, -PI, "the evaluated sign is kept in the scene");
+    assert_eq!(
+        g.anchor,
+        Anchor::Field {
+            origin: Default::default(),
+            heading_rad: 0.0
+        }
+    );
+    // The band accessor normalises it.
+    let band = g.shape.arc_band().unwrap().unwrap();
+    assert_eq!((band.start_rad, band.sweep_rad), (-FRAC_PI_2, PI));
+    // State moves the centre.
+    let s = d.with_value(&s, "cx", Value::Length(-3.0)).unwrap();
+    let b = d.graphics(&s, &none());
+    assert_eq!(arc_shape(graphic(&b, 1)).0, -3.0);
+    // A full turn is allowed; more is not.
+    let s1 = d.with_value(&s, "turns", Value::Number(-1.0)).unwrap();
+    let b = d.graphics(&s1, &none());
+    assert!(b.failures.is_empty(), "{:?}", b.failures);
+    assert_eq!(arc_shape(graphic(&b, 1)).4, 2.0 * PI);
+}
+
+#[test]
+fn arc_graphic_fails_closed() {
+    let d = load("arc.toml", ARC_SPORT);
+    let s = d.initial_state();
+    // Radius too small for the width: omitted and listed.
+    let s_small = d.with_value(&s, "rad", Value::Length(0.2)).unwrap();
+    let b = d.graphics(&s_small, &none());
+    assert!(b.graphics.is_empty(), "{b:?}");
+    assert_eq!(b.failures.len(), 1);
+    assert_eq!(b.failures[0].id, GraphicId(1));
+    assert_eq!(b.failures[0].name, "ring");
+    assert!(
+        b.failures[0].message.contains("radius")
+            && b.failures[0]
+                .message
+                .contains("radius = 0.2 m, sweep = -3.14")
+            && b.failures[0].message.contains("graphic[0].radius"),
+        "{}",
+        b.failures[0].message
+    );
+    // Exactly half the width is also too small; just above is fine.
+    let s_half = d.with_value(&s, "rad", Value::Length(0.25)).unwrap();
+    assert_eq!(d.graphics(&s_half, &none()).failures.len(), 1);
+    let s_ok = d.with_value(&s, "rad", Value::Length(0.26)).unwrap();
+    assert!(d.graphics(&s_ok, &none()).failures.is_empty());
+    // Zero sweep and more than a full turn.
+    let s_zero = d.with_value(&s, "turns", Value::Number(0.0)).unwrap();
+    let b = d.graphics(&s_zero, &none());
+    assert!(b.graphics.is_empty());
+    assert!(
+        b.failures[0].message.contains("sweep"),
+        "{}",
+        b.failures[0].message
+    );
+    let s_over = d.with_value(&s, "turns", Value::Number(1.001)).unwrap();
+    let b = d.graphics(&s_over, &none());
+    assert!(b.graphics.is_empty());
+    assert_eq!(b.failures.len(), 1);
 }
 
 #[test]
