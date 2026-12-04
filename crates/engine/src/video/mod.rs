@@ -13,6 +13,7 @@
 //! | [`rt`] | §3.4 the real-time thread flag and scheduling setup (D-034) |
 //! | [`sink`] | §5.1, §12.1 output sinks: null, the checker (T-PASS, T-AV), file |
 //! | [`core`] | §3.2, §5, §13 the video core: rings, threads, both modes |
+//! | [`control`] | §13.4 the local control socket: status, mix enable/disable |
 //! | [`report`] | §15 the run summary, `summary.json` and `frames.csv` |
 //!
 //! Every test of this card has `video::` in its path (the Prove command is
@@ -21,6 +22,7 @@
 pub mod avcodec;
 pub mod clock;
 pub mod config;
+pub mod control;
 pub mod core;
 pub mod events;
 pub mod layer;

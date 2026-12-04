@@ -799,17 +799,37 @@ pub struct CheckSink {
     unchecked: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     checker: Option<JoinHandle<CheckResults>>,
+    /// Offline mode: the output loop is not real-time, so every frame is
+    /// checked on the calling thread and none is ever unchecked.
+    inline: Option<Box<FrameChecker>>,
     lead_frames: u32,
     presented: u64,
 }
 
 impl CheckSink {
-    /// Preallocates the copies and starts the checker thread.
+    /// Preallocates the copies and starts the checker thread (RealTime), or
+    /// keeps the checker inline (Offline).
     pub fn new(spec: CheckSpec) -> Result<CheckSink, IoError> {
         let layout = spec.sim.layout;
         let lead_frames = spec.lead_frames;
+        let inline_mode = spec.mode == Mode::Offline;
         let checker = FrameChecker::new(spec)?;
         let picture_bytes = checker.picture_bytes();
+        if inline_mode {
+            return Ok(CheckSink {
+                slots: Arc::from(Vec::new()),
+                write_seq: 0,
+                layout,
+                picture_bytes,
+                anc_scratch: Vec::new(),
+                unchecked: Arc::new(AtomicU64::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
+                checker: None,
+                inline: Some(Box::new(checker)),
+                lead_frames,
+                presented: 0,
+            });
+        }
         let slots: Vec<CopySlot> = (0..CHECK_COPIES)
             .map(|_| CopySlot {
                 state: AtomicU8::new(FREE),
@@ -839,6 +859,7 @@ impl CheckSink {
             unchecked: Arc::new(AtomicU64::new(0)),
             stop,
             checker: Some(handle),
+            inline: None,
             lead_frames,
             presented: 0,
         })
@@ -856,6 +877,10 @@ impl CheckSink {
     fn present(&mut self, tick: Tick, frame: FrameBuf<'_>) -> Result<PresentReport, IoError> {
         check_frame(&frame, self.layout, self.picture_bytes)?;
         self.presented += 1;
+        if let Some(c) = self.inline.as_mut() {
+            c.check(tick.index, frame.video, frame.audio, frame.anc);
+            return Ok(report(tick, 0));
+        }
         let slot = &self.slots[(self.write_seq % CHECK_COPIES as u64) as usize];
         if slot.state.load(Ordering::Acquire) != FREE {
             self.unchecked.fetch_add(1, Ordering::Relaxed);
@@ -885,6 +910,9 @@ impl CheckSink {
     /// Stops the checker after it drained every copy and returns its
     /// results.
     pub fn finish(mut self) -> CheckResults {
+        if let Some(c) = self.inline.take() {
+            return c.into_results();
+        }
         self.stop.store(true, Ordering::Release);
         let mut results = match self.checker.take().map(JoinHandle::join) {
             Some(Ok(r)) => r,

@@ -69,6 +69,15 @@ pub const LOG_QUEUE_LEN: usize = 1024;
 /// How long `wait()` gives a file output to finish.
 pub const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_micros(200);
+/// Ancillary packets the capture buffer starts with (the test signal's
+/// count per frame).
+pub const CAPTURE_ANC_PACKETS: usize = 2;
+/// Log queue of the capture thread (and the Offline loop).
+pub const LOG_CAP: usize = 0;
+/// Log queue of the mix thread.
+pub const LOG_MIX: usize = 1;
+/// Log queue of the output thread.
+pub const LOG_OUT: usize = 2;
 
 /// Counter indices of the status block and the summary (DESIGN §8).
 pub mod counter {
@@ -376,7 +385,9 @@ pub(crate) struct Shared {
     pub input_signal: AtomicU64,
     pub mix_table: MixTable,
     pub frames: FrameQueue,
-    pub logs: LogQueue,
+    /// One single-producer log queue per RT thread (`LOG_CAP`, `LOG_MIX`,
+    /// `LOG_OUT`); the logger drains all three.
+    pub logs: [LogQueue; 3],
     ready: [AtomicU64; OUT_BUFFERS],
     out_busy: [AtomicBool; OUT_BUFFERS],
     out: [OutBuf; OUT_BUFFERS],
@@ -401,7 +412,7 @@ impl Shared {
             input_signal: AtomicU64::new(signal::VALID),
             mix_table: MixTable::new(),
             frames: FrameQueue::new(FRAME_QUEUE_LEN),
-            logs: LogQueue::new(LOG_QUEUE_LEN),
+            logs: std::array::from_fn(|_| LogQueue::new(LOG_QUEUE_LEN)),
             ready: std::array::from_fn(|_| AtomicU64::new(0)),
             out_busy: std::array::from_fn(|_| AtomicBool::new(false)),
             out: std::array::from_fn(|_| OutBuf::new(picture_bytes)),
@@ -421,8 +432,10 @@ impl Shared {
     }
 
     /// A log line from an RT thread: a queue push, nothing else.
-    pub fn log(&self, code: u64, a: u64, b: u64, c: u64) {
-        self.logs.push([code, a, b, c]);
+    pub fn log(&self, src: usize, code: u64, a: u64, b: u64, c: u64) {
+        if let Some(q) = self.logs.get(src) {
+            q.push([code, a, b, c]);
+        }
     }
 
     fn fail(&self) {
@@ -502,8 +515,11 @@ impl CoreHandle {
         self.shared.bump(i);
     }
 
+    /// Logs through the capture thread's queue: only for callers that run
+    /// while the capture thread does not (the control thread logs
+    /// directly instead).
     pub fn log(&self, code: u64, a: u64, b: u64, c: u64) {
-        self.shared.log(code, a, b, c);
+        self.shared.log(LOG_CAP, code, a, b, c);
     }
 
     pub fn aux_stopped(&self) -> bool {
@@ -615,15 +631,16 @@ impl Capturer {
             }
             Err(IoError::EndOfStream) => return Ok(CaptureStep::End),
             Err(IoError::Timeout) => {
+                // Published as no-signal, counted once, as a timeout
+                // (DESIGN §13 test 5: counters 3/4/13 = 10/5/2).
                 sh.bump(counter::INPUT_TIMEOUTS);
-                sh.bump(counter::INPUT_NO_SIGNAL);
                 // No device sequence came with the timeout: the gap it
                 // leaves is the timeout itself, not a dropped frame.
                 self.prev_seq = None;
             }
             Err(e) => {
                 sh.bump(counter::OUTPUT_ERRORS);
-                sh.log(log_code::CAPTURE_ERROR, n, io_error_kind(&e), 0);
+                sh.log(LOG_CAP, log_code::CAPTURE_ERROR, n, io_error_kind(&e), 0);
                 sh.bump(counter::INPUT_NO_SIGNAL);
                 self.prev_seq = None;
             }
@@ -969,7 +986,7 @@ fn present_tick(
                     rec.flags |= flags::RING_MISS;
                     rec.signal = signal::MISSING;
                     sh.bump(counter::RING_MISS);
-                    sh.log(log_code::RING_MISS, k, n, miss_code(m));
+                    sh.log(LOG_OUT, log_code::RING_MISS, k, n, miss_code(m));
                 }
             }
             if let Some(note) = sh.mix_table.load(n) {
@@ -999,7 +1016,7 @@ fn present_tick(
         Err(_) => {
             rec.flags |= flags::OUTPUT_ERROR;
             sh.bump(counter::OUTPUT_ERRORS);
-            sh.log(log_code::PRESENT_ERROR, k, n, 0);
+            sh.log(LOG_OUT, log_code::PRESENT_ERROR, k, n, 0);
         }
     }
     let present_end = now();
@@ -1047,6 +1064,7 @@ fn capture_thread(
             Err(e) => break Err(e),
         }
     };
+    rt::unmark_current_thread_rt();
     sh.finish_capture(n);
     if r.is_err() {
         sh.fail();
@@ -1062,12 +1080,23 @@ fn mix_thread(
 ) -> Result<RtSetup, CoreError> {
     let setup = rt_start(&rt_cfg, "notele-mix").inspect_err(|_| sh.fail())?;
     rt::mark_current_thread_rt();
+    let r = mix_loop(&mut mixer, &sh, handoff);
+    rt::unmark_current_thread_rt();
+    if r.is_err() {
+        sh.fail();
+    }
+    r.map(|()| setup)
+}
+
+/// The mix thread's steady loop; returns when capture has ended or on a
+/// fatal error.
+fn mix_loop(mixer: &mut Mixer, sh: &Shared, handoff: u64) -> Result<(), CoreError> {
     let mut next = 0u64;
     loop {
         // Wait for frame `next` to be captured.
         let captured = loop {
             if sh.should_abort() {
-                return Ok(setup);
+                return Ok(());
             }
             let c = sh.captured_count.load(Ordering::Acquire);
             if c > next {
@@ -1076,7 +1105,7 @@ fn mix_thread(
             if let Some(end) = sh.capture_ended()
                 && next >= end
             {
-                return Ok(setup);
+                return Ok(());
             }
             std::thread::sleep(POLL);
         };
@@ -1088,22 +1117,16 @@ fn mix_thread(
             while next + handoff <= tick && next + 1 < captured {
                 next += 1;
             }
-            sh.log(log_code::MIX_SKIPPED_LATE, first, next, tick);
+            sh.log(LOG_MIX, log_code::MIX_SKIPPED_LATE, first, next, tick);
         }
         let n = next;
         let b = (n % OUT_BUFFERS as u64) as usize;
         if sh.out_busy[b].load(Ordering::Acquire) {
-            sh.log(log_code::MIX_BUFFER_BUSY, n, b as u64, 0);
+            sh.log(LOG_MIX, log_code::MIX_BUFFER_BUSY, n, b as u64, 0);
             next += 1;
             continue;
         }
-        let m = match mixer.mix_frame(n, &sh, LayerWait::Deadline) {
-            Ok(m) => m,
-            Err(e) => {
-                sh.fail();
-                return Err(e);
-            }
-        };
+        let m = mixer.mix_frame(n, sh, LayerWait::Deadline)?;
         mixer.store(&m, &sh.out[b]);
         sh.mix_table.store(&MixNoteValues {
             frame: n,
@@ -1176,6 +1199,7 @@ fn output_thread(
         }
         k += 1;
     }
+    rt::unmark_current_thread_rt();
     if sh.state.load(Ordering::Acquire) != state::FAILED {
         sh.state.store(state::DRAINING, Ordering::Release);
         p.beat(&sh, None);
@@ -1193,12 +1217,14 @@ fn logger_thread(sh: Arc<Shared>) -> Vec<FrameRecord> {
             records.push(FrameRecord::from_words(&w));
             drained = true;
         }
-        while let Some(l) = sh.logs.pop() {
-            eprintln!("notele-video: {}", log_code::format(l));
-            drained = true;
+        for q in &sh.logs {
+            while let Some(l) = q.pop() {
+                eprintln!("notele-video: {}", log_code::format(l));
+                drained = true;
+            }
         }
-        sh.counters[counter::LOG_DROPPED]
-            .store(sh.logs.dropped() + sh.frames.dropped(), Ordering::Relaxed);
+        let dropped: u64 = sh.logs.iter().map(LogQueue::dropped).sum::<u64>() + sh.frames.dropped();
+        sh.counters[counter::LOG_DROPPED].store(dropped, Ordering::Relaxed);
         if !drained && sh.aux_stop.load(Ordering::Acquire) {
             break;
         }
@@ -1342,7 +1368,11 @@ impl VideoCore {
             picture: vec![0u8; picture_bytes],
             audio: vec![0i32; AUDIO_SAMPLES_MAX],
             audio_bytes: vec![0u8; spec.audio_capacity as usize],
-            anc: avcodec::anc_pool(ANC_POOL_PACKETS),
+            // Inputs reuse the packets already here (SPEC §3.4). The sim
+            // delivers two per frame and truncates a longer Vec, so start
+            // with exactly its count; an input with more packets grows the
+            // Vec once, on its first frame.
+            anc: avcodec::anc_pool(CAPTURE_ANC_PACKETS),
             anc_bytes: vec![0u8; HOUSE_ANC_CAPACITY as usize],
             channels,
             prev_seq: None,
@@ -1467,6 +1497,10 @@ impl VideoCore {
                     wait_ns: cfg.layers.offline_wait_ms.saturating_mul(1_000_000),
                 });
             }
+        }
+        if let Some(path) = &cfg.control.socket {
+            let h = super::control::spawn_control(path, core.control())?;
+            core.set_control_thread(h);
         }
         Ok(core)
     }

@@ -32,6 +32,12 @@ pub fn mark_current_thread_rt() {
     MARKED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Clears the flag: the steady loop has ended and the thread is about to
+/// drop its buffers and return (its real-time period is over).
+pub fn unmark_current_thread_rt() {
+    RT.with(|f| f.set(false));
+}
+
 /// `true` on a thread that called [`mark_current_thread_rt`]. Safe to call
 /// from a global allocator: a thread-local read and nothing else.
 pub fn is_rt_thread() -> bool {
@@ -146,11 +152,13 @@ mod tests {
         let seen = std::thread::spawn(|| {
             let a = is_rt_thread();
             mark_current_thread_rt();
-            (a, is_rt_thread())
+            let b = is_rt_thread();
+            unmark_current_thread_rt();
+            (a, b, is_rt_thread())
         })
         .join()
         .unwrap();
-        assert_eq!(seen, (false, true));
+        assert_eq!(seen, (false, true, false));
         assert!(!is_rt_thread(), "the flag does not leak across threads");
         assert!(rt_threads_marked() > before);
     }
