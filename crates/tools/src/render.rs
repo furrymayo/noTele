@@ -539,6 +539,7 @@ fn contact_sheet(gpu: &GpuContext, seed: u64, path: &std::path::Path) -> Result<
                         SurfacePoint::new(-3.5, 5.0),
                         SurfacePoint::new(-6.0, 3.0),
                     ],
+                    image: None,
                 },
                 white,
                 0.45,

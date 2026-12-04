@@ -127,6 +127,16 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools --release -- composite <clip dir> --out <file.mov>",
     },
+    // T-LOGO (card M2-12): image-filled areas from a graphics file on court
+    // poses, the texel the GPU sampled at every pixel against the f64
+    // reference (ACCEPTANCE §10.4 a); refusals reported. CI runs it on the
+    // committed data/graphics/bb-test.toml with lavapipe.
+    Registered {
+        id: "T-LOGO",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools --release -- eval logo --sport data/sports/basketball.toml --preset ncaa --graphics data/graphics/bb-test.toml",
+    },
     // T-IPC (card M4-01, D-033): torn reads detected and discarded under a
     // stress writer, version mismatch refused, no producer blocked by a
     // stalled reader or peer. The stress tests write their metrics and

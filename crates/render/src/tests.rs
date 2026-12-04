@@ -13,7 +13,7 @@ use notele_core::field::{CrownProfile, Surface, SurfaceModel};
 use notele_core::geometry::{FieldPoint, ImagePoint, ImageSize, SurfacePoint};
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Rgb709, Shape, Style};
 
-fn gpu() -> GpuContext {
+pub(crate) fn gpu() -> GpuContext {
     let g = GpuContext::new().expect("GPU adapter (lavapipe in CI)");
     eprintln!("adapter: {}", g.describe());
     g
@@ -179,6 +179,7 @@ fn gpu_area_fills_inside_and_composites_over() {
                 SurfacePoint::new(0.0, 10.0),
                 SurfacePoint::new(-20.0, 10.0),
             ],
+            image: None,
         },
         2.0,
         BLUE,
@@ -260,6 +261,7 @@ fn gpu_bad_item_draws_nothing() {
                 SurfacePoint::new(1.0, 0.0),
                 SurfacePoint::new(0.0, 1.0),
             ],
+            image: None,
         },
         1.0,
         BLUE,
@@ -673,6 +675,8 @@ fn gpu_oblique_ring_paints_exactly_the_band() {
 }
 
 // ---- the GPU colour keyer (card M2-04, D-027) ------------------------------
+
+mod image_tests;
 
 mod keyer_tests {
     use super::gpu;

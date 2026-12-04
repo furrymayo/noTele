@@ -21,7 +21,8 @@
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
 #      render-check --arcs (T-CONV GPU part, T-CONV.gpu-arcs, T-SYNLINE.analytic), the reduced
 #      SYN-P1 set (synth suite --set ci, synth verify, one clip regenerated)
-#      and T-SYNLINE on it (eval synline), T-MATTE, T-PASS (composite), the notele-ipc stress
+#      and T-SYNLINE on it (eval synline), T-MATTE, T-PASS (composite), T-LOGO
+#      (testimage + eval logo, M2-12), the notele-ipc stress
 #      tests (T-IPC, M4-01), the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
@@ -254,6 +255,22 @@ else
 fi
 echo "SYN-P1 reduced set + T-SYNLINE + T-MATTE + T-PASS: $(( $(date +%s) - syn_t0 )) s"
 rm -rf "$syn_dir"
+# T-LOGO (card M2-12): the image floor graphic. The committed test graphics
+# file names images that are never committed (SPEC §9.5, D-036 c); regenerate
+# them from their seeds with testimage (the file's hashes are those of exactly
+# these outputs), then eval logo samples them on seeded court poses against
+# the f64 reference.
+logo_t0=$(date +%s)
+logo_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/logo-ci-$NOTELE_RUN"
+echo "--- T-LOGO (testimage + eval logo on data/graphics/bb-test.toml, preset ncaa)"
+mkdir -p "$logo_dir"
+tools testimage --seed 1 --out "$logo_dir/test-1.png" \
+  && tools testimage --seed 2 --out "$logo_dir/test-2.png" --size 192x192 \
+  && tools eval logo --sport data/sports/basketball.toml --preset ncaa \
+       --graphics data/graphics/bb-test.toml --images "$logo_dir" \
+       --contact-sheet "$logo_dir/t-logo.ppm" || gates_rc=1
+echo "T-LOGO: $(( $(date +%s) - logo_t0 )) s"
+rm -rf "$logo_dir"
 # T-IPC (card M4-01, D-033): the notele-ipc stress tests, in release, one at
 # a time so the timing phases do not share the CPU with each other. Each test
 # writes its metrics (name=value lines); the report carries all of them, and

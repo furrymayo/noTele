@@ -305,6 +305,7 @@ pub fn measure(gpu: &GpuContext, s: AgreementSettings) -> Result<AgreementMeasur
                             SurfacePoint::new(0.0, 9.0),
                             SurfacePoint::new(-8.0, 5.0),
                         ],
+                        image: None,
                     },
                 ),
             ];

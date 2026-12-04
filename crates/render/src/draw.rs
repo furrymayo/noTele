@@ -16,14 +16,20 @@ use crate::drape::{
     DrapeStats, DrapedOutline, EdgeKind, ShapeError, ViewRegion, drape_outline, shape_outline,
 };
 use crate::gpu::{
-    GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform, u32_bytes,
+    GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform_with, u32_bytes,
 };
+use crate::image::{ANISOTROPY, IMAGE_FORMAT, ImageStore};
 use notele_core::camera::CameraModel;
 use notele_core::field::Surface;
 use notele_core::geometry::{ImagePoint, ImageSize};
-use notele_core::scene::{Graphic, GraphicId, Plane, Style};
+use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Style};
 use std::fmt;
 use wgpu::util::DeviceExt;
+
+/// `Paint` uniform of `field.wgsl`: six `vec4<f32>`.
+const PAINT_FLOATS: usize = 24;
+/// The T-LOGO texel debug target (`fs_cover_texel`).
+const TEXEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The second cover target: `tau x alpha` in red, alpha in alpha (so the
@@ -112,6 +118,54 @@ pub struct ItemStats {
     /// Tessellation shortfalls and the item's worst accepted chord, px
     /// (`chord_max_px`, SPEC §4.8).
     pub drape: DrapeStats,
+    /// Why an image-filled item was left undrawn, if it was (SPEC §9.4:
+    /// never a guess, never a block; the caller raises the alarm).
+    pub image_skip: Option<ImageSkip>,
+}
+
+/// Why an image-filled area was not drawn this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSkip {
+    /// The scene's image is not (yet) in the renderer's [`ImageStore`].
+    NotLoaded,
+    /// The surface has no closed form for the per-pixel unprojection
+    /// (a surveyed grid, SPEC §4.2).
+    SurfaceUnsupported,
+    /// The fill rectangle is empty or not finite.
+    BadRectangle,
+}
+
+impl fmt::Display for ImageSkip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImageSkip::NotLoaded => write!(f, "image not loaded"),
+            ImageSkip::SurfaceUnsupported => {
+                write!(f, "surface has no closed form for per-pixel sampling")
+            }
+            ImageSkip::BadRectangle => write!(f, "image rectangle is empty or not finite"),
+        }
+    }
+}
+
+/// The T-LOGO (a) debug readback: per pixel the texel coordinates the GPU
+/// sampled (`[0]`, `[1]`), 1 when inside the fill rectangle (`[2]`) and
+/// the polygon coverage (`[3]`); zeros where the item did not cover the
+/// pixel centre (stencil outside).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TexelMap {
+    pub raster: ImageSize,
+    pub texels: Vec<[f32; 4]>,
+}
+
+impl TexelMap {
+    pub fn at(&self, i: u32, j: u32) -> Option<[f32; 4]> {
+        if i >= self.raster.width || j >= self.raster.height {
+            return None;
+        }
+        self.texels
+            .get((j * self.raster.width + i) as usize)
+            .copied()
+    }
 }
 
 /// A layer read back to the CPU: premultiplied R'G'B'A, row-major, `f32`
@@ -184,10 +238,15 @@ pub struct FieldGraphicsRenderer {
     frame_buf: wgpu::Buffer,
     paint_layout: wgpu::BindGroupLayout,
     distance_group: wgpu::BindGroup,
+    image_layout: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    /// Bound for items without an image fill: 1 x 1 transparent.
+    no_image_group: wgpu::BindGroup,
     fill: wgpu::RenderPipeline,
     edge: wgpu::RenderPipeline,
     cover_inside: wgpu::RenderPipeline,
     cover_outside: wgpu::RenderPipeline,
+    cover_texel: wgpu::RenderPipeline,
 }
 
 impl FieldGraphicsRenderer {
@@ -296,9 +355,85 @@ impl FieldGraphicsRenderer {
             bind_group_layouts: &[Some(&paint_layout)],
             immediate_size: 0,
         });
+        // Image fill (SPEC §11.2): the item's texture and a trilinear,
+        // anisotropic sampler clamped at the edges (the shader masks the
+        // outside of the fill rectangle itself).
+        let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("graphic image"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("graphic image"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: 32.0,
+            compare: None,
+            anisotropy_clamp: ANISOTROPY,
+            border_color: None,
+        });
+        let no_image = device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("no image"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: IMAGE_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0u8; 8],
+        );
+        let no_image_view = no_image.create_view(&wgpu::TextureViewDescriptor::default());
+        let no_image_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("no image"),
+            layout: &image_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&no_image_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&image_sampler),
+                },
+            ],
+        });
         let cover_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cover"),
-            bind_group_layouts: &[Some(&paint_layout), Some(&distance_layout)],
+            bind_group_layouts: &[
+                Some(&paint_layout),
+                Some(&distance_layout),
+                Some(&image_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -434,6 +569,35 @@ impl FieldGraphicsRenderer {
             "fs_cover_outside",
             wgpu::CompareFunction::Equal,
         );
+        let cover_texel = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cover texel debug"),
+            layout: Some(&cover_layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_cover"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive,
+            depth_stencil: Some(stencil_state(
+                wgpu::CompareFunction::NotEqual,
+                wgpu::StencilOperation::Keep,
+                0,
+            )),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_cover_texel"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: TEXEL_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         Ok(FieldGraphicsRenderer {
             raster,
@@ -446,10 +610,14 @@ impl FieldGraphicsRenderer {
             frame_buf,
             paint_layout,
             distance_group,
+            image_layout,
+            image_sampler,
+            no_image_group,
             fill,
             edge,
             cover_inside,
             cover_outside,
+            cover_texel,
         })
     }
 
@@ -501,7 +669,29 @@ impl FieldGraphicsRenderer {
     }
 
     /// Draws one frame and reads the layer back. Items are composited in
-    /// order, each over the ones before (premultiplied "over").
+    /// order, each over the ones before (premultiplied "over"). Image fills
+    /// find their textures in `images`; an item whose image is not there
+    /// is left undrawn (`ItemStats::image_skip`).
+    pub fn draw_with(
+        &self,
+        gpu: &GpuContext,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+        images: &ImageStore,
+    ) -> Result<(Layer, Vec<ItemStats>), DrawError> {
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("field graphics"),
+            });
+        let stats = self.encode_with(gpu, &mut enc, cam, surface, items, images)?;
+        let layer = self.read_layer(gpu, enc)?;
+        Ok((layer, stats))
+    }
+
+    /// [`FieldGraphicsRenderer::draw_with`] without images: flat-colour
+    /// graphics only; an image-filled item is left undrawn.
     pub fn draw(
         &self,
         gpu: &GpuContext,
@@ -509,20 +699,10 @@ impl FieldGraphicsRenderer {
         surface: &dyn Surface,
         items: &[DrawItem<'_>],
     ) -> Result<(Layer, Vec<ItemStats>), DrawError> {
-        let mut enc = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("field graphics"),
-            });
-        let stats = self.encode(gpu, &mut enc, cam, surface, items)?;
-        let layer = self.read_layer(gpu, enc)?;
-        Ok((layer, stats))
+        self.draw_with(gpu, cam, surface, items, &ImageStore::new())
     }
 
-    /// Records the drawing of one frame into `enc` (clear, then every item
-    /// in order, each over the ones before) without submitting; the layer
-    /// and `tau x alpha` textures hold the result once `enc` has run. The
-    /// compositor appends its own passes to the same encoder.
+    /// [`FieldGraphicsRenderer::encode_with`] without images.
     pub fn encode(
         &self,
         gpu: &GpuContext,
@@ -531,10 +711,22 @@ impl FieldGraphicsRenderer {
         surface: &dyn Surface,
         items: &[DrawItem<'_>],
     ) -> Result<Vec<ItemStats>, DrawError> {
-        let prepared = self.prepare(cam, surface, items)?;
-        let device = &gpu.device;
-        gpu.queue
-            .write_buffer(&self.frame_buf, 0, &f32_bytes(&frame_uniform(cam)));
+        self.encode_with(gpu, enc, cam, surface, items, &ImageStore::new())
+    }
+
+    /// Records the drawing of one frame into `enc` (clear, then every item
+    /// in order, each over the ones before) without submitting; the layer
+    /// and `tau x alpha` textures hold the result once `enc` has run. The
+    /// compositor appends its own passes to the same encoder.
+    pub fn encode_with(
+        &self,
+        gpu: &GpuContext,
+        enc: &mut wgpu::CommandEncoder,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+        images: &ImageStore,
+    ) -> Result<Vec<ItemStats>, DrawError> {
         let clear = |view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -554,6 +746,135 @@ impl FieldGraphicsRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        self.encode_items(gpu, enc, cam, surface, items, images, None)
+    }
+
+    /// T-LOGO (a): draws `item` alone and reads back, per pixel inside its
+    /// polygon, the texel coordinates the GPU sampled (`fs_cover_texel`)
+    /// instead of colour. The layer textures are not touched.
+    pub fn draw_texel_map(
+        &self,
+        gpu: &GpuContext,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        item: &DrawItem<'_>,
+        images: &ImageStore,
+    ) -> Result<(TexelMap, ItemStats), DrawError> {
+        let size = wgpu::Extent3d {
+            width: self.raster.width,
+            height: self.raster.height,
+            depth_or_array_layers: 1,
+        };
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("texel debug"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TEXEL_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("texel debug"),
+            });
+        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear texel debug"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let stats = self.encode_items(
+            gpu,
+            &mut enc,
+            cam,
+            surface,
+            std::slice::from_ref(item),
+            images,
+            Some(&view),
+        )?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let bpr = self.raster.width * 16;
+        let padded = bpr.div_ceil(align) * align;
+        let bytes_len = u64::from(padded) * u64::from(self.raster.height);
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("texel readback"),
+            size: bytes_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(self.raster.height),
+                },
+            },
+            size,
+        );
+        gpu.queue.submit([enc.finish()]);
+        let bytes = gpu.map_staging(&staging)?;
+        let mut texels = Vec::with_capacity((self.raster.width * self.raster.height) as usize);
+        for row in bytes.chunks_exact(padded as usize) {
+            for px in row[..bpr as usize].as_chunks::<16>().0 {
+                let c = |k: usize| {
+                    f32::from_le_bytes([px[4 * k], px[4 * k + 1], px[4 * k + 2], px[4 * k + 3]])
+                };
+                texels.push([c(0), c(1), c(2), c(3)]);
+            }
+        }
+        let st = stats.into_iter().next().unwrap_or_default();
+        Ok((
+            TexelMap {
+                raster: self.raster,
+                texels,
+            },
+            st,
+        ))
+    }
+
+    /// The per-item passes. With `texel_target`, the cover pass writes
+    /// texel coordinates to it instead of colour to the layer.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_items(
+        &self,
+        gpu: &GpuContext,
+        enc: &mut wgpu::CommandEncoder,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+        images: &ImageStore,
+        texel_target: Option<&wgpu::TextureView>,
+    ) -> Result<Vec<ItemStats>, DrawError> {
+        let prepared = self.prepare(cam, surface, items)?;
+        let device = &gpu.device;
+        let quadric = surface.quadric();
+        gpu.queue.write_buffer(
+            &self.frame_buf,
+            0,
+            &f32_bytes(&frame_uniform_with(cam, quadric.map_or(0.0, |q| q.k_per_m))),
+        );
         let (w, h) = (f64::from(self.raster.width), f64::from(self.raster.height));
         let mut stats = Vec::with_capacity(items.len());
         for (item, d) in items.iter().zip(&prepared) {
@@ -580,6 +901,60 @@ impl FieldGraphicsRenderer {
                 stats.push(st);
                 continue;
             }
+            // Image fill (SPEC §9.1, §11.2): the texture, the anchor frame
+            // and the rectangle; or the reasons the item is left undrawn.
+            let mut fill_rows = [[0.0f32; 4], [0.0; 4], [1.0, 1.0, 0.0, 0.0]];
+            let mut image_group: Option<wgpu::BindGroup> = None;
+            if let Some(ai) = item.graphic.shape.image() {
+                let Anchor::Field {
+                    origin,
+                    heading_rad,
+                } = item.graphic.anchor
+                else {
+                    stats.push(st);
+                    continue;
+                };
+                if !ai.is_valid() {
+                    st.image_skip = Some(ImageSkip::BadRectangle);
+                    stats.push(st);
+                    continue;
+                }
+                if quadric.is_none() {
+                    st.image_skip = Some(ImageSkip::SurfaceUnsupported);
+                    stats.push(st);
+                    continue;
+                }
+                let Some(tex) = images.get(ai.image) else {
+                    st.image_skip = Some(ImageSkip::NotLoaded);
+                    stats.push(st);
+                    continue;
+                };
+                let (s, c) = heading_rad.sin_cos();
+                fill_rows = [
+                    [origin.x as f32, origin.y as f32, c as f32, s as f32],
+                    [
+                        ai.x_min_m as f32,
+                        ai.x_max_m as f32,
+                        ai.y_min_m as f32,
+                        ai.y_max_m as f32,
+                    ],
+                    [tex.width as f32, tex.height as f32, 1.0, 0.0],
+                ];
+                image_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("graphic image"),
+                    layout: &self.image_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&tex.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.image_sampler),
+                        },
+                    ],
+                }));
+            }
             let rel32: Vec<f32> = d.rel.iter().flat_map(|r| r.map(|c| c as f32)).collect();
             let n = d.rel.len();
             let mut fan: Vec<u32> = Vec::with_capacity(3 * n);
@@ -598,7 +973,8 @@ impl FieldGraphicsRenderer {
             st.drawn = true;
             st.vertices = n;
             st.edges = edges.len() / 6;
-            let paint = [
+            let mut paint = Vec::with_capacity(PAINT_FLOATS);
+            paint.extend_from_slice(&[
                 style.colour.r,
                 style.colour.g,
                 style.colour.b,
@@ -614,7 +990,11 @@ impl FieldGraphicsRenderer {
                 bounds[1] as f32,
                 bounds[2] as f32,
                 bounds[3] as f32,
-            ];
+            ]);
+            for row in &fill_rows {
+                paint.extend_from_slice(row);
+            }
+            debug_assert_eq!(paint.len(), PAINT_FLOATS);
             let init = |label: &str, bytes: &[u8], usage| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
@@ -705,21 +1085,43 @@ impl FieldGraphicsRenderer {
                         },
                     })
                 };
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("cover"),
-                    color_attachments: &[attach(&self.layer_view), attach(&self.aux_view)],
-                    depth_stencil_attachment: Some(stencil_attachment(wgpu::LoadOp::Load)),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rp.set_bind_group(0, &group, &[]);
-                rp.set_bind_group(1, &self.distance_group, &[]);
-                rp.set_stencil_reference(0);
-                rp.set_pipeline(&self.cover_inside);
-                rp.draw(0..6, 0..1);
-                rp.set_pipeline(&self.cover_outside);
-                rp.draw(0..6, 0..1);
+                let image_group = image_group.as_ref().unwrap_or(&self.no_image_group);
+                match texel_target {
+                    None => {
+                        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("cover"),
+                            color_attachments: &[attach(&self.layer_view), attach(&self.aux_view)],
+                            depth_stencil_attachment: Some(stencil_attachment(wgpu::LoadOp::Load)),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        rp.set_bind_group(0, &group, &[]);
+                        rp.set_bind_group(1, &self.distance_group, &[]);
+                        rp.set_bind_group(2, image_group, &[]);
+                        rp.set_stencil_reference(0);
+                        rp.set_pipeline(&self.cover_inside);
+                        rp.draw(0..6, 0..1);
+                        rp.set_pipeline(&self.cover_outside);
+                        rp.draw(0..6, 0..1);
+                    }
+                    Some(target) => {
+                        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("cover texel debug"),
+                            color_attachments: &[attach(target)],
+                            depth_stencil_attachment: Some(stencil_attachment(wgpu::LoadOp::Load)),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        rp.set_bind_group(0, &group, &[]);
+                        rp.set_bind_group(1, &self.distance_group, &[]);
+                        rp.set_bind_group(2, image_group, &[]);
+                        rp.set_stencil_reference(0);
+                        rp.set_pipeline(&self.cover_texel);
+                        rp.draw(0..6, 0..1);
+                    }
+                }
             }
             stats.push(st);
         }

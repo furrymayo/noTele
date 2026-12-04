@@ -208,8 +208,24 @@ pub(crate) struct StripeTemplate {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TemplateShape {
     Stripe(Box<StripeTemplate>),
-    Area { vertices: Vec<PointComp> },
+    Area {
+        vertices: Vec<PointComp>,
+        /// `area.image` (graphics files only, docs/SPEC.md §9.5).
+        image: Option<Box<ImageComp>>,
+    },
     Arc(Box<ArcComp>),
+}
+
+/// `image = { id, x_min, x_max, y_min, y_max }` on an area (docs/SPEC.md
+/// §9.5): the image id as written and the rectangle's four lengths.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImageComp {
+    pub id: crate::scene::ImageId,
+    pub x_min: Comp,
+    pub x_max: Comp,
+    pub y_min: Comp,
+    pub y_max: Comp,
+    pub key: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

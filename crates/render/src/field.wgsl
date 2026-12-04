@@ -34,6 +34,10 @@ struct Frame {
     radial: vec4<f32>,
     // raster width px, raster height px, unused, unused.
     raster: vec4<f32>,
+    // Projection centre in the field frame, m (xyz), and the surface's
+    // closed form `z = -k y^2` (w = k per m; 0 for a flat field) for the
+    // per-pixel unprojection of image fills (SPEC §11.2; card M2-12).
+    centre: vec4<f32>,
 };
 
 struct Paint {
@@ -45,6 +49,14 @@ struct Paint {
     edge: vec4<f32>,
     // cover quad: min u, min v, max u, max v, px.
     bounds: vec4<f32>,
+    // Image fill (SPEC §9.1, §11.2): anchor origin x, y (m), cos and sin of
+    // the anchor heading.
+    anchor: vec4<f32>,
+    // Image fill: the local rectangle x_min, x_max, y_min, y_max (m).
+    rect: vec4<f32>,
+    // Image fill: width and height in texels, 1 when this item has an
+    // image fill (0: flat colour), unused.
+    image: vec4<f32>,
 };
 
 // Field-frame vector from the projection centre to a point -> distorted
@@ -69,6 +81,85 @@ fn image_to_clip(f: Frame, p: vec2<f32>) -> vec4<f32> {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> paint: Paint;
 @group(1) @binding(0) var edge_distance: texture_2d<f32>;
+// The item's image (premultiplied R'G'B'A, mipmapped) and its sampler; a
+// 1 x 1 transparent texture for items without an image fill.
+@group(2) @binding(0) var image_tex: texture_2d<f32>;
+@group(2) @binding(1) var image_samp: sampler;
+
+// ---- image fill: the surface point under a pixel (SPEC §4.7, §11.2) ----
+
+// Distorted image position -> undistorted normalised coordinates: Newton on
+// the radial model's g(r) = r (1 + k1 r^2 + k2 r^4) = r_d, from r = r_d.
+// The CPU clips graphics to the lens's valid region, where g is monotonic,
+// so the iteration converges there; elsewhere the result is masked off by
+// the stencil and the rectangle test.
+fn undistort_normalised(f: Frame, p: vec2<f32>) -> vec2<f32> {
+    let d = (p - f.lens.yz) / f.lens.x;
+    let rd = length(d);
+    var r = rd;
+    for (var i = 0; i < 8; i++) {
+        let r2 = r * r;
+        let g = r * (1.0 + r2 * (f.radial.x + f.radial.y * r2)) - rd;
+        let dg = 1.0 + r2 * (3.0 * f.radial.x + 5.0 * f.radial.y * r2);
+        if (dg > 1e-6) {
+            r = r - g / dg;
+        }
+    }
+    var scale = 1.0;
+    if (rd > 0.0) {
+        scale = r / rd;
+    }
+    return d * scale;
+}
+
+// Where the ray through the pixel centre `p` meets `z = -k y^2` (field
+// frame), as the anchor-local point and a hit flag (z). The ray is
+// C + t D with D = R^T (n, 1); the surface equation is a quadratic in t
+// (linear for k = 0); the nearer positive root is the hit.
+fn local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
+    let n = undistort_normalised(f, p);
+    let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
+    let c = f.centre.xyz;
+    let k = f.centre.w;
+    let qa = k * d.y * d.y;
+    let qb = 2.0 * k * c.y * d.y + d.z;
+    let qc = k * c.y * c.y + c.z;
+    var t = -1.0;
+    if (abs(qa) < 1e-12) {
+        if (abs(qb) > 1e-12) {
+            t = -qc / qb;
+        }
+    } else {
+        let disc = qb * qb - 4.0 * qa * qc;
+        if (disc >= 0.0) {
+            let sq = sqrt(disc);
+            let t1 = (-qb - sq) / (2.0 * qa);
+            let t2 = (-qb + sq) / (2.0 * qa);
+            let lo = min(t1, t2);
+            let hi = max(t1, t2);
+            t = select(hi, lo, lo > 0.0);
+        }
+    }
+    let hit = t > 0.0;
+    let tt = max(t, 0.0);
+    let hx = c.x + tt * d.x - paint.anchor.x;
+    let hy = c.y + tt * d.y - paint.anchor.y;
+    let ch = paint.anchor.z;
+    let sh = paint.anchor.w;
+    return vec3<f32>(ch * hx + sh * hy, -sh * hx + ch * hy, select(0.0, 1.0, hit));
+}
+
+// Texel coordinates of the image under pixel `p` (SPEC §9.1: column u
+// along local +x, row v toward local -y), z = 1 when inside the rectangle
+// on a surface hit.
+fn texel_under_pixel(p: vec2<f32>) -> vec3<f32> {
+    let l = local_under_pixel(frame, p);
+    let r = paint.rect;
+    let s = (l.x - r.x) / (r.y - r.x);
+    let t = (r.w - l.y) / (r.w - r.z);
+    let inside = l.z > 0.5 && s >= 0.0 && s <= 1.0 && t >= 0.0 && t <= 1.0;
+    return vec3<f32>(s * paint.image.x, t * paint.image.y, select(0.0, 1.0, inside));
+}
 
 // ---- pass 1: fill (stencil only) ----
 
@@ -171,22 +262,47 @@ struct CoverOut {
     @location(1) aux: vec4<f32>,
 };
 
-fn shade(a: f32) -> CoverOut {
-    let alpha = a * paint.colour.a;
+// `a` is the polygon coverage; `pos` the pixel centre. A flat colour is
+// `paint.colour`; an image fill (SPEC §11.2) is the image's premultiplied
+// sample under the pixel (trilinear, anisotropic; the texel footprint from
+// the screen-space derivatives of the texel coordinates), transparent
+// outside the fill rectangle, and the style colour is ignored. The sample
+// is taken unconditionally (uniform control flow for the derivatives).
+fn shade(pos: vec2<f32>, a: f32) -> CoverOut {
+    let tex = texel_under_pixel(pos);
+    let uv = tex.xy / paint.image.xy;
+    let s = textureSample(image_tex, image_samp, uv);
+    let use_image = paint.image.z > 0.5;
+    let gain = a * paint.colour.a;
+    let flat = vec4<f32>(paint.colour.rgb, 1.0);
+    let img = s * tex.z;
+    let fill = select(flat, img, use_image);
+    let alpha = fill.a * gain;
     var out: CoverOut;
-    out.layer = vec4<f32>(paint.colour.rgb * alpha, alpha);
+    out.layer = vec4<f32>(fill.rgb * gain, alpha);
     out.aux = vec4<f32>(paint.edge.z * alpha, paint.edge.w * alpha, 0.0, alpha);
     return out;
 }
 
 @fragment
 fn fs_cover_inside(@builtin(position) pos: vec4<f32>) -> CoverOut {
-    return shade(coverage(pos.xy, true));
+    return shade(pos.xy, coverage(pos.xy, true));
 }
 
 @fragment
 fn fs_cover_outside(@builtin(position) pos: vec4<f32>) -> CoverOut {
-    return shade(coverage(pos.xy, false));
+    return shade(pos.xy, coverage(pos.xy, false));
+}
+
+// T-LOGO (a) debug target: the texel coordinates the GPU samples at each
+// pixel centre inside the polygon (x, y), 1 when inside the fill rectangle
+// (z), the polygon coverage (w). Written unblended to an `Rgba32Float`
+// target so the comparison with the `f64` reference is not limited by the
+// layer's half floats.
+@fragment
+fn fs_cover_texel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let tex = texel_under_pixel(pos.xy);
+    return vec4<f32>(tex.x, tex.y, tex.z, coverage(pos.xy, true));
 }
 
 // ---- T-CONV GPU part: the same projection over a batch of points ----

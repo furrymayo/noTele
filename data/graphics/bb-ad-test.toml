@@ -1,0 +1,63 @@
+# noTele test graphics file (docs/SPEC.md §9.5, card M2-12): the same
+# generated test image stretched along the +y sideline apron ad strip
+# (`ad_strip_sideline_*`, outside the boundary line, inside the extent) and,
+# clipped by a polygon narrower than its fill rectangle, on the +x end apron
+# strip rotated to read for a camera looking along +x. Exercises an anchor
+# with a heading and a polygon that clips the image (SPEC §9.1).
+#
+# Images are never committed (SPEC §9.5, D-036 c):
+#   notele-tools testimage --seed 1 --out <dir>/test-1.png              (256 x 256)
+
+format = "notele-graphics"
+schema_version = 1
+sport = "basketball"
+
+[[image]]
+id = "test-1"
+path = "test-1.png"
+sha256 = "e301760e281ea944366859989446dd59d9663cdb86a54b949a92f07f72b91eec"
+
+# Sideline strip: the whole strip, the image stretched to it.
+[[graphic]]
+id = 1101
+name = "test_ad_sideline"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 12
+shape = "area"
+vertices = [
+  { x = "ad_strip_sideline_x_min", y = "ad_strip_sideline_y_min" },
+  { x = "ad_strip_sideline_x_max", y = "ad_strip_sideline_y_min" },
+  { x = "ad_strip_sideline_x_max", y = "ad_strip_sideline_y_max" },
+  { x = "ad_strip_sideline_x_min", y = "ad_strip_sideline_y_max" },
+]
+image = { id = "test-1", x_min = "ad_strip_sideline_x_min", x_max = "ad_strip_sideline_x_max", y_min = "ad_strip_sideline_y_min", y_max = "ad_strip_sideline_y_max" }
+colour = [0, 0, 0]
+opacity = 0.9
+texture_through = 0.3
+edge_px = 1.5
+
+# End strip, anchored at its centre and turned a quarter turn so the image
+# reads along the strip; the polygon is a hexagon inside the fill
+# rectangle, so the image is clipped by it.
+[[graphic]]
+id = 1102
+name = "test_ad_end"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 12
+anchor = { x = "(ad_strip_end_x_min + ad_strip_end_x_max) / 2", y = "0 ft", heading = 1.5707963267948966 }
+shape = "area"
+vertices = [
+  { x = "-(ad_strip_end_y_max - ad_strip_end_y_min) / 2 + 3 ft", y = "-(ad_strip_end_x_max - ad_strip_end_x_min) / 2" },
+  { x = "(ad_strip_end_y_max - ad_strip_end_y_min) / 2 - 3 ft", y = "-(ad_strip_end_x_max - ad_strip_end_x_min) / 2" },
+  { x = "(ad_strip_end_y_max - ad_strip_end_y_min) / 2", y = "0 ft" },
+  { x = "(ad_strip_end_y_max - ad_strip_end_y_min) / 2 - 3 ft", y = "(ad_strip_end_x_max - ad_strip_end_x_min) / 2" },
+  { x = "-(ad_strip_end_y_max - ad_strip_end_y_min) / 2 + 3 ft", y = "(ad_strip_end_x_max - ad_strip_end_x_min) / 2" },
+  { x = "-(ad_strip_end_y_max - ad_strip_end_y_min) / 2", y = "0 ft" },
+]
+image = { id = "test-1", x_min = "-(ad_strip_end_y_max - ad_strip_end_y_min) / 2", x_max = "(ad_strip_end_y_max - ad_strip_end_y_min) / 2", y_min = "-(ad_strip_end_x_max - ad_strip_end_x_min) / 2", y_max = "(ad_strip_end_x_max - ad_strip_end_x_min) / 2" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0.2
+edge_px = 1.5

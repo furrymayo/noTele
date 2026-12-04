@@ -633,6 +633,7 @@ mod gpu {
                     SurfacePoint::new(-10.0, -5.0),
                     SurfacePoint::new(-30.0, -5.0),
                 ],
+                image: None,
             },
             3.0,
             BLUE,

@@ -52,6 +52,15 @@ Direct dependencies are pinned in the root `Cargo.toml` (`[workspace.dependencie
 | `futures-util` | 0.3.34 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`glib`, with the `file` feature); also a `wgpu` dependency for another target or a disabled feature | built only with the `file` feature |
 | `gpu-allocator` | 0.28.0 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-hal`): GPU memory allocation | built on Linux only |
 | `half` | 2.7.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu-types`, `naga`): f16 | — |
+| `png` | =0.18.1 | MIT OR Apache-2.0 | active (image-rs) | `notele-render`: PNG decode for image graphics and the `testimage` encoder (SPEC §6.2, §9.5, card M2-12); `default-features = false`; the decoder's colour-metadata chunks are read by `crates/render/src/image.rs` and never applied: `iCCP` and any `gAMA`/`cHRM` other than the sRGB values are refused, an `sRGB` chunk (any rendering intent) is accepted, a non-sRGB `cICP` and the HDR `mDCV`/`cLLI` chunks are refused | — |
+| `fdeflate` | 0.3.7 | MIT OR Apache-2.0 | active (image-rs) | transitive (`png`): fast inflate for the common case | — |
+| `flate2` | 1.1.11 | MIT OR Apache-2.0 | active (rust-lang) | transitive (`png`): inflate fallback and the encoder's deflate (`miniz_oxide` backend; the `zlib-rs` backend is lock only) | — |
+| `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 | active (Frommi) | transitive (`png`) | — |
+| `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | active (Frommi) | transitive (`flate2`) | — |
+| `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | active (srijs) | transitive (`png`, `flate2`): PNG chunk CRCs | — |
+| `simd-adler32` | 0.3.10 | MIT | transitive, not assessed | transitive (`fdeflate`, `miniz_oxide`): zlib Adler-32 | — |
+| `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | transitive, not assessed | transitive (`miniz_oxide`) | used under MIT |
+| `zlib-rs` | 0.6.9 | Zlib | transitive, not assessed | in `Cargo.lock` only (an optional `flate2` backend `png` does not enable) | not compiled |
 | `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | transitive, not assessed | transitive (`wgpu`) | built on Linux only |
 | `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | active (rust-lang) | transitive (`wgpu`, via `indexmap`) | — |
 | `indexmap` | 2.14.2 | Apache-2.0 OR MIT | active (indexmap-rs) | transitive (`wgpu`; also `toml`'s `preserve_order` feature, off) | — |

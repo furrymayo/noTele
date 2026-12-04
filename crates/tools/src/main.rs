@@ -29,6 +29,7 @@ mod conv;
 mod eval;
 mod fileio;
 mod lint;
+mod logo;
 mod matte;
 mod record_ndi;
 mod render;
@@ -114,6 +115,21 @@ evaluation (docs/ACCEPTANCE.md):
                    clips inside the graphics footprint: occluder_painted <= 0.5 %,
                    field_holes <= 2 % (T-MATTE; default preset
                    data/keyer/syn-p1.toml; needs a GPU adapter)
+  eval logo --sport <file> --preset <name> [--param <name>=<value>]... --graphics <file>
+            [--images <dir>] [--poses <n>] [--seed <n>] [--contact-sheet <file.ppm>]
+                   image-filled areas of a graphics file (docs/SPEC.md §9.5) on
+                   seeded court poses: the texel the GPU sampled at every pixel
+                   vs the f64 reference, max 0.05 px (T-LOGO a); refused images
+                   (SPEC §6.2, hash, size) reported, their graphics undrawn;
+                   --images: where testimage wrote the file's images (default:
+                   beside the graphics file, else $NOTELE_DATA/images; test
+                   images are never committed)
+
+image graphics (docs/SPEC.md §6.2, §9.5, docs/DECISIONS.md D-036 c):
+  testimage --seed <n> --out <file.png> [--size <w>x<h>]
+                   a licence-clean fiducial test image (corner and edge crosses,
+                   gamut patches, alpha ramp; no text or marks) as 16-bit sRGB
+                   PNG; prints the SHA-256 for a graphics file's [[image]] row
 
 offline compositor (docs/SPEC.md §11.2, §11.3, docs/DECISIONS.md D-034; needs a GPU adapter):
   composite <synth clip dir> --out <file.mov> [--layout v210|planar16] [--frames <n>]
@@ -192,6 +208,7 @@ fn run(args: &[String]) -> u8 {
         "conv" => conv::main(rest),
         "composite" => composite::main(rest),
         "render-check" => render::main(rest),
+        "testimage" => logo::testimage_main(rest),
         "report" => report::cli::main(rest),
         "sport" => sport::main(rest),
         "synth" => synth::main(rest),

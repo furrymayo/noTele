@@ -101,6 +101,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         Some("synline") => synline_main(&args[1..]),
         Some("fileio") => crate::fileio::main(&args[1..]),
         Some("matte") => crate::matte::eval::main(&args[1..]),
+        Some("logo") => crate::logo::eval_main(&args[1..]),
         Some(other) => Err(format!(
             "eval: unknown evaluation '{other}'\n{USAGE}\n{}",
             crate::matte::eval::USAGE

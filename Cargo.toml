@@ -45,6 +45,11 @@ gstreamer-video = { version = "=0.25.4", features = ["v1_24"] }
 # docs/SPEC.md §13, §16): `shm_open`, `ftruncate`, `mmap`, `clock_gettime`.
 # Used only inside the crate's one `unsafe` module (D-033).
 libc = { version = "=0.2.191" }
+# PNG decode and encode for image-filled graphics (card M2-12, docs/SPEC.md
+# §6.2, §9.5): `notele-render` loads and converts a logo once, off the frame
+# path; `notele-tools testimage` writes the licence-clean test images. No
+# optional features.
+png = { version = "=0.18.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

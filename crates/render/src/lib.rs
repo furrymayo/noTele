@@ -35,8 +35,10 @@ pub mod compositor;
 pub mod drape;
 pub mod draw;
 pub mod gpu;
+pub mod image;
 pub mod keyer;
 pub mod synline;
+pub mod testimage;
 
 pub use draw::{DrawError, DrawItem, FieldGraphicsRenderer, ItemStats, Layer};
 pub use gpu::{GpuContext, GpuError};
