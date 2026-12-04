@@ -180,7 +180,7 @@ if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/de
   cargo clippy -p notele-io --features file --all-targets --locked -- -D warnings
   cargo clippy -p notele-tools --features fileio --all-targets --locked -- -D warnings
   NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-io --features file --locked -- --nocapture
-  # The video core's file input and output (card M4-02, D-034) build on the
+  # The video core's file input and output (card M4-02, D-035) build on the
   # same backend.
   cargo clippy -p notele-engine --features file --all-targets --locked -- -D warnings
   cargo test -p notele-engine --features file --locked video::
@@ -295,7 +295,7 @@ else
   gates_rc=1
 fi
 rm -rf "$ipc_dir"
-# The video core's Prove run (card M4-02, D-034; T-PASS, T-AV, T-INPUT on
+# The video core's Prove run (card M4-02, D-035; T-PASS, T-AV, T-INPUT on
 # the test signal): RealTime at the house raster with input faults and a
 # late, then dead, test render; every presented frame is checked. A
 # non-zero exit (a bad frame, a changed sample outside the layer, wrong

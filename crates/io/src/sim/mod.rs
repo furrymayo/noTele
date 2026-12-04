@@ -576,7 +576,7 @@ impl<I: VideoInput> Scripted<I> {
         CaptureInfo {
             device_sequence: n,
             // No clock here; the video core stamps `captured_at` itself
-            // with `notele_ipc::now()` (D-034).
+            // with `notele_ipc::now()` (D-035).
             received_at: MonoNs(0),
             timecode: None,
             audio_samples: 0,

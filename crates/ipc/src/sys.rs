@@ -2,7 +2,7 @@
 //! shared memory (`shm_open`, `ftruncate`, `mmap`, `munmap`, `shm_unlink`),
 //! raw byte copies into and out of a mapping, atomic views of 8-byte words in
 //! it, `clock_gettime(CLOCK_MONOTONIC)`, and the real-time thread setup the
-//! video core applies to its capture, mix and output threads (D-034:
+//! video core applies to its capture, mix and output threads (D-035:
 //! [`set_thread_fifo`], [`pin_thread`], [`lock_memory`]).
 //!
 //! Everything here is wrapped in a safe, bounds-checked interface. No Rust
@@ -55,7 +55,7 @@ fn unsupported(what: &str) -> io::Error {
 }
 
 /// Puts the calling thread under `SCHED_FIFO` at `priority` (1..=99) with
-/// `pthread_setschedparam` (SPEC §3.4, D-034). Linux only; elsewhere
+/// `pthread_setschedparam` (SPEC §3.4, D-035). Linux only; elsewhere
 /// `ErrorKind::Unsupported`. Without the capability the kernel answers
 /// `EPERM`, which comes back as `ErrorKind::PermissionDenied`.
 pub fn set_thread_fifo(priority: i32) -> Result<(), io::Error> {
@@ -89,7 +89,7 @@ pub fn set_thread_fifo(priority: i32) -> Result<(), io::Error> {
     }
 }
 
-/// Pins the calling thread to `cpus` with `sched_setaffinity` (D-034).
+/// Pins the calling thread to `cpus` with `sched_setaffinity` (D-035).
 /// Linux only; elsewhere `ErrorKind::Unsupported`. An empty list or a CPU
 /// index at or above `CPU_SETSIZE` is `ErrorKind::InvalidInput`.
 pub fn pin_thread(cpus: &[usize]) -> Result<(), io::Error> {
@@ -133,7 +133,7 @@ pub fn pin_thread(cpus: &[usize]) -> Result<(), io::Error> {
 }
 
 /// Locks every current and future page of the process in memory with
-/// `mlockall(MCL_CURRENT | MCL_FUTURE)` (D-034). Linux only; elsewhere
+/// `mlockall(MCL_CURRENT | MCL_FUTURE)` (D-035). Linux only; elsewhere
 /// `ErrorKind::Unsupported`. Tests never call this.
 pub fn lock_memory() -> Result<(), io::Error> {
     #[cfg(target_os = "linux")]
@@ -485,7 +485,7 @@ mod tests {
         assert!(a.0 > 0 && b >= a);
     }
 
-    /// D-034: on Linux the call either succeeds (a host that grants
+    /// D-035: on Linux the call either succeeds (a host that grants
     /// `SCHED_FIFO`) or is refused with `EPERM`; it never panics. A bad
     /// priority is refused before the kernel is asked.
     #[cfg(target_os = "linux")]
@@ -516,7 +516,7 @@ mod tests {
     }
 
     /// Off Linux every real-time setting is reported as unsupported, so the
-    /// video core records it and goes on (D-034).
+    /// video core records it and goes on (D-035).
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn rt_setup_is_unsupported_off_linux() {

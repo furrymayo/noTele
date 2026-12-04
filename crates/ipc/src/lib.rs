@@ -38,7 +38,7 @@ pub mod msg;
 pub mod names;
 pub mod status;
 // Scoped `unsafe` exception (docs/SPEC.md §16, D-033): POSIX shared memory,
-// the monotonic clock and the real-time thread setup calls (D-034). The only
+// the monotonic clock and the real-time thread setup calls (D-035). The only
 // module with this attribute; see `crates/ipc/Cargo.toml` and the test
 // `unsafe_is_confined_to_sys`.
 #[allow(unsafe_code)]

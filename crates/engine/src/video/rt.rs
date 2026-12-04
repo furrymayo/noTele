@@ -1,4 +1,4 @@
-//! Real-time thread setup and the RT flag (SPEC §3.4, D-034).
+//! Real-time thread setup and the RT flag (SPEC §3.4, D-035).
 //!
 //! The video core's capture, mix and output threads call [`apply_rt`] with
 //! the `[rt]` configuration when they start and [`mark_current_thread_rt`]
@@ -8,7 +8,7 @@
 //! allocator to prove it, and [`rt_threads_marked`] proves the flag was set.
 //!
 //! The scheduling calls themselves live in `notele_ipc::sys` (the one
-//! `unsafe` module, D-033 extended by D-034); this module only applies them
+//! `unsafe` module, D-033 extended by D-035); this module only applies them
 //! and records what happened.
 
 use std::cell::Cell;

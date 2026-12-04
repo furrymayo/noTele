@@ -10,7 +10,7 @@
 //! | [`layer`] | §11.3 the layer tile encoding shared with the render |
 //! | [`mix`] | §11.3, T-PASS the Planar16 and v210 mixers and the reference formula |
 //! | [`testrender`] | §11.3 the built-in test render's deterministic layer |
-//! | [`rt`] | §3.4 the real-time thread flag and scheduling setup (D-034) |
+//! | [`rt`] | §3.4 the real-time thread flag and scheduling setup (D-035) |
 //! | [`sink`] | §5.1, §12.1 output sinks: null, the checker (T-PASS, T-AV), file |
 //! | [`core`] | §3.2, §5, §13 the video core: rings, threads, both modes |
 //! | [`control`] | §13.4 the local control socket: status, mix enable/disable |
