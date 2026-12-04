@@ -2,15 +2,17 @@
 //!
 //! A family is evaluated once per loop instance (`i`, optionally `j`); the
 //! instance is kept when `when` holds. Polygons are normalised to
-//! counter-clockwise winding; every point must lie inside the extent.
+//! counter-clockwise winding; every point must lie inside the extent. Arcs
+//! are validated and normalised by [`ArcBand::new`] (positive sweep) and the
+//! whole band must lie inside the extent.
 
 use std::collections::HashSet;
 
-use super::def::{Comp, FamilyDef, FamilyShape, PointComp};
+use super::def::{ArcComp, Comp, FamilyDef, FamilyShape, PointComp};
 use super::error::Sink;
 use super::expr::eval::{Env, eval, is_true};
 use super::load::report_eval_error;
-use crate::field::{FieldExtent, Marking, MarkingGeometry};
+use crate::field::{ArcBand, ArcError, FieldExtent, Marking, MarkingGeometry};
 use crate::geometry::SurfacePoint;
 
 /// Smallest polygon area accepted, square metres.
@@ -110,6 +112,72 @@ impl Gen<'_, '_, '_> {
         );
         self.once(pc_key, |sink| sink.span(pc_span, pc_key, msg.clone()));
         false
+    }
+
+    /// Evaluates and validates an arc family instance; `None` after
+    /// reporting (once per key) when a value fails or the band does not fit.
+    fn arc(&mut self, id: &str, arc: &ArcComp, extent: &FieldExtent) -> Option<ArcBand> {
+        let centre = self.point(&arc.centre);
+        let radius = self.eval(&arc.radius);
+        let start = self.eval(&arc.start);
+        let sweep = self.eval(&arc.sweep);
+        let width = self.eval(&arc.width);
+        let (Some(centre), Some(radius), Some(start), Some(sweep), Some(width)) =
+            (centre, radius, start, sweep, width)
+        else {
+            return None;
+        };
+        let band = match ArcBand::new(centre, radius, start, sweep, width) {
+            Ok(band) => band,
+            Err(e) => {
+                let ctx = self.context();
+                let (c, msg) = match e {
+                    ArcError::BadWidth => (
+                        &arc.width,
+                        format!("arc width evaluates to {width} m {ctx}: must be > 0"),
+                    ),
+                    ArcError::RadiusTooSmall => (
+                        &arc.radius,
+                        format!(
+                            "arc radius evaluates to {radius} m {ctx}: must be greater than half the width ({} m)",
+                            width / 2.0
+                        ),
+                    ),
+                    ArcError::BadSweep => (
+                        &arc.sweep,
+                        format!(
+                            "arc sweep evaluates to {sweep} rad {ctx}: must be non-zero and at most 2 pi in magnitude"
+                        ),
+                    ),
+                    // Evaluated values are always finite; kept for totality.
+                    ArcError::NotFinite => (&arc.centre.x, format!("{e} {ctx}")),
+                };
+                self.once(&c.key, |sink| sink.span(c.span, &c.key, msg.clone()));
+                return None;
+            }
+        };
+        let b = band.bounds();
+        let corners = [
+            SurfacePoint::new(b.x_min_m, b.y_min_m),
+            SurfacePoint::new(b.x_max_m, b.y_max_m),
+        ];
+        if corners.iter().all(|p| inside(extent, *p)) {
+            return Some(band);
+        }
+        let msg = format!(
+            "marking '{id}' has an arc band spanning x {:.4}..{:.4}, y {:.4}..{:.4}, outside the extent x {:.4}..{:.4}, y {:.4}..{:.4}",
+            b.x_min_m,
+            b.x_max_m,
+            b.y_min_m,
+            b.y_max_m,
+            extent.x_min_m,
+            extent.x_max_m,
+            extent.y_min_m,
+            extent.y_max_m
+        );
+        let (key, span) = (&arc.centre.key, arc.centre.span);
+        self.once(key, |sink| sink.span(span, key, msg.clone()));
+        None
     }
 }
 
@@ -257,6 +325,18 @@ pub(crate) fn generate(
                         continue;
                     }
                     MarkingGeometry::Polygon { vertices: pts }
+                }
+                FamilyShape::Arc(arc) => {
+                    let Some(band) = g.arc(&id, arc, extent) else {
+                        continue;
+                    };
+                    MarkingGeometry::Arc {
+                        centre: band.centre,
+                        radius_m: band.radius_m,
+                        start_rad: band.start_rad,
+                        sweep_rad: band.sweep_rad,
+                        width_m: band.width_m,
+                    }
                 }
             };
             if !seen_ids.insert(id.clone()) {

@@ -9,8 +9,10 @@
 //! sum    := prod (('+'|'-') prod)*
 //! prod   := unary (('*'|'/') unary)*
 //! unary  := '-' unary | atom
-//! atom   := NUMBER UNIT? | 'true' | 'false' | IDENT | IDENT '.' IDENT
+//! atom   := NUMBER UNIT? | 'true' | 'false' | 'pi' | IDENT | IDENT '.' IDENT
 //!         | FUNC '(' expr (',' expr)* ')' | '(' expr ')'
+//! FUNC   := 'min' | 'max' | 'atan2' | 'leg' (two arguments) | 'clamp' (three)
+//!         | 'sqrt' | 'sin' | 'cos' | 'asin' | 'acos' (one)
 //! ```
 //!
 //! Nesting is limited to [`MAX_DEPTH`] in two ways, both reported as
@@ -26,7 +28,8 @@ use super::lexer::{Tok, Token, lex};
 use super::{Ast, BinOp, CmpOp, ExprError, Func, MAX_DEPTH, MAX_SOURCE_BYTES};
 
 pub(crate) const KEYWORDS: &[&str] = &[
-    "if", "then", "else", "and", "or", "not", "true", "false", "min", "max", "clamp",
+    "if", "then", "else", "and", "or", "not", "true", "false", "min", "max", "clamp", "sqrt",
+    "sin", "cos", "asin", "acos", "atan2", "leg", "pi",
 ];
 
 pub(crate) fn is_keyword(s: &str) -> bool {
@@ -309,6 +312,11 @@ impl<'s> Parser<'s> {
 
     fn atom(&mut self, depth: usize) -> Parsed {
         let t = self.advance();
+        if let Tok::Ident(f) = t.tok
+            && let Some(func) = Func::from_name(f)
+        {
+            return self.call(func, t.start, depth);
+        }
         match t.tok {
             Tok::Num(value) => {
                 let unit_name = match self.peek() {
@@ -342,42 +350,14 @@ impl<'s> Parser<'s> {
                 },
                 0,
             )),
-            Tok::Ident(f @ ("min" | "max" | "clamp")) => {
-                let func = match f {
-                    "min" => Func::Min,
-                    "max" => Func::Max,
-                    _ => Func::Clamp,
-                };
-                self.expect_sym("(")?;
-                let mut args = Vec::new();
-                let mut heights = Vec::new();
-                let (a, h) = self.expr(depth + 1)?;
-                args.push(a);
-                heights.push(h);
-                while self.is_sym(",") {
-                    self.advance();
-                    let (a, h) = self.expr(depth + 1)?;
-                    args.push(a);
-                    heights.push(h);
-                }
-                self.expect_sym(")")?;
-                let want = func.arity();
-                if args.len() != want {
-                    return Err(ExprError {
-                        offset: t.start,
-                        message: format!("{f} takes {want} arguments, found {}", args.len()),
-                    });
-                }
-                let h = self.grow(t.start, &heights)?;
-                Ok((
-                    Ast::Call {
-                        func,
-                        args,
-                        pos: t.start,
-                    },
-                    h,
-                ))
-            }
+            Tok::Ident("pi") => Ok((
+                Ast::Number {
+                    value: std::f64::consts::PI,
+                    unit: None,
+                    pos: t.start,
+                },
+                0,
+            )),
             Tok::Ident(kw) if is_keyword(kw) => Err(ExprError {
                 offset: t.start,
                 message: format!("expected a value, found keyword '{kw}'"),
@@ -420,6 +400,37 @@ impl<'s> Parser<'s> {
                 Err(self.unexpected("a value"))
             }
         }
+    }
+
+    /// `FUNC '(' expr (',' expr)* ')'` after the function name at `pos`.
+    fn call(&mut self, func: Func, pos: usize, depth: usize) -> Parsed {
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        let mut heights = Vec::new();
+        let (a, h) = self.expr(depth + 1)?;
+        args.push(a);
+        heights.push(h);
+        while self.is_sym(",") {
+            self.advance();
+            let (a, h) = self.expr(depth + 1)?;
+            args.push(a);
+            heights.push(h);
+        }
+        self.expect_sym(")")?;
+        let want = func.arity();
+        if args.len() != want {
+            let plural = if want == 1 { "argument" } else { "arguments" };
+            return Err(ExprError {
+                offset: pos,
+                message: format!(
+                    "{} takes {want} {plural}, found {}",
+                    func.name(),
+                    args.len()
+                ),
+            });
+        }
+        let h = self.grow(pos, &heights)?;
+        Ok((Ast::Call { func, args, pos }, h))
     }
 }
 
@@ -480,6 +491,13 @@ mod tests {
             "(dir.plus_x == dir.minus_x)"
         );
         assert_eq!(p("clamp(x, 0, 1)"), "clamp(x, 0, 1)");
+        assert_eq!(
+            p("atan2(1, 2) + pi * sqrt(leg(a, b))"),
+            "(atan2(1, 2) + (3.141592653589793 * sqrt(leg(a, b))))"
+        );
+        assert_eq!(p("sin(cos(asin(acos(x))))"), "sin(cos(asin(acos(x))))");
+        // `pi` is never a unit: `2 pi` is two atoms.
+        assert!(parse("2 pi").is_err());
     }
 
     #[test]
@@ -495,6 +513,18 @@ mod tests {
         assert!(e.message.contains("do not chain"));
         assert_eq!(parse("min(1)").unwrap_err().offset, 0);
         assert_eq!(parse("clamp(1, 2)").unwrap_err().offset, 0);
+        let e = parse("sqrt(1, 2)").unwrap_err();
+        assert_eq!(
+            (e.offset, e.message.as_str()),
+            (0, "sqrt takes 1 argument, found 2")
+        );
+        let e = parse("1 + leg(1)").unwrap_err();
+        assert_eq!(
+            (e.offset, e.message.as_str()),
+            (4, "leg takes 2 arguments, found 1")
+        );
+        assert_eq!(parse("pi(1)").unwrap_err().offset, 2);
+        assert_eq!(parse("sin").unwrap_err().offset, 3);
         assert_eq!(parse("(1 + 2").unwrap_err().offset, 6);
         assert_eq!(parse("1 +").unwrap_err().offset, 3);
         assert_eq!(parse("+ 1").unwrap_err().offset, 0);

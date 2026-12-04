@@ -51,6 +51,41 @@ texture_through = 0
 edge_px = 1
 ";
 
+/// An arc family after `BASE`: lines 16 to 25. Radius 3 m, width 1 m: the
+/// band's outer edge reaches 3.5 m, inside the 10 m x 5 m half-extent.
+const ARC_FAMILY: &str = "\
+[[family]]
+id = \"f\"
+label = \"f\"
+class = \"line\"
+shape = \"arc\"
+centre = { x = \"0 m\", y = \"0 m\" }
+radius = \"3 m\"
+start = 0
+sweep = \"pi\"
+width = \"w\"
+";
+
+/// An arc graphic after `BASE`: lines 16 to 31.
+const ARC_GRAPHIC: &str = "\
+[[graphic]]
+id = 1
+name = \"g\"
+plane = \"over_all\"
+visible = true
+take_fade_frames = 6
+shape = \"arc\"
+centre = { x = \"0 m\", y = \"0 m\" }
+radius = \"3 m\"
+start = 0
+sweep = \"pi\"
+width = \"w\"
+colour = [1, 1, 1]
+opacity = 1
+texture_through = 0
+edge_px = 1
+";
+
 fn errs(text: &str) -> Vec<LoadError> {
     match SportDefinition::from_toml_str("t.toml", text) {
         Ok(_) => panic!("loaded without errors:\n{text}"),
@@ -778,6 +813,278 @@ fn layout_errors() {
         "family[0].id",
         "'F-1' is not an identifier",
     );
+}
+
+fn arc_of(m: &crate::field::Marking) -> crate::field::ArcBand {
+    match &m.geometry {
+        crate::field::MarkingGeometry::Arc {
+            centre,
+            radius_m,
+            start_rad,
+            sweep_rad,
+            width_m,
+        } => {
+            let band =
+                crate::field::ArcBand::new(*centre, *radius_m, *start_rad, *sweep_rad, *width_m)
+                    .unwrap_or_else(|e| panic!("{}: stored arc is not a valid band: {e}", m.id));
+            assert_eq!(
+                (band.start_rad, band.sweep_rad),
+                (*start_rad, *sweep_rad),
+                "{}: stored arc is normalised",
+                m.id
+            );
+            band
+        }
+        other => panic!("{} is not an arc: {other:?}", m.id),
+    }
+}
+
+#[test]
+fn arc_families_load_normalised() {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    // One normalised arc per count.
+    let text = format!("{BASE}{ARC_FAMILY}count = 2\n").replace(
+        "centre = { x = \"0 m\", y = \"0 m\" }",
+        "centre = { x = \"i * 2 m\", y = \"0 m\" }",
+    );
+    let d = load("arc family", &text);
+    assert_eq!(d.markings().len(), 2);
+    assert_eq!(d.families()[0].markings, 2);
+    for (k, m) in d.markings().iter().enumerate() {
+        assert_eq!(m.id, format!("f#{k}"));
+        assert_eq!(m.ordinal, Some(k as i32));
+        assert_eq!(m.class, MarkingClass::Line);
+        let band = arc_of(m);
+        assert_eq!(band.centre.x, 2.0 * k as f64);
+        assert_eq!(band.centre.y, 0.0);
+        assert_eq!(band.radius_m, 3.0);
+        assert_eq!(band.start_rad, 0.0);
+        assert_eq!(band.sweep_rad, PI);
+        assert_eq!(band.width_m, 1.0);
+        assert!(!band.is_full());
+    }
+    // A negative sweep is normalised: start += sweep, sweep = -sweep.
+    let text = format!("{BASE}{ARC_FAMILY}")
+        .replace("start = 0", "start = \"pi / 2\"")
+        .replace("sweep = \"pi\"", "sweep = \"-pi\"");
+    let d = load("negative sweep", &text);
+    let band = arc_of(&d.markings()[0]);
+    assert_eq!(band.start_rad, -FRAC_PI_2);
+    assert_eq!(band.sweep_rad, PI);
+    // A full circle.
+    let text = format!("{BASE}{ARC_FAMILY}").replace("sweep = \"pi\"", "sweep = \"2 * pi\"");
+    let band = arc_of(&load("full circle", &text).markings()[0]);
+    assert_eq!(band.sweep_rad, TAU);
+    assert!(band.is_full());
+    // The band may touch the extent: outer edge exactly at y = 5 m.
+    let text = format!("{BASE}{ARC_FAMILY}").replace("radius = \"3 m\"", "radius = \"4.5 m\"");
+    load("touching the extent", &text);
+    // Through the field model and the shape accessor.
+    let fm = d.field_model(crate::field::SurfaceModel::Flat, 1);
+    assert!(
+        fm.markings[0]
+            .geometry
+            .arc_band()
+            .is_some_and(|r| r.is_ok())
+    );
+    // An arc graphic loads too.
+    load("base+arc graphic", &format!("{BASE}{ARC_GRAPHIC}"));
+}
+
+#[test]
+fn arc_family_errors() {
+    // Width <= 0, at `width`.
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("width = \"w\"", "width = \"0 m\"")
+    );
+    expect(
+        &errs(&text),
+        25,
+        9,
+        "family[0].width",
+        "arc width evaluates to 0 m : must be > 0",
+    );
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("width = \"w\"", "width = \"-w\"")
+    );
+    expect(
+        &errs(&text),
+        25,
+        9,
+        "family[0].width",
+        "arc width evaluates to -1 m : must be > 0",
+    );
+    // Radius <= width / 2, at `radius`.
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("radius = \"3 m\"", "radius = \"0.4 m\"")
+    );
+    expect(
+        &errs(&text),
+        22,
+        10,
+        "family[0].radius",
+        "arc radius evaluates to 0.4 m : must be greater than half the width (0.5 m)",
+    );
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("radius = \"3 m\"", "radius = \"w / 2\"")
+    );
+    expect(
+        &errs(&text),
+        22,
+        10,
+        "family[0].radius",
+        "arc radius evaluates to 0.5 m",
+    );
+    // Sweep zero or beyond a full turn, at `sweep`.
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("sweep = \"pi\"", "sweep = 0")
+    );
+    expect(
+        &errs(&text),
+        24,
+        9,
+        "family[0].sweep",
+        "arc sweep evaluates to 0 rad : must be non-zero and at most 2 pi in magnitude",
+    );
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("sweep = \"pi\"", "sweep = \"3 * pi\"")
+    );
+    expect(
+        &errs(&text),
+        24,
+        9,
+        "family[0].sweep",
+        "must be non-zero and at most 2 pi",
+    );
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("sweep = \"pi\"", "sweep = \"-2 * pi - 0.001\"")
+    );
+    expect(
+        &errs(&text),
+        24,
+        9,
+        "family[0].sweep",
+        "arc sweep evaluates to -6.28",
+    );
+    // The whole band outside the extent, at `centre`.
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace(
+            "centre = { x = \"0 m\", y = \"0 m\" }",
+            "centre = { x = \"8 m\", y = \"0 m\" }"
+        )
+    );
+    let e = errs(&text);
+    assert_eq!(e.len(), 1, "{}", show(&e));
+    expect(
+        &e,
+        21,
+        10,
+        "family[0].centre",
+        "marking 'f' has an arc band spanning x 4.5000..11.5000, y 0.0000..3.5000, outside the extent x -10.0000..10.0000, y -5.0000..5.0000",
+    );
+    // A half circle whose end caps fit but whose outer edge does not.
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("radius = \"3 m\"", "radius = \"4.6 m\"")
+    );
+    expect(&errs(&text), 21, 10, "family[0].centre", "y 0.0000..5.1000");
+    // Reported once per family even with many instances.
+    let text = format!("{BASE}{ARC_FAMILY}count = 5\n").replace(
+        "centre = { x = \"0 m\", y = \"0 m\" }",
+        "centre = { x = \"8 m\", y = \"0 m\" }",
+    );
+    assert_eq!(errs(&text).len(), 1);
+    // Wrong types and a missing key.
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("start = 0", "start = \"1 m\"")
+    );
+    expect(
+        &errs(&text),
+        23,
+        10,
+        "family[0].start",
+        "expected number, found length",
+    );
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("radius = \"3 m\"", "radius = 3")
+    );
+    expect(&errs(&text), 22, 10, "family[0].radius", "needs a unit");
+    let text = format!("{BASE}{}", ARC_FAMILY.replace("sweep = \"pi\"\n", ""));
+    expect(
+        &errs(&text),
+        16,
+        1,
+        "family[0].sweep",
+        "missing required key",
+    );
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("centre = { x = \"0 m\", y = \"0 m\" }\n", "")
+    );
+    expect(
+        &errs(&text),
+        16,
+        1,
+        "family[0].centre",
+        "missing required key",
+    );
+    // Unknown shape word lists arc.
+    let text = format!(
+        "{BASE}{}",
+        ARC_FAMILY.replace("shape = \"arc\"", "shape = \"ring\"")
+    );
+    expect(
+        &errs(&text),
+        20,
+        9,
+        "family[0].shape",
+        "'ring' is not one of stripe, rect, polygon, arc",
+    );
+    let text = format!(
+        "{BASE}{}",
+        ARC_GRAPHIC.replace("shape = \"arc\"", "shape = \"ring\"")
+    );
+    expect(
+        &errs(&text),
+        22,
+        9,
+        "graphic[0].shape",
+        "'ring' is not one of stripe, area, arc",
+    );
+}
+
+#[test]
+fn arc_shapes_reject_stripe_and_polygon_keys() {
+    for key in [
+        "a = { x = \"0 m\", y = \"0 m\" }",
+        "b = { x = \"1 m\", y = \"0 m\" }",
+        "vertices = []",
+    ] {
+        let name = key.split(' ').next().unwrap();
+        let text = format!("{BASE}{ARC_FAMILY}{key}\n");
+        let e = errs(&text);
+        assert_eq!(e.len(), 1, "{}", show(&e));
+        expect(&e, 26, 1, &format!("family[0].{name}"), "unknown key");
+        let text = format!("{BASE}{ARC_GRAPHIC}{key}\n");
+        let e = errs(&text);
+        assert_eq!(e.len(), 1, "{}", show(&e));
+        expect(&e, 32, 1, &format!("graphic[0].{name}"), "unknown key");
+    }
+    // And a stripe does not take arc keys.
+    let text = format!("{BASE}{FAMILY}radius = \"1 m\"\n");
+    expect(&errs(&text), 24, 1, "family[0].radius", "unknown key");
+    let text = format!("{BASE}{GRAPHIC}sweep = 1\n");
+    expect(&errs(&text), 30, 1, "graphic[0].sweep", "unknown key");
 }
 
 #[test]

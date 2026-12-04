@@ -84,6 +84,18 @@ pub(crate) struct PointComp {
     pub span: Span,
 }
 
+/// The keys of `shape = "arc"` (docs/SPEC.md §9.3.1), shared by families
+/// and graphic templates: `centre` and `width` are lengths, `radius` a
+/// length, `start` and `sweep` numbers (radians).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ArcComp {
+    pub centre: PointComp,
+    pub radius: Comp,
+    pub start: Comp,
+    pub sweep: Comp,
+    pub width: Comp,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FamilyShape {
     Stripe {
@@ -102,6 +114,7 @@ pub(crate) enum FamilyShape {
         key: String,
         span: Span,
     },
+    Arc(ArcComp),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,6 +184,7 @@ pub(crate) struct StripeTemplate {
 pub(crate) enum TemplateShape {
     Stripe(Box<StripeTemplate>),
     Area { vertices: Vec<PointComp> },
+    Arc(Box<ArcComp>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

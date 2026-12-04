@@ -13,6 +13,18 @@
 //! Poses come from `notele_core::conformance::random_camera` (the T-CONV
 //! maths generator).
 //!
+//! `--arcs` (card M2-08; docs/ACCEPTANCE.md §10.3 T-CONV arcs row) adds a
+//! third report, `T-CONV.gpu-arcs`: on every pose a full ring and a partial
+//! arc (random start and sweep sign, radius 1 to 12 m, width 0.05 to 0.6 m)
+//! centred under the picture centre are tessellated; their vertices go
+//! through the GPU projection and must agree with the `f64` reference
+//! within 0.05 px, and the chord error against the outer edge, the inner
+//! edge and the centre line (tessellated on its own; it is not a drawn
+//! edge) must stay within 0.02 px, with no depth-capped pieces and no
+//! unprojectable or non-finite results. The arc parameters come from their
+//! own random stream, so `T-CONV.gpu` and `T-SYNLINE.analytic` are the same
+//! with and without the flag.
+//!
 //! With CI evidence the adapter must be a CPU (software) device, so a host
 //! GPU can never produce a CI pass.
 //!
@@ -42,6 +54,8 @@ struct Args {
     poses: u32,
     synline_poses: u32,
     contact_sheet: Option<PathBuf>,
+    /// Also measure arcs and write `T-CONV.gpu-arcs`.
+    arcs: bool,
 }
 
 pub fn main(args: &[String]) -> Result<bool, String> {
@@ -67,12 +81,163 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     Ok(conv_ok && syn_ok)
 }
 
+/// Judges `judged` metrics (appending a violation per failed one) and
+/// appends `info` metrics; returns the metrics in that order.
+fn judge(
+    judged: &[(&str, f64, &str, Op, f64)],
+    info: &[(&str, f64, &str)],
+    violations: &mut Vec<String>,
+) -> Vec<Metric> {
+    let mut metrics = Vec::new();
+    for (name, value, unit, op, limit) in judged {
+        if !op.holds(*value, *limit) {
+            violations.push(format!(
+                "{name} = {value:e} {unit} fails {} {limit:e}",
+                op.as_str()
+            ));
+        }
+        metrics.push(Metric::judged(name, *value, unit, *op, *limit));
+    }
+    for (name, value, unit) in info {
+        metrics.push(Metric::info(name, *value, unit));
+    }
+    metrics
+}
+
 fn conv_gpu(gpu: &GpuContext, a: &Args, pre: &[String], notes: &[String]) -> Result<bool, String> {
     let s = AgreementSettings {
         poses: a.poses,
+        arcs: a.arcs,
         ..AgreementSettings::quick(a.seed)
     };
     let m = agreement::measure(gpu, s).map_err(|e| e.to_string())?;
+    let ok = conv_gpu_report(&m, s, pre, notes)?;
+    if !a.arcs {
+        return Ok(ok);
+    }
+    Ok(conv_gpu_arcs_report(&m.arcs, s, pre, notes)? && ok)
+}
+
+/// `T-CONV.gpu-arcs` (card M2-08): the arc part of [`agreement::measure`].
+fn conv_gpu_arcs_report(
+    m: &agreement::ArcAgreement,
+    s: AgreementSettings,
+    pre: &[String],
+    notes: &[String],
+) -> Result<bool, String> {
+    let mut violations = pre.to_vec();
+    let judged = [
+        (
+            "agreement_arc_max",
+            m.agreement_px.max,
+            "px",
+            Op::Le,
+            GPU_AGREEMENT_LIMIT_PX,
+        ),
+        (
+            "chord_outer_max",
+            m.chord.arc_outer.max,
+            "px",
+            Op::Le,
+            TESSELLATION_LIMIT_PX,
+        ),
+        (
+            "chord_inner_max",
+            m.chord.arc_inner.max,
+            "px",
+            Op::Le,
+            TESSELLATION_LIMIT_PX,
+        ),
+        (
+            "chord_centre_max",
+            m.chord_centre_px.max,
+            "px",
+            Op::Le,
+            TESSELLATION_LIMIT_PX,
+        ),
+        ("arc_shortfalls", m.shortfalls as f64, "count", Op::Eq, 0.0),
+        ("arc_non_finite", m.non_finite as f64, "count", Op::Eq, 0.0),
+        (
+            "agreement_arc_samples",
+            m.agreement_px.count as f64,
+            "count",
+            Op::Ge,
+            1000.0,
+        ),
+        (
+            "chord_outer_samples",
+            m.chord.arc_outer.count as f64,
+            "count",
+            Op::Ge,
+            1000.0,
+        ),
+        (
+            "chord_inner_samples",
+            m.chord.arc_inner.count as f64,
+            "count",
+            Op::Ge,
+            1000.0,
+        ),
+        (
+            "chord_centre_samples",
+            m.chord_centre_px.count as f64,
+            "count",
+            Op::Ge,
+            1000.0,
+        ),
+    ];
+    let info = [
+        ("agreement_arc_rms", m.agreement_px.rms(), "px"),
+        ("chord_outer_rms", m.chord.arc_outer.rms(), "px"),
+        ("chord_inner_rms", m.chord.arc_inner.rms(), "px"),
+        ("chord_centre_rms", m.chord_centre_px.rms(), "px"),
+        ("chord_cap_max", m.chord.straight.max, "px"),
+        ("chord_cap_rms", m.chord.straight.rms(), "px"),
+        ("chord_cap_samples", m.chord.straight.count as f64, "count"),
+        ("chord_frame_max", m.chord_frame_max_px, "px"),
+        (
+            "chord_samples_skipped",
+            (m.chord.skipped + m.chord_centre_skipped) as f64,
+            "count",
+        ),
+        ("arcs_measured", m.arcs_measured as f64, "count"),
+        ("arcs_out_of_view", m.arcs_out_of_view as f64, "count"),
+        ("poses", f64::from(s.poses), "count"),
+        ("seed", s.seed as f64, "count"),
+    ];
+    let metrics = judge(&judged, &info, &mut violations);
+    println!(
+        "T-CONV.gpu-arcs: seed {} poses {} arcs {}: agreement max {:e} px (rms {:e}, n {}), chord max outer {:e} inner {:e} centre {:e} px (n {} {} {}), frame worst {:e} px",
+        s.seed,
+        s.poses,
+        m.arcs_measured,
+        m.agreement_px.max,
+        m.agreement_px.rms(),
+        m.agreement_px.count,
+        m.chord.arc_outer.max,
+        m.chord.arc_inner.max,
+        m.chord_centre_px.max,
+        m.chord.arc_outer.count,
+        m.chord.arc_inner.count,
+        m.chord_centre_px.count,
+        m.chord_frame_max_px
+    );
+    let dataset = format!("synthetic-arcs-seed{}-n{}", s.seed, s.poses);
+    let mut notes = notes.to_vec();
+    notes.push(
+        "one full ring and one partial arc per pose, centred under the picture centre; parameters from a stream seeded from the seed, separate from the pose stream; the centre line is tessellated by drape::tessellate_curve, not drawn"
+            .into(),
+    );
+    crate::lint::finish_noted("T-CONV.gpu-arcs", &violations, metrics, &dataset, notes)
+}
+
+/// `T-CONV.gpu`: the point and stripe part of [`agreement::measure`].
+fn conv_gpu_report(
+    m: &agreement::AgreementMeasurement,
+    s: AgreementSettings,
+    pre: &[String],
+    notes: &[String],
+) -> Result<bool, String> {
     let mut violations = pre.to_vec();
     let judged = [
         (
@@ -112,16 +277,6 @@ fn conv_gpu(gpu: &GpuContext, a: &Args, pre: &[String], notes: &[String]) -> Res
             1000.0,
         ),
     ];
-    let mut metrics = Vec::new();
-    for (name, value, unit, op, limit) in judged {
-        if !op.holds(value, limit) {
-            violations.push(format!(
-                "{name} = {value:e} {unit} fails {} {limit:e}",
-                op.as_str()
-            ));
-        }
-        metrics.push(Metric::judged(name, value, unit, op, limit));
-    }
     let info = [
         ("agreement_rms", m.agreement_px.rms(), "px"),
         ("agreement_max_flat", m.agreement_by_surface_px[0].max, "px"),
@@ -143,9 +298,7 @@ fn conv_gpu(gpu: &GpuContext, a: &Args, pre: &[String], notes: &[String]) -> Res
         ("poses", f64::from(s.poses), "count"),
         ("seed", s.seed as f64, "count"),
     ];
-    for (name, value, unit) in info {
-        metrics.push(Metric::info(name, value, unit));
-    }
+    let metrics = judge(&judged, &info, &mut violations);
     println!(
         "T-CONV.gpu: seed {} poses {}: agreement max {:e} px (rms {:e}, n {}), chord max {:e} px (n {})",
         s.seed,
@@ -244,6 +397,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         poses: DEFAULT_POSES,
         synline_poses: DEFAULT_SYNLINE_POSES,
         contact_sheet: None,
+        arcs: false,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -270,6 +424,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.synline_poses = count("--synline-poses", next("--synline-poses")?)?;
             }
             "--contact-sheet" => a.contact_sheet = Some(PathBuf::from(next("--contact-sheet")?)),
+            "--arcs" => a.arcs = true,
             other => return Err(format!("render-check: unexpected argument '{other}'")),
         }
     }
@@ -463,8 +618,8 @@ mod tests {
     fn parses_arguments() {
         let d = parse(&[]).unwrap();
         assert_eq!(
-            (d.seed, d.poses, d.synline_poses, d.contact_sheet),
-            (1, DEFAULT_POSES, DEFAULT_SYNLINE_POSES, None)
+            (d.seed, d.poses, d.synline_poses, d.contact_sheet, d.arcs),
+            (1, DEFAULT_POSES, DEFAULT_SYNLINE_POSES, None, false)
         );
         let p = parse(&s(&[
             "--seed",
@@ -475,10 +630,12 @@ mod tests {
             "3",
             "--contact-sheet",
             "x.ppm",
+            "--arcs",
         ]))
         .unwrap();
         assert_eq!((p.seed, p.poses, p.synline_poses), (7, 10, 3));
         assert_eq!(p.contact_sheet, Some(PathBuf::from("x.ppm")));
+        assert!(p.arcs);
         assert!(parse(&s(&["--poses", "0"])).is_err());
         assert!(parse(&s(&["--synline-poses"])).is_err());
         assert!(parse(&s(&["--seed", "x"])).is_err());

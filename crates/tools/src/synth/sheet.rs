@@ -1,7 +1,7 @@
 //! The contact sheet (card M1-04, D10): a 2 x 3 grid of evenly spaced
 //! frames, each box-filtered to 480 x 270 and converted to R'G'B' for
 //! display, with a ground-truth overlay drawn from the truth, not from the
-//! pixels: projected centre lines of every stripe marking (cyan), outlines
+//! pixels: projected centre lines of every stripe and arc marking (cyan), outlines
 //! of glyph boxes and dressing regions (yellow), and the matte tinted at
 //! 50 % (magenta). Written as a binary PPM; the card converts it to PNG
 //! with `ffmpeg` and commits only the PNG.
@@ -21,6 +21,9 @@ pub const ROWS: usize = 2;
 pub const TILES: usize = COLS * ROWS;
 
 const STRIPE_RGB: [u8; 3] = [0, 255, 255];
+/// Spacing of the samples along an arc's centre line on the overlay, pixels
+/// of the full raster.
+const ARC_STEP_PX: f64 = 2.0;
 const OUTLINE_RGB: [u8; 3] = [255, 230, 0];
 const MATTE_RGB: [u8; 3] = [255, 0, 200];
 
@@ -125,6 +128,31 @@ pub fn make_tile(planar: &Planar, matte: &[f64], scene: &Scene<'_>, cam: &Camera
             }
         }
     };
+    // An arc's centre line, sampled about every ARC_STEP_PX of the full
+    // raster along its image (card M2-08).
+    let draw_arc = |tile: &mut [[u8; 3]], band: &notele_core::field::ArcBand, c: [u8; 3]| {
+        const COARSE: usize = 128;
+        let image_point = |theta: f64| cam.project(surface.point(band.centre_point(theta)));
+        let mut len = 0.0;
+        let mut prev = image_point(band.start_rad);
+        for s in 1..=COARSE {
+            let p = image_point(band.start_rad + band.sweep_rad * s as f64 / COARSE as f64);
+            if let (Some(p0), Some(p1)) = (prev, p) {
+                len += p0.distance(p1);
+            }
+            prev = p;
+        }
+        let n = ((len / ARC_STEP_PX).ceil() as usize).clamp(COARSE, 1 << 16);
+        let mut prev: Option<(f64, f64)> = None;
+        for s in 0..=n {
+            let theta = band.start_rad + band.sweep_rad * s as f64 / n as f64;
+            let q = project(band.centre_point(theta));
+            if let (Some(p0), Some(p1)) = (prev, q) {
+                line(tile, p0, p1, c);
+            }
+            prev = q;
+        }
+    };
     for m in &scene.field.markings {
         match &m.geometry {
             MarkingGeometry::Stripe { a, b, .. } => {
@@ -132,6 +160,11 @@ pub fn make_tile(planar: &Planar, matte: &[f64], scene: &Scene<'_>, cam: &Camera
             }
             MarkingGeometry::Polygon { vertices } => {
                 draw_poly(&mut tile, vertices, true, OUTLINE_RGB)
+            }
+            MarkingGeometry::Arc { .. } => {
+                if let Some(Ok(band)) = m.geometry.arc_band() {
+                    draw_arc(&mut tile, &band, STRIPE_RGB);
+                }
             }
         }
     }
