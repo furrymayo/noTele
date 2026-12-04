@@ -5,13 +5,14 @@
 //! for where a pixel samples the image (T-LOGO).
 //!
 //! Texture format: `Rgba16Float`, premultiplied gamma-encoded BT.709
-//! R'G'B'A. SPEC §6.2 describes the texture as premultiplied Y'CbCr; the
-//! M2-05 layer (D-034) is premultiplied R'G'B'A, and the card's decision is
-//! that image fills ride that layer unchanged, so the image stays R'G'B'A
-//! and the compositor's `cs_pixel` makes the one Y'CbCr conversion per
-//! pixel, exactly as it does for flat colours (per pixel, so D-031 b's
-//! chroma premultiplication holds). No step converts video to RGB. The
-//! format and the anisotropy are recorded in docs/STATUS.md (SPEC §19).
+//! R'G'B'A (D-037). The M2-05 layer (D-034) is premultiplied R'G'B'A and
+//! image fills ride that layer unchanged, so the image stays R'G'B'A and
+//! the compositor's `cs_pixel` makes the one Y'CbCr conversion per pixel,
+//! exactly as it does for flat colours; the BT.709 matrix is linear in the
+//! gamma-encoded components, so filtering here equals filtering in
+//! premultiplied Y'CbCr (D-037 b), and D-031 b's per-pixel chroma
+//! premultiplication holds. No step converts video to RGB. The format and
+//! the anisotropy are recorded in docs/STATUS.md (SPEC §19).
 
 use std::collections::HashMap;
 use std::fmt;

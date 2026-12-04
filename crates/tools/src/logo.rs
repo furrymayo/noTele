@@ -512,36 +512,20 @@ pub fn eval_main(args: &[String]) -> Result<bool, String> {
             sheet_frames.push((cam.clone(), layer));
         }
     }
-    let judged = [
-        ("texel_placement_max", max_px, "px", Op::Le, TEXEL_LIMIT_PX),
-        ("texel_misses", misses as f64, "count", Op::Eq, 0.0),
-        ("poses", poses as f64, "count", Op::Ge, a.poses as f64),
-        ("pixels", pixels as f64, "count", Op::Ge, 10_000.0),
-        ("graphics_drawn", drawn as f64, "count", Op::Ge, 1.0),
-    ];
-    let info = [
-        ("images_loaded", loaded.images.len() as f64, "count"),
-        (
-            "images_refused",
-            (loaded.refusals.len() + budget_refusals) as f64,
-            "count",
-        ),
-        ("graphics_skipped", skipped as f64, "count"),
-        ("wrong_limit", loaded.sport.wrong_limit_m(), "m"),
-    ];
-    let mut metrics = Vec::new();
-    for (name, value, unit, op, limit) in judged {
-        if !op.holds(value, limit) {
-            violations.push(format!(
-                "{name} = {value:e} {unit} fails {} {limit:e}",
-                op.as_str()
-            ));
-        }
-        metrics.push(Metric::judged(name, value, unit, op, limit));
-    }
-    for (name, value, unit) in info {
-        metrics.push(Metric::info(name, value, unit));
-    }
+    let counts = RunCounts {
+        max_px,
+        misses,
+        poses,
+        poses_wanted: a.poses,
+        pixels,
+        drawn,
+        skipped,
+        images_named: loaded.file.images().len(),
+        images_loaded: loaded.images.len(),
+        images_refused: loaded.refusals.len() + budget_refusals,
+        wrong_limit_m: loaded.sport.wrong_limit_m(),
+    };
+    let metrics = counts.judge(&mut violations);
     let mut notes = vec![
         format!("adapter: {adapter}"),
         format!("sport: {sport_what}"),
@@ -557,6 +541,87 @@ pub fn eval_main(args: &[String]) -> Result<bool, String> {
         println!("eval logo: contact sheet written to {}", path.display());
     }
     Ok(ok && violations.is_empty())
+}
+
+/// What one `eval logo` run counted, judged against T-LOGO's pass lines.
+///
+/// Every image the graphics file names must load and every image-filled
+/// graphic must draw: a refused image (missing, corrupt, wrong hash, colour
+/// metadata, over the §9.4 budget) is a failed run, not a reported number,
+/// so a fixture that half-breaks (one hash drifting after a `testimage`
+/// change) cannot pass CI on the graphics that still draw.
+#[derive(Clone, Copy)]
+struct RunCounts {
+    max_px: f64,
+    misses: usize,
+    poses: usize,
+    poses_wanted: usize,
+    pixels: usize,
+    drawn: usize,
+    skipped: usize,
+    /// `[[image]]` rows in the graphics file.
+    images_named: usize,
+    images_loaded: usize,
+    images_refused: usize,
+    wrong_limit_m: f64,
+}
+
+impl RunCounts {
+    /// The report's metrics; a failed pass line is appended to `violations`.
+    fn judge(&self, violations: &mut Vec<String>) -> Vec<Metric> {
+        let judged = [
+            (
+                "texel_placement_max",
+                self.max_px,
+                "px",
+                Op::Le,
+                TEXEL_LIMIT_PX,
+            ),
+            ("texel_misses", self.misses as f64, "count", Op::Eq, 0.0),
+            (
+                "poses",
+                self.poses as f64,
+                "count",
+                Op::Ge,
+                self.poses_wanted as f64,
+            ),
+            ("pixels", self.pixels as f64, "count", Op::Ge, 10_000.0),
+            ("graphics_drawn", self.drawn as f64, "count", Op::Ge, 1.0),
+            (
+                "graphics_skipped",
+                self.skipped as f64,
+                "count",
+                Op::Eq,
+                0.0,
+            ),
+            (
+                "images_loaded",
+                self.images_loaded as f64,
+                "count",
+                Op::Eq,
+                self.images_named as f64,
+            ),
+            (
+                "images_refused",
+                self.images_refused as f64,
+                "count",
+                Op::Eq,
+                0.0,
+            ),
+        ];
+        let mut metrics = Vec::new();
+        for (name, value, unit, op, limit) in judged {
+            if !op.holds(value, limit) {
+                violations.push(format!(
+                    "{name} = {value:e} {unit} fails {} {limit:e}",
+                    op.as_str()
+                ));
+            }
+            metrics.push(Metric::judged(name, value, unit, op, limit));
+        }
+        metrics.push(Metric::info("wrong_limit", self.wrong_limit_m, "m"));
+        metrics
+    }
 }
 
 /// The court's stripe and arc markings as white graphics (for the sheet).
@@ -849,6 +914,88 @@ mod tests {
         assert_eq!(l.images.len(), 0);
         assert_eq!(l.refusals.len(), 1, "{:?}", l.refusals);
         assert!(l.refusals[0].contains("SHA-256"), "{}", l.refusals[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T-LOGO fails when any named image is refused, even though the
+    /// graphics whose images did load were drawn within the limit (review
+    /// round 1, F1): the judgement is on the real `load` result of a
+    /// graphics file whose one image carries the wrong hash.
+    #[test]
+    fn a_refused_image_fails_the_run() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let sport = root.join("data/sports/basketball.toml");
+        let dir = image_dir("fail");
+        std::fs::write(
+            dir.join("test-1.png"),
+            TestImage::generate(9, 256, 256).png(),
+        )
+        .unwrap();
+        let options = LoadOptions {
+            preset: Some("ncaa".to_owned()),
+            overrides: Vec::new(),
+        };
+        // bb-test.toml names two images; test-2 is right, test-1 is wrong.
+        let l = load(
+            &sport,
+            &options,
+            &root.join("data/graphics/bb-test.toml"),
+            Some(&dir),
+        )
+        .unwrap();
+        assert_eq!(
+            (l.images.len(), l.refusals.len()),
+            (1, 1),
+            "{:?}",
+            l.refusals
+        );
+        let healthy = RunCounts {
+            max_px: 0.001,
+            misses: 0,
+            poses: 12,
+            poses_wanted: 12,
+            pixels: 1_000_000,
+            drawn: 12,
+            skipped: 0,
+            images_named: l.file.images().len(),
+            images_loaded: l.file.images().len(),
+            images_refused: 0,
+            wrong_limit_m: l.sport.wrong_limit_m(),
+        };
+        let mut v = Vec::new();
+        let metrics = healthy.judge(&mut v);
+        assert!(v.is_empty(), "{v:?}");
+        for name in ["images_loaded", "images_refused", "graphics_skipped"] {
+            let m = metrics.iter().find(|m| m.name == name).unwrap();
+            assert!(m.threshold.is_some(), "{name} must be judged, not reported");
+        }
+        // The same good drawing numbers with the refused image: two pass
+        // lines fail, so eval logo exits non-zero.
+        let half = RunCounts {
+            images_loaded: l.images.len(),
+            images_refused: l.refusals.len(),
+            ..healthy
+        };
+        let mut v = Vec::new();
+        half.judge(&mut v);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(
+            v.iter().any(|x| x.starts_with("images_loaded = 1e0")),
+            "{v:?}"
+        );
+        assert!(
+            v.iter().any(|x| x.starts_with("images_refused = 1e0")),
+            "{v:?}"
+        );
+        // A graphic skipped on every pose fails too.
+        let mut v = Vec::new();
+        RunCounts {
+            skipped: 1,
+            ..healthy
+        }
+        .judge(&mut v);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert!(v[0].starts_with("graphics_skipped = 1e0"), "{v:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
