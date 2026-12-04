@@ -5,6 +5,8 @@
 mod errors;
 mod expr;
 mod fuzz;
+mod golden;
+mod params;
 mod presets;
 mod rules;
 

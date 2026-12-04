@@ -865,3 +865,28 @@ Unit tests: arc paint pieces (area, vertices on their circles, exact closure, co
 `scripts/ci-local.sh` now runs `render-check --arcs`, so `T-CONV.gpu-arcs` is CI evidence from this card's merge on (about 20 s more in the debug build on the Mac host). Measured at 2 000 poses (developer evidence, Mac, Metal, 2026-12-03, debug build): 3 608 arcs, agreement max 3.9e-3 px (RMS 3.1e-4, n 1 778 609), chord max outer 1.00e-2 / inner 1.00e-2 / centre 1.00e-2 px, caps 1.00e-2 px, 0 depth-capped, unprojectable or non-finite; `T-CONV.gpu` and `T-SYNLINE.analytic` unchanged by the flag.
 
 Not in M2-08 (other cards): the court file and presets (M2-10), the court generator (M2-11), the compositor (M2-05).
+
+## Sport parameters, presets and the per-sport wrong-graphic limit (card M2-09, D-031 a2 and d, D-036)
+
+The sport format gains `[parameter.<name>]` (a typed constant with a `default`, optional `integer`, `min`, `max`, and a citation like a literal constant), `[preset.<name>]` (parameter name to constant expression, `name` `[a-z0-9-]+`) and `[gate] wrong_limit` (a length expression over constants and parameters, `1 in <= wrong_limit <= 12 in`; absent means `WRONG_LINE_LIMIT_M`, 6 in), per SPEC §9.3.1. A file is loaded with `SportDefinition::from_toml_str_with(origin, text, &LoadOptions { preset, overrides })`: defaults, then the preset, then the overrides in order, every value checked against its declaration (type, integer, range); constants may use parameters; a parameter's default, a preset value and an override may use only numbers, units and enumerations. A file with presets loaded without one is an error naming the choices; an unknown preset names the choices; an unknown parameter names the declared ones. The loaded sport carries `parameters()` (declaration, value and what set it: default, preset or override), `presets()`, `preset()`, `wrong_limit_m()` and `gate_thresholds()`.
+
+`GateThresholds::for_limit(W)` (`crates/core/src/gate.rs`) builds the §8.4 thresholds for a limit `W`: show `W/3`, fade `W/2`, cut `2W/3`, unverified `W/3`; the identity, verifier and frame counts do not scale. `for_limit(WRONG_LINE_LIMIT_M) == GateThresholds::DEFAULT` exactly (unit test), and the tied-ratio test checks `W >= CONFCAL_STEADY_TAIL_FACTOR x fade` and `W >= CONFCAL_FADE_TAIL_FACTOR x cut` at every 0.01 in from 1 in to 12 in, plus the court's 3 in case (show 1 in, fade 1.5 in, cut 2 in; D-036 a). `WRONG_LIMIT_MIN_M` (1 in) and `WRONG_LIMIT_MAX_M` (12 in) bound what a file may set.
+
+`sport check [--preset <name>]... [--param <name>=<value>]... <file>...` loads each file once per preset (once with none when no `--preset`); the `ok` line names the preset, each parameter's value and source, and `wrong_limit`. Exit 1 on any invalid load, 2 on a malformed option.
+
+Measured (Mac worker host, 2026-12-04, debug build):
+
+| Check | Limit | Value |
+|---|---|---|
+| football and toy files unchanged (`sport::tests::golden`, FNV-1a over extent, markings, constants and enumerations against digests taken at main `c6b941e`) | 4 of 4 equal | 4 of 4 equal; `wrong_limit` 0.1524 m for all four |
+| `for_limit(WRONG_LINE_LIMIT_M) == DEFAULT` | exact | exact (and 2, 3, 4 in within 1e-12) |
+| tied-ratio test over `[1 in, 12 in]` | every W | 1 101 limits at 0.01 in steps pass; 3 in gives 0.0254 / 0.0381 / 0.0508 m |
+| `sport::tests::params` (citations, no-preset error, preset and override order, bounds, types, unknown names, constants out of scope, gate range and type, collisions) | all pass | 15 tests pass |
+| `fuzz_param_total` (random preset names, override names and texts, mutated files) | no panic; every error located | 1 500 loads, 185 accepted, 0 panics, 0.53 s |
+| `cargo test -p notele-core` | 0 failed | 169 passed, 2 ignored (was 145) |
+| `cargo test --workspace --locked` | 0 failed | core 169 / tools 168 / ipc 33 / matte 25 / render 35 (GPU tests ignored on CI) |
+| `cargo run -p notele-tools -- sport check data/sports/*.toml` | exit 0 | 4 `ok` lines, exit 0 |
+
+Caleb's answers to Q13 to Q16 (2026-12-01) are recorded as D-036: court limit 3 in approved; first-use court painted to NCAA lines, every level but the NBA (presets `ncaa` first, `nfhs` must work, `nba` data only); any licence-clean generic PNG-with-alpha logo in an NCAA commercial-logo region; the re-plan approved with the first-use cards opening as their parents merge. docs/PLAN.md "Open questions", docs/SPEC.md §8 and docs/ACCEPTANCE.md §10 no longer call the court limit a proposal.
+
+Not in M2-09 (other cards): the court file with its presets and `wrong_limit = "3 in"` (M2-10); venue files that set parameters (M2-03 records the format; the loader's override path is what they will use); `synth` and `annotate` taking `--preset` and `--param` (M2-11, with the court generator).
