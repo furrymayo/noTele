@@ -75,9 +75,11 @@ test reports (docs/ACCEPTANCE.md §1):
                    --strict   a not-run report is a problem too (CI)
   report registry
 
-sport data (docs/SPEC.md §9.3, docs/PLAN.md M1-03):
-  sport check <file>...   load and validate sport files; one `ok` line per
-                          valid file, every located error of an invalid one
+sport data (docs/SPEC.md §9.3, docs/PLAN.md M1-03, M2-09):
+  sport check [--preset <name>]... [--param <name>=<value>]... <file>...
+                          load and validate sport files, once per --preset
+                          (once with none if no --preset); one `ok` line per
+                          valid load, every located error of an invalid one
 
 synthetic clips (docs/PLAN.md M1-04, docs/DECISIONS.md D-022):
   synth --out <dir> [--preset ncaa|nfl|nfhs|toy|<file.toml>] [--seed <n>]

@@ -160,6 +160,31 @@ pub(crate) struct StateDecl {
     pub initial: f64,
 }
 
+/// One `[parameter.<name>]` (docs/SPEC.md §9.3.1): a typed, cited constant
+/// with a default, whose value a preset, a venue file or a command-line
+/// override may set within its declaration. Its slot in the constant array
+/// is its index in the parameter list (parameters come first).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ParamDef {
+    pub decl: VarDecl,
+    pub default: f64,
+    pub basis: Option<Basis>,
+    pub cite: Option<Citation>,
+    pub note: Option<String>,
+    /// Dotted TOML path (`parameter.lane_pitch`).
+    pub key: String,
+    /// Span of the declaration table, where override errors are reported.
+    pub span: Span,
+}
+
+/// One `[preset.<name>]`: parameter values, every one already checked
+/// against its declaration. `(parameter index, value)`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PresetDef {
+    pub name: String,
+    pub values: Vec<(usize, f64)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DerivedDef {
     pub name: String,

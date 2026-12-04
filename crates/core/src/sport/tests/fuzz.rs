@@ -769,6 +769,77 @@ fn loader_mutations(seed: u64, iters: usize) -> (usize, usize) {
     (loads, valid)
 }
 
+/// Runs (d) for `iters` loads of the parametric test sport
+/// (docs/PLAN.md M2-09 "fuzzed parameter values never panic"): random
+/// preset names, random override names and random override texts (the
+/// expression soup and the generator's typed expressions), plus mutations
+/// of the file itself loaded with a preset. Returns (loads, accepted).
+fn param_total(seed: u64, iters: usize) -> (usize, usize) {
+    use crate::sport::LoadOptions;
+    let text = super::params::PARAMETRIC;
+    let params = ["lane_pitch", "lanes", "rings", "rules_level"];
+    let presets = ["a", "b"];
+    let mut rng = Rng::new(seed);
+    let (mut loads, mut accepted) = (0usize, 0usize);
+    for _ in 0..iters {
+        let mut o = LoadOptions::default();
+        match rng.below(8) {
+            0 => {}
+            1 => o.preset = Some(random_soup(&mut rng)),
+            _ => o.preset = Some((*rng.pick(&presets)).to_owned()),
+        }
+        let n = rng.below(5);
+        for _ in 0..n {
+            let name = match rng.below(6) {
+                0 => random_soup(&mut rng),
+                _ => (*rng.pick(&params)).to_owned(),
+            };
+            let value = match rng.below(4) {
+                0 => random_soup(&mut rng),
+                1 => gen_expr(&mut rng, GTy::Len, 6),
+                2 => gen_expr(&mut rng, GTy::Num, 6),
+                _ => gen_expr(&mut rng, GTy::Bool, 6),
+            };
+            o.overrides.push((name, value));
+        }
+        let (file, lines) = if rng.chance(0.25) {
+            let m = mutate(&mut rng, text);
+            let l = m.lines().count() as u32;
+            (m, l)
+        } else {
+            (text.to_owned(), text.lines().count() as u32)
+        };
+        loads += 1;
+        match SportDefinition::from_toml_str_with("param.toml", &file, &o) {
+            Ok(d) => {
+                accepted += 1;
+                assert_eq!(d.parameters().len(), params.len());
+                assert!(d.wrong_limit_m().is_finite());
+                for p in d.parameters() {
+                    match &p.value {
+                        crate::sport::Value::Number(v) | crate::sport::Value::Length(v) => {
+                            assert!(v.is_finite(), "{}", p.name);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => {
+                assert!(!e.errors.is_empty());
+                for err in &e.errors {
+                    assert!(
+                        err.line >= 1 && err.line <= lines + 1,
+                        "{err} (file has {lines} lines)"
+                    );
+                    assert!(err.col >= 1 && !err.message.is_empty(), "{err}");
+                    assert_eq!(err.origin, "param.toml");
+                }
+            }
+        }
+    }
+    (loads, accepted)
+}
+
 #[test]
 fn fuzz_eval_total() {
     let t = Instant::now();
@@ -809,7 +880,8 @@ fn fuzz_loader_mutations() {
 
 /// `cargo test -p notele-core --release -- --ignored fuzz_long --nocapture`
 /// with `NOTELE_FUZZ_ITERS` expressions (default 1 000 000); (b) runs the
-/// same count of inputs and (c) one hundredth of it per preset.
+/// same count of inputs, (c) one hundredth of it per preset and (d) one
+/// tenth of it.
 #[test]
 #[ignore]
 fn fuzz_long() {
@@ -834,6 +906,26 @@ fn fuzz_long() {
     println!(
         "fuzz_long loader: {loads} loads, {valid} still valid, {:?}",
         t.elapsed()
+    );
+    let t = Instant::now();
+    let (loads, accepted) = param_total(14, (iters / 10).max(1));
+    println!(
+        "fuzz_long params: {loads} loads, {accepted} accepted, {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn fuzz_param_total() {
+    let t = Instant::now();
+    let (loads, accepted) = param_total(4, 1500);
+    println!(
+        "fuzz_param_total: {loads} loads, {accepted} accepted, {:?}",
+        t.elapsed()
+    );
+    assert!(
+        accepted > 0,
+        "a valid preset with typed generator values should load sometimes"
     );
 }
 

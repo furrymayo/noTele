@@ -154,6 +154,84 @@ pub struct ParamInfo {
     pub max: Option<Value>,
 }
 
+/// Where a sport parameter's loaded value came from (docs/SPEC.md §9.3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParameterSource {
+    /// The declaration's `default`.
+    Default,
+    /// The chosen preset.
+    Preset,
+    /// A venue-file or command-line override ([`LoadOptions::overrides`]).
+    Override,
+}
+
+impl fmt::Display for ParameterSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ParameterSource::Default => "default",
+            ParameterSource::Preset => "preset",
+            ParameterSource::Override => "override",
+        })
+    }
+}
+
+/// One `[parameter.<name>]` (docs/SPEC.md §9.3.1, D-031 a2) with the value
+/// it took in this load.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParameterInfo {
+    pub name: String,
+    pub ty: ValueType,
+    pub integer: bool,
+    pub min: Option<Value>,
+    pub max: Option<Value>,
+    /// The declaration's `default`.
+    pub default: Value,
+    /// The value in force after the preset and the overrides.
+    pub value: Value,
+    pub set_by: ParameterSource,
+    pub basis: Option<Basis>,
+    pub cite: Option<Citation>,
+    pub note: Option<String>,
+}
+
+/// One `[preset.<name>]`: the parameter values it sets, in file order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetInfo {
+    pub name: String,
+    pub values: Vec<(String, Value)>,
+}
+
+/// How a sport file is loaded (docs/SPEC.md §9.3.1 `[preset.<name>]`,
+/// `[parameter.<name>]`): which preset, and which parameter overrides.
+///
+/// A file with presets must be loaded with one; a file without presets
+/// with none. `overrides` are `(parameter name, value expression)` pairs
+/// applied in order after the preset: a venue file's values first, then
+/// `--param name=value` from the command line, so a later entry for the same
+/// name replaces an earlier one. Every value, replaced or not, is checked
+/// against the parameter's declaration; the expression may use only
+/// numbers, units and enumerations (`"94 ft"`, `"true"`, `"rules.a"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    pub preset: Option<String>,
+    pub overrides: Vec<(String, String)>,
+}
+
+impl LoadOptions {
+    pub fn preset(name: &str) -> Self {
+        LoadOptions {
+            preset: Some(name.to_owned()),
+            overrides: Vec::new(),
+        }
+    }
+
+    /// Adds `name = value` after the overrides already listed.
+    pub fn with_override(mut self, name: &str, value: &str) -> Self {
+        self.overrides.push((name.to_owned(), value.to_owned()));
+        self
+    }
+}
+
 /// An operator action: a named state transition with typed parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionInfo {
@@ -217,8 +295,18 @@ pub struct SportDefinition {
     sources: Vec<Source>,
     units: Vec<(String, f64)>,
     enums: Vec<expr::check::EnumDecl>,
+    /// `[parameter.*]` with the values of this load; they occupy the first
+    /// `parameters.len()` entries of `const_values`.
+    parameters: Vec<ParameterInfo>,
+    presets: Vec<PresetInfo>,
+    /// The preset this load used, if the file has presets.
+    preset: Option<String>,
     constants: Vec<ConstantInfo>,
+    /// Parameter values, then constant values, by `Slot::Const` index.
     const_values: Vec<f64>,
+    /// `[gate] wrong_limit` in metres, or `WRONG_LINE_LIMIT_M` when the file
+    /// sets none (docs/SPEC.md §8.4, §9.3.1; D-031 d).
+    wrong_limit_m: f64,
     extent: FieldExtent,
     families: Vec<FamilyInfo>,
     markings: Vec<Marking>,
@@ -231,10 +319,24 @@ pub struct SportDefinition {
 }
 
 impl SportDefinition {
-    /// Parses and validates a sport file. `origin` (normally the file path)
-    /// is used only in error messages.
+    /// Parses and validates a sport file with no preset and no overrides
+    /// (`LoadOptions::default()`); a file that declares presets is an error
+    /// here, naming them. `origin` (normally the file path) is used only in
+    /// error messages.
     pub fn from_toml_str(origin: &str, text: &str) -> Result<SportDefinition, LoadErrors> {
-        load::load(origin, text)
+        load::load(origin, text, &LoadOptions::default())
+    }
+
+    /// Parses and validates a sport file with a preset and parameter
+    /// overrides (docs/SPEC.md §9.3.1). Every preset in the file and every
+    /// override is checked against the parameter declarations, whether or
+    /// not it is the one in force.
+    pub fn from_toml_str_with(
+        origin: &str,
+        text: &str,
+        options: &LoadOptions,
+    ) -> Result<SportDefinition, LoadErrors> {
+        load::load(origin, text, options)
     }
 
     /// A definition with nothing in it; only used where a value is needed
@@ -247,8 +349,12 @@ impl SportDefinition {
             sources: Vec::new(),
             units: Vec::new(),
             enums: Vec::new(),
+            parameters: Vec::new(),
+            presets: Vec::new(),
+            preset: None,
             constants: Vec::new(),
             const_values: Vec::new(),
+            wrong_limit_m: crate::gate::WRONG_LINE_LIMIT_M,
             extent: FieldExtent {
                 x_min_m: 0.0,
                 x_max_m: 0.0,
@@ -294,9 +400,41 @@ impl SportDefinition {
             .map(|e| (e.name.as_str(), e.variants.as_slice()))
     }
 
-    /// Every constant with its evaluated value and citation.
+    /// Every constant with its evaluated value and citation. Parameters are
+    /// not listed here; see [`parameters`](Self::parameters).
     pub fn constants(&self) -> &[ConstantInfo] {
         &self.constants
+    }
+
+    /// Every `[parameter.<name>]`, in declaration order, with the value this
+    /// load gave it.
+    pub fn parameters(&self) -> &[ParameterInfo] {
+        &self.parameters
+    }
+
+    /// Every `[preset.<name>]`, in file order.
+    pub fn presets(&self) -> &[PresetInfo] {
+        &self.presets
+    }
+
+    /// The preset this load used; `None` for a file without presets.
+    pub fn preset(&self) -> Option<&str> {
+        self.preset.as_deref()
+    }
+
+    /// The sport's wrong-graphic limit in metres (`[gate] wrong_limit`, or
+    /// [`WRONG_LINE_LIMIT_M`](crate::gate::WRONG_LINE_LIMIT_M) when the file
+    /// sets none): no aired frame may show a field graphic farther than this
+    /// from where it belongs (docs/SPEC.md §8.1, D-031 d).
+    pub fn wrong_limit_m(&self) -> f64 {
+        self.wrong_limit_m
+    }
+
+    /// The gate thresholds for this sport:
+    /// [`GateThresholds::for_limit`](crate::gate::GateThresholds::for_limit)
+    /// of [`wrong_limit_m`](Self::wrong_limit_m) (docs/SPEC.md §8.4).
+    pub fn gate_thresholds(&self) -> crate::gate::GateThresholds {
+        crate::gate::GateThresholds::for_limit(self.wrong_limit_m)
     }
 
     /// The marking families, with how many markings each produced.
@@ -417,16 +555,14 @@ impl SportDefinition {
             let _ = names.declare(&e.name, expr::check::NameKind::EnumType(i));
         }
         names.enums = self.enums.clone();
+        let base = self.parameters.len();
+        for (i, p) in self.parameters.iter().enumerate() {
+            let _ = names.declare(&p.name, expr::check::NameKind::Param(i));
+            names.const_ty.push(Some(self.ty_of_value(&p.value)));
+        }
         for (i, c) in self.constants.iter().enumerate() {
-            let _ = names.declare(&c.name, expr::check::NameKind::Const(i));
-            names.const_ty.push(Some(match &c.value {
-                Value::Number(_) => expr::Ty::Number,
-                Value::Length(_) => expr::Ty::Length,
-                Value::Bool(_) => expr::Ty::Bool,
-                Value::Enum(e) => {
-                    expr::Ty::Enum(self.enums.iter().position(|d| d.name == e.ty).unwrap_or(0))
-                }
-            }));
+            let _ = names.declare(&c.name, expr::check::NameKind::Const(base + i));
+            names.const_ty.push(Some(self.ty_of_value(&c.value)));
         }
         for (i, s) in self.state.iter().enumerate() {
             let _ = names.declare(&s.var.name, expr::check::NameKind::State(i));
@@ -474,6 +610,17 @@ impl SportDefinition {
             expr::Ty::Length => ValueType::Length,
             expr::Ty::Bool => ValueType::Bool,
             expr::Ty::Enum(_) => ValueType::Enum(String::new()),
+        }
+    }
+
+    fn ty_of_value(&self, v: &Value) -> expr::Ty {
+        match v {
+            Value::Number(_) => expr::Ty::Number,
+            Value::Length(_) => expr::Ty::Length,
+            Value::Bool(_) => expr::Ty::Bool,
+            Value::Enum(e) => {
+                expr::Ty::Enum(self.enums.iter().position(|d| d.name == e.ty).unwrap_or(0))
+            }
         }
     }
 }
