@@ -3,11 +3,12 @@
 //!
 //! Implemented (card M1-06), in an offline context (one call draws one
 //! frame and reads the layer back):
-//! - [`drape`]: a field-anchored [`notele_core::scene::Shape::Stripe`] or
-//!   [`notele_core::scene::Shape::Area`] becomes a closed outline draped on
+//! - [`drape`]: a field-anchored [`notele_core::scene::Shape::Stripe`],
+//!   [`notele_core::scene::Shape::Area`] or (card M2-08)
+//!   [`notele_core::scene::Shape::Arc`] becomes a closed outline draped on
 //!   the surface, clipped to the region the lens model can project, and
-//!   tessellated to [`drape::TESSELLATION_TOLERANCE_PX`], all in `f64`
-//!   through `notele-core`'s one `Projection`;
+//!   tessellated to [`drape::TESSELLATION_TOLERANCE_PX`] (arc edges in
+//!   angle), all in `f64` through `notele-core`'s one `Projection`;
 //! - [`draw`]: the outline is uploaded camera-relative in `f32`, projected by
 //!   the one WGSL projection (`field.wgsl`), filled through the stencil and
 //!   anti-aliased analytically from the pixel distance to the outline;

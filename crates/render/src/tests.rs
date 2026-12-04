@@ -8,7 +8,8 @@ use crate::drape::{ShapeError, TESSELLATION_LIMIT_PX};
 use crate::draw::{DrawError, DrawItem, FieldGraphicsRenderer, MAX_EDGE_PX};
 use crate::gpu::GpuContext;
 use crate::synline::{self, SYNLINE_LIMIT_PX, SynlineSettings};
-use notele_core::field::{CrownProfile, SurfaceModel};
+use notele_core::camera::Projection;
+use notele_core::field::{CrownProfile, Surface, SurfaceModel};
 use notele_core::geometry::{FieldPoint, ImagePoint, ImageSize, SurfacePoint};
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Rgb709, Shape, Style};
 
@@ -347,6 +348,277 @@ fn gpu_empty_frame_is_transparent() {
         .unwrap();
     assert!(!stats[0].drawn);
     assert!(layer.rgba.iter().all(|p| *p == [0.0; 4]));
+}
+
+// ---- arcs (card M2-08) -------------------------------------------------------
+
+fn arc_graphic(id: u32, radius_m: f64, start_rad: f64, sweep_rad: f64, width_m: f64) -> Graphic {
+    graphic(
+        id,
+        Shape::Arc {
+            centre: SurfacePoint::new(0.0, 0.0),
+            radius_m,
+            start_rad,
+            sweep_rad,
+            width_m,
+        },
+        4.0,
+        YELLOW,
+    )
+}
+
+/// Coverage-weighted position of the edge where the drawn alpha goes from
+/// 1 (at `r_in`) to 0 (at `r_out`) along the radial line at `theta` from
+/// the overhead image centre: `r_in + integral of alpha`. For an edge the
+/// other way round (0 at `r_in`, 1 at `r_out`) it is `r_out - integral`.
+fn radial_edge(layer: &crate::draw::Layer, theta: f64, r_in: f64, r_out: f64, rising: bool) -> f64 {
+    const STEP: f64 = 0.02;
+    let n = ((r_out - r_in) / STEP).round() as u32;
+    let mut sum = 0.0;
+    for k in 0..=n {
+        let r = r_in + (r_out - r_in) * f64::from(k) / f64::from(n);
+        let p = ImagePoint::new(960.0 + r * theta.cos(), 540.0 - r * theta.sin());
+        let a = layer.bilinear_alpha(p).unwrap();
+        let w = if k == 0 || k == n { 0.5 } else { 1.0 };
+        sum += w * a;
+    }
+    let integral = sum * (r_out - r_in) / f64::from(n);
+    if rising {
+        r_out - integral
+    } else {
+        r_in + integral
+    }
+}
+
+/// The `f64` projected radius, px, of the band's edge at `theta` under the
+/// overhead camera.
+fn projected_radius(
+    cam: &notele_core::camera::CameraModel,
+    band: &notele_core::field::ArcBand,
+    theta: f64,
+    side: notele_core::field::ArcSide,
+) -> f64 {
+    let p = cam
+        .project(SurfaceModel::Flat.point(band.edge_point(theta, side)))
+        .unwrap();
+    let c = cam.project(SurfaceModel::Flat.point(band.centre)).unwrap();
+    p.distance(c)
+}
+
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_rings_match_the_analytic_band() {
+    use notele_core::field::ArcSide;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    // 10 px per metre: a 2 m band on a 20 m radius is 20 px wide, its edges
+    // at 190 and 210 px from the image centre.
+    let g = gpu();
+    let cam = overhead(1000.0);
+    let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
+    let mut worst_edge = 0.0_f64;
+    for (name, start, sweep, thetas) in [
+        (
+            "full ring",
+            0.3,
+            TAU,
+            vec![0.0, 0.7, FRAC_PI_2, 2.0, PI, -2.5, -FRAC_PI_2, -0.4],
+        ),
+        ("half ring", -FRAC_PI_2, PI, vec![-1.2, -0.5, 0.0, 0.6, 1.3]),
+    ] {
+        let gr = arc_graphic(1, 20.0, start, sweep, 2.0);
+        let band = crate::drape::placed_arc(&gr.anchor, &gr.shape)
+            .unwrap()
+            .unwrap();
+        let (layer, stats) = r
+            .draw(
+                &g,
+                &cam,
+                &SurfaceModel::Flat,
+                &[DrawItem {
+                    graphic: &gr,
+                    gain: 1.0,
+                }],
+            )
+            .unwrap();
+        assert!(stats[0].drawn, "{name}");
+        assert_eq!(
+            (stats[0].drape.depth_capped, stats[0].drape.unprojectable),
+            (0, 0)
+        );
+        assert!(stats[0].drape.chord_max_px <= TESSELLATION_LIMIT_PX);
+        let at = |rad_px: f64, theta: f64| {
+            layer
+                .bilinear_alpha(ImagePoint::new(
+                    960.0 + rad_px * theta.cos(),
+                    540.0 - rad_px * theta.sin(),
+                ))
+                .unwrap()
+        };
+        // Nothing at the centre or in the hole, nothing outside.
+        assert_eq!(layer.alpha(960, 540), Some(0.0));
+        for theta in &thetas {
+            assert!(at(100.0, *theta) < 1e-3, "{name}: hole at {theta}");
+            assert!(at(170.0, *theta) < 1e-3, "{name}: outside inner at {theta}");
+            assert!(at(230.0, *theta) < 1e-3, "{name}: outside outer at {theta}");
+            // Alpha 1 well inside the band (the ramp is 4 px wide).
+            for rad in [194.0, 200.0, 206.0] {
+                assert!(
+                    (at(rad, *theta) - 1.0).abs() < 2e-3,
+                    "{name}: inside at {theta}, {rad} px: {}",
+                    at(rad, *theta)
+                );
+            }
+            // Coverage-weighted edge positions along the radial section
+            // against the f64 projected edges.
+            let outer = radial_edge(&layer, *theta, 205.0, 215.0, false);
+            let inner = radial_edge(&layer, *theta, 185.0, 195.0, true);
+            let want_outer = projected_radius(&cam, &band, *theta, ArcSide::Outer);
+            let want_inner = projected_radius(&cam, &band, *theta, ArcSide::Inner);
+            let e = (outer - want_outer).abs().max((inner - want_inner).abs());
+            worst_edge = worst_edge.max(e);
+            assert!(
+                e <= 0.1,
+                "{name}: edges at {theta}: {outer} vs {want_outer}, {inner} vs {want_inner}"
+            );
+        }
+        if sweep < TAU {
+            // The unpainted half and the two end caps (at x = 0, so a cap
+            // lies along the image column through the centre).
+            for theta in [2.0, PI, -2.2] {
+                assert!(at(200.0, theta) < 1e-3, "{name}: unpainted side at {theta}");
+            }
+            for y_px in [200.0, -200.0] {
+                let a = |x_px: f64| {
+                    layer
+                        .bilinear_alpha(ImagePoint::new(960.0 + x_px, 540.0 - y_px))
+                        .unwrap()
+                };
+                assert!((a(3.0) - 1.0).abs() < 2e-3, "{name}: 3 px inside the cap");
+                assert!(a(-3.0) < 1e-3, "{name}: 3 px beyond the cap");
+                assert!(
+                    (a(0.0) - 0.5).abs() < 2e-2,
+                    "{name}: on the cap: {}",
+                    a(0.0)
+                );
+            }
+        }
+    }
+    eprintln!("ring edges: worst coverage-weighted edge error {worst_edge:.4} px (limit 0.1)");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_ring_crossing_a_stripe_composites_as_a_union() {
+    let g = gpu();
+    let cam = overhead(1000.0);
+    let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
+    let ring = arc_graphic(1, 20.0, 0.0, std::f64::consts::TAU, 2.0);
+    let mut line = graphic(
+        2,
+        Shape::Stripe {
+            a: SurfacePoint::new(20.0, -40.0),
+            b: SurfacePoint::new(20.0, 40.0),
+            width_m: 2.0,
+        },
+        4.0,
+        BLUE,
+    );
+    line.style.opacity = 0.5;
+    let items = [
+        DrawItem {
+            graphic: &ring,
+            gain: 0.5,
+        },
+        DrawItem {
+            graphic: &line,
+            gain: 1.0,
+        },
+    ];
+    let (layer, stats) = r.draw(&g, &cam, &SurfaceModel::Flat, &items).unwrap();
+    assert!(stats[0].drawn && stats[1].drawn);
+    let at = |x: f64, y: f64| {
+        layer
+            .bilinear_alpha(ImagePoint::new(960.0 + 10.0 * x, 540.0 - 10.0 * y))
+            .unwrap()
+    };
+    // Ring only, stripe only, both ("over" of two half-opaque graphics).
+    assert!((at(-20.0, 0.0) - 0.5).abs() < 2e-3, "{}", at(-20.0, 0.0));
+    assert!((at(20.0, 10.0) - 0.5).abs() < 2e-3, "{}", at(20.0, 10.0));
+    assert!((at(20.0, 0.0) - 0.75).abs() < 2e-3, "{}", at(20.0, 0.0));
+    assert!((at(20.0, 0.6) - 0.75).abs() < 2e-3, "{}", at(20.0, 0.6));
+    assert_eq!(at(0.0, 0.0), 0.0);
+    // Premultiplied colour where both are drawn: blue over yellow.
+    let p = layer.rgba[(540 * 1920 + 960 + 200) as usize];
+    assert!((p[0] - 0.25).abs() < 2e-3 && (p[1] - 0.25).abs() < 2e-3 && (p[2] - 0.5).abs() < 2e-3);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_oblique_ring_paints_exactly_the_band() {
+    // A real broadcast-like pose: membership of every 8th pixel, away from
+    // the edge ramps, must agree with the analytic band.
+    let g = gpu();
+    let cam = aim(
+        FieldPoint::new(5.0, -40.0, 15.0),
+        FieldPoint::new(0.0, 0.0, 0.0),
+        2500.0,
+        -0.15,
+    );
+    let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
+    let crown = SurfaceModel::Crown(CrownProfile {
+        crown_height_m: 0.4,
+        half_width_m: 30.0,
+    });
+    let mut gr = arc_graphic(1, 8.0, 0.0, std::f64::consts::TAU, 0.5);
+    gr.style.edge_px = 2.0;
+    let band = crate::drape::placed_arc(&gr.anchor, &gr.shape)
+        .unwrap()
+        .unwrap();
+    let (layer, stats) = r
+        .draw(
+            &g,
+            &cam,
+            &crown,
+            &[DrawItem {
+                graphic: &gr,
+                gain: 1.0,
+            }],
+        )
+        .unwrap();
+    assert!(stats[0].drawn);
+    assert!(stats[0].drape.chord_max_px <= TESSELLATION_LIMIT_PX);
+    let (mut inside, mut outside, mut wrong) = (0u32, 0u32, 0u32);
+    for j in (4..1080i32).step_by(8) {
+        for i in (4..1920i32).step_by(8) {
+            let p = ImagePoint::new(f64::from(i) + 0.5, f64::from(j) + 0.5);
+            let Some(f) = cam.pixel_ray(p).and_then(|ray| crown.intersect(&ray)) else {
+                continue;
+            };
+            let s = f.surface_point();
+            let rad = s.distance(band.centre);
+            // Skip the ramps: within 0.15 m of either edge.
+            if (rad - band.inner_radius_m()).abs() < 0.15
+                || (rad - band.outer_radius_m()).abs() < 0.15
+            {
+                continue;
+            }
+            let a = layer.alpha(i64::from(i), i64::from(j)).unwrap();
+            if band.contains(s) {
+                inside += 1;
+                if a < 0.9 {
+                    wrong += 1;
+                }
+            } else {
+                outside += 1;
+                if a > 0.1 {
+                    wrong += 1;
+                }
+            }
+        }
+    }
+    eprintln!("oblique ring: {inside} pixels inside, {outside} outside, {wrong} wrong");
+    assert!(inside > 100 && outside > 10_000);
+    assert_eq!(wrong, 0);
 }
 
 // ---- the GPU colour keyer (card M2-04, D-027) ------------------------------
