@@ -890,3 +890,30 @@ Measured (Mac worker host, 2026-12-04, debug build):
 Caleb's answers to Q13 to Q16 (2026-12-01) are recorded as D-036: court limit 3 in approved; first-use court painted to NCAA lines, every level but the NBA (presets `ncaa` first, `nfhs` must work, `nba` data only); any licence-clean generic PNG-with-alpha logo in an NCAA commercial-logo region; the re-plan approved with the first-use cards opening as their parents merge. docs/PLAN.md "Open questions", docs/SPEC.md §8 and docs/ACCEPTANCE.md §10 no longer call the court limit a proposal.
 
 Not in M2-09 (other cards): the court file with its presets and `wrong_limit = "3 in"` (M2-10); venue files that set parameters (M2-03 records the format; the loader's override path is what they will use); `synth` and `annotate` taking `--preset` and `--param` (M2-11, with the court generator).
+
+## Basketball court file: presets `ncaa`, `nfhs`, `nba` (card M2-10, D-031 a2, D-036 a and b)
+
+`data/sports/basketball.toml` is one parametric court (SPEC §9.2, §9.3) restated from docs/RESEARCH.md §7 in our own words: four `[[source]]`s (the decision log, the NCAA, NFHS and NBA books by edition), a citation (`source`, `rule`) and a `basis` on every literal constant and parameter, book units (`in`, `ft`), edge references in the constant names (`_outside`, `_inside`, `_centre`), centre lines derived. Ten parameters, set by every preset: `court_length` (NFHS 74 to 94 ft, default 84), `lane_width_outside`, `three_point_radius_outside`, `three_point_corner_outside`, `restricted_area` (bool; NCAA men on, women off with `--param restricted_area=false`), `centre_circle_inner`, `free_throw_circle_lane_half_dashed`, `lane_space_mark_length`, `lane_space_block`, `restraining_line`. The three-point line is two straights at the corner offset plus an arc about the basket centre, its outside edges meeting at a junction the file computes (`leg`, `asin`); the NFHS corner offset equals the radius so the arc is a semicircle on the 63 in straights. The court is flat (§4.2); the extent reaches the restraining line and 6 ft past each sideline. `[gate] wrong_limit = "3 in"` cites D-036 a as `documented` through the `decisions` source. Logo regions (RESEARCH §7.3) are `choice` constants: two 10 x 10 ft boxes, one per half, 8.5 ft from the division line and 4.5 ft from the sideline (the far edge yields to the three-point arc on NFHS courts under 84 ft), and sideline and end-line ad strips in the apron. Lane-space mark positions past the first block, the NBA dashed free-throw half (six dashes of pi/11) and the sideline-mark length are `inferred` and flagged `LOW CONFIDENCE` in the file. No rule text or diagram is reproduced.
+
+The command-line names `bb-ncaa`, `bb-nfhs` and `bb-nba` mean this file with `--preset ncaa`, `nfhs` or `nba` (README; `synth::resolve_preset` doc); `synth` and `annotate` take presets and `--param` in M2-11. Tests are `sport::basketball` (`crates/core/src/sport/tests/basketball.rs`, declared with `#[path]` so the Prove filter matches while the file stays under `tests/`, which `lint-sport` skips); they recompute every RESEARCH §7.2 value from inches and feet independently of the file's constants.
+
+Measured (Mac worker host, 2026-12-04, debug build):
+
+| Check | Limit | Value |
+|---|---|---|
+| `sport check --preset ncaa --preset nfhs --preset nba data/sports/basketball.toml` | exit 0 | 3 `ok` lines: 48 / 40 / 59 markings in 17 families; 22 literal constants (11 documented, 7 inferred, 4 choice); `wrong_limit` 0.0762 m for all three |
+| `sport check --preset nfhs --param court_length=94ft data/sports/basketball.toml` | exit 0 | `court_length=28.6512 m (override)`, the other nine from the preset; `end_line#1` equals the NCAA court's |
+| NCAA three-point junction from the end line | 118.57 in within 0.01 in | 118.5702 in (`leg(265.75 in, 259.875 in)` + 63 in); arc sweep 155.86 deg |
+| NBA three-point junction from the end line | 170.37 in within 0.01 in | 170.3732 in (`leg(285 in, 264 in)` + 63 in); sweep 135.74 deg |
+| NFHS arc | semicircle on the 63 in straights | sweep pi, start at the basket line, junction 63.0000 in, straights 63 in long |
+| `court_length` out of range | one located error each | 95 ft "above the maximum", 73 ft "below the minimum", both at `param.court_length` |
+| half-court symmetry | every marking mirrored | per preset the -x end's values equal the +x end's with x negated (`check_common` runs both ends) |
+| every marking inside the extent | all presets and 74, 80, 94 ft | pass; arcs sampled at 20 000 points per turn, stripes padded by half their width |
+| logo boxes inside the court, boxes and ad strips at least one line width (2 in) from every marking | 7 cases | pass; nearest marking is `three_point_arc` at 74 ft, exactly 2 in after the far edge yields |
+| citations | every literal constant and parameter has a basis; documented and inferred ones cite a declared source | pass; only `wrong_graphic_limit` cites `decisions`; every length constant is a whole number of 1/8 in |
+| `cargo test -p notele-core sport::basketball` | 0 failed | 8 passed |
+| `cargo test --workspace --locked` | 0 failed | core 177 (was 169) / tools 168 / ipc 33 / matte 25 / render 35; GPU tests ignored on CI |
+| `lint-sport`, `lint-types`, `check-hygiene.sh` | 0 / 0 / OK | `sport_terms_in_engine_crates` 0 over 63 files; `foreign_geometry_types` 0; 202 tracked files |
+| `scripts/ci-local.sh` | exit 0 | exit 0 (fmt, clippy `-D warnings`, tests, lints, render-check, SYN-P1 reduced set, T-MATTE, T-PASS, T-IPC, T-FILEIO, T-HYGIENE) |
+
+Not in M2-10 (other cards): `synth`/`annotate` `--preset`/`--param` and the `bb-*` names (M2-11); venue files that set parameters (M2-03); the floor-logo graphic itself (M2-12); court clips and annotation (M2-13). Not proven here: the inferred lane-space positions, the NBA dash pattern and the sideline-mark length against a court (RESEARCH §7.2 gives them low confidence; the file says so); the three-point semicircle choice for NFHS gyms painted to the older 19 ft 9 in arc with no straight (not a current book line).
