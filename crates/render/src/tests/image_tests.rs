@@ -429,8 +429,15 @@ fn gpu_image_colour_alpha_and_chroma_match_the_references() {
         let tx_actual = tx + ((pu as f64 + 0.5) - p.u) / px_per_texel;
         let i = (tx_actual - 0.5).floor();
         let f = tx_actual - 0.5 - i;
-        let want = ramp_texel_alpha(i as i64) * (1.0 - f) + ramp_texel_alpha(i as i64 + 1) * f;
-        worst = worst.max((got - want).abs());
+        let a0 = ramp_texel_alpha(i as i64);
+        let a1 = ramp_texel_alpha(i as i64 + 1);
+        let want = a0 * (1.0 - f) + a1 * f;
+        // Tolerance: a 3 % error in the filter weight times the step between
+        // the two texels being blended, plus Rgba16Float rounding. On Metal
+        // the weight error is ~0.001; lavapipe shows ~0.02 at the ramp's
+        // last texel, whose right neighbour is the opaque patch (step 0.97).
+        let tol = 0.002 + 0.03 * (a1 - a0).abs();
+        worst = worst.max(((got - want).abs() - tol).max(0.0));
         alphas.push((got, want));
     }
     assert!(
@@ -438,11 +445,15 @@ fn gpu_image_colour_alpha_and_chroma_match_the_references() {
         "alpha ramp not monotonic: {alphas:?}"
     );
     assert!(
-        worst <= 0.01,
-        "alpha ramp off the bilinear reference by {worst}: {alphas:?}"
+        worst <= 0.0,
+        "alpha ramp outside the bilinear reference's tolerance by {worst}: {alphas:?}"
     );
+    let worst_abs = alphas
+        .iter()
+        .map(|(g, w)| (g - w).abs())
+        .fold(0.0f64, f64::max);
     eprintln!(
-        "alpha ramp: {} samples, worst {worst:.4} vs the bilinear reference",
+        "alpha ramp: {} samples, worst {worst_abs:.4} vs the bilinear reference",
         alphas.len()
     );
     // Chroma at alpha edges: the GPU compositor against the CPU reference

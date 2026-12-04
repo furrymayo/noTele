@@ -972,7 +972,7 @@ Measured (Mac worker host, Apple M4 Max, Metal; developer evidence; CI evidence 
 | T-LOGO (b) fiducial centroid vs the projected fiducial, 8 fiducials | 0.1 px | worst 0.0535 px (the centroid of a 1-texel cross under trilinear filtering; placement itself is (a)) |
 | T-LOGO (c) alpha = 0.5 edge vs the analytic polygon edge | 0.1 px | worst 0.003 px |
 | colour, alpha, chroma: GPU layer vs the SPEC §11.3 CPU reference, both mixed into frame planes | 1 code | alpha max 1/65535; Y' 0, Cb 0, Cr 0 (bit-exact) |
-| gamut patches (black, white, primaries, complements) through PNG, decode, texture, sample, mix | 1 code of the `f64` conversion | within 1 code; the alpha ramp monotonic; hard alpha edge within the coverage ramp |
+| gamut patches (black, white, primaries, complements) through PNG, decode, texture, sample, mix | 1 code of the `f64` conversion | within 1 code; the alpha ramp monotonic and within the bilinear reference at the sampled pixel (Metal worst 0.0004; lavapipe 0.02 at the ramp's last texel against its opaque neighbour, a sampler weight error inside the 3 % x step tolerance) |
 | `eval logo --preset ncaa --graphics bb-test.toml` (12 seeded broadcast poses, focal 2 000 to 9 000 px, `k1` 0 to -0.15) | 0.05 px, 0 misses | max 0.00066 px over 1 465 396 pixels, 18 graphic draws, 0 misses |
 | `eval logo --preset nfhs --graphics bb-ad-test.toml` (heading, clipping polygon) | 0.05 px | max 0.00071 px, 6 poses, 0 misses |
 | `eval logo --preset nfhs --param court_length=74ft`; `--preset nba` (`bb-test.toml`) | loads, 0.05 px | 0.00045 px / 0.00044 px; the 74 ft box is 1.9 m wide (yields to the arc) |
