@@ -28,7 +28,12 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 /// The WGSL source of the keyer's three compute passes.
-pub const KEYER_SHADER_SOURCE: &str = include_str!("keyer.wgsl");
+/// Shared frame fetch (`frame_fetch.wgsl`) plus the keyer's own passes.
+pub const KEYER_SHADER_SOURCE: &str = concat!(
+    include_str!("keyer.wgsl"),
+    "\n",
+    include_str!("frame_fetch.wgsl")
+);
 
 /// Most palette entries (include plus exclude) the bake accepts.
 pub const MAX_ENTRIES: usize = 512;
@@ -121,6 +126,11 @@ impl Frame {
     pub fn has_footprint(&self) -> bool {
         self.footprint.is_some()
     }
+
+    /// The raw frame words (for the compositor's texture-through pass).
+    pub(crate) fn buffer(&self) -> &wgpu::Buffer {
+        &self.buf
+    }
 }
 
 /// The matte: one `u16` per pixel, two per `u32` word, pixel `2k` in the low
@@ -140,7 +150,9 @@ impl Matte {
         let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("keyer matte"),
             size: words * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         Ok(Matte {
@@ -153,6 +165,23 @@ impl Matte {
     /// Words of the packed matte.
     pub fn words(&self) -> u64 {
         (u64::from(self.width) * u64::from(self.height)).div_ceil(2)
+    }
+
+    /// The packed matte words (for the compositor's alpha pass).
+    pub(crate) fn buffer(&self) -> &wgpu::Buffer {
+        &self.buf
+    }
+
+    /// Uploads a matte computed elsewhere (a clip's exact matte, a test):
+    /// one `u16` per pixel, row-major, `65535` = field.
+    pub fn write(&self, gpu: &GpuContext, matte: &[u16]) {
+        let n = (self.width as usize * self.height as usize).min(matte.len());
+        let mut bytes = Vec::with_capacity(self.words() as usize * 4);
+        for v in &matte[..n] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.resize(self.words() as usize * 4, 0);
+        gpu.queue.write_buffer(&self.buf, 0, &bytes);
     }
 
     /// Reads the matte back: one `u16` per pixel, row-major.

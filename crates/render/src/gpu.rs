@@ -130,9 +130,22 @@ impl GpuContext {
 
     /// Maps a `MAP_READ` buffer after the work writing it was submitted.
     pub fn map_staging(&self, staging: &wgpu::Buffer) -> Result<Vec<u8>, GpuError> {
+        self.map_staging_range(staging, staging.size())
+    }
+
+    /// Maps the first `size` bytes of a `MAP_READ` buffer after the work
+    /// writing it was submitted.
+    pub fn map_staging_range(
+        &self,
+        staging: &wgpu::Buffer,
+        size: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
         let (tx, rx) = mpsc::channel();
         staging
-            .slice(..)
+            .slice(..size)
             .map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
         self.wait()?;
         rx.recv()
@@ -140,7 +153,8 @@ impl GpuContext {
             .map_err(|e| GpuError::Map(e.to_string()))?;
         let bytes = {
             let view = staging
-                .get_mapped_range(..)
+                .slice(..size)
+                .get_mapped_range()
                 .map_err(|e| GpuError::Map(e.to_string()))?;
             view.to_vec()
         };

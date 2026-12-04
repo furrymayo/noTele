@@ -40,7 +40,8 @@ struct Paint {
     // Straight (not premultiplied) R'G'B' and the alpha gain
     // (opacity x caller's gain).
     colour: vec4<f32>,
-    // edge ramp width px, edge quad half width px, unused, unused.
+    // edge ramp width px, edge quad half width px, texture-through tau,
+    // 1 when the graphic is under the foreground (matted), 0 over all.
     edge: vec4<f32>,
     // cover quad: min u, min v, max u, max v, px.
     bounds: vec4<f32>,
@@ -158,18 +159,33 @@ fn coverage(p: vec2<f32>, inside: bool) -> f32 {
     return clamp(0.5 + sd / e, 0.0, 1.0);
 }
 
-fn shade(a: f32) -> vec4<f32> {
+// Two targets: the premultiplied layer and, for M2-05's compositor, the
+// premultiplied texture-through weight `tau x alpha` (red) and the
+// premultiplied under-foreground share `under x alpha` (green), both
+// blended "over" so stacked graphics give alpha-weighted means. The second
+// target repeats alpha in `.a` so its "over" blend uses the same source
+// alpha as the first (a narrower output would blend with an implicit alpha
+// of 1).
+struct CoverOut {
+    @location(0) layer: vec4<f32>,
+    @location(1) aux: vec4<f32>,
+};
+
+fn shade(a: f32) -> CoverOut {
     let alpha = a * paint.colour.a;
-    return vec4<f32>(paint.colour.rgb * alpha, alpha);
+    var out: CoverOut;
+    out.layer = vec4<f32>(paint.colour.rgb * alpha, alpha);
+    out.aux = vec4<f32>(paint.edge.z * alpha, paint.edge.w * alpha, 0.0, alpha);
+    return out;
 }
 
 @fragment
-fn fs_cover_inside(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_cover_inside(@builtin(position) pos: vec4<f32>) -> CoverOut {
     return shade(coverage(pos.xy, true));
 }
 
 @fragment
-fn fs_cover_outside(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_cover_outside(@builtin(position) pos: vec4<f32>) -> CoverOut {
     return shade(coverage(pos.xy, false));
 }
 
