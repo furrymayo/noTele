@@ -1079,12 +1079,21 @@ Allocations and deallocations on RT threads (`notele-cap`, `notele-out`), counte
 
 | Path | Before (main 5a372cb) | Now | Test |
 |---|---|---|---|
-| Ancillary flood past the 64-packet pool | 2 allocations at 65 packets (audit `anc-limits.log`); 43 allocations, 0 deallocations at 100 packets a frame (this card's probe) | 0 / 0 at 70 packets a frame; 8 packets a frame dropped and counted (6 refused by the pool, 2 past the 16 KiB ring payload), 960 over 120 frames in the summary, seen live in the status payload | `video_rt_alloc.rs` `ancillary_overflow_is_refused_and_counted_without_allocating` |
+| Ancillary flood past the 64-packet pool | 2 allocations, 0 deallocations decoding 65 packets (audit `anc-limits.log`) | 0 / 0 at 70 packets a frame through the core; 8 packets a frame dropped and counted (6 refused by the pool, 2 past the 16 KiB ring payload), 960 over 120 frames in the summary, seen live in the status payload | `video_rt_alloc.rs` `ancillary_overflow_is_refused_and_counted_without_allocating` |
 | Sim input faults (no signal, wrong format, timeout) with ancillary data and 16 audio channels | 4 allocations, 4 deallocations (audit `rt-allocator-faults.log`) | 0 / 0 over 240 frames, 27 faulted, check output 0 bad frames | `video_rt_alloc.rs` `rt_threads_do_not_allocate_across_input_faults` |
 | File sink, output-thread side, with a slow (30 ms) encoder that allocates per frame | encoder called on `notele-out` | 0 / 0; the encoder asserts it never runs on an RT thread; frames it cannot keep up with are dropped and counted (`device_slipped`) | `video_rt_alloc.rs` `file_sink_output_thread_does_not_allocate_or_wait` |
 | Real GStreamer file output (feature `file`, 1080p v210, 120 frames) | 0 Rust-heap allocations (audit `rt-allocator-file.log`), but `FileOutput::present` (GStreamer buffer per frame, a 1 ms poll/sleep loop on a full encoder queue) on `notele-out` | 0 / 0; no RT thread calls GStreamer for the file output; 123 presented, 123 encoded, 0 dropped on this host | `video_rt_alloc.rs` `real_file_sink_output_thread_does_not_allocate` |
 
-Each guard fails when its fix is undone (mutation run, evidence log `mutations.log` in the card's evidence folder): the pool allowed to grow, 7 RT allocations; the sim no-signal path reallocating the pool, 780 RT allocations (and the io test `scripted_faults_keep_the_anc_payloads` sees the payload move); the encoder run on the output thread, the RT-thread assertion panics on `notele-out`; `enc.dropped` discarded again, the summary counts 720 instead of 960.
+The readiness audit's own allocator probe (`audit-t_865b2905/probe.rs`, same configs), run verbatim against this card's base main 5a372cb and, with its `anc` case adapted to the `AncBuf` API (`core` unchanged), against this branch (head a2dd1aa); release builds:
+
+| Probe | main 5a372cb (same as the audit's aeaaa2b) | This branch |
+|---|---|---|
+| `anc`: decode 65 short packets into the pool | 2 / 0, pool grown to 65 | 0 / 0, 64 kept, 1 refused, pool still 64 (100 packets: 0 / 0, 36 refused) |
+| `core rt-null.toml` (sim, ancillary off, null) | 0 / 2 | 0 / 0 |
+| `core rt-file.toml` (sim, real v210 file output) | 0 / 2 | 0 / 0; 15 presented, 15 encoded, 0 dropped |
+| `core rt-faults.toml` (ancillary on, 16 ch, three faults) | 4 / 4 | 0 / 0 |
+
+Each guard fails when its fix is undone (mutation run; the probe, its configs and `mutations.log` are in the org's review folder `notele/reviews/t_44237364-evidence/`): the pool allowed to grow, 7 RT allocations; the sim no-signal path reallocating the pool, 780 RT allocations (and the io test `scripted_faults_keep_the_anc_payloads` sees the payload move); the encoder run on the output thread, the RT-thread assertion panics on `notele-out`; `enc.dropped` discarded again, the summary counts 720 instead of 960.
 
 ### Proven
 
