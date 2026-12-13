@@ -359,7 +359,16 @@ pub fn classify(p: &MediaProbe) -> Verdict {
             "alpha channel ({f}): record video without an alpha channel"
         ));
     }
-    if pix.chroma != Chroma::Unknown && pix.chroma != Chroma::Rgb && !matches!(pix.depth, 8 | 10) {
+    // HQX holds 12-bit samples, which FFmpeg's decoder delivers in a 16-bit
+    // layout (`yuv422p16le`, value `v` as `(v << 4) | (v >> 8)`); that is
+    // the one 16-bit format accepted, and only for `hqx` with 4:2:2.
+    let hqx_16 = v.codec_name == "hqx" && pix.depth == 16 && pix.chroma == Chroma::C422;
+    let sample_bits = if hqx_16 { 12 } else { pix.depth };
+    if pix.chroma != Chroma::Unknown
+        && pix.chroma != Chroma::Rgb
+        && !hqx_16
+        && !matches!(pix.depth, 8 | 10)
+    {
         out.refusals.push(format!(
             "{}-bit samples ({f}): set the camera to 10-bit (or 8-bit), not {}-bit",
             pix.depth, pix.depth
@@ -371,22 +380,22 @@ pub fn classify(p: &MediaProbe) -> Verdict {
         ));
     }
 
-    // Range.
-    match v.color_range.as_str() {
-        "tv" if !pix.j_range => {}
-        "pc" => out.refusals.push(format!(
-            "full range ({}): set the camera's recording range to legal/video (64 to 940), not full/data",
-            if pix.j_range { f.as_str() } else { "pc" }
-        )),
-        "" if pix.j_range => out.refusals.push(format!(
-            "full range ({f}): set the camera's recording range to legal/video (64 to 940), not full/data"
-        )),
-        "" => out
-            .notes
-            .push("range not tagged: assumed legal/video (tv), tagged so on ingest".into()),
-        other => out.refusals.push(format!(
-            "range {other:?} not understood: set the camera's recording range to legal/video (64 to 940)"
-        )),
+    // Range. A `yuvj*` pixel format is full range whatever the tag says.
+    const FULL_RANGE: &str =
+        "set the camera's recording range to legal/video (64 to 940), not full/data";
+    if pix.j_range {
+        out.refusals.push(format!("full range ({f}): {FULL_RANGE}"));
+    } else {
+        match v.color_range.as_str() {
+            "tv" => {}
+            "pc" => out.refusals.push(format!("full range (pc): {FULL_RANGE}")),
+            "" => out
+                .notes
+                .push("range not tagged: assumed legal/video (tv), tagged so on ingest".into()),
+            other => out.refusals.push(format!(
+                "range {other:?} not understood: set the camera's recording range to legal/video (64 to 940)"
+            )),
+        }
     }
 
     // Colour: primaries, transfer, matrix.
@@ -446,7 +455,7 @@ pub fn classify(p: &MediaProbe) -> Verdict {
         v.width,
         v.height,
         chroma_label(pix.chroma),
-        pix.depth
+        sample_bits
     );
     if let Some(b) = out.bitrate {
         format.push(' ');

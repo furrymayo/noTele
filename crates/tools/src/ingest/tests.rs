@@ -137,21 +137,54 @@ fn accepts_prores_422_hq_without_colour_tags_and_says_bt709_is_assumed() {
     );
 }
 
+/// FFmpeg's hqx decoder delivers its 12-bit samples as `yuv422p16le`
+/// (`(v << 4) | (v >> 8)`), so that is what ffprobe reports for HQX 4:2:2.
+fn hqx(st: &mut serde_json::Map<String, Value>, pix_fmt: &str) {
+    set(
+        st,
+        &[
+            ("codec_name", json!("hqx")),
+            ("codec_tag_string", json!("CUVC")),
+            ("profile", Value::Null),
+            ("pix_fmt", json!(pix_fmt)),
+            ("bits_per_raw_sample", Value::Null),
+            ("bit_rate", Value::Null),
+            ("color_space", Value::Null),
+            ("color_transfer", Value::Null),
+            ("color_primaries", Value::Null),
+        ],
+    );
+}
+
 #[test]
-fn accepts_hqx_422_10_bit() {
-    let v = accepted(&canned(|st| {
-        set(
-            st,
-            &[
-                ("codec_name", json!("hqx")),
-                ("codec_tag_string", json!("CUVC")),
-                ("profile", Value::Null),
-                ("bit_rate", Value::Null),
-            ],
-        );
-    }));
-    assert_eq!(v.format, "1920x1080p59.94 HQX 4:2:2 10-bit");
+fn accepts_hqx_422_in_the_decoders_16_bit_layout() {
+    let v = accepted(&canned(|st| hqx(st, "yuv422p16le")));
+    assert_eq!(v.format, "1920x1080p59.94 HQX 4:2:2 12-bit");
     assert_eq!(Plan::for_codec("hqx", ""), Plan::Transcode);
+}
+
+#[test]
+fn the_16_bit_layout_is_accepted_for_hqx_only() {
+    refused_with(
+        &canned(|st| h264(st, "yuv422p16le", "High 4:2:2", 100)),
+        "16-bit samples (yuv422p16le): set the camera to 10-bit (or 8-bit), not 16-bit",
+    );
+    refused_with(
+        &canned(|st| set(st, &[("pix_fmt", json!("yuv422p16le"))])),
+        "16-bit samples (yuv422p16le)",
+    );
+    refused_with(
+        &canned(|st| hqx(st, "yuv444p16le")),
+        "4:4:4 chroma (yuv444p16le)",
+    );
+    refused_with(
+        &canned(|st| hqx(st, "yuva422p16le")),
+        "alpha channel (yuva422p16le)",
+    );
+    refused_with(
+        &canned(|st| hqx(st, "yuva444p16le")),
+        "alpha channel (yuva444p16le)",
+    );
 }
 
 #[test]
@@ -432,18 +465,6 @@ fn refuses_other_pixel_formats() {
                 st,
                 &[
                     ("codec_name", json!("hqx")),
-                    ("pix_fmt", json!("yuv444p10le")),
-                ],
-            )
-        }),
-        "4:4:4 chroma (yuv444p10le)",
-    );
-    refused_with(
-        &canned(|st| {
-            set(
-                st,
-                &[
-                    ("codec_name", json!("hqx")),
                     ("pix_fmt", json!("yuva422p10le")),
                 ],
             )
@@ -493,6 +514,18 @@ fn refuses_full_range() {
     refused_with(
         &canned(|st| h264(st, "yuvj422p", "High 4:2:2", 100)),
         "full range (yuvj422p)",
+    );
+    // A yuvj format tagged tv is still full range (the format says so).
+    let v = classify(&canned(|st| {
+        h264(st, "yuvj420p", "High", 100);
+        set(st, &[("color_range", json!("tv"))]);
+    }));
+    assert_eq!(
+        v.refusals,
+        vec![
+            "full range (yuvj420p): set the camera's recording range to legal/video (64 to 940), not full/data"
+                .to_owned()
+        ]
     );
 }
 
@@ -1077,5 +1110,126 @@ fn the_upsample_filter_maps_every_8_bit_code_to_4c_and_doubles_chroma_lines() {
             "Cr line {r}"
         );
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// HQX arrives as `yuv422p16le` with the 12-bit value `v` stored as
+/// `(v << 4) | (v >> 8)`. The transcode's filter must map every such code to
+/// exactly one 10-bit code, `c10 = (c16 + 32) >> 6` (round half up, clamped
+/// to 1023), with no dither: identical lines decode identically.
+#[test]
+fn the_upsample_filter_maps_hqx_16_bit_codes_by_fixed_rounding_without_dither() {
+    if !tools_or_not_run() {
+        return;
+    }
+    const W: usize = 4096;
+    const H: usize = 4;
+    let code = |v: usize| -> u16 { (((v << 4) | (v >> 8)) & 0xFFFF) as u16 };
+    let want = |c16: u16| -> u16 { ((u32::from(c16) + 32) >> 6).min(1023) as u16 };
+    let mut raw: Vec<u8> = Vec::with_capacity(W * H * 4);
+    // Luma column c = value c; Cb column c = value 2c, Cr column c = 2c + 1.
+    for _ in 0..H {
+        for c in 0..W {
+            raw.extend_from_slice(&code(c).to_le_bytes());
+        }
+    }
+    for _ in 0..H {
+        for c in 0..W / 2 {
+            raw.extend_from_slice(&code(2 * c).to_le_bytes());
+        }
+    }
+    for _ in 0..H {
+        for c in 0..W / 2 {
+            raw.extend_from_slice(&code(2 * c + 1).to_le_bytes());
+        }
+    }
+    let d = scratch("hqx16");
+    let src = d.join("in.yuv");
+    std::fs::write(&src, &raw).unwrap();
+    let out = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv422p16le",
+            "-s",
+        ])
+        .arg(format!("{W}x{H}"))
+        .arg("-i")
+        .arg(&src)
+        .args([
+            "-vf",
+            UPSAMPLE_FILTER,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv422p10le",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let px: Vec<u16> = out
+        .stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect();
+    assert_eq!(px.len(), W * H * 2, "one yuv422p10le frame");
+    let (y, cb, cr) = (
+        &px[..W * H],
+        &px[W * H..W * H + W * H / 2],
+        &px[W * H + W * H / 2..],
+    );
+    let mut wrong = Vec::new();
+    for r in 0..H {
+        for c in 0..W {
+            if y[r * W + c] != want(code(c)) {
+                wrong.push(("Y", r, c, y[r * W + c], want(code(c))));
+            }
+        }
+        for c in 0..W / 2 {
+            if cb[r * W / 2 + c] != want(code(2 * c)) {
+                wrong.push(("Cb", r, c, cb[r * W / 2 + c], want(code(2 * c))));
+            }
+            if cr[r * W / 2 + c] != want(code(2 * c + 1)) {
+                wrong.push(("Cr", r, c, cr[r * W / 2 + c], want(code(2 * c + 1))));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} samples off the rule (first: {:?})",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+    // No dither: every line equals the first.
+    for r in 1..H {
+        assert_eq!(
+            &y[r * W..(r + 1) * W],
+            &y[..W],
+            "luma line {r} differs: dither"
+        );
+        assert_eq!(
+            &cb[r * W / 2..(r + 1) * W / 2],
+            &cb[..W / 2],
+            "Cb line {r} differs: dither"
+        );
+    }
+    // The edges and the legal range, spelled out.
+    assert_eq!(want(code(0)), 0);
+    assert_eq!(want(code(256)), 64);
+    assert_eq!(want(code(2048)), 512);
+    assert_eq!(want(code(3760)), 940);
+    assert_eq!(want(code(4095)), 1023);
     let _ = std::fs::remove_dir_all(&d);
 }

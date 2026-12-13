@@ -15,9 +15,15 @@
 //!   rule; measured on every code 0..=255, luma and chroma) and 4:2:0
 //!   chroma lines are doubled, not interpolated (swscale's default bicubic
 //!   path interpolates vertically and turns a flat 128 next to 127/129
-//!   into 511/513). `format` then fixes the pixel format and `setparams`
-//!   tags the frames BT.709 limited after the conversion, so no colour
-//!   conversion is ever implied.
+//!   into 511/513). `sws_dither=none`: HQX decodes to `yuv422p16le`
+//!   (12-bit values `v` stored as `(v << 4) | (v >> 8)`), and swscale's
+//!   default dither on the 16-to-10-bit reduction made a flat patch decode
+//!   to two codes; without it every 16-bit code `c16` maps to exactly one
+//!   code, `c10 = (c16 + 32) >> 6` (round half up, clamped to 1023), the
+//!   same at every pixel (measured on all 4096 HQX values, luma and
+//!   chroma; the unit test re-measures it). `format` then fixes the pixel
+//!   format and `setparams` tags the frames BT.709 limited after the
+//!   conversion, so no colour conversion is ever implied.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -47,14 +53,14 @@ impl Plan {
                 "remux (no re-encode), BT.709 tags set in the container and frame headers"
             }
             Plan::Transcode => {
-                "transcode to ProRes 422 HQ 10-bit 4:2:2 (8-bit codes c10 = c8 * 4, 4:2:0 chroma lines doubled), BT.709 tags set"
+                "transcode to ProRes 422 HQ 10-bit 4:2:2 (8-bit codes c10 = c8 * 4, HQX 16-bit codes c10 = (c16 + 32) >> 6, 4:2:0 chroma lines doubled, no dither), BT.709 tags set"
             }
         }
     }
 }
 
 /// The video filter of a transcode (see the module notes).
-pub const UPSAMPLE_FILTER: &str = "scale=flags=neighbor+accurate_rnd+bitexact,format=yuv422p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
+pub const UPSAMPLE_FILTER: &str = "scale=flags=neighbor+accurate_rnd+bitexact:sws_dither=none,format=yuv422p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
 
 /// The BT.709 limited-range tags for the container, as output options.
 const COLOUR_TAGS: [&str; 8] = [
