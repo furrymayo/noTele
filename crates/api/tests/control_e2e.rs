@@ -1,0 +1,740 @@
+//! End-to-end: a real `Server` on a loopback port, a stand-in video core on a
+//! Unix socket, a stand-in render on the render link, a show on disk with a
+//! real PNG, and the Companion-shaped HTTP requests plus the event socket.
+
+#[cfg(test)]
+mod e2e {
+
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use notele_api::api::Hub;
+    use notele_api::render_link::RenderLink;
+    use notele_api::server::{Server, ServerConfig};
+    use notele_api::state::Control;
+    use notele_api::vcore::VcoreClient;
+    use notele_core::gate::{GateState, GateThresholds};
+    use notele_core::scene::{GraphicId, SceneSnapshot};
+    use notele_core::time::FrameId;
+    use notele_ipc::scene::{GateReport, GraphicGate};
+    use notele_ipc::status::STATUS_COUNTERS;
+    use notele_ipc::vcore::{Reply, VcoreStatus, command, decode_request, encode_reply, result};
+    use notele_ipc::wire::{from_slice, to_vec};
+    use notele_ipc::{Conn, Listener, MsgKind};
+    use serde_json::Value;
+
+    const TOKEN: &str = "test-token-0123456789";
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for b in data {
+            c ^= u32::from(*b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xedb8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for x in data {
+            a = (a + u32::from(*x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    /// A valid 2 x 2 RGBA8 PNG (stored deflate), so any PNG reader accepts it.
+    fn tiny_png() -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let chunk = |png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut body = kind.to_vec();
+            body.extend_from_slice(data);
+            png.extend_from_slice(&body);
+            png.extend_from_slice(&crc32(&body).to_be_bytes());
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        // Raw scanlines: filter byte 0 then 2 RGBA pixels, two rows.
+        let raw: Vec<u8> = vec![
+            0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let mut z = vec![0x78, 0x01, 0x01];
+        z.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+        z.extend_from_slice(&raw);
+        z.extend_from_slice(&adler32(&raw).to_be_bytes());
+        chunk(&mut png, b"IDAT", &z);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    const SPORT: &str = "format = \"notele-sport\"\nschema_version = 1\nid = \"toyish\"\nname = \"Toyish\"\n\n[[source]]\nid = \"book\"\nedition = \"2026\"\n\n[units]\nft = 0.3048\n\n[constants]\nbox_x_min = { value = \"10 ft\", basis = \"choice\", note = \"test\" }\nbox_x_max = { value = \"20 ft\", basis = \"choice\", note = \"test\" }\nbox_y_min = { value = \"-5 ft\", basis = \"choice\", note = \"test\" }\nbox_y_max = { value = \"5 ft\", basis = \"choice\", note = \"test\" }\n\n[frame]\nextent = { x_min = \"-50 ft\", x_max = \"50 ft\", y_min = \"-25 ft\", y_max = \"25 ft\" }\n";
+
+    fn graphics_toml(sha: &str) -> String {
+        format!(
+            "format = \"notele-graphics\"\nschema_version = 1\nsport = \"toyish\"\n\n[[image]]\nid = \"logo-img\"\npath = \"i.png\"\nsha256 = \"{sha}\"\n\n[[graphic]]\nid = 1001\nname = \"logo\"\nplane = \"under_foreground\"\nvisible = true\ntake_fade_frames = 12\nshape = \"area\"\nvertices = [\n  {{ x = \"box_x_min\", y = \"box_y_min\" }},\n  {{ x = \"box_x_max\", y = \"box_y_min\" }},\n  {{ x = \"box_x_max\", y = \"box_y_max\" }},\n  {{ x = \"box_x_min\", y = \"box_y_max\" }},\n]\nimage = {{ id = \"logo-img\", x_min = \"box_x_min\", x_max = \"box_x_max\", y_min = \"box_y_min\", y_max = \"box_y_max\" }}\ncolour = [0, 0, 0]\nopacity = 1\ntexture_through = 0.2\nedge_px = 1.5\n"
+        )
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            let dir =
+                std::env::temp_dir().join(format!("notele-ctl-e2e-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for sub in ["shows", "sports", "graphics", "graphics/images", "sock"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            let png = tiny_png();
+            let sha = notele_core::hash::hex(&notele_core::hash::sha256(&png));
+            std::fs::write(dir.join("graphics/images/i.png"), &png).unwrap();
+            std::fs::write(dir.join("sports/toyish.toml"), SPORT).unwrap();
+            std::fs::write(dir.join("graphics/g.toml"), graphics_toml(&sha)).unwrap();
+            std::fs::write(
+            dir.join("shows/test.toml"),
+            "format = \"notele-show\"\nschema_version = 1\nname = \"E2E\"\nsport = \"../sports/toyish.toml\"\ngraphics = [\"../graphics/g.toml\"]\nimages = \"../graphics/images\"\n",
+        )
+        .unwrap();
+            // A show whose image hash is wrong: refused whole.
+            std::fs::write(
+                dir.join("graphics/bad.toml"),
+                graphics_toml(&"0".repeat(64)),
+            )
+            .unwrap();
+            std::fs::write(
+            dir.join("shows/bad.toml"),
+            "format = \"notele-show\"\nschema_version = 1\nsport = \"../sports/toyish.toml\"\ngraphics = [\"../graphics/bad.toml\"]\nimages = \"../graphics/images\"\n",
+        )
+        .unwrap();
+            Fixture { dir }
+        }
+        fn p(&self, rel: &str) -> PathBuf {
+            self.dir.join(rel)
+        }
+    }
+
+    /// The stand-in video core: records commands, answers status and mix.
+    fn fake_core(
+        listener: Listener,
+        stop_after: usize,
+    ) -> std::thread::JoinHandle<Vec<(u8, Option<String>)>> {
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut conns: Vec<Conn> = Vec::new();
+            let mut mix = true;
+            let mut msgs = Vec::new();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(15) {
+                while let Ok(Some(c)) = listener.accept() {
+                    conns.push(c);
+                }
+                let mut i = 0;
+                while i < conns.len() {
+                    msgs.clear();
+                    if conns[i].recv(&mut msgs).is_err() {
+                        conns.swap_remove(i);
+                        continue;
+                    }
+                    for m in &msgs {
+                        let req = decode_request(&m.payload).unwrap();
+                        seen.push((req.command, req.arg.clone()));
+                        let (res, with_status) = match req.command {
+                            command::MIX_ENABLE => {
+                                mix = true;
+                                (result::OK, true)
+                            }
+                            command::MIX_DISABLE => {
+                                mix = false;
+                                (result::OK, true)
+                            }
+                            command::STATUS => (result::OK, true),
+                            _ => (result::NOT_AVAILABLE, false),
+                        };
+                        conns[i]
+                            .send(
+                                MsgKind::VCORE_REPLY,
+                                &encode_reply(&Reply {
+                                    request_id: req.request_id,
+                                    result: res,
+                                    status: with_status.then_some(VcoreStatus {
+                                        run: 1,
+                                        state: 2,
+                                        latency_frames: 4,
+                                        mix_enabled: mix,
+                                        input_signal: 0,
+                                        last_frame_plus_1: 500,
+                                        counters: [0; STATUS_COUNTERS],
+                                    }),
+                                }),
+                            )
+                            .unwrap();
+                        conns[i].flush().unwrap();
+                    }
+                    i += 1;
+                }
+                if seen.iter().filter(|(c, _)| *c != command::STATUS).count() >= stop_after {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            seen
+        })
+    }
+
+    struct Http {
+        addr: String,
+    }
+
+    impl Http {
+        fn call(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+            token: Option<&str>,
+        ) -> (u16, Value, String) {
+            let mut s = TcpStream::connect(&self.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
+            if let Some(t) = token {
+                req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+            }
+            if let Some(b) = body {
+                req.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    b.len()
+                ));
+            }
+            req.push_str("\r\n");
+            if let Some(b) = body {
+                req.push_str(b);
+            }
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+            let v = serde_json::from_str(body).unwrap_or(Value::Null);
+            (status, v, head.to_owned())
+        }
+        fn get(&self, path: &str) -> (u16, Value) {
+            let (s, v, _) = self.call("GET", path, None, Some(TOKEN));
+            (s, v)
+        }
+        fn post(&self, path: &str, body: Option<&str>) -> (u16, Value) {
+            let (s, v, _) = self.call("POST", path, body, Some(TOKEN));
+            (s, v)
+        }
+    }
+
+    /// A minimal WebSocket client for the event socket.
+    struct WsClient {
+        reader: BufReader<TcpStream>,
+        writer: TcpStream,
+    }
+
+    impl WsClient {
+        fn connect(addr: &str) -> WsClient {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut w = s.try_clone().unwrap();
+            w.write_all(
+            format!(
+                "GET /api/v1/events HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+            let mut reader = BufReader::new(s);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("HTTP/1.1 101"), "{line}");
+            let mut accept_ok = false;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=")
+                {
+                    accept_ok = true;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert!(accept_ok);
+            WsClient { reader, writer: w }
+        }
+
+        fn read_text(&mut self) -> Value {
+            let mut h = [0u8; 2];
+            self.reader.read_exact(&mut h).unwrap();
+            assert_eq!(h[0], 0x81, "text frame, fin");
+            let mut len = usize::from(h[1] & 0x7f);
+            if len == 126 {
+                let mut b = [0u8; 2];
+                self.reader.read_exact(&mut b).unwrap();
+                len = usize::from(u16::from_be_bytes(b));
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                self.reader.read_exact(&mut b).unwrap();
+                len = u64::from_be_bytes(b) as usize;
+            }
+            let mut p = vec![0u8; len];
+            self.reader.read_exact(&mut p).unwrap();
+            serde_json::from_slice(&p).unwrap()
+        }
+
+        /// Reads until a message of `kind` arrives for which `pred` holds.
+        fn wait_for_where<F: Fn(&Value) -> bool>(&mut self, kind: &str, pred: F) -> Value {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                let v = self.read_text();
+                if v["type"] == kind && pred(&v) {
+                    return v;
+                }
+            }
+            panic!("no {kind} message");
+        }
+
+        fn ping(&mut self) {
+            // Masked ping with payload "hi".
+            let mask = [1u8, 2, 3, 4];
+            let payload = b"hi";
+            let mut f = vec![0x89, 0x80 | 2];
+            f.extend_from_slice(&mask);
+            f.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            self.writer.write_all(&f).unwrap();
+            let mut h = [0u8; 2];
+            // The pong may arrive after queued text frames; drain until it does.
+            loop {
+                self.reader.read_exact(&mut h).unwrap();
+                let len = usize::from(h[1] & 0x7f);
+                let len = match len {
+                    126 => {
+                        let mut b = [0u8; 2];
+                        self.reader.read_exact(&mut b).unwrap();
+                        usize::from(u16::from_be_bytes(b))
+                    }
+                    127 => {
+                        let mut b = [0u8; 8];
+                        self.reader.read_exact(&mut b).unwrap();
+                        u64::from_be_bytes(b) as usize
+                    }
+                    n => n,
+                };
+                let mut p = vec![0u8; len];
+                self.reader.read_exact(&mut p).unwrap();
+                if h[0] == 0x8A {
+                    assert_eq!(p, b"hi");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn wait_until<F: FnMut() -> bool>(mut f: F, what: &str) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn first_use_path_over_http_and_the_event_socket() {
+        let fx = Fixture::new("main");
+        let vsock = fx.p("sock/video.sock");
+        let rsock = fx.p("sock/render.sock");
+        let core = fake_core(Listener::bind(&vsock).unwrap(), 5);
+        let hub = Hub::new(
+            Control::new(0),
+            Some(VcoreClient::new(&vsock)),
+            Some(RenderLink::bind(&rsock).unwrap()),
+            Some(fx.p("shows")),
+        );
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: Some(TOKEN.to_owned()),
+                shm_prefix: None,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+
+        // Auth.
+        let (s, v, head) = http.call("GET", "/api/v1/health", None, None);
+        assert_eq!(s, 401);
+        assert_eq!(v["error"]["code"], "unauthorized");
+        assert!(head.contains("WWW-Authenticate: Bearer"));
+        assert_eq!(
+            http.call("GET", "/health", None, Some("wrong-token-xx")).0,
+            401
+        );
+        let (s, v) = http.get("/health");
+        assert_eq!(s, 200);
+        assert_eq!(v["show"], Value::Null);
+        // The poller reaches the core within a few ticks.
+        wait_until(
+            || http.get("/api/v1/channels/1").1["video_core"]["connected"] == true,
+            "video core",
+        );
+        assert_eq!(
+            http.get("/api/v1/channels/1").1["video_core"]["latency_frames"],
+            4
+        );
+
+        // OpenAPI is served and lists every route.
+        let (s, doc) = http.get("/api/v1/openapi.json");
+        assert_eq!(s, 200);
+        assert!(doc["paths"]["/output/clean"]["post"].is_object());
+        assert_eq!(doc["servers"][0]["url"], "/api/v1");
+
+        // Shows: list, refuse the bad one with a location, load the good one.
+        let (_, v) = http.get("/api/v1/shows");
+        let names: Vec<&str> = v["shows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bad", "test"]);
+        let (s, v) = http.post("/api/v1/shows/bad/load", None);
+        assert_eq!(s, 422);
+        assert_eq!(v["error"]["code"], "show_refused");
+        assert!(v["error"]["message"].as_str().unwrap().contains("SHA-256"));
+        assert!(
+            v["error"]["where"]
+                .as_str()
+                .unwrap()
+                .contains("bad.toml:1:1")
+        );
+        let (s, v) = http.post("/api/v1/shows/test/load", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["changed"], true);
+        let rev_loaded = v["revision"].as_u64().unwrap();
+        assert_eq!(v["state"]["show"]["name"], "E2E");
+        assert_eq!(v["state"]["show"]["images"][0]["width"], 2);
+        assert_eq!(v["state"]["graphics"][0]["name"], "logo");
+        assert_eq!(v["state"]["graphics"][0]["tally"], "out");
+
+        // Event socket: first message is the full state.
+        let mut ws = WsClient::connect(&http.addr);
+        let first = ws.read_text();
+        assert_eq!(first["type"], "state");
+        assert_eq!(first["state"]["show"]["name"], "E2E");
+
+        // A render connects and gets the scene: nothing taken yet.
+        let mut render = Conn::connect(&rsock).unwrap();
+        let mut msgs = Vec::new();
+        wait_until(
+            || {
+                let _ = render.recv(&mut msgs);
+                msgs.iter().any(|m| m.kind == MsgKind::SCENE_SNAPSHOT)
+            },
+            "scene on connect",
+        );
+        let snap = from_slice::<SceneSnapshot>(
+            &msgs
+                .iter()
+                .rev()
+                .find(|m| m.kind == MsgKind::SCENE_SNAPSHOT)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(snap.revision, rev_loaded);
+        assert_eq!(snap.graphics.len(), 1);
+        assert!(!snap.graphics[0].taken);
+        assert_eq!(snap.images.len(), 1);
+        assert!(msgs.iter().any(|m| m.kind == MsgKind::GATE_THRESHOLDS));
+        let th = from_slice::<GateThresholds>(
+            &msgs
+                .iter()
+                .find(|m| m.kind == MsgKind::GATE_THRESHOLDS)
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(
+            th,
+            GateThresholds::for_limit(notele_core::gate::WRONG_LINE_LIMIT_M)
+        );
+        wait_until(
+            || http.get("/api/v1/channels/1").1["render"]["connected"] == true,
+            "render connected",
+        );
+
+        // TAKE (panel key 8): the render gets the new scene with taken = true.
+        let (s, v) = http.post("/api/v1/take", None);
+        assert_eq!(s, 200);
+        assert_eq!(v["changed"], true);
+        let rev_taken = v["revision"].as_u64().unwrap();
+        assert_eq!(rev_taken, rev_loaded + 1);
+        assert_eq!(v["state"]["graphics"][0]["taken"], true);
+        assert_eq!(v["state"]["graphics"][0]["tally"], "held"); // the render has not reported On yet
+        msgs.clear();
+        wait_until(
+            || {
+                let _ = render.recv(&mut msgs);
+                msgs.iter().any(|m| {
+                    m.kind == MsgKind::SCENE_SNAPSHOT
+                        && from_slice::<SceneSnapshot>(&m.payload)
+                            .map(|s| s.revision == rev_taken && s.graphics[0].taken)
+                            .unwrap_or(false)
+                })
+            },
+            "taken scene",
+        );
+        let st = ws.wait_for_where("state", |v| v["revision"] == rev_taken);
+        assert_eq!(st["state"]["graphics"][0]["taken"], true);
+
+        // The render reports the gate on: on_air, no alarms.
+        let report = GateReport {
+            scene_revision: rev_taken,
+            frame: FrameId(600),
+            graphics: vec![GraphicGate {
+                id: GraphicId(1001),
+                state: GateState::On,
+                confidence: None,
+            }],
+        };
+        render.send(MsgKind::GATE_STATUS, &to_vec(&report)).unwrap();
+        render.flush().unwrap();
+        wait_until(
+            || http.get("/api/v1/graphics/logo").1["on_air"] == true,
+            "on air",
+        );
+        let g = ws.wait_for_where("gate", |v| v["graphics"][0]["gate"]["state"] == "on");
+        assert_eq!(g["graphics"][0]["on_air"], true);
+        let (_, a) = http.get("/api/v1/alarms");
+        assert_eq!(a["count"], 0, "{a}");
+        assert_eq!(http.get("/health").1["status"], "ok");
+
+        // Idempotent take; if_revision mismatch.
+        let (_, v) = http.post("/api/v1/graphics/1001/take", None);
+        assert_eq!(v["changed"], false);
+        let (s, v) = http.post("/api/v1/graphics/logo/out", Some("{\"if_revision\": 1}"));
+        assert_eq!(s, 409);
+        assert_eq!(v["error"]["code"], "revision_mismatch");
+
+        // EMERGENCY CLEAN (key 32): MIX_DISABLE at the core, all out, mode clean.
+        let (s, v) = http.post("/api/v1/output/clean", None);
+        assert_eq!(s, 200);
+        assert_eq!(v["video_core"], "ok");
+        assert_eq!(v["state"]["output"]["mode"], "clean");
+        assert_eq!(v["state"]["graphics"][0]["taken"], false);
+        assert_eq!(v["state"]["graphics"][0]["tally"], "clean");
+        assert_eq!(v["state"]["output"]["mix_enabled"], false);
+        let (s, v) = http.post("/api/v1/take", None);
+        assert_eq!(s, 409);
+        assert_eq!(v["error"]["code"], "clean_on");
+        assert!(
+            http.get("/api/v1/alarms").1["alarms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["code"] == "clean_on")
+        );
+        // The event socket saw the clean state and the alarm.
+        let st = ws.wait_for_where("alarms", |v| {
+            v["alarms"]["alarms"]
+                .as_array()
+                .map(|a| a.iter().any(|a| a["code"] == "clean_on"))
+                .unwrap_or(false)
+        });
+        assert!(st["alarms"]["count"].as_u64().unwrap() >= 1);
+        // Clean again: idempotent, still ok.
+        let (_, v) = http.post("/api/v1/output/clean", None);
+        assert_eq!(v["changed"], false);
+
+        // NORMAL (key 31): MIX_ENABLE, graphics stay out; then TAKE works again.
+        let (s, v) = http.post("/api/v1/output/normal", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["state"]["output"]["mode"], "normal");
+        assert_eq!(v["state"]["output"]["mix_enabled"], true);
+        assert_eq!(v["state"]["graphics"][0]["taken"], false);
+        let (s, _) = http.post("/api/v1/graphics/logo/toggle", None);
+        assert_eq!(s, 200);
+        assert_eq!(http.get("/api/v1/graphics/logo").1["taken"], true);
+
+        // Sources: the stand-in core (like the real one before M4-07) says not
+        // available; the API says so instead of pretending.
+        let (_, v) = http.get("/api/v1/channels/1/sources");
+        assert_eq!(v["available"], false);
+        let (s, v, _) = http.call(
+            "PUT",
+            "/api/v1/channels/1/source",
+            Some("{\"name\":\"cam 2\"}"),
+            Some(TOKEN),
+        );
+        assert_eq!(s, 503, "{v}");
+        assert_eq!(v["error"]["code"], "not_available", "{v}");
+
+        // SEEN (key 24) and the event log.
+        let (_, v) = http.post("/api/v1/alarms/ack", None);
+        assert_eq!(v["state"]["alarms"]["unseen"], 0);
+        let (_, ev) = http.get("/api/v1/events");
+        let kinds: Vec<&str> = ev
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        for k in ["show", "take", "clean", "normal", "gate", "render", "vcore"] {
+            assert!(kinds.contains(&k), "{kinds:?} lacks {k}");
+        }
+        // Metrics and misc.
+        let (s, _, head) = http.call("GET", "/api/v1/metrics", None, Some(TOKEN));
+        assert_eq!(s, 200);
+        assert!(head.contains("text/plain"));
+        assert_eq!(http.get("/api/v1/nope").0, 404);
+        assert_eq!(http.call("OPTIONS", "/api/v1/take", None, None).0, 204);
+        // WebSocket ping is answered.
+        ws.ping();
+
+        // Keep-alive: two requests on one connection.
+        {
+            let mut s = TcpStream::connect(&http.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let one =
+                format!("GET /health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+            s.write_all(one.as_bytes()).unwrap();
+            s.write_all(one.replace("GET /health", "GET /api/v1/output").as_bytes())
+                .unwrap();
+            let mut r = BufReader::new(s);
+            let mut statuses = 0;
+            let mut line = String::new();
+            let start = Instant::now();
+            while statuses < 2 && start.elapsed() < Duration::from_secs(5) {
+                line.clear();
+                if r.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if line.starts_with("HTTP/1.1 200") {
+                    statuses += 1;
+                }
+            }
+            assert_eq!(statuses, 2);
+        }
+
+        // The core saw exactly the mix commands, in order (CLEAN re-asserts
+        // MIX_DISABLE even when the state did not change), plus the select.
+        let seen = core.join().unwrap();
+        let non_status: Vec<(u8, Option<String>)> = seen
+            .into_iter()
+            .filter(|(c, _)| *c != command::STATUS)
+            .collect();
+        assert_eq!(
+            non_status,
+            vec![
+                (command::MIX_DISABLE, None),
+                (command::MIX_DISABLE, None),
+                (command::MIX_ENABLE, None),
+                (command::LIST_SOURCES, None),
+                (command::SELECT_SOURCE, Some("cam 2".to_owned())),
+            ]
+        );
+        // With the core gone, the alarm appears and CLEAN still clears the scene.
+        wait_until(
+            || http.get("/api/v1/channels/1").1["video_core"]["connected"] == false,
+            "core gone",
+        );
+        let (s, v) = http.post("/api/v1/output/clean", None);
+        assert_eq!(s, 200);
+        assert!(
+            v["video_core"]
+                .as_str()
+                .unwrap()
+                .starts_with("mix disable not confirmed")
+        );
+        assert_eq!(v["state"]["output"]["mode"], "clean");
+        msgs.clear();
+        wait_until(
+            || {
+                let _ = render.recv(&mut msgs);
+                msgs.iter().any(|m| {
+                    m.kind == MsgKind::SCENE_SNAPSHOT
+                        && from_slice::<SceneSnapshot>(&m.payload)
+                            .map(|s| s.graphics.iter().all(|g| !g.taken))
+                            .unwrap_or(false)
+                })
+            },
+            "clean scene",
+        );
+        let (s, v) = http.post("/api/v1/output/normal", None);
+        assert_eq!(s, 503);
+        assert_eq!(v["error"]["code"], "video_core_unavailable");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn bad_requests_are_refused_cleanly() {
+        let fx = Fixture::new("bad");
+        let hub = Hub::new(Control::new(0), None, None, Some(fx.p("shows")));
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                shm_prefix: None,
+            },
+            hub,
+        )
+        .unwrap();
+        let addr = server.local_addr.to_string();
+        let raw = |bytes: &[u8]| -> String {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(bytes).unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        assert!(raw(b"GET / HTTP/1.0\r\n\r\n").starts_with("HTTP/1.1 505"));
+        assert!(raw(b"BREW /api/v1/health HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 400"));
+        assert!(
+            raw(b"POST /api/v1/take HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .starts_with("HTTP/1.1 411")
+        );
+        assert!(raw(b"GET /api/v1/events HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").starts_with("HTTP/1.1 400"));
+        assert!(raw(b"GET /elsewhere HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+        // No token configured: open on loopback.
+        assert!(raw(b"GET /health HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200"));
+        // The autoload path of the binary is the same loader: a good show loads.
+        let show = notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap();
+        assert_eq!(show.graphics[0].name, "logo");
+        assert_eq!(show.images[0].height, 2);
+        assert_eq!(
+            Path::new(&show.images[0].path).file_name().unwrap(),
+            "i.png"
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}

@@ -1,0 +1,1206 @@
+//! The control process's state (SPEC §14, card M5-10): the loaded show, what
+//! is taken, the output mode, what the video core and the render last
+//! reported, alarms, and a bounded event log. Pure: no sockets, no clock
+//! reads of its own (callers pass `now`), so every rule is tested without
+//! I/O. The server (`crate::server`) owns one `Control` behind a mutex, calls
+//! the video core and the render around these methods, and serialises the
+//! results with [`Control::state_json`].
+//!
+//! Revisions: `revision` is the scene revision (SPEC §9.4). It changes only
+//! when the scene the render should draw changes (load, take, out, clean) so
+//! the render's `scene_revision` in its gate report tells whether it has
+//! applied the latest scene. Idempotent requests that change nothing
+//! (taking a taken graphic) leave the revision alone and return the current
+//! state (SPEC §14 "idempotent where the meaning allows").
+
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+
+use notele_core::gate::{CutReason, GateState, GateThresholds};
+use notele_core::scene::{Graphic, GraphicId, SceneSnapshot};
+use notele_ipc::scene::{GateReport, GraphicGate};
+use notele_ipc::vcore::VcoreStatus;
+use serde_json::{Value, json};
+
+use crate::show::LoadedShow;
+
+/// The output mode (UI.md §4.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputMode {
+    /// Composited: graphics may air.
+    Normal,
+    /// Emergency clean: the mix is disabled at the video core; every graphic
+    /// is out. `NORMAL` re-enables the mix and leaves graphics out.
+    Clean,
+}
+
+impl OutputMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutputMode::Normal => "normal",
+            OutputMode::Clean => "clean",
+        }
+    }
+}
+
+/// The video core as last seen through its control socket.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VcoreView {
+    pub connected: bool,
+    pub status: Option<VcoreStatus>,
+    /// When `status` was received (caller clock, ms).
+    pub at_ms: u64,
+    /// What the last failed socket operation said; cleared on success.
+    pub last_error: Option<String>,
+}
+
+/// The render as last seen on the control -> render link.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RenderView {
+    pub connected: bool,
+    pub report: Option<GateReport>,
+    pub at_ms: u64,
+}
+
+/// Why a request was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// `if_revision` did not match (409).
+    Revision { expected: u64, current: u64 },
+    /// No show is loaded (409).
+    NoShow,
+    /// No such graphic in the loaded show (404).
+    NoGraphic(String),
+    /// The output is clean: TAKE is disabled until NORMAL (409).
+    CleanOn,
+}
+
+impl Refusal {
+    pub fn status(&self) -> u16 {
+        match self {
+            Refusal::NoGraphic(_) => 404,
+            _ => 409,
+        }
+    }
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refusal::Revision { .. } => "revision_mismatch",
+            Refusal::NoShow => "no_show",
+            Refusal::NoGraphic(_) => "no_such_graphic",
+            Refusal::CleanOn => "clean_on",
+        }
+    }
+    pub fn message(&self) -> String {
+        match self {
+            Refusal::Revision { expected, current } => {
+                format!("if_revision {expected} but the current revision is {current}")
+            }
+            Refusal::NoShow => "no show is loaded".to_owned(),
+            Refusal::NoGraphic(g) => format!("no graphic `{g}` in the loaded show"),
+            Refusal::CleanOn => {
+                "the output is clean; POST /output/normal first, then TAKE".to_owned()
+            }
+        }
+    }
+}
+
+/// One line of the event log (also the `state` of the event socket's
+/// `event` messages).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub kind: &'static str,
+    pub message: String,
+}
+
+/// An alarm as the API shows it (UI.md §4.6: count in the top bar, SEEN
+/// acknowledges).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alarm {
+    pub code: &'static str,
+    pub severity: &'static str,
+    pub message: String,
+}
+
+/// Most events kept.
+pub const EVENT_LOG_MAX: usize = 256;
+/// A gate report older than this means the render is not reporting.
+pub const RENDER_STALE: Duration = Duration::from_millis(1000);
+/// A video-core status older than this means the core is not reporting.
+pub const VCORE_STALE: Duration = Duration::from_millis(1000);
+
+#[derive(Debug)]
+pub struct Control {
+    revision: u64,
+    show: Option<LoadedShow>,
+    taken: BTreeSet<GraphicId>,
+    output: OutputMode,
+    vcore: VcoreView,
+    render: RenderView,
+    events: VecDeque<Event>,
+    next_seq: u64,
+    /// Alarms the operator has acknowledged (by code) and the alarm set at
+    /// that moment; a new alarm code reappearing after it cleared is unseen
+    /// again.
+    seen: BTreeSet<&'static str>,
+    started_ms: u64,
+}
+
+impl Control {
+    pub fn new(now_ms: u64) -> Control {
+        Control {
+            revision: 1,
+            show: None,
+            taken: BTreeSet::new(),
+            output: OutputMode::Normal,
+            vcore: VcoreView::default(),
+            render: RenderView::default(),
+            events: VecDeque::new(),
+            next_seq: 1,
+            seen: BTreeSet::new(),
+            started_ms: now_ms,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn output(&self) -> OutputMode {
+        self.output
+    }
+    pub fn show(&self) -> Option<&LoadedShow> {
+        self.show.as_ref()
+    }
+    pub fn taken(&self) -> &BTreeSet<GraphicId> {
+        &self.taken
+    }
+    pub fn vcore(&self) -> &VcoreView {
+        &self.vcore
+    }
+    pub fn render(&self) -> &RenderView {
+        &self.render
+    }
+    pub fn events(&self) -> &VecDeque<Event> {
+        &self.events
+    }
+
+    fn log(&mut self, now_ms: u64, kind: &'static str, message: String) {
+        if self.events.len() >= EVENT_LOG_MAX {
+            self.events.pop_front();
+        }
+        self.events.push_back(Event {
+            seq: self.next_seq,
+            at_ms: now_ms,
+            kind,
+            message,
+        });
+        self.next_seq += 1;
+    }
+
+    fn check_revision(&self, if_revision: Option<u64>) -> Result<(), Refusal> {
+        match if_revision {
+            Some(r) if r != self.revision => Err(Refusal::Revision {
+                expected: r,
+                current: self.revision,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Finds a graphic by numeric id or by its graphics-file name.
+    pub fn resolve_graphic(&self, key: &str) -> Result<GraphicId, Refusal> {
+        let show = self.show.as_ref().ok_or(Refusal::NoShow)?;
+        if let Ok(n) = key.parse::<u32>()
+            && show.graphics.iter().any(|g| g.graphic.id == GraphicId(n))
+        {
+            return Ok(GraphicId(n));
+        }
+        show.graphics
+            .iter()
+            .find(|g| g.name == key)
+            .map(|g| g.graphic.id)
+            .ok_or_else(|| Refusal::NoGraphic(key.to_owned()))
+    }
+
+    /// Replaces the show. Every graphic starts out; the output mode is kept
+    /// (a clean output stays clean). Always a new revision.
+    pub fn load_show(
+        &mut self,
+        now_ms: u64,
+        show: LoadedShow,
+        if_revision: Option<u64>,
+    ) -> Result<(), Refusal> {
+        self.check_revision(if_revision)?;
+        self.log(
+            now_ms,
+            "show",
+            format!(
+                "loaded show `{}` ({} graphics, {} images, sport {}{})",
+                show.name,
+                show.graphics.len(),
+                show.images.len(),
+                show.sport.id(),
+                show.preset
+                    .as_deref()
+                    .map(|p| format!(", preset {p}"))
+                    .unwrap_or_default()
+            ),
+        );
+        self.show = Some(show);
+        self.taken.clear();
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Takes graphics; `None` = every graphic of the show. Refused while the
+    /// output is clean. Returns whether anything changed.
+    pub fn take(
+        &mut self,
+        now_ms: u64,
+        which: Option<GraphicId>,
+        if_revision: Option<u64>,
+    ) -> Result<bool, Refusal> {
+        self.check_revision(if_revision)?;
+        let show = self.show.as_ref().ok_or(Refusal::NoShow)?;
+        if self.output == OutputMode::Clean {
+            return Err(Refusal::CleanOn);
+        }
+        let ids: Vec<GraphicId> = match which {
+            Some(id) => {
+                if !show.graphics.iter().any(|g| g.graphic.id == id) {
+                    return Err(Refusal::NoGraphic(id.0.to_string()));
+                }
+                vec![id]
+            }
+            None => show.graphics.iter().map(|g| g.graphic.id).collect(),
+        };
+        let mut changed = false;
+        for id in ids {
+            changed |= self.taken.insert(id);
+        }
+        if changed {
+            self.revision += 1;
+            self.log(now_ms, "take", self.describe(which, "take"));
+        }
+        Ok(changed)
+    }
+
+    /// Takes graphics out; `None` = all. Allowed in any output mode (the
+    /// safe direction never waits).
+    pub fn out(
+        &mut self,
+        now_ms: u64,
+        which: Option<GraphicId>,
+        if_revision: Option<u64>,
+    ) -> Result<bool, Refusal> {
+        self.check_revision(if_revision)?;
+        let show = self.show.as_ref().ok_or(Refusal::NoShow)?;
+        let changed = match which {
+            Some(id) => {
+                if !show.graphics.iter().any(|g| g.graphic.id == id) {
+                    return Err(Refusal::NoGraphic(id.0.to_string()));
+                }
+                self.taken.remove(&id)
+            }
+            None => {
+                let had = !self.taken.is_empty();
+                self.taken.clear();
+                had
+            }
+        };
+        if changed {
+            self.revision += 1;
+            self.log(now_ms, "out", self.describe(which, "out"));
+        }
+        Ok(changed)
+    }
+
+    /// Toggles one graphic (UI.md §8 `/graphics/{id}/toggle`).
+    pub fn toggle(
+        &mut self,
+        now_ms: u64,
+        id: GraphicId,
+        if_revision: Option<u64>,
+    ) -> Result<bool, Refusal> {
+        if self.taken.contains(&id) {
+            self.out(now_ms, Some(id), if_revision)
+        } else {
+            self.take(now_ms, Some(id), if_revision)
+        }
+    }
+
+    fn describe(&self, which: Option<GraphicId>, verb: &str) -> String {
+        match which {
+            Some(id) => format!("{verb} graphic {} ({})", id.0, self.graphic_name(id)),
+            None => format!("{verb} all graphics"),
+        }
+    }
+
+    fn graphic_name(&self, id: GraphicId) -> String {
+        self.show
+            .as_ref()
+            .and_then(|s| s.graphics.iter().find(|g| g.graphic.id == id))
+            .map(|g| g.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Emergency clean: every graphic out and the output mode `Clean`. The
+    /// caller sends MIX_DISABLE to the video core (before or after; the
+    /// video core is the authority for the mix) and records the result with
+    /// [`Control::note_vcore`]. Idempotent; always allowed; never refused for
+    /// a revision mismatch (the safe direction, UI.md §4.7).
+    pub fn clean(&mut self, now_ms: u64) -> bool {
+        let changed = self.output != OutputMode::Clean || !self.taken.is_empty();
+        if changed {
+            self.output = OutputMode::Clean;
+            self.taken.clear();
+            self.revision += 1;
+            self.log(now_ms, "clean", "emergency clean".to_owned());
+        }
+        changed
+    }
+
+    /// Back to normal: the mix comes back; graphics stay out until TAKE.
+    pub fn normal(&mut self, now_ms: u64, if_revision: Option<u64>) -> Result<bool, Refusal> {
+        self.check_revision(if_revision)?;
+        let changed = self.output != OutputMode::Normal;
+        if changed {
+            self.output = OutputMode::Normal;
+            self.revision += 1;
+            self.log(
+                now_ms,
+                "normal",
+                "output back to normal; graphics stay out".to_owned(),
+            );
+        }
+        Ok(changed)
+    }
+
+    /// Records a video-core reply or push.
+    pub fn note_vcore(&mut self, now_ms: u64, status: Option<VcoreStatus>) {
+        let was = self.vcore.connected;
+        self.vcore.connected = true;
+        self.vcore.last_error = None;
+        if let Some(s) = status {
+            if self.vcore.status.as_ref().map(|p| p.input_signal) != Some(s.input_signal) {
+                let word = input_word(s.input_signal);
+                self.log(now_ms, "input", format!("video core input: {word}"));
+            }
+            self.vcore.status = Some(s);
+            self.vcore.at_ms = now_ms;
+        }
+        if !was {
+            self.log(now_ms, "vcore", "video core connected".to_owned());
+        }
+    }
+
+    /// Records a video-core socket failure.
+    pub fn note_vcore_error(&mut self, now_ms: u64, error: String) {
+        if self.vcore.connected || self.vcore.last_error.as_deref() != Some(error.as_str()) {
+            self.log(now_ms, "vcore", format!("video core: {error}"));
+        }
+        self.vcore.connected = false;
+        self.vcore.last_error = Some(error);
+    }
+
+    /// Records the render's connection state.
+    pub fn note_render_connected(&mut self, now_ms: u64, connected: bool) {
+        if self.render.connected != connected {
+            self.log(
+                now_ms,
+                "render",
+                if connected {
+                    "render connected".to_owned()
+                } else {
+                    "render disconnected".to_owned()
+                },
+            );
+        }
+        self.render.connected = connected;
+        if !connected {
+            self.render.report = None;
+        }
+    }
+
+    /// Records a gate report. Returns `true` when any gate state changed
+    /// (the `gate` event).
+    pub fn note_gate_report(&mut self, now_ms: u64, report: GateReport) -> bool {
+        let changed = self.render.report.as_ref().map(|p| {
+            p.graphics
+                .iter()
+                .map(|g| (g.id, g.state))
+                .collect::<Vec<_>>()
+        }) != Some(report.graphics.iter().map(|g| (g.id, g.state)).collect());
+        if changed {
+            for g in &report.graphics {
+                let prev = self
+                    .render
+                    .report
+                    .as_ref()
+                    .and_then(|p| p.graphics.iter().find(|x| x.id == g.id))
+                    .map(|x| x.state);
+                if prev != Some(g.state) {
+                    self.log(
+                        now_ms,
+                        "gate",
+                        format!(
+                            "graphic {} ({}): {}",
+                            g.id.0,
+                            self.graphic_name(g.id),
+                            gate_word(&g.state)
+                        ),
+                    );
+                }
+            }
+        }
+        self.render.report = Some(report);
+        self.render.at_ms = now_ms;
+        changed
+    }
+
+    /// The scene the render should draw now (SPEC §9.4).
+    pub fn snapshot(&self) -> SceneSnapshot {
+        let (graphics, images) = match &self.show {
+            Some(show) => (
+                show.graphics
+                    .iter()
+                    .map(|g| Graphic {
+                        taken: self.output == OutputMode::Normal
+                            && self.taken.contains(&g.graphic.id),
+                        ..g.graphic.clone()
+                    })
+                    .collect(),
+                show.images.clone(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        SceneSnapshot {
+            revision: self.revision,
+            graphics,
+            images,
+        }
+    }
+
+    pub fn thresholds(&self) -> GateThresholds {
+        self.show
+            .as_ref()
+            .map(|s| s.thresholds)
+            .unwrap_or_else(|| GateThresholds::for_limit(notele_core::gate::WRONG_LINE_LIMIT_M))
+    }
+
+    /// The gate the render reports for `id`, if it reports at all.
+    pub fn gate_of(&self, id: GraphicId) -> Option<&GraphicGate> {
+        self.render
+            .report
+            .as_ref()
+            .and_then(|r| r.graphics.iter().find(|g| g.id == id))
+    }
+
+    /// The current alarms, in display order.
+    pub fn alarms(&self, now_ms: u64) -> Vec<Alarm> {
+        let mut out = Vec::new();
+        if self.output == OutputMode::Clean {
+            out.push(Alarm {
+                code: "clean_on",
+                severity: "red",
+                message: "CLEAN IS ON: every graphic is off air until NORMAL, then TAKE".to_owned(),
+            });
+        }
+        if !self.vcore.connected {
+            out.push(Alarm {
+                code: "vcore_unreachable",
+                severity: "red",
+                message: format!(
+                    "video core control socket unreachable{}",
+                    self.vcore
+                        .last_error
+                        .as_deref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                ),
+            });
+        } else if self.vcore.status.is_some()
+            && now_ms.saturating_sub(self.vcore.at_ms) > VCORE_STALE.as_millis() as u64
+        {
+            out.push(Alarm {
+                code: "vcore_stale",
+                severity: "red",
+                message: format!(
+                    "video core has not reported for {} ms",
+                    now_ms.saturating_sub(self.vcore.at_ms)
+                ),
+            });
+        }
+        if let Some(s) = &self.vcore.status {
+            match s.input_signal {
+                1 => out.push(Alarm {
+                    code: "input_no_signal",
+                    severity: "red",
+                    message: "input: no signal (output is black, graphics cut)".to_owned(),
+                }),
+                2 => out.push(Alarm {
+                    code: "input_wrong_format",
+                    severity: "red",
+                    message: "input: wrong format (output is black, graphics cut)".to_owned(),
+                }),
+                _ => {}
+            }
+            if self.output == OutputMode::Normal && !s.mix_enabled {
+                out.push(Alarm {
+                    code: "mix_disabled",
+                    severity: "amber",
+                    message: "video core mix is disabled while the output mode is normal"
+                        .to_owned(),
+                });
+            }
+        }
+        if self.show.is_none() {
+            out.push(Alarm {
+                code: "no_show",
+                severity: "amber",
+                message: "no show is loaded".to_owned(),
+            });
+        }
+        if !self.render.connected {
+            out.push(Alarm {
+                code: "render_unreachable",
+                severity: if self.taken.is_empty() {
+                    "amber"
+                } else {
+                    "red"
+                },
+                message: "render not connected: nothing is drawn".to_owned(),
+            });
+        } else if let Some(r) = &self.render.report {
+            if now_ms.saturating_sub(self.render.at_ms) > RENDER_STALE.as_millis() as u64 {
+                out.push(Alarm {
+                    code: "render_stale",
+                    severity: "red",
+                    message: format!(
+                        "render has not reported for {} ms",
+                        now_ms.saturating_sub(self.render.at_ms)
+                    ),
+                });
+            }
+            if r.scene_revision != self.revision {
+                out.push(Alarm {
+                    code: "scene_not_applied",
+                    severity: "amber",
+                    message: format!(
+                        "render draws scene revision {} but control is at {}",
+                        r.scene_revision, self.revision
+                    ),
+                });
+            }
+            for id in &self.taken {
+                if let Some(g) = r.graphics.iter().find(|g| g.id == *id)
+                    && !matches!(g.state, GateState::On | GateState::FadingIn { .. })
+                {
+                    out.push(Alarm {
+                        code: "graphic_held",
+                        severity: "amber",
+                        message: format!(
+                            "graphic {} ({}) taken but {}",
+                            id.0,
+                            self.graphic_name(*id),
+                            gate_word(&g.state)
+                        ),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Marks every current alarm code seen (UI.md key 24 SEEN).
+    pub fn ack_alarms(&mut self, now_ms: u64) {
+        let codes: Vec<&'static str> = self.alarms(now_ms).iter().map(|a| a.code).collect();
+        self.seen = codes.into_iter().collect();
+        self.log(now_ms, "alarms", "alarms seen".to_owned());
+    }
+
+    /// Alarms the operator has not acknowledged.
+    pub fn unseen_alarms(&self, now_ms: u64) -> usize {
+        self.alarms(now_ms)
+            .iter()
+            .filter(|a| !self.seen.contains(a.code))
+            .count()
+    }
+
+    /// Drops acknowledgements of alarms that have cleared, so they count
+    /// again if they return. Call on every state publication.
+    pub fn forget_cleared(&mut self, now_ms: u64) {
+        let live: BTreeSet<&'static str> = self.alarms(now_ms).iter().map(|a| a.code).collect();
+        self.seen.retain(|c| live.contains(c));
+    }
+
+    // ----- JSON views -----------------------------------------------------
+
+    /// One graphic as the API shows it.
+    pub fn graphic_json(&self, id: GraphicId) -> Option<Value> {
+        let show = self.show.as_ref()?;
+        let g = show.graphics.iter().find(|g| g.graphic.id == id)?;
+        let taken = self.taken.contains(&id);
+        let gate = self.gate_of(id);
+        let on_air = self.output == OutputMode::Normal
+            && taken
+            && matches!(
+                gate.map(|g| g.state),
+                Some(GateState::On | GateState::FadingIn { .. } | GateState::FadingOut { .. })
+            );
+        Some(json!({
+            "id": id.0,
+            "name": g.name,
+            "source": g.source.to_string_lossy(),
+            "plane": match g.graphic.plane {
+                notele_core::scene::Plane::UnderForeground => "under_foreground",
+                notele_core::scene::Plane::OverAll => "over_all",
+            },
+            "shape": match &g.graphic.shape {
+                notele_core::scene::Shape::Stripe { .. } => "stripe",
+                notele_core::scene::Shape::Area { .. } => "area",
+                notele_core::scene::Shape::Arc { .. } => "arc",
+            },
+            "take_fade_frames": g.graphic.take_fade_frames,
+            "taken": taken,
+            "on_air": on_air,
+            "tally": if self.output == OutputMode::Clean {
+                "clean"
+            } else if !taken {
+                "out"
+            } else if on_air {
+                "on_air"
+            } else {
+                "held"
+            },
+            "gate": gate_json(gate, self.output),
+        }))
+    }
+
+    pub fn graphics_json(&self) -> Value {
+        match &self.show {
+            Some(show) => Value::Array(
+                show.graphics
+                    .iter()
+                    .filter_map(|g| self.graphic_json(g.graphic.id))
+                    .collect(),
+            ),
+            None => Value::Array(Vec::new()),
+        }
+    }
+
+    pub fn show_json(&self) -> Value {
+        match &self.show {
+            None => Value::Null,
+            Some(s) => json!({
+                "name": s.name,
+                "path": s.path.to_string_lossy(),
+                "sport": s.sport.id(),
+                "sport_name": s.sport.name(),
+                "preset": s.preset,
+                "wrong_limit_m": s.sport.wrong_limit_m(),
+                "graphics": s.graphics.len(),
+                "images": s.images.iter().map(|im| json!({
+                    "id": im.id.0,
+                    "path": im.path.to_string_lossy(),
+                    "sha256": notele_core::hash::hex(&im.sha256),
+                    "width": im.width,
+                    "height": im.height,
+                })).collect::<Vec<_>>(),
+            }),
+        }
+    }
+
+    pub fn output_json(&self) -> Value {
+        let s = self.vcore.status.as_ref();
+        json!({
+            "mode": self.output.as_str(),
+            "mix_enabled": s.map(|s| s.mix_enabled),
+            "latency_frames": s.map(|s| s.latency_frames),
+            "revision": self.revision,
+        })
+    }
+
+    pub fn channel_json(&self, now_ms: u64) -> Value {
+        let s = self.vcore.status.as_ref();
+        json!({
+            "id": 1,
+            "video_core": {
+                "connected": self.vcore.connected,
+                "run": s.map(|s| s.run),
+                "state": s.map(|s| s.state),
+                "latency_frames": s.map(|s| s.latency_frames),
+                "mix_enabled": s.map(|s| s.mix_enabled),
+                "input": s.map(|s| input_word(s.input_signal)),
+                "last_frame_plus_1": s.map(|s| s.last_frame_plus_1),
+                "counters": s.map(|s| s.counters.to_vec()),
+                "age_ms": s.map(|_| now_ms.saturating_sub(self.vcore.at_ms)),
+                "last_error": self.vcore.last_error,
+            },
+            "render": {
+                "connected": self.render.connected,
+                "scene_revision": self.render.report.as_ref().map(|r| r.scene_revision),
+                "frame": self.render.report.as_ref().map(|r| r.frame.0),
+                "age_ms": self.render.report.as_ref().map(|_| now_ms.saturating_sub(self.render.at_ms)),
+            },
+            "thresholds": thresholds_json(&self.thresholds()),
+            "graphics": self.graphics_json(),
+        })
+    }
+
+    pub fn alarms_json(&self, now_ms: u64) -> Value {
+        let alarms = self.alarms(now_ms);
+        json!({
+            "count": alarms.len(),
+            "unseen": alarms.iter().filter(|a| !self.seen.contains(a.code)).count(),
+            "alarms": alarms.iter().map(|a| json!({
+                "code": a.code,
+                "severity": a.severity,
+                "message": a.message,
+                "seen": self.seen.contains(a.code),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn events_json(&self, since_seq: u64) -> Value {
+        Value::Array(
+            self.events
+                .iter()
+                .filter(|e| e.seq > since_seq)
+                .map(event_json)
+                .collect(),
+        )
+    }
+
+    /// The whole state: what `GET /state` and the `state` event carry.
+    pub fn state_json(&self, now_ms: u64) -> Value {
+        json!({
+            "revision": self.revision,
+            "uptime_ms": now_ms.saturating_sub(self.started_ms),
+            "output": self.output_json(),
+            "show": self.show_json(),
+            "graphics": self.graphics_json(),
+            "channel": self.channel_json(now_ms),
+            "alarms": self.alarms_json(now_ms),
+        })
+    }
+
+    pub fn health_json(&self, now_ms: u64) -> Value {
+        let alarms = self.alarms(now_ms);
+        let red = alarms.iter().filter(|a| a.severity == "red").count();
+        json!({
+            "status": if red > 0 { "alarm" } else { "ok" },
+            "revision": self.revision,
+            "uptime_ms": now_ms.saturating_sub(self.started_ms),
+            "output": self.output.as_str(),
+            "show": self.show.as_ref().map(|s| s.name.clone()),
+            "taken": self.taken.len(),
+            "video_core_connected": self.vcore.connected,
+            "render_connected": self.render.connected,
+            "alarms": alarms.len(),
+            "alarms_red": red,
+            "alarms_unseen": alarms.iter().filter(|a| !self.seen.contains(a.code)).count(),
+        })
+    }
+
+    /// Prometheus text exposition (`GET /metrics`).
+    pub fn metrics_text(&self, now_ms: u64) -> String {
+        let mut s = String::new();
+        let alarms = self.alarms(now_ms);
+        s.push_str(&format!("notele_control_revision {}\n", self.revision));
+        s.push_str(&format!(
+            "notele_control_output_clean {}\n",
+            u8::from(self.output == OutputMode::Clean)
+        ));
+        s.push_str(&format!(
+            "notele_control_graphics_taken {}\n",
+            self.taken.len()
+        ));
+        s.push_str(&format!("notele_control_alarms {}\n", alarms.len()));
+        s.push_str(&format!(
+            "notele_control_vcore_connected {}\n",
+            u8::from(self.vcore.connected)
+        ));
+        s.push_str(&format!(
+            "notele_control_render_connected {}\n",
+            u8::from(self.render.connected)
+        ));
+        if let Some(v) = &self.vcore.status {
+            s.push_str(&format!(
+                "notele_vcore_latency_frames {}\n",
+                v.latency_frames
+            ));
+            s.push_str(&format!(
+                "notele_vcore_mix_enabled {}\n",
+                u8::from(v.mix_enabled)
+            ));
+            s.push_str(&format!("notele_vcore_input_signal {}\n", v.input_signal));
+            s.push_str(&format!(
+                "notele_vcore_last_frame_plus_1 {}\n",
+                v.last_frame_plus_1
+            ));
+            for (i, c) in v.counters.iter().enumerate() {
+                s.push_str(&format!("notele_vcore_counter{{index=\"{i}\"}} {c}\n"));
+            }
+        }
+        s
+    }
+}
+
+pub fn event_json(e: &Event) -> Value {
+    json!({
+        "seq": e.seq,
+        "at_ms": e.at_ms,
+        "kind": e.kind,
+        "message": e.message,
+    })
+}
+
+pub fn input_word(signal: u8) -> &'static str {
+    match signal {
+        0 => "valid",
+        1 => "no_signal",
+        _ => "wrong_format",
+    }
+}
+
+/// The operator wording of a gate state (UI.md §11).
+pub fn gate_word(g: &GateState) -> String {
+    match g {
+        GateState::Off { good_frames } => format!("off (steady {good_frames} frames)"),
+        GateState::FadingIn { step } => format!("fading in (step {step})"),
+        GateState::On => "on".to_owned(),
+        GateState::FadingOut { step } => format!("fading out (step {step})"),
+        GateState::Cut { reason } => format!("cut: {}", cut_word(*reason)),
+    }
+}
+
+pub fn cut_word(r: CutReason) -> &'static str {
+    match r {
+        CutReason::ErrorTooLarge => "error too large",
+        CutReason::IdentityUncertain => "identity uncertain",
+        CutReason::VerifierFailed => "verifier failed",
+        CutReason::PredictionTooLong => "prediction too long",
+        CutReason::NoPose => "no pose",
+        CutReason::InputLost => "input lost",
+        CutReason::Emergency => "emergency clean",
+    }
+}
+
+fn gate_json(g: Option<&GraphicGate>, output: OutputMode) -> Value {
+    let Some(g) = g else {
+        return json!({ "state": "unknown", "word": if output == OutputMode::Clean {
+            "Cut · emergency clean"
+        } else {
+            "unknown (render not reporting)"
+        } });
+    };
+    let (state, detail): (&str, Value) = match g.state {
+        GateState::Off { good_frames } => ("off", json!({ "good_frames": good_frames })),
+        GateState::FadingIn { step } => ("fading_in", json!({ "step": step })),
+        GateState::On => ("on", Value::Null),
+        GateState::FadingOut { step } => ("fading_out", json!({ "step": step })),
+        GateState::Cut { reason } => ("cut", json!({ "reason": cut_code(reason) })),
+    };
+    json!({
+        "state": state,
+        "detail": detail,
+        "word": gate_word(&g.state),
+        "confidence": g.confidence.as_ref().map(|c| json!({
+            "frame": c.frame.0,
+            "e95_m": c.e95_m,
+            "identity_p": c.identity_p,
+            "verifier": c.verifier,
+        })),
+    })
+}
+
+pub fn cut_code(r: CutReason) -> &'static str {
+    match r {
+        CutReason::ErrorTooLarge => "error_too_large",
+        CutReason::IdentityUncertain => "identity_uncertain",
+        CutReason::VerifierFailed => "verifier_failed",
+        CutReason::PredictionTooLong => "prediction_too_long",
+        CutReason::NoPose => "no_pose",
+        CutReason::InputLost => "input_lost",
+        CutReason::Emergency => "emergency",
+    }
+}
+
+pub fn thresholds_json(t: &GateThresholds) -> Value {
+    json!({
+        "show_e95_m": t.show_e95_m,
+        "fade_e95_m": t.fade_e95_m,
+        "cut_e95_m": t.cut_e95_m,
+        "min_identity_p": t.min_identity_p,
+        "min_verifier": t.min_verifier,
+        "unverified_e95_m": t.unverified_e95_m,
+        "reshow_frames": t.reshow_frames,
+        "fade_in_frames": t.fade_in_frames,
+        "fade_out_frames": t.fade_out_frames,
+        "max_prediction_frames": t.max_prediction_frames,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::show::ShowGraphic;
+    use notele_core::scene::{Anchor, Plane, Rgb709, Shape, Style};
+    use notele_core::sport::{LoadOptions, SportDefinition};
+    use notele_core::time::FrameId;
+    use notele_ipc::status::STATUS_COUNTERS;
+    use std::path::PathBuf;
+
+    const SPORT: &str = "format = \"notele-sport\"\nschema_version = 1\nid = \"t\"\nname = \"T\"\n[[source]]\nid = \"book\"\nedition = \"2026\"\n[units]\nft = 0.3048\n[frame]\nextent = { x_min = \"-50 ft\", x_max = \"50 ft\", y_min = \"-25 ft\", y_max = \"25 ft\" }\n";
+
+    pub(crate) fn sport() -> SportDefinition {
+        match SportDefinition::from_toml_str_with("t.toml", SPORT, &LoadOptions::default()) {
+            Ok(s) => s,
+            Err(e) => panic!("test sport: {e}"),
+        }
+    }
+
+    fn graphic(id: u32) -> Graphic {
+        Graphic {
+            id: GraphicId(id),
+            anchor: Anchor::Field {
+                origin: notele_core::geometry::SurfacePoint::new(0.0, 0.0),
+                heading_rad: 0.0,
+            },
+            plane: Plane::UnderForeground,
+            shape: Shape::Area {
+                vertices: Vec::new(),
+                image: None,
+            },
+            style: Style {
+                colour: Rgb709 {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                },
+                opacity: 1.0,
+                texture_through: 0.0,
+                edge_px: 1.0,
+            },
+            taken: false,
+            take_fade_frames: 10,
+        }
+    }
+
+    pub(crate) fn show() -> LoadedShow {
+        let sport = sport();
+        LoadedShow {
+            name: "Test".into(),
+            path: PathBuf::from("/shows/test.toml"),
+            thresholds: sport.gate_thresholds(),
+            sport,
+            preset: None,
+            graphics: vec![
+                ShowGraphic {
+                    graphic: graphic(1001),
+                    name: "logo".into(),
+                    source: PathBuf::from("g.toml"),
+                },
+                ShowGraphic {
+                    graphic: graphic(1002),
+                    name: "stripe".into(),
+                    source: PathBuf::from("g.toml"),
+                },
+            ],
+            images: Vec::new(),
+        }
+    }
+
+    fn vstatus(mix: bool, input: u8) -> VcoreStatus {
+        VcoreStatus {
+            run: 1,
+            state: 2,
+            latency_frames: 4,
+            mix_enabled: mix,
+            input_signal: input,
+            last_frame_plus_1: 100,
+            counters: [0; STATUS_COUNTERS],
+        }
+    }
+
+    fn report(rev: u64, states: &[(u32, GateState)]) -> GateReport {
+        GateReport {
+            scene_revision: rev,
+            frame: FrameId(10),
+            graphics: states
+                .iter()
+                .map(|(id, s)| GraphicGate {
+                    id: GraphicId(*id),
+                    state: *s,
+                    confidence: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn take_out_clean_normal_and_revisions() {
+        let mut c = Control::new(0);
+        assert_eq!(c.revision(), 1);
+        assert_eq!(c.take(1, None, None), Err(Refusal::NoShow));
+        c.load_show(2, show(), None).unwrap();
+        assert_eq!(c.revision(), 2);
+        // if_revision guards.
+        assert_eq!(
+            c.take(3, None, Some(1)),
+            Err(Refusal::Revision {
+                expected: 1,
+                current: 2
+            })
+        );
+        assert_eq!(c.take(3, Some(GraphicId(1001)), Some(2)), Ok(true));
+        assert_eq!(c.revision(), 3);
+        // Idempotent: same again changes nothing and keeps the revision.
+        assert_eq!(c.take(4, Some(GraphicId(1001)), None), Ok(false));
+        assert_eq!(c.revision(), 3);
+        assert!(c.snapshot().graphics[0].taken);
+        assert!(!c.snapshot().graphics[1].taken);
+        assert_eq!(c.take(5, None, None), Ok(true));
+        assert_eq!(c.taken().len(), 2);
+        assert_eq!(c.resolve_graphic("stripe"), Ok(GraphicId(1002)));
+        assert_eq!(c.resolve_graphic("1001"), Ok(GraphicId(1001)));
+        assert_eq!(
+            c.resolve_graphic("nope"),
+            Err(Refusal::NoGraphic("nope".into()))
+        );
+        assert_eq!(
+            c.take(6, Some(GraphicId(5)), None),
+            Err(Refusal::NoGraphic("5".into()))
+        );
+        // Toggle.
+        assert_eq!(c.toggle(7, GraphicId(1002), None), Ok(true));
+        assert!(!c.taken().contains(&GraphicId(1002)));
+        // Clean: everything out, mode clean, TAKE refused, OUT allowed.
+        let rev = c.revision();
+        assert!(c.clean(8));
+        assert_eq!(c.output(), OutputMode::Clean);
+        assert!(c.taken().is_empty());
+        assert_eq!(c.revision(), rev + 1);
+        assert!(!c.clean(9)); // idempotent
+        assert_eq!(c.take(10, None, None), Err(Refusal::CleanOn));
+        assert_eq!(c.out(10, None, None), Ok(false));
+        assert!(c.snapshot().graphics.iter().all(|g| !g.taken));
+        // Normal: mix back, graphics still out.
+        assert_eq!(c.normal(11, None), Ok(true));
+        assert_eq!(c.normal(11, None), Ok(false));
+        assert!(c.taken().is_empty());
+        assert_eq!(c.take(12, None, None), Ok(true));
+        // Loading a show takes everything out.
+        c.load_show(13, show(), None).unwrap();
+        assert!(c.taken().is_empty());
+        let kinds: Vec<&str> = c.events().iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                "show", "take", "take", "out", "clean", "normal", "take", "show"
+            ]
+        );
+    }
+
+    #[test]
+    fn alarms_follow_the_state() {
+        let mut c = Control::new(0);
+        let codes = |c: &Control, now: u64| -> Vec<&'static str> {
+            c.alarms(now).iter().map(|a| a.code).collect()
+        };
+        assert_eq!(
+            codes(&c, 0),
+            ["vcore_unreachable", "no_show", "render_unreachable"]
+        );
+        c.note_vcore(1, Some(vstatus(true, 0)));
+        c.load_show(2, show(), None).unwrap();
+        c.note_render_connected(3, true);
+        c.note_gate_report(
+            3,
+            report(c.revision(), &[(1001, GateState::Off { good_frames: 0 })]),
+        );
+        assert!(codes(&c, 3).is_empty());
+        // Taken but held.
+        c.take(4, Some(GraphicId(1001)), None).unwrap();
+        assert_eq!(codes(&c, 4), ["scene_not_applied", "graphic_held"]);
+        assert!(c.note_gate_report(5, report(c.revision(), &[(1001, GateState::On)])));
+        assert!(codes(&c, 5).is_empty());
+        assert!(!c.note_gate_report(6, report(c.revision(), &[(1001, GateState::On)])));
+        let g = c.graphic_json(GraphicId(1001)).unwrap();
+        assert_eq!(g["tally"], "on_air");
+        assert_eq!(g["on_air"], true);
+        // Stale reports and input loss.
+        assert_eq!(codes(&c, 6 + 1010), ["vcore_stale", "render_stale"]);
+        c.note_vcore(7, Some(vstatus(true, 1)));
+        c.note_gate_report(
+            7,
+            report(
+                c.revision(),
+                &[(
+                    1001,
+                    GateState::Cut {
+                        reason: CutReason::InputLost,
+                    },
+                )],
+            ),
+        );
+        assert_eq!(codes(&c, 7), ["input_no_signal", "graphic_held"]);
+        assert_eq!(c.unseen_alarms(7), 2);
+        c.ack_alarms(7);
+        assert_eq!(c.unseen_alarms(7), 0);
+        // A cleared alarm that returns is unseen again.
+        c.note_vcore(8, Some(vstatus(true, 0)));
+        c.forget_cleared(8);
+        c.note_vcore(9, Some(vstatus(true, 1)));
+        assert_eq!(c.unseen_alarms(9), 1);
+        // Clean on: red alarm; mix disabled in normal mode: amber.
+        c.clean(10);
+        assert_eq!(codes(&c, 10)[0], "clean_on");
+        c.normal(11, None).unwrap();
+        c.note_vcore(11, Some(vstatus(false, 0)));
+        assert!(codes(&c, 11).contains(&"mix_disabled"));
+        // Video core errors.
+        c.note_vcore_error(12, "connection refused".into());
+        assert!(codes(&c, 12).contains(&"vcore_unreachable"));
+        assert!(
+            c.alarms(12)[0].message.contains("connection refused")
+                || c.alarms(12)
+                    .iter()
+                    .any(|a| a.message.contains("connection refused"))
+        );
+        // Render gone: red when something is taken.
+        c.note_render_connected(13, false);
+        assert!(
+            c.alarms(13)
+                .iter()
+                .any(|a| a.code == "render_unreachable" && a.severity == "amber")
+        );
+        c.take(14, None, None).unwrap();
+        assert!(
+            c.alarms(14)
+                .iter()
+                .any(|a| a.code == "render_unreachable" && a.severity == "red")
+        );
+        let h = c.health_json(14);
+        assert_eq!(h["status"], "alarm");
+        assert!(
+            c.metrics_text(14)
+                .contains("notele_control_graphics_taken 2\n")
+        );
+    }
+
+    #[test]
+    fn event_log_is_bounded() {
+        let mut c = Control::new(0);
+        c.load_show(0, show(), None).unwrap();
+        for i in 0..(EVENT_LOG_MAX as u64 * 2) {
+            c.take(i, None, None).unwrap();
+            c.out(i, None, None).unwrap();
+        }
+        assert_eq!(c.events().len(), EVENT_LOG_MAX);
+        let last = c.events().back().unwrap().seq;
+        assert_eq!(c.events_json(last - 1).as_array().unwrap().len(), 1);
+    }
+}

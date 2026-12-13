@@ -82,6 +82,8 @@ Written by M6-04. Signal and reference status, latency `L`, calibration validity
 
 ## 5. During the show
 
+Button panel (first use, M5-10): docs/control/COMPANION.md has the `notele-control` config, the Companion generic-HTTP connection and the five keys (TAKE 8, OUT 16, CLEAN 32, NORMAL 31, SEEN 24). CLEAN works with the render down; NORMAL leaves every graphic out until TAKE.
+
 Written by M6-04. Alarms and what each means (SPEC §17.2), operator re-seed, preset switching, what a faded line means (the system is being careful, SPEC §8).
 
 ## 6. Hardware-in-the-loop scripts

@@ -49,6 +49,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// `"NTLM"` little-endian.
 pub const MSG_MAGIC: u32 = u32::from_le_bytes(*b"NTLM");
@@ -68,14 +69,16 @@ impl MsgKind {
     /// analysis -> render: `PoseEstimate` (newest wins). Payload: M4-03.
     pub const POSE_ESTIMATE: MsgKind = MsgKind(1);
     /// control -> render: `SceneSnapshot` (newest revision wins; resent on
-    /// reconnect). Payload: M4-04 / M5-10.
+    /// reconnect). Payload: [`crate::scene`] (`SceneSnapshot`, M5-10).
     pub const SCENE_SNAPSHOT: MsgKind = MsgKind(2);
-    /// control -> render: `GateThresholds`. Payload: M4-04 / M5-10.
+    /// control -> render: `GateThresholds`. Payload: [`crate::scene`]
+    /// (`GateThresholds`, M5-10).
     pub const GATE_THRESHOLDS: MsgKind = MsgKind(3);
     /// control -> render: `KeyerPreset`. Payload: M4-04 / M5-10.
     pub const KEYER_PRESET: MsgKind = MsgKind(4);
     /// render -> control: gate states and `GraphicConfidence`, on change and
-    /// at 10 Hz. Payload: M4-04.
+    /// at 10 Hz. Payload: [`crate::scene::GateReport`] (M5-10 defines it as
+    /// the receiver; M4-04 sends it).
     pub const GATE_STATUS: MsgKind = MsgKind(5);
     /// video core -> control: counters, signal and reference status, 10 Hz.
     /// Payload: M4-02.
@@ -378,6 +381,28 @@ impl Conn {
         Ok(added)
     }
 
+    /// Waits up to `timeout` for bytes to arrive, then behaves as
+    /// [`Conn::recv`]. For a client that may block (the control process's
+    /// video-core client, card M5-10), where a sleep-and-poll loop would add
+    /// a scheduler quantum per reply. Never for a real-time thread. The
+    /// stream stays non-blocking: `poll(2)` does the waiting. Returns `Ok(0)`
+    /// on timeout; `Err(Closed)` when the peer closed with nothing to add.
+    pub fn recv_wait(&mut self, out: &mut Vec<Msg>, timeout: Duration) -> Result<usize, Error> {
+        if !self.inbuf.is_empty() {
+            let n = self.recv(out)?;
+            if n > 0 {
+                return Ok(n);
+            }
+        }
+        use std::os::fd::AsRawFd;
+        let readable = crate::sys::wait_readable(self.stream.as_raw_fd(), timeout)
+            .map_err(|e| io_err("poll", e))?;
+        if !readable {
+            return Ok(0);
+        }
+        self.recv(out)
+    }
+
     /// Like [`Conn::recv`], but keeps only the newest message of each kind
     /// (for the newest-wins channels of §13.3), in order of arrival.
     pub fn recv_newest(&mut self) -> Result<Vec<Msg>, Error> {
@@ -502,6 +527,45 @@ mod tests {
         );
         assert_eq!(got[2].payload, vec![9; 70_000]);
         assert_eq!(b.stats().received, 3);
+    }
+
+    #[test]
+    fn recv_wait_blocks_until_a_message_or_the_timeout() {
+        let (mut a, mut b) = Conn::pair().unwrap();
+        let mut got = Vec::new();
+        // Nothing sent: times out with Ok(0) and leaves the stream non-blocking.
+        let t = std::time::Instant::now();
+        assert_eq!(b.recv_wait(&mut got, Duration::from_millis(30)).unwrap(), 0);
+        assert!(
+            t.elapsed() >= Duration::from_millis(25),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(b.recv(&mut got).unwrap(), 0); // would hang if still blocking
+        // A message sent from another thread after a delay arrives inside the wait.
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            a.send(MsgKind::VCORE_REPLY, b"r").unwrap();
+            a.flush().unwrap();
+            a
+        });
+        let t = std::time::Instant::now();
+        assert_eq!(
+            b.recv_wait(&mut got, Duration::from_millis(500)).unwrap(),
+            1
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(got[0].payload, b"r");
+        // Peer gone: Closed.
+        drop(sender.join().unwrap());
+        assert!(matches!(
+            b.recv_wait(&mut got, Duration::from_millis(50)),
+            Err(Error::Closed)
+        ));
     }
 
     #[test]

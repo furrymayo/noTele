@@ -1,0 +1,442 @@
+//! The control process's configuration file (`format = "notele-control"`,
+//! schema 1). Nothing in it is secret: the bearer token is in a separate
+//! file the config points to (SPEC §14 "the token lives in a file referenced
+//! by path, never in the repo"). Unknown keys are errors.
+//!
+//! ```toml
+//! format = "notele-control"
+//! schema_version = 1
+//!
+//! [api]
+//! bind = "127.0.0.1:8750"        # default; a non-loopback bind needs a token
+//! token_file = "/etc/notele/control.token"   # optional: bearer token, one line
+//! allow_insecure_bind = false    # true: non-loopback bind with no token (bench only)
+//!
+//! [video_core]
+//! socket = "/run/notele/video-1.sock"   # the core's control socket (its [control] socket)
+//!
+//! [render]
+//! socket = "/run/notele/control-1.sock"   # control listens here; the render connects
+//!
+//! [shows]
+//! dir = "/var/lib/notele/shows"  # show files (*.toml) the API may load
+//! autoload = "court-a"           # optional: load <dir>/court-a.toml at start
+//!
+//! [status]
+//! shm_prefix = "ntl"             # optional: write the control status block (SPEC §13.3)
+//! ```
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
+
+pub const FORMAT: &str = "notele-control";
+pub const SCHEMA_VERSION: i64 = 1;
+pub const DEFAULT_BIND: &str = "127.0.0.1:8750";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlConfig {
+    pub bind: SocketAddr,
+    pub token_file: Option<PathBuf>,
+    pub allow_insecure_bind: bool,
+    pub video_core_socket: Option<PathBuf>,
+    pub render_socket: Option<PathBuf>,
+    pub shows_dir: Option<PathBuf>,
+    pub autoload: Option<String>,
+    pub shm_prefix: Option<String>,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        ControlConfig {
+            bind: DEFAULT_BIND
+                .parse()
+                .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8750))),
+            token_file: None,
+            allow_insecure_bind: false,
+            video_core_socket: None,
+            render_socket: None,
+            shows_dir: None,
+            autoload: None,
+            shm_prefix: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub problems: Vec<String>,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, p) in self.problems.iter().enumerate() {
+            if i > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{p}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn line_col(text: &str, offset: usize) -> (u32, u32) {
+    let upto = &text[..offset.min(text.len())];
+    let line = upto.matches('\n').count() as u32 + 1;
+    let col = upto.rsplit('\n').next().map_or(0, |s| s.chars().count()) as u32 + 1;
+    (line, col)
+}
+
+struct Sink<'a> {
+    origin: &'a str,
+    text: &'a str,
+    problems: Vec<String>,
+}
+
+impl Sink<'_> {
+    fn at(&mut self, span: std::ops::Range<usize>, message: impl fmt::Display) {
+        let (l, c) = line_col(self.text, span.start);
+        self.problems
+            .push(format!("{}:{l}:{c}: {message}", self.origin));
+    }
+    fn top(&mut self, message: impl fmt::Display) {
+        self.problems
+            .push(format!("{}:1:1: {message}", self.origin));
+    }
+}
+
+fn string(v: &Spanned<DeValue<'_>>, key: &str, sink: &mut Sink<'_>) -> Option<String> {
+    match v.get_ref() {
+        DeValue::String(s) if !s.is_empty() => Some(s.to_string()),
+        _ => {
+            sink.at(v.span(), format!("{key}: expected a non-empty string"));
+            None
+        }
+    }
+}
+
+fn boolean(v: &Spanned<DeValue<'_>>, key: &str, sink: &mut Sink<'_>) -> Option<bool> {
+    match v.get_ref() {
+        DeValue::Boolean(b) => Some(*b),
+        _ => {
+            sink.at(v.span(), format!("{key}: expected true or false"));
+            None
+        }
+    }
+}
+
+fn table<'a, 'de>(
+    v: &'a Spanned<DeValue<'de>>,
+    key: &str,
+    sink: &mut Sink<'_>,
+) -> Option<&'a DeTable<'de>> {
+    match v.get_ref() {
+        DeValue::Table(t) => Some(t),
+        _ => {
+            sink.at(v.span(), format!("{key}: expected a table"));
+            None
+        }
+    }
+}
+
+impl ControlConfig {
+    /// Parses the file's text; relative paths resolve against `base` (the
+    /// config file's directory).
+    pub fn from_toml_str(
+        origin: &str,
+        text: &str,
+        base: &Path,
+    ) -> Result<ControlConfig, ConfigError> {
+        let mut sink = Sink {
+            origin,
+            text,
+            problems: Vec::new(),
+        };
+        let table_ = match DeTable::parse(text) {
+            Ok(t) => t,
+            Err(e) => {
+                let off = e.span().map_or(0, |s| s.start);
+                sink.at(off..off, format!("TOML syntax: {}", e.message()));
+                return Err(ConfigError {
+                    problems: sink.problems,
+                });
+            }
+        };
+        let mut cfg = ControlConfig::default();
+        let mut format_ok = false;
+        let mut schema_ok = false;
+        let rel = |p: String| -> PathBuf {
+            let p = PathBuf::from(p);
+            if p.is_absolute() { p } else { base.join(p) }
+        };
+        for (k, v) in table_.get_ref().iter() {
+            match k.get_ref().as_ref() {
+                "format" => match v.get_ref() {
+                    DeValue::String(s) if s.as_ref() == FORMAT => format_ok = true,
+                    _ => sink.at(
+                        v.span(),
+                        format!("format: expected the string \"{FORMAT}\""),
+                    ),
+                },
+                "schema_version" => match v.get_ref() {
+                    DeValue::Integer(i)
+                        if i64::from_str_radix(i.as_str(), i.radix()) == Ok(SCHEMA_VERSION) =>
+                    {
+                        schema_ok = true
+                    }
+                    _ => sink.at(
+                        v.span(),
+                        format!("schema_version: expected the integer {SCHEMA_VERSION}"),
+                    ),
+                },
+                "api" => {
+                    if let Some(t) = table(v, "api", &mut sink) {
+                        for (k2, v2) in t.iter() {
+                            match k2.get_ref().as_ref() {
+                                "bind" => {
+                                    if let Some(s) = string(v2, "api.bind", &mut sink) {
+                                        match s.parse::<SocketAddr>() {
+                                            Ok(a) => cfg.bind = a,
+                                            Err(e) => sink.at(
+                                                v2.span(),
+                                                format!("api.bind: not an address:port: {e}"),
+                                            ),
+                                        }
+                                    }
+                                }
+                                "token_file" => {
+                                    cfg.token_file =
+                                        string(v2, "api.token_file", &mut sink).map(rel);
+                                }
+                                "allow_insecure_bind" => {
+                                    cfg.allow_insecure_bind =
+                                        boolean(v2, "api.allow_insecure_bind", &mut sink)
+                                            .unwrap_or(false);
+                                }
+                                other => sink.at(k2.span(), format!("unknown key `api.{other}`")),
+                            }
+                        }
+                    }
+                }
+                "video_core" => {
+                    if let Some(t) = table(v, "video_core", &mut sink) {
+                        for (k2, v2) in t.iter() {
+                            match k2.get_ref().as_ref() {
+                                "socket" => {
+                                    cfg.video_core_socket =
+                                        string(v2, "video_core.socket", &mut sink).map(rel);
+                                }
+                                other => {
+                                    sink.at(k2.span(), format!("unknown key `video_core.{other}`"))
+                                }
+                            }
+                        }
+                    }
+                }
+                "render" => {
+                    if let Some(t) = table(v, "render", &mut sink) {
+                        for (k2, v2) in t.iter() {
+                            match k2.get_ref().as_ref() {
+                                "socket" => {
+                                    cfg.render_socket =
+                                        string(v2, "render.socket", &mut sink).map(rel);
+                                }
+                                other => {
+                                    sink.at(k2.span(), format!("unknown key `render.{other}`"))
+                                }
+                            }
+                        }
+                    }
+                }
+                "shows" => {
+                    if let Some(t) = table(v, "shows", &mut sink) {
+                        for (k2, v2) in t.iter() {
+                            match k2.get_ref().as_ref() {
+                                "dir" => {
+                                    cfg.shows_dir = string(v2, "shows.dir", &mut sink).map(rel);
+                                }
+                                "autoload" => {
+                                    cfg.autoload = string(v2, "shows.autoload", &mut sink);
+                                }
+                                other => sink.at(k2.span(), format!("unknown key `shows.{other}`")),
+                            }
+                        }
+                    }
+                }
+                "status" => {
+                    if let Some(t) = table(v, "status", &mut sink) {
+                        for (k2, v2) in t.iter() {
+                            match k2.get_ref().as_ref() {
+                                "shm_prefix" => {
+                                    cfg.shm_prefix = string(v2, "status.shm_prefix", &mut sink);
+                                }
+                                other => {
+                                    sink.at(k2.span(), format!("unknown key `status.{other}`"))
+                                }
+                            }
+                        }
+                    }
+                }
+                other => sink.at(k.span(), format!("unknown key `{other}`")),
+            }
+        }
+        if !format_ok {
+            sink.top(format!("format = \"{FORMAT}\" is required"));
+        }
+        if !schema_ok {
+            sink.top(format!("schema_version = {SCHEMA_VERSION} is required"));
+        }
+        if cfg.autoload.is_some() && cfg.shows_dir.is_none() {
+            sink.top("shows.autoload needs shows.dir");
+        }
+        if let Some(name) = &cfg.autoload
+            && !is_show_name(name)
+        {
+            sink.top(format!(
+                "shows.autoload `{name}`: a show name is 1 to 64 of [A-Za-z0-9._-], not starting with a dot"
+            ));
+        }
+        if !cfg.bind.ip().is_loopback() && cfg.token_file.is_none() && !cfg.allow_insecure_bind {
+            sink.top(format!(
+                "api.bind {} is not loopback and no api.token_file is set; set one, or api.allow_insecure_bind = true on a bench",
+                cfg.bind
+            ));
+        }
+        if sink.problems.is_empty() {
+            Ok(cfg)
+        } else {
+            Err(ConfigError {
+                problems: sink.problems,
+            })
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<ControlConfig, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError {
+            problems: vec![format!("{}:1:1: cannot read: {e}", path.display())],
+        })?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        ControlConfig::from_toml_str(&path.display().to_string(), &text, base)
+    }
+}
+
+/// A show name as the API and `shows.autoload` accept it: a file stem.
+pub fn is_show_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Reads the bearer token: the file's first line, trimmed. The value is
+/// never logged or echoed; only its length is checked (8 to 256 bytes).
+pub fn read_token(path: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("token file {}: cannot read: {e}", path.display()))?;
+    let token = text.lines().next().unwrap_or("").trim().to_owned();
+    if token.len() < 8 || token.len() > 256 {
+        return Err(format!(
+            "token file {}: the first line must be 8 to 256 characters",
+            path.display()
+        ));
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "token file {}: the token must be printable ASCII without spaces",
+            path.display()
+        ));
+    }
+    Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_resolves_paths() {
+        let text = "format = \"notele-control\"\nschema_version = 1\n[api]\nbind = \"0.0.0.0:9000\"\ntoken_file = \"control.token\"\n[video_core]\nsocket = \"/run/v.sock\"\n[render]\nsocket = \"sock/r.sock\"\n[shows]\ndir = \"shows\"\nautoload = \"court-a\"\n[status]\nshm_prefix = \"ntl\"\n";
+        let c = ControlConfig::from_toml_str("c.toml", text, Path::new("/etc/notele")).unwrap();
+        assert_eq!(c.bind.port(), 9000);
+        assert_eq!(
+            c.token_file,
+            Some(PathBuf::from("/etc/notele/control.token"))
+        );
+        assert_eq!(c.video_core_socket, Some(PathBuf::from("/run/v.sock")));
+        assert_eq!(
+            c.render_socket,
+            Some(PathBuf::from("/etc/notele/sock/r.sock"))
+        );
+        assert_eq!(c.shows_dir, Some(PathBuf::from("/etc/notele/shows")));
+        assert_eq!(c.autoload.as_deref(), Some("court-a"));
+        assert_eq!(c.shm_prefix.as_deref(), Some("ntl"));
+        // Defaults.
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n",
+            Path::new("/x"),
+        )
+        .unwrap();
+        assert_eq!(c.bind.to_string(), DEFAULT_BIND);
+        assert!(c.video_core_socket.is_none());
+    }
+
+    #[test]
+    fn refusals_are_located() {
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"x\"\nschema_version = 1\n[api]\nbind = \"nope\"\nbogus = 1\n[shows]\nautoload = \"../etc\"\n",
+            Path::new("/x"),
+        )
+        .unwrap_err();
+        let s = e.to_string();
+        assert!(s.contains("c.toml:1:10: format"), "{s}");
+        assert!(
+            s.contains("c.toml:4:8: api.bind: not an address:port"),
+            "{s}"
+        );
+        assert!(s.contains("c.toml:5:1: unknown key `api.bogus`"), "{s}");
+        assert!(s.contains("shows.autoload needs shows.dir"), "{s}");
+        assert!(s.contains("shows.autoload `../etc`"), "{s}");
+        // Non-loopback without a token is refused unless allowed.
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[api]\nbind = \"0.0.0.0:8750\"\n",
+            Path::new("/x"),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not loopback"));
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[api]\nbind = \"0.0.0.0:8750\"\nallow_insecure_bind = true\n",
+            Path::new("/x"),
+        )
+        .unwrap();
+        assert!(c.allow_insecure_bind);
+    }
+
+    #[test]
+    fn show_names_and_tokens() {
+        assert!(is_show_name("court-a.v2"));
+        assert!(!is_show_name(".hidden"));
+        assert!(!is_show_name("a/b"));
+        assert!(!is_show_name(""));
+        let dir = std::env::temp_dir().join(format!("notele-api-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t");
+        std::fs::write(&p, "abcdefghij\nsecond line\n").unwrap();
+        assert_eq!(read_token(&p).unwrap(), "abcdefghij");
+        std::fs::write(&p, "short\n").unwrap();
+        assert!(read_token(&p).unwrap_err().contains("8 to 256"));
+        std::fs::write(&p, "has a space in it\n").unwrap();
+        assert!(read_token(&p).is_err());
+        assert!(read_token(&dir.join("missing")).is_err());
+    }
+}
