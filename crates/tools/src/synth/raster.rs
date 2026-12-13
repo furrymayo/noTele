@@ -708,7 +708,9 @@ fn shade_pixel(
                 Some(c) => {
                     if on_floor {
                         match court {
-                            Some(ct) => court::hardwood_colour(spec.seed, &ct.hardwood, c, footprint_m),
+                            Some(ct) => {
+                                court::hardwood_colour(spec.seed, &ct.hardwood, c, footprint_m)
+                            }
                             None => turf_colour(spec, c, footprint_m),
                         }
                     } else if let Some(crowd) = spec.crowd
@@ -992,7 +994,11 @@ fn gloss_reflection(
             }
         }
         player_frac = f64::from(hits) * inv;
-        player_rgb = [player_rgb[0] * inv, player_rgb[1] * inv, player_rgb[2] * inv];
+        player_rgb = [
+            player_rgb[0] * inv,
+            player_rgb[1] * inv,
+            player_rgb[2] * inv,
+        ];
     }
     // Mirrored radiance: players where they are, else the arena, plus the
     // lights (additive, they are far brighter than the floor).

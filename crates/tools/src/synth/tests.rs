@@ -316,7 +316,11 @@ fn every_court_preset_reprojects_within_limit() {
                 m.excluded
             );
             arcs += m.arc_error_px.count;
-            assert!(m.error_px.count >= 100, "{name}: only {} samples", m.error_px.count);
+            assert!(
+                m.error_px.count >= 100,
+                "{name}: only {} samples",
+                m.error_px.count
+            );
             assert!(
                 m.error_px.max <= measure::MAX_ERROR_PX,
                 "{name}: max {} px exceeds {}",
@@ -350,7 +354,10 @@ fn court_gloss_is_deterministic_and_never_in_the_matte() {
     let (spec, field) = scene_for(&sport, 3, &glossy);
     let (spec0, field0) = scene_for(&sport, 3, &matte_only);
     assert_eq!(spec.path, spec0.path, "gloss must not move the camera");
-    assert_eq!(spec.occluders, spec0.occluders, "gloss must not move the players");
+    assert_eq!(
+        spec.occluders, spec0.occluders,
+        "gloss must not move the players"
+    );
     let scene = Scene::new(&spec, &field);
     let scene0 = Scene::new(&spec0, &field0);
     let w = Window {
@@ -373,7 +380,10 @@ fn court_gloss_is_deterministic_and_never_in_the_matte() {
     assert!(lit > 1000, "reflections expected in the window: {lit} px");
     assert_eq!(a.reflection_px as usize, lit);
     for (m, r) in a.matte.iter().zip(&a.reflection) {
-        assert!(*m < 1.0 || *r == 0.0, "a full occluder pixel keeps a reflection");
+        assert!(
+            *m < 1.0 || *r == 0.0,
+            "a full occluder pixel keeps a reflection"
+        );
     }
     // Without gloss the reflection mask is all zero but still written.
     assert_eq!(z.reflection.len(), z.matte.len());
@@ -788,13 +798,29 @@ fn cli_parsing_and_preset_resolution() {
     assert_eq!(a.options.floor, FloorKind::Hardwood);
     assert_eq!(a.options.surface, SurfaceChoice::Flat);
     assert_eq!(a.options.gloss_level(), super::court::DEFAULT_GLOSS);
-    let a = super::parse(&s(&["--out", "x", "--preset", "bb-ncaa", "--floor", "turf"])).unwrap();
+    let a = super::parse(&s(&[
+        "--out", "x", "--preset", "bb-ncaa", "--floor", "turf",
+    ]))
+    .unwrap();
     assert_eq!(a.options.floor, FloorKind::Turf);
     assert_eq!(a.options.gloss_level(), 0.0);
-    let a = super::parse(&s(&["--out", "x", "--floor", "hardwood", "--gloss", "0.6", "--param", "k=v"])).unwrap();
+    let a = super::parse(&s(&[
+        "--out", "x", "--floor", "hardwood", "--gloss", "0.6", "--param", "k=v",
+    ]))
+    .unwrap();
     assert_eq!(a.options.gloss_level(), 0.6);
     assert_eq!(a.params, vec![("k".to_owned(), "v".to_owned())]);
-    assert!(super::parse(&s(&["--out", "x", "--preset", "bb-ncaa", "--surface", "crown:0.2"])).is_err());
+    assert!(
+        super::parse(&s(&[
+            "--out",
+            "x",
+            "--preset",
+            "bb-ncaa",
+            "--surface",
+            "crown:0.2"
+        ]))
+        .is_err()
+    );
     assert!(super::parse(&s(&["--out", "x", "--gloss", "0.5"])).is_err());
     assert!(super::parse(&s(&["--out", "x", "--floor", "hardwood", "--gloss", "1.5"])).is_err());
     // Field dims come from the transverse lines.

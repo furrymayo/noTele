@@ -14,7 +14,7 @@ use crate::synth::colour::{self, Planar};
 use crate::synth::raster::{Scene, Shading, Window, render_frame};
 use crate::synth::shot::{Motion, Options, SurfaceChoice, frame_time_s};
 use crate::synth::{prepare, truth};
-use notele_core::field::MarkingClass;
+use notele_core::field::{MarkingClass, MarkingGeometry, SurfaceModel};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -30,6 +30,41 @@ fn ncaa() -> (notele_core::sport::SportDefinition, FieldIndex) {
     let (sport, _) = load_sport("ncaa").unwrap();
     let idx = field_index(&sport);
     (sport, idx)
+}
+
+/// Card M2-11: the court names load the built-in basketball file with a
+/// preset and are recorded as given; the bare file name without a preset
+/// is refused by the loader (it has presets), as is an unknown court.
+#[test]
+fn court_names_load_the_basketball_presets() {
+    for (name, length_m) in [
+        ("bb-ncaa", 94.0 * 0.3048),
+        ("bb-nba", 94.0 * 0.3048),
+        ("bb-nfhs", 84.0 * 0.3048),
+    ] {
+        let (sport, recorded) = load_sport(name).unwrap();
+        assert_eq!(recorded, name);
+        let field = sport.field_model(SurfaceModel::Flat, 0);
+        let ends: Vec<f64> = field
+            .markings
+            .iter()
+            .filter(|m| m.id.starts_with("end_line#"))
+            .filter_map(|m| match &m.geometry {
+                MarkingGeometry::Stripe { a, .. } => Some(a.x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends.len(), 2, "{name}");
+        // The 2 in lines lie outside the court: centre lines 1 in beyond
+        // each end of the inside dimension.
+        let span = (ends[0] - ends[1]).abs() - 0.0508;
+        assert!((span - length_m).abs() < 1e-9, "{name}: {span}");
+        let idx = field_index(&sport);
+        assert!(idx.markings.len() > 10, "{name}");
+    }
+    assert!(load_sport("basketball").is_err());
+    assert!(load_sport("bb-").is_err());
+    assert!(load_sport("bb-nowhere").is_err());
 }
 
 /// Two line markings that cross (the first line, and the first one not

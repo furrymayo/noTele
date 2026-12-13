@@ -34,12 +34,12 @@ pub mod truth;
 #[cfg(test)]
 mod tests;
 
+use court::FloorKind;
 use notele_core::field::FieldModel;
 use notele_core::sport::{LoadOptions, SportDefinition};
 use raster::{FrameOut, Scene, Shading, Window};
 use serde_json::{Value, json};
 use shot::{Motion, Options, ShotSpec, SurfaceChoice, frame_time_s};
-use court::FloorKind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -98,9 +98,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     v.parse::<f64>()
                         .ok()
                         .filter(|g| g.is_finite() && (0.0..=1.0).contains(g))
-                        .ok_or_else(|| {
-                            format!("synth: --gloss: '{v}' must be a number in 0..1")
-                        })?,
+                        .ok_or_else(|| format!("synth: --gloss: '{v}' must be a number in 0..1"))?,
                 );
             }
             "--seed" => {
@@ -161,7 +159,9 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     if options.floor == FloorKind::Hardwood {
         match options.surface {
             SurfaceChoice::Crown(Some(_)) => {
-                return Err("synth: --floor hardwood is flat; --surface crown:<h> is not allowed".into());
+                return Err(
+                    "synth: --floor hardwood is flat; --surface crown:<h> is not allowed".into(),
+                );
             }
             SurfaceChoice::Crown(None) => options.surface = SurfaceChoice::Flat,
             SurfaceChoice::Flat => {}
@@ -493,8 +493,7 @@ pub fn run_spec(
     );
     let with_reflection = spec.court.is_some();
     if with_reflection {
-        std::fs::create_dir_all(a.out.join("reflection"))
-            .map_err(|e| io(e, "reflection"))?;
+        std::fs::create_dir_all(a.out.join("reflection")).map_err(|e| io(e, "reflection"))?;
         clip["reflection"] = json!({
             "file": "reflection/NNNNNN.pgm",
             "format": "binary PGM P5, maxval 65535, big-endian u16",

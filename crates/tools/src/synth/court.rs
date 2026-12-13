@@ -379,15 +379,30 @@ pub fn hardwood_colour(seed: u64, h: &HardwoodSpec, c: Xy, footprint_m: f64) -> 
     let sw = h.strip_width_m.max(1e-3);
     let strip = (c.y / sw).floor();
     let strip_i = strip as i64;
-    let phase = hash::unit(hash::hash(seed, Stream::HardwoodStrip as u64, &[strip_i, 0]));
+    let phase = hash::unit(hash::hash(
+        seed,
+        Stream::HardwoodStrip as u64,
+        &[strip_i, 0],
+    ));
     let strip_tone = h.strip_tone_amp
-        * (2.0 * hash::unit(hash::hash(seed, Stream::HardwoodStrip as u64, &[strip_i, 1])) - 1.0);
+        * (2.0
+            * hash::unit(hash::hash(
+                seed,
+                Stream::HardwoodStrip as u64,
+                &[strip_i, 1],
+            ))
+            - 1.0);
     let bp = h.board_pitch_m.max(1e-3);
     let along = c.x / bp + phase;
     let board = along.floor();
     let board_i = board as i64;
     let board_tone = h.board_tone_amp
-        * (2.0 * hash::unit(hash::hash(seed, Stream::HardwoodBoard as u64, &[strip_i, board_i]))
+        * (2.0
+            * hash::unit(hash::hash(
+                seed,
+                Stream::HardwoodBoard as u64,
+                &[strip_i, board_i],
+            ))
             - 1.0);
     // Grain, per octave, stretched along the strip; the across coordinate
     // is taken within the strip so the pattern breaks at every strip.
@@ -496,7 +511,10 @@ pub struct CourtFrame {
 pub fn court_frame(field: &FieldModel) -> Option<CourtFrame> {
     let segs = line_segments(field);
     let trans = transverse_lines(field);
-    let longitudinal: Vec<&Seg> = segs.iter().filter(|s| (s.a.y - s.b.y).abs() < 1e-9).collect();
+    let longitudinal: Vec<&Seg> = segs
+        .iter()
+        .filter(|s| (s.a.y - s.b.y).abs() < 1e-9)
+        .collect();
     let reaches = |s: &Seg, x: f64, w: f64| {
         let (xa, xb) = (s.a.x.min(s.b.x), s.a.x.max(s.b.x));
         xa <= x + 0.5 * (w + s.width_m) + 0.02 && xb >= x - 0.5 * (w + s.width_m) - 0.02
@@ -608,19 +626,23 @@ pub fn court_regions(field: &FieldModel) -> CourtRegions {
             {
                 continue;
             }
-            let at = |ang: f64| Xy::new(centre.x + radius_m * ang.cos(), centre.y + radius_m * ang.sin());
+            let at = |ang: f64| {
+                Xy::new(
+                    centre.x + radius_m * ang.cos(),
+                    centre.y + radius_m * ang.sin(),
+                )
+            };
             let e0 = at(*start_rad);
             let e1 = at(*start_rad + *sweep_rad);
             let far_end = |e: Xy| -> Option<Xy> {
                 segs.iter().find_map(|s| {
-                    let (near, far) = if dist(s.a, e) <= MEET_TOL_M {
-                        (s.a, s.b)
+                    let far = if dist(s.a, e) <= MEET_TOL_M {
+                        s.b
                     } else if dist(s.b, e) <= MEET_TOL_M {
-                        (s.b, s.a)
+                        s.a
                     } else {
                         return None;
                     };
-                    let _ = near;
                     near_end(far, s.width_m).then_some(Xy::new(end.x, far.y))
                 })
             };
@@ -655,8 +677,7 @@ pub fn line_rgb(paint: &CourtPaint, m: &Marking, frame: Option<CourtFrame>) -> [
             let boundary = frame.is_some_and(|f| {
                 let tol = 1e-6;
                 let transverse = (a.x - b.x).abs() < 1e-9 && (a.x.abs() - f.end_x_m).abs() < tol;
-                let longitudinal =
-                    (a.y - b.y).abs() < 1e-9 && (a.y.abs() - f.side_y_m).abs() < tol;
+                let longitudinal = (a.y - b.y).abs() < 1e-9 && (a.y.abs() - f.side_y_m).abs() < tol;
                 transverse || longitudinal
             });
             if boundary {
@@ -712,27 +733,46 @@ mod tests {
             // 94 ft (84 ft NFHS) by 50 ft to the inside of the 2 in lines:
             // centre lines 1 in outside the half dimensions.
             let half_len_ft = if preset == "nfhs" { 42.0 } else { 47.0 };
-            assert!((frame.end_x_m - (half_len_ft * 0.3048 + 0.0254)).abs() < 1e-9, "{preset}: {frame:?}");
-            assert!((frame.side_y_m - (25.0 * 0.3048 + 0.0254)).abs() < 1e-9, "{preset}: {frame:?}");
+            assert!(
+                (frame.end_x_m - (half_len_ft * 0.3048 + 0.0254)).abs() < 1e-9,
+                "{preset}: {frame:?}"
+            );
+            assert!(
+                (frame.side_y_m - (25.0 * 0.3048 + 0.0254)).abs() < 1e-9,
+                "{preset}: {frame:?}"
+            );
             let r = court_regions(&field);
             assert_eq!(r.lanes.len(), 2, "{preset}: lanes");
             assert_eq!(r.three_point.len(), 2, "{preset}: three-point areas");
             let (c, radius) = r.centre_disc.expect("centre disc");
             assert_eq!(c, Xy::new(0.0, 0.0));
             // The centre circle is 6 ft to the outside edge, 2 in wide.
-            assert!((radius - (1.8288 - 0.0254)).abs() < 1e-9, "{preset}: {radius}");
+            assert!(
+                (radius - (1.8288 - 0.0254)).abs() < 1e-9,
+                "{preset}: {radius}"
+            );
             for lane in &r.lanes {
                 assert!(signed_area(lane) > 0.0);
                 // 12 ft (16 ft NBA) to the outside of the lane lines, so
                 // 2 in less between their centre lines.
                 let w = lane.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max)
                     - lane.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-                let want = if preset == "nba" { 16.0 * 0.3048 - 0.0508 } else { 12.0 * 0.3048 - 0.0508 };
+                let want = if preset == "nba" {
+                    16.0 * 0.3048 - 0.0508
+                } else {
+                    12.0 * 0.3048 - 0.0508
+                };
                 assert!((w - want).abs() < 1e-9, "{preset}: lane width {w}");
                 // 19 ft from the end line's centre to the free-throw line's.
-                let len = lane.iter().map(|p| p.x.abs()).fold(f64::NEG_INFINITY, f64::max)
+                let len = lane
+                    .iter()
+                    .map(|p| p.x.abs())
+                    .fold(f64::NEG_INFINITY, f64::max)
                     - lane.iter().map(|p| p.x.abs()).fold(f64::INFINITY, f64::min);
-                assert!((len - 19.0 * 0.3048).abs() < 1e-9, "{preset}: lane length {len}");
+                assert!(
+                    (len - 19.0 * 0.3048).abs() < 1e-9,
+                    "{preset}: lane length {len}"
+                );
                 // Inside the lane, between the end line and the free-throw line.
                 let mid = Xy::new(lane.iter().map(|p| p.x).sum::<f64>() / 4.0, 0.0);
                 assert!(point_in_polygon(lane, mid));
@@ -744,7 +784,10 @@ mod tests {
                 // edge) is inside; the court centre is not.
                 let side = tp[0].x.signum();
                 let basket = Xy::new(side * (frame.end_x_m - 0.0254 - 63.0 * 0.0254), 0.0);
-                assert!(point_in_polygon(tp, basket), "{preset}: basket in the three-point area");
+                assert!(
+                    point_in_polygon(tp, basket),
+                    "{preset}: basket in the three-point area"
+                );
                 assert!(!point_in_polygon(tp, Xy::new(0.0, 0.0)));
                 // Its area lies between the lane's and the half court's.
                 let lane_area = signed_area(&r.lanes[0]);
@@ -786,11 +829,22 @@ mod tests {
                 [0.3; 3]
             };
             assert_eq!(c, want, "{}", m.id);
-            seen[if arc { 2 } else if boundary { 1 } else { 0 }] = true;
+            seen[if arc {
+                2
+            } else if boundary {
+                1
+            } else {
+                0
+            }] = true;
         }
         assert_eq!(seen, [true; 3]);
         // The restraining line lies outside the frame: a plain line.
-        assert!(field.markings.iter().any(|m| m.id.starts_with("restraining_line")));
+        assert!(
+            field
+                .markings
+                .iter()
+                .any(|m| m.id.starts_with("restraining_line"))
+        );
     }
 
     #[test]
@@ -834,8 +888,14 @@ mod tests {
         let s = CourtSpec::generate(&mut SplitMix64::new(3), dims, 0.3);
         let h = &s.hardwood;
         let c = Xy::new(1.234, 0.567);
-        assert_eq!(hardwood_colour(3, h, c, 0.01), hardwood_colour(3, h, c, 0.01));
-        assert_ne!(hardwood_colour(3, h, c, 0.01), hardwood_colour(4, h, c, 0.01));
+        assert_eq!(
+            hardwood_colour(3, h, c, 0.01),
+            hardwood_colour(3, h, c, 0.01)
+        );
+        assert_ne!(
+            hardwood_colour(3, h, c, 0.01),
+            hardwood_colour(4, h, c, 0.01)
+        );
         // Mid-strip points of neighbouring strips differ in tone.
         let y0 = 0.5 * h.strip_width_m;
         let y1 = 1.5 * h.strip_width_m;

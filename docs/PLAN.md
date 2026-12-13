@@ -184,7 +184,7 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - Crates / SPEC: data/sports, core (tests only) / §9.2, §9.3; docs/RESEARCH.md §7.
 - After: M2-09 (and the court research, card "basketball court dimensions", done 2026-12-01). Lane: eng. Caleb: —
 
-**M2-11 Court generator: hardwood, paint, gloss and players** (new)
+**M2-11 Court generator: hardwood, paint, gloss and players** (new, D-038)
 - Outcome: `notele-tools synth` renders a court from a preset: hardwood strips with grain and per-strip tone, painted regions in several colours (lane, centre circle, three-point area, generated logo shapes with no text or marks), lines in light, dark and coloured paint, the restraining line; indoor lighting (several overhead sources, no hard shadows, gentle falloff); **gloss**: mirrored, darkened and blurred reflections of the players and of the lights on the floor, which the ground-truth matte counts as floor (they are under the finish, SPEC §10.4), with a separate reflection mask; players as occluders with jerseys drawn from floor-paint colours on some seeds; the same parametric camera and lens as football, from high side and low end positions.
 - Accept: ground-truth camera reprojects rendered marking centres (arcs included) within 0.05 px on noise-free frames; deterministic for a seed (bit-identical rerun); output passes T-FILEIO; the reflection mask is never part of the occluder matte; a contact sheet of every preset.
 - Prove: `cargo test -p notele-tools synth::court`; `cargo run -p notele-tools --release -- synth --preset bb-ncaa --seed 1 --frames 120 --gloss 0.3 --occluders 6 --out "$NOTELE_DATA/synth/bb-smoke" --contact-sheet <file.ppm>`.
