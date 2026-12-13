@@ -1,5 +1,5 @@
 //! The video core's live NDI input (card M4-07; docs/SPEC.md §5.1, §6.1,
-//! §6.4, §12.3, §15 V2 and V3; D-017, D-019, D-038).
+//! §6.4, §12.3, §15 V2 and V3; D-017, D-019, D-039).
 //!
 //! [`LiveInput`] is the `VideoInput` behind `input.kind = "ndi"`;
 //! [`SourceHandle`] is its control side (selection, discovery, status), held

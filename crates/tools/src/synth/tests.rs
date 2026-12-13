@@ -3,6 +3,7 @@
 //! determinism across reruns and thread counts, the reprojection check on a
 //! rendered region, and a small end-to-end run through the T-FILEIO checks.
 
+use super::court::FloorKind;
 use super::coverage::{FieldDims, Quad, Xy, field_dims};
 use super::measure;
 use super::raster::{FALLBACK_GRID, MAX_FOOTPRINT_EDGE_M, Scene, Shading, Window, render_frame};
@@ -11,13 +12,12 @@ use super::{Args, colour, prepare, run};
 use notele_core::camera::{CameraModel, Projection, RadialDistortion};
 use notele_core::field::{FieldModel, Surface, SurfaceModel};
 use notele_core::geometry::ImagePoint;
-use notele_core::sport::SportDefinition;
+use notele_core::sport::{LoadOptions, SportDefinition};
 use std::path::PathBuf;
 
 fn preset(name: &str) -> SportDefinition {
-    let root = crate::workspace::root().unwrap();
-    let path = root.join("data/sports").join(format!("{name}.toml"));
-    super::load_sport(&path).unwrap()
+    let (_, r) = super::resolve_preset(name).unwrap();
+    super::load_sport(&r).unwrap()
 }
 
 fn scene_for(sport: &SportDefinition, seed: u64, opts: &Options) -> (ShotSpec, FieldModel) {
@@ -76,6 +76,7 @@ fn coverage_matches_brute_force_on_edge_pixels() {
             blur: false,
             shadows: false,
             noise_sigma_y: 0.0,
+            ..Options::default()
         };
         let (mut spec, field) = scene_for(&sport, seed, &opts);
         if let Some(k1) = k1 {
@@ -138,6 +139,7 @@ fn full_and_clean_passes_share_coverage() {
         blur: false,
         shadows: false,
         noise_sigma_y: 0.0,
+        ..Options::default()
     };
     let (mut spec, field) = scene_for(&sport, 5, &opts);
     spec.turf.variation_amp = 0.0;
@@ -253,6 +255,7 @@ fn reprojection_within_limit_on_a_rendered_region() {
             blur: false,
             shadows: false,
             noise_sigma_y: 0.0,
+            ..Options::default()
         };
         let (spec, field) = scene_for(&sport, seed, &opts);
         let scene = Scene::new(&spec, &field);
@@ -277,6 +280,144 @@ fn reprojection_within_limit_on_a_rendered_region() {
     }
     assert!(all.passes(), "max {} px", all.error_px.max);
     assert!(all.error_px.max <= measure::MAX_ERROR_PX);
+}
+
+/// Card M2-11: every court preset reprojects within the limit on the
+/// clean pass (arcs included: the measured set has arc samples), and the
+/// court's scene has court paints.
+#[test]
+fn every_court_preset_reprojects_within_limit() {
+    let w = Window {
+        x0: 0,
+        y0: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let mut arcs = 0;
+    for name in ["bb-ncaa", "bb-nfhs", "bb-nba"] {
+        let sport = preset(name);
+        let opts = Options {
+            floor: FloorKind::Hardwood,
+            ..Options::default()
+        };
+        for seed in [7u64, 8] {
+            let (spec, field) = prepare(&sport, seed, 6, &opts);
+            assert!(spec.court.is_some(), "{name}: hardwood shot has a court");
+            assert_eq!(spec.surface, SurfaceModel::Flat, "{name}: a court is flat");
+            let scene = Scene::new(&spec, &field);
+            let (_, m, _) = super::measure_clean(&scene, 0, w, 0).unwrap();
+            println!(
+                "{name} seed {seed}: n={} max={:.5} rms={:.5} arcs n={} max={:.5} excluded {:?}",
+                m.error_px.count,
+                m.error_px.max,
+                m.error_px.rms(),
+                m.arc_error_px.count,
+                m.arc_error_px.max,
+                m.excluded
+            );
+            arcs += m.arc_error_px.count;
+            assert!(
+                m.error_px.count >= 100,
+                "{name}: only {} samples",
+                m.error_px.count
+            );
+            assert!(
+                m.error_px.max <= measure::MAX_ERROR_PX,
+                "{name}: max {} px exceeds {}",
+                m.error_px.max,
+                measure::MAX_ERROR_PX
+            );
+        }
+    }
+    assert!(arcs > 0, "no arc was measured on any court");
+}
+
+/// Card M2-11: a court render with gloss is bit-identical across reruns
+/// and thread counts; the matte does not depend on the gloss (reflections
+/// are floor, SPEC §10.4) and the reflection mask lies in `[0, 1]`, is
+/// non-zero under the players, and is zero where a player covers the floor
+/// fully.
+#[test]
+fn court_gloss_is_deterministic_and_never_in_the_matte() {
+    let sport = preset("bb-ncaa");
+    let glossy = Options {
+        floor: FloorKind::Hardwood,
+        gloss: Some(0.6),
+        motion: Motion::Static,
+        occluders: 6,
+        ..Options::default()
+    };
+    let matte_only = Options {
+        gloss: Some(0.0),
+        ..glossy
+    };
+    let (spec, field) = scene_for(&sport, 3, &glossy);
+    let (spec0, field0) = scene_for(&sport, 3, &matte_only);
+    assert_eq!(spec.path, spec0.path, "gloss must not move the camera");
+    assert_eq!(
+        spec.occluders, spec0.occluders,
+        "gloss must not move the players"
+    );
+    let scene = Scene::new(&spec, &field);
+    let scene0 = Scene::new(&spec0, &field0);
+    let w = Window {
+        x0: 0,
+        y0: 270,
+        width: 1920,
+        height: 540,
+    };
+    let a = render_frame(&scene, 0, Shading::Full, w, 1).unwrap();
+    let b = render_frame(&scene, 0, Shading::Full, w, 4).unwrap();
+    let c = render_frame(&scene, 0, Shading::Full, w, 1).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    let z = render_frame(&scene0, 0, Shading::Full, w, 4).unwrap();
+    assert_eq!(a.matte, z.matte, "the matte depends on the gloss");
+    assert_ne!(a.rgb, z.rgb, "gloss changes the picture");
+    assert_eq!(a.reflection.len(), a.matte.len());
+    assert!(a.reflection.iter().all(|r| (0.0..=1.0).contains(r)));
+    let lit = a.reflection.iter().filter(|r| **r > 0.0).count();
+    assert!(lit > 1000, "reflections expected in the window: {lit} px");
+    assert_eq!(a.reflection_px as usize, lit);
+    for (m, r) in a.matte.iter().zip(&a.reflection) {
+        assert!(
+            *m < 1.0 || *r == 0.0,
+            "a full occluder pixel keeps a reflection"
+        );
+    }
+    // Without gloss the reflection mask is all zero but still written.
+    assert_eq!(z.reflection.len(), z.matte.len());
+    assert!(z.reflection.iter().all(|r| *r == 0.0));
+    assert_eq!(z.reflection_px, 0);
+    // The clean pass has no reflections at all.
+    let clean = render_frame(&scene, 0, Shading::Clean, w, 2).unwrap();
+    assert!(clean.reflection.is_empty());
+    assert!(clean.matte.iter().all(|m| *m == 0.0));
+}
+
+/// Card M2-11: the turf path is untouched: a turf shot has no court and
+/// no reflection mask.
+#[test]
+fn turf_shots_have_no_court() {
+    let sport = preset("ncaa");
+    let opts = Options {
+        motion: Motion::Mixed,
+        occluders: 6,
+        ..Options::default()
+    };
+    let (spec, field) = scene_for(&sport, 9, &opts);
+    assert!(spec.court.is_none());
+    assert_eq!(opts.gloss_level(), 0.0);
+    let scene = Scene::new(&spec, &field);
+    let w = Window {
+        x0: 640,
+        y0: 400,
+        width: 64,
+        height: 32,
+    };
+    let a = render_frame(&scene, 7, Shading::Full, w, 2).unwrap();
+    assert!(a.reflection.is_empty());
+    assert_eq!(a.reflection_px, 0);
 }
 
 /// Review round 1, item 2: every shipped preset passes acceptance 1 on a
@@ -335,6 +476,7 @@ fn toy_arcs_reproject_within_limit_and_half_ring_ends_are_excluded() {
         blur: false,
         shadows: false,
         noise_sigma_y: 0.0,
+        ..Options::default()
     };
     let (mut spec, field) = prepare(&sport, 3, 6, &opts);
     let ring_ids: Vec<&str> = field
@@ -437,6 +579,7 @@ fn reprojection_detects_a_shifted_camera() {
         blur: false,
         shadows: false,
         noise_sigma_y: 0.0,
+        ..Options::default()
     };
     let (spec, field) = scene_for(&sport, 23, &opts);
     let scene = Scene::new(&spec, &field);
@@ -496,6 +639,7 @@ fn end_to_end_small_clip_passes_fileio_and_is_deterministic() {
     let mk = |sub: &str, threads: usize| Args {
         out: dir.join(sub),
         preset: "ncaa".into(),
+        params: Vec::new(),
         seed: 4,
         frames: 2,
         options: Options {
@@ -505,6 +649,7 @@ fn end_to_end_small_clip_passes_fileio_and_is_deterministic() {
             noise_sigma_y: 3.0,
             blur: false,
             shadows: true,
+            ..Options::default()
         },
         threads,
         contact_sheet: Some(dir.join(format!("{sub}.ppm"))),
@@ -623,13 +768,61 @@ fn cli_parsing_and_preset_resolution() {
     ] {
         assert!(super::parse(&s(bad)).is_err(), "{bad:?}");
     }
-    let (name, path) = super::resolve_preset("toy").unwrap();
+    let (name, r) = super::resolve_preset("toy").unwrap();
     assert_eq!(name, "toy");
-    assert!(path.ends_with("data/sports/toy.toml"));
-    let (name, _) = super::resolve_preset(&path.to_string_lossy()).unwrap();
+    assert!(r.path.ends_with("data/sports/toy.toml"));
+    assert_eq!(r.options, LoadOptions::default());
+    let (name, _) = super::resolve_preset(&r.path.to_string_lossy()).unwrap();
     assert_eq!(name, "toy");
     assert!(super::resolve_preset("no-such-preset").is_err());
     assert!(super::resolve_preset("../etc").is_err());
+    // Court names: the basketball file with a preset (SPEC §9.2, M2-11),
+    // and `--param` overrides on top.
+    let (name, r) = super::resolve_preset("bb-ncaa").unwrap();
+    assert_eq!(name, "bb-ncaa");
+    assert!(r.path.ends_with("data/sports/basketball.toml"));
+    assert_eq!(r.options, LoadOptions::preset("ncaa"));
+    let params = vec![("three_point_radius_outside".to_owned(), "22 ft".to_owned())];
+    let (_, r) = super::resolve_preset_with("bb-nfhs", &params).unwrap();
+    assert_eq!(r.options.preset.as_deref(), Some("nfhs"));
+    assert_eq!(r.options.overrides, params);
+    assert!(super::resolve_preset("bb-").is_err());
+    assert!(super::resolve_preset("bb-nowhere").is_ok_and(|(_, r)| super::load_sport(&r).is_err()));
+    assert!(super::parse_param("a=1").is_ok());
+    assert!(super::parse_param("a=").is_err());
+    assert!(super::parse_param("=1").is_err());
+    assert!(super::parse_param("a").is_err());
+    // A court preset defaults to a hardwood floor and a flat surface;
+    // a crown height is refused and gloss needs hardwood.
+    let a = super::parse(&s(&["--out", "x", "--preset", "bb-ncaa"])).unwrap();
+    assert_eq!(a.options.floor, FloorKind::Hardwood);
+    assert_eq!(a.options.surface, SurfaceChoice::Flat);
+    assert_eq!(a.options.gloss_level(), super::court::DEFAULT_GLOSS);
+    let a = super::parse(&s(&[
+        "--out", "x", "--preset", "bb-ncaa", "--floor", "turf",
+    ]))
+    .unwrap();
+    assert_eq!(a.options.floor, FloorKind::Turf);
+    assert_eq!(a.options.gloss_level(), 0.0);
+    let a = super::parse(&s(&[
+        "--out", "x", "--floor", "hardwood", "--gloss", "0.6", "--param", "k=v",
+    ]))
+    .unwrap();
+    assert_eq!(a.options.gloss_level(), 0.6);
+    assert_eq!(a.params, vec![("k".to_owned(), "v".to_owned())]);
+    assert!(
+        super::parse(&s(&[
+            "--out",
+            "x",
+            "--preset",
+            "bb-ncaa",
+            "--surface",
+            "crown:0.2"
+        ]))
+        .is_err()
+    );
+    assert!(super::parse(&s(&["--out", "x", "--gloss", "0.5"])).is_err());
+    assert!(super::parse(&s(&["--out", "x", "--floor", "hardwood", "--gloss", "1.5"])).is_err());
     // Field dims come from the transverse lines.
     let d: FieldDims = field_dims(&preset("ncaa").field_model(SurfaceModel::Flat, 0));
     assert!((d.half_width_m - 24.384).abs() < 1e-9, "{d:?}");

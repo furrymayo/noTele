@@ -19,6 +19,7 @@
 //! bit for bit, and the thread count changes nothing.
 
 pub mod colour;
+pub mod court;
 pub mod coverage;
 pub mod fileio;
 pub mod hash;
@@ -33,8 +34,9 @@ pub mod truth;
 #[cfg(test)]
 mod tests;
 
+use court::FloorKind;
 use notele_core::field::FieldModel;
-use notele_core::sport::SportDefinition;
+use notele_core::sport::{LoadOptions, SportDefinition};
 use raster::{FrameOut, Scene, Shading, Window};
 use serde_json::{Value, json};
 use shot::{Motion, Options, ShotSpec, SurfaceChoice, frame_time_s};
@@ -43,8 +45,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const USAGE: &str = "\
-synth --out <dir> [--preset ncaa|nfl|nfhs|toy|<file.toml>] [--seed <n>] [--frames <n>]
+synth --out <dir> [--preset ncaa|nfl|nfhs|toy|bb-ncaa|bb-nfhs|bb-nba|<file.toml>]
+      [--param <name>=<value>]... [--seed <n>] [--frames <n>]
       [--motion static|pan|zoom|whip|mixed] [--occluders <n>] [--surface flat|crown[:<height_m>]]
+      [--floor turf|hardwood] [--gloss <0..1>]
       [--noise <sigma_y_codes>] [--no-blur] [--no-shadows] [--threads <n>]
       [--contact-sheet <file.ppm>]";
 
@@ -53,6 +57,8 @@ synth --out <dir> [--preset ncaa|nfl|nfhs|toy|<file.toml>] [--seed <n>] [--frame
 pub struct Args {
     pub out: PathBuf,
     pub preset: String,
+    /// `--param name=value` overrides, in order (card M2-11).
+    pub params: Vec<(String, String)>,
     pub seed: u64,
     pub frames: u32,
     pub options: Options,
@@ -63,11 +69,13 @@ pub struct Args {
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let mut out = None;
     let mut preset = "ncaa".to_owned();
+    let mut params = Vec::new();
     let mut seed = 1u64;
     let mut frames = 120u32;
     let mut options = Options::default();
     let mut threads = 0usize;
     let mut contact_sheet = None;
+    let mut floor_given = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str| -> Result<&String, String> {
@@ -77,6 +85,22 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         match a.as_str() {
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--preset" => preset = value("--preset")?.clone(),
+            "--param" => params.push(parse_param(value("--param")?)?),
+            "--floor" => {
+                let v = value("--floor")?;
+                options.floor = FloorKind::parse(v)
+                    .ok_or_else(|| format!("synth: --floor: '{v}' is not turf|hardwood"))?;
+                floor_given = true;
+            }
+            "--gloss" => {
+                let v = value("--gloss")?;
+                options.gloss = Some(
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|g| g.is_finite() && (0.0..=1.0).contains(g))
+                        .ok_or_else(|| format!("synth: --gloss: '{v}' must be a number in 0..1"))?,
+                );
+            }
             "--seed" => {
                 let v = value("--seed")?;
                 seed = v
@@ -127,9 +151,29 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         }
     }
     let out = out.ok_or_else(|| format!("synth: --out <dir> is required\n{USAGE}"))?;
+    // A court preset is a hardwood floor unless `--floor` says otherwise;
+    // a hardwood floor is flat (SPEC §4.2), so a crown is refused.
+    if !floor_given && preset.starts_with(COURT_PREFIX) {
+        options.floor = FloorKind::Hardwood;
+    }
+    if options.floor == FloorKind::Hardwood {
+        match options.surface {
+            SurfaceChoice::Crown(Some(_)) => {
+                return Err(
+                    "synth: --floor hardwood is flat; --surface crown:<h> is not allowed".into(),
+                );
+            }
+            SurfaceChoice::Crown(None) => options.surface = SurfaceChoice::Flat,
+            SurfaceChoice::Flat => {}
+        }
+    }
+    if options.gloss.is_some() && options.floor == FloorKind::Turf {
+        return Err("synth: --gloss needs --floor hardwood (turf has no gloss model)".into());
+    }
     Ok(Args {
         out,
         preset,
+        params,
         seed,
         frames,
         options,
@@ -160,22 +204,62 @@ fn parse_surface(v: &str) -> Result<SurfaceChoice, String> {
     ))
 }
 
-/// Resolves `--preset`: a name under `data/sports/` of the workspace, or a
-/// path to a `.toml` file. Returns `(display name, path)`.
-///
-/// The court names `bb-ncaa`, `bb-nfhs` and `bb-nba` (docs/SPEC.md §9.2:
-/// `data/sports/basketball.toml` with `--preset ncaa`, `nfhs` or `nba`) are
-/// not resolved here yet; card M2-11 wires presets and `--param` into
-/// `synth` and `annotate`. Until then a name that is a file with presets
-/// fails to load with the loader's "load it with one of" error.
-pub fn resolve_preset(preset: &str) -> Result<(String, PathBuf), String> {
+/// A resolved sport reference: the file and the load options (preset and
+/// `--param` overrides) it is loaded with (card M2-11).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SportRef {
+    pub path: PathBuf,
+    pub options: LoadOptions,
+}
+
+impl SportRef {
+    /// A plain file with no preset and no overrides.
+    #[cfg(test)]
+    pub fn file(path: impl Into<PathBuf>) -> SportRef {
+        SportRef {
+            path: path.into(),
+            options: LoadOptions::default(),
+        }
+    }
+}
+
+/// The court names of docs/SPEC.md §9.2: `bb-<preset>` is
+/// `data/sports/basketball.toml` loaded with that preset.
+const COURT_FILE: &str = "basketball";
+const COURT_PREFIX: &str = "bb-";
+
+/// Resolves `--preset`: a name under `data/sports/` of the workspace, a
+/// court name `bb-ncaa|bb-nfhs|bb-nba` (the basketball file with that
+/// preset, docs/SPEC.md §9.2), or a path to a `.toml` file. Returns
+/// `(display name, sport reference)`; the display name is what `clip.json`
+/// records as the preset.
+pub fn resolve_preset(preset: &str) -> Result<(String, SportRef), String> {
+    resolve_preset_with(preset, &[])
+}
+
+/// [`resolve_preset`] with `--param name=value` overrides applied on top of
+/// the preset (`params` are `(name, value)` pairs, in order).
+pub fn resolve_preset_with(
+    preset: &str,
+    params: &[(String, String)],
+) -> Result<(String, SportRef), String> {
     let p = Path::new(preset);
+    let mut options = LoadOptions::default();
+    for (n, v) in params {
+        options = options.with_override(n, v);
+    }
     if preset.ends_with(".toml") || p.is_file() {
         let name = p
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| preset.to_owned());
-        return Ok((name, p.to_path_buf()));
+        return Ok((
+            name,
+            SportRef {
+                path: p.to_path_buf(),
+                options,
+            },
+        ));
     }
     if !preset
         .chars()
@@ -186,27 +270,47 @@ pub fn resolve_preset(preset: &str) -> Result<(String, PathBuf), String> {
         ));
     }
     let root = crate::workspace::root()?;
-    let path = root.join("data/sports").join(format!("{preset}.toml"));
+    let file = match preset.strip_prefix(COURT_PREFIX) {
+        Some(court) if !court.is_empty() => {
+            options.preset = Some(court.to_owned());
+            COURT_FILE
+        }
+        _ => preset,
+    };
+    let path = root.join("data/sports").join(format!("{file}.toml"));
     if !path.is_file() {
         return Err(format!(
             "synth: preset '{preset}' not found at {}",
             path.display()
         ));
     }
-    Ok((preset.to_owned(), path))
+    Ok((preset.to_owned(), SportRef { path, options }))
 }
 
-/// Loads the sport definition at `path`.
-pub fn load_sport(path: &Path) -> Result<SportDefinition, String> {
+/// Parses one `--param name=value`.
+pub fn parse_param(v: &str) -> Result<(String, String), String> {
+    match v.split_once('=') {
+        Some((n, val)) if !n.trim().is_empty() && !val.trim().is_empty() => {
+            Ok((n.trim().to_owned(), val.trim().to_owned()))
+        }
+        _ => Err(format!("synth: --param: '{v}' is not name=value")),
+    }
+}
+
+/// Loads the sport definition `r` refers to.
+pub fn load_sport(r: &SportRef) -> Result<SportDefinition, String> {
+    let path = &r.path;
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    SportDefinition::from_toml_str(&path.to_string_lossy(), &text).map_err(|errors| {
-        let lines: Vec<String> = errors.errors.iter().map(|e| e.to_string()).collect();
-        format!(
-            "{}: invalid sport file:\n{}",
-            path.display(),
-            lines.join("\n")
-        )
-    })
+    SportDefinition::from_toml_str_with(&path.to_string_lossy(), &text, &r.options).map_err(
+        |errors| {
+            let lines: Vec<String> = errors.errors.iter().map(|e| e.to_string()).collect();
+            format!(
+                "{}: invalid sport file:\n{}",
+                path.display(),
+                lines.join("\n")
+            )
+        },
+    )
 }
 
 /// Builds the shot and field model for a preset and options.
@@ -334,7 +438,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     }
     let a = parse(args)?;
     fileio::require_tools()?;
-    let (name, path) = resolve_preset(&a.preset)?;
+    let (name, path) = resolve_preset_with(&a.preset, &a.params)?;
     let sport = load_sport(&path)?;
     let result = run(&a, &name, &sport, &mut std::io::stderr())?;
     Ok(result.passes())
@@ -374,12 +478,28 @@ pub fn run_spec(
     let io = |e: std::io::Error, what: &str| format!("{what}: {e}");
 
     prepare_out_dir(&a.out)?;
-    let clip = truth::clip_json(
+    let mut clip = truth::clip_json(
         &scene,
         preset_name,
         sport.id(),
         "fnv1a64 over the Planar16 bytes (Y', Cb, Cr planes, little-endian u16)",
     );
+    // `--param` overrides, so `eval clip` rebuilds the same sport (M2-11).
+    clip["preset"]["params"] = json!(
+        a.params
+            .iter()
+            .map(|(n, v)| json!({ "name": n, "value": v }))
+            .collect::<Vec<_>>()
+    );
+    let with_reflection = spec.court.is_some();
+    if with_reflection {
+        std::fs::create_dir_all(a.out.join("reflection")).map_err(|e| io(e, "reflection"))?;
+        clip["reflection"] = json!({
+            "file": "reflection/NNNNNN.pgm",
+            "format": "binary PGM P5, maxval 65535, big-endian u16",
+            "definition": "the reflection mask (D-038 d): (1/K) sum over subframes of w * (share of mirrored rays meeting a player + the lights' highlight), times (1 - occluder weight); floor in the matte, quantised once: round(r * 65535)",
+        });
+    }
     write_json(&a.out.join("clip.json"), &clip)?;
 
     let mov_path = a.out.join("clip.mov");
@@ -423,6 +543,15 @@ pub fn run_spec(
             raster.height,
         )
         .map_err(|e| io(e, "matte"))?;
+        if with_reflection {
+            write_matte_pgm(
+                &a.out.join(format!("reflection/{n:06}.pgm")),
+                &full.reflection,
+                raster.width,
+                raster.height,
+            )
+            .map_err(|e| io(e, "reflection"))?;
+        }
         let t2 = Instant::now();
         timing.write_s += (t2 - t1).as_secs_f64();
 

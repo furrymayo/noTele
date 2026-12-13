@@ -1,5 +1,5 @@
 //! The video core's NDI output (card M4-07; docs/SPEC.md §5.1, §6.1, §6.4,
-//! §12; D-009, D-017, D-038): an NDI sender fed by the output thread.
+//! §12; D-009, D-017, D-039): an NDI sender fed by the output thread.
 //!
 //! **Pipeline.** `appsrc (video) ! ndisinkcombiner ! ndisink`, plus `appsrc
 //! (audio) ! ndisinkcombiner.audio` when audio channels are configured. The

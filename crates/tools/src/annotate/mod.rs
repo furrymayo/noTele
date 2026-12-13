@@ -28,7 +28,7 @@ use check::{FieldIndex, SynthTruth, TRUTH_LIMIT_PX, stats, validate};
 use clip::ClipSource;
 use format::{Annotations, ClipRef, SportRef};
 use notele_core::field::SurfaceModel;
-use notele_core::sport::SportDefinition;
+use notele_core::sport::{LoadOptions, SportDefinition};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -53,17 +53,27 @@ const MIN_PLACED: usize = 10;
 pub const LONE_SAMPLE: &str = "a line needs at least two samples that agree (one alone cannot be told from a click on other paint)";
 
 /// Sport presets built into the binary, so `annotate` works from any
-/// directory without a config file.
-const BUILTIN_SPORTS: [(&str, &str); 4] = [
+/// directory without a config file. `basketball` has presets: the names
+/// `bb-ncaa`, `bb-nfhs` and `bb-nba` load it with that preset (docs/SPEC.md
+/// §9.2, card M2-11).
+const BUILTIN_SPORTS: [(&str, &str); 5] = [
     ("ncaa", include_str!("../../../../data/sports/ncaa.toml")),
     ("nfl", include_str!("../../../../data/sports/nfl.toml")),
     ("nfhs", include_str!("../../../../data/sports/nfhs.toml")),
     ("toy", include_str!("../../../../data/sports/toy.toml")),
+    (
+        "basketball",
+        include_str!("../../../../data/sports/basketball.toml"),
+    ),
 ];
+
+/// The court names: `bb-<preset>` is the built-in `basketball` file loaded
+/// with `--preset <preset>`.
+const COURT_PREFIX: &str = "bb-";
 
 const USAGE: &str = "\
 usage:
-  notele-tools annotate <clip> [--sport <preset|file.toml>] [--frames <list>]
+  notele-tools annotate <clip> [--sport <preset|bb-ncaa|bb-nfhs|bb-nba|file.toml>] [--frames <list>]
                         [--out <file.json>] [--port <n>] [--no-browser]
   notele-tools annotate check <file.json> [--sport <preset|file.toml>] [--clip <synth clip dir>]
   notele-tools annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>]
@@ -135,29 +145,55 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// Loads a sport: a built-in preset name or a `.toml` file. Returns the
-/// definition and the name recorded in the annotation file.
+/// Loads a sport: a built-in preset name, a court name `bb-<preset>`, or a
+/// `.toml` file. Returns the definition and the name recorded in the
+/// annotation file (the court name as given, so `bb-ncaa` reloads the same
+/// preset). `--param` overrides are not taken here: the annotation file
+/// records a preset name only, and venue overrides come with venue files
+/// (card M2-03).
 pub fn load_sport(name: &str) -> Result<(SportDefinition, String), String> {
-    let (origin, text) = if let Some((n, t)) = BUILTIN_SPORTS.iter().find(|(n, _)| *n == name) {
-        ((*n).to_owned(), (*t).to_owned())
+    let mut options = LoadOptions::default();
+    let (origin, text, recorded) = if let Some((n, t)) =
+        BUILTIN_SPORTS.iter().find(|(n, _)| *n == name)
+    {
+        ((*n).to_owned(), (*t).to_owned(), None)
+    } else if let Some(court) = name
+        .strip_prefix(COURT_PREFIX)
+        .filter(|c| !c.is_empty())
+        .and_then(|c| {
+            BUILTIN_SPORTS
+                .iter()
+                .find(|(n, _)| *n == "basketball")
+                .map(|(_, t)| (c, *t))
+        })
+    {
+        options.preset = Some(court.0.to_owned());
+        (
+            "basketball".to_owned(),
+            court.1.to_owned(),
+            Some(name.to_owned()),
+        )
     } else if Path::new(name).is_file() {
         let text = std::fs::read_to_string(name).map_err(|e| format!("{name}: {e}"))?;
-        (name.to_owned(), text)
+        (name.to_owned(), text, None)
     } else {
         let names: Vec<&str> = BUILTIN_SPORTS.iter().map(|(n, _)| *n).collect();
         return Err(format!(
-            "--sport `{name}` is neither a built-in preset ({}) nor a file",
+            "--sport `{name}` is neither a built-in preset ({}), a court name (bb-ncaa, bb-nfhs, bb-nba) nor a file",
             names.join(", ")
         ));
     };
-    let sport = SportDefinition::from_toml_str(&origin, &text).map_err(|errors| {
-        let lines: Vec<String> = errors.errors.iter().map(|e| e.to_string()).collect();
-        format!("{origin}: invalid sport file:\n{}", lines.join("\n"))
-    })?;
-    let recorded = Path::new(&origin)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or(origin);
+    let sport =
+        SportDefinition::from_toml_str_with(&origin, &text, &options).map_err(|errors| {
+            let lines: Vec<String> = errors.errors.iter().map(|e| e.to_string()).collect();
+            format!("{origin}: invalid sport file:\n{}", lines.join("\n"))
+        })?;
+    let recorded = recorded.unwrap_or_else(|| {
+        Path::new(&origin)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(origin)
+    });
     Ok((sport, recorded))
 }
 

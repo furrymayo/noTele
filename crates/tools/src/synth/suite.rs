@@ -771,6 +771,7 @@ fn clip_args(d: &ClipDef, out: PathBuf, threads: usize) -> Args {
     Args {
         out,
         preset: d.preset.to_owned(),
+        params: Vec::new(),
         seed: d.seed,
         frames: d.frames,
         options: d.options,

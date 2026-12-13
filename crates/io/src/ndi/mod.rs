@@ -48,7 +48,7 @@
 //! repeat is a sender that did not advance. The caller decides what to do;
 //! the recorder stops at the first one.
 //!
-//! **The video core's backend (card M4-07, D-038)** is in two submodules
+//! **The video core's backend (card M4-07, D-039)** is in two submodules
 //! built on the same receiver: [`live`] (the `VideoInput` of `input.kind =
 //! "ndi"`: host-paced, re-selectable, with audio, `NoSignal` and
 //! `WrongFormat` at output timing) and [`output`] (the `VideoOutput` of
