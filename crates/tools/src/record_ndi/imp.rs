@@ -12,7 +12,6 @@ use notele_io::ndi::{
 use notele_io::{FrameBuf, FrameBufMut, IoError, SignalStatus, VideoInput, VideoOutput};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
