@@ -1352,7 +1352,7 @@ mod tests {
         assert_eq!(input.audio_format().map(|a| a.channels), Some(2));
         let mut buf = vec![0u8; FRAME_BYTES];
         let mut audio = vec![0i32; 801 * 2];
-        let mut anc = Vec::new();
+        let mut anc = crate::AncBuf::default();
         let t = Instant::now();
         for n in 0..20u64 {
             let info = input
@@ -1427,7 +1427,7 @@ mod tests {
                     layout: PixelLayout::Planar16,
                     video: &mut small,
                     audio: &mut [],
-                    anc: &mut Vec::new(),
+                    anc: &mut crate::AncBuf::default(),
                 },
                 Duration::from_millis(1),
             )
@@ -1482,7 +1482,7 @@ mod tests {
     struct Bufs {
         video: Vec<u8>,
         audio: Vec<i32>,
-        anc: Vec<notele_core::video::AncPacket>,
+        anc: crate::AncBuf,
     }
 
     impl Bufs {
@@ -1490,7 +1490,7 @@ mod tests {
             Bufs {
                 video: vec![0u8; FRAME_BYTES],
                 audio: vec![0i32; 801 * channels.max(1)],
-                anc: Vec::new(),
+                anc: crate::AncBuf::default(),
             }
         }
     }

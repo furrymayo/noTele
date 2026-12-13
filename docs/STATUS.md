@@ -1068,3 +1068,41 @@ Review minor notes: m1 (short output audio) is fixed with F5 (padded to the cade
 |---|---|---|---|---|
 | F7 the F5 guard ran in no gate | `cargo test -p notele-engine --features ndi --locked --test video_rt_alloc -- --test-threads=1 --nocapture` in ci-local.sh and the ci.yml "Video core on NDI" step; the 0/0 allocation asserts unchanged | the CI log names `ndi_input_and_output_rt_threads_do_not_allocate` | 0 lines in the CI log | passes on the Mac (3/3, 280 of 300 frames 8-bit, host load 36) and in CI |
 | F8 "same pid and run" PASS with no run id | an empty run id before or after the switch fails the row with "status unreachable"; `field` returns empty instead of failing, so an unreachable status no longer ends `ndi-loop.sh` under `set -e` before its verdict | `scripts/hil/ndi-loop-selftest.sh` (reselect_to read from the script, fake control client: ok, no signal, restarted, refused, down, down after, down before), in ci-local and CI | "down" row PASS, FAILED | 7/7 cases |
+
+## RT hardening: ancillary pool, fault paths, file encoder (card t_44237364, audit A11 + A12, D-041)
+
+Developer evidence, Mac worker host (Apple M4 Max, macOS 26.3), debug builds, sim input, check / null / file outputs. Base main 5a372cb.
+
+### Measured
+
+Allocations and deallocations on RT threads (`notele-cap`, `notele-out`), counted by the test-only allocator of D-035 e:
+
+| Path | Before (main 5a372cb) | Now | Test |
+|---|---|---|---|
+| Ancillary flood past the 64-packet pool | 2 allocations, 0 deallocations decoding 65 packets (audit `anc-limits.log`) | 0 / 0 at 70 packets a frame through the core; 8 packets a frame dropped and counted (6 refused by the pool, 2 past the 16 KiB ring payload), 960 over 120 frames in the summary, seen live in the status payload | `video_rt_alloc.rs` `ancillary_overflow_is_refused_and_counted_without_allocating` |
+| Sim input faults (no signal, wrong format, timeout) with ancillary data and 16 audio channels | 4 allocations, 4 deallocations (audit `rt-allocator-faults.log`) | 0 / 0 over 240 frames, 27 faulted, check output 0 bad frames | `video_rt_alloc.rs` `rt_threads_do_not_allocate_across_input_faults` |
+| File sink, output-thread side, with a slow (30 ms) encoder that allocates per frame | encoder called on `notele-out` | 0 / 0; the encoder asserts it never runs on an RT thread; frames it cannot keep up with are dropped and counted (`device_slipped`) | `video_rt_alloc.rs` `file_sink_output_thread_does_not_allocate_or_wait` |
+| Real GStreamer file output (feature `file`, 1080p v210, 120 frames) | 0 Rust-heap allocations (audit `rt-allocator-file.log`), but `FileOutput::present` (GStreamer buffer per frame, a 1 ms poll/sleep loop on a full encoder queue) on `notele-out` | 0 / 0; no RT thread calls GStreamer for the file output; 123 presented, 123 encoded, 0 dropped on this host | `video_rt_alloc.rs` `real_file_sink_output_thread_does_not_allocate` |
+
+The readiness audit's own allocator probe (`audit-t_865b2905/probe.rs`, same configs), run verbatim against this card's base main 5a372cb and, with its `anc` case adapted to the `AncBuf` API (`core` unchanged), against this branch (head a2dd1aa); release builds:
+
+| Probe | main 5a372cb (same as the audit's aeaaa2b) | This branch |
+|---|---|---|
+| `anc`: decode 65 short packets into the pool | 2 / 0, pool grown to 65 | 0 / 0, 64 kept, 1 refused, pool still 64 (100 packets: 0 / 0, 36 refused) |
+| `core rt-null.toml` (sim, ancillary off, null) | 0 / 2 | 0 / 0 |
+| `core rt-file.toml` (sim, real v210 file output) | 0 / 2 | 0 / 0; 15 presented, 15 encoded, 0 dropped |
+| `core rt-faults.toml` (ancillary on, 16 ch, three faults) | 4 / 4 | 0 / 0 |
+
+Each guard fails when its fix is undone (mutation run; the probe, its configs and `mutations.log` are in the org's review folder `notele/reviews/t_44237364-evidence/`): the pool allowed to grow, 7 RT allocations; the sim no-signal path reallocating the pool, 780 RT allocations (and the io test `scripted_faults_keep_the_anc_payloads` sees the payload move); the encoder run on the output thread, the RT-thread assertion panics on `notele-out`; `enc.dropped` discarded again, the summary counts 720 instead of 960.
+
+### Proven
+
+- On the Mac developer class with the sim input: no allocation or deallocation on an RT thread across input faults, with ancillary data enabled, under an ancillary flood, and with the file output; ancillary drops are counted (`anc_dropped`), alarmed (log code 9, once per episode) and reported in the summary and the status-block payload (`NVX1`, D-041 c).
+- The file output's encoder never runs on an RT thread; the output thread never waits for it.
+
+### Not proven
+
+- GStreamer's own C allocations are not visible to the Rust allocator; for the file output what is proven is where GStreamer runs, not what it allocates.
+- The real NDI backend's RT paths keep the guard of D-039 g (`ndi_input_and_output_rt_threads_do_not_allocate`, test sources into `fakesink`s); a live sender and a real `ndisink` wait for Caleb's NDI runtime (M4-07 pending rows). NDI carries no ancillary data (D-039 c).
+- SDI (M4-09): real ancillary sources against the 64-packet bound, the capture backend's own RT paths.
+- Timing on the target Linux + NVIDIA machine; the encoder thread's effect on output lateness under a real 1080p59.94 ProRes or H.264 encode load.

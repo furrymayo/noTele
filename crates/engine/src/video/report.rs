@@ -56,6 +56,9 @@ pub struct SummaryInputs {
     /// Output-buffer claim collisions seen by the output
     /// (`OUT_BUFFER_CLAIMED`).
     pub out_buffer_claimed: u64,
+    /// Ancillary packets dropped (D-041 a, A12): past the capture pool,
+    /// the ring payload or the output's decode pool.
+    pub anc_dropped: u64,
     pub records: Vec<FrameRecord>,
     pub check: Option<CheckResults>,
     pub rt_setups: Vec<(String, String)>,
@@ -77,6 +80,9 @@ pub struct RunSummary {
     pub mix_buffer_busy: u64,
     /// Output-side output-buffer claim collisions; 0 in every healthy run.
     pub out_buffer_claimed: u64,
+    /// Ancillary packets dropped (D-041 a, A12): past the capture pool,
+    /// the ring payload or the output's decode pool.
+    pub anc_dropped: u64,
     /// `tick_actual - tick_ideal`.
     pub tick_jitter: UsStats,
     /// `present_end - tick_ideal`.
@@ -160,6 +166,7 @@ pub fn summarize(inp: SummaryInputs) -> RunSummary {
         counters: inp.counters,
         mix_buffer_busy: inp.mix_buffer_busy,
         out_buffer_claimed: inp.out_buffer_claimed,
+        anc_dropped: inp.anc_dropped,
         tick_jitter: UsStats::from_ns(jitter),
         present_lag: UsStats::from_ns(lag),
         latency_min: lat_min,
@@ -263,6 +270,15 @@ impl RunSummary {
             "output buffer claims: mix_buffer_busy {} out_buffer_claimed {}",
             self.mix_buffer_busy, self.out_buffer_claimed
         );
+        if self.anc_dropped > 0 {
+            let _ = writeln!(
+                s,
+                "ALARM ancillary data: {} packets dropped (anc_dropped; D-041 a)",
+                self.anc_dropped
+            );
+        } else {
+            let _ = writeln!(s, "ancillary data: anc_dropped 0");
+        }
         match &self.check {
             Some(c) => {
                 let _ = writeln!(s, "check: {c}");
@@ -329,6 +345,7 @@ impl RunSummary {
         j.push_str("  },\n");
         kv_num(&mut j, "mix_buffer_busy", self.mix_buffer_busy);
         kv_num(&mut j, "out_buffer_claimed", self.out_buffer_claimed);
+        kv_num(&mut j, "anc_dropped", self.anc_dropped);
         stats(&mut j, "tick_jitter_us", &self.tick_jitter);
         stats(&mut j, "present_lag_us", &self.present_lag);
         stats(&mut j, "mix_time_us", &self.mix_time);
@@ -565,6 +582,7 @@ mod tests {
             counters,
             mix_buffer_busy: 0,
             out_buffer_claimed: 0,
+            anc_dropped: 0,
             records,
             check: None,
             rt_setups: vec![("notele-out".into(), "fifo ok".into())],
@@ -619,6 +637,7 @@ mod tests {
             counters: [0; STATUS_COUNTERS],
             mix_buffer_busy: 0,
             out_buffer_claimed: 0,
+            anc_dropped: 0,
             records: Vec::new(),
             check: Some(check),
             rt_setups: Vec::new(),
@@ -657,6 +676,7 @@ mod tests {
             counters,
             mix_buffer_busy: 2,
             out_buffer_claimed: 1,
+            anc_dropped: 3,
             records,
             check: None,
             rt_setups: Vec::new(),
@@ -676,6 +696,10 @@ mod tests {
         assert!(t.contains("layer results: used 5, not-mixed 1"), "{t}");
         assert!(
             t.contains("output buffer claims: mix_buffer_busy 2 out_buffer_claimed 1"),
+            "{t}"
+        );
+        assert!(
+            t.contains("ALARM ancillary data: 3 packets dropped (anc_dropped; D-041 a)"),
             "{t}"
         );
         let j = s.json();

@@ -12,9 +12,11 @@
 //!   knows the tick
 //!   and computes what the frame must contain (T-PASS, T-AV, frame
 //!   identity), see [`FrameChecker`].
-//! - [`FileSink`] (feature `file`) wraps `notele_io::file::FileOutput`,
-//!   video only: audio and ancillary data are not carried by file output
-//!   (SPEC §6.4) and the summary says so.
+//! - [`FileSink`] (`super::encode`, D-041 b) hands each picture to a
+//!   non-RT encoder thread through preallocated slots and drops and counts
+//!   a frame when the encoder is behind; with feature `file` the encoder is
+//!   `notele_io::file::FileOutput`, video only: audio and ancillary data
+//!   are not carried by file output (SPEC §6.4) and the summary says so.
 //! - [`NdiSink`] (feature `ndi`) wraps `notele_io::ndi::output::NdiOutput`:
 //!   an NDI sender taking video and audio, 8-bit on the wire (D-017), no
 //!   ancillary data (SPEC §6.4), and the summary says both.
@@ -35,8 +37,9 @@ use notele_io::v210;
 use notele_io::{DeviceTiming, FrameBuf, IoError, PresentReport, Tick};
 use notele_ipc::frame_ring::HOUSE_ANC_CAPACITY;
 
-use super::avcodec::{self, ANC_POOL_PACKETS};
+use super::avcodec::{self, AncBuf};
 use super::config::Mode;
+pub use super::encode::FileSink;
 use super::events::WordBuf;
 use super::layer::{MaskRef, TileSet};
 use super::layer::{TILE_H, TILE_W, TILE_WORDS, TileRef, tile_index, tiles_for};
@@ -78,7 +81,9 @@ pub struct SinkReport {
 pub enum Sink {
     Null(NullSink),
     Check(CheckSink),
-    #[cfg(feature = "file")]
+    /// The file output behind its encoder thread (D-041 b). Without the
+    /// `file` feature only a test's own [`super::encode::FrameEncoder`]
+    /// can stand behind it.
     File(FileSink),
     #[cfg(feature = "ndi")]
     Ndi(NdiSink),
@@ -89,7 +94,6 @@ impl Sink {
         match self {
             Sink::Null(_) => "null",
             Sink::Check(_) => "check",
-            #[cfg(feature = "file")]
             Sink::File(_) => "file",
             #[cfg(feature = "ndi")]
             Sink::Ndi(_) => "ndi",
@@ -100,7 +104,6 @@ impl Sink {
         match self {
             Sink::Null(s) => host_timing(s.lead_frames),
             Sink::Check(s) => host_timing(s.lead_frames),
-            #[cfg(feature = "file")]
             Sink::File(s) => host_timing(s.lead_frames),
             #[cfg(feature = "ndi")]
             Sink::Ndi(s) => host_timing(s.lead_frames),
@@ -108,21 +111,18 @@ impl Sink {
     }
 
     /// Hands the frame of `tick` over. Never waits longer than `timeout`.
-    /// The null and check sinks allocate nothing except on an error path.
+    /// The null, check and (RealTime) file sinks never wait and allocate
+    /// nothing except on an error path; the file sink's encoder runs on
+    /// its own thread (D-041 b).
     pub fn present(
         &mut self,
         tick: Tick,
         frame: FrameBuf<'_>,
         timeout: Duration,
     ) -> Result<PresentReport, IoError> {
-        // The null and check sinks never wait, so the timeout is for the
-        // file output only.
-        #[cfg(not(feature = "file"))]
-        let _ = timeout;
         match self {
             Sink::Null(s) => s.present(tick, frame),
             Sink::Check(s) => s.present(tick, frame),
-            #[cfg(feature = "file")]
             Sink::File(s) => s.present(tick, frame, timeout),
             #[cfg(feature = "ndi")]
             Sink::Ndi(s) => s.present(tick, frame, timeout),
@@ -132,16 +132,16 @@ impl Sink {
     /// Ends the output: joins the checker, finishes the file (within
     /// `timeout`).
     pub fn finish(self, timeout: Duration) -> Result<SinkReport, IoError> {
-        #[cfg(not(feature = "file"))]
-        let _ = timeout;
         match self {
             Sink::Null(_) => Ok(SinkReport::default()),
             Sink::Check(s) => Ok(SinkReport {
                 check: Some(s.finish()),
                 notes: Vec::new(),
             }),
-            #[cfg(feature = "file")]
-            Sink::File(s) => s.finish(timeout),
+            Sink::File(s) => Ok(SinkReport {
+                check: None,
+                notes: s.finish(timeout)?,
+            }),
             #[cfg(feature = "ndi")]
             Sink::Ndi(s) => s.finish(timeout),
         }
@@ -352,7 +352,7 @@ pub struct FrameChecker {
     layer_mask: Vec<u32>,
     layer_frame: Option<u64>,
     expected: Vec<u8>,
-    anc_expect: Vec<AncPacket>,
+    anc_expect: AncBuf,
     last_atc: Option<(u64, u64)>,
     /// The frame being checked has already been counted bad.
     frame_flagged: bool,
@@ -417,7 +417,7 @@ impl FrameChecker {
             layer_mask: Vec::new(),
             layer_frame: None,
             expected: vec![0u8; picture_bytes],
-            anc_expect: Vec::new(),
+            anc_expect: AncBuf::with_capacity(2),
             last_atc: None,
             frame_flagged: false,
             results: CheckResults {
@@ -690,7 +690,7 @@ impl FrameChecker {
             return;
         }
         expected_anc(n, &mut self.anc_expect);
-        if anc != &self.anc_expect[..] {
+        if anc != self.anc_expect.packets() {
             self.results.anc_mismatch_frames += 1;
         }
         let atc = anc
@@ -963,7 +963,7 @@ fn checker_loop(mut checker: FrameChecker, slots: &[CopySlot], stop: &AtomicBool
     let mut picture = vec![0u8; checker.picture_bytes()];
     let mut audio = vec![0i32; AUDIO_CAPACITY_SAMPLES];
     let mut anc_bytes = vec![0u8; HOUSE_ANC_CAPACITY as usize];
-    let mut anc = avcodec::anc_pool(ANC_POOL_PACKETS);
+    let mut anc = avcodec::anc_pool();
     let copies = slots.len().max(1);
     loop {
         let slot = &slots[(read % copies as u64) as usize];
@@ -976,8 +976,10 @@ fn checker_loop(mut checker: FrameChecker, slots: &[CopySlot], stop: &AtomicBool
             let tick = slot.tick.load(Ordering::Relaxed);
             slot.state.store(FREE, Ordering::Release);
             read += 1;
-            let count = avcodec::decode_anc(&anc_bytes[..nbytes], &mut anc).unwrap_or(0) as usize;
-            checker.check(tick, &picture, &audio[..alen], &anc[..count]);
+            if avcodec::decode_anc(&anc_bytes[..nbytes], &mut anc).is_err() {
+                anc.clear();
+            }
+            checker.check(tick, &picture, &audio[..alen], anc.packets());
         } else if stop.load(Ordering::Acquire) {
             // A slot filled before `stop` was set is visible now.
             if slot.state.load(Ordering::Acquire) == FILLED {
@@ -989,67 +991,6 @@ fn checker_loop(mut checker: FrameChecker, slots: &[CopySlot], stop: &AtomicBool
         }
     }
     checker.into_results()
-}
-
-/// Video-only file output (feature `file`).
-#[cfg(feature = "file")]
-pub struct FileSink {
-    out: notele_io::file::FileOutput,
-    lead_frames: u32,
-    presented: u64,
-}
-
-#[cfg(feature = "file")]
-impl FileSink {
-    pub fn create(
-        path: &std::path::Path,
-        codec: notele_io::file::FileCodec,
-        lead_frames: u32,
-    ) -> Result<FileSink, IoError> {
-        Ok(FileSink {
-            out: notele_io::file::FileOutput::create(path, codec)?,
-            lead_frames,
-            presented: 0,
-        })
-    }
-
-    fn present(
-        &mut self,
-        tick: Tick,
-        frame: FrameBuf<'_>,
-        timeout: Duration,
-    ) -> Result<PresentReport, IoError> {
-        use notele_io::VideoOutput;
-        // Video only (SPEC §6.4): the summary says so; nothing is faked.
-        let video_only = FrameBuf {
-            layout: frame.layout,
-            video: frame.video,
-            audio: &[],
-            anc: &[],
-        };
-        let r = self.out.present(video_only, timeout)?;
-        self.presented += 1;
-        Ok(PresentReport { tick, ..r })
-    }
-
-    fn finish(self, timeout: Duration) -> Result<SinkReport, IoError> {
-        let s = self.out.finish(timeout)?;
-        Ok(SinkReport {
-            check: None,
-            notes: vec![
-                "audio and ancillary data not carried by file output (SPEC §6.4)".to_owned(),
-                format!(
-                    "file {}: {} frames presented, {} muxed, {} in the file ({}), re-opened with {}",
-                    s.path.display(),
-                    s.frames_presented,
-                    s.frames_muxed,
-                    s.frames_in_file,
-                    s.codec.as_str(),
-                    s.reopened_with
-                ),
-            ],
-        })
-    }
 }
 
 /// An NDI sender (feature `ndi`, card M4-07): video and audio, 8-bit on the
@@ -1169,8 +1110,9 @@ mod tests {
                 audio.push(expected_audio_sample(n, c, i));
             }
         }
-        let mut anc = Vec::new();
-        expected_anc(n, &mut anc);
+        let mut pool = AncBuf::with_capacity(2);
+        expected_anc(n, &mut pool);
+        let anc = pool.packets().to_vec();
         Made {
             picture,
             audio,

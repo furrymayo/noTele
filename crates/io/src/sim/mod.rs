@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use notele_core::geometry::ImageSize;
 use notele_core::time::{MonoNs, Timecode};
-use notele_core::video::{AncPacket, AudioFormat, PixelLayout, VideoFormat};
+use notele_core::video::{AudioFormat, PixelLayout, VideoFormat};
 
 use crate::v210;
-use crate::{CaptureInfo, FrameBufMut, IoError, SignalStatus, VideoInput};
+use crate::{AncBuf, CaptureInfo, FrameBufMut, IoError, SignalStatus, VideoInput};
 
 #[cfg(test)]
 mod tests;
@@ -233,65 +233,18 @@ pub const ANC_ATC_DID: (u8, u8) = (0x60, 0x60);
 /// DID/SDID of the second, variable-length packet.
 pub const ANC_AUX_DID: (u8, u8) = (0x50, 0x01);
 /// Capacity of every pooled ancillary payload (SMPTE ST 291-1 maximum).
-pub const ANC_PAYLOAD_CAPACITY: usize = 255;
+pub const ANC_PAYLOAD_CAPACITY: usize = crate::ANC_MAX_DATA;
 
-fn set_packet(
-    out: &mut Vec<AncPacket>,
-    i: usize,
-    did: u8,
-    sdid: u8,
-    line: u16,
-    luma_stream: bool,
-    data: &[u8],
-) {
-    if let Some(p) = out.get_mut(i) {
-        p.did = did;
-        p.sdid = sdid;
-        p.line = line;
-        p.luma_stream = luma_stream;
-        p.user_data.clear();
-        p.user_data.extend_from_slice(data);
-    } else {
-        let mut user_data = Vec::with_capacity(ANC_PAYLOAD_CAPACITY);
-        user_data.extend_from_slice(data);
-        out.push(AncPacket {
-            did,
-            sdid,
-            line,
-            luma_stream,
-            user_data,
-        });
-    }
-}
-
-/// The two ancillary packets of frame `n`. Reuses the elements and payload
-/// capacity already in `out` (overwrite in place, push only when short,
-/// truncate only when longer), so after the first frame nothing allocates.
-pub fn expected_anc(n: u64, out: &mut Vec<AncPacket>) {
-    set_packet(
-        out,
-        0,
-        ANC_ATC_DID.0,
-        ANC_ATC_DID.1,
-        9,
-        true,
-        &n.to_le_bytes(),
-    );
+/// The two ancillary packets of frame `n`, into the fixed pool `out`
+/// (cleared first). Allocation-free; a pool smaller than two packets
+/// refuses and counts the rest ([`AncBuf::refused`]).
+pub fn expected_anc(n: u64, out: &mut AncBuf) {
+    out.clear();
+    out.push(ANC_ATC_DID.0, ANC_ATC_DID.1, 9, true, &n.to_le_bytes());
     let len = (n % 7 + 1) as usize;
     let fill = (n % 251) as u8;
     let data = [fill; 7];
-    set_packet(
-        out,
-        1,
-        ANC_AUX_DID.0,
-        ANC_AUX_DID.1,
-        12,
-        false,
-        &data[..len],
-    );
-    if out.len() > 2 {
-        out.truncate(2);
-    }
+    out.push(ANC_AUX_DID.0, ANC_AUX_DID.1, 12, false, &data[..len]);
 }
 
 /// Timecode of frame `n`, counted at 60 frames per second, non-drop.
@@ -467,7 +420,7 @@ impl VideoInput for SimInput {
         }
         if self.spec.anc {
             expected_anc(n, into.anc);
-        } else if !into.anc.is_empty() {
+        } else {
             into.anc.clear();
         }
         self.n = n + 1;
@@ -613,7 +566,8 @@ impl<I: VideoInput> VideoInput for Scripted<I> {
         }
         if in_ranges(&self.script.no_signal, n) {
             self.n = n + 1;
-            // Deallocates (packets dropped); see the module docs.
+            // Keeps the pooled payloads (D-041 a): nothing is freed here
+            // and nothing reallocates on recovery.
             into.anc.clear();
             return Ok(Self::blank_info(n, SignalStatus::NoSignal));
         }
