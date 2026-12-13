@@ -207,6 +207,10 @@ if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/de
   # (exit 2) or list senders (exit 0).
   cargo clippy -p notele-engine --features ndi --all-targets --locked -- -D warnings
   cargo test -p notele-engine --features ndi --locked --test video_ndi -- --test-threads=1 --nocapture
+  # The RT-allocation guard for the NDI input and output threads (D-039 g)
+  # sits behind the `ndi` feature, so the plain workspace run never sees it.
+  cargo test -p notele-engine --features ndi --locked --test video_rt_alloc -- --test-threads=1 --nocapture
+  bash scripts/hil/ndi-loop-selftest.sh
   vndi_rc=0
   vndi_out=$(cargo run -q -p notele-engine --features ndi --locked --bin notele-video -- --ndi-list --wait-ms 1000 2>&1) || vndi_rc=$?
   echo "$vndi_out"

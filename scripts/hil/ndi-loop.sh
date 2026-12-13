@@ -181,7 +181,10 @@ say "notele-video pid $core_pid, control socket $sock"
 # --reselect: the T-NDI re-select row, driven over the control socket.
 reselect_log=()
 ctl() { "$video" --control "$sock" "$@"; }
-field() { grep "^$1=" | head -1 | cut -d= -f2-; }
+# A missing field is empty, never a failure: under `set -e -o pipefail` a
+# grep with no match in `x=$(field ...)` would end the script before the
+# verdict (status unreachable).
+field() { { grep "^$1=" || true; } | head -1 | cut -d= -f2-; }
 note() { reselect_log+=("$1|$2|$3"); }  # name|0 pass, 1 fail|detail
 reselect_to() { # target, run id before
   local target="$1" run0="$2" out st1="" st2="" ok=1
@@ -207,9 +210,18 @@ reselect_to() { # target, run id before
     fi
   done
   note "pictures return after \"$target\"" "$ok" "input_signal=$(field input_signal <<<"$st2"), no_signal=$(field input_no_signal <<<"$st2")"
-  local same=1
-  if kill -0 "$core_pid" 2>/dev/null && [ "$(field run <<<"$st2")" = "$run0" ]; then same=0; fi
-  note "same pid and run after \"$target\"" "$same" "pid $core_pid, run $(field run <<<"$st2") (was $run0)"
+  # An empty run id (status unreachable before or after the switch) is a
+  # FAIL: two empty ids compare equal, and the row must not claim a check
+  # it never made.
+  local same=1 run1 detail
+  run1=$(field run <<<"$st2")
+  if [ -z "$run0" ] || [ -z "$run1" ]; then
+    detail="status unreachable (run before '${run0}', after '${run1}')"
+  else
+    detail="pid $core_pid, run $run1 (was $run0)"
+    if kill -0 "$core_pid" 2>/dev/null && [ "$run1" = "$run0" ]; then same=0; fi
+  fi
+  note "same pid and run after \"$target\"" "$same" "$detail"
 }
 if [ -n "$reselect" ]; then
   run_s=$(( minutes * 60 ))

@@ -1061,3 +1061,10 @@ Each fix has a test that fails on 16ce52e (run on a detached 16ce52e checkout wi
 | F6 no client for the live rows | `notele-video --control <socket> status\|list\|select\|deselect\|mix-on\|mix-off`; `ndi-loop.sh --reselect`; RUNBOOK "NDI live-sender checklist" | `video_rt.rs` `control_cli_status_list_select_against_a_running_core` | no client | passes (select keeps the run id; refusal exit 1; usage/connect exit 2) |
 
 Review minor notes: m1 (short output audio) is fixed with F5 (padded to the cadence, `audio_padded_frames`). m2 (`first_pts` after a sender's clock goes backwards) is fixed in the F3-F5 commit: a timestamp before the first one counts a sender gap and re-anchors, so later gaps keep counting; a re-select resets it too. m3 (`device_sequence` hiding discards on the repeat and no-signal paths): since F5 a discard only happens with a full queue, so those paths never see one; they now add any discard to the sequence anyway. Neither m2 nor m3 has its own test.
+
+### Review round 2 fixes (rayleigh, PR #29 at b44f2d9; developer evidence, Mac worker host, debug)
+
+| Finding | Fix | Test | On b44f2d9 | Now |
+|---|---|---|---|---|
+| F7 the F5 guard ran in no gate | `cargo test -p notele-engine --features ndi --locked --test video_rt_alloc -- --test-threads=1 --nocapture` in ci-local.sh and the ci.yml "Video core on NDI" step; the 0/0 allocation asserts unchanged | the CI log names `ndi_input_and_output_rt_threads_do_not_allocate` | 0 lines in the CI log | passes on the Mac (3/3, 280 of 300 frames 8-bit, host load 36) and in CI |
+| F8 "same pid and run" PASS with no run id | an empty run id before or after the switch fails the row with "status unreachable"; `field` returns empty instead of failing, so an unreachable status no longer ends `ndi-loop.sh` under `set -e` before its verdict | `scripts/hil/ndi-loop-selftest.sh` (reselect_to read from the script, fake control client: ok, no signal, restarted, refused, down, down after, down before), in ci-local and CI | "down" row PASS, FAILED | 7/7 cases |
