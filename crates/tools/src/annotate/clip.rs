@@ -5,7 +5,20 @@
 //!
 //! A clip is either a video file (Caleb's footage, ProRes 422 HQ) or a
 //! `notele-tools synth` clip directory (its `clip.mov`).
+//!
+//! A video file is judged before anything else by the one classifier of
+//! camera files (`ingest::classify_path`, audit A8): what the footage
+//! directory refuses (interlaced, 29.97, full range, non-BT.709 colour,
+//! variable rate, ...) is refused here with the same reasons, a camera
+//! format the ingest would accept (H.264, HQX, other ProRes profiles) is
+//! refused with "run `notele-tools ingest` on it first", and only the
+//! internal format opens: ProRes 422 HQ or v210, `yuv422p10le`, 1080p59.94.
+//! Untagged colour opens with the classifier's assumption note, which the
+//! tool prints and the page shows. A synthetic clip directory is not
+//! judged (its generator wrote it). Nothing is deinterlaced, bobbed or
+//! frame-doubled.
 
+use crate::fileio::sha256 as sha256_file;
 use crate::synth::colour::{self, Planar};
 use serde_json::Value;
 use std::io::Read;
@@ -37,6 +50,49 @@ pub struct ClipSource {
     pub frames: u32,
     pub rate_num: u32,
     pub rate_den: u32,
+    /// Lowercase hex SHA-256 of the video file's bytes (D-041): the
+    /// annotation file is bound to it.
+    pub sha256: String,
+    /// The classifier's notes on a video file (the untagged-colour
+    /// assumption, ignored streams); empty for a synthetic clip.
+    pub notes: Vec<String>,
+}
+
+/// What `open` says when a camera file is not in the internal format.
+pub const INGEST_FIRST: &str = "run `notele-tools ingest` on it first";
+
+/// Judges a video file for annotation (see the module doc): the
+/// classifier's camera rules, then the internal format. Returns the
+/// classifier's notes.
+fn classify_file(video: &Path) -> Result<Vec<String>, String> {
+    use crate::ingest::Classification;
+    let shown = video.display();
+    match crate::ingest::classify_path(video)? {
+        Classification::Refuse { reasons, .. } => Err(format!(
+            "{shown}: refused for annotation (the footage set refuses it too):\n  {}",
+            reasons.join("\n  ")
+        )),
+        Classification::Accept {
+            format,
+            notes,
+            probe,
+            ..
+        } => {
+            let Some(v) = &probe.video else {
+                return Err(format!("{shown}: no video stream"));
+            };
+            let internal_codec = matches!(
+                (v.codec_name.as_str(), v.profile.as_str()),
+                ("prores", "HQ") | ("v210", _)
+            );
+            if !internal_codec || v.pix_fmt != "yuv422p10le" {
+                return Err(format!(
+                    "{shown}: {format}: not the internal format (ProRes 422 HQ or v210, yuv422p10le, 1080p59.94 progressive); {INGEST_FIRST} (the original stays outside the footage directory)"
+                ));
+            }
+            Ok(notes)
+        }
+    }
 }
 
 pub(crate) fn find_root(start: &Path) -> Option<PathBuf> {
@@ -103,7 +159,7 @@ fn stream_u64(v: &Value, key: &str) -> Option<u64> {
 
 /// Opens a clip given as a video file or a synthetic clip directory.
 pub fn open(arg: &Path) -> Result<ClipSource, String> {
-    let (video, synth_dir, named) = if arg.is_dir() {
+    let (video, synth_dir, named, notes) = if arg.is_dir() {
         let mov = arg.join("clip.mov");
         if !mov.is_file() {
             return Err(format!(
@@ -112,9 +168,10 @@ pub fn open(arg: &Path) -> Result<ClipSource, String> {
             ));
         }
         let synth = arg.join("clip.json").is_file().then(|| arg.to_path_buf());
-        (mov, synth, arg.to_path_buf())
+        (mov, synth, arg.to_path_buf(), Vec::new())
     } else if arg.is_file() {
-        (arg.to_path_buf(), None, arg.to_path_buf())
+        let notes = classify_file(arg)?;
+        (arg.to_path_buf(), None, arg.to_path_buf(), notes)
     } else {
         return Err(format!("{}: no such clip file or directory", arg.display()));
     };
@@ -152,6 +209,7 @@ pub fn open(arg: &Path) -> Result<ClipSource, String> {
         to32(height, "height")?,
         to32(frames, "frame count")?,
     );
+    let sha256 = sha256_file(&video)?;
     Ok(ClipSource {
         video,
         synth_dir,
@@ -162,6 +220,8 @@ pub fn open(arg: &Path) -> Result<ClipSource, String> {
         frames,
         rate_num: rate.0,
         rate_den: rate.1,
+        sha256,
+        notes,
     })
 }
 
@@ -242,9 +302,24 @@ pub fn select_filter(frames: &[u32]) -> String {
     format!("select={}", terms.join("+"))
 }
 
+/// Longest run of frame numbers given to one FFmpeg `select` expression:
+/// the expression parser refuses (`Cannot allocate memory`) somewhere
+/// above a hundred `eq(n,k)` terms, which every frame of a 120-frame clip
+/// reaches (card M2-13a round 1).
+const DECODE_CHUNK: usize = 48;
+
 /// Decodes the given frames (sorted, unique) of a clip to `Planar16`
-/// (`yuv422p10le`), in one pass. Exactly one frame must arrive per number.
+/// (`yuv422p10le`), in passes of at most `DECODE_CHUNK` frames. Exactly
+/// one frame must arrive per number.
 pub fn decode(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String> {
+    let mut out = Vec::with_capacity(frames.len());
+    for chunk in frames.chunks(DECODE_CHUNK) {
+        out.extend(decode_pass(clip, chunk)?);
+    }
+    Ok(out)
+}
+
+fn decode_pass(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String> {
     let frame_bytes = Planar::byte_len(clip.width, clip.height);
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])
