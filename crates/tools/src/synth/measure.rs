@@ -57,7 +57,10 @@
 //! arc, each along the image row when the local projected tangent is within
 //! 45 degrees of vertical and along the column otherwise. The truth is the
 //! midpoint of the outer- and inner-edge circles' crossings of that row
-//! (column), each solved in angle near the section's angle by safeguarded
+//! (column), each the mean over the pixel's height of the crossings of 16
+//! sub-rows (what the area-accounting edge measures; on the extreme of a
+//! flat ellipse the imaged edge turns within one pixel, card M2-11), each
+//! solved in angle near the section's angle by safeguarded
 //! Newton iteration with a sign-change bracket and bisection fallback
 //! ([`solve_angle`]), and the error is the perpendicular distance through
 //! the local normal. The same exclusions apply; a section within
@@ -476,6 +479,9 @@ fn stripe_sections(
 const ARC_LENGTH_STEPS: usize = 256;
 /// Angle step of the arc tangent's central difference, radians.
 const ARC_TANGENT_STEP_RAD: f64 = 1e-4;
+/// Sub-rows over which an arc edge's crossing is averaged for the truth
+/// (card M2-11; the midpoint rule over the pixel's height).
+const ROW_MEAN_STEPS: usize = 16;
 
 /// The cross-sections of one arc marking (see [`sections`] and the module
 /// doc): about every [`SAMPLE_SPACING_PX`] along the projected centre-line
@@ -604,11 +610,27 @@ fn arc_sections(
         let mut edge_truth = [0.0; 2];
         let mut edges_ok = true;
         for (e, side) in [ArcSide::Outer, ArcSide::Inner].into_iter().enumerate() {
-            let g_edge = |theta: f64| edge(theta, side).map(|q| coord(q) - target);
-            match solve_angle(&g_edge, theta_star, lo_e, hi_e).and_then(|th| edge(th, side)) {
-                Some(pe) => edge_truth[e] = along(pe),
-                None => edges_ok = false,
+            // The area-accounting edge is the mean of the edge's position
+            // over the pixel row's (column's) height, so the truth is the
+            // mean of the edge circle's crossings over that height, not its
+            // crossing of the centre line alone (card M2-11: on a flat
+            // ellipse's extreme the imaged edge turns within one pixel, and
+            // the centre crossing differed from the mean by up to 0.05 px
+            // on the far free-throw circle of a low end camera). A sub-row
+            // the edge does not cross leaves the section out.
+            let mut sum = 0.0;
+            for q in 0..ROW_MEAN_STEPS {
+                let sub = target - 0.5 + (q as f64 + 0.5) / ROW_MEAN_STEPS as f64;
+                let g_edge = |theta: f64| edge(theta, side).map(|q| coord(q) - sub);
+                match solve_angle(&g_edge, theta_star, lo_e, hi_e).and_then(|th| edge(th, side)) {
+                    Some(pe) => sum += along(pe),
+                    None => {
+                        edges_ok = false;
+                        break;
+                    }
+                }
             }
+            edge_truth[e] = sum / ROW_MEAN_STEPS as f64;
         }
         if !edges_ok {
             excluded.no_crossing += 1;

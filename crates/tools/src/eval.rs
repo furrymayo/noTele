@@ -57,6 +57,7 @@
 use crate::report::context::{Context, ProcessEnv};
 use crate::report::{Dataset, EvidenceClass, Metric, Op};
 use crate::synth::colour;
+use crate::synth::court::FloorKind;
 use crate::synth::coverage::PaintSource;
 use crate::synth::measure::{
     self, Exclusions, FULL_COVERAGE, SAMPLE_SPACING_PX, Section, Stats, WindowMiss,
@@ -65,7 +66,7 @@ use crate::synth::raster::{self, Scene, Shading, Touch, Window};
 use crate::synth::sheet::{self, Tile};
 use crate::synth::shot::{Motion, Options, ShotSpec, SurfaceChoice, frame_time_s};
 use crate::synth::suite::{self, Manifest};
-use crate::synth::{clean_pass, load_sport, prepare, resolve_preset, truth};
+use crate::synth::{clean_pass, load_sport, prepare, resolve_preset, resolve_preset_with, truth};
 use notele_core::camera::CameraModel;
 use notele_core::field::{FieldModel, MarkingGeometry};
 use notele_core::geometry::SurfacePoint;
@@ -514,6 +515,16 @@ pub fn options_from_clip(clip: &Value) -> Result<Options, String> {
         shadows: shot["shadow"]["enabled"]
             .as_bool()
             .ok_or_else(|| bad("shot.shadow.enabled"))?,
+        // The court block (card M2-11) names the floor and the gloss level
+        // it was generated with; a clip without one is a turf clip.
+        floor: match shot["court"]["floor"].as_str() {
+            None => FloorKind::Turf,
+            Some(s) => FloorKind::parse(s).ok_or_else(|| bad("shot.court.floor"))?,
+        },
+        gloss: match shot["court"].get("gloss") {
+            None => None,
+            Some(g) => Some(g["gloss"].as_f64().ok_or_else(|| bad("shot.court.gloss.gloss"))?),
+        },
     })
 }
 
@@ -557,7 +568,18 @@ fn clip_job(dir: &Path, contact_sheet: bool) -> Result<Job, String> {
         .filter(|f| *f > 0)
         .ok_or_else(|| bad("frames"))?;
     let options = options_from_clip(&clip)?;
-    let (_, path) = resolve_preset(preset)?;
+    // `--param` overrides recorded by synth (M2-11); older clips have none.
+    let params: Vec<(String, String)> = clip["preset"]["params"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    Some((p["name"].as_str()?.to_owned(), p["value"].as_str()?.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (_, path) = resolve_preset_with(preset, &params)?;
     let sport = load_sport(&path)?;
     let (spec, field) = prepare(&sport, seed, frames, &options);
     let mut problems = Vec::new();
@@ -1342,7 +1364,7 @@ mod tests {
     #[test]
     fn clip_json_rebuilds_the_recorded_shot() {
         let root = crate::workspace::root().unwrap();
-        let sport = load_sport(&root.join("data/sports/toy.toml")).unwrap();
+        let sport = load_sport(&crate::synth::SportRef::file(root.join("data/sports/toy.toml"))).unwrap();
         for (seed, options) in [
             (3u64, Options::default()),
             (
@@ -1354,6 +1376,7 @@ mod tests {
                     noise_sigma_y: 0.0,
                     blur: false,
                     shadows: false,
+                    ..Options::default()
                 },
             ),
             (
@@ -1365,6 +1388,7 @@ mod tests {
                     noise_sigma_y: 1.5,
                     blur: true,
                     shadows: true,
+                    ..Options::default()
                 },
             ),
         ] {
@@ -1430,7 +1454,7 @@ mod tests {
     #[test]
     fn marking_graphics_cover_stripes_and_arcs() {
         let root = crate::workspace::root().unwrap();
-        let sport = load_sport(&root.join("data/sports/toy.toml")).unwrap();
+        let sport = load_sport(&crate::synth::SportRef::file(root.join("data/sports/toy.toml"))).unwrap();
         let (spec, field) = prepare(&sport, 1, 2, &Options::default());
         let scene = Scene::new(&spec, &field);
         let g = marking_graphics(&scene);
@@ -1441,7 +1465,7 @@ mod tests {
             .count();
         assert_eq!(arcs, 2);
         assert!(field_has_arcs(&field));
-        let ncaa = load_sport(&root.join("data/sports/ncaa.toml")).unwrap();
+        let ncaa = load_sport(&crate::synth::SportRef::file(root.join("data/sports/ncaa.toml"))).unwrap();
         assert!(!field_has_arcs(
             &ncaa.field_model(notele_core::field::SurfaceModel::Flat, 0)
         ));

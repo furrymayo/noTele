@@ -5,6 +5,7 @@
 //! the exact value; the tests here parse a pose back and check bit
 //! equality.
 
+use super::court::{CourtSpec, FloorKind};
 use super::coverage::{Paint, PaintSource, Xy};
 use super::raster::{FrameOut, Scene};
 use super::shot::{
@@ -383,6 +384,55 @@ pub fn shot_json(s: &ShotSpec) -> Value {
         })),
         "extender": s.extender.map(|e| json!({ "t_s": e.t_s, "factor": e.factor })),
         "crowd": s.crowd.map(|c| json!({ "margin_m": c.margin_m, "cell_m": c.cell_m })),
+        "court": s.court.as_ref().map(court_json),
+    })
+}
+
+/// The court block (card M2-11, D-038): floor kind, hardwood, lights,
+/// gloss and paint, enough to rebuild the shot and to read the recipe.
+fn court_json(c: &CourtSpec) -> Value {
+    let h = &c.hardwood;
+    json!({
+        "floor": FloorKind::Hardwood.as_str(),
+        "hardwood": {
+            "model": "strips along x of strip_width_m; boards of board_pitch_m with a hashed phase per strip; per-strip and per-board tone; stretched grain fading below two pixel footprints; dark joints; low-frequency wear",
+            "base_rgb": h.base_rgb,
+            "strip_width_m": h.strip_width_m,
+            "board_pitch_m": h.board_pitch_m,
+            "strip_tone_amp": h.strip_tone_amp,
+            "board_tone_amp": h.board_tone_amp,
+            "grain_amp": h.grain_amp,
+            "grain_wavelengths_m": h.grain_wavelengths_m.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+            "joint_half_width_m": h.joint_half_width_m,
+            "joint_darkening": h.joint_darkening,
+            "wear_amp": h.wear_amp,
+            "wear_wavelength_m": h.wear_wavelength_m,
+        },
+        "lighting": {
+            "model": "brightness = ambient + (1 - ambient) * direct / direct_max, direct = sum over lights of h^3 / (d^2 + h^2)^(3/2); no hard shadows",
+            "ambient": c.lighting.ambient,
+            "direct_max": c.lighting.direct_max,
+            "lights": c.lighting.lights.iter().map(|l| json!({
+                "centre": { "x_m": l.centre.x, "y_m": l.centre.y, "z_m": l.centre.z },
+                "radius_m": l.radius_m,
+                "rgb": l.rgb,
+            })).collect::<Vec<_>>(),
+        },
+        "gloss": {
+            "model": "floor = floor * (1 - w) + w * mirrored; w = gloss * (f0 + (1 - f0) * (1 - cos theta)^5); mirrored = players (nearest hit of the floor-mirrored ray against players shifted by a Gaussian of blur_m, 4x4 stratified per subframe inside the mirrored image boxes) else arena + lights (Gaussian highlight about each light's mirror image, sigma = radius + blur_m * distance / 4); reflections are floor in the matte and go to the reflection mask",
+            "gloss": c.gloss.gloss,
+            "fresnel_f0": c.gloss.fresnel_f0,
+            "blur_m": c.gloss.blur_m,
+            "light_gain": c.gloss.light_gain,
+        },
+        "paint": {
+            "lane_rgb": c.paint.lane_rgb,
+            "centre_rgb": c.paint.centre_rgb,
+            "three_point_rgb": c.paint.three_point_rgb,
+            "line_rgb": c.paint.line_rgb,
+            "boundary_rgb": c.paint.boundary_rgb,
+            "arc_rgb": c.paint.arc_rgb,
+        },
     })
 }
 
@@ -508,6 +558,12 @@ pub fn frame_json(
         "fallback_px": full.fallback_px,
         "unusable_px": full.unusable_px,
         "occluder_px": full.occluder_px,
+        "reflection_px": full.reflection_px,
+        "reflection_mean": if full.reflection.is_empty() {
+            Value::Null
+        } else {
+            json!(full.reflection.iter().sum::<f64>() / full.reflection.len() as f64)
+        },
         "markings": vis.iter().map(|v| json!({
             "id": v.id,
             "coverage_px": v.coverage_px,
@@ -568,7 +624,10 @@ mod tests {
     #[test]
     fn marking_geometries_round_trip_through_json() {
         let root = crate::workspace::root().unwrap();
-        let sport = crate::synth::load_sport(&root.join("data/sports/toy.toml")).unwrap();
+        let sport = crate::synth::load_sport(&crate::synth::SportRef::file(
+            root.join("data/sports/toy.toml"),
+        ))
+        .unwrap();
         let field = sport.field_model(SurfaceModel::Flat, 0);
         let mut arcs = 0;
         for m in &field.markings {
