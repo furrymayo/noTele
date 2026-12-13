@@ -9,6 +9,7 @@
 //! point, projection, distortion; `lint-types`): the one camera, lens and
 //! pose model is core's, used here as is.
 
+use super::court::{CourtSpec, DEFAULT_GLOSS, FloorKind};
 use super::coverage::{FieldDims, Xy};
 use notele_core::CameraId;
 use notele_core::camera::{
@@ -79,6 +80,11 @@ pub struct Options {
     pub noise_sigma_y: f64,
     pub blur: bool,
     pub shadows: bool,
+    /// The floor (card M2-11): turf, or a hardwood court with gloss.
+    pub floor: FloorKind,
+    /// `--gloss`; `None` is the floor's default (0.3 for hardwood, none for
+    /// turf, which has no gloss model).
+    pub gloss: Option<f64>,
 }
 
 impl Default for Options {
@@ -90,6 +96,19 @@ impl Default for Options {
             noise_sigma_y: 3.0,
             blur: true,
             shadows: true,
+            floor: FloorKind::Turf,
+            gloss: None,
+        }
+    }
+}
+
+impl Options {
+    /// The gloss in force: `--gloss`, else the floor's default.
+    pub fn gloss_level(&self) -> f64 {
+        match (self.gloss, self.floor) {
+            (Some(g), _) => g,
+            (None, FloorKind::Hardwood) => DEFAULT_GLOSS,
+            (None, FloorKind::Turf) => 0.0,
         }
     }
 }
@@ -373,6 +392,9 @@ pub struct ShotSpec {
     pub mount_shift: Option<MountShift>,
     pub extender: Option<Extender>,
     pub crowd: Option<CrowdSpec>,
+    /// The court floor (card M2-11): `Some` for a hardwood floor, `None`
+    /// for turf.
+    pub court: Option<CourtSpec>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -451,8 +473,13 @@ const FILL_PALETTE: [[f64; 3]; 4] = [
 impl ShotSpec {
     /// Derives the whole shot from the seed, the field's dimensions and the
     /// command-line options. Every value is a fixed function of
-    /// `(seed, frames, dims, opts)`.
+    /// `(seed, frames, dims, opts)`. A hardwood floor takes
+    /// [`generate_court`](Self::generate_court); the turf draw order is the
+    /// M1-04 one, unchanged.
     pub fn generate(seed: u64, frames: u32, dims: FieldDims, opts: &Options) -> ShotSpec {
+        if opts.floor == FloorKind::Hardwood {
+            return Self::generate_court(seed, frames, dims, opts);
+        }
         let mut rng = SplitMix64::new(seed);
         let hl = dims.half_length_m;
         let hw = dims.half_width_m;
@@ -482,9 +509,15 @@ impl ShotSpec {
         };
 
         let duration_s = frame_time_s(frames.max(1));
-        let path = generate_path(&mut rng, opts.motion, duration_s, hl, hw);
+        let path = generate_path(&mut rng, opts.motion, duration_s, hl, hw, (2500.0, 6000.0));
 
-        let occluders = generate_occluders(&mut rng, opts.occluders, &path, duration_s, hl, hw);
+        let occluders = generate_occluders(
+            &mut rng,
+            opts.occluders,
+            &path,
+            duration_s,
+            &OccluderDraw::football(hl, hw),
+        );
 
         let angle = rng.range(0.0, std::f64::consts::TAU);
         let shadow = ShadowSpec {
@@ -571,6 +604,156 @@ impl ShotSpec {
             mount_shift: None,
             extender: None,
             crowd: None,
+            court: None,
+        }
+    }
+
+    /// The court shot (card M2-11, D-038): a camera from a high side or a
+    /// low end position, a flat floor, the court's lights, paint and gloss,
+    /// players in jerseys that on some seeds come from the floor paint, the
+    /// same optics, path and shutter as the turf shot, no stadium shadow.
+    /// `opts.surface` must be flat (a court is flat, SPEC §4.2); `main`
+    /// refuses a crown before this is reached, and a `Crown(None)` default
+    /// is read as flat here.
+    pub fn generate_court(seed: u64, frames: u32, dims: FieldDims, opts: &Options) -> ShotSpec {
+        let mut rng = SplitMix64::new(seed);
+        let hl = dims.half_length_m;
+        let hw = dims.half_width_m;
+
+        let high_side = rng.unit() < 0.6;
+        let rotation_centre = if high_side {
+            FieldPoint::new(
+                rng.range(-0.25, 0.25) * hl,
+                -(hw + rng.range(5.0, 12.0)),
+                rng.range(4.5, 10.0),
+            )
+        } else {
+            let side = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+            FieldPoint::new(
+                side * (hl + rng.range(3.0, 8.0)),
+                rng.range(-3.0, 3.0),
+                rng.range(1.8, 3.5),
+            )
+        };
+        let mount = CameraMount {
+            camera: CameraId("synth".into()),
+            rotation_centre,
+            attitude: MountAttitude {
+                roll_rad: rng.range(-0.3, 0.3) * DEG,
+                pitch_rad: rng.range(-0.3, 0.3) * DEG,
+            },
+            nodal_offset_m: 0.15,
+        };
+        let optics = synthetic_optics(&mut rng);
+        let surface = SurfaceModel::Flat;
+
+        let duration_s = frame_time_s(frames.max(1));
+        let path = generate_path(&mut rng, opts.motion, duration_s, hl, hw, (1800.0, 4500.0));
+
+        let court = CourtSpec::generate(&mut rng, dims, opts.gloss_level());
+
+        let fill = logo_colours(&mut rng, &court);
+        let logos = vec![
+            LogoSpec {
+                centre: Xy::new(0.0, 0.0),
+                shape: LogoShape::Diamond {
+                    half_x_m: 1.2,
+                    half_y_m: 0.8,
+                },
+                rgb: fill.0,
+            },
+            LogoSpec {
+                centre: Xy::new(-0.4 * hl, 0.6 * hw),
+                shape: LogoShape::Ring {
+                    outer_m: 0.9,
+                    inner_m: 0.55,
+                },
+                rgb: fill.1,
+            },
+            LogoSpec {
+                centre: Xy::new(0.4 * hl, 0.6 * hw),
+                shape: LogoShape::Ring {
+                    outer_m: 0.9,
+                    inner_m: 0.55,
+                },
+                rgb: fill.1,
+            },
+        ];
+        let dressing = DressingSpec {
+            end_zones: false,
+            end_zone_rgb: fill.0,
+            logos,
+            numeral_stroke_fraction: 1.0 / 6.0,
+        };
+
+        // Jerseys: from the floor paint on about half the seeds.
+        let jerseys = if rng.unit() < 0.5 {
+            court.jersey_palette(&[fill.0, fill.1])
+        } else {
+            BODY_PALETTE.to_vec()
+        };
+        let occluders = generate_occluders(
+            &mut rng,
+            opts.occluders,
+            &path,
+            duration_s,
+            &OccluderDraw::court(hl, hw, jerseys),
+        );
+
+        let shadow = ShadowSpec {
+            enabled: opts.shadows,
+            stadium: None,
+            contact_radius_m: 0.40,
+            contact_darkening: 0.35,
+        };
+        let noise = NoiseSpec {
+            sigma_y_codes: opts.noise_sigma_y,
+            sigma_c_codes: opts.noise_sigma_y * 2.0 / 3.0,
+        };
+        let shutter = ShutterSpec {
+            open_s: 1.0 / 120.0,
+            blur: opts.blur,
+            px_per_subframe: 0.5,
+            max_subframes: 32,
+        };
+        // The turf block carries the surround, the arena interior above the
+        // horizon and the (unused) white paint colour; the floor itself is
+        // the court's.
+        let turf = TurfSpec {
+            base_rgb: court.hardwood.base_rgb,
+            variation_amp: 0.0,
+            variation_wavelength_m: 7.0,
+            stripe_pitch_m: 4.0,
+            stripe_contrast: 0.0,
+            stripe_phase_m: 0.0,
+            texture_amp: 0.0,
+            texture_wavelengths_m: Vec::new(),
+            surround_rgb: [0.20, 0.19, 0.19],
+            surround_amp: 0.06,
+            sky_low_rgb: [0.14, 0.14, 0.15],
+            sky_high_rgb: [0.07, 0.07, 0.08],
+            paint_rgb: court.paint.line_rgb,
+        };
+
+        ShotSpec {
+            seed,
+            frames,
+            motion: opts.motion,
+            raster: optics.raster,
+            mount,
+            optics,
+            surface,
+            path,
+            occluders,
+            shadow,
+            noise,
+            shutter,
+            turf,
+            dressing,
+            mount_shift: None,
+            extender: None,
+            crowd: None,
+            court: Some(court),
         }
     }
 
@@ -744,6 +927,7 @@ fn generate_path(
     duration_s: f64,
     hl: f64,
     hw: f64,
+    focal_px: (f64, f64),
 ) -> AimPath {
     // Keys every 0.25 s from t = 0 past the end of the clip, so the motion
     // per second does not depend on the clip length.
@@ -754,7 +938,7 @@ fn generate_path(
         rng.range(-0.45 * hl, 0.45 * hl),
         rng.range(-0.3 * hw, 0.3 * hw),
     );
-    let f0 = rng.log_range(2500.0, 6000.0);
+    let f0 = rng.log_range(focal_px.0, focal_px.1);
     let sign = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
     let mut keys = Vec::with_capacity(n_keys);
     match motion {
@@ -817,7 +1001,7 @@ fn generate_path(
             }
         }
         Motion::Mixed => {
-            let (lo, hi) = (2500.0_f64.ln(), 6000.0_f64.ln());
+            let (lo, hi) = (focal_px.0.ln(), focal_px.1.ln());
             let mut aim = aim0;
             let mut lf = f0.ln();
             let mut vx = rng.range(-1.2, 1.2);
@@ -838,13 +1022,73 @@ fn generate_path(
     AimPath { keys }
 }
 
+/// How occluders are drawn: the jersey palette, body sizes, spread about
+/// the aim path's centre and the clamp box.
+struct OccluderDraw {
+    body_palette: Vec<[f64; 3]>,
+    body_radius_m: (f64, f64),
+    shoulder_height_m: (f64, f64),
+    head_radius_m: (f64, f64),
+    spread_m: (f64, f64),
+    speed_mps: (f64, f64),
+    /// Positions are clamped to `|x| <= clamp.0`, `|y| <= clamp.1`.
+    clamp_m: (f64, f64),
+}
+
+impl OccluderDraw {
+    /// The M1-04 football occluders, unchanged.
+    fn football(hl: f64, hw: f64) -> OccluderDraw {
+        OccluderDraw {
+            body_palette: BODY_PALETTE.to_vec(),
+            body_radius_m: (0.22, 0.30),
+            shoulder_height_m: (1.35, 1.60),
+            head_radius_m: (0.11, 0.14),
+            spread_m: (14.0, 10.0),
+            speed_mps: (0.0, 9.0),
+            // `clamp_aim(p, hl + 3, hw + 2)`.
+            clamp_m: (hl + 3.0 - 5.0, hw + 2.0 - 4.0),
+        }
+    }
+
+    /// Court players (card M2-11): taller and leaner, spread over the court,
+    /// kept within a metre of the boundary lines.
+    fn court(hl: f64, hw: f64, jerseys: Vec<[f64; 3]>) -> OccluderDraw {
+        OccluderDraw {
+            body_palette: jerseys,
+            body_radius_m: (0.20, 0.26),
+            shoulder_height_m: (1.50, 1.75),
+            head_radius_m: (0.11, 0.13),
+            spread_m: (0.5 * hl, 0.6 * hw),
+            speed_mps: (0.0, 7.0),
+            clamp_m: (hl + 1.0, hw + 1.0),
+        }
+    }
+}
+
+/// Two logo colours for a court: the diamond's and the rings', each a team
+/// colour other than the lane's, or a light cream for the diamond.
+fn logo_colours(rng: &mut SplitMix64, court: &CourtSpec) -> ([f64; 3], [f64; 3]) {
+    let lane = court.paint.lane_rgb;
+    let others: Vec<[f64; 3]> = super::court::TEAM_PALETTE
+        .iter()
+        .copied()
+        .filter(|c| *c != lane)
+        .collect();
+    let ring = others[(rng.next_u64() % others.len() as u64) as usize];
+    let diamond = if rng.unit() < 0.5 {
+        [0.92, 0.90, 0.85]
+    } else {
+        others[(rng.next_u64() % others.len() as u64) as usize]
+    };
+    (diamond, ring)
+}
+
 fn generate_occluders(
     rng: &mut SplitMix64,
     count: u32,
     path: &AimPath,
     duration_s: f64,
-    hl: f64,
-    hw: f64,
+    draw: &OccluderDraw,
 ) -> Vec<OccluderSpec> {
     const KEY_DT: f64 = 0.5;
     let n_keys = ((duration_s / KEY_DT).ceil() as usize).max(1) + 1;
@@ -858,22 +1102,26 @@ fn generate_occluders(
             .fold((0.0, 0.0), |(sx, sy), k| (sx + k.aim.x, sy + k.aim.y));
         Xy::new(sx / n, sy / n)
     };
+    let n_pal = draw.body_palette.len().max(1) as u64;
     (0..count)
         .map(|id| {
-            let body_rgb = BODY_PALETTE[(rng.next_u64() % 8) as usize];
+            let body_rgb = draw.body_palette[(rng.next_u64() % n_pal) as usize];
             let head_rgb = HEAD_PALETTE[(rng.next_u64() % 3) as usize];
-            let body_radius_m = rng.range(0.22, 0.30);
-            let shoulder_height_m = rng.range(1.35, 1.60);
-            let head_radius_m = rng.range(0.11, 0.14);
+            let body_radius_m = rng.range(draw.body_radius_m.0, draw.body_radius_m.1);
+            let shoulder_height_m = rng.range(draw.shoulder_height_m.0, draw.shoulder_height_m.1);
+            let head_radius_m = rng.range(draw.head_radius_m.0, draw.head_radius_m.1);
             let mut p = Xy::new(
-                centre.x + rng.range(-14.0, 14.0),
-                centre.y + rng.range(-10.0, 10.0),
+                centre.x + rng.range(-draw.spread_m.0, draw.spread_m.0),
+                centre.y + rng.range(-draw.spread_m.1, draw.spread_m.1),
             );
-            let speed = rng.range(0.0, 9.0);
+            let speed = rng.range(draw.speed_mps.0, draw.speed_mps.1);
             let mut dir = rng.range(0.0, std::f64::consts::TAU);
             let mut keys = Vec::with_capacity(n_keys);
             for i in 0..n_keys {
-                p = clamp_aim(p, hl + 3.0, hw + 2.0);
+                p = Xy::new(
+                    p.x.clamp(-draw.clamp_m.0, draw.clamp_m.0),
+                    p.y.clamp(-draw.clamp_m.1, draw.clamp_m.1),
+                );
                 keys.push((i as f64 * dt, p));
                 dir += rng.range(-0.8, 0.8);
                 p = Xy::new(p.x + speed * dt * dir.cos(), p.y + speed * dt * dir.sin());

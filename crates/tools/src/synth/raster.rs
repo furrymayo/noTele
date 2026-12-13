@@ -2,7 +2,12 @@
 //! cast the pixel-corner rays once, clip every nearby marking against each
 //! pixel's footprint (exact area coverage, [`super::coverage`]), shade the
 //! turf, dressing and paint, add shadows, supersample the occluders near
-//! their image boxes, and average the subframes over the shutter.
+//! their image boxes, and average the subframes over the shutter. With a
+//! court (card M2-11, D-038) the floor is hardwood under indoor lights, the
+//! lines take the court's colours, and the gloss pass adds mirrored,
+//! darkened and blurred reflections of players and lights (supersampled
+//! inside the mirrored occluders' image boxes), which go to the reflection
+//! mask and never to the matte.
 //!
 //! One coverage function serves the full render and the clean measurement
 //! render ([`Shading::Clean`]); only shading inputs differ (D4.3). Every
@@ -10,6 +15,7 @@
 //! fixed bands of [`BAND_ROWS`] rows whatever the thread count, so the
 //! output bytes do not depend on threads (D11).
 
+use super::court::{self, CourtSpec};
 use super::coverage::{
     Bbox, Clipper, FieldDims, Paint, PaintLayer, Quad, SpatialIndex, Xy, build_paints, field_dims,
 };
@@ -27,6 +33,9 @@ pub const MAX_FOOTPRINT_EDGE_M: f64 = 1.0;
 pub const FALLBACK_GRID: u32 = 16;
 /// Stratified samples per side for occluder pixels (4 x 4 per subframe).
 pub const OCCLUDER_GRID: u32 = 4;
+/// Stratified samples per side for the gloss reflections of occluders
+/// (card M2-11; 4 x 4 per subframe inside the mirrored occluders' boxes).
+pub const REFLECT_GRID: u32 = 4;
 /// Rows per work band; fixed so thread count cannot change any byte.
 pub const BAND_ROWS: u32 = 8;
 /// Clean-pass turf: a grey whose Y' code is exactly 152 (`876 * 88/876`),
@@ -84,7 +93,7 @@ pub struct Scene<'a> {
 
 impl<'a> Scene<'a> {
     pub fn new(spec: &'a ShotSpec, field: &'a FieldModel) -> Scene<'a> {
-        let paints = build_paints(field, &spec.dressing);
+        let paints = build_paints(field, &spec.dressing, spec.court.as_ref());
         let index = SpatialIndex::build(&paints, &field.extent, 1.0);
         Scene {
             spec,
@@ -116,6 +125,10 @@ pub struct FrameOut {
     pub rgb: Vec<[f64; 3]>,
     /// Occluder weight per pixel, `(1/K) Σ m_s` (D5).
     pub matte: Vec<f64>,
+    /// Reflection mask per pixel (card M2-11, D-038 d): the share of the
+    /// pixel's light that is reflection of players or lights, `(1/K) Σ r_s`.
+    /// Empty without a court. Never part of the matte.
+    pub reflection: Vec<f64>,
     pub subframes: u32,
     pub shutter: (f64, f64),
     /// The ground-truth pose: at `t_s`.
@@ -130,6 +143,8 @@ pub struct FrameOut {
     pub unusable_px: u64,
     /// Pixels that were supersampled for occluders.
     pub occluder_px: u64,
+    /// Pixels with a non-zero reflection mask.
+    pub reflection_px: u64,
 }
 
 /// A pixel-corner ray's hit: surface `(x, y)` (NaN when the ray misses the
@@ -211,6 +226,9 @@ struct SubframeCtx {
     cast: RayCaster,
     occluders: Vec<OccluderState>,
     boxes: Vec<Option<PixelBox>>,
+    /// Image boxes of the occluders mirrored in the floor (court gloss);
+    /// empty without reflections.
+    refl_boxes: Vec<Option<PixelBox>>,
 }
 
 /// Per-thread working memory, reused across bands, plus the thread's
@@ -268,6 +286,10 @@ pub fn render_frame(
         Shading::Full => spec.subframe_times(frame, k),
         Shading::Clean => vec![t_s],
     };
+    let gloss = spec
+        .court
+        .as_ref()
+        .filter(|c| c.gloss.gloss > 0.0 && shading == Shading::Full);
     let mut subs = Vec::with_capacity(times.len());
     for (i, t) in times.iter().enumerate() {
         let cam = spec
@@ -282,11 +304,20 @@ pub fn render_frame(
             .zip(spec.occluders.iter())
             .map(|(s, o)| occluder_box(&cam, o, s, &window))
             .collect();
+        let refl_boxes = match gloss {
+            Some(c) => occluders
+                .iter()
+                .zip(spec.occluders.iter())
+                .map(|(s, o)| reflection_box(&cam, o, s, c.gloss.blur_m, &window))
+                .collect(),
+            None => Vec::new(),
+        };
         subs.push(SubframeCtx {
             index: i as u32,
             cast: RayCaster::new(cam),
             occluders,
             boxes,
+            refl_boxes,
         });
     }
     let ground = spec
@@ -308,11 +339,27 @@ pub fn render_frame(
     let w = window.width as usize;
     let mut rgb = vec![[0.0f64; 3]; window.pixels()];
     let mut matte = vec![0.0f64; window.pixels()];
+    // The reflection mask exists for a court in the full pass only.
+    let with_reflection = spec.court.is_some() && shading == Shading::Full;
+    let mut reflection = if with_reflection {
+        vec![0.0f64; window.pixels()]
+    } else {
+        Vec::new()
+    };
+    let refl_chunks: Vec<Option<&mut [f64]>> = if with_reflection {
+        reflection
+            .chunks_mut(BAND_ROWS as usize * w)
+            .map(Some)
+            .collect()
+    } else {
+        (0..n_bands).map(|_| None).collect()
+    };
     #[allow(clippy::type_complexity)]
-    let slots: Vec<Mutex<Option<(&mut [[f64; 3]], &mut [f64])>>> = rgb
+    let slots: Vec<Mutex<Option<(&mut [[f64; 3]], &mut [f64], Option<&mut [f64]>)>>> = rgb
         .chunks_mut(BAND_ROWS as usize * w)
         .zip(matte.chunks_mut(BAND_ROWS as usize * w))
-        .map(|(r, m)| Mutex::new(Some((r, m))))
+        .zip(refl_chunks)
+        .map(|((r, m), f)| Mutex::new(Some((r, m, f))))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<Scratch>();
@@ -330,7 +377,7 @@ pub fn render_frame(
                         break;
                     }
                     let taken = slots[b].lock().ok().and_then(|mut g| g.take());
-                    let Some((rgb_band, matte_band)) = taken else {
+                    let Some((rgb_band, matte_band, refl_band)) = taken else {
                         break;
                     };
                     render_band(
@@ -342,6 +389,7 @@ pub fn render_frame(
                         b,
                         rgb_band,
                         matte_band,
+                        refl_band,
                         &mut scratch,
                     );
                 }
@@ -356,6 +404,7 @@ pub fn render_frame(
         window,
         rgb: Vec::new(),
         matte: Vec::new(),
+        reflection: Vec::new(),
         subframes: k,
         shutter: spec.shutter_interval(frame),
         ptz: ground.pose.ptz,
@@ -365,6 +414,7 @@ pub fn render_frame(
         fallback_px: 0,
         unusable_px: 0,
         occluder_px: 0,
+        reflection_px: 0,
     };
     let mut bands_done = 0;
     for s in rx.iter() {
@@ -384,8 +434,13 @@ pub fn render_frame(
     for m in &mut matte {
         *m = m.clamp(0.0, 1.0);
     }
+    for r in &mut reflection {
+        *r = r.clamp(0.0, 1.0);
+    }
+    out.reflection_px = reflection.iter().filter(|&&r| r > 0.0).count() as u64;
     out.rgb = rgb;
     out.matte = matte;
+    out.reflection = reflection;
     out.touches.sort_unstable_by_key(|a| (a.pixel, a.paint));
     Ok(out)
 }
@@ -423,6 +478,7 @@ fn render_band(
     band: usize,
     rgb_out: &mut [[f64; 3]],
     matte_out: &mut [f64],
+    refl_out: Option<&mut [f64]>,
     scratch: &mut Scratch,
 ) {
     let w = window.width as usize;
@@ -431,6 +487,7 @@ fn render_band(
     scratch.bands += 1;
     let inv_k = 1.0 / subs.len() as f64;
     let surface = &scene.spec.surface;
+    let mut refl_out = refl_out;
     for sub in subs {
         scratch.corners.clear();
         for r in 0..=rows {
@@ -459,6 +516,9 @@ fn render_band(
                 acc[1] += shade.rgb[1] * inv_k;
                 acc[2] += shade.rgb[2] * inv_k;
                 matte_out[idx] += shade.matte * inv_k;
+                if let Some(refl) = refl_out.as_deref_mut() {
+                    refl[idx] += shade.reflection * inv_k;
+                }
                 if shade.fallback {
                     scratch.fallback_px += 1;
                 }
@@ -485,6 +545,8 @@ fn render_band(
 struct PixelShade {
     rgb: [f64; 3],
     matte: f64,
+    /// Reflection mask value (0 without a court).
+    reflection: f64,
     fallback: bool,
     unusable: bool,
     supersampled: bool,
@@ -629,16 +691,28 @@ fn shade_pixel(
         }
     }
     let white = white.min(1.0);
+    let court = spec.court.as_ref();
 
+    let mut reflection = 0.0;
     let mut rgb = match shading {
         Shading::Clean => lerp3(CLEAN_TURF_RGB, CLEAN_PAINT_RGB, white),
         Shading::Full => {
             let turf = &spec.turf;
+            let on_floor = centre.is_some_and(|c| {
+                scene
+                    .field
+                    .extent
+                    .contains(notele_core::geometry::SurfacePoint::new(c.x, c.y))
+            });
             let mut rgb = match centre {
                 Some(c) => {
-                    let sp = notele_core::geometry::SurfacePoint::new(c.x, c.y);
-                    if scene.field.extent.contains(sp) {
-                        turf_colour(spec, c, footprint_m)
+                    if on_floor {
+                        match court {
+                            Some(ct) => {
+                                court::hardwood_colour(spec.seed, &ct.hardwood, c, footprint_m)
+                            }
+                            None => turf_colour(spec, c, footprint_m),
+                        }
                     } else if let Some(crowd) = spec.crowd
                         && outside_by(&scene.field.extent, c) > crowd.margin_m
                     {
@@ -684,12 +758,46 @@ fn shade_pixel(
                     }
                 }
             }
-            rgb = lerp3(rgb, turf.paint_rgb, white);
+            match court {
+                // Court lines carry their own colours (D-038 c).
+                Some(_) => {
+                    for &(k, c) in &scratch.hits {
+                        if let Some(p) = scene.paints.get(k as usize)
+                            && p.layer == PaintLayer::White
+                        {
+                            rgb = lerp3(rgb, p.rgb, c);
+                        }
+                    }
+                }
+                None => rgb = lerp3(rgb, turf.paint_rgb, white),
+            }
+            if let (Some(ct), Some(c)) = (court, centre)
+                && on_floor
+            {
+                // Indoor lighting (D-038 e): gentle falloff, no hard shadow.
+                let f = ct.lighting.factor(c);
+                rgb = [rgb[0] * f, rgb[1] * f, rgb[2] * f];
+            }
             if spec.shadow.enabled
                 && let Some(c) = centre
             {
                 let f = shadow_factor(spec, &sub.occluders, c);
                 rgb = [rgb[0] * f, rgb[1] * f, rgb[2] * f];
+            }
+            // Gloss (D-038 d): the finish mirrors the arena, the lights and
+            // the players, under the paint and the lines alike. Reflections
+            // are floor: they never enter the matte.
+            if let (Some(ct), Some(c)) = (court, centre)
+                && on_floor
+                && ct.gloss.gloss > 0.0
+            {
+                let g = gloss_reflection(scene, sub, frame, px, py, c, ct);
+                rgb = [
+                    rgb[0] * (1.0 - g.weight) + g.rgb[0],
+                    rgb[1] * (1.0 - g.weight) + g.rgb[1],
+                    rgb[2] * (1.0 - g.weight) + g.rgb[2],
+                ];
+                reflection = g.mask;
             }
             rgb
         }
@@ -748,14 +856,216 @@ fn shade_pixel(
             (1.0 - matte) * rgb[1] + occ_rgb[1] * inv,
             (1.0 - matte) * rgb[2] + occ_rgb[2] * inv,
         ];
+        // A player in front covers the reflection behind.
+        reflection *= 1.0 - matte;
     }
     PixelShade {
         rgb,
         matte,
+        reflection,
         fallback,
         unusable,
         supersampled,
     }
+}
+
+/// The gloss term of one floor pixel.
+struct GlossTerm {
+    /// The reflectance `w` at this pixel: the floor colour is scaled by
+    /// `1 - w` and `rgb` added.
+    weight: f64,
+    /// `w` times the mirrored radiance: arena, lights and players.
+    rgb: [f64; 3],
+    /// The reflection mask: `w` times the share of the mirrored rays that
+    /// meet a player, plus the lights' highlight, in `[0, 1]`.
+    mask: f64,
+}
+
+/// The reflection in the finish at floor point `c` of pixel `(px, py)`
+/// (D-038 d). The view ray at the pixel centre gives the Schlick weight and
+/// the mirrored direction; the lights' highlight is evaluated along that
+/// one direction. Where a mirrored occluder's image box contains the pixel,
+/// the mirrored rays are supersampled on a stratified grid, each sample
+/// tested against the players shifted by a hashed Gaussian offset of
+/// `blur_m` (the finish's blur), the nearest hit's colour taken.
+#[allow(clippy::too_many_arguments)]
+fn gloss_reflection(
+    scene: &Scene<'_>,
+    sub: &SubframeCtx,
+    frame: u32,
+    px: i64,
+    py: i64,
+    c: Xy,
+    court: &CourtSpec,
+) -> GlossTerm {
+    let spec = scene.spec;
+    let p = FieldPoint::new(c.x, c.y, 0.0);
+    let Some(centre_ray) = sub
+        .cast
+        .ray(ImagePoint::new(px as f64 + 0.5, py as f64 + 0.5))
+    else {
+        return GlossTerm {
+            weight: 0.0,
+            rgb: [0.0; 3],
+            mask: 0.0,
+        };
+    };
+    let d = centre_ray.direction;
+    let w = court.gloss.weight(-d.z);
+    let m = court::mirror(d);
+    let (light, light_rgb) = court::light_highlight(court, p, m);
+    let arena = spec.turf.sky_high_rgb;
+
+    // Players: supersample where a mirrored box contains the pixel.
+    let mut player_frac = 0.0;
+    let mut player_rgb = [0.0; 3];
+    if sub.refl_boxes.iter().flatten().any(|b| b.contains(px, py)) {
+        let n = REFLECT_GRID;
+        let inv = 1.0 / f64::from(n * n);
+        let pixel_index = py * i64::from(spec.raster.width) + px;
+        let mut hits = 0u32;
+        let sigma = court.gloss.blur_m;
+        for a in 0..n {
+            for b in 0..n {
+                let s = i64::from(a * n + b);
+                let jx = hash::unit(hash::hash(
+                    spec.seed,
+                    Stream::ReflectJitter as u64,
+                    &[i64::from(frame), i64::from(sub.index), pixel_index, s, 0],
+                ));
+                let jy = hash::unit(hash::hash(
+                    spec.seed,
+                    Stream::ReflectJitter as u64,
+                    &[i64::from(frame), i64::from(sub.index), pixel_index, s, 1],
+                ));
+                let u = px as f64 + (f64::from(a) + jx) / f64::from(n);
+                let v = py as f64 + (f64::from(b) + jy) / f64::from(n);
+                let Some(ray) = sub.cast.ray(ImagePoint::new(u, v)) else {
+                    continue;
+                };
+                let Some(h) = spec.surface.intersect(&ray) else {
+                    continue;
+                };
+                // Blur: shift the player by a Gaussian offset per sample
+                // (two independent deviates from four hashes).
+                let key = |k: i64| {
+                    hash::hash(
+                        spec.seed,
+                        Stream::ReflectBlur as u64,
+                        &[i64::from(frame), i64::from(sub.index), pixel_index, s, k],
+                    )
+                };
+                let ox = hash::gaussian(key(0), key(1));
+                let oy = hash::gaussian(key(2), key(3));
+                let mirrored = FieldRay {
+                    origin: FieldPoint::new(h.x, h.y, 0.0),
+                    direction: court::mirror(ray.direction),
+                };
+                let mut best: Option<(f64, [f64; 3])> = None;
+                for ((o, st), bx) in spec
+                    .occluders
+                    .iter()
+                    .zip(&sub.occluders)
+                    .zip(&sub.refl_boxes)
+                {
+                    if !bx.is_some_and(|b| b.contains(px, py)) {
+                        continue;
+                    }
+                    let shifted = OccluderState {
+                        base: FieldPoint::new(
+                            st.base.x + sigma * ox,
+                            st.base.y + sigma * oy,
+                            st.base.z,
+                        ),
+                        ..*st
+                    };
+                    if let Some((t, col)) = hit_occluder(o, &shifted, &mirrored)
+                        && best.is_none_or(|(bt, _)| t < bt)
+                    {
+                        best = Some((t, col));
+                    }
+                }
+                if let Some((_, col)) = best {
+                    hits += 1;
+                    player_rgb[0] += col[0];
+                    player_rgb[1] += col[1];
+                    player_rgb[2] += col[2];
+                }
+            }
+        }
+        player_frac = f64::from(hits) * inv;
+        player_rgb = [
+            player_rgb[0] * inv,
+            player_rgb[1] * inv,
+            player_rgb[2] * inv,
+        ];
+    }
+    // Mirrored radiance: players where they are, else the arena, plus the
+    // lights (additive, they are far brighter than the floor).
+    let bg = 1.0 - player_frac;
+    let rgb = [
+        w * (player_rgb[0] + bg * (arena[0] + light * light_rgb[0])),
+        w * (player_rgb[1] + bg * (arena[1] + light * light_rgb[1])),
+        w * (player_rgb[2] + bg * (arena[2] + light * light_rgb[2])),
+    ];
+    let mask = (w * (player_frac + bg * light.min(1.0))).clamp(0.0, 1.0);
+    GlossTerm {
+        weight: w,
+        rgb,
+        mask,
+    }
+}
+
+/// The image box of an occluder mirrored in the floor (`z` negated), grown
+/// by three blur sigmas, within the window.
+fn reflection_box(
+    cam: &CameraModel,
+    o: &OccluderSpec,
+    s: &OccluderState,
+    blur_m: f64,
+    window: &Window,
+) -> Option<PixelBox> {
+    let r = o.radius_m() + 3.0 * blur_m;
+    let h = o.height_m();
+    let mut pts = Vec::with_capacity(8);
+    let mut all = true;
+    for dx in [-r, r] {
+        for dy in [-r, r] {
+            for dz in [0.0, -h] {
+                let p = FieldPoint::new(s.base.x + dx, s.base.y + dy, -s.base.z + dz);
+                match cam.project(p) {
+                    Some(px) => pts.push(px),
+                    None => all = false,
+                }
+            }
+        }
+    }
+    let wx0 = i64::from(window.x0);
+    let wy0 = i64::from(window.y0);
+    let wx1 = wx0 + i64::from(window.width) - 1;
+    let wy1 = wy0 + i64::from(window.height) - 1;
+    if !all {
+        let mid = FieldPoint::new(s.base.x, s.base.y, -s.base.z - 0.5 * h);
+        if cam.field_to_camera(mid).z <= 0.0 {
+            return None;
+        }
+        return Some(PixelBox {
+            x0: wx0,
+            y0: wy0,
+            x1: wx1,
+            y1: wy1,
+        });
+    }
+    let m = OCCLUDER_BOX_MARGIN_PX;
+    let u0 = pts.iter().map(|p| p.u).fold(f64::INFINITY, f64::min) - m;
+    let u1 = pts.iter().map(|p| p.u).fold(f64::NEG_INFINITY, f64::max) + m;
+    let v0 = pts.iter().map(|p| p.v).fold(f64::INFINITY, f64::min) - m;
+    let v1 = pts.iter().map(|p| p.v).fold(f64::NEG_INFINITY, f64::max) + m;
+    let x0 = (u0.floor() as i64).max(wx0);
+    let x1 = (u1.ceil() as i64).min(wx1);
+    let y0 = (v0.floor() as i64).max(wy0);
+    let y1 = (v1.ceil() as i64).min(wy1);
+    (x0 <= x1 && y0 <= y1).then_some(PixelBox { x0, y0, x1, y1 })
 }
 
 /// How far `c` lies outside `extent` (Chebyshev distance; 0 inside).

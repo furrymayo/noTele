@@ -11,6 +11,7 @@
 //! The same function serves every pass (the full render and the clean
 //! measurement render, D4.3); only shading inputs differ.
 
+use super::court::{self, CourtSpec};
 use super::shot::{DressingSpec, LogoShape};
 use notele_core::field::{
     ArcBand, ArcSide, FieldExtent, FieldModel, MarkingClass, MarkingGeometry,
@@ -458,14 +459,15 @@ pub struct FieldDims {
 /// A full-width transverse `Line` marking: constant `x`, spanning the
 /// field's width.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Transverse {
-    x: f64,
-    width_m: f64,
-    y0: f64,
-    y1: f64,
+pub struct Transverse {
+    pub x: f64,
+    pub width_m: f64,
+    pub y0: f64,
+    pub y1: f64,
 }
 
-fn transverse_lines(field: &FieldModel) -> Vec<Transverse> {
+/// The full-width transverse `Line` stripes (at least 0.9 of the longest).
+pub fn transverse_lines(field: &FieldModel) -> Vec<Transverse> {
     let mut all = Vec::new();
     for m in &field.markings {
         if m.class != MarkingClass::Line {
@@ -633,9 +635,17 @@ pub fn end_zone_rects(field: &FieldModel) -> Vec<Bbox> {
 }
 
 /// Every paint of the scene: the field model's markings (white paint,
-/// glyph boxes as outline frames) followed by the dressing regions.
-pub fn build_paints(field: &FieldModel, dressing: &DressingSpec) -> Vec<Paint> {
+/// glyph boxes as outline frames) followed by the dressing regions. With a
+/// court (card M2-11, D-038) the markings carry the court's line colours and
+/// the court's fills (three-point areas, lanes, centre disc) come before the
+/// logos.
+pub fn build_paints(
+    field: &FieldModel,
+    dressing: &DressingSpec,
+    court: Option<&CourtSpec>,
+) -> Vec<Paint> {
     let white = [1.0, 1.0, 1.0];
+    let frame = court.and_then(|_| court::court_frame(field));
     let mut out = Vec::with_capacity(field.markings.len() + 8);
     for (k, m) in field.markings.iter().enumerate() {
         let parts = match &m.geometry {
@@ -677,13 +687,49 @@ pub fn build_paints(field: &FieldModel, dressing: &DressingSpec) -> Vec<Paint> {
                 }
             }
         };
+        let rgb = court.map_or(white, |c| court::line_rgb(&c.paint, m, frame));
         out.push(Paint::new(
             m.id.clone(),
             PaintSource::Marking(k),
             PaintLayer::White,
-            white,
+            rgb,
             parts,
         ));
+    }
+    if let Some(c) = court {
+        let regions = court::court_regions(field);
+        if let Some(rgb) = c.paint.three_point_rgb {
+            for (k, poly) in regions.three_point.into_iter().enumerate() {
+                out.push(Paint::new(
+                    format!("dressing/three_point_area#{k}"),
+                    PaintSource::Dressing,
+                    PaintLayer::Fill,
+                    rgb,
+                    vec![PaintPart::new(poly, 1.0)],
+                ));
+            }
+        }
+        for (k, poly) in regions.lanes.into_iter().enumerate() {
+            out.push(Paint::new(
+                format!("dressing/lane#{k}"),
+                PaintSource::Dressing,
+                PaintLayer::Fill,
+                c.paint.lane_rgb,
+                vec![PaintPart::new(poly, 1.0)],
+            ));
+        }
+        if let Some((centre, radius_m)) = regions.centre_disc {
+            out.push(Paint::new(
+                "dressing/centre_disc#0".to_owned(),
+                PaintSource::Dressing,
+                PaintLayer::Fill,
+                c.paint.centre_rgb,
+                vec![PaintPart::new(
+                    court::centre_disc_polygon(centre, radius_m),
+                    1.0,
+                )],
+            ));
+        }
     }
     if dressing.end_zones {
         for (k, r) in end_zone_rects(field).iter().enumerate() {

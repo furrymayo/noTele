@@ -41,6 +41,19 @@ pub enum Stream {
     NoiseCr = 20,
     /// Crowd texture cells on the surround (card M1-05).
     Crowd = 21,
+    /// Hardwood: per-strip board phase and tone (card M2-11).
+    HardwoodStrip = 22,
+    /// Hardwood: per-board tone.
+    HardwoodBoard = 23,
+    /// Hardwood: grain value noise, one stream per octave (added to this
+    /// base; two octaves).
+    HardwoodGrain = 24,
+    /// Hardwood: low-frequency finish wear.
+    HardwoodWear = 26,
+    /// Stratified-sample jitter for the reflection supersampling.
+    ReflectJitter = 27,
+    /// Gaussian offset that blurs a reflected player.
+    ReflectBlur = 28,
 }
 
 /// The hash of integer coordinates under a seed and stream.
