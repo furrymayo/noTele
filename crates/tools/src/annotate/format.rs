@@ -46,9 +46,17 @@ pub struct SportRef {
 /// What an annotated spot is on the field.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Feature {
-    /// Where the centre lines of two stripe markings cross (extended if
-    /// the paint stops short of the crossing).
-    Crossing { a: String, b: String },
+    /// Where the centre lines of two markings (stripes or arcs) cross: two
+    /// stripes on their extended centre lines; with an arc involved, within
+    /// the paint of both. A circle and a line, or two circles, can meet
+    /// twice: `which` (card M2-13a) is the index into the candidates
+    /// ordered by angle along the first arc's sweep from its start,
+    /// required when there are two or more, absent when there is one.
+    Crossing {
+        a: String,
+        b: String,
+        which: Option<u32>,
+    },
     /// The centre of a stripe marking (the midpoint of its centre line);
     /// meant for short marks.
     Centre { marking: String },
@@ -65,7 +73,12 @@ impl Feature {
     /// A short human-readable name, for messages.
     pub fn describe(&self) -> String {
         match self {
-            Feature::Crossing { a, b } => format!("crossing {a} x {b}"),
+            Feature::Crossing { a, b, which: None } => format!("crossing {a} x {b}"),
+            Feature::Crossing {
+                a,
+                b,
+                which: Some(k),
+            } => format!("crossing {a} x {b} #{k}"),
             Feature::Centre { marking } => format!("centre of {marking}"),
         }
     }
@@ -73,9 +86,10 @@ impl Feature {
     /// The same feature whatever the order of a crossing's markings.
     pub fn canonical(&self) -> Feature {
         match self {
-            Feature::Crossing { a, b } if b < a => Feature::Crossing {
+            Feature::Crossing { a, b, which } if b < a => Feature::Crossing {
                 a: b.clone(),
                 b: a.clone(),
+                which: *which,
             },
             other => other.clone(),
         }
@@ -161,7 +175,7 @@ pub struct Annotations {
 
 /// Written into every file so a reader without this source knows the
 /// coordinate convention.
-pub const ABOUT: &str = "notele-tools annotate (docs/DECISIONS.md D-028). Image positions use docs/SPEC.md 4.4: full-raster pixels, origin at the top-left corner of the top-left pixel, pixel (i, j) centred at (i + 0.5, j + 0.5). Frame numbers count the clip's video frames from 0. Features are named by marking id.";
+pub const ABOUT: &str = "notele-tools annotate (docs/DECISIONS.md D-028). Image positions use docs/SPEC.md 4.4: full-raster pixels, origin at the top-left corner of the top-left pixel, pixel (i, j) centred at (i + 0.5, j + 0.5). Frame numbers count the clip's video frames from 0. Features are named by marking id. A crossing of two markings that meet twice (an arc and a line, two arcs) carries `which`: the index of the crossing meant, ordered by angle along the first arc's sweep from its start.";
 
 // ---------------------------------------------------------------------------
 // Writing
@@ -180,9 +194,12 @@ fn spot_json(s: &Spot) -> Value {
     let mut m = Map::new();
     m.insert("kind".into(), json!(s.feature.kind()));
     match &s.feature {
-        Feature::Crossing { a, b } => {
+        Feature::Crossing { a, b, which } => {
             m.insert("a".into(), json!(a));
             m.insert("b".into(), json!(b));
+            if let Some(k) = which {
+                m.insert("which".into(), json!(k));
+            }
         }
         Feature::Centre { marking } => {
             m.insert("marking".into(), json!(marking));
@@ -272,6 +289,12 @@ impl<'a> Obj<'a> {
             .ok_or_else(|| format!("{}: missing key `{key}`", self.at))
     }
 
+    /// An optional key: `None` when absent.
+    fn maybe(&mut self, key: &'static str) -> Option<&'a Value> {
+        self.taken.push(key);
+        self.map.get(key)
+    }
+
     fn here(&self, key: &str) -> String {
         format!("{}.{key}", self.at)
     }
@@ -297,6 +320,18 @@ impl<'a> Obj<'a> {
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| format!("{at}: expected a whole number from 0 to 4294967295"))
+    }
+
+    /// An optional whole number from 0 to 4294967295.
+    fn maybe_u32(&mut self, key: &'static str) -> Result<Option<u32>, String> {
+        let at = self.here(key);
+        self.maybe(key)
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| format!("{at}: expected a whole number from 0 to 4294967295"))
+            })
+            .transpose()
     }
 
     fn f64(&mut self, key: &'static str) -> Result<f64, String> {
@@ -359,6 +394,7 @@ fn read_spot(v: &Value, at: &str) -> Result<Spot, String> {
         "crossing" => Feature::Crossing {
             a: o.str("a")?,
             b: o.str("b")?,
+            which: o.maybe_u32("which")?,
         },
         "centre" => Feature::Centre {
             marking: o.str("marking")?,

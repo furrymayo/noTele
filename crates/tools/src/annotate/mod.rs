@@ -13,6 +13,11 @@
 //! - `annotate simulate <synth clip>` annotates a synthetic clip by
 //!   simulated clicks through the same snap and file path, then measures
 //!   the result against the ground truth (limit 0.5 px).
+//!
+//! Card M2-13a adds the court: arc markings (centre and free-throw
+//! circles, three-point and restricted-area arcs) can be traced and
+//! crossed, a crossing that an arc makes twice carries `which`, and the
+//! snap reads paint darker than the ground as well as lighter.
 
 pub mod check;
 pub mod clip;
@@ -24,7 +29,7 @@ pub mod snap;
 #[cfg(test)]
 mod tests;
 
-use check::{FieldIndex, SynthTruth, TRUTH_LIMIT_PX, stats, validate};
+use check::{FieldIndex, MISS_KINDS, SynthTruth, TRUTH_LIMIT_PX, stats, validate};
 use clip::ClipSource;
 use format::{Annotations, ClipRef, SportRef};
 use notele_core::field::SurfaceModel;
@@ -81,7 +86,15 @@ usage:
 
 <clip> is a video file or a `synth` clip directory. --frames takes frame
 numbers counted from 0: `0,30,120-180:30`. Default: 8 evenly spaced frames,
-plus any already annotated.";
+plus any already annotated.
+
+Sports: the football presets ncaa, nfl, nfhs (and toy), or a court by name
+(bb-ncaa, bb-nfhs, bb-nba: data/sports/basketball.toml with that preset).
+On a court the arcs (centre_circle, free_throw_circle, three_point_arc,
+restricted_area_arc) are traced with the Line tool and crossed with a stripe
+or another arc; where the two meet twice (a circle and a line) the field map
+numbers the two crossings and the point records `which` one. Paint darker
+than the floor is snapped like lighter paint.";
 
 struct Opts {
     positional: Vec<String>,
@@ -380,6 +393,20 @@ fn report_truth(truth: &SynthTruth, a: &Annotations, idx: &FieldIndex) -> bool {
                 s.count, s.max, s.rms, s.p95
             );
         }
+    }
+    // By kind (card M2-13a: arc crossings and arc samples must show up in
+    // the report, a count of zero included).
+    for kind in MISS_KINDS {
+        let v: Vec<f64> = misses
+            .iter()
+            .filter(|m| m.kind == kind)
+            .map(|m| m.error_px)
+            .collect();
+        let s = stats(&v);
+        println!(
+            "  truth by kind: {kind}: {} positions, max {:.3} px, rms {:.3} px, p95 {:.3} px",
+            s.count, s.max, s.rms, s.p95
+        );
     }
     let over: Vec<_> = misses
         .iter()

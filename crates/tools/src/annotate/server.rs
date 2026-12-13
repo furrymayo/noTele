@@ -5,10 +5,11 @@
 //! a JSON content type (cross-site form posts). On a remote machine,
 //! forward the port over ssh.
 //!
-//! Routes: `GET /` (the page), `GET /api/session` (clip, frames, markings,
-//! current annotations), `GET /frame/<n>.bmp`, `POST /api/snap`,
-//! `POST /api/save` (validate, then write the file atomically),
-//! `POST /api/quit`.
+//! Routes: `GET /` (the page), `GET /api/session` (clip, frames, markings
+//! with their stripes and arcs, current annotations), `GET /frame/<n>.bmp`,
+//! `POST /api/snap` (`curved` for an arc marking), `POST /api/candidates`
+//! (where two markings cross, for `which`, card M2-13a), `POST /api/save`
+//! (validate, then write the file atomically), `POST /api/quit`.
 
 use super::check::{FieldIndex, class_name, validate};
 use super::clip::ClipSource;
@@ -140,6 +141,10 @@ impl Session {
                     "stripe": m.stripe.map(|s| json!({
                         "a": [s.a.0, s.a.1], "b": [s.b.0, s.b.1], "width_m": s.width_m,
                     })),
+                    "arc": m.arc.map(|a| json!({
+                        "centre": [a.centre.x, a.centre.y], "radius_m": a.radius_m,
+                        "start_rad": a.start_rad, "sweep_rad": a.sweep_rad, "width_m": a.width_m,
+                    })),
                     "outline": m.outline.iter().map(|p| json!([p.0, p.1])).collect::<Vec<_>>(),
                 })
             })
@@ -179,14 +184,30 @@ impl Session {
             (Some(a), Some(b)) => Some(snap::LineHint { a, b }),
             _ => None,
         };
+        let curved = body["curved"].as_bool().unwrap_or(false);
         let r = match body["kind"].as_str() {
-            Some("line") => snap::snap_line(img, (u, v), hint),
-            Some("crossing") => snap::snap_crossing(img, (u, v)),
+            Some("line") => snap::snap_line(img, (u, v), hint, curved),
+            Some("crossing") => snap::snap_crossing(img, (u, v), curved),
             Some("centre") => snap::snap_centre(img, (u, v)),
             _ => Err("kind must be line, crossing or centre".into()),
         };
         match r {
             Ok(s) => json!({ "ok": true, "u": s.u, "v": s.v, "detail": s.detail }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+
+    /// Where markings `a` and `b` cross (`crossing_candidates`): the field
+    /// positions a `which` indexes, or why there is no crossing.
+    fn candidates(&self, body: &Value) -> Value {
+        let (Some(a), Some(b)) = (body["a"].as_str(), body["b"].as_str()) else {
+            return json!({ "ok": false, "error": "candidates needs a and b" });
+        };
+        match self.idx.crossing_candidates(a, b) {
+            Ok(c) => json!({
+                "ok": true,
+                "candidates": c.iter().map(|p| json!([p.0, p.1])).collect::<Vec<_>>(),
+            }),
             Err(e) => json!({ "ok": false, "error": e }),
         }
     }
@@ -269,6 +290,10 @@ impl Session {
             }
             ("POST", "/api/snap") => {
                 let r = self.snap(&body());
+                respond_json(stream, &r);
+            }
+            ("POST", "/api/candidates") => {
+                let r = self.candidates(&body());
                 respond_json(stream, &r);
             }
             ("POST", "/api/save") => {
