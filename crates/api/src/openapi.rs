@@ -105,7 +105,7 @@ fn schemas() -> Value {
             "type": "object",
             "required": ["error"],
             "properties": { "error": { "type": "object", "required": ["code", "message"], "properties": {
-                "code": { "type": "string", "enum": ["bad_request", "unauthorized", "not_found", "method_not_allowed", "revision_mismatch", "no_show", "no_such_graphic", "clean_on", "show_refused", "video_core_unavailable", "not_available", "upgrade_required"] },
+                "code": { "type": "string", "enum": ["bad_request", "unauthorized", "forbidden_origin", "not_found", "method_not_allowed", "revision_mismatch", "no_show", "no_such_graphic", "clean_on", "superseded_by_clean", "show_refused", "video_core_unavailable", "not_available", "upgrade_required"] },
                 "message": { "type": "string" },
                 "where": { "type": "string", "description": "file:line:col of a refused show file, when applicable." }
             } } }

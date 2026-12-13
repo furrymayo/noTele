@@ -1165,4 +1165,172 @@ mod e2e {
         server.stop();
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
+
+    /// What [`clean_start`] hands back: the fixture, the server, a client
+    /// and the stand-in core's command log.
+    type Started = (
+        Fixture,
+        Server,
+        Http,
+        std::thread::JoinHandle<Vec<(u8, Option<String>)>>,
+    );
+
+    /// Starts a server on a stand-in core that takes `delay` per mix reply,
+    /// loads the show and presses CLEAN once (the starting point for the
+    /// NORMAL-then-CLEAN rounds).
+    fn clean_start(name: &str, commands: usize, delay: Duration) -> Started {
+        let fx = Fixture::new(name);
+        let vsock = fx.p("sock/video.sock");
+        let core = fake_core(Listener::bind(&vsock).unwrap(), commands, delay);
+        let hub = Hub::new(
+            Control::new(0),
+            Some(VcoreClient::new(&vsock)),
+            None,
+            Some(fx.p("shows")),
+        );
+        let server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                cors_origins: Vec::new(),
+                shm_prefix: None,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let (s, v, _) = http.call_with("POST", "/api/v1/shows/test/load", None, &[]);
+        assert_eq!(s, 200, "{v}");
+        wait_until(
+            || {
+                http.call_with("GET", "/api/v1/channels/1", None, &[]).1["video_core"]["connected"]
+                    == true
+            },
+            "video core",
+        );
+        let (s, v, _) = http.call_with("POST", "/api/v1/output/clean", None, &[]);
+        assert_eq!(s, 200, "{v}");
+        (fx, server, http, core)
+    }
+
+    /// NORMAL, then CLEAN `gap` later from another thread; returns both
+    /// replies.
+    fn normal_then_clean(http: &Http, gap: Duration) -> ((u16, Value), (u16, Value)) {
+        let a = http.addr.clone();
+        let normal = std::thread::spawn(move || {
+            Http { addr: a }.call_with("POST", "/api/v1/output/normal", None, &[])
+        });
+        std::thread::sleep(gap);
+        let b = http.addr.clone();
+        let clean = std::thread::spawn(move || {
+            Http { addr: b }.call_with("POST", "/api/v1/output/clean", None, &[])
+        });
+        let (ns, nv, _) = normal.join().unwrap();
+        let (cs, cv, _) = clean.join().unwrap();
+        ((ns, nv), (cs, cv))
+    }
+
+    /// After NORMAL-then-CLEAN the operator's last press was CLEAN: every
+    /// surface reads clean, the mix is off with no `mix_disabled` alarm,
+    /// and TAKE is refused.
+    fn assert_clean_everywhere(http: &Http) {
+        let (_, out, _) = http.call_with("GET", "/api/v1/output", None, &[]);
+        assert_eq!(out["mode"], "clean", "{out}");
+        wait_until(
+            || http.call_with("GET", "/api/v1/output", None, &[]).1["mix_enabled"] == false,
+            "mix disabled at the core",
+        );
+        let (_, a, _) = http.call_with("GET", "/api/v1/alarms", None, &[]);
+        assert!(
+            a["alarms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|x| x["code"] != "mix_disabled"),
+            "{a}"
+        );
+        let (s, v, _) = http.call_with("POST", "/api/v1/take", None, &[]);
+        assert_eq!(s, 409, "{v}");
+        assert_eq!(v["error"]["code"], "clean_on");
+    }
+
+    /// The reverse of the order test: a NORMAL still waiting for a slow
+    /// core must not override a CLEAN pressed after it (review r2 F3). The
+    /// core sees ENABLE then DISABLE; CLEAN's reply reads clean; NORMAL is
+    /// answered 409 `superseded_by_clean`.
+    #[test]
+    fn a_clean_pressed_during_a_pending_normal_wins() {
+        let (fx, mut server, http, core) =
+            clean_start("normal-clean", 5, Duration::from_millis(150));
+        for _ in 0..2 {
+            let ((ns, nv), (cs, cv)) = normal_then_clean(&http, Duration::from_millis(20));
+            assert_eq!(cs, 200, "{cv}");
+            assert_eq!(cv["state"]["output"]["mode"], "clean", "{cv}");
+            assert_eq!(cv["video_core"], "ok");
+            assert_eq!(ns, 409, "{nv}");
+            assert_eq!(nv["error"]["code"], "superseded_by_clean", "{nv}");
+            assert_clean_everywhere(&http);
+        }
+        let seen: Vec<u8> = core
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| *c != command::STATUS)
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                command::MIX_DISABLE,
+                command::MIX_ENABLE,
+                command::MIX_DISABLE,
+                command::MIX_ENABLE,
+                command::MIX_DISABLE
+            ]
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// The same at a healthy core's speed and presses 3 ms apart: whether
+    /// the CLEAN lands before or after the NORMAL's core reply, the last
+    /// press wins.
+    #[test]
+    fn a_clean_right_after_a_normal_wins_at_core_speed() {
+        let rounds = 5;
+        let (fx, mut server, http, core) = clean_start(
+            "normal-clean-fast",
+            1 + 2 * rounds,
+            Duration::from_millis(10),
+        );
+        for _ in 0..rounds {
+            let ((ns, nv), (cs, cv)) = normal_then_clean(&http, Duration::from_millis(3));
+            assert_eq!(cs, 200, "{cv}");
+            assert_eq!(cv["state"]["output"]["mode"], "clean", "{cv}");
+            // NORMAL either completed before the CLEAN began (200) or was
+            // superseded by it (409); never anything else.
+            match ns {
+                200 => assert_eq!(nv["state"]["output"]["mode"], "normal", "{nv}"),
+                409 => assert_eq!(nv["error"]["code"], "superseded_by_clean", "{nv}"),
+                _ => panic!("NORMAL answered {ns}: {nv}"),
+            }
+            assert_clean_everywhere(&http);
+        }
+        let seen: Vec<u8> = core
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| *c != command::STATUS)
+            .collect();
+        let mut want = vec![command::MIX_DISABLE];
+        for _ in 0..rounds {
+            want.extend([command::MIX_ENABLE, command::MIX_DISABLE]);
+        }
+        assert_eq!(seen, want);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
 }

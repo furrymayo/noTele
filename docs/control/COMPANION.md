@@ -106,7 +106,7 @@ toggles come with M5-01/M5-02 and are not part of this set.
 | 8 | TAKE | `POST /take` | white text on dark | Takes every graphic of the show (the floor logo). Idempotent: a second press answers 200 with no change. Answers **409 `clean_on`** while emergency clean is on. |
 | 16 | OUT | `POST /out` | grey | Every graphic out, with its fade. Idempotent. |
 | 32 | CLEAN | `POST /output/clean` | red | Emergency: `MIX_DISABLE` straight to the video core over its socket (works with the render down), every graphic out, mode `clean`. **Never refused**; the response's `video_core` field says `ok` or carries the error, and the `clean_on` alarm goes red. One press, no confirmation (design §4.7). |
-| 31 (page 2) | NORMAL | `POST /output/normal` | amber | Back to normal mix. Refused **503 `video_core_unavailable`** until the core confirms; graphics stay out until TAKE (two deliberate actions, design §4.7). Set the key's **Press duration** so a 1 s hold fires it (Companion: button → "Press and hold" with a 1000 ms step), or leave it a plain press on the bench. |
+| 31 (page 2) | NORMAL | `POST /output/normal` | amber | Back to normal mix. Refused **503 `video_core_unavailable`** until the core confirms; refused **409 `superseded_by_clean`** if CLEAN is pressed before the core confirmed it (the later press wins: output stays clean); graphics stay out until TAKE (two deliberate actions, design §4.7). Set the key's **Press duration** so a 1 s hold fires it (Companion: button → "Press and hold" with a 1000 ms step), or leave it a plain press on the bench. |
 | 24 (page 2) | SEEN | `POST /alarms/ack` | blue | Acknowledges every alarm; the alarm count on the panel drops to 0. |
 
 Optional display keys (no request): Companion's **Generic HTTP → GET** action

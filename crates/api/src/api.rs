@@ -13,6 +13,7 @@
 //! that needs it and the core commands queued behind it, never a
 //! `GET /health` or the render's all-out scene on CLEAN.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
@@ -266,7 +267,7 @@ pub const ROUTES: &[Route] = &[
         "POST",
         "/output/normal",
         "Back to normal",
-        "Panel key 31 (1 s hold), Shift+F12. Sends MIX_ENABLE; graphics stay out until TAKE. 503 `video_core_unavailable` if the core did not confirm (the mode stays clean).",
+        "Panel key 31 (1 s hold), Shift+F12. Sends MIX_ENABLE; graphics stay out until TAKE. 503 `video_core_unavailable` if the core did not confirm (the mode stays clean). 409 `superseded_by_clean` if a CLEAN came in before the core confirmed (the later press wins: the mode stays clean and the mix ends disabled).",
         mutate
     ),
     route!(
@@ -350,8 +351,12 @@ pub enum Pending {
     MixDisable {
         changed: bool,
     },
-    /// NORMAL: the mode flips only once the core confirms.
-    MixEnable,
+    /// NORMAL: the mode flips only once the core confirms, and only if no
+    /// CLEAN came in meanwhile: `cleans` is [`Control::cleans`] at begin
+    /// (D-039 d).
+    MixEnable {
+        cleans: u64,
+    },
     ListSources,
     SelectSource(String),
 }
@@ -364,7 +369,7 @@ pub enum Step {
     /// then call [`Hub::finish`].
     Core {
         pending: Pending,
-        ticket: u64,
+        ticket: Ticket,
     },
 }
 
@@ -381,28 +386,89 @@ impl From<(Response, Outcome)> for Step {
 /// only the client lock.
 #[derive(Debug, Default)]
 pub struct CoreTurns {
-    /// (next ticket to hand out, ticket being served).
-    counters: Mutex<(u64, u64)>,
+    queue: Mutex<Queue>,
     served: Condvar,
 }
 
+#[derive(Debug, Default)]
+struct Queue {
+    /// The next ticket to hand out.
+    next: u64,
+    /// The ticket being served.
+    serving: u64,
+    /// Tickets dropped before their turn came; skipped when reached.
+    abandoned: BTreeSet<u64>,
+}
+
+impl Queue {
+    fn advance(&mut self) {
+        self.serving += 1;
+        while self.abandoned.remove(&self.serving) {
+            self.serving += 1;
+        }
+    }
+}
+
 impl CoreTurns {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, u64)> {
-        self.counters.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Draws the next ticket; call under the hub lock.
-    pub fn draw(&self) -> u64 {
-        let mut g = self.lock();
-        let t = g.0;
-        g.0 += 1;
-        t
+    pub fn draw(turns: &Arc<CoreTurns>) -> Ticket {
+        let mut q = turns.lock();
+        let n = q.next;
+        q.next += 1;
+        Ticket {
+            turns: turns.clone(),
+            n,
+            live: true,
+        }
     }
 
     fn done(&self) {
-        let mut g = self.lock();
-        g.1 += 1;
+        let mut q = self.lock();
+        q.advance();
         self.served.notify_all();
+    }
+
+    fn abandon(&self, n: u64) {
+        let mut q = self.lock();
+        if q.serving == n {
+            q.advance();
+            self.served.notify_all();
+        } else if n > q.serving {
+            q.abandoned.insert(n);
+        }
+    }
+}
+
+/// A place in the core queue. Dropped without [`Turn::take`] (a panic
+/// between drawing it and taking the turn, or a caller that gives up), it
+/// is skipped, so a lost ticket never jams the queue.
+pub struct Ticket {
+    turns: Arc<CoreTurns>,
+    n: u64,
+    live: bool,
+}
+
+impl Ticket {
+    pub fn number(&self) -> u64 {
+        self.n
+    }
+}
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ticket({})", self.n)
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if self.live {
+            self.turns.abandon(self.n);
+        }
     }
 }
 
@@ -414,15 +480,15 @@ pub struct Turn {
 
 impl Turn {
     /// Waits until `ticket` is up.
-    pub fn take(turns: &Arc<CoreTurns>, ticket: u64) -> Turn {
-        let mut g = turns.lock();
-        while g.1 != ticket {
-            g = turns.served.wait(g).unwrap_or_else(|e| e.into_inner());
+    pub fn take(mut ticket: Ticket) -> Turn {
+        let turns = ticket.turns.clone();
+        let mut q = turns.lock();
+        while q.serving != ticket.n {
+            q = turns.served.wait(q).unwrap_or_else(|e| e.into_inner());
         }
-        drop(g);
-        Turn {
-            turns: turns.clone(),
-        }
+        ticket.live = false;
+        drop(q);
+        Turn { turns }
     }
 }
 
@@ -448,7 +514,7 @@ pub fn run_core(
         .map_err(|_| VcoreError::Io("video core client lock poisoned".to_owned()))?;
     match pending {
         Pending::MixDisable { .. } => vc.mix_disable(),
-        Pending::MixEnable => vc.mix_enable(),
+        Pending::MixEnable { .. } => vc.mix_enable(),
         Pending::ListSources => vc.list_sources(),
         Pending::SelectSource(name) => vc.select_source(name),
     }
@@ -592,7 +658,7 @@ impl Hub {
             Step::Done(r, o) => (r, o),
             Step::Core { pending, ticket } => {
                 let result = {
-                    let _turn = Turn::take(&self.turns, ticket);
+                    let _turn = Turn::take(ticket);
                     run_core(self.vcore.as_ref(), &pending)
                 };
                 self.finish(pending, result, now_ms)
@@ -665,9 +731,13 @@ impl Hub {
                 };
                 self.reply(changed, Some(note), now_ms)
             }
-            Pending::MixEnable => match core {
+            Pending::MixEnable { cleans } => match core {
                 Ok(()) => {
-                    let r = self.control.normal(now_ms, None);
+                    // A CLEAN that came in while this waited has its
+                    // MIX_DISABLE queued behind this enable: the later
+                    // press wins, so the mode stays clean and this NORMAL
+                    // is answered 409 `superseded_by_clean` (D-039 d).
+                    let r = self.control.normal_confirmed(now_ms, cleans);
                     self.mutation(r, Some("ok".to_owned()), now_ms)
                 }
                 Err(e) => (
@@ -715,7 +785,7 @@ impl Hub {
     fn core_step(&self, pending: Pending) -> Step {
         Step::Core {
             pending,
-            ticket: self.turns.draw(),
+            ticket: CoreTurns::draw(&self.turns),
         }
     }
 
@@ -790,8 +860,11 @@ impl Hub {
                     );
                 }
                 // The core first: the mode only reads normal once the mix
-                // is back (`finish`).
-                self.core_step(Pending::MixEnable)
+                // is back, and only if no CLEAN came in meanwhile
+                // (`finish`).
+                self.core_step(Pending::MixEnable {
+                    cleans: self.control.cleans(),
+                })
             }
             "listChannels" => ok(Value::Array(vec![self.control.channel_json(now_ms)])),
             "getChannel" => match channel(&params[0]) {
@@ -1327,16 +1400,15 @@ mod tests {
         // Tickets drawn 0, 1, 2 (as under the hub lock); the threads start
         // in reverse order and the later ones sleep less, so only the
         // ticket order can explain a sorted result.
-        let tickets: Vec<u64> = (0..3).map(|_| turns.draw()).collect();
+        let tickets: Vec<Ticket> = (0..3).map(|_| CoreTurns::draw(&turns)).collect();
         let mut handles = Vec::new();
-        for (i, t) in tickets.iter().enumerate().rev() {
-            let turns = turns.clone();
+        for (i, t) in tickets.into_iter().enumerate().rev() {
             let order = order.clone();
-            let t = *t;
             handles.push(std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(5 * i as u64));
-                let _turn = Turn::take(&turns, t);
-                order.lock().unwrap().push(t);
+                let n = t.number();
+                let _turn = Turn::take(t);
+                order.lock().unwrap().push(n);
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }));
         }
@@ -1345,16 +1417,33 @@ mod tests {
         }
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2]);
         // A turn whose holder panics is still released.
-        let t = turns.draw();
-        let turns2 = turns.clone();
+        let t = CoreTurns::draw(&turns);
         let r = std::thread::spawn(move || {
-            let _turn = Turn::take(&turns2, t);
+            let _turn = Turn::take(t);
             panic!("holder died");
         })
         .join();
         assert!(r.is_err());
-        let t = turns.draw();
-        let _turn = Turn::take(&turns, t); // would hang if the panic lost the turn
+        let t = CoreTurns::draw(&turns);
+        drop(Turn::take(t)); // would hang if the panic lost the turn
+        // A ticket lost before its turn (a panic between drawing it and
+        // taking the turn) is skipped, whether it is lost while an earlier
+        // turn is out or while it is the one being served.
+        let first = CoreTurns::draw(&turns);
+        let lost = CoreTurns::draw(&turns);
+        let after = CoreTurns::draw(&turns);
+        let r = std::thread::spawn(move || {
+            let _t = lost;
+            panic!("lost before its turn");
+        })
+        .join();
+        assert!(r.is_err());
+        drop(Turn::take(first));
+        let lost_now = CoreTurns::draw(&turns);
+        let last = CoreTurns::draw(&turns);
+        drop(Turn::take(after)); // would hang if `lost` jammed the queue
+        drop(lost_now);
+        drop(Turn::take(last)); // would hang if `lost_now` jammed the queue
     }
 
     #[test]
@@ -1371,11 +1460,11 @@ mod tests {
             panic!("CLEAN must defer the core command");
         };
         assert_eq!(pending, Pending::MixDisable { changed: true });
-        assert_eq!(ticket, 0);
+        assert_eq!(ticket.number(), 0);
         assert_eq!(h.control.output(), OutputMode::Clean);
         assert!(h.control.taken().is_empty());
         let result = {
-            let _turn = Turn::take(&h.turns, ticket);
+            let _turn = Turn::take(ticket);
             run_core(h.vcore.as_ref(), &pending)
         };
         assert!(result.is_err());
@@ -1395,11 +1484,74 @@ mod tests {
         let Step::Core { pending, ticket } = h.begin(&r, "/output/normal", 4) else {
             panic!("NORMAL must defer the core command");
         };
-        assert_eq!(pending, Pending::MixEnable);
-        assert_eq!(ticket, 1);
+        assert_eq!(pending, Pending::MixEnable { cleans: 1 });
+        assert_eq!(ticket.number(), 1);
         assert_eq!(h.control.output(), OutputMode::Clean);
+        drop(ticket);
         let (resp, _) = h.finish(pending, Err(VcoreError::Timeout), 5);
         assert_eq!(resp.status, 503);
         assert_eq!(h.control.output(), OutputMode::Clean);
+    }
+
+    /// NORMAL then CLEAN before the core confirmed the NORMAL: the CLEAN's
+    /// MIX_DISABLE is queued behind the MIX_ENABLE, so the later press wins
+    /// whichever finish runs first; the NORMAL is answered 409
+    /// `superseded_by_clean` and never flips the mode back.
+    #[test]
+    fn a_clean_during_a_pending_normal_wins() {
+        for clean_finishes_first in [false, true] {
+            let mut h = hub();
+            call(&mut h, "POST", "/api/v1/output/clean", "");
+            assert_eq!(h.control.output(), OutputMode::Clean);
+            let r = req("POST", "/api/v1/output/normal", "");
+            let Step::Core {
+                pending: normal, ..
+            } = h.begin(&r, "/output/normal", 10)
+            else {
+                panic!("NORMAL must defer the core command");
+            };
+            // The CLEAN comes in while NORMAL waits for its core reply;
+            // nothing changes (already clean), and it still counts.
+            let r = req("POST", "/api/v1/output/clean", "");
+            let Step::Core { pending: clean, .. } = h.begin(&r, "/output/clean", 11) else {
+                panic!("CLEAN must defer the core command");
+            };
+            assert_eq!(clean, Pending::MixDisable { changed: false });
+            let ok = || {
+                Ok(Reply {
+                    request_id: 0,
+                    result: notele_ipc::vcore::result::OK,
+                    status: None,
+                })
+            };
+            let (normal_resp, clean_resp) = if clean_finishes_first {
+                let c = h.finish(clean, ok(), 12).0;
+                (h.finish(normal, ok(), 13).0, c)
+            } else {
+                let n = h.finish(normal, ok(), 12).0;
+                (n, h.finish(clean, ok(), 13).0)
+            };
+            assert_eq!(normal_resp.status, 409);
+            let v: Value = serde_json::from_slice(&normal_resp.body).unwrap();
+            assert_eq!(v["error"]["code"], "superseded_by_clean");
+            assert_eq!(clean_resp.status, 200);
+            let v: Value = serde_json::from_slice(&clean_resp.body).unwrap();
+            assert_eq!(v["state"]["output"]["mode"], "clean");
+            assert_eq!(h.control.output(), OutputMode::Clean);
+            assert!(
+                h.control
+                    .events()
+                    .iter()
+                    .any(|e| e.message.contains("superseded"))
+            );
+            // A NORMAL that begins after the CLEAN is not superseded.
+            let r = req("POST", "/api/v1/output/normal", "");
+            let Step::Core { pending, .. } = h.begin(&r, "/output/normal", 14) else {
+                panic!("NORMAL must defer the core command");
+            };
+            let (resp, _) = h.finish(pending, ok(), 15);
+            assert_eq!(resp.status, 200);
+            assert_eq!(h.control.output(), OutputMode::Normal);
+        }
     }
 }

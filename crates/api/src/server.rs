@@ -228,9 +228,20 @@ enum OriginCheck {
 
 /// Browsers send `Origin` on every cross-origin request, on every POST and
 /// on every WebSocket upgrade; the comparison is ASCII case-insensitive on
-/// the whole serialised origin (`scheme://host[:port]`).
+/// the whole serialised origin (`scheme://host[:port]`). A request with
+/// more than one `Origin` header is refused outright: no browser sends
+/// that, and the gate must not depend on which copy a reader picks.
 fn origin_check(req: &Request, allowed: &[String]) -> OriginCheck {
-    match req.header("origin") {
+    let mut origins = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str());
+    let first = origins.next();
+    if origins.next().is_some() {
+        return OriginCheck::Forbidden("(more than one Origin header)".to_owned());
+    }
+    match first {
         None => OriginCheck::Absent,
         Some(o) => {
             let o = o.trim();
@@ -373,18 +384,16 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
             hub.push_events(now);
             match step {
                 Step::Done(r, o) => Ok((r, o)),
-                Step::Core { pending, ticket } => {
-                    Err((pending, ticket, hub.vcore.clone(), hub.turns.clone()))
-                }
+                Step::Core { pending, ticket } => Err((pending, ticket, hub.vcore.clone())),
             }
         };
         let mut t_core = None;
         let (resp, outcome) = match step {
             Ok(done) => done,
-            Err((pending, ticket, vcore, turns)) => {
+            Err((pending, ticket, vcore)) => {
                 let t0 = Instant::now();
                 let result = {
-                    let _turn = Turn::take(&turns, ticket);
+                    let _turn = Turn::take(ticket);
                     run_core(vcore.as_ref(), &pending)
                 };
                 t_core = Some(t0.elapsed());
@@ -667,6 +676,20 @@ mod tests {
         // A different port is a different origin.
         assert!(matches!(
             origin_check(&r(Some("http://localhost:8001")), &allowed),
+            OriginCheck::Forbidden(_)
+        ));
+        // Two Origin headers (no browser sends that) are refused whichever
+        // comes first, even when one is listed.
+        let mut two = r(Some("http://localhost:8000"));
+        two.headers
+            .push(("Origin".to_owned(), "http://evil.example".to_owned()));
+        assert!(matches!(
+            origin_check(&two, &allowed),
+            OriginCheck::Forbidden(_)
+        ));
+        two.headers.reverse();
+        assert!(matches!(
+            origin_check(&two, &allowed),
             OriginCheck::Forbidden(_)
         ));
         // Headers: none without an origin, never `*`; echoed for an allowed

@@ -73,6 +73,9 @@ pub enum Refusal {
     NoGraphic(String),
     /// The output is clean: TAKE is disabled until NORMAL (409).
     CleanOn,
+    /// A CLEAN came in while this NORMAL waited for the video core; the
+    /// later press wins and the output stays clean (409).
+    SupersededByClean,
 }
 
 impl Refusal {
@@ -88,6 +91,7 @@ impl Refusal {
             Refusal::NoShow => "no_show",
             Refusal::NoGraphic(_) => "no_such_graphic",
             Refusal::CleanOn => "clean_on",
+            Refusal::SupersededByClean => "superseded_by_clean",
         }
     }
     pub fn message(&self) -> String {
@@ -99,6 +103,10 @@ impl Refusal {
             Refusal::NoGraphic(g) => format!("no graphic `{g}` in the loaded show"),
             Refusal::CleanOn => {
                 "the output is clean; POST /output/normal first, then TAKE".to_owned()
+            }
+            Refusal::SupersededByClean => {
+                "a CLEAN came in before the video core confirmed this NORMAL; the output stays clean"
+                    .to_owned()
             }
         }
     }
@@ -144,6 +152,9 @@ pub struct Control {
     /// that moment; a new alarm code reappearing after it cleared is unseen
     /// again.
     seen: BTreeSet<&'static str>,
+    /// Every CLEAN press, changed or not; a NORMAL waiting for the core
+    /// compares it to see whether a CLEAN came in meanwhile (D-039 d).
+    cleans: u64,
     started_ms: u64,
 }
 
@@ -159,6 +170,7 @@ impl Control {
             events: VecDeque::new(),
             next_seq: 1,
             seen: BTreeSet::new(),
+            cleans: 0,
             started_ms: now_ms,
         }
     }
@@ -168,6 +180,11 @@ impl Control {
     }
     pub fn output(&self) -> OutputMode {
         self.output
+    }
+    /// How many CLEANs were pressed (each counts, even one that changed
+    /// nothing).
+    pub fn cleans(&self) -> u64 {
+        self.cleans
     }
     pub fn show(&self) -> Option<&LoadedShow> {
         self.show.as_ref()
@@ -351,6 +368,7 @@ impl Control {
     /// [`Control::note_vcore`]. Idempotent; always allowed; never refused for
     /// a revision mismatch (the safe direction, UI.md §4.7).
     pub fn clean(&mut self, now_ms: u64) -> bool {
+        self.cleans += 1;
         let changed = self.output != OutputMode::Clean || !self.taken.is_empty();
         if changed {
             self.output = OutputMode::Clean;
@@ -375,6 +393,23 @@ impl Control {
             );
         }
         Ok(changed)
+    }
+
+    /// NORMAL once the video core confirmed MIX_ENABLE. `cleans_at_begin`
+    /// is [`Control::cleans`] when the NORMAL request began: if a CLEAN
+    /// came in since, its MIX_DISABLE reaches the core after this enable
+    /// (request order), so the later press wins and the output stays clean
+    /// (D-039 d).
+    pub fn normal_confirmed(&mut self, now_ms: u64, cleans_at_begin: u64) -> Result<bool, Refusal> {
+        if self.cleans != cleans_at_begin {
+            self.log(
+                now_ms,
+                "normal",
+                "NORMAL superseded by a later CLEAN; the output stays clean".to_owned(),
+            );
+            return Err(Refusal::SupersededByClean);
+        }
+        self.normal(now_ms, None)
     }
 
     /// Records a video-core reply or push.
