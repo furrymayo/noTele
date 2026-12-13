@@ -220,9 +220,11 @@ impl FileSink {
         slot.picture.store_bytes(frame.video);
         slot.state.store(FILLED, Ordering::Release);
         self.write_seq += 1;
-        let queued = self
-            .write_seq
-            .saturating_sub(self.handoff.encoded.load(Ordering::Relaxed));
+        // Frames in the slots or in the encoder's hands: everything handed
+        // over minus what the encoder has finished with (encoded or lost).
+        let done = self.handoff.encoded.load(Ordering::Relaxed)
+            + self.handoff.timed_out.load(Ordering::Relaxed);
+        let queued = self.write_seq.saturating_sub(done);
         Ok(report(tick, queued.min(u64::from(u32::MAX)) as u32, false))
     }
 
@@ -463,6 +465,68 @@ mod tests {
         assert_eq!(errors, 1, "the failure surfaces on present");
         let e = sink.finish(Duration::from_secs(1)).unwrap_err();
         assert!(e.to_string().contains("probe failure"), "{e}");
+    }
+
+    /// Times out on every odd frame, like an encoder queue that stays full
+    /// past `ENCODE_WAIT`.
+    struct TimesOut {
+        calls: u64,
+    }
+
+    impl FrameEncoder for TimesOut {
+        fn encode(&mut self, _frame: FrameBuf<'_>, _wait: Duration) -> Result<(), IoError> {
+            self.calls += 1;
+            if self.calls.is_multiple_of(2) {
+                Err(IoError::Timeout)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn end(self: Box<Self>, _timeout: Duration) -> Result<Vec<String>, IoError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn frames_lost_to_the_encoder_queue_are_counted_and_do_not_stick_in_the_queue() {
+        let enc = Box::new(TimesOut { calls: 0 });
+        let mut sink = FileSink::with_encoder(enc, BYTES, 0, Mode::RealTime).unwrap();
+        let mut pic = [0u8; BYTES];
+        let mut last = 0;
+        for i in 0..20u64 {
+            let r = sink
+                .present(tick(i), frame(i as u8, &mut pic), Duration::ZERO)
+                .unwrap();
+            assert!(!r.device_slipped);
+            // Let the encoder finish this frame before the next.
+            let t = Instant::now();
+            while sink.handoff.encoded.load(Ordering::Relaxed)
+                + sink.handoff.timed_out.load(Ordering::Relaxed)
+                < i + 1
+            {
+                assert!(t.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            last = r.device_queued;
+        }
+        // Counting only the encoded frames, the queue would read 10 here.
+        let r = sink
+            .present(tick(20), frame(20, &mut pic), Duration::ZERO)
+            .unwrap();
+        assert!(
+            r.device_queued <= 1,
+            "queued {} (previous {last})",
+            r.device_queued
+        );
+        let notes = sink.finish(Duration::from_secs(5)).unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("21 frames presented, 11 encoded, 0 dropped")
+                    && n.contains(", 10 lost to the encoder's queue")),
+            "{notes:?}"
+        );
     }
 
     #[test]
