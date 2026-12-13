@@ -44,10 +44,12 @@
     <button data-mode="centre" title="2">Mark centre</button>
     <button data-mode="line" title="3">Line</button>
     <button data-mode="occluder" title="4">Occluder</button>
+    <button data-mode="reflection" title="5">Reflection</button>
   </div>
   <div class="row"><label>Marking A</label><select id="selA"></select></div>
   <div class="row" id="rowB"><label>Marking B</label><select id="selB"></select></div>
   <div class="row" id="rowOcc"><label>Label</label><input id="occLabel" value="player" style="flex:1"><button id="occClose">Close polygon</button></div>
+  <div class="row"><label>Shot</label><select id="shot"><option value="">(unset)</option><option value="locked">locked</option><option value="moving">moving</option></select><span class="help">camera still on this frame?</span></div>
   <div class="row"><label>Snap</label><input type="checkbox" id="snap" checked><span class="help">refine the click from the picture (S)</span></div>
   <h3>Field map (click a line or arc to pick it)</h3>
   <canvas id="map" height="150"></canvas>
@@ -61,10 +63,10 @@
   <div class="row"><button id="save">Save (Ctrl-S)</button><button id="quit">Quit</button><span id="dirty"></span></div>
   <h3>Keys</h3>
   <div class="help">Wheel zooms, right-drag or Space-drag pans, F fits.<br>
-  1–4 pick the tool. Backspace undoes the last click on this frame.<br>
+  1–5 pick the tool. Backspace undoes the last click on this frame.<br>
   Crossing: click where the two lines' centre lines cross. A circle and a line cross twice: pick which on the field map first.<br>
   Line: click several spots along the line's (or arc's) centre; zoom in close.<br>
-  Occluder: click the outline, then Enter or Close polygon. Esc cancels.<br>
+  Occluder, Reflection: click the outline, then Enter or Close polygon. Esc cancels. Reflections are strong floor reflections (kept apart from occluders).<br>
   [ and ] change frame.</div>
 </div>
 <script>
@@ -89,9 +91,12 @@ function status(msg, cls) { const e = $("status"); e.textContent = msg; e.classN
 function setDirty(d) { dirty = d; $("dirty").textContent = d ? "unsaved changes" : ""; }
 function frameNo() { return S.frames[cur]; }
 function fa(n) {
-  if (!byFrame.has(n)) byFrame.set(n, { frame: n, points: [], lines: [], occluders: [], note: "" });
-  return byFrame.get(n);
+  if (!byFrame.has(n)) byFrame.set(n, { frame: n, points: [], lines: [], occluders: [], reflections: [], note: "" });
+  const f = byFrame.get(n);
+  if (!f.reflections) f.reflections = [];
+  return f;
 }
+const polyMode = () => mode === "occluder" || mode === "reflection";
 const stripes = () => S.markings.filter((m) => m.stripe || m.arc);
 const markingById = (id) => S.markings.find((m) => m.id === id);
 const sameCrossing = (p, A, B) => p.kind === "crossing" && ((p.a === A && p.b === B) || (p.a === B && p.b === A));
@@ -102,7 +107,7 @@ async function load() {
   ann = S.annotations;
   for (const f of ann.frames) byFrame.set(f.frame, f);
   $("clipname").textContent = S.clip.path;
-  $("clipinfo").textContent = `${S.clip.width} × ${S.clip.height}, ${S.clip.frames} frames · sport ${S.sport.id}`;
+  $("clipinfo").textContent = `${S.clip.width} × ${S.clip.height}, ${S.clip.frames} frames · sport ${S.sport.id}` + (S.split ? ` · ${S.split} set` : "");
   $("outpath").textContent = S.out;
   for (const sel of [$("selA"), $("selB")]) {
     for (const cls of ["line", "short_mark"]) {
@@ -140,7 +145,7 @@ function buildFrames() {
   S.frames.forEach((n, i) => {
     const b = document.createElement("button");
     const f = byFrame.get(n);
-    const c = f ? f.points.length + f.lines.length + f.occluders.length : 0;
+    const c = f ? f.points.length + f.lines.length + f.occluders.length + (f.reflections ? f.reflections.length : 0) : 0;
     b.innerHTML = `${n}<span class="count">${c || ""}</span>`;
     if (i === cur) b.className = "cur";
     b.onclick = () => gotoFrame(i);
@@ -163,6 +168,7 @@ async function gotoFrame(i) {
     imgs.set(n, im);
   }
   $("note").value = fa(n).note;
+  $("shot").value = fa(n).shot || "";
   buildFrames(); if (view.s === 1 && view.x === 0) fit(); listItems(); draw();
 }
 
@@ -187,6 +193,7 @@ function draw() {
   if (im) { ctx.imageSmoothingEnabled = view.s < 2; ctx.drawImage(im, view.x, view.y, S.clip.width * view.s, S.clip.height * view.s); }
   const f = fa(frameNo());
   for (const o of f.occluders) poly(o.polygon.map((p) => [p.u, p.v]), "#ff6bcb", true, o.label);
+  for (const o of f.reflections) poly(o.polygon.map((p) => [p.u, p.v]), "#6bd8ff", true, "refl " + o.label);
   if (draft.length) poly(draft, "#ffd36b", false, "");
   for (const l of f.lines) {
     ctx.strokeStyle = "#4fa3ff"; ctx.lineWidth = 1; ctx.beginPath();
@@ -222,6 +229,7 @@ function listItems() {
   f.points.forEach((p, i) => add(`${p.kind === "crossing" ? pointName(p) : "centre " + p.marking} (${p.u.toFixed(1)}, ${p.v.toFixed(1)})${p.snapped ? "" : " · by hand"}`, () => f.points.splice(i, 1)));
   f.lines.forEach((l, i) => add(`line ${l.marking}: ${l.samples.length} samples` + (l.samples.length < 2 ? " (needs a second; not saved)" : ""), () => f.lines.splice(i, 1)));
   f.occluders.forEach((o, i) => add(`occluder ${o.label}: ${o.polygon.length} vertices`, () => f.occluders.splice(i, 1)));
+  f.reflections.forEach((o, i) => add(`reflection ${o.label}: ${o.polygon.length} vertices`, () => f.reflections.splice(i, 1)));
   if (!box.children.length) box.innerHTML = '<span class="help">nothing yet</span>';
 }
 
@@ -229,8 +237,9 @@ function setMode(m) {
   mode = m; draft = [];
   document.querySelectorAll(".modes button").forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
   $("rowB").style.display = m === "crossing" ? "" : "none";
-  $("rowOcc").style.display = m === "occluder" ? "" : "none";
-  $("selA").disabled = m === "occluder";
+  $("rowOcc").style.display = polyMode() ? "" : "none";
+  $("occLabel").value = m === "reflection" ? "reflection" : (m === "occluder" ? "player" : $("occLabel").value);
+  $("selA").disabled = polyMode();
   draw();
 }
 
@@ -244,7 +253,7 @@ async function snapAt(kind, u, v, hint, curved) {
 async function clickAt(u, v) {
   const n = frameNo(), f = fa(n);
   if (u < 0 || v < 0 || u > S.clip.width || v > S.clip.height) return;
-  if (mode === "occluder") { draft.push([u, v]); draw(); return; }
+  if (polyMode()) { draft.push([u, v]); draw(); return; }
   const A = $("selA").value, B = $("selB").value;
   if (mode === "crossing") {
     if (A === B) return status("Marking A and B must differ", "bad");
@@ -289,11 +298,12 @@ async function clickAt(u, v) {
 }
 
 function closeOccluder() {
-  if (draft.length < 3) return status("an occluder needs at least 3 points", "bad");
+  if (draft.length < 3) return status("a polygon needs at least 3 points", "bad");
   const f = fa(frameNo());
-  f.occluders.push({ label: $("occLabel").value.trim() || "occluder", polygon: draft.map(([u, v]) => ({ u, v })) });
-  history.push({ frame: frameNo(), undo: () => { f.occluders.pop(); } });
-  draft = []; setDirty(true); listItems(); buildFrames(); draw(); status("occluder added", "ok");
+  const list = mode === "reflection" ? f.reflections : f.occluders;
+  list.push({ label: $("occLabel").value.trim() || mode, polygon: draft.map(([u, v]) => ({ u, v })) });
+  history.push({ frame: frameNo(), undo: () => { list.pop(); } });
+  draft = []; setDirty(true); listItems(); buildFrames(); draw(); status(`${mode} added`, "ok");
 }
 
 function undo() {
@@ -314,7 +324,8 @@ function undo() {
 function annotationsJson() {
   const frames = [...byFrame.values()]
     .map((f) => ({ ...f, lines: f.lines.filter((l) => l.samples.length >= 2) }))
-    .filter((f) => f.points.length || f.lines.length || f.occluders.length || f.note)
+    .filter((f) => f.points.length || f.lines.length || f.occluders.length || (f.reflections && f.reflections.length) || f.shot || f.note)
+    .map((f) => { const g = { ...f }; if (!g.shot) delete g.shot; return g; })
     .sort((a, b) => a.frame - b.frame);
   return { ...ann, frames };
 }
@@ -432,8 +443,8 @@ window.addEventListener("keydown", (e) => {
   if (e.key === " ") { space = true; e.preventDefault(); }
   else if (e.key === "f" || e.key === "F") { fit(); draw(); }
   else if (e.key === "s" || e.key === "S") { $("snap").checked = !$("snap").checked; }
-  else if ("1234".includes(e.key)) { setMode(["crossing", "centre", "line", "occluder"][+e.key - 1]); refreshCandidates(); }
-  else if (e.key === "Enter" && mode === "occluder") closeOccluder();
+  else if ("12345".includes(e.key)) { setMode(["crossing", "centre", "line", "occluder", "reflection"][+e.key - 1]); refreshCandidates(); }
+  else if (e.key === "Enter" && polyMode()) closeOccluder();
   else if (e.key === "Escape") { draft = []; draw(); }
   else if (e.key === "Backspace") { e.preventDefault(); undo(); }
   else if (e.key === "[") gotoFrame(cur - 1);
@@ -445,6 +456,7 @@ window.addEventListener("beforeunload", (e) => { if (dirty) { e.preventDefault()
 document.querySelectorAll(".modes button").forEach((b) => (b.onclick = () => { setMode(b.dataset.mode); refreshCandidates(); }));
 $("occClose").onclick = closeOccluder;
 $("note").oninput = () => { fa(frameNo()).note = $("note").value; setDirty(true); };
+$("shot").onchange = () => { const f = fa(frameNo()); if ($("shot").value) f.shot = $("shot").value; else delete f.shot; setDirty(true); buildFrames(); };
 $("save").onclick = save;
 $("quit").onclick = async () => {
   if (dirty && !confirm("Quit without saving?")) return;

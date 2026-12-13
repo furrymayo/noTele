@@ -8,7 +8,8 @@
 //! arc is involved the two centre lines can meet twice, and the crossing's
 //! `which` picks one (see [`FieldIndex::crossing_candidates`]).
 
-use super::format::{Annotations, Feature, Placed};
+use super::digest::sha256_bytes;
+use super::format::{Annotations, Feature, OccluderMask, Placed};
 use crate::synth::truth;
 use notele_core::camera::{CameraModel, CameraPose, Projection};
 use notele_core::field::{
@@ -18,6 +19,7 @@ use notele_core::geometry::{ImagePoint, SurfacePoint};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
+use std::fmt::Write as _;
 use std::path::Path;
 
 /// The ground-truth limit of docs/PLAN.md M2-02, pixels.
@@ -439,6 +441,70 @@ impl FieldIndex {
     }
 }
 
+/// The canonical text of a field model's geometry, and its digest
+/// (D-041, `sport.field_digest`): one line per marking in id order,
+/// `marking <id> <class> <label> <ordinal or -> <shape> <numbers>`, the
+/// numbers in metres or radians with 6 decimals (`{:.6}`), after
+/// `sport <id>` and `extent <x_min> <x_max> <y_min> <y_max>`. It changes
+/// only when the resolved geometry changes: not with comments, unrelated
+/// presets or the order of tables in the sport file.
+pub fn field_text(model: &FieldModel) -> String {
+    let mut t = format!("sport {}\n", model.sport);
+    let e = &model.extent;
+    let _ = writeln!(
+        t,
+        "extent {:.6} {:.6} {:.6} {:.6}",
+        e.x_min_m, e.x_max_m, e.y_min_m, e.y_max_m
+    );
+    let mut ms: Vec<_> = model.markings.iter().collect();
+    ms.sort_by(|a, b| a.id.cmp(&b.id));
+    for m in ms {
+        let _ = write!(
+            t,
+            "marking {} {} {} {}",
+            m.id,
+            class_name(m.class),
+            m.label,
+            m.ordinal.map_or("-".to_owned(), |o| o.to_string())
+        );
+        match &m.geometry {
+            MarkingGeometry::Stripe { a, b, width_m } => {
+                let _ = write!(
+                    t,
+                    " stripe {:.6} {:.6} {:.6} {:.6} {:.6}",
+                    a.x, a.y, b.x, b.y, width_m
+                );
+            }
+            MarkingGeometry::Arc {
+                centre,
+                radius_m,
+                start_rad,
+                sweep_rad,
+                width_m,
+            } => {
+                let _ = write!(
+                    t,
+                    " arc {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
+                    centre.x, centre.y, radius_m, start_rad, sweep_rad, width_m
+                );
+            }
+            MarkingGeometry::Polygon { vertices } => {
+                let _ = write!(t, " polygon");
+                for p in vertices {
+                    let _ = write!(t, " {:.6} {:.6}", p.x, p.y);
+                }
+            }
+        }
+        t.push('\n');
+    }
+    t
+}
+
+/// SHA-256 of [`field_text`], lowercase hex.
+pub fn field_digest(model: &FieldModel) -> String {
+    sha256_bytes(field_text(model).as_bytes())
+}
+
 /// Where the centre lines of two stripes (extended) cross.
 pub fn crossing_xy(s: &Stripe, t: &Stripe) -> Option<(f64, f64)> {
     let d1 = (s.b.0 - s.a.0, s.b.1 - s.a.1);
@@ -534,12 +600,16 @@ pub fn validate(a: &Annotations, idx: &FieldIndex) -> Vec<String> {
                 placed_problems(p, w, h, &format!("{at} sample {k}"), &mut out);
             }
         }
-        for (i, o) in f.occluders.iter().enumerate() {
-            if o.vertices.len() < 3 {
-                out.push(format!(
-                    "{at} occluder {i}: a polygon needs at least 3 vertices, has {}",
-                    o.vertices.len()
-                ));
+        let masks: [(&str, &[OccluderMask]); 2] =
+            [("occluder", &f.occluders), ("reflection", &f.reflections)];
+        for (what, list) in masks {
+            for (i, o) in list.iter().enumerate() {
+                if o.vertices.len() < 3 {
+                    out.push(format!(
+                        "{at} {what} {i}: a polygon needs at least 3 vertices, has {}",
+                        o.vertices.len()
+                    ));
+                }
             }
         }
     }
@@ -565,6 +635,8 @@ fn surface_from_json(v: &Value) -> Option<SurfaceModel> {
 /// the surface and every frame's true camera.
 pub struct SynthTruth {
     pub preset: String,
+    /// The clip's `--param` overrides, as recorded in `clip.json`.
+    pub params: Vec<(String, String)>,
     pub surface: SurfaceModel,
     cameras: Vec<Option<CameraModel>>,
     /// Per frame: marking id -> visible fraction (from `truth.jsonl`).
@@ -603,6 +675,7 @@ impl SynthTruth {
     ) -> SynthTruth {
         SynthTruth {
             preset: preset.to_owned(),
+            params: Vec::new(),
             surface,
             cameras,
             visible,
@@ -630,6 +703,17 @@ impl SynthTruth {
             .as_str()
             .ok_or_else(|| bad("preset"))?
             .to_owned();
+        let params: Vec<(String, String)> = clip["preset"]["params"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some((
+                    p["name"].as_str()?.to_owned(),
+                    p["value"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
         let lines = std::fs::read_to_string(&truth_path)
             .map_err(|e| format!("{}: {e}", truth_path.display()))?;
         let mut cameras = Vec::new();
@@ -660,6 +744,7 @@ impl SynthTruth {
         }
         Ok(Some(SynthTruth {
             preset,
+            params,
             surface,
             cameras,
             visible,

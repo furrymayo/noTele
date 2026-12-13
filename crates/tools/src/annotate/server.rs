@@ -161,6 +161,7 @@ impl Session {
             "out": self.out.display().to_string(),
             "frames": self.frames,
             "sport": { "id": self.ann.sport.id, "preset": self.ann.sport.preset },
+            "split": self.ann.split.map(|s| s.as_str()),
             "extent": [x0, x1, y0, y1],
             "markings": markings,
             "annotations": format::to_json(&self.ann),
@@ -222,20 +223,24 @@ impl Session {
             problems
                 .push("the clip or sport in the posted annotations is not this session's".into());
         }
+        if a.split != self.ann.split {
+            problems.push("the split is fixed on the command line (--split) and cannot be changed by the page".into());
+        }
         if !problems.is_empty() {
             return json!({ "ok": false, "problems": problems });
         }
         if let Err(e) = format::write(&self.out, &a) {
             return json!({ "ok": false, "problems": [e] });
         }
-        let (mut p, mut s, mut o) = (0, 0, 0);
+        let (mut p, mut s, mut o, mut r) = (0, 0, 0, 0);
         for f in a.frames.values() {
             p += f.spots.len();
             s += f.traces.iter().map(|t| t.samples.len()).sum::<usize>();
             o += f.occluders.len();
+            r += f.reflections.len();
         }
         println!(
-            "annotate: saved {p} points, {s} line samples, {o} occluders on {} frames -> {}",
+            "annotate: saved {p} points, {s} line samples, {o} occluders, {r} reflections on {} frames -> {}",
             a.frames.values().filter(|f| !f.is_empty()).count(),
             self.out.display()
         );

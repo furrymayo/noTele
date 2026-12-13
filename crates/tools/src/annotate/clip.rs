@@ -6,6 +6,7 @@
 //! A clip is either a video file (Caleb's footage, ProRes 422 HQ) or a
 //! `notele-tools synth` clip directory (its `clip.mov`).
 
+use super::digest::sha256_file;
 use crate::synth::colour::{self, Planar};
 use serde_json::Value;
 use std::io::Read;
@@ -37,6 +38,9 @@ pub struct ClipSource {
     pub frames: u32,
     pub rate_num: u32,
     pub rate_den: u32,
+    /// Lowercase hex SHA-256 of the video file's bytes (D-041): the
+    /// annotation file is bound to it.
+    pub sha256: String,
 }
 
 pub(crate) fn find_root(start: &Path) -> Option<PathBuf> {
@@ -152,6 +156,7 @@ pub fn open(arg: &Path) -> Result<ClipSource, String> {
         to32(height, "height")?,
         to32(frames, "frame count")?,
     );
+    let sha256 = sha256_file(&video)?;
     Ok(ClipSource {
         video,
         synth_dir,
@@ -162,6 +167,7 @@ pub fn open(arg: &Path) -> Result<ClipSource, String> {
         frames,
         rate_num: rate.0,
         rate_den: rate.1,
+        sha256,
     })
 }
 

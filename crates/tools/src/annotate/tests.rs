@@ -12,7 +12,7 @@ use super::format::{
     self, Annotations, ClipRef, Feature, FrameAnn, OccluderMask, Placed, SportRef, Spot, Trace,
 };
 use super::snap::{self, Luma};
-use super::{empty_annotations, field_index, load_sport, server, simulate};
+use super::{empty_annotations, field_index, load_sport, server, simulate, sport_ref};
 use crate::synth::colour::{self, Planar};
 use crate::synth::court::FloorKind;
 use crate::synth::raster::{Scene, Shading, Window, render_frame};
@@ -131,6 +131,16 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
                 label: "player".into(),
                 vertices: vec![(100.0, 100.0), (140.5, 100.0), (120.0, 180.75)],
             }],
+            reflections: vec![OccluderMask {
+                label: "light".into(),
+                vertices: vec![
+                    (300.0, 300.0),
+                    (340.5, 300.0),
+                    (320.0, 380.75),
+                    (301.0, 350.0),
+                ],
+            }],
+            shot: Some(format::Shot::Locked),
             note: "a note with \"quotes\" and unicode ×".into(),
         },
     );
@@ -142,6 +152,7 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
         },
     );
     Annotations {
+        schema_version: format::SCHEMA_VERSION,
         clip: ClipRef {
             path: "cam1/wide-001.mov".into(),
             frames: 600,
@@ -149,11 +160,20 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
             height: 1080,
             rate_num: 60000,
             rate_den: 1001,
+            sha256: "a".repeat(64),
         },
         sport: SportRef {
             id: "football-ncaa".into(),
             preset: "ncaa".into(),
+            params: BTreeMap::new(),
+            field_digest: super::check::field_digest(
+                &load_sport("ncaa")
+                    .unwrap()
+                    .0
+                    .field_model(SurfaceModel::Flat, 0),
+            ),
         },
+        split: None,
         frames,
     }
 }
@@ -224,8 +244,33 @@ fn reader_is_strict_and_locates_errors() {
         "annotations.frames[0]: missing key `note`",
     );
     reject(
-        &good.replacen("\"schema_version\": 1", "\"schema_version\": 2", 1),
-        "unsupported schema_version 2",
+        &good.replacen("\"schema_version\": 2", "\"schema_version\": 3", 1),
+        "unsupported schema_version 3",
+    );
+    // Version 2 identity and the new keys are strict too.
+    reject(
+        &good.replacen("\"sha256\": \"aaaa", "\"sha256\": \"AAAA", 1),
+        "annotations.clip.sha256: expected 64 lowercase hex digits",
+    );
+    reject(
+        &good.replacen("\"params\": {}", "\"params\": {\"x\": \"1\"}", 1),
+        "annotations.sport.params.x: expected a finite number",
+    );
+    reject(
+        &good.replacen("\"shot\": \"locked\"", "\"shot\": \"still\"", 1),
+        "shot: `still` is not locked or moving",
+    );
+    reject(
+        &good.replacen(
+            "\"schema_version\": 2",
+            "\"schema_version\": 2, \"split\": \"test\"",
+            1,
+        ),
+        "annotations.split: `test` is not tuning or held-out",
+    );
+    reject(
+        &good.replacen("\"reflections\": [", "\"reflectionz\": [", 1),
+        "missing key `reflections`",
     );
     reject(
         &good.replacen("notele-annotations", "something-else", 1),
@@ -403,6 +448,7 @@ fn annotation_files_go_next_to_the_manifest() {
         frames: 10,
         rate_num: 60000,
         rate_den: 1001,
+        sha256: "0".repeat(64),
     };
     assert_eq!(c.default_out("ann"), real.join("ann/cam1/wide-001.json"));
     let s = ClipSource {
@@ -1102,6 +1148,7 @@ fn rendered_frame(
         frames: 1,
         rate_num: 60000,
         rate_den: 1001,
+        sha256: "0".repeat(64),
     };
     (t, c, clip::luma_of(&planar), spec)
 }
@@ -1122,7 +1169,7 @@ fn synthetic_frame_annotation_reproduces_ground_truth() {
             ..Options::default()
         };
         let (t, c, luma, _) = rendered_frame(&sport, "ncaa", seed, &opts);
-        let base = empty_annotations(&c, &sport, "ncaa");
+        let base = empty_annotations(&c, sport_ref(&sport, "ncaa", &[]).unwrap(), None);
         let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 3.0, seed);
         let refused = counts.snap_failures.len();
         println!(
@@ -1198,8 +1245,9 @@ fn server_serves_the_page_and_refuses_foreign_requests() {
         frames: 3,
         rate_num: 60000,
         rate_den: 1001,
+        sha256: "0".repeat(64),
     };
-    let ann = empty_annotations(&c, &sport, "ncaa");
+    let ann = empty_annotations(&c, sport_ref(&sport, "ncaa", &[]).unwrap(), None);
     let x = (100.4, 80.6);
     let img = render(200, 160, 0.0, |u, v| {
         line_dist((u, v), x, 0.0) <= 2.0 || line_dist((u, v), x, 90.0) <= 2.0
@@ -1571,8 +1619,9 @@ fn which_round_trips_and_is_checked() {
         frames: 10,
         rate_num: 60000,
         rate_den: 1001,
+        sha256: "0".repeat(64),
     };
-    let mut a = empty_annotations(&c, &sport, "bb-ncaa");
+    let mut a = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
     let spot = |a: &str, b: &str, which: Option<u32>, u: f64| Spot {
         feature: Feature::Crossing {
             a: a.into(),
@@ -1985,7 +2034,7 @@ fn court_frame_annotation_reproduces_ground_truth() {
             "seed {seed}: boundary {:?}",
             paint.boundary_rgb
         );
-        let base = empty_annotations(&c, &sport, "bb-ncaa");
+        let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
         let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 5.0, seed);
         let refused = counts.snap_failures.len();
         println!(
@@ -2038,4 +2087,335 @@ fn court_frame_annotation_reproduces_ground_truth() {
             "no {kind} placed: {by_kind:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// D-041 (card M2-13a, audit A10): the file is bound to what it annotates
+// ---------------------------------------------------------------------------
+
+fn court_clip_source(dir: &std::path::Path, sha: &str) -> ClipSource {
+    ClipSource {
+        video: dir.join("clip.mov"),
+        synth_dir: None,
+        root: dir.to_path_buf(),
+        rel: "clip.mov".into(),
+        width: 1920,
+        height: 1080,
+        frames: 100,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: sha.to_owned(),
+    }
+}
+
+fn one_spot(a: &mut Annotations) {
+    a.frames.insert(
+        3,
+        FrameAnn {
+            spots: vec![Spot {
+                feature: Feature::Crossing {
+                    a: "sideline#0".into(),
+                    b: "division_line".into(),
+                    which: None,
+                },
+                at: Placed::at(400.0, 500.0),
+            }],
+            ..FrameAnn::default()
+        },
+    );
+}
+
+/// A saved file is continued only for the same clip bytes, preset,
+/// parameters and field geometry; each mismatch is refused with its
+/// name. (On main, `start_from` compared `sport.id` only, and every court
+/// preset is `basketball`.)
+#[test]
+fn reopening_refuses_another_preset_clip_params_or_geometry() {
+    let (sport, idx) = bb("bb-ncaa");
+    let dir = temp_dir("identity");
+    let sha = "1".repeat(64);
+    let c = court_clip_source(&dir, &sha);
+    let mut saved = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    one_spot(&mut saved);
+    let out = dir.join("ann/clip.json");
+    format::write(&out, &saved).unwrap();
+    // The same identity continues.
+    let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    assert_eq!(
+        super::start_from(&out, base.clone(), &idx, None).unwrap(),
+        saved
+    );
+    // Another preset of the same sport file: refused by preset and
+    // geometry.
+    let (nba, nba_idx) = bb("bb-nba");
+    let base_nba = empty_annotations(&c, sport_ref(&nba, "bb-nba", &[]).unwrap(), None);
+    let e = super::start_from(&out, base_nba, &nba_idx, None).unwrap_err();
+    assert!(
+        e.contains("preset `bb-ncaa` vs `bb-nba`") && e.contains("field geometry digest"),
+        "{e}"
+    );
+    // Different bytes at the same path.
+    let c2 = court_clip_source(&dir, &"2".repeat(64));
+    let base2 = empty_annotations(&c2, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    let e = super::start_from(&out, base2, &idx, None).unwrap_err();
+    assert!(
+        e.contains("clip digest") && e.contains("different bytes"),
+        "{e}"
+    );
+    // A parameter override: refused by the parameters and the geometry.
+    let params = vec![("court_length".to_owned(), "90 ft".to_owned())];
+    let (short, _) = super::load_sport_with("bb-ncaa", &params).unwrap();
+    let sref = sport_ref(&short, "bb-ncaa", &params).unwrap();
+    assert!(
+        (sref.params["court_length"] - 90.0 * 0.3048).abs() < 1e-9,
+        "{:?}",
+        sref.params
+    );
+    let base3 = empty_annotations(&c, sref, None);
+    let e = super::start_from(&out, base3, &idx, None).unwrap_err();
+    assert!(
+        e.contains("parameters")
+            && e.contains("court_length")
+            && e.contains("field geometry digest"),
+        "{e}"
+    );
+    // The geometry alone (the same names, another digest).
+    let mut base4 = base.clone();
+    base4.sport.field_digest = "4".repeat(64);
+    let e = super::start_from(&out, base4, &idx, None).unwrap_err();
+    assert!(
+        e.contains("field geometry digest") && !e.contains("preset"),
+        "{e}"
+    );
+    // The field digest is stable and geometry-only: the same preset
+    // loaded twice, and the field text names every marking.
+    let again = sport_ref(&sport, "bb-ncaa", &[]).unwrap();
+    assert_eq!(again.field_digest, base.sport.field_digest);
+    let text = super::check::field_text(&sport.field_model(SurfaceModel::Flat, 0));
+    assert!(text.starts_with("sport basketball\nextent "));
+    assert!(text.contains("marking centre_circle line centre_circle - arc "));
+    assert_ne!(
+        again.field_digest,
+        sport_ref(&nba, "bb-nba", &[]).unwrap().field_digest
+    );
+    // An enumeration cannot be recorded as a number.
+    let p = vec![("restricted_area".to_owned(), "false".to_owned())];
+    let (s2, _) = super::load_sport_with("bb-ncaa", &p).unwrap();
+    let r = sport_ref(&s2, "bb-ncaa", &p);
+    assert!(r.is_ok() || r.unwrap_err().contains("enumeration"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A schema_version 1 file is read and checked, but not continued: it
+/// has no identity. (On main every file was version 1 and continued.)
+#[test]
+fn a_version_one_file_is_checked_but_not_continued() {
+    let (sport, idx) = bb("bb-ncaa");
+    let dir = temp_dir("v1");
+    let c = court_clip_source(&dir, &"1".repeat(64));
+    let mut a = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    one_spot(&mut a);
+    // What M2-02 wrote: no digests, parameters, split, reflections or shot.
+    let mut v = format::to_json(&a);
+    v["schema_version"] = serde_json::json!(1);
+    v["clip"].as_object_mut().unwrap().remove("sha256");
+    v["sport"].as_object_mut().unwrap().remove("params");
+    v["sport"].as_object_mut().unwrap().remove("field_digest");
+    for f in v["frames"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("reflections");
+        f.as_object_mut().unwrap().remove("shot");
+    }
+    let v1 = serde_json::to_string_pretty(&v).unwrap();
+    let old = format::from_text(&v1).unwrap();
+    assert_eq!(old.schema_version, 1);
+    assert!(old.clip.sha256.is_empty() && old.sport.field_digest.is_empty());
+    assert_eq!(old.frames, a.frames);
+    assert!(validate(&old, &idx).is_empty());
+    let out = dir.join("ann/clip.json");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(&out, &v1).unwrap();
+    let e = super::start_from(&out, a.clone(), &idx, None).unwrap_err();
+    assert!(e.contains(super::NO_IDENTITY), "{e}");
+    // `annotate check` still reads it (and says it has no digests).
+    let ok = super::main(&["check".into(), out.display().to_string()]).unwrap();
+    assert!(ok);
+    // Written again it becomes version 2 with the identity it was given.
+    assert!(format::to_text(&old).contains("\"schema_version\": 2"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The split is fixed once saved; `--require-split` fails a file without
+/// one. Reflections and the shot round-trip with the frame.
+#[test]
+fn split_is_fixed_and_required_on_demand() {
+    let (sport, idx) = bb("bb-ncaa");
+    let dir = temp_dir("split");
+    let c = court_clip_source(&dir, &"1".repeat(64));
+    let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    let out = dir.join("ann/clip.json");
+    let mut a = base.clone();
+    one_spot(&mut a);
+    a.frames
+        .get_mut(&3)
+        .unwrap()
+        .reflections
+        .push(OccluderMask {
+            label: "light".into(),
+            vertices: vec![(10.0, 10.0), (20.0, 10.0), (15.0, 30.0)],
+        });
+    a.frames.get_mut(&3).unwrap().shot = Some(format::Shot::Moving);
+    format::write(&out, &a).unwrap();
+    // No split saved: --require-split fails, plain check passes, and
+    // --split sets it on reopen.
+    let path = out.display().to_string();
+    assert!(super::main(&["check".into(), path.clone()]).unwrap());
+    assert!(!super::main(&["check".into(), path.clone(), "--require-split".into()]).unwrap());
+    let got = super::start_from(&out, base.clone(), &idx, Some(format::Split::Tuning)).unwrap();
+    assert_eq!(got.split, Some(format::Split::Tuning));
+    assert_eq!(got.frames[&3].reflections.len(), 1);
+    assert_eq!(got.frames[&3].shot, Some(format::Shot::Moving));
+    format::write(&out, &got).unwrap();
+    assert!(super::main(&["check".into(), path.clone(), "--require-split".into()]).unwrap());
+    // Saved as tuning: held-out is refused, none keeps tuning.
+    let e = super::start_from(&out, base.clone(), &idx, Some(format::Split::HeldOut)).unwrap_err();
+    assert!(
+        e.contains("tuning set, which is fixed") && e.contains("held-out is refused"),
+        "{e}"
+    );
+    let kept = super::start_from(&out, base.clone(), &idx, None).unwrap();
+    assert_eq!(kept.split, Some(format::Split::Tuning));
+    // A reflection with two vertices is a located problem, like an
+    // occluder's.
+    let mut bad = got.clone();
+    bad.frames.get_mut(&3).unwrap().reflections[0]
+        .vertices
+        .pop();
+    let p = validate(&bad, &idx).join("\n");
+    assert!(
+        p.contains("frame 3 reflection 0: a polygon needs at least 3 vertices"),
+        "{p}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `annotate check --clip` refuses a file whose digests are not the synth
+/// clip's: a tiny clip is generated in-process, annotated with the right
+/// identity (accepted) and with the wrong clip digest, preset and
+/// parameters (refused, each named). Needs ffprobe (the clip is opened as
+/// a user would); without it the test says so and stops.
+#[test]
+fn check_against_a_clip_refuses_another_identity() {
+    if std::process::Command::new("ffprobe")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_err()
+    {
+        println!("ffprobe not found: the clip part of this test did not run");
+        return;
+    }
+    let dir = temp_dir("checkclip");
+    let clip_dir = dir.join("court");
+    let (sport, _) = bb("bb-ncaa");
+    let args = crate::synth::Args {
+        out: clip_dir.clone(),
+        preset: "bb-ncaa".into(),
+        params: Vec::new(),
+        seed: 3,
+        frames: 2,
+        options: Options {
+            motion: Motion::Static,
+            occluders: 0,
+            surface: SurfaceChoice::Flat,
+            floor: FloorKind::Hardwood,
+            gloss: Some(0.0),
+            blur: false,
+            ..Options::default()
+        },
+        threads: 0,
+        contact_sheet: None,
+    };
+    let (spec, field) = prepare(&sport, args.seed, args.frames, &args.options);
+    let mut log = Vec::new();
+    crate::synth::run_spec(&args, "bb-ncaa", &sport, &spec, &field, false, &mut log).unwrap();
+    let c = clip::open(&clip_dir).unwrap();
+    assert_eq!(c.sha256.len(), 64);
+    let sref = sport_ref(&sport, "bb-ncaa", &[]).unwrap();
+    let mut good = empty_annotations(&c, sref.clone(), None);
+    // One crossing placed by hand exactly where the truth projects it on
+    // frame 1 (so the ground-truth comparison has something to pass).
+    let truth = SynthTruth::open(&clip_dir).unwrap().unwrap();
+    let idx = field_index(&sport);
+    let mut placed = None;
+    'outer: for a in &idx.markings {
+        for b in &idx.markings {
+            let f = Feature::Crossing {
+                a: a.id.clone(),
+                b: b.id.clone(),
+                which: None,
+            };
+            if let Ok(xy) = idx.feature_xy(&f)
+                && let Some(p) = truth.project_xy(1, xy)
+                && super::check::inside(p, 1920.0, 1080.0, 10.0)
+            {
+                placed = Some((f, p));
+                break 'outer;
+            }
+        }
+    }
+    let (f, p) = placed.expect("a crossing in view on frame 1");
+    good.frames.insert(
+        1,
+        FrameAnn {
+            spots: vec![Spot {
+                feature: f,
+                at: Placed::at(p.u, p.v),
+            }],
+            ..FrameAnn::default()
+        },
+    );
+    let out = dir.join("good.json");
+    format::write(&out, &good).unwrap();
+    let check = |p: &std::path::Path| {
+        super::main(&[
+            "check".into(),
+            p.display().to_string(),
+            "--clip".into(),
+            clip_dir.display().to_string(),
+        ])
+        .unwrap()
+    };
+    // The right identity passes (nothing to measure is fine for check).
+    assert!(check(&out), "the matching file failed");
+    // Another clip's bytes, another preset, other parameters: refused.
+    let mut wrong = good.clone();
+    wrong.clip.sha256 = "9".repeat(64);
+    let w = dir.join("wrong-clip.json");
+    format::write(&w, &wrong).unwrap();
+    assert!(!check(&w));
+    let (nba, _) = bb("bb-nba");
+    let mut wrong = good.clone();
+    wrong.sport = sport_ref(&nba, "bb-nba", &[]).unwrap();
+    let w = dir.join("wrong-preset.json");
+    format::write(&w, &wrong).unwrap();
+    assert!(!check(&w));
+    let params = vec![("court_length".to_owned(), "90 ft".to_owned())];
+    let (short, _) = super::load_sport_with("bb-ncaa", &params).unwrap();
+    let mut wrong = good.clone();
+    wrong.sport = sport_ref(&short, "bb-ncaa", &params).unwrap();
+    let w = dir.join("wrong-params.json");
+    format::write(&w, &wrong).unwrap();
+    assert!(!check(&w));
+    // `--sport` on the command line must agree with the file.
+    assert!(
+        !super::main(&[
+            "check".into(),
+            out.display().to_string(),
+            "--sport".into(),
+            "bb-nba".into(),
+        ])
+        .unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
