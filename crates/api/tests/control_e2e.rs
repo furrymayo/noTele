@@ -170,23 +170,18 @@ mod e2e {
                             command::STATUS => (result::OK, true),
                             _ => (result::NOT_AVAILABLE, false),
                         };
+                        let mut reply = Reply::new(req.request_id, res);
+                        reply.status = with_status.then_some(VcoreStatus {
+                            run: 1,
+                            state: 2,
+                            latency_frames: 4,
+                            mix_enabled: mix,
+                            input_signal: 0,
+                            last_frame_plus_1: 500,
+                            counters: [0; STATUS_COUNTERS],
+                        });
                         conns[i]
-                            .send(
-                                MsgKind::VCORE_REPLY,
-                                &encode_reply(&Reply {
-                                    request_id: req.request_id,
-                                    result: res,
-                                    status: with_status.then_some(VcoreStatus {
-                                        run: 1,
-                                        state: 2,
-                                        latency_frames: 4,
-                                        mix_enabled: mix,
-                                        input_signal: 0,
-                                        last_frame_plus_1: 500,
-                                        counters: [0; STATUS_COUNTERS],
-                                    }),
-                                }),
-                            )
+                            .send(MsgKind::VCORE_REPLY, &encode_reply(&reply))
                             .unwrap();
                         conns[i].flush().unwrap();
                     }

@@ -1,4 +1,4 @@
-//! Show files (`format = "notele-show"`, schema 1; card M5-10, D-039): what
+//! Show files (`format = "notele-show"`, schema 1; card M5-10, D-040): what
 //! the control process loads for a show: the sport file and its preset, and
 //! the graphics files whose images come with it (SPEC §9.5). Unknown keys
 //! are errors; every problem is reported with `file:line:col`, and a show

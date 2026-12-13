@@ -3,7 +3,7 @@
 //! thread per connection, blocking I/O with timeouts; no third-party crate.
 //! The API is small (an operator panel and an app on a LAN), so a hand-sized
 //! server with every byte in this file beats a framework whose version
-//! policy and dependency tree the repo would have to carry (D-039).
+//! policy and dependency tree the repo would have to carry (D-040).
 //!
 //! What is accepted: `GET`, `POST`, `PUT`, `DELETE`, `OPTIONS` request lines
 //! with an origin-form target; headers up to [`MAX_HEADERS`]; a body given by

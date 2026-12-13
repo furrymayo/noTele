@@ -153,7 +153,7 @@ pub struct Control {
     /// again.
     seen: BTreeSet<&'static str>,
     /// Every CLEAN press, changed or not; a NORMAL waiting for the core
-    /// compares it to see whether a CLEAN came in meanwhile (D-039 d).
+    /// compares it to see whether a CLEAN came in meanwhile (D-040 d).
     cleans: u64,
     started_ms: u64,
 }
@@ -399,7 +399,7 @@ impl Control {
     /// is [`Control::cleans`] when the NORMAL request began: if a CLEAN
     /// came in since, its MIX_DISABLE reaches the core after this enable
     /// (request order), so the later press wins and the output stays clean
-    /// (D-039 d).
+    /// (D-040 d).
     pub fn normal_confirmed(&mut self, now_ms: u64, cleans_at_begin: u64) -> Result<bool, Refusal> {
         if self.cleans != cleans_at_begin {
             self.log(

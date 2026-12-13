@@ -47,6 +47,15 @@
 //! queue, which overflows when the consumer is slower than real time) and a
 //! repeat is a sender that did not advance. The caller decides what to do;
 //! the recorder stops at the first one.
+//!
+//! **The video core's backend (card M4-07, D-039)** is in two submodules
+//! built on the same receiver: [`live`] (the `VideoInput` of `input.kind =
+//! "ndi"`: host-paced, re-selectable, with audio, `NoSignal` and
+//! `WrongFormat` at output timing) and [`output`] (the `VideoOutput` of
+//! `output.kind = "ndi"`: an NDI sender, 8-bit UYVY with audio).
+
+pub mod live;
+pub mod output;
 
 use crate::file::{FORMAT, FRAME_BYTES, StreamFormat};
 use crate::{CaptureInfo, FrameBufMut, IoError, SignalStatus, VideoInput};
@@ -135,13 +144,27 @@ pub struct NdiSender {
 /// opened by address ([`SenderRef::Address`]). Call [`availability`] first:
 /// without the runtime this returns an error.
 pub fn list_senders(wait: Duration) -> Result<Vec<NdiSender>, IoError> {
+    let provider = start_finder()?;
+    std::thread::sleep(wait);
+    let senders = senders_of(&provider);
+    provider.stop();
+    Ok(senders)
+}
+
+/// Starts NDI discovery (the plugin's device provider); it runs until
+/// `stop`.
+pub(crate) fn start_finder() -> Result<gst::DeviceProvider, IoError> {
     crate::file::init()?;
     let provider = gst::DeviceProviderFactory::by_name("ndideviceprovider")
         .ok_or_else(|| IoError::Device(format!("NDI unavailable: {PLUGIN_MISSING}")))?;
     provider
         .start()
         .map_err(|_| IoError::Device(format!("NDI unavailable: {RUNTIME_MISSING}")))?;
-    std::thread::sleep(wait);
+    Ok(provider)
+}
+
+/// The senders a running finder knows of now, sorted, without repeats.
+pub(crate) fn senders_of(provider: &gst::DeviceProvider) -> Vec<NdiSender> {
     let mut senders: Vec<NdiSender> = provider
         .devices()
         .iter()
@@ -156,10 +179,9 @@ pub fn list_senders(wait: Duration) -> Result<Vec<NdiSender>, IoError> {
             Some(NdiSender { name, address })
         })
         .collect();
-    provider.stop();
     senders.sort();
     senders.dedup();
-    Ok(senders)
+    senders
 }
 
 /// A sender given by hand (SPEC §12.3): its NDI name or its address.
@@ -212,53 +234,204 @@ pub enum Samples {
     Planar10,
 }
 
-/// Judges a received format against SPEC §6.1 and §12.3: how its samples
-/// are taken if it is accepted, else every difference.
-pub fn judge(f: &StreamFormat) -> Result<Samples, Vec<String>> {
-    let mut p = Vec::new();
+impl Samples {
+    /// The source's bits per sample ([`CaptureInfo::source_bit_depth`]).
+    pub fn bit_depth(self) -> u8 {
+        match self {
+            Samples::Uyvy8 => 8,
+            Samples::Planar10 => 10,
+        }
+    }
+}
+
+/// Copies an accepted frame into an unpadded `Planar16` buffer: 8-bit UYVY
+/// is widened (SPEC §6.1), 10-bit planar copied row by row.
+pub(crate) fn copy_picture(
+    vinfo: &gst_video::VideoInfo,
+    buffer: &gst::BufferRef,
+    samples: Samples,
+    into: &mut [u8],
+) -> Result<WidenStats, IoError> {
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, vinfo)
+        .map_err(|_| IoError::Device("mapping a received frame".into()))?;
+    match samples {
+        Samples::Uyvy8 => {
+            let stride = usize::try_from(vinfo.stride()[0]).unwrap_or(0);
+            let data = frame
+                .plane_data(0)
+                .map_err(|e| IoError::Device(format!("UYVY plane: {e}")))?;
+            widen_uyvy8(
+                data,
+                stride,
+                vinfo.width() as usize,
+                vinfo.height() as usize,
+                into,
+            )
+        }
+        Samples::Planar10 => {
+            let mut off = 0;
+            for (plane, (row_bytes, rows, stride)) in (0u32..).zip(crate::file::plane_rows(vinfo)) {
+                let data = frame
+                    .plane_data(plane)
+                    .map_err(|e| IoError::Device(format!("plane {plane}: {e}")))?;
+                for r in 0..rows {
+                    let src = data
+                        .get(r * stride..r * stride + row_bytes)
+                        .ok_or_else(|| IoError::Device(format!("plane {plane} row {r} short")))?;
+                    let dst = into
+                        .get_mut(off..off + row_bytes)
+                        .ok_or_else(|| IoError::Device("Planar16 buffer short".into()))?;
+                    dst.copy_from_slice(src);
+                    off += row_bytes;
+                }
+            }
+            Ok(WidenStats::default())
+        }
+    }
+}
+
+/// The bits of [`check`]: every way a received format can differ from the
+/// house format.
+pub(crate) mod miss {
+    pub const RASTER: u8 = 1;
+    pub const RATE: u8 = 2;
+    pub const SCAN: u8 = 4;
+    pub const PIXEL: u8 = 8;
+    pub const RANGE: u8 = 16;
+    pub const COLOUR: u8 = 32;
+}
+
+/// What the format rule reads, borrowed so it can be taken on a real-time
+/// thread without allocating (D-039 g).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Facts<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: i32,
+    pub fps_den: i32,
+    pub progressive: bool,
+    /// GStreamer's format name (`UYVY`, `I422_10LE`, ...).
+    pub pixel: &'a str,
+    pub bit_depth: u32,
+    pub limited_range: bool,
+    /// BT.709 matrix, transfer and primaries, all three.
+    pub bt709: bool,
+}
+
+impl Facts<'_> {
+    /// The facts of a [`StreamFormat`].
+    pub(crate) fn of(f: &StreamFormat) -> Facts<'_> {
+        Facts {
+            width: f.width,
+            height: f.height,
+            fps_num: f.fps_num,
+            fps_den: f.fps_den,
+            progressive: f.progressive,
+            pixel: f.pixel_format.as_str(),
+            bit_depth: f.bit_depth,
+            limited_range: f.limited_range,
+            bt709: f.bt709_matrix && f.bt709_transfer && f.bt709_primaries,
+        }
+    }
+
+    /// The facts of parsed caps; GStreamer's own parse, no Rust allocation.
+    pub(crate) fn of_info(info: &gst_video::VideoInfo) -> Facts<'static> {
+        let c = info.colorimetry();
+        let fps = info.fps();
+        Facts {
+            width: info.width(),
+            height: info.height(),
+            fps_num: fps.numer(),
+            fps_den: fps.denom(),
+            progressive: info.interlace_mode() == gst_video::VideoInterlaceMode::Progressive,
+            pixel: info.format().to_str().as_str(),
+            bit_depth: info.format_info().depth().first().copied().unwrap_or(0),
+            limited_range: c.range() == gst_video::VideoColorRange::Range16_235,
+            bt709: c.matrix() == gst_video::VideoColorMatrix::Bt709
+                && c.transfer() == gst_video::VideoTransferFunction::Bt709
+                && c.primaries() == gst_video::VideoColorPrimaries::Bt709,
+        }
+    }
+}
+
+/// The format rule of SPEC §6.1 and §12.3, in one place: how the samples
+/// are taken (if the pixel format is one of the two accepted) and the
+/// [`miss`] bits of every difference; accepted means `(Some(_), 0)`.
+/// Allocates nothing, so the live input judges on its capture thread.
+pub(crate) fn check(f: &Facts<'_>) -> (Option<Samples>, u8) {
     let want = FORMAT;
+    let mut m = 0u8;
     if (f.width, f.height) != (want.raster.width, want.raster.height) {
-        p.push(format!(
-            "raster {}x{}, expected {}x{}",
-            f.width, f.height, want.raster.width, want.raster.height
-        ));
+        m |= miss::RASTER;
     }
     let rate_ok = f.fps_den > 0
         && i64::from(f.fps_num) * i64::from(want.rate.den)
             == i64::from(f.fps_den) * i64::from(want.rate.num);
     if !rate_ok {
+        m |= miss::RATE;
+    }
+    if !f.progressive {
+        m |= miss::SCAN;
+    }
+    let samples = match f.pixel {
+        "UYVY" => Some(Samples::Uyvy8),
+        "I422_10LE" => Some(Samples::Planar10),
+        _ => {
+            m |= miss::PIXEL;
+            None
+        }
+    };
+    if !f.limited_range {
+        m |= miss::RANGE;
+    }
+    if !f.bt709 {
+        m |= miss::COLOUR;
+    }
+    (samples, m)
+}
+
+/// Judges a received format against SPEC §6.1 and §12.3: how its samples
+/// are taken if it is accepted, else every difference in words ([`check`]
+/// decides; this names).
+pub fn judge(f: &StreamFormat) -> Result<Samples, Vec<String>> {
+    let (samples, m) = check(&Facts::of(f));
+    let want = FORMAT;
+    let mut p = Vec::new();
+    if m & miss::RASTER != 0 {
+        p.push(format!(
+            "raster {}x{}, expected {}x{}",
+            f.width, f.height, want.raster.width, want.raster.height
+        ));
+    }
+    if m & miss::RATE != 0 {
         p.push(format!(
             "frame rate {}/{}, expected exactly {}/{}",
             f.fps_num, f.fps_den, want.rate.num, want.rate.den
         ));
     }
-    if !f.progressive {
+    if m & miss::SCAN != 0 {
         p.push("interlaced or field-based scan, expected progressive".into());
     }
-    let samples = match f.pixel_format.as_str() {
-        "UYVY" => Some(Samples::Uyvy8),
-        "I422_10LE" => Some(Samples::Planar10),
-        other => {
-            p.push(format!(
-                "pixel format {other}: accepted are 8-bit 4:2:2 UYVY (widened to 10 bits) and 10-bit 4:2:2 I422_10LE (an NDI sender with alpha arrives as BGRA or RGBA and is refused)"
-            ));
-            None
-        }
-    };
-    if !f.limited_range {
+    if m & miss::PIXEL != 0 {
+        p.push(format!(
+            "pixel format {}: accepted are 8-bit 4:2:2 UYVY (widened to 10 bits) and 10-bit 4:2:2 I422_10LE (an NDI sender with alpha arrives as BGRA or RGBA and is refused)",
+            f.pixel_format
+        ));
+    }
+    if m & miss::RANGE != 0 {
         p.push(format!(
             "colorimetry {}: full range, expected limited",
             f.colorimetry
         ));
     }
-    if !(f.bt709_matrix && f.bt709_transfer && f.bt709_primaries) {
+    if m & miss::COLOUR != 0 {
         p.push(format!(
             "colorimetry {}: expected BT.709 matrix, transfer and primaries",
             f.colorimetry
         ));
     }
     match samples {
-        Some(s) if p.is_empty() => Ok(s),
+        Some(s) if m == 0 => Ok(s),
         _ => Err(p),
     }
 }
@@ -267,7 +440,8 @@ pub fn judge(f: &StreamFormat) -> Result<Samples, Vec<String>> {
 /// [`SignalStatus::WrongFormat`]: raster, rate and bit depth as received,
 /// the rest as the house format (a `VideoFormat` cannot describe RGB,
 /// interlace or other colour; [`SourceFrame::problems`] names those).
-fn described(f: &StreamFormat) -> VideoFormat {
+/// Allocates nothing.
+pub(crate) fn described(f: &Facts<'_>) -> VideoFormat {
     let mut v = FORMAT;
     v.raster = ImageSize {
         width: f.width,
@@ -374,7 +548,7 @@ pub struct AudioSeen {
 }
 
 #[derive(Default)]
-struct AudioCounter {
+pub(crate) struct AudioCounter {
     buffers: AtomicU64,
     caps: Mutex<Option<String>>,
 }
@@ -482,78 +656,115 @@ fn start(pipeline: &gst::Pipeline) -> Result<(), IoError> {
     Ok(())
 }
 
+/// What the demuxer's audio pad feeds.
+pub(crate) enum AudioTap {
+    /// Counted and discarded (the recorder, SPEC §6.4 "reported, not faked").
+    Count(Arc<AudioCounter>),
+    /// Delivered to this appsink (the live input, module [`live`]).
+    Deliver(gst_app::AppSink),
+}
+
+/// Builds `ndisrc ! ndisrcdemux` with the video pad on `video` and the
+/// audio pad on `tap`, and starts it. `opts.frame_timeout` of zero means the
+/// receiver never ends the stream on a silent sender (the live input's
+/// choice: the sender may come back). Fails with "NDI unavailable: ..." when
+/// the plugin or the runtime is missing.
+pub(crate) fn open_receiver(
+    sender: &SenderRef,
+    opts: &OpenOptions,
+    video: &gst_app::AppSink,
+    tap: AudioTap,
+) -> Result<gst::Pipeline, IoError> {
+    if let Availability::Unavailable(why) = availability() {
+        return Err(IoError::Device(format!("NDI unavailable: {why}")));
+    }
+    let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+    let src = crate::file::make("ndisrc", "ndisrc")?;
+    match sender {
+        SenderRef::Name(n) => src.set_property("ndi-name", n),
+        SenderRef::Address(a) => src.set_property("url-address", a),
+    }
+    src.set_property_from_str("color-format", "uyvy-bgra");
+    src.set_property_from_str("timestamp-mode", opts.clock.nick());
+    src.set_property("max-queue-length", opts.queue_frames.max(1));
+    src.set_property("bandwidth", 100i32);
+    src.set_property("connect-timeout", ms(opts.connect_timeout));
+    src.set_property("timeout", ms(opts.frame_timeout));
+    src.set_property("receiver-ndi-name", opts.receiver_name.as_str());
+    let demux = crate::file::make("ndisrcdemux", "demux")?;
+    let pipeline = gst::Pipeline::with_name("notele-ndi-in");
+    pipeline
+        .add_many([&src, &demux, video.upcast_ref()])
+        .map_err(|e| IoError::Device(format!("building the NDI pipeline: {e}")))?;
+    if let AudioTap::Deliver(a) = &tap {
+        pipeline
+            .add(a)
+            .map_err(|e| IoError::Device(format!("building the NDI pipeline: {e}")))?;
+    }
+    src.link(&demux)
+        .map_err(|e| IoError::Device(format!("linking ndisrc: {e}")))?;
+
+    // The video pad goes to the video appsink; the audio pad to the tap, so
+    // the demuxer never stalls on an unlinked pad.
+    let pipeline_weak = pipeline.downgrade();
+    let sink_weak = video.downgrade();
+    demux.connect_pad_added(move |_, pad| {
+        let (Some(pipeline), Some(sink)) = (pipeline_weak.upgrade(), sink_weak.upgrade()) else {
+            return;
+        };
+        if pad.name() == "video" {
+            if let Some(sp) = sink.static_pad("sink")
+                && !sp.is_linked()
+            {
+                // A failed link surfaces as a not-linked error.
+                let _ = pad.link(&sp);
+            }
+            return;
+        }
+        match &tap {
+            AudioTap::Deliver(a) => {
+                if let Some(ap) = a.static_pad("sink")
+                    && !ap.is_linked()
+                {
+                    let _ = pad.link(&ap);
+                }
+            }
+            AudioTap::Count(counter) => {
+                let counter = Arc::clone(counter);
+                pad.add_probe(gst::PadProbeType::BUFFER, move |p, _| {
+                    if counter.buffers.fetch_add(1, Ordering::Relaxed) == 0
+                        && let Ok(mut c) = counter.caps.lock()
+                    {
+                        *c = p.current_caps().map(|c| c.to_string());
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+                if let Ok(fake) = gst::ElementFactory::make("fakesink")
+                    .property("sync", false)
+                    .property("async", false)
+                    .build()
+                    && pipeline.add(&fake).is_ok()
+                {
+                    let _ = fake.sync_state_with_parent();
+                    if let Some(fp) = fake.static_pad("sink") {
+                        let _ = pad.link(&fp);
+                    }
+                }
+            }
+        }
+    });
+    start(&pipeline)?;
+    Ok(pipeline)
+}
+
 impl NdiInput {
     /// Connects to `sender` (SPEC §12.3). Returns once the receiver runs;
     /// the first [`VideoInput::capture`] waits for the first frame (up to
     /// [`OpenOptions::connect_timeout`]).
     pub fn open(sender: &SenderRef, opts: &OpenOptions) -> Result<NdiInput, IoError> {
-        if let Availability::Unavailable(why) = availability() {
-            return Err(IoError::Device(format!("NDI unavailable: {why}")));
-        }
-        let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
-        let src = crate::file::make("ndisrc", "ndisrc")?;
-        match sender {
-            SenderRef::Name(n) => src.set_property("ndi-name", n),
-            SenderRef::Address(a) => src.set_property("url-address", a),
-        }
-        src.set_property_from_str("color-format", "uyvy-bgra");
-        src.set_property_from_str("timestamp-mode", opts.clock.nick());
-        src.set_property("max-queue-length", opts.queue_frames.max(1));
-        src.set_property("bandwidth", 100i32);
-        src.set_property("connect-timeout", ms(opts.connect_timeout));
-        src.set_property("timeout", ms(opts.frame_timeout));
-        src.set_property("receiver-ndi-name", opts.receiver_name.as_str());
-        let demux = crate::file::make("ndisrcdemux", "demux")?;
         let sink = appsink();
-        let pipeline = gst::Pipeline::with_name("notele-ndi-in");
-        pipeline
-            .add_many([&src, &demux, sink.upcast_ref()])
-            .map_err(|e| IoError::Device(format!("building the NDI pipeline: {e}")))?;
-        src.link(&demux)
-            .map_err(|e| IoError::Device(format!("linking ndisrc: {e}")))?;
-
-        // The video pad goes to the appsink; the audio pad to a fakesink,
-        // counted, so the demuxer never stalls on an unlinked pad.
         let audio = Arc::new(AudioCounter::default());
-        let audio_cb = Arc::clone(&audio);
-        let pipeline_weak = pipeline.downgrade();
-        let sink_weak = sink.downgrade();
-        demux.connect_pad_added(move |_, pad| {
-            let (Some(pipeline), Some(sink)) = (pipeline_weak.upgrade(), sink_weak.upgrade())
-            else {
-                return;
-            };
-            if pad.name() == "video" {
-                if let Some(sp) = sink.static_pad("sink")
-                    && !sp.is_linked()
-                {
-                    // A failed link surfaces as a not-linked error.
-                    let _ = pad.link(&sp);
-                }
-                return;
-            }
-            let counter = Arc::clone(&audio_cb);
-            pad.add_probe(gst::PadProbeType::BUFFER, move |p, _| {
-                if counter.buffers.fetch_add(1, Ordering::Relaxed) == 0
-                    && let Ok(mut c) = counter.caps.lock()
-                {
-                    *c = p.current_caps().map(|c| c.to_string());
-                }
-                gst::PadProbeReturn::Ok
-            });
-            if let Ok(fake) = gst::ElementFactory::make("fakesink")
-                .property("sync", false)
-                .property("async", false)
-                .build()
-                && pipeline.add(&fake).is_ok()
-            {
-                let _ = fake.sync_state_with_parent();
-                if let Some(fp) = fake.static_pad("sink") {
-                    let _ = pad.link(&fp);
-                }
-            }
-        });
-        start(&pipeline)?;
+        let pipeline = open_receiver(sender, opts, &sink, AudioTap::Count(Arc::clone(&audio)))?;
         Ok(NdiInput {
             pipeline,
             sink,
@@ -706,48 +917,17 @@ impl VideoInput for NdiInput {
             timecode: None,
             audio_samples: 0,
             signal: SignalStatus::Valid,
+            source_bit_depth: 10,
         };
         let judged = judge(&format);
         let mut stats = WidenStats::default();
         match judged {
-            Err(_) => info.signal = SignalStatus::WrongFormat(described(&format)),
+            Err(_) => info.signal = SignalStatus::WrongFormat(described(&Facts::of(&format))),
             Ok(samples) => {
+                info.source_bit_depth = samples.bit_depth();
                 let vinfo = gst_video::VideoInfo::from_caps(caps)
                     .map_err(|e| IoError::Device(format!("received caps {caps}: {e}")))?;
-                let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &vinfo)
-                    .map_err(|_| IoError::Device("mapping a received frame".into()))?;
-                match samples {
-                    Samples::Uyvy8 => {
-                        let stride = usize::try_from(vinfo.stride()[0]).unwrap_or(0);
-                        let data = frame
-                            .plane_data(0)
-                            .map_err(|e| IoError::Device(format!("UYVY plane: {e}")))?;
-                        stats = widen_uyvy8(
-                            data,
-                            stride,
-                            vinfo.width() as usize,
-                            vinfo.height() as usize,
-                            into.video,
-                        )?;
-                    }
-                    Samples::Planar10 => {
-                        let mut off = 0;
-                        for (plane, (row_bytes, rows, stride)) in
-                            (0u32..).zip(crate::file::plane_rows(&vinfo))
-                        {
-                            let data = frame
-                                .plane_data(plane)
-                                .map_err(|e| IoError::Device(format!("plane {plane}: {e}")))?;
-                            for r in 0..rows {
-                                let src = data.get(r * stride..r * stride + row_bytes).ok_or_else(
-                                    || IoError::Device(format!("plane {plane} row {r} short")),
-                                )?;
-                                into.video[off..off + row_bytes].copy_from_slice(src);
-                                off += row_bytes;
-                            }
-                        }
-                    }
-                }
+                stats = copy_picture(&vinfo, buffer, samples, into.video)?;
             }
         }
         self.last = Some(SourceFrame {

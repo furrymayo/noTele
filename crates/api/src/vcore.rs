@@ -33,6 +33,9 @@ pub enum VcoreError {
     NotAvailable,
     /// The core refused the request as malformed.
     BadRequest,
+    /// The core's input refused the command (NDI runtime missing, discovery
+    /// failed); its reason.
+    Failed(String),
     /// A reply the client could not decode.
     Protocol(String),
 }
@@ -45,6 +48,7 @@ impl std::fmt::Display for VcoreError {
             VcoreError::Timeout => write!(f, "no reply within {} ms", REQUEST_TIMEOUT.as_millis()),
             VcoreError::NotAvailable => write!(f, "not available on this channel"),
             VcoreError::BadRequest => write!(f, "the video core refused the request"),
+            VcoreError::Failed(e) => write!(f, "the video core's input refused: {e}"),
             VcoreError::Protocol(e) => write!(f, "bad reply: {e}"),
         }
     }
@@ -168,6 +172,7 @@ impl VcoreClient {
                     result::OK => Ok(r),
                     result::NOT_AVAILABLE => Err(VcoreError::NotAvailable),
                     result::BAD_REQUEST => Err(VcoreError::BadRequest),
+                    result::FAILED => Err(VcoreError::Failed(r.text.unwrap_or_default())),
                     other => Err(VcoreError::Protocol(format!("result code {other}"))),
                 };
             }
@@ -267,9 +272,8 @@ mod tests {
                             (result::OK, true)
                         }
                         command::STATUS => (result::OK, true),
-                        command::LIST_SOURCES | command::SELECT_SOURCE => {
-                            (result::NOT_AVAILABLE, false)
-                        }
+                        command::LIST_SOURCES => (result::NOT_AVAILABLE, false),
+                        command::SELECT_SOURCE => (result::FAILED, false),
                         _ => (result::BAD_REQUEST, false),
                     };
                     // A counters push ahead of the reply, as the core does.
@@ -281,23 +285,21 @@ mod tests {
                         }),
                     )
                     .unwrap();
-                    conn.send(
-                        MsgKind::VCORE_REPLY,
-                        &encode_reply(&Reply {
-                            request_id: req.request_id,
-                            result: res,
-                            status: status.then_some(VcoreStatus {
-                                run: 3,
-                                state: 2,
-                                latency_frames: 4,
-                                mix_enabled: mix,
-                                input_signal: 0,
-                                last_frame_plus_1: 9,
-                                counters: [7; STATUS_COUNTERS],
-                            }),
-                        }),
-                    )
-                    .unwrap();
+                    let mut reply = Reply::new(req.request_id, res);
+                    reply.status = status.then_some(VcoreStatus {
+                        run: 3,
+                        state: 2,
+                        latency_frames: 4,
+                        mix_enabled: mix,
+                        input_signal: 0,
+                        last_frame_plus_1: 9,
+                        counters: [7; STATUS_COUNTERS],
+                    });
+                    if res == result::FAILED {
+                        reply.text = Some("NDI unavailable".to_owned());
+                    }
+                    conn.send(MsgKind::VCORE_REPLY, &encode_reply(&reply))
+                        .unwrap();
                     conn.flush().unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -310,7 +312,7 @@ mod tests {
     fn requests_round_trip_and_errors_are_typed() {
         let path = sock_path("vcore");
         let listener = Listener::bind(&path).unwrap();
-        let core = fake_core(listener, 5);
+        let core = fake_core(listener, 6);
         let mut c = VcoreClient::new(&path);
         let r = c.status().unwrap();
         assert_eq!(r.status.as_ref().unwrap().latency_frames, 4);
@@ -320,12 +322,17 @@ mod tests {
         let r = c.mix_enable().unwrap();
         assert!(r.status.unwrap().mix_enabled);
         assert!(matches!(c.list_sources(), Err(VcoreError::NotAvailable)));
+        // A refusal with a reason keeps the reason and the connection.
+        match c.select_source("cam 2") {
+            Err(VcoreError::Failed(t)) => assert_eq!(t, "NDI unavailable"),
+            other => panic!("{other:?}"),
+        }
         assert!(c.is_connected());
         // The pushes the core sent were kept.
         assert_eq!(c.poll().unwrap().map(|p| p.run), Some(3));
         assert!(c.poll().unwrap().is_none());
         c.status().unwrap();
-        assert_eq!(core.join().unwrap(), vec![1, 3, 2, 4, 1]);
+        assert_eq!(core.join().unwrap(), vec![1, 3, 2, 4, 5, 1]);
     }
 
     #[test]

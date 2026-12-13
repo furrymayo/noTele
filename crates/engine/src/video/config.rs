@@ -12,12 +12,14 @@
 //! shm_prefix = "ntl"          # 1..8 of [a-z0-9]
 //!
 //! [input]
-//! kind = "sim"                # "sim" | "file" (file needs --features file)
+//! kind = "sim"                # "sim" | "file" | "ndi" (file/ndi need --features file/ndi)
 //! path = "..."                # file only
+//! source = "HOST (Cam 1)"     # ndi only, optional: the sender name, or "ndi://host:port";
+//!                             #   omit = no sender until one is selected over the control socket
 //! layout = "planar16"         # sim only: "planar16" | "v210"
 //! width = 1920                # sim only
 //! height = 1080               # sim only
-//! audio_channels = 16         # sim only, 0..=16
+//! audio_channels = 16         # sim and ndi, 0..=16
 //! anc = true                  # sim only
 //! [input.faults]              # optional; wraps the input in notele_io::sim::Scripted
 //! no_signal = [[120, 150]]    # half-open frame ranges [a, b)
@@ -26,9 +28,10 @@
 //! end_at = 900
 //!
 //! [output]
-//! kind = "null"               # "null" | "check" | "file"
+//! kind = "null"               # "null" | "check" | "file" | "ndi"
 //! path = "..."                # file only (.mov)
 //! codec = "v210"              # file only: "v210" | "prores-hq"
+//! name = "noTele"             # ndi only: the sender name shown on the network
 //! lead_frames = 1             # device lead of a host-clock output
 //!
 //! [layers]
@@ -91,6 +94,8 @@ pub enum Mode {
 pub enum InputKind {
     Sim,
     File,
+    /// A live NDI sender (card M4-07; SPEC §12.3).
+    Ndi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +103,8 @@ pub enum OutputKind {
     Null,
     Check,
     File,
+    /// An NDI sender (card M4-07).
+    Ndi,
 }
 
 /// Where the layer tiles come from.
@@ -122,11 +129,14 @@ pub struct InputConfig {
     pub kind: InputKind,
     /// File input only.
     pub path: Option<PathBuf>,
+    /// NDI input only: the sender, by name or `ndi://host:port`; `None` =
+    /// no sender until one is selected at run time (SPEC §12.3).
+    pub source: Option<String>,
     /// Sim only; file input is always Planar16.
     pub layout: PixelLayout,
     /// Sim only.
     pub raster: ImageSize,
-    /// Sim only.
+    /// Sim and NDI.
     pub audio_channels: u16,
     /// Sim only.
     pub anc: bool,
@@ -141,6 +151,8 @@ pub struct OutputConfig {
     pub path: Option<PathBuf>,
     /// File output only; parsed by `notele_io::file::FileCodec::parse`.
     pub codec: String,
+    /// NDI output only: the sender name shown on the network.
+    pub name: String,
     /// Device lead of a host-clock output, frames.
     pub lead_frames: u32,
 }
@@ -209,6 +221,7 @@ impl Default for Config {
             input: InputConfig {
                 kind: InputKind::Sim,
                 path: None,
+                source: None,
                 layout: PixelLayout::Planar16,
                 raster: ImageSize::HD_1080,
                 audio_channels: MAX_CHANNELS,
@@ -219,6 +232,7 @@ impl Default for Config {
                 kind: OutputKind::Null,
                 path: None,
                 codec: "v210".to_owned(),
+                name: "noTele".to_owned(),
                 lead_frames: ASSUMED_DEVICE_LEAD_FRAMES,
             },
             layers: LayersConfig {
@@ -671,7 +685,11 @@ impl<'a> Table<'a> {
 }
 
 const MODES: &[(&str, Mode)] = &[("realtime", Mode::RealTime), ("offline", Mode::Offline)];
-const INPUT_KINDS: &[(&str, InputKind)] = &[("sim", InputKind::Sim), ("file", InputKind::File)];
+const INPUT_KINDS: &[(&str, InputKind)] = &[
+    ("sim", InputKind::Sim),
+    ("file", InputKind::File),
+    ("ndi", InputKind::Ndi),
+];
 const LAYOUTS: &[(&str, PixelLayout)] = &[
     ("planar16", PixelLayout::Planar16),
     ("v210", PixelLayout::V210),
@@ -680,6 +698,7 @@ const OUTPUT_KINDS: &[(&str, OutputKind)] = &[
     ("null", OutputKind::Null),
     ("check", OutputKind::Check),
     ("file", OutputKind::File),
+    ("ndi", OutputKind::Ndi),
 ];
 const LAYER_SOURCES: &[(&str, LayerSource)] = &[
     ("none", LayerSource::None),
@@ -770,6 +789,9 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
         if let Some((_, s)) = t.text("path", sink) {
             cfg.input.path = Some(PathBuf::from(s));
         }
+        if let Some((_, s)) = t.text("source", sink) {
+            cfg.input.source = Some(s.to_owned());
+        }
         if let Some(l) = t.choice("layout", LAYOUTS, sink) {
             cfg.input.layout = l;
         }
@@ -818,6 +840,9 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
         }
         if let Some((_, s)) = t.text("codec", sink) {
             cfg.output.codec = s.to_owned();
+        }
+        if let Some((_, s)) = t.text("name", sink) {
+            cfg.output.name = s.to_owned();
         }
         if let Some(n) = t.int("lead_frames", 0, i64::from(u32::MAX), sink) {
             cfg.output.lead_frames = n as u32;
@@ -976,6 +1001,9 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
             if cfg.input.path.is_some() {
                 sink.rule("input.path", "only for input.kind = \"file\"");
             }
+            if cfg.input.source.is_some() {
+                sink.rule("input.source", "only for input.kind = \"ndi\"");
+            }
         }
         InputKind::File => {
             if cfg!(not(feature = "file")) {
@@ -986,6 +1014,35 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
             }
             if cfg.input.layout != PixelLayout::Planar16 {
                 sink.rule("input.layout", "file input is always planar16");
+            }
+            if cfg.input.source.is_some() {
+                sink.rule("input.source", "only for input.kind = \"ndi\"");
+            }
+        }
+        InputKind::Ndi => {
+            if cfg!(not(feature = "ndi")) {
+                sink.rule("input.kind", "built without the `ndi` feature");
+            }
+            if cfg.input.path.is_some() {
+                sink.rule("input.path", "only for input.kind = \"file\"");
+            }
+            if cfg.input.layout != PixelLayout::Planar16 {
+                sink.rule("input.layout", "NDI input is always planar16");
+            }
+            if cfg.input.audio_channels > MAX_CHANNELS {
+                sink.rule(
+                    "input.audio_channels",
+                    format!("{} is more than {MAX_CHANNELS}", cfg.input.audio_channels),
+                );
+            }
+            #[cfg(feature = "ndi")]
+            if let Some(s) = &cfg.input.source
+                && let Err(e) = notele_io::ndi::SenderRef::parse(s)
+            {
+                sink.rule("input.source", e.to_string());
+            }
+            if cfg.mode == Mode::Offline {
+                sink.rule("mode", "a live NDI input runs in realtime mode only");
             }
         }
     }
@@ -1000,6 +1057,20 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
             #[cfg(feature = "file")]
             if let Err(e) = notele_io::file::FileCodec::parse(&cfg.output.codec) {
                 sink.rule("output.codec", e.to_string());
+            }
+        }
+        OutputKind::Ndi => {
+            if cfg!(not(feature = "ndi")) {
+                sink.rule("output.kind", "built without the `ndi` feature");
+            }
+            if cfg.output.path.is_some() {
+                sink.rule("output.path", "only for output.kind = \"file\"");
+            }
+            if cfg.output.name.trim().is_empty() {
+                sink.rule("output.name", "the NDI sender needs a name");
+            }
+            if cfg.mode == Mode::Offline {
+                sink.rule("mode", "an NDI output runs in realtime mode only");
             }
         }
         OutputKind::Null | OutputKind::Check => {

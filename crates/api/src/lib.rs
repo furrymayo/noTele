@@ -26,7 +26,7 @@
 //! Dependencies: `notele-core` and `notele-ipc` only (SPEC §16), plus
 //! `serde_json` for bodies and `toml` for files. The HTTP and WebSocket
 //! layers are written here on purpose: the API is small, local and
-//! operator-facing, and every byte of the server is in this crate (D-039).
+//! operator-facing, and every byte of the server is in this crate (D-040).
 
 pub mod api;
 pub mod config;

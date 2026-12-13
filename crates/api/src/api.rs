@@ -353,7 +353,7 @@ pub enum Pending {
     },
     /// NORMAL: the mode flips only once the core confirms, and only if no
     /// CLEAN came in meanwhile: `cleans` is [`Control::cleans`] at begin
-    /// (D-039 d).
+    /// (D-040 d).
     MixEnable {
         cleans: u64,
     },
@@ -709,8 +709,10 @@ impl Hub {
         result: Result<Reply, VcoreError>,
         now_ms: u64,
     ) -> (Response, Outcome) {
+        let mut sources = None;
         let core = match result {
             Ok(reply) => {
+                sources = reply.sources;
                 self.control.note_vcore(now_ms, reply.status);
                 Ok(())
             }
@@ -724,7 +726,7 @@ impl Hub {
         match pending {
             Pending::MixDisable { changed } => {
                 // The state and the render were handled in `begin`; a core
-                // failure is a note and an alarm, never a refusal (D-039 d).
+                // failure is a note and an alarm, never a refusal (D-040 d).
                 let note = match core {
                     Ok(()) => "ok".to_owned(),
                     Err(e) => format!("mix disable not confirmed: {e}"),
@@ -736,7 +738,7 @@ impl Hub {
                     // A CLEAN that came in while this waited has its
                     // MIX_DISABLE queued behind this enable: the later
                     // press wins, so the mode stays clean and this NORMAL
-                    // is answered 409 `superseded_by_clean` (D-039 d).
+                    // is answered 409 `superseded_by_clean` (D-040 d).
                     let r = self.control.normal_confirmed(now_ms, cleans);
                     self.mutation(r, Some("ok".to_owned()), now_ms)
                 }
@@ -754,11 +756,20 @@ impl Hub {
                 ),
             },
             Pending::ListSources => {
-                // The core answers NOT_AVAILABLE until card M4-07 gives it
-                // an NDI input; a list reply format is defined there. Until
-                // then the honest answer is "not available" with the reason.
+                // The senders' names (what `selectSource` takes). The core
+                // may hold a first list up to 1.5 s while discovery runs
+                // (M4-07), longer than this client waits, and a held list
+                // delays a CLEAN queued behind it; asking without holding
+                // up MIX_DISABLE is card M4-12's.
                 let v = match core {
-                    Ok(()) => json!({ "available": true, "message": null, "sources": [] }),
+                    Ok(()) => {
+                        let names: Vec<String> = sources
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(name, _url)| name)
+                            .collect();
+                        json!({ "available": true, "message": null, "sources": names })
+                    }
                     Err(e) => {
                         json!({ "available": false, "message": e.to_string(), "sources": [] })
                     }
@@ -769,7 +780,7 @@ impl Hub {
                 Ok(()) => self.mutation(Ok(true), Some("ok".to_owned()), now_ms),
                 Err(e) => {
                     let (status, code) = match e {
-                        VcoreError::NotAvailable => (503, "not_available"),
+                        VcoreError::NotAvailable | VcoreError::Failed(_) => (503, "not_available"),
                         VcoreError::BadRequest => (400, "bad_request"),
                         _ => (503, "video_core_unavailable"),
                     };
@@ -1493,6 +1504,40 @@ mod tests {
         assert_eq!(h.control.output(), OutputMode::Clean);
     }
 
+    /// A list reply from the core (M4-07) becomes the senders' names; a
+    /// refusal with a reason is `available: false` with that reason.
+    #[test]
+    fn list_sources_reports_the_cores_senders() {
+        let mut h = hub();
+        let r = req("GET", "/api/v1/channels/1/sources", "");
+        let Step::Core { pending, .. } = h.begin(&r, "/channels/1/sources", 1) else {
+            panic!("a list must defer the core command");
+        };
+        let mut reply = Reply::new(0, notele_ipc::vcore::result::OK);
+        reply.sources = Some(vec![
+            (
+                "HOST (Cam 1)".to_owned(),
+                "ndi://cam1.example:5961".to_owned(),
+            ),
+            ("HOST (Cam 2)".to_owned(), String::new()),
+        ]);
+        let (resp, _) = h.finish(pending, Ok(reply), 2);
+        assert_eq!(resp.status, 200);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["available"], true);
+        assert_eq!(v["sources"], json!(["HOST (Cam 1)", "HOST (Cam 2)"]));
+        let Step::Core { pending, .. } = h.begin(&r, "/channels/1/sources", 3) else {
+            panic!("a list must defer the core command");
+        };
+        let (resp, _) = h.finish(pending, Err(VcoreError::Failed("no NDI runtime".into())), 4);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["available"], false);
+        assert!(
+            v["message"].as_str().unwrap().contains("no NDI runtime"),
+            "{v}"
+        );
+    }
+
     /// NORMAL then CLEAN before the core confirmed the NORMAL: the CLEAN's
     /// MIX_DISABLE is queued behind the MIX_ENABLE, so the later press wins
     /// whichever finish runs first; the NORMAL is answered 409
@@ -1517,13 +1562,7 @@ mod tests {
                 panic!("CLEAN must defer the core command");
             };
             assert_eq!(clean, Pending::MixDisable { changed: false });
-            let ok = || {
-                Ok(Reply {
-                    request_id: 0,
-                    result: notele_ipc::vcore::result::OK,
-                    status: None,
-                })
-            };
+            let ok = || Ok(Reply::new(0, notele_ipc::vcore::result::OK));
             let (normal_resp, clean_resp) = if clean_finishes_first {
                 let c = h.finish(clean, ok(), 12).0;
                 (h.finish(normal, ok(), 13).0, c)

@@ -11,6 +11,10 @@ license.workspace = true
 # `output.kind = "file"`), through notele-io's GStreamer backend (card M2-06).
 # Off by default, so the default build needs no GStreamer.
 file = ["notele-io/file"]
+# Live NDI input and NDI output (`input.kind = "ndi"`, `output.kind = "ndi"`)
+# through notele-io's `ndi` backend (card M4-07; the NDI runtime is loaded at
+# run time, never vendored, D-029). Implies `file`.
+ndi = ["file", "notele-io/ndi"]
 
 [dependencies]
 notele-core = { path = "../core" }
