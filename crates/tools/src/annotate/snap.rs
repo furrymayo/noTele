@@ -108,6 +108,12 @@ const AMBIGUOUS_RATIO: f64 = 0.3;
 /// fraction of it).
 const NEAR_EQUAL_RATIO: f64 = 0.9;
 const SEPARATE_VALLEY_RATIO: f64 = 0.8;
+/// A crossing under this angle (degrees) is refused when the ground steps
+/// across one of its stripes by more than `BIG_STEP_RATIO` of the
+/// stripe's contrast, or the two stripes are of opposite polarity (see
+/// `snap_crossing`).
+const STEEP_CROSSING_DEG: f64 = 45.0;
+const BIG_STEP_RATIO: f64 = 0.8;
 /// Background sides differing by more than this fraction of the stripe's
 /// contrast are treated as a step, see `cross_section`.
 const BG_STEP_RATIO: f64 = 0.15;
@@ -378,6 +384,12 @@ pub struct LineFit {
     pub step: f64,
     /// Median 20-80 % edge rise of the kept cross-sections, pixels.
     pub rise_px: f64,
+    /// Median size of the kept cross-sections' skew (see `Section::skew`),
+    /// pixels.
+    pub skew_px: f64,
+    /// Largest step of ground across the kept cross-sections, as a
+    /// fraction of the stripe's contrast (see `Section::step`).
+    pub step_ratio: f64,
 }
 
 /// Where a line has been sampled before on this frame: the first and last
@@ -715,6 +727,15 @@ struct Section {
     w: f64,
     /// Mean 20-80 % rise of the two edges, pixels.
     rise: f64,
+    /// How far the midpoint of the 20 % edges and of the 80 % edges each
+    /// lie from the half-maximum midpoint, pixels (the larger of the two
+    /// in size, signed): zero for a symmetric profile, and the size of
+    /// the midpoint's bias when the ground differs across a blurred
+    /// stripe (card M2-13a round 1).
+    skew: f64,
+    /// The difference of the two sides' ground as a fraction of the
+    /// stripe's contrast (0 when the sides agree within `BG_STEP_RATIO`).
+    step: f64,
 }
 
 /// Fractional index at which `g` first falls below `level`, walking from
@@ -766,6 +787,11 @@ fn cross_section(img: &Luma, q: (f64, f64), n: (f64, f64), half: f64) -> Option<
     let hi = len - len / 4;
     let inner_top = f[lo..hi].iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let step = (bg_l - bg_r).abs() > BG_STEP_RATIO * (inner_top - pooled);
+    let step_ratio = if step {
+        (bg_l - bg_r).abs() / (inner_top - pooled).max(1e-9)
+    } else {
+        0.0
+    };
     let (bl, br) = if step { (bg_l, bg_r) } else { (pooled, pooled) };
     // The peak in the inner half, above the background line between the
     // two sides (so a brighter side does not win).
@@ -787,10 +813,23 @@ fn cross_section(img: &Luma, q: (f64, f64), n: (f64, f64), half: f64) -> Option<
     let gr: Vec<f64> = f.iter().map(|x| x - br).collect();
     let left = fall(&gl, imax, 0.5 * pl, -1)?;
     let right = fall(&gr, imax, 0.5 * pr, 1)?;
-    let rise_l = fall(&gl, imax, 0.8 * pl, -1)? - fall(&gl, imax, 0.2 * pl, -1)?;
-    let rise_r = fall(&gr, imax, 0.2 * pr, 1)? - fall(&gr, imax, 0.8 * pr, 1)?;
+    let (l80, l20) = (
+        fall(&gl, imax, 0.8 * pl, -1)?,
+        fall(&gl, imax, 0.2 * pl, -1)?,
+    );
+    let (r20, r80) = (fall(&gr, imax, 0.2 * pr, 1)?, fall(&gr, imax, 0.8 * pr, 1)?);
+    let rise_l = l80 - l20;
+    let rise_r = r20 - r80;
     let rise = 0.5 * (rise_l + rise_r) * PROFILE_STEP;
     let w = (right - left) * PROFILE_STEP;
+    let mid = 0.5 * (left + right);
+    let skew20 = (0.5 * (l20 + r20) - mid) * PROFILE_STEP;
+    let skew80 = (0.5 * (l80 + r80) - mid) * PROFILE_STEP;
+    let skew = if skew20.abs() >= skew80.abs() {
+        skew20
+    } else {
+        skew80
+    };
     // The centre: the midpoint of the two half-maximum edges (each against
     // its own side across a step). A symmetric blur does not move it, and
     // a shade difference across the stripe moves it far less than it
@@ -802,9 +841,11 @@ fn cross_section(img: &Luma, q: (f64, f64), n: (f64, f64), half: f64) -> Option<
     // (worst for a stripe along a pixel axis; it averages out along an
     // oblique one).
     Some(Section {
-        t: t_of(0.5 * (left + right)),
+        t: t_of(mid),
         w,
         rise,
+        skew,
+        step: step_ratio,
     })
 }
 
@@ -934,10 +975,14 @@ fn fit_line(
             (a.min(t), b.max(t))
         });
     let rise_px = median(&mut sec.iter().map(|s| s.1.rise).collect::<Vec<_>>())?;
+    let skew_px = median(&mut sec.iter().map(|s| s.1.skew.abs()).collect::<Vec<_>>())?;
+    let step_ratio = sec.iter().map(|s| s.1.step).fold(0.0, f64::max);
     Some(LineFit {
         p: c,
         d: dd,
         curv: 0.0,
+        skew_px,
+        step_ratio,
         width_px: med,
         stations: pts.len(),
         rms_px: rms,
@@ -1045,10 +1090,14 @@ fn fit_curve(
             (lo.min(t), hi.max(t))
         });
     let rise_px = median(&mut sec.iter().map(|s| s.1.rise).collect::<Vec<_>>())?;
+    let skew_px = median(&mut sec.iter().map(|s| s.1.skew.abs()).collect::<Vec<_>>())?;
+    let step_ratio = sec.iter().map(|s| s.1.step).fold(0.0, f64::max);
     Some(LineFit {
         p: (p.0 + a * n.0, p.1 + a * n.1),
         d: dd,
         curv,
+        skew_px,
+        step_ratio,
         width_px: med,
         stations: pts.len(),
         rms_px: rms,
@@ -1978,10 +2027,11 @@ fn judge_line(
         u,
         v,
         detail: format!(
-            "line ({} paint): moved {dist:.2} px; width {:.1} px; edge rise {:.1} px; {} sections, rms {:.2} px{bend}",
+            "line ({} paint): moved {dist:.2} px; width {:.1} px; edge rise {:.1} px; skew {:.2} px; {} sections, rms {:.2} px{bend}",
             f.pol.name(),
             line.width_px,
             line.rise_px,
+            line.skew_px,
             line.stations,
             line.rms_px
         ),
@@ -2127,11 +2177,37 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
                         .total_cmp(&scans[y.0.index()].best[y.1].0)
                 })
         };
-        let Some((p1, d1, a)) = best(None) else {
+        let first = best(None);
+        if std::env::var_os("NOTELE_ANNOTATE_DEBUG_FIT").is_some() {
+            eprintln!(
+                "snap_crossing r {r}: light top {:?} dark top {:?} first {:?}",
+                scans[0].peak(None, None).map(|d| (d, scans[0].best[d])),
+                scans[1].peak(None, None).map(|d| (d, scans[1].best[d])),
+                first
+                    .as_ref()
+                    .map(|(p, d, l)| (*p, *d, l.width_px, l.rms_px))
+            );
+        }
+        let Some((p1, d1, a)) = first else {
             continue;
         };
         let away = (d1, MIN_CROSSING_DEG.round() as usize);
-        let Some((p2, d2, b)) = best(Some(away)) else {
+        let second = best(Some(away));
+        if std::env::var_os("NOTELE_ANNOTATE_DEBUG_FIT").is_some() {
+            eprintln!(
+                "snap_crossing r {r}: second {:?} (light away {:?} dark away {:?})",
+                second
+                    .as_ref()
+                    .map(|(p, d, l)| (*p, *d, l.width_px, l.rms_px)),
+                scans[0]
+                    .peak(None, Some(away))
+                    .map(|d| (d, scans[0].best[d])),
+                scans[1]
+                    .peak(None, Some(away))
+                    .map(|d| (d, scans[1].best[d]))
+            );
+        }
+        let Some((p2, d2, b)) = second else {
             continue;
         };
         let cos = (a.d.0 * b.d.0 + a.d.1 * b.d.1).abs();
@@ -2165,6 +2241,26 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
         if rise > MAX_RISE_PX {
             return Err(format!(
                 "the stripes are smeared here (edges rise over {rise:.1} px; motion blur?), so the crossing is not sharp; pick a still frame, or turn snap off"
+            ));
+        }
+        // A shallow crossing amplifies each stripe's centre error by
+        // 1 / sin(angle). Where the ground steps strongly across a stripe
+        // (a court's lane fill beside the lane and end lines) or the two
+        // stripes are of opposite polarity (a light line ending on a dark
+        // boundary), the centres carry a few tenths of a pixel of bias
+        // that a shallow angle takes over the limit (card M2-13a round 1:
+        // 0.50 to 0.65 px at 34 to 39 degrees on the court pan clips,
+        // under 0.31 px at 77 degrees); such a crossing is refused.
+        let angle = cos.acos().to_degrees();
+        let stepped = a.step_ratio.max(b.step_ratio) > BIG_STEP_RATIO;
+        if angle < STEEP_CROSSING_DEG && (stepped || p1 != p2) {
+            return Err(format!(
+                "the two stripes meet at only {angle:.0} degrees and {}, which would carry the crossing's error over the limit; pick a crossing nearer a right angle, or turn snap off",
+                if stepped {
+                    "the ground steps strongly across one of them"
+                } else {
+                    "they are of opposite polarity"
+                }
             ));
         }
         // Paint of the other polarity within reach of the click near
@@ -2224,16 +2320,19 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
         };
         let Some(x) = intersect(&a, &b) else { continue };
         let dist = (x.0 - click.0).hypot(x.1 - click.1);
-        let angle = cos.acos().to_degrees();
         return Ok(Snapped {
             u: x.0,
             v: x.1,
             detail: format!(
-                "crossing ({} and {} paint): moved {dist:.2} px; angle {angle:.0} deg; widths {:.1} and {:.1} px; edge rise {rise:.1} px; rms {:.2} and {:.2} px",
+                "crossing ({} and {} paint): moved {dist:.2} px; angle {angle:.0} deg; widths {:.1} and {:.1} px; edge rise {rise:.1} px; skew {:.2} and {:.2} px; step {:.2} and {:.2}; rms {:.2} and {:.2} px",
                 p1.name(),
                 p2.name(),
                 a.width_px,
                 b.width_px,
+                a.skew_px,
+                b.skew_px,
+                a.step_ratio,
+                b.step_ratio,
                 a.rms_px,
                 b.rms_px
             ),

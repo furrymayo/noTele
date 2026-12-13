@@ -623,9 +623,9 @@ fn report_truth(truth: &SynthTruth, a: &Annotations, idx: &FieldIndex) -> bool {
         .filter(|m| m.error_px > TRUTH_LIMIT_PX)
         .collect();
     if std::env::var_os("NOTELE_ANNOTATE_DEBUG").is_some() {
-        for m in misses.iter().filter(|m| m.error_px > 0.6 * TRUTH_LIMIT_PX) {
+        for m in &misses {
             eprintln!(
-                "debug error: frame {} {}: {:.3} px",
+                "debug miss: frame {} {}: {:.3} px",
                 m.frame, m.what, m.error_px
             );
         }

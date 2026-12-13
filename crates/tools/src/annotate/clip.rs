@@ -248,9 +248,24 @@ pub fn select_filter(frames: &[u32]) -> String {
     format!("select={}", terms.join("+"))
 }
 
+/// Longest run of frame numbers given to one FFmpeg `select` expression:
+/// the expression parser refuses (`Cannot allocate memory`) somewhere
+/// above a hundred `eq(n,k)` terms, which every frame of a 120-frame clip
+/// reaches (card M2-13a round 1).
+const DECODE_CHUNK: usize = 48;
+
 /// Decodes the given frames (sorted, unique) of a clip to `Planar16`
-/// (`yuv422p10le`), in one pass. Exactly one frame must arrive per number.
+/// (`yuv422p10le`), in passes of at most `DECODE_CHUNK` frames. Exactly
+/// one frame must arrive per number.
 pub fn decode(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String> {
+    let mut out = Vec::with_capacity(frames.len());
+    for chunk in frames.chunks(DECODE_CHUNK) {
+        out.extend(decode_pass(clip, chunk)?);
+    }
+    Ok(out)
+}
+
+fn decode_pass(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String> {
     let frame_bytes = Planar::byte_len(clip.width, clip.height);
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])

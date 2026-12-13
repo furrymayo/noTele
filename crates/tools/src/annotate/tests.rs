@@ -1532,10 +1532,29 @@ fn court_crossings_need_which_where_there_are_two() {
     // (y > 0) then 270 deg.
     assert!(two[0].1 > 0.0 && two[1].1 < 0.0, "{two:?}");
     assert!(two.iter().all(|p| p.0.abs() < 1e-9));
-    let ft = idx
+    // The free-throw circle meets its line where a lane line is tangent to
+    // the circle (three markings at one point): no crossing to annotate.
+    let e = idx
         .crossing_candidates("free_throw_circle#0", "free_throw_line#0")
-        .unwrap();
-    assert_eq!(ft.len(), 2);
+        .unwrap_err();
+    assert!(
+        e.contains("three markings") && e.contains("lane_line#0"),
+        "{e}"
+    );
+    let e = idx
+        .crossing_candidates("lane_line#0.0", "free_throw_line#0")
+        .unwrap_err();
+    assert!(
+        e.contains("three markings") && e.contains("free_throw_circle#0"),
+        "{e}"
+    );
+    // Where only two meet (a lane line and the end line), a crossing.
+    assert_eq!(
+        idx.crossing_candidates("lane_line#0.0", "end_line#0")
+            .unwrap()
+            .len(),
+        1
+    );
     // Tangent junctions are refused with a reason.
     for (a, b) in [
         ("free_throw_circle#0", "lane_line#0.0"),
@@ -1670,9 +1689,9 @@ fn which_round_trips_and_is_checked() {
     let mut b = a.clone();
     let f = b.frames.get_mut(&3).unwrap();
     f.spots.push(spot(
-        "free_throw_circle#0",
-        "free_throw_line#0",
-        None,
+        "free_throw_circle#1",
+        "free_throw_line#1",
+        Some(0),
         400.0,
     ));
     f.spots
@@ -1686,7 +1705,7 @@ fn which_round_trips_and_is_checked() {
     let p = validate(&b, &idx);
     let joined = p.join("\n");
     for want in [
-        "frame 3 point 3 (crossing free_throw_circle#0 x free_throw_line#0): `free_throw_circle#0` and `free_throw_line#0` cross 2 times; `which` (0 to 1) says which",
+        "frame 3 point 3 (crossing free_throw_circle#1 x free_throw_line#1 #0): `free_throw_circle#1` and `free_throw_line#1` meet where `lane_line#1",
         "frame 3 point 4 (crossing sideline#0 x end_line#0 #0): `sideline#0` and `end_line#0` cross once, so `which` must not be given",
         "frame 3 point 5 (crossing centre_circle x division_line #2): `which` is 2 but `centre_circle` and `division_line` cross 2 times (0 to 1)",
         "frame 3 point 6 (crossing division_line x centre_circle #1): annotated more than once on this frame",
@@ -2524,4 +2543,63 @@ fn a2_a_sample_at_a_tangent_junction_is_not_misplaced() {
         over.join("\n")
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Card M2-13a round 1: a crossing under 45 degrees is refused when the
+/// ground steps strongly across one of its stripes, or the stripes are of
+/// opposite polarity; the same stripes nearer a right angle are placed.
+#[test]
+fn snap_crossing_refuses_shallow_stepped_or_mixed_crossings() {
+    let x = (100.4, 80.6);
+    for (deg, ok) in [(40.0f64, false), (75.0, true)] {
+        // A lane corner: a light line along the pixel row crossed by a
+        // light line at `deg`, with a dark fill in the quadrant between
+        // them (the ground steps by far more than the line's contrast over
+        // the lighter side, along one side of each line).
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let img = render_with(200, 160, 4.0, |u, v| {
+            if line_dist((u, v), x, 0.0) <= 2.0 || line_dist((u, v), x, deg) <= 2.0 {
+                700.0
+            } else if v > x.1 && (u - x.0) * sn - (v - x.1) * cs < 0.0 {
+                150.0
+            } else {
+                500.0
+            }
+        });
+        let r = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0), false);
+        println!("{deg} deg stepped: {r:?}");
+        match (r, ok) {
+            (Err(e), false) => assert!(e.contains("ground steps strongly"), "{e}"),
+            (Ok(s), true) => {
+                let e = (s.u - x.0).hypot(s.v - x.1);
+                assert!(e < 0.3, "{deg} deg: {e} px off ({})", s.detail);
+            }
+            (r, _) => panic!("{deg} deg: {r:?}"),
+        }
+        // A dark line crossed by a light one.
+        let mid = 0.5 * (BG + PAINT);
+        let img = render_with(200, 160, 4.0, |u, v| {
+            if line_dist((u, v), x, 0.0) <= 2.0 {
+                BG
+            } else if line_dist((u, v), x, deg) <= 2.0 {
+                PAINT
+            } else {
+                mid
+            }
+        });
+        let r = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0), false);
+        println!("{deg} deg mixed: {r:?}");
+        match (r, ok) {
+            (Err(e), false) => assert!(e.contains("opposite polarity"), "{e}"),
+            (Ok(s), true) => {
+                let e = (s.u - x.0).hypot(s.v - x.1);
+                assert!(
+                    e < crossing_tol_px(0.0, deg),
+                    "{deg} deg: {e} px off ({})",
+                    s.detail
+                );
+            }
+            (r, _) => panic!("{deg} deg mixed: {r:?}"),
+        }
+    }
 }

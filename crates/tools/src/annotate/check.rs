@@ -361,27 +361,70 @@ impl FieldIndex {
         Ok(meetings(&self.centre_line(a)?, &self.centre_line(b)?))
     }
 
+    /// A third marking whose painted centre line passes within its half
+    /// width plus the slack of `xy` (card M2-13a round 1): three markings
+    /// meeting at one point (the free-throw circle, the free-throw line
+    /// and the lane line tangent to the circle at the lane corner) make no
+    /// clean crossing of any two of them.
+    fn third_marking_at(&self, a: &str, b: &str, xy: (f64, f64)) -> Option<&str> {
+        self.markings
+            .iter()
+            .filter(|m| m.id != a && m.id != b && m.class == MarkingClass::Line)
+            .find(|m| {
+                m.centre_line().is_some_and(|c| {
+                    let slack = c.width_m() / 2.0 + CROSSING_SEGMENT_SLACK_M;
+                    let d = match c {
+                        CentreLine::Stripe(s) => segment_distance(xy, s.a, s.b),
+                        CentreLine::Arc(band) => {
+                            band.distance_to_centre_line(SurfacePoint::new(xy.0, xy.1))
+                        }
+                    };
+                    d <= slack
+                })
+            })
+            .map(|m| m.id.as_str())
+    }
+
     /// The crossings of markings `a` and `b` a `which` indexes, in order:
     /// two stripes cross once, on their extended centre lines (as D-028);
     /// with an arc involved, the meetings inside both painted extents at
     /// `MIN_ARC_CROSSING_DEG` or more, ordered by angle along the first
-    /// arc's sweep from its start. Empty = no crossing (the error says
-    /// why).
+    /// arc's sweep from its start. A meeting a third marking passes
+    /// through is not a crossing (`third_marking_at`). Empty = no crossing
+    /// (the error says why).
     pub fn crossing_candidates(&self, a: &str, b: &str) -> Result<Vec<(f64, f64)>, String> {
         let all = self.meetings(a, b)?;
         let curved = self.centre_line(a)?.is_curved() || self.centre_line(b)?.is_curved();
         if !curved {
-            return all
+            let m = all
                 .first()
-                .map(|m| vec![m.xy])
-                .ok_or_else(|| format!("`{a}` and `{b}` are parallel: they have no crossing"));
+                .ok_or_else(|| format!("`{a}` and `{b}` are parallel: they have no crossing"))?;
+            if let Some(third) = self.third_marking_at(a, b, m.xy) {
+                return Err(format!(
+                    "`{a}` and `{b}` meet where `{third}` also passes (three markings at one point): that is not a crossing to annotate"
+                ));
+            }
+            return Ok(vec![m.xy]);
         }
+        let mut third: Option<String> = None;
         let out: Vec<(f64, f64)> = all
             .iter()
             .filter(|m| m.painted && m.angle_deg >= MIN_ARC_CROSSING_DEG)
+            .filter(|m| match self.third_marking_at(a, b, m.xy) {
+                Some(t) => {
+                    third.get_or_insert_with(|| t.to_owned());
+                    false
+                }
+                None => true,
+            })
             .map(|m| m.xy)
             .collect();
         if out.is_empty() {
+            if let Some(t) = third {
+                return Err(format!(
+                    "`{a}` and `{b}` meet where `{t}` also passes (three markings at one point): that is not a crossing to annotate"
+                ));
+            }
             let painted = all.iter().filter(|m| m.painted).count();
             return Err(if all.is_empty() {
                 format!("`{a}` and `{b}` do not meet: they have no crossing")
