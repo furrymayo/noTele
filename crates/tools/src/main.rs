@@ -16,6 +16,7 @@
 //! `contact-sheet matte` (docs/DECISIONS.md D-027).
 //! Card M2-01: `record-ndi`, the NDI recorder for real footage
 //! (docs/DECISIONS.md D-029).
+//! Card M2-13a: `ingest`, the camera-file classifier and intake.
 //! Not implemented yet: the other evaluation tools (docs/PLAN.md M2
 //! onward); asking for them exits with status 2.
 //!
@@ -28,6 +29,7 @@ mod composite;
 mod conv;
 mod eval;
 mod fileio;
+mod ingest;
 mod lint;
 mod logo;
 mod matte;
@@ -186,6 +188,22 @@ real footage (docs/PLAN.md M2-01, docs/DECISIONS.md D-029; build with --features
                    or a lost frame, check it (T-FILEIO checks), print its
                    SHA256SUMS line and manifest row
 
+camera files (docs/PLAN.md M2-13a; needs ffprobe/ffmpeg):
+  ingest check <file>...
+                   classify camera files: ACCEPT, or REFUSE with every reason
+                   as the camera setting to change (1920x1080p59.94
+                   progressive; ProRes 422 HQ, HQX 4:2:2, or H.264/HEVC 8- or
+                   10-bit 4:2:0/4:2:2 at 50 Mb/s or more; legal range; Rec.709
+                   SDR); exit 1 on any refusal
+  ingest <in> --out <out.mov> [--overwrite] [--keep-failed]
+                   bring an accepted camera file to the internal format: a
+                   ProRes 422 HQ file is remuxed with BT.709 tags (no
+                   re-encode), anything else is transcoded to ProRes 422 HQ
+                   10-bit 4:2:2; checked (frame count, T-FILEIO; the GStreamer
+                   decode too with --features fileio), SHA256SUMS line and
+                   manifest row printed, <out>.ingest.json written; the
+                   original stays outside the footage set
+
 Not implemented yet (docs/PLAN.md M2 onward): the other evals.
 ";
 
@@ -216,6 +234,7 @@ fn run(args: &[String]) -> u8 {
         "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),
         "record-ndi" => record_ndi::main(rest),
+        "ingest" => ingest::main(rest),
         "contact-sheet" => match rest.first().map(String::as_str) {
             Some("matte") => matte::contact::main(&rest[1..]),
             Some(other) => Err(format!("contact-sheet: unknown kind '{other}'")),

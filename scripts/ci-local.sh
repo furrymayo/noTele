@@ -99,7 +99,9 @@ fi
 # here, its own pass/fail fixtures, and the clips only where a footage
 # directory holds some (never on CI).
 echo "--- real-footage manifest (scripts/check-testdata.sh)"
-bash scripts/check-testdata.sh --self-test >/dev/null || hygiene_rc=1
+# --no-probe here: the fixtures that need the built classifier
+# (`notele-tools ingest check`, M2-13a) run in step 6, once the tools exist.
+bash scripts/check-testdata.sh --self-test --no-probe >/dev/null || hygiene_rc=1
 bash scripts/check-testdata.sh || hygiene_rc=1
 if [ "$hygiene_rc" -ne 0 ]; then
   echo "ci-local: FAIL (scripts/check-testdata.sh)" >&2
@@ -181,6 +183,9 @@ if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/de
   cargo clippy -p notele-io --features file --all-targets --locked -- -D warnings
   cargo clippy -p notele-tools --features fileio --all-targets --locked -- -D warnings
   NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-io --features file --locked -- --nocapture
+  # Camera-file intake (card M2-13a): the remux and transcode path with
+  # T-FILEIO's GStreamer decode on the written file.
+  NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-tools --features fileio --locked ingest:: -- --nocapture
   # The video core's file input and output (card M4-02, D-035) build on the
   # same backend.
   cargo clippy -p notele-engine --features file --all-targets --locked -- -D warnings
@@ -216,6 +221,12 @@ for g in lint-crates lint-types lint-sport lint-licences conv "render-check --ar
   # shellcheck disable=SC2086  # $g may carry a flag (render-check --arcs, M2-08)
   tools $g || gates_rc=1
 done
+# The real-footage intake's own fixtures with the classifier (card M2-13a):
+# small ffmpeg-written files that `notele-tools ingest check` must accept or
+# refuse for the documented reasons. The debug build the lints just used
+# stands in for the script's default `cargo run --release`.
+echo "--- scripts/check-testdata.sh --self-test (with the classifier)"
+NOTELE_TOOLS="cargo run -q -p notele-tools --locked --" bash scripts/check-testdata.sh --self-test || gates_rc=1
 # T-SYNLINE (card M1-05, D-024): the reduced SYN-P1 set, generated fresh on
 # this host (checksums are host-scoped, D-022 e: never compared with another
 # host's), verified against its own manifest, one clip re-rendered and
