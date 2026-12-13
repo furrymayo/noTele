@@ -1284,8 +1284,8 @@ fn server_serves_the_page_and_refuses_foreign_requests() {
         FrameAnn {
             spots: vec![Spot {
                 feature: Feature::Crossing {
-                    a: a_id,
-                    b: b_id,
+                    a: a_id.clone(),
+                    b: b_id.clone(),
                     which: None,
                 },
                 at: Placed::at(100.4, 80.6),
