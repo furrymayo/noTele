@@ -82,7 +82,7 @@ usage:
                         [--split tuning|held-out] [--frames <list>]
                         [--out <file.json>] [--port <n>] [--no-browser]
   notele-tools annotate check <file.json> [--sport <preset|file.toml>] [--param <name>=<value>]...
-                        [--clip <synth clip dir>] [--require-split]
+                        [--clip <clip file or synth clip dir>] [--require-split]
   notele-tools annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>]
                         [--seed <n>] [--out <file.json>]
 
@@ -99,7 +99,9 @@ Default: 8 evenly spaced frames, plus any already annotated.
 The file is bound to the clip (its SHA-256), the preset, the --param
 overrides and the resolved field geometry (D-043): an existing file is
 continued only when all of them match, and a version-1 file (no identity)
-is not continued. --split fixes the file's tuning or held-out set once;
+is not continued. `check --clip` checks the file against a clip (its bytes,
+length, raster and rate; a synth clip also against its ground truth).
+--split fixes the file's tuning or held-out set once;
 check --require-split fails on a file without one. --param rides the sport
 loader's override path (as `synth --param`) and is recorded as a number.
 
@@ -677,11 +679,11 @@ fn run_check(o: &Opts) -> Result<bool, String> {
         }
         None => None,
     };
+    // A synth clip directory also has ground truth to measure against; a
+    // video file (a real clip, the footage-day check) has only its
+    // identity.
     let truth = match &o.clip {
-        Some(c) => Some(
-            SynthTruth::open(c)?
-                .ok_or_else(|| format!("{}: not a synth clip directory", c.display()))?,
-        ),
+        Some(c) => SynthTruth::open(c)?,
         None => None,
     };
     // The sport: the file's own preset and parameters, unless --sport or
@@ -726,17 +728,30 @@ fn run_check(o: &Opts) -> Result<bool, String> {
         a.split
             .map_or(String::new(), |x| format!(", {} set", x.as_str()))
     );
-    // Against the synthetic clip itself: its bytes, preset and parameters.
-    if let (Some(t), Some(c)) = (&truth, &opened)
+    // Against the clip itself: its bytes, length, raster and rate; for a
+    // synth clip also the preset and parameters it was generated with (a
+    // video file's sport was checked above against --sport or the file's).
+    if let Some(c) = &opened
         && a.schema_version >= 2
     {
-        let (tsport, trecorded) = load_sport_with(&t.preset, &t.params)?;
+        let sport = match &truth {
+            Some(t) => {
+                let (tsport, trecorded) = load_sport_with(&t.preset, &t.params)?;
+                sport_ref(&tsport, &trecorded, &t.params)?
+            }
+            None => a.sport.clone(),
+        };
         let expect = Annotations {
             clip: ClipRef {
                 sha256: c.sha256.clone(),
+                frames: c.frames,
+                width: c.width,
+                height: c.height,
+                rate_num: c.rate_num,
+                rate_den: c.rate_den,
                 ..a.clip.clone()
             },
-            sport: sport_ref(&tsport, &trecorded, &t.params)?,
+            sport,
             ..a.clone()
         };
         for d in identity_differences(&a, &expect) {

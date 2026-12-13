@@ -2829,6 +2829,58 @@ fn a8_a_video_file_is_judged_before_it_opens() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The footage-day check (RUNBOOK step 10): `annotate check --clip` takes a
+/// video file too, binds the annotation file to its bytes, length, raster
+/// and rate, and refuses another clip's file. Before this a video file was
+/// an error (`not a synth clip directory`), so a real clip's identity could
+/// not be checked from the command line.
+#[test]
+fn check_against_a_video_file_binds_its_identity() {
+    if !a8_tools_or_not_run() {
+        return;
+    }
+    let d = temp_dir("checkvideo");
+    let mut args = vec![
+        "-pix_fmt",
+        "yuv422p10le",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+    ];
+    args.extend_from_slice(&A8_BT709);
+    let mov = d.join("cam1-wide-001.mov");
+    a8_lavfi(&mov, A8_HD5994, &args);
+    let other = d.join("cam1-wide-002.mov");
+    let mut moved = args.clone();
+    moved.extend_from_slice(&["-vf", "hflip"]);
+    a8_lavfi(&other, A8_HD5994, &moved);
+    let c = clip::open(&mov).unwrap();
+    let (sport, _) = bb("bb-ncaa");
+    let sref = sport_ref(&sport, "bb-ncaa", &[]).unwrap();
+    let ann = empty_annotations(&c, sref, None);
+    let file = d.join("cam1-wide-001.json");
+    format::write(&file, &ann).unwrap();
+    let check = |clip: &std::path::Path| {
+        super::main(&[
+            "check".into(),
+            file.display().to_string(),
+            "--sport".into(),
+            "bb-ncaa".into(),
+            "--clip".into(),
+            clip.display().to_string(),
+        ])
+        .unwrap()
+    };
+    assert!(check(&mov), "the clip's own file failed");
+    assert!(!check(&other), "another clip's bytes passed");
+    let mut short = ann.clone();
+    short.clip.frames = 3;
+    format::write(&file, &short).unwrap();
+    assert!(!check(&mov), "a wrong clip length passed");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A video file needs `--sport`: no football default (audit A8). A synth
 /// clip still defaults to its own preset.
 #[test]
