@@ -1092,3 +1092,41 @@ Measured (Mac worker host, Apple silicon, debug build except the smoke's clip le
 Accept, as the card states it: API contract tests from the OpenAPI document: the document is generated from the same `ROUTES` table as the router and a test fails if either misses a route; the end-to-end test and the smoke drive every documented route. Emergency clean takes graphics off within one frame even with render stopped: the e2e test and the smoke run with no render process; control's part is sub-millisecond, and the measured HTTP-to-core-confirmed time (above) is 1 to 2 frames on this host, dominated by the core's poll, so the "one frame" bound holds for control and is reported, not claimed, for the pair. A show with a missing image or a graphics file for another sport is refused with a located error: unit tests and two smoke checks. The button set drives a recorded clip end to end in a scripted test: the smoke drives the sim-input core (no recorded clip: `rtfile` input needs a V210 file the repo does not carry; the smoke uses `sim`).
 
 Not in M5-10 (other cards): the full API, persistence, staged game state, entry buffer, undo (M5-01); live Companion feedback and a module (M5-08); NDI listing and selection in the core arrived with M4-07 (merged into this branch: the API lists the senders' names and maps a refusal to 503 `not_available` with the core's reason); a first list can take the core 1.5 s, longer than the API's 500 ms request wait, and holds a CLEAN queued behind it for up to that wait, so listing without delaying `MIX_DISABLE` is M4-12's; the render process consuming the render link (M4-04); systemd units and socket paths (M4-05). Two of the Outcome's status items wait for the cards that produce them (review round 3, C2). **Stillness:** the stillness check and `CutReason::CameraMoved` are M3-07's (SPEC §7.6). A new cut reason is a new value of the `CutReason` wire enum in `notele_ipc::scene`, so it lands with a `PROTOCOL_VERSION` bump; control's cut-reason names (`state.rs`, an exhaustive match, so the build fails until it is named) gain it in the same change, and a stillness cut then shows per graphic in `/graphics` and `/state` like every other cut reason. **Image load:** loading a show's images off the frame path, with its alarm, is the render's (M4-04). The render link's `GATE_STATUS` report (`GateReport`) carries no image-load state yet; M4-04 adds it to that report (a wire change, so also a `PROTOCOL_VERSION` bump) and control turns it into a per-graphic image state and an alarm. Until then control reports only what it checks itself: a show with a missing image is refused at load with a located error. Not proven here: **Caleb's Companion/Stream Deck run (pending Caleb; steps in docs/control/COMPANION.md)**; Linux timings (every number above is macOS); the control status block read by a consumer (written when `shm_prefix` is set, read by nothing yet); a hold-to-fire NORMAL key in Companion (documented as a Companion setting, not tested).
+
+## RT hardening: ancillary pool, fault paths, file encoder (card t_44237364, audit A11 + A12, D-041)
+
+Developer evidence, Mac worker host (Apple M4 Max, macOS 26.3), debug builds, sim input, check / null / file outputs. Base main 5a372cb.
+
+### Measured
+
+Allocations and deallocations on RT threads (`notele-cap`, `notele-out`), counted by the test-only allocator of D-035 e:
+
+| Path | Before (main 5a372cb) | Now | Test |
+|---|---|---|---|
+| Ancillary flood past the 64-packet pool | 2 allocations, 0 deallocations decoding 65 packets (audit `anc-limits.log`) | 0 / 0 at 70 packets a frame through the core; 8 packets a frame dropped and counted (6 refused by the pool, 2 past the 16 KiB ring payload), 960 over 120 frames in the summary, seen live in the status payload | `video_rt_alloc.rs` `ancillary_overflow_is_refused_and_counted_without_allocating` |
+| Sim input faults (no signal, wrong format, timeout) with ancillary data and 16 audio channels | 4 allocations, 4 deallocations (audit `rt-allocator-faults.log`) | 0 / 0 over 240 frames, 27 faulted, check output 0 bad frames | `video_rt_alloc.rs` `rt_threads_do_not_allocate_across_input_faults` |
+| File sink, output-thread side, with a slow (30 ms) encoder that allocates per frame | encoder called on `notele-out` | 0 / 0; the encoder asserts it never runs on an RT thread; frames it cannot keep up with are dropped and counted (`device_slipped`) | `video_rt_alloc.rs` `file_sink_output_thread_does_not_allocate_or_wait` |
+| Real GStreamer file output (feature `file`, 1080p v210, 120 frames) | 0 Rust-heap allocations (audit `rt-allocator-file.log`), but `FileOutput::present` (GStreamer buffer per frame, a 1 ms poll/sleep loop on a full encoder queue) on `notele-out` | 0 / 0; no RT thread calls GStreamer for the file output; 123 presented, 123 encoded, 0 dropped on this host | `video_rt_alloc.rs` `real_file_sink_output_thread_does_not_allocate` |
+
+The readiness audit's own allocator probe (`audit-t_865b2905/probe.rs`, same configs), run verbatim against this card's base main 5a372cb and, with its `anc` case adapted to the `AncBuf` API (`core` unchanged), against this branch (head a2dd1aa); release builds:
+
+| Probe | main 5a372cb (same as the audit's aeaaa2b) | This branch |
+|---|---|---|
+| `anc`: decode 65 short packets into the pool | 2 / 0, pool grown to 65 | 0 / 0, 64 kept, 1 refused, pool still 64 (100 packets: 0 / 0, 36 refused) |
+| `core rt-null.toml` (sim, ancillary off, null) | 0 / 2 | 0 / 0 |
+| `core rt-file.toml` (sim, real v210 file output) | 0 / 2 | 0 / 0; 15 presented, 15 encoded, 0 dropped |
+| `core rt-faults.toml` (ancillary on, 16 ch, three faults) | 4 / 4 | 0 / 0 |
+
+Each guard fails when its fix is undone (mutation run; the probe, its configs and `mutations.log` are in the org's review folder `notele/reviews/t_44237364-evidence/`): the pool allowed to grow, 7 RT allocations; the sim no-signal path reallocating the pool, 780 RT allocations (and the io test `scripted_faults_keep_the_anc_payloads` sees the payload move); the encoder run on the output thread, the RT-thread assertion panics on `notele-out`; `enc.dropped` discarded again, the summary counts 720 instead of 960.
+
+### Proven
+
+- On the Mac developer class with the sim input: no allocation or deallocation on an RT thread across input faults, with ancillary data enabled, under an ancillary flood, and with the file output; ancillary drops are counted (`anc_dropped`), alarmed (log code 9, once per episode) and reported in the summary and the status-block payload (`NVX1`, D-041 c).
+- The file output's encoder never runs on an RT thread; the output thread never waits for it.
+
+### Not proven
+
+- GStreamer's own C allocations are not visible to the Rust allocator; for the file output what is proven is where GStreamer runs, not what it allocates.
+- The real NDI backend's RT paths keep the guard of D-039 g (`ndi_input_and_output_rt_threads_do_not_allocate`, test sources into `fakesink`s); a live sender and a real `ndisink` wait for Caleb's NDI runtime (M4-07 pending rows). NDI carries no ancillary data (D-039 c).
+- SDI (M4-09): real ancillary sources against the 64-packet bound, the capture backend's own RT paths.
+- Timing on the target Linux + NVIDIA machine; the encoder thread's effect on output lateness under a real 1080p59.94 ProRes or H.264 encode load.

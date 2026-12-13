@@ -57,7 +57,7 @@ fn write_frames(path: &std::path::Path, codec: FileCodec, n: u64) -> FileOutputS
 fn read_all(input: &mut FileInput, mut each: impl FnMut(u64, &[u8])) -> Result<u64, IoError> {
     let mut buf = vec![0u8; FRAME_BYTES];
     let mut audio = Vec::new();
-    let mut anc: Vec<AncPacket> = Vec::new();
+    let mut anc = crate::AncBuf::default();
     loop {
         let r = input.capture(
             FrameBufMut {
@@ -255,7 +255,7 @@ fn v210_round_trip_is_bit_exact() {
             layout: PixelLayout::Planar16,
             video: &mut buf,
             audio: &mut Vec::new(),
-            anc: &mut Vec::new(),
+            anc: &mut crate::AncBuf::default(),
         },
         T,
     );
@@ -459,7 +459,7 @@ fn wrong_buffers_and_side_data_are_refused() {
                 layout,
                 video,
                 audio: &mut Vec::new(),
-                anc: &mut Vec::new(),
+                anc: &mut crate::AncBuf::default(),
             },
             T,
         );

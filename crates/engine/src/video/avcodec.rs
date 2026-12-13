@@ -4,20 +4,19 @@
 //! 4-byte words, `samples * channels * 4` bytes. Ancillary: per packet
 //! `did u8, sdid u8, line u16 LE, flags u8 (bit0 = luma_stream), len u8,
 //! data[len]`. Every function is allocation-free once the caller's buffers
-//! are sized; nothing here grows anything on the real-time path.
+//! are sized; nothing here grows anything on the real-time path. Decoded
+//! ancillary data lands in a fixed [`AncBuf`] pool of [`ANC_MAX_PACKETS`]
+//! packets (D-041 a).
 
 use std::fmt;
 
 use notele_core::video::AncPacket;
+pub use notele_io::{ANC_MAX_DATA, ANC_MAX_PACKETS, AncBuf};
 
 /// Bytes per audio sample in a slot.
 pub const AUDIO_SAMPLE_BYTES: usize = 4;
 /// Bytes before a packet's data.
 pub const ANC_HEADER_BYTES: usize = 6;
-/// Most data bytes per packet (SMPTE ST 291-1; the `len` byte).
-pub const ANC_MAX_DATA: usize = 255;
-/// Packets the engine pre-fills a decode pool with (SPEC §3.4).
-pub const ANC_POOL_PACKETS: usize = 64;
 
 /// Encodes `src` into `dst`; returns the bytes written. Samples that do not
 /// fit are not written (the count tells the caller).
@@ -106,13 +105,15 @@ impl fmt::Display for AvError {
 
 impl std::error::Error for AvError {}
 
-/// Decodes every packet in `src` into `out`, reusing the elements already
-/// there (overwrite in place; push only when `out` is too short; never
-/// truncate). Returns the packet count: the caller slices `&out[..count]`.
-/// Allocation-free once `out` holds enough packets with capacity 255 each.
-pub fn decode_anc(src: &[u8], out: &mut Vec<AncPacket>) -> Result<u32, AvError> {
+/// Decodes every packet in `src` into the fixed pool `out` (D-041 a):
+/// clears it, then pushes each packet into a pooled slot. Returns the
+/// packets kept; packets past the pool's capacity are refused and counted
+/// in [`AncBuf::refused`], never grown into (SPEC §3.4). Allocation-free.
+/// On a malformed stream the packets before the fault stay in `out`.
+pub fn decode_anc(src: &[u8], out: &mut AncBuf) -> Result<u32, AvError> {
+    out.clear();
     let mut offset = 0usize;
-    let mut count = 0usize;
+    let mut kept = 0u32;
     while offset < src.len() {
         let Some(h) = src.get(offset..offset + ANC_HEADER_BYTES) else {
             return Err(AvError::Truncated {
@@ -130,46 +131,19 @@ pub fn decode_anc(src: &[u8], out: &mut Vec<AncPacket>) -> Result<u32, AvError> 
                 available: src.len() - data_start,
             });
         };
-        let did = h[0];
-        let sdid = h[1];
         let line = u16::from_le_bytes([h[2], h[3]]);
-        let luma_stream = h[4] & 1 == 1;
-        if let Some(p) = out.get_mut(count) {
-            p.did = did;
-            p.sdid = sdid;
-            p.line = line;
-            p.luma_stream = luma_stream;
-            p.user_data.clear();
-            p.user_data.extend_from_slice(data);
-        } else {
-            let mut user_data = Vec::with_capacity(ANC_MAX_DATA);
-            user_data.extend_from_slice(data);
-            out.push(AncPacket {
-                did,
-                sdid,
-                line,
-                luma_stream,
-                user_data,
-            });
+        if out.push(h[0], h[1], line, h[4] & 1 == 1, data) {
+            kept += 1;
         }
-        count += 1;
         offset = data_start + len;
     }
-    Ok(count as u32)
+    Ok(kept)
 }
 
-/// A pool of `n` empty packets with 255 bytes of payload capacity each, for
-/// [`decode_anc`] (allocated at start-up, SPEC §3.4).
-pub fn anc_pool(n: usize) -> Vec<AncPacket> {
-    (0..n)
-        .map(|_| AncPacket {
-            did: 0,
-            sdid: 0,
-            line: 0,
-            luma_stream: false,
-            user_data: Vec::with_capacity(ANC_MAX_DATA),
-        })
-        .collect()
+/// A pool of [`ANC_MAX_PACKETS`] packets for [`decode_anc`] and capture
+/// (allocated at start-up, SPEC §3.4).
+pub fn anc_pool() -> AncBuf {
+    AncBuf::with_capacity(ANC_MAX_PACKETS)
 }
 
 #[cfg(test)]
@@ -222,24 +196,47 @@ mod tests {
         assert_eq!(enc.dropped, 0);
         assert_eq!(enc.bytes, 6 + 8 + 6 + 6 + 255);
         assert_eq!(&bytes[..6], &[0x60, 0x61, 0x20, 0x01, 1, 8]);
-        let mut pool = anc_pool(ANC_POOL_PACKETS);
-        let ptrs: Vec<*const u8> = pool.iter().map(|p| p.user_data.as_ptr()).collect();
+        let mut pool = anc_pool();
+        assert_eq!(pool.capacity(), ANC_MAX_PACKETS);
         let n = decode_anc(&bytes[..enc.bytes], &mut pool).unwrap();
         assert_eq!(n, 3);
-        assert_eq!(&pool[..3], &packets[..]);
-        assert_eq!(pool.len(), ANC_POOL_PACKETS, "never truncated");
-        for (p, ptr) in pool.iter().zip(&ptrs) {
+        assert_eq!(pool.packets(), &packets[..]);
+        assert_eq!(pool.refused(), 0);
+        let ptrs: Vec<*const u8> = pool
+            .packets()
+            .iter()
+            .map(|p| p.user_data.as_ptr())
+            .collect();
+        // Decoding again reuses the same payload buffers.
+        assert_eq!(decode_anc(&bytes[..enc.bytes], &mut pool).unwrap(), 3);
+        for (p, ptr) in pool.packets().iter().zip(&ptrs) {
             assert_eq!(p.user_data.as_ptr(), *ptr, "payload buffers reused");
             assert_eq!(p.user_data.capacity(), ANC_MAX_DATA);
         }
-        // A short Vec grows only by what is missing.
-        let mut short = anc_pool(1);
-        assert_eq!(decode_anc(&bytes[..enc.bytes], &mut short).unwrap(), 3);
-        assert_eq!(short.len(), 3);
-        assert_eq!(&short[..], &packets[..]);
-        // An empty stream decodes to zero packets and touches nothing.
+        assert_eq!(pool.capacity(), ANC_MAX_PACKETS, "never grown");
+        // An empty stream decodes to zero packets.
         assert_eq!(decode_anc(&[], &mut pool).unwrap(), 0);
-        assert_eq!(pool.len(), ANC_POOL_PACKETS);
+        assert!(pool.is_empty());
+        assert_eq!(pool.capacity(), ANC_MAX_PACKETS);
+    }
+
+    /// A12: 65 short packets fit a 16 KiB ring payload but not the pool. The
+    /// 65th is refused and counted; the pool never grows.
+    #[test]
+    fn anc_decode_past_the_pool_is_refused_and_counted() {
+        let packets: Vec<AncPacket> = (0..65u8).map(|i| packet(i, 0, 0)).collect();
+        let mut bytes = vec![0u8; 16 * 1024];
+        let enc = encode_anc(&packets, &mut bytes);
+        assert_eq!((enc.packets, enc.dropped, enc.bytes), (65, 0, 390));
+        let mut pool = anc_pool();
+        assert_eq!(decode_anc(&bytes[..enc.bytes], &mut pool).unwrap(), 64);
+        assert_eq!(pool.len(), ANC_MAX_PACKETS);
+        assert_eq!(pool.refused(), 1);
+        assert_eq!(pool.capacity(), ANC_MAX_PACKETS);
+        assert_eq!(pool.packets(), &packets[..64]);
+        // The next frame starts clean.
+        assert_eq!(decode_anc(&bytes[..12], &mut pool).unwrap(), 2);
+        assert_eq!(pool.refused(), 0);
     }
 
     #[test]
@@ -257,16 +254,16 @@ mod tests {
         assert_eq!(enc.packets, 2);
         assert_eq!(enc.dropped, 2);
         assert_eq!(enc.bytes, 26);
-        let mut out = Vec::new();
+        let mut out = anc_pool();
         assert_eq!(decode_anc(&bytes[..enc.bytes], &mut out).unwrap(), 2);
-        assert_eq!(out, vec![packets[0].clone(), packets[2].clone()]);
+        assert_eq!(out.packets(), &[packets[0].clone(), packets[2].clone()][..]);
         let none = encode_anc(&packets, &mut []);
         assert_eq!((none.packets, none.dropped, none.bytes), (0, 4, 0));
     }
 
     #[test]
     fn malformed_streams_are_errors_not_panics() {
-        let mut out = Vec::new();
+        let mut out = anc_pool();
         // Header cut short.
         assert_eq!(
             decode_anc(&[1, 2, 3], &mut out),
@@ -293,6 +290,7 @@ mod tests {
             let len = (rng.next_u64() % 64) as usize;
             let bytes: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
             let _ = decode_anc(&bytes, &mut out);
+            assert_eq!(out.capacity(), ANC_MAX_PACKETS);
         }
     }
 }

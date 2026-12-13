@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use notele_core::geometry::ImageSize;
 use notele_core::time::{FrameId, FrameRate, MAX_LATENCY_FRAMES, MonoNs, RunId};
-use notele_core::video::{AncPacket, PixelLayout};
+use notele_core::video::PixelLayout;
 use notele_io::sim::{Scripted, SimInput, SimSpec};
 use notele_io::{FrameBuf as IoFrame, FrameBufMut, IoError, SignalStatus, Tick, VideoInput};
 use notele_ipc::frame_ring::{FRAME_RING_SLOTS, FrameBuf as RingBuf, HOUSE_ANC_CAPACITY};
@@ -45,7 +45,7 @@ use notele_ipc::{
     LayerRingSpec, ProcessRole, ReadMiss, ShmNames, StatusWriter, now,
 };
 
-use super::avcodec::{self, ANC_POOL_PACKETS};
+use super::avcodec::{self, AncBuf};
 use super::clock::{HostClock, SPIN_NS, layer_deadline, sleep_until};
 use super::config::{Config, ConfigError, InputKind, LayerSource, Mode, OutputKind};
 use super::events::{
@@ -90,9 +90,6 @@ pub const LOG_QUEUE_LEN: usize = 1024;
 /// How long `wait()` gives a file output to finish.
 pub const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_micros(200);
-/// Ancillary packets the capture buffer starts with (the test signal's
-/// count per frame).
-pub const CAPTURE_ANC_PACKETS: usize = 2;
 /// Log queue of the capture thread (and the Offline loop).
 pub const LOG_CAP: usize = 0;
 /// Log queue of the mix thread.
@@ -180,6 +177,12 @@ pub mod log_code {
     /// frame went out (structurally impossible with the `OUT_BUFFERS`
     /// capacity rule; counted in the summary so it can never pass silently).
     pub const OUT_BUFFER_CLAIMED: u64 = 8;
+    /// Ancillary packets of a frame were dropped (D-041 a): `a` = frame,
+    /// `b` = packets the input refused past the pool, `c` = packets the
+    /// ring payload could not hold. Logged on the first such frame after a
+    /// clean one (the alarm edge); every packet is counted in
+    /// `anc_dropped` (summary and status payload).
+    pub const ANC_DROPPED: u64 = 9;
 
     pub fn format(rec: [u64; 4]) -> String {
         let [code, a, b, c] = rec;
@@ -189,6 +192,10 @@ pub mod log_code {
             OUT_BUFFER_CLAIMED => {
                 format!("tick {a}: frame {b} buffer claimed by the mixer, clean frame")
             }
+            ANC_DROPPED => format!(
+                "ALARM ancillary data dropped on frame {a}: {b} packets past the {}-packet pool, {c} past the ring payload; counted in anc_dropped",
+                super::avcodec::ANC_MAX_PACKETS
+            ),
             PRESENT_ERROR => format!("tick {a} (frame {b}): the output refused the frame"),
             CONTROL_REFUSED => format!(
                 "control client not reading its replies: {a} queued, connection closed (client {b})"
@@ -200,6 +207,58 @@ pub mod log_code {
             CONTROL_CLIENT_LIMIT => format!("control: a {a}th client was refused"),
             _ => format!("log code {code} ({a}, {b}, {c})"),
         }
+    }
+}
+
+/// The video core's status-block payload (SPEC §13.3, D-041 c): counts
+/// that do not fit the 16 heartbeat counters, written by the output thread
+/// when one changes. Little-endian: magic `b"NVX1"`, then one u64 per
+/// [`status_payload::NAMES`] entry, in order. A reader that finds another
+/// magic ignores the payload.
+pub mod status_payload {
+    /// Identifies this layout.
+    pub const MAGIC: [u8; 4] = *b"NVX1";
+    pub const NAMES: [&str; 3] = ["anc_dropped", "mix_buffer_busy", "out_buffer_claimed"];
+    /// Encoded length.
+    pub const LEN: usize = 4 + 8 * NAMES.len();
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Extra {
+        /// Ancillary packets dropped (A12): past the capture pool, past
+        /// the ring payload, or past the output's decode pool.
+        pub anc_dropped: u64,
+        pub mix_buffer_busy: u64,
+        pub out_buffer_claimed: u64,
+    }
+
+    /// Fixed-size encode on the stack: nothing allocates.
+    pub fn encode(e: &Extra) -> [u8; LEN] {
+        let mut b = [0u8; LEN];
+        b[..4].copy_from_slice(&MAGIC);
+        for (i, v) in [e.anc_dropped, e.mix_buffer_busy, e.out_buffer_claimed]
+            .into_iter()
+            .enumerate()
+        {
+            b[4 + 8 * i..12 + 8 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    /// `None` for another layout or a short payload.
+    pub fn decode(b: &[u8]) -> Option<Extra> {
+        if b.len() < LEN || b[..4] != MAGIC {
+            return None;
+        }
+        let v = |i: usize| {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&b[4 + 8 * i..12 + 8 * i]);
+            u64::from_le_bytes(w)
+        };
+        Some(Extra {
+            anc_dropped: v(0),
+            mix_buffer_busy: v(1),
+            out_buffer_claimed: v(2),
+        })
     }
 }
 
@@ -490,6 +549,7 @@ fn file_sink(cfg: &Config, layout: PixelLayout, raster: ImageSize) -> Result<Sin
         path,
         codec,
         cfg.output.lead_frames,
+        cfg.mode,
     )?))
 }
 
@@ -576,6 +636,10 @@ pub(crate) struct Shared {
     /// clean (`OUT_BUFFER_CLAIMED`). Structurally impossible; 0 in every
     /// healthy run.
     pub out_buffer_claimed: AtomicU64,
+    /// Ancillary packets dropped (D-041 a): refused by the capture pool,
+    /// not held by the ring payload, or refused by the output's decode
+    /// pool. Summary and status payload; 0 in every run of the test signal.
+    pub anc_dropped: AtomicU64,
     /// `frame + 1` of the frame in each buffer, stored last by the mixer.
     ready: [AtomicU64; OUT_BUFFERS],
     /// Per-buffer [`claim`] word.
@@ -605,6 +669,7 @@ impl Shared {
             logs: std::array::from_fn(|_| LogQueue::new(LOG_QUEUE_LEN)),
             mix_buffer_busy: AtomicU64::new(0),
             out_buffer_claimed: AtomicU64::new(0),
+            anc_dropped: AtomicU64::new(0),
             ready: std::array::from_fn(|_| AtomicU64::new(0)),
             claim: std::array::from_fn(|_| AtomicU8::new(claim::FREE)),
             out: std::array::from_fn(|_| OutBuf::new(picture_bytes)),
@@ -765,8 +830,12 @@ struct Capturer {
     picture: Vec<u8>,
     audio: Vec<i32>,
     audio_bytes: Vec<u8>,
-    anc: Vec<AncPacket>,
+    /// Fixed pool of `ANC_MAX_PACKETS` (D-041 a): nothing grows here.
+    anc: AncBuf,
     anc_bytes: Vec<u8>,
+    /// An `ANC_DROPPED` alarm is raised and not yet cleared by a frame
+    /// without drops.
+    anc_alarm: bool,
     channels: usize,
     prev_seq: Option<u64>,
     period_ns: u64,
@@ -852,7 +921,8 @@ impl Capturer {
         let (audio_len, anc_len) = if valid {
             let samples = (meta.audio_samples as usize * self.channels).min(self.audio.len());
             let a = avcodec::encode_audio(&self.audio[..samples], &mut self.audio_bytes);
-            let enc = avcodec::encode_anc(&self.anc, &mut self.anc_bytes);
+            let enc = avcodec::encode_anc(self.anc.packets(), &mut self.anc_bytes);
+            self.count_anc_drops(n, sh, u64::from(self.anc.refused()), u64::from(enc.dropped));
             (a, enc.bytes)
         } else {
             (0, 0)
@@ -869,6 +939,28 @@ impl Capturer {
         sh.last_frame_plus_1.store(n + 1, Ordering::Release);
         sh.captured_count.store(n + 1, Ordering::Release);
         Ok(CaptureStep::Published)
+    }
+
+    /// A12: every dropped ancillary packet is counted in `anc_dropped`; the
+    /// first frame with drops after a clean frame raises the `ANC_DROPPED`
+    /// alarm line (one line per episode, so a source that is always over
+    /// cannot flood the log queue). Atomics and a queue push only.
+    fn count_anc_drops(&mut self, n: u64, sh: &Shared, refused: u64, unencoded: u64) {
+        anc_drop_alarm(&mut self.anc_alarm, n, sh, refused, unencoded);
+    }
+}
+
+/// See [`Capturer::count_anc_drops`]; `raised` is the alarm state.
+fn anc_drop_alarm(raised: &mut bool, n: u64, sh: &Shared, refused: u64, unencoded: u64) {
+    let dropped = refused + unencoded;
+    if dropped == 0 {
+        *raised = false;
+        return;
+    }
+    sh.anc_dropped.fetch_add(dropped, Ordering::Relaxed);
+    if !*raised {
+        *raised = true;
+        sh.log(LOG_CAP, log_code::ANC_DROPPED, n, refused, unencoded);
     }
 }
 
@@ -1083,8 +1175,10 @@ struct Presenter {
     audio: Vec<i32>,
     audio_len: usize,
     anc_bytes: Vec<u8>,
-    anc: Vec<AncPacket>,
-    anc_count: usize,
+    /// Fixed decode pool of `ANC_MAX_PACKETS` (D-041 a).
+    anc: AncBuf,
+    /// The extra counters as last written to the status payload.
+    payload_last: Option<status_payload::Extra>,
     fallback: Option<(FrameRingReader, RingBuf)>,
     /// Signal and capture time of the last clean fallback read.
     fallback_signal: u64,
@@ -1101,11 +1195,25 @@ struct Presenter {
 }
 
 impl Presenter {
+    /// Decodes a frame's ancillary bytes into the fixed pool. A malformed
+    /// stream carries no packets; packets past the pool are counted in
+    /// `anc_dropped` (the capture side already bounds them, so this stays
+    /// 0 unless the ring was written by something else).
+    fn decode_anc(anc: &mut AncBuf, bytes: &[u8], sh: &Shared) {
+        if avcodec::decode_anc(bytes, anc).is_err() {
+            anc.clear();
+        }
+        let refused = u64::from(anc.refused());
+        if refused > 0 {
+            sh.anc_dropped.fetch_add(refused, Ordering::Relaxed);
+        }
+    }
+
     /// Loads a mixed buffer; `true` if it holds a picture.
-    fn load_out(&mut self, out: &OutBuf) -> bool {
+    fn load_out(&mut self, out: &OutBuf, sh: &Shared) -> bool {
         if out.kind.load(Ordering::Relaxed) != KIND_PICTURE {
             self.audio_len = 0;
-            self.anc_count = 0;
+            self.anc.clear();
             return false;
         }
         out.picture.load_bytes(&mut self.picture);
@@ -1114,14 +1222,13 @@ impl Presenter {
         out.audio.load_samples(&mut self.audio[..self.audio_len]);
         let n = (out.anc_len.load(Ordering::Relaxed) as usize).min(self.anc_bytes.len());
         out.anc.load_bytes(&mut self.anc_bytes[..n]);
-        self.anc_count =
-            avcodec::decode_anc(&self.anc_bytes[..n], &mut self.anc).unwrap_or(0) as usize;
+        Self::decode_anc(&mut self.anc, &self.anc_bytes[..n], sh);
         true
     }
 
     /// The clean fallback: frame `n` straight from the delay line. `Ok(true)`
     /// = a valid picture, `Ok(false)` = the input was not valid.
-    fn load_fallback(&mut self, n: u64) -> Result<bool, ReadMiss> {
+    fn load_fallback(&mut self, n: u64, sh: &Shared) -> Result<bool, ReadMiss> {
         let Some((reader, ring)) = self.fallback.as_mut() else {
             return Err(ReadMiss::NotYet);
         };
@@ -1130,7 +1237,7 @@ impl Presenter {
         self.fallback_captured_at = info.meta.captured_at.0;
         if info.meta.signal != InputSignal::Valid {
             self.audio_len = 0;
-            self.anc_count = 0;
+            self.anc.clear();
             return Ok(false);
         }
         let pb = self.picture.len();
@@ -1138,8 +1245,7 @@ impl Presenter {
         self.depth = info.meta.source_bit_depth;
         self.audio_len =
             avcodec::decode_audio(&ring.audio[..info.audio_bytes as usize], &mut self.audio);
-        self.anc_count = avcodec::decode_anc(&ring.anc[..info.anc_bytes as usize], &mut self.anc)
-            .unwrap_or(0) as usize;
+        Self::decode_anc(&mut self.anc, &ring.anc[..info.anc_bytes as usize], sh);
         Ok(true)
     }
 
@@ -1156,7 +1262,7 @@ impl Presenter {
                 layout: self.layout,
                 video: &self.picture,
                 audio: &self.audio[..self.audio_len],
-                anc: &self.anc[..self.anc_count],
+                anc: self.anc.packets(),
             }
         };
         self.sink
@@ -1171,6 +1277,20 @@ impl Presenter {
             last_frame.map(FrameId),
             &counters,
         );
+        // The 16 heartbeat counters are all taken (DESIGN §8): the counts
+        // that do not fit go to the payload, written when they change
+        // (D-041 c). A fixed-size stack encode and a shared-memory copy.
+        let extra = status_payload::Extra {
+            anc_dropped: sh.anc_dropped.load(Ordering::Relaxed),
+            mix_buffer_busy: sh.mix_buffer_busy.load(Ordering::Relaxed),
+            out_buffer_claimed: sh.out_buffer_claimed.load(Ordering::Relaxed),
+        };
+        if self.payload_last != Some(extra) {
+            let bytes = status_payload::encode(&extra);
+            if self.status.set_payload(&bytes).is_ok() {
+                self.payload_last = Some(extra);
+            }
+        }
     }
 }
 
@@ -1194,7 +1314,7 @@ fn present_tick(
     let mut black = true;
     match source {
         Some(out) => {
-            if p.load_out(out) {
+            if p.load_out(out, sh) {
                 black = false;
             }
             match sh.mix_table.load(n) {
@@ -1217,7 +1337,7 @@ fn present_tick(
                 rec.flags |= flags::MIX_LATE;
                 sh.bump(counter::MIX_LATE);
             }
-            match p.load_fallback(n) {
+            match p.load_fallback(n, sh) {
                 Ok(true) => black = false,
                 Ok(false) => {}
                 Err(m) => {
@@ -1644,19 +1764,13 @@ impl VideoCore {
             picture: vec![0u8; picture_bytes],
             audio: vec![0i32; AUDIO_SAMPLES_MAX],
             audio_bytes: vec![0u8; spec.audio_capacity as usize],
-            // Inputs reuse the packets already here (SPEC §3.4). The sim
-            // delivers two per frame and truncates a longer Vec, so start
-            // with exactly its count; an input with more packets grows the
-            // Vec once, on its first frame. NDI carries no ancillary data
-            // (SPEC §6.4): its input clears the Vec every frame, so it gets
-            // an empty one (clearing packets would free them on the RT
-            // capture thread).
-            anc: if cfg.input.kind == InputKind::Ndi {
-                Vec::new()
-            } else {
-                avcodec::anc_pool(CAPTURE_ANC_PACKETS)
-            },
+            // A fixed pool of ANC_MAX_PACKETS with 255-byte payloads for
+            // every input (D-041 a): inputs push into it and it never
+            // grows or frees on the capture thread (SPEC §3.4); packets
+            // past it are refused and counted (`anc_dropped`).
+            anc: avcodec::anc_pool(),
             anc_bytes: vec![0u8; HOUSE_ANC_CAPACITY as usize],
+            anc_alarm: false,
             channels,
             prev_seq: None,
             period_ns,
@@ -1684,8 +1798,8 @@ impl VideoCore {
             audio: vec![0i32; AUDIO_SAMPLES_MAX],
             audio_len: 0,
             anc_bytes: vec![0u8; HOUSE_ANC_CAPACITY as usize],
-            anc: avcodec::anc_pool(ANC_POOL_PACKETS),
-            anc_count: 0,
+            anc: avcodec::anc_pool(),
+            payload_last: None,
             fallback: Some((out_reader, RingBuf::new(&spec)?)),
             fallback_signal: signal::VALID,
             fallback_captured_at: 0,
@@ -1940,6 +2054,7 @@ impl VideoCore {
             counters: sh.counters(),
             mix_buffer_busy: sh.mix_buffer_busy.load(Ordering::Relaxed),
             out_buffer_claimed: sh.out_buffer_claimed.load(Ordering::Relaxed),
+            anc_dropped: sh.anc_dropped.load(Ordering::Relaxed),
             records,
             check: report.check,
             rt_setups,
@@ -2007,5 +2122,52 @@ mod tests {
             log_code::format([log_code::OUT_BUFFER_CLAIMED, 9, 4, 0]),
             "tick 9: frame 4 buffer claimed by the mixer, clean frame"
         );
+    }
+
+    /// A12: every dropped packet is counted; the alarm line is raised on
+    /// the first frame of an episode and re-armed by a frame without drops.
+    #[test]
+    fn anc_drops_are_counted_and_alarmed_once_per_episode() {
+        let sh = Shared::new(RunId(1), 3, 16);
+        let mut raised = false;
+        let logs = |sh: &Shared| {
+            let mut v = Vec::new();
+            while let Some(l) = sh.logs[LOG_CAP].pop() {
+                v.push(l);
+            }
+            v
+        };
+        anc_drop_alarm(&mut raised, 10, &sh, 0, 0);
+        assert!(logs(&sh).is_empty());
+        anc_drop_alarm(&mut raised, 11, &sh, 6, 2);
+        anc_drop_alarm(&mut raised, 12, &sh, 6, 0);
+        assert_eq!(logs(&sh), vec![[log_code::ANC_DROPPED, 11, 6, 2]]);
+        anc_drop_alarm(&mut raised, 13, &sh, 0, 0);
+        anc_drop_alarm(&mut raised, 14, &sh, 0, 1);
+        assert_eq!(logs(&sh), vec![[log_code::ANC_DROPPED, 14, 0, 1]]);
+        assert_eq!(sh.anc_dropped.load(Ordering::Relaxed), 6 + 2 + 6 + 1);
+        let line = log_code::format([log_code::ANC_DROPPED, 11, 6, 2]);
+        assert!(
+            line.starts_with("ALARM ancillary data dropped on frame 11"),
+            "{line}"
+        );
+        assert!(line.contains("6 packets past the 64-packet pool, 2 past the ring payload"));
+    }
+
+    #[test]
+    fn status_payload_round_trips_and_rejects_other_layouts() {
+        let e = status_payload::Extra {
+            anc_dropped: 7,
+            mix_buffer_busy: 1,
+            out_buffer_claimed: u64::MAX,
+        };
+        let b = status_payload::encode(&e);
+        assert_eq!(b.len(), status_payload::LEN);
+        assert_eq!(&b[..4], b"NVX1");
+        assert_eq!(status_payload::decode(&b), Some(e));
+        assert_eq!(status_payload::decode(&b[..b.len() - 1]), None);
+        let mut other = b;
+        other[0] = b'X';
+        assert_eq!(status_payload::decode(&other), None);
     }
 }

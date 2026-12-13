@@ -251,7 +251,7 @@ fn transcode(from: &Path, path: &Path) -> Result<u64, String> {
     let mut input = FileInput::open(from).map_err(|e| format!("FileInput::open: {e}"))?;
     let mut out = FileOutput::create(path, FileCodec::ProresHq).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; FRAME_BYTES];
-    let (mut audio, mut anc) = (Vec::new(), Vec::new());
+    let (mut audio, mut anc) = (Vec::new(), notele_io::AncBuf::default());
     loop {
         match input.capture(
             FrameBufMut {
@@ -327,7 +327,7 @@ fn decode_both(path: &Path, reference: Reference, case: &mut Case) -> Result<(),
     let mut ff_buf = vec![0u8; FRAME_BYTES];
     let mut gst_buf = vec![0u8; FRAME_BYTES];
     let mut want = vec![0u8; FRAME_BYTES];
-    let (mut audio, mut anc) = (Vec::new(), Vec::new());
+    let (mut audio, mut anc) = (Vec::new(), notele_io::AncBuf::default());
     let mut ff_done = false;
     let mut gst_done = false;
     let mut i = 0u64;
