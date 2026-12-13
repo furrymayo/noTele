@@ -302,7 +302,7 @@ pub(crate) mod miss {
 }
 
 /// What the format rule reads, borrowed so it can be taken on a real-time
-/// thread without allocating (D-039 e).
+/// thread without allocating (D-039 g).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Facts<'a> {
     pub width: u32,

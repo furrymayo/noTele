@@ -4,6 +4,7 @@
 //! notele-video --config <path> [--frames <n>] [--report-dir <dir>]
 //!              [--ndi-source <name or ndi://host:port>]
 //! notele-video --ndi-list [--wait-ms <n>]
+//! notele-video --control <socket> status|list|select <source>|deselect|mix-on|mix-off
 //! ```
 //!
 //! `--ndi-source` selects the live input's first sender (`input.kind =
@@ -11,7 +12,16 @@
 //! senders discovery finds and exits (card M4-07); without the NDI runtime
 //! it prints why and exits 2. Both need a build with `--features ndi`.
 //!
-//! Exit 0 when the run completed and, if a check sink ran, every frame
+//! `--control` is a one-shot client of a running core's control socket
+//! (SPEC §13.4): `status` prints `key=value` lines (run, state, mix,
+//! input signal, the counters); `list` prints the senders discovery found
+//! (`name<TAB>address`, one per line); `select` re-selects the live input's
+//! sender without restarting the core and prints the status; `deselect`
+//! closes the receiver (no signal); `mix-on`/`mix-off` toggle the layer
+//! mix (`mix-off` is emergency clean). Exit 0 when the core answered OK,
+//! 1 when it refused (the reason is printed), 2 on a usage or connect error.
+//!
+//! A run exits 0 when it completed and, if a check sink ran, every frame
 //! passed; 1 when a check failed; 2 on a configuration or start error.
 
 use std::path::PathBuf;
@@ -19,6 +29,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use notele_engine::video::config::Config;
+use notele_engine::video::control::{self, command, result};
 use notele_engine::video::core::{VideoCore, io_from_config};
 
 struct Args {
@@ -28,9 +39,10 @@ struct Args {
     ndi_source: Option<String>,
     ndi_list: bool,
     wait_ms: u64,
+    control: Option<(PathBuf, Vec<String>)>,
 }
 
-const USAGE: &str = "usage: notele-video --config <path> [--frames <n>] [--report-dir <dir>] [--ndi-source <name or ndi://host:port>]\n       notele-video --ndi-list [--wait-ms <n>]";
+const USAGE: &str = "usage: notele-video --config <path> [--frames <n>] [--report-dir <dir>] [--ndi-source <name or ndi://host:port>]\n       notele-video --ndi-list [--wait-ms <n>]\n       notele-video --control <socket> status|list|select <source>|deselect|mix-on|mix-off";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -40,6 +52,7 @@ fn parse_args() -> Result<Args, String> {
         ndi_source: None,
         ndi_list: false,
         wait_ms: 3000,
+        control: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -69,11 +82,17 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("--wait-ms {v}: {e}"))?;
             }
+            "--control" => {
+                let sock = it.next().ok_or("--control needs a socket path")?;
+                // The rest of the line is the command.
+                let rest: Vec<String> = it.by_ref().collect();
+                args.control = Some((PathBuf::from(sock), rest));
+            }
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    if !args.ndi_list && args.config.is_none() {
+    if !args.ndi_list && args.control.is_none() && args.config.is_none() {
         return Err(format!("--config is required\n{USAGE}"));
     }
     Ok(args)
@@ -108,8 +127,61 @@ fn ndi_list(_wait: Duration) -> Result<(), String> {
     Err("--ndi-list: built without the `ndi` feature (cargo ... --features ndi)".to_owned())
 }
 
+/// `--control`: one request to a running core. `Ok(false)` = the core
+/// refused it.
+fn control_client(sock: &std::path::Path, words: &[String]) -> Result<bool, String> {
+    let usage = || format!("--control: expected a command\n{USAGE}");
+    let (cmd, arg): (u8, Option<&str>) = match words {
+        [c] if c == "status" => (command::STATUS, None),
+        [c] if c == "list" => (command::LIST_SOURCES, None),
+        [c, s] if c == "select" => (command::SELECT_SOURCE, Some(s.as_str())),
+        [c] if c == "deselect" => (command::SELECT_SOURCE, Some("")),
+        [c] if c == "mix-on" => (command::MIX_ENABLE, None),
+        [c] if c == "mix-off" => (command::MIX_DISABLE, None),
+        _ => return Err(usage()),
+    };
+    // A list may wait for discovery (LIST_WAIT) on a core that has not
+    // listed yet.
+    let timeout = control::LIST_WAIT + Duration::from_secs(3);
+    let r = control::request_once(sock, cmd, arg, timeout)?;
+    match r.result {
+        result::OK => {
+            if let Some(list) = &r.sources {
+                if list.is_empty() {
+                    eprintln!("no senders found");
+                }
+                for (name, address) in list {
+                    println!("{name}\t{address}");
+                }
+            }
+            if let Some(s) = &r.status {
+                print!("{}", control::status_text(s));
+            }
+            Ok(true)
+        }
+        result::NOT_AVAILABLE => {
+            eprintln!("not available: this core's input has no selectable sources");
+            Ok(false)
+        }
+        result::BAD_REQUEST => {
+            eprintln!("the core did not understand the request");
+            Ok(false)
+        }
+        _ => {
+            eprintln!(
+                "refused: {}",
+                r.text.as_deref().unwrap_or("(no reason given)")
+            );
+            Ok(false)
+        }
+    }
+}
+
 fn run() -> Result<bool, String> {
     let args = parse_args()?;
+    if let Some((sock, words)) = &args.control {
+        return control_client(sock, words);
+    }
     if args.ndi_list {
         ndi_list(Duration::from_millis(args.wait_ms))?;
         return Ok(true);
@@ -144,7 +216,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(true) => ExitCode::from(0),
         Ok(false) => {
-            eprintln!("notele-video: a check failed");
+            eprintln!("notele-video: a check failed or the core refused the command");
             ExitCode::from(1)
         }
         Err(e) => {

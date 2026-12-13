@@ -11,6 +11,7 @@
 # Usage: scripts/hil/ndi-loop.sh --minutes <n> [--source <name|ndi://host:port>]
 #                                [--out-name <name>] [--report-dir <dir>]
 #                                [--no-record] [--list]
+#                                [--reselect <name|ndi://host:port>] [--reselect-at <s>]
 #   --minutes     how long the core runs (frames = minutes * 60 * 60000/1001)
 #   --source      the sender to receive; default $NOTELE_NDI_SOURCE, else the
 #                 first sender discovery finds that is not our own output
@@ -21,6 +22,13 @@
 #                 else target/notele-reports/ndi-loop/<run>)
 #   --no-record   run the core only (no second receiver, no clip)
 #   --list        print what discovery finds and exit
+#   --reselect    mid-run, re-select the input to this second sender over the
+#                 control socket (notele-video --control), then back to the
+#                 first; each time the core must keep its pid and run id and
+#                 pictures must return (T-NDI re-select row)
+#   --reselect-at seconds into the run of the first re-select (default 60,
+#                 or a third of the run if shorter); the switch back comes
+#                 30 s later
 #
 # Exit: 0 PASS (the core ran its frames, the output was received for the same
 # span with frame count and order intact, no wrong-format ticks); 1 FAIL (a
@@ -36,6 +44,14 @@
 #   notes say "no ancillary data over NDI"    SPEC §6.4, reported not faked
 #   record-ndi exit 0 on the output sender    frame count and order intact
 #                                            downstream (lost frames are its exit 1)
+# With --reselect, also (per switch, to the second sender and back):
+#   select accepted                           notele-video --control ... select exit 0
+#   same pid, same run id                     the core was not restarted (D-019)
+#   pictures return within 10 s               input_signal=valid with no new
+#                                            no-signal or wrong-format ticks over 1 s
+#   ndi input selects >= 3                    the report counts both switches
+# The stop/restart and format-change rows are manual: docs/RUNBOOK.md
+# "NDI live-sender checklist".
 set -euo pipefail
 
 minutes=""
@@ -44,6 +60,8 @@ out_name="noTele loop"
 report_dir=""
 record=1
 list_only=0
+reselect=""
+reselect_at=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --minutes) minutes="$2"; shift 2 ;;
@@ -52,7 +70,9 @@ while [ $# -gt 0 ]; do
     --report-dir) report_dir="$2"; shift 2 ;;
     --no-record) record=0; shift ;;
     --list) list_only=1; shift ;;
-    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+    --reselect) reselect="$2"; shift 2 ;;
+    --reselect-at) reselect_at="$2"; shift 2 ;;
+    -h|--help) sed -n '2,56p' "$0"; exit 0 ;;
     *) echo "ndi-loop: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -153,8 +173,66 @@ if [ "$record" -eq 1 ]; then
 fi
 
 say "--- video core"
+core_log="$report_dir/notele-video.txt"
+"$video" --config "$cfg" --ndi-source "$source_arg" > "$core_log" 2>&1 &
+core_pid=$!
+say "notele-video pid $core_pid, control socket $sock"
+
+# --reselect: the T-NDI re-select row, driven over the control socket.
+reselect_log=()
+ctl() { "$video" --control "$sock" "$@"; }
+field() { grep "^$1=" | head -1 | cut -d= -f2-; }
+note() { reselect_log+=("$1|$2|$3"); }  # name|0 pass, 1 fail|detail
+reselect_to() { # target, run id before
+  local target="$1" run0="$2" out st1="" st2="" ok=1
+  if out=$(ctl select "$target" 2>&1); then
+    note "select \"$target\" accepted" 0 "exit 0"
+  else
+    note "select \"$target\" accepted" 1 "$(echo "$out" | tail -1)"
+    return
+  fi
+  echo "$out" >> "$log"
+  # Pictures return: valid input with no new no-signal or wrong-format
+  # ticks over one second, within 10 s of the select.
+  sleep 2
+  for _ in $(seq 1 8); do
+    st1=$(ctl status 2>/dev/null || true)
+    sleep 1
+    st2=$(ctl status 2>/dev/null || true)
+    if [ "$(field input_signal <<<"$st2")" = "valid" ] \
+      && [ "$(field input_no_signal <<<"$st1")" = "$(field input_no_signal <<<"$st2")" ] \
+      && [ "$(field input_wrong_format <<<"$st1")" = "$(field input_wrong_format <<<"$st2")" ]; then
+      ok=0
+      break
+    fi
+  done
+  note "pictures return after \"$target\"" "$ok" "input_signal=$(field input_signal <<<"$st2"), no_signal=$(field input_no_signal <<<"$st2")"
+  local same=1
+  if kill -0 "$core_pid" 2>/dev/null && [ "$(field run <<<"$st2")" = "$run0" ]; then same=0; fi
+  note "same pid and run after \"$target\"" "$same" "pid $core_pid, run $(field run <<<"$st2") (was $run0)"
+}
+if [ -n "$reselect" ]; then
+  run_s=$(( minutes * 60 ))
+  at="${reselect_at:-60}"
+  if [ "$at" -gt $(( run_s / 3 )) ] && [ -z "$reselect_at" ]; then at=$(( run_s / 3 )); fi
+  if [ $(( at + 50 )) -gt "$run_s" ]; then
+    say "ndi-loop: --reselect needs the run to last --reselect-at + 50 s (give more --minutes)"
+    kill "$core_pid" 2>/dev/null || true
+    exit 2
+  fi
+  for _ in $(seq 1 300); do [ -S "$sock" ] && break; sleep 0.1; done
+  sleep "$at"
+  st0=$(ctl status 2>&1) || true
+  run0=$(field run <<<"$st0")
+  say "--- re-select at ${at}s: run $run0, to \"$reselect\" and back to \"$source_arg\""
+  reselect_to "$reselect" "$run0"
+  sleep 30
+  reselect_to "$source_arg" "$run0"
+fi
+
 core_rc=0
-"$video" --config "$cfg" --ndi-source "$source_arg" 2>&1 | tee -a "$log" || core_rc=${PIPESTATUS[0]}
+wait "$core_pid" || core_rc=$?
+tee -a "$log" < "$core_log"
 say "notele-video exit $core_rc"
 
 rec_rc=0
@@ -181,13 +259,23 @@ fi
 frames_out=$(num frames_out)
 wrong=$(num input_wrong_format)
 nosig=$(num input_no_signal)
+# Each re-select may hold no signal while the new receiver connects.
+nosig_max=180
+if [ -n "$reselect" ]; then nosig_max=$(( 180 * 3 )); fi
 check "core exit"          "$core_rc" "exit $core_rc"
 check "frames_out"         "$(rc [ "$frames_out" = "$frames" ])" "$frames_out of $frames"
 check "input_wrong_format" "$(rc [ "${wrong:-1}" = "0" ])" "$wrong"
-check "input_no_signal"    "$(rc [ "${nosig:-999999}" -le 180 ])" "$nosig (<= 180)"
+check "input_no_signal"    "$(rc [ "${nosig:-999999}" -le "$nosig_max" ])" "$nosig (<= $nosig_max)"
 depth=$(grep -o '"input: NDI[^"]*' "$summary" | head -1 || true)
 check "bit depth labelled" "$(rc grep -q -e '8-bit source' -e '10-bit source' <<<"$depth")" "$depth"
 check "ancillary reported" "$(rc grep -q 'no ancillary data over NDI' "$summary")" "SPEC §6.4"
+if [ -n "$reselect" ]; then
+  for r in "${reselect_log[@]}"; do
+    check "reselect: ${r%%|*}" "$(echo "$r" | cut -d'|' -f2)" "$(echo "$r" | cut -d'|' -f3-)"
+  done
+  selects=$(grep -o '[0-9]* selects' "$summary" | head -1 | grep -o '^[0-9]*' || echo 0)
+  check "reselect: ndi input selects >= 3" "$(rc [ "${selects:-0}" -ge 3 ])" "$selects selects"
+fi
 if [ "$record" -eq 1 ]; then
   check "record-ndi (output received, count and order)" "$rec_rc" "exit $rec_rc, clip $clip"
 fi

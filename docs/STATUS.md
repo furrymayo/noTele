@@ -1046,3 +1046,18 @@ What the loop runs prove: the receiver thread, the synchroniser, the per-frame a
 - The NDI output on a real receiver: that `ndisink` takes every frame at 59.94 from the video core's `appsrc`, the frame count and order downstream (`record-ndi` on the loop's output sender), the sender's device lead (`lead_frames` stays configuration, D-035).
 - Audio from a live sender (sample-rate conversion by `ndisrcdemux` for a sender not at 48 kHz, channel counts other than 2); the input's FIFO is proven on `audiotestsrc` at 48 kHz stereo only.
 - Timing on the target Linux + NVIDIA machine; the Linux numbers above are a dev box with `powersave` and no RT setup.
+
+### Review round 1 fixes (rayleigh, PR #29 at 16ce52e; developer evidence, Mac worker host, debug unless said)
+
+Each fix has a test that fails on 16ce52e (run on a detached 16ce52e checkout with the new test spliced in):
+
+| Finding | Fix | Test | On 16ce52e | Now |
+|---|---|---|---|---|
+| F1 decision number | merged main (M2-11, D-038), this decision is D-039 everywhere | ci-local's decision cross-check | conflict | merges clean |
+| F2 emergency clean behind a list | discovery runs persistently off the control thread; a list reply is held per client until discovery has run 1.5 s, other requests answered at once (D-039 d) | `video_rt.rs` `mix_disable_is_not_held_behind_a_list_in_discovery` (bound 50 ms Linux release, 250 ms elsewhere) | MIX_DISABLE 1.507 s, FAILED | MIX_DISABLE 3.7 / 6.5 / 16.8 ms, the lister's own STATUS 13 to 24 ms, first list 1.51 to 1.53 s, second list 5 to 28 ms (3 runs) |
+| F3 8-bit label | `FrameMeta.source_bit_depth` copied from the capture; `SOURCE_8BIT` flag (bit 5) in `frames.csv` | `video_ndi.rs` loopback asserts the flag on every picture frame | 0 of 120 labelled, FAILED | 120 of 120 |
+| F4 audio after a pause | the FIFO re-anchors after a gap longer than itself and trims before padding (D-039 b) | `ndi::live` `audio_grid_stays_aligned_after_long_and_short_gaps` | FIFO reallocated (capacity 12816 vs 6408), FAILED | passes |
+| F5 RT allocation | non-allocating format judgement, bounded queues, empty NDI anc list, pooled output audio (D-039 g) | `video_rt_alloc.rs` `ndi_input_and_output_rt_threads_do_not_allocate` (300 frames, UYVY + stereo, output into fakesinks) | review probe: 5 on input, 1 per frame on output | 0 allocations, 0 deallocations |
+| F6 no client for the live rows | `notele-video --control <socket> status\|list\|select\|deselect\|mix-on\|mix-off`; `ndi-loop.sh --reselect`; RUNBOOK "NDI live-sender checklist" | `video_rt.rs` `control_cli_status_list_select_against_a_running_core` | no client | passes (select keeps the run id; refusal exit 1; usage/connect exit 2) |
+
+Review minor notes: m1 (short output audio) is fixed with F5 (padded to the cadence, `audio_padded_frames`). m2 (`first_pts` after a sender's clock goes backwards) is fixed in the F3-F5 commit: a timestamp before the first one counts a sender gap and re-anchors, so later gaps keep counting; a re-select resets it too. m3 (`device_sequence` hiding discards on the repeat and no-signal paths): since F5 a discard only happens with a full queue, so those paths never see one; they now add any discard to the sequence anyway. Neither m2 nor m3 has its own test.

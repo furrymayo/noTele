@@ -445,11 +445,11 @@ impl SourceHandle {
         tx.send(cmd).map_err(|_| IoError::Disconnected)
     }
 
-    /// Discovery (SPEC §12.3): the senders found. The first call starts a
-    /// finder that keeps running for the life of the input and waits until
-    /// it has had `wait`; later calls answer at once with what it knows.
-    /// May wait: call it off any RT or control-serving thread.
-    pub fn list(&self, wait: Duration) -> Result<Vec<NdiSender>, IoError> {
+    /// Discovery (SPEC §12.3) without waiting: starts the finder on the
+    /// first call (it keeps running for the life of the input) and returns
+    /// the senders it knows now and how long it has been looking. Safe on
+    /// the control thread: it never sleeps (D-039 d).
+    pub fn discover(&self) -> Result<(Vec<NdiSender>, Duration), IoError> {
         self.shared.unavailable()?;
         let mut g = self
             .shared
@@ -465,11 +465,19 @@ impl SourceHandle {
         let Some(f) = g.as_ref() else {
             return Err(IoError::Device("NDI finder not running".into()));
         };
-        let had = f.started.elapsed();
-        if had < wait {
-            std::thread::sleep(wait - had);
+        Ok((senders_of(&f.provider), f.started.elapsed()))
+    }
+
+    /// Discovery that waits until the finder has had `wait` (a blocking
+    /// convenience for tools and tests; the control socket uses
+    /// [`SourceHandle::discover`] and answers later instead).
+    pub fn list(&self, wait: Duration) -> Result<Vec<NdiSender>, IoError> {
+        let (senders, had) = self.discover()?;
+        if had >= wait {
+            return Ok(senders);
         }
-        Ok(senders_of(&f.provider))
+        std::thread::sleep(wait - had);
+        Ok(self.discover()?.0)
     }
 
     /// What the control side can see; the words about the last format are
@@ -564,7 +572,7 @@ impl SourceHandle {
 
 /// The last judgement, kept while the caps do not change so a steady stream
 /// does nothing per frame. Holds no Rust heap data: it is made on the
-/// capture thread (D-039 e).
+/// capture thread (D-039 g).
 struct Judged {
     /// A reference to the caps (GStreamer refcount, no copy).
     caps: gst::Caps,
@@ -1067,7 +1075,10 @@ impl VideoInput for LiveInput {
                 });
                 self.last_window = window;
                 let audio_samples = self.take_audio(window, into.audio);
-                self.seq += 1;
+                // A discard always leaves a full queue to take from, so
+                // `discarded` is 0 here; counted anyway so `device_sequence`
+                // could never hide one (review round 1 m3).
+                self.seq += 1 + discarded;
                 return Ok(CaptureInfo {
                     device_sequence: self.seq - 1,
                     received_at,
@@ -1077,6 +1088,7 @@ impl VideoInput for LiveInput {
                     source_bit_depth: self.last_depth,
                 });
             }
+            self.seq += discarded;
             return Ok(self.no_signal(received_at));
         };
 

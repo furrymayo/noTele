@@ -282,8 +282,11 @@ pub struct CoreIo {
 /// Only the NDI input implements it; every other input answers
 /// `NOT_AVAILABLE`.
 pub trait SourceControl: Send + Sync {
-    /// Senders found within `wait`, as `(name, address)` (`host:port`, or empty).
-    fn list(&self, wait: Duration) -> Result<Vec<(String, String)>, IoError>;
+    /// Discovery without waiting (it runs on the control thread, which also
+    /// serves emergency clean): starts discovery if it is not running and
+    /// returns the senders known now, as `(name, address)` (`host:port`, or
+    /// empty), and how long discovery has been running.
+    fn discover(&self) -> Result<(Vec<(String, String)>, Duration), IoError>;
     /// Selects `source` (a sender name or `ndi://host:port`); `None`
     /// closes the receiver and leaves the input on `NoSignal`.
     fn select(&self, source: Option<&str>) -> Result<(), IoError>;
@@ -296,11 +299,12 @@ pub trait SourceControl: Send + Sync {
 
 #[cfg(feature = "ndi")]
 impl SourceControl for notele_io::ndi::live::SourceHandle {
-    fn list(&self, wait: Duration) -> Result<Vec<(String, String)>, IoError> {
-        Ok(notele_io::ndi::live::SourceHandle::list(self, wait)?
-            .into_iter()
-            .map(|s| (s.name, s.address))
-            .collect())
+    fn discover(&self) -> Result<(Vec<(String, String)>, Duration), IoError> {
+        let (senders, had) = notele_io::ndi::live::SourceHandle::discover(self)?;
+        Ok((
+            senders.into_iter().map(|s| (s.name, s.address)).collect(),
+            had,
+        ))
     }
 
     fn select(&self, source: Option<&str>) -> Result<(), IoError> {
