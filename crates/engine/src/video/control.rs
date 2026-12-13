@@ -1,13 +1,22 @@
 //! The video core's local control socket (SPEC §13.4): status, mix enable
-//! and disable (emergency clean), and the source commands card M4-07 fills
-//! in. One non-RT thread (`notele-ctl`); nothing here touches an RT thread.
+//! and disable (emergency clean), and the live input's source commands
+//! (card M4-07; SPEC §12.3). One non-RT thread (`notele-ctl`); nothing here
+//! touches an RT thread.
 //!
 //! Request (`MsgKind::VCORE_REQUEST`, [`wire`] payload): `u32 request_id,
-//! u8 command`, then for [`command::SELECT_SOURCE`] a string. Reply
-//! (`MsgKind::VCORE_REPLY`): `u32 request_id, u8 result`, then for status
-//! and the mix commands a [`VcoreStatus`]. Every 100 ms each client that has
-//! sent a request also gets `MsgKind::VIDEO_COUNTERS` (newest wins):
-//! `u64 run, 16 x u64 counters`.
+//! u8 command`, then for [`command::SELECT_SOURCE`] a string (the sender
+//! name or `ndi://host:port`; empty = select nothing). Reply
+//! (`MsgKind::VCORE_REPLY`): `u32 request_id, u8 result, u8 body`, then the
+//! body: [`body::NONE`] nothing; [`body::STATUS`] a [`VcoreStatus`] (status,
+//! the mix commands and a successful select); [`body::SOURCES`] `u32 count`
+//! then `count` × (`str name, str url`) (a successful list); [`body::TEXT`]
+//! a string (the reason of a [`result::FAILED`]). Every 100 ms each client
+//! that has sent a request also gets `MsgKind::VIDEO_COUNTERS` (newest
+//! wins): `u64 run, 16 x u64 counters`.
+//!
+//! `LIST_SOURCES` waits [`LIST_WAIT`] for discovery on the control thread,
+//! so the other clients' requests are answered that much later; the RT
+//! threads are not involved.
 //!
 //! `Error::Full` on a reply is never ignored: counter 12 is bumped, a line
 //! is logged and that client is closed. An ordered reply is never dropped
@@ -36,10 +45,25 @@ pub mod command {
 /// Reply results.
 pub mod result {
     pub const OK: u8 = 0;
-    /// Not available on this channel (no NDI input; card M4-07).
+    /// Not available on this channel (no live input with selectable
+    /// sources; card M4-07).
     pub const NOT_AVAILABLE: u8 = 1;
     pub const BAD_REQUEST: u8 = 2;
+    /// The input refused the command (NDI runtime missing, discovery
+    /// failed); the body is the reason.
+    pub const FAILED: u8 = 3;
 }
+
+/// Reply bodies.
+pub mod body {
+    pub const NONE: u8 = 0;
+    pub const STATUS: u8 = 1;
+    pub const SOURCES: u8 = 2;
+    pub const TEXT: u8 = 3;
+}
+
+/// How long `LIST_SOURCES` gives discovery.
+pub const LIST_WAIT: Duration = Duration::from_millis(1500);
 
 /// Most clients at once; a further one is closed at once.
 pub const MAX_CLIENTS: usize = 8;
@@ -76,6 +100,22 @@ pub struct Reply {
     pub request_id: u32,
     pub result: u8,
     pub status: Option<VcoreStatus>,
+    /// The senders discovery found, `(name, url)` (a `LIST_SOURCES` reply).
+    pub sources: Option<Vec<(String, String)>>,
+    /// The reason of a `FAILED` result.
+    pub text: Option<String>,
+}
+
+impl Reply {
+    fn new(request_id: u32, result: u8) -> Reply {
+        Reply {
+            request_id,
+            result,
+            status: None,
+            sources: None,
+            text: None,
+        }
+    }
 }
 
 /// The 10 Hz counters push.
@@ -135,7 +175,17 @@ pub fn encode_reply(reply: &Reply) -> Vec<u8> {
     let mut w = Writer::new();
     w.u32(reply.request_id).u8(reply.result);
     if let Some(s) = &reply.status {
+        w.u8(body::STATUS);
         put_status(&mut w, s);
+    } else if let Some(list) = &reply.sources {
+        w.u8(body::SOURCES).u32(list.len() as u32);
+        for (name, url) in list {
+            w.str(name).str(url);
+        }
+    } else if let Some(t) = &reply.text {
+        w.u8(body::TEXT).str(t);
+    } else {
+        w.u8(body::NONE);
     }
     w.into_bytes()
 }
@@ -144,32 +194,47 @@ pub fn decode_reply(payload: &[u8]) -> Result<Reply, WireError> {
     let mut r = Reader::new(payload);
     let request_id = r.u32()?;
     let result = r.u8()?;
-    let status = if r.remaining() > 0 {
-        let run = r.u64()?;
-        let state = r.u32()?;
-        let latency_frames = r.u32()?;
-        let mix_enabled = r.bool()?;
-        let input_signal = r.u8()?;
-        let last_frame_plus_1 = r.u64()?;
-        let counters = get_counters(&mut r)?;
-        Some(VcoreStatus {
-            run,
-            state,
-            latency_frames,
-            mix_enabled,
-            input_signal,
-            last_frame_plus_1,
-            counters,
-        })
-    } else {
-        None
-    };
+    let mut reply = Reply::new(request_id, result);
+    match r.u8()? {
+        body::NONE => {}
+        body::STATUS => {
+            let run = r.u64()?;
+            let state = r.u32()?;
+            let latency_frames = r.u32()?;
+            let mix_enabled = r.bool()?;
+            let input_signal = r.u8()?;
+            let last_frame_plus_1 = r.u64()?;
+            let counters = get_counters(&mut r)?;
+            reply.status = Some(VcoreStatus {
+                run,
+                state,
+                latency_frames,
+                mix_enabled,
+                input_signal,
+                last_frame_plus_1,
+                counters,
+            });
+        }
+        body::SOURCES => {
+            let n = r.u32()?;
+            let mut list = Vec::with_capacity((n as usize).min(1024));
+            for _ in 0..n {
+                let name = r.string()?;
+                let url = r.string()?;
+                list.push((name, url));
+            }
+            reply.sources = Some(list);
+        }
+        body::TEXT => reply.text = Some(r.string()?),
+        tag => {
+            return Err(WireError::BadTag {
+                what: "reply body",
+                tag,
+            });
+        }
+    }
     r.finish()?;
-    Ok(Reply {
-        request_id,
-        result,
-        status,
-    })
+    Ok(reply)
 }
 
 pub fn encode_counters(m: &CountersMsg) -> Vec<u8> {
@@ -203,24 +268,44 @@ fn status_of(h: &CoreHandle) -> VcoreStatus {
 
 /// Answers one request; the reply is encoded by the caller.
 pub fn handle_request(h: &CoreHandle, req: &Request) -> Reply {
-    let (result, status) = match req.command {
-        command::STATUS => (result::OK, Some(status_of(h))),
+    let mut reply = Reply::new(req.request_id, result::OK);
+    match req.command {
+        command::STATUS => reply.status = Some(status_of(h)),
         command::MIX_ENABLE => {
             h.set_mix_enabled(true);
-            (result::OK, Some(status_of(h)))
+            reply.status = Some(status_of(h));
         }
         command::MIX_DISABLE => {
             h.set_mix_enabled(false);
-            (result::OK, Some(status_of(h)))
+            reply.status = Some(status_of(h));
         }
-        command::LIST_SOURCES | command::SELECT_SOURCE => (result::NOT_AVAILABLE, None),
-        _ => (result::BAD_REQUEST, None),
-    };
-    Reply {
-        request_id: req.request_id,
-        result,
-        status,
+        command::LIST_SOURCES => match h.source() {
+            None => reply.result = result::NOT_AVAILABLE,
+            Some(src) => match src.list(LIST_WAIT) {
+                Ok(list) => reply.sources = Some(list),
+                Err(e) => {
+                    reply.result = result::FAILED;
+                    reply.text = Some(e.to_string());
+                }
+            },
+        },
+        command::SELECT_SOURCE => match h.source() {
+            None => reply.result = result::NOT_AVAILABLE,
+            Some(src) => {
+                let arg = req.arg.as_deref().unwrap_or("");
+                let arg = (!arg.trim().is_empty()).then_some(arg.trim());
+                match src.select(arg) {
+                    Ok(()) => reply.status = Some(status_of(h)),
+                    Err(e) => {
+                        reply.result = result::FAILED;
+                        reply.text = Some(e.to_string());
+                    }
+                }
+            }
+        },
+        _ => reply.result = result::BAD_REQUEST,
     }
+    reply
 }
 
 struct Client {
@@ -318,11 +403,10 @@ fn serve(h: &CoreHandle, c: &mut Client, msgs: &mut Vec<Msg>, counters: Option<&
         c.active = true;
         let reply = match decode_request(&m.payload) {
             Ok(req) => handle_request(h, &req),
-            Err(_) => Reply {
-                request_id: Reader::new(&m.payload).u32().unwrap_or(0),
-                result: result::BAD_REQUEST,
-                status: None,
-            },
+            Err(_) => Reply::new(
+                Reader::new(&m.payload).u32().unwrap_or(0),
+                result::BAD_REQUEST,
+            ),
         };
         match c.conn.send(MsgKind::VCORE_REPLY, &encode_reply(&reply)) {
             Ok(_) => {}
@@ -370,29 +454,36 @@ mod tests {
 
         let mut counters = [0u64; STATUS_COUNTERS];
         counters[12] = 3;
-        let reply = Reply {
-            request_id: 7,
-            result: result::OK,
-            status: Some(VcoreStatus {
-                run: 99,
-                state: 2,
-                latency_frames: 4,
-                mix_enabled: false,
-                input_signal: 1,
-                last_frame_plus_1: 120,
-                counters,
-            }),
-        };
+        let mut reply = Reply::new(7, result::OK);
+        reply.status = Some(VcoreStatus {
+            run: 99,
+            state: 2,
+            latency_frames: 4,
+            mix_enabled: false,
+            input_signal: 1,
+            last_frame_plus_1: 120,
+            counters,
+        });
         let bytes = encode_reply(&reply);
-        assert_eq!(bytes.len(), 4 + 1 + 8 + 4 + 4 + 1 + 1 + 8 + 16 * 8);
+        assert_eq!(bytes.len(), 4 + 1 + 1 + 8 + 4 + 4 + 1 + 1 + 8 + 16 * 8);
         assert_eq!(decode_reply(&bytes).unwrap(), reply);
-        let bare = Reply {
-            request_id: 1,
-            result: result::NOT_AVAILABLE,
-            status: None,
-        };
+        let bare = Reply::new(1, result::NOT_AVAILABLE);
         assert_eq!(decode_reply(&encode_reply(&bare)).unwrap(), bare);
         assert!(decode_reply(&bytes[..bytes.len() - 1]).is_err());
+        let mut list = Reply::new(2, result::OK);
+        list.sources = Some(vec![
+            ("HOST (Cam 1)".to_owned(), "ndi://10.0.0.5:5961".to_owned()),
+            ("HOST (Cam 2)".to_owned(), String::new()),
+        ]);
+        assert_eq!(decode_reply(&encode_reply(&list)).unwrap(), list);
+        let mut empty = Reply::new(3, result::OK);
+        empty.sources = Some(Vec::new());
+        assert_eq!(decode_reply(&encode_reply(&empty)).unwrap(), empty);
+        let mut failed = Reply::new(4, result::FAILED);
+        failed.text = Some("NDI unavailable: no plugin".to_owned());
+        assert_eq!(decode_reply(&encode_reply(&failed)).unwrap(), failed);
+        // An unknown body tag is refused.
+        assert!(decode_reply(&[0, 0, 0, 1, 0, 9]).is_err());
         let cm = CountersMsg { run: 5, counters };
         assert_eq!(decode_counters(&encode_counters(&cm)).unwrap(), cm);
     }

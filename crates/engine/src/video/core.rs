@@ -272,6 +272,50 @@ impl From<notele_ipc::Error> for CoreError {
 pub struct CoreIo {
     pub input: Box<dyn VideoInput>,
     pub sink: Sink,
+    /// The live input's source control (card M4-07), when the input has
+    /// one: the control socket's `LIST_SOURCES` and `SELECT_SOURCE` go here.
+    pub source: Option<Arc<dyn SourceControl>>,
+}
+
+/// What the control side can do with a live input's source (SPEC §12.3):
+/// list the senders discovery finds and select one by name or address.
+/// Only the NDI input implements it; every other input answers
+/// `NOT_AVAILABLE`.
+pub trait SourceControl: Send + Sync {
+    /// Senders found within `wait`, as `(name, address)` (`host:port`, or empty).
+    fn list(&self, wait: Duration) -> Result<Vec<(String, String)>, IoError>;
+    /// Selects `source` (a sender name or `ndi://host:port`); `None`
+    /// closes the receiver and leaves the input on `NoSignal`.
+    fn select(&self, source: Option<&str>) -> Result<(), IoError>;
+    /// The selection as given and whether a receiver is running.
+    fn selected(&self) -> (Option<String>, bool);
+    /// Lines for the run report (what the input was, 8-bit or 10-bit, the
+    /// last format seen).
+    fn notes(&self) -> Vec<String>;
+}
+
+#[cfg(feature = "ndi")]
+impl SourceControl for notele_io::ndi::live::SourceHandle {
+    fn list(&self, wait: Duration) -> Result<Vec<(String, String)>, IoError> {
+        Ok(notele_io::ndi::live::SourceHandle::list(self, wait)?
+            .into_iter()
+            .map(|s| (s.name, s.address))
+            .collect())
+    }
+
+    fn select(&self, source: Option<&str>) -> Result<(), IoError> {
+        let s = source.map(notele_io::ndi::SenderRef::parse).transpose()?;
+        notele_io::ndi::live::SourceHandle::select(self, s)
+    }
+
+    fn selected(&self) -> (Option<String>, bool) {
+        let s = self.status();
+        (s.selected, s.receiving)
+    }
+
+    fn notes(&self) -> Vec<String> {
+        notele_io::ndi::live::SourceHandle::notes(self)
+    }
 }
 
 fn sim_spec(cfg: &Config) -> SimSpec {
@@ -295,6 +339,7 @@ pub fn io_from_config(cfg: &Config) -> Result<CoreIo, CoreError> {
 /// never leave a frame unchecked; the binary keeps the default.
 pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo, CoreError> {
     cfg.validate("config")?;
+    let mut source: Option<Arc<dyn SourceControl>> = None;
     let input: Box<dyn VideoInput> = match cfg.input.kind {
         InputKind::Sim => {
             let sim = SimInput::new(sim_spec(cfg))?;
@@ -304,6 +349,11 @@ pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo,
             }
         }
         InputKind::File => file_input(cfg)?,
+        InputKind::Ndi => {
+            let (input, handle) = ndi_input(cfg)?;
+            source = Some(handle);
+            input
+        }
     };
     let raster = input.format().raster;
     let layout = cfg.input.layout;
@@ -327,8 +377,74 @@ pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo,
             })?)
         }
         OutputKind::File => file_sink(cfg, layout, raster)?,
+        OutputKind::Ndi => ndi_sink(cfg, layout, raster)?,
     };
-    Ok(CoreIo { input, sink })
+    Ok(CoreIo {
+        input,
+        sink,
+        source,
+    })
+}
+
+/// A live input and its source control.
+type LiveIo = (Box<dyn VideoInput>, Arc<dyn SourceControl>);
+
+/// The live NDI input (card M4-07): `input.source` is the first selection,
+/// or none. Without the NDI runtime the input starts all the same, reports
+/// "NDI unavailable" and delivers `NoSignal` (SPEC §12.3).
+#[cfg(feature = "ndi")]
+fn ndi_input(cfg: &Config) -> Result<LiveIo, CoreError> {
+    use notele_io::ndi::live::{LiveInput, LiveOptions};
+    let initial = cfg
+        .input
+        .source
+        .as_deref()
+        .map(notele_io::ndi::SenderRef::parse)
+        .transpose()?;
+    let opts = LiveOptions {
+        receiver_name: format!("noTele video core ch{}", cfg.channel.0),
+        audio_channels: cfg.input.audio_channels,
+        ..LiveOptions::default()
+    };
+    let (input, handle) = LiveInput::new(initial, opts);
+    let input: Box<dyn VideoInput> = match &cfg.input.faults {
+        Some(f) => Box::new(Scripted::new(input, f.clone())),
+        None => Box::new(input),
+    };
+    Ok((input, Arc::new(handle)))
+}
+
+#[cfg(not(feature = "ndi"))]
+fn ndi_input(_cfg: &Config) -> Result<LiveIo, CoreError> {
+    Err(CoreError::Unsupported(
+        "input.kind = \"ndi\": built without the `ndi` feature".into(),
+    ))
+}
+
+#[cfg(feature = "ndi")]
+fn ndi_sink(cfg: &Config, layout: PixelLayout, raster: ImageSize) -> Result<Sink, CoreError> {
+    if layout != PixelLayout::Planar16 || raster != ImageSize::HD_1080 {
+        return Err(CoreError::Unsupported(format!(
+            "output.kind = \"ndi\" sends 1920x1080 frames from Planar16 (SPEC §6.3), the input is {}x{} {layout:?}",
+            raster.width, raster.height
+        )));
+    }
+    let opts = notele_io::ndi::output::OutputOptions {
+        ndi_name: cfg.output.name.clone(),
+        audio_channels: cfg.input.audio_channels,
+        ..notele_io::ndi::output::OutputOptions::default()
+    };
+    Ok(Sink::Ndi(super::sink::NdiSink::create(
+        opts,
+        cfg.output.lead_frames,
+    )?))
+}
+
+#[cfg(not(feature = "ndi"))]
+fn ndi_sink(_cfg: &Config, _layout: PixelLayout, _raster: ImageSize) -> Result<Sink, CoreError> {
+    Err(CoreError::Unsupported(
+        "output.kind = \"ndi\": built without the `ndi` feature".into(),
+    ))
 }
 
 #[cfg(feature = "file")]
@@ -437,6 +553,9 @@ pub(crate) struct Shared {
     pub out_tick: AtomicU64,
     pub last_frame_plus_1: AtomicU64,
     pub input_signal: AtomicU64,
+    /// The live input's source control (card M4-07), control thread only;
+    /// set once at start, never touched by an RT thread.
+    pub source: Option<Arc<dyn SourceControl>>,
     pub mix_table: MixTable,
     pub frames: FrameQueue,
     /// One single-producer log queue per RT thread (`LOG_CAP`, `LOG_MIX`,
@@ -482,6 +601,7 @@ impl Shared {
             ready: std::array::from_fn(|_| AtomicU64::new(0)),
             claim: std::array::from_fn(|_| AtomicU8::new(claim::FREE)),
             out: std::array::from_fn(|_| OutBuf::new(picture_bytes)),
+            source: None,
         }
     }
 
@@ -575,6 +695,12 @@ impl CoreHandle {
     /// `signal` code of the last capture (`events::signal`).
     pub fn input_signal(&self) -> u64 {
         self.shared.input_signal.load(Ordering::Acquire)
+    }
+
+    /// The live input's source control (card M4-07); `None` for inputs
+    /// without one (sim, file).
+    pub fn source(&self) -> Option<&dyn SourceControl> {
+        self.shared.source.as_deref()
     }
 
     pub fn bump(&self, i: usize) {
@@ -1417,7 +1543,11 @@ impl VideoCore {
     /// and starts the threads.
     pub fn start(cfg: &Config, io: CoreIo) -> Result<VideoCore, CoreError> {
         cfg.validate("config")?;
-        let CoreIo { input, sink } = io;
+        let CoreIo {
+            input,
+            sink,
+            source,
+        } = io;
         let run = RunId(now().0);
         let names = ShmNames::new(&cfg.shm_prefix)?;
         let ch = cfg.channel;
@@ -1533,7 +1663,9 @@ impl VideoCore {
             period_ns,
             timing_verdicts: cfg.mode == Mode::RealTime,
         };
-        let shared = Arc::new(Shared::new(run, cfg.latency.frames(), picture_bytes));
+        let mut shared = Shared::new(run, cfg.latency.frames(), picture_bytes);
+        shared.source = source;
+        let shared = Arc::new(shared);
         let handoff = cfg.handoff_ticks();
         let info = RunInfo {
             mode: cfg.mode,
@@ -1545,6 +1677,7 @@ impl VideoCore {
             input_kind: match cfg.input.kind {
                 InputKind::Sim => "sim",
                 InputKind::File => "file",
+                InputKind::Ndi => "ndi",
             },
             output_kind: presenter.sink.kind_name(),
             layer_source: match cfg.layers.source {
@@ -1763,6 +1896,9 @@ impl VideoCore {
             None => SinkReport::default(),
         };
         notes.extend(report.notes);
+        if let Some(src) = &sh.source {
+            notes.extend(src.notes());
+        }
         if let Some(e) = first_err {
             return Err(e);
         }

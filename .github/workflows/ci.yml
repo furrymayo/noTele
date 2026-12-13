@@ -94,6 +94,11 @@ jobs:
           cargo test -p notele-io --features ndi --locked ndi:: -- --nocapture
           cargo test -p notele-tools --features ndi --locked record_ndi -- --nocapture
 
+      - name: Video core on NDI (notele-engine --features ndi, M4-07; no NDI runtime here)
+        run: |
+          cargo clippy -p notele-engine --features ndi --all-targets --locked -- -D warnings
+          cargo test -p notele-engine --features ndi --locked --test video_ndi -- --test-threads=1 --nocapture
+
       - name: T-FILEIO (eval fileio)
         env:
           NOTELE_REPORTS: ${{ runner.temp }}/notele-reports

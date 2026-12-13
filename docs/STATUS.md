@@ -984,3 +984,37 @@ Measured (Mac worker host, Apple M4 Max, Metal; developer evidence). CI evidence
 
 
 Not in M2-12 (other cards): `SYN-BB` clips with the logo in them and `eval logo` on a suite directory (M2-14); the control process loading the graphics file and publishing `SceneImage`s in snapshots (M5-10); the floor-plate key under the logo (M2-15); the live render process's image loading off the frame path with its alarm (M4-04). Not proven here: CI evidence (lavapipe) for T-LOGO comes from the GitHub run of this PR; a real logo PNG from a show (only generated images were used, D-036 c); the anisotropy actually applied by Metal or lavapipe (the sampler asks for 16; T-LOGO's placement bound does not depend on it); texture-through on a textured floor under the image (the contact sheet floor is a synthetic plank pattern).
+
+## NDI backend: live input and NDI output (card M4-07, D-038)
+
+`notele-io`'s `ndi` feature now holds a live input (`ndi::live::LiveInput`, a frame synchroniser on the host tick, D-038 a) and an output (`ndi::output::NdiOutput`, 8-bit on the wire, D-038 c); `notele-engine --features ndi` wires them as `input.kind = "ndi"` (`input.source` optional, `--ndi-source` overrides) and `output.kind = "ndi"` (`output.name`), adds `--ndi-list`, and the control socket's `LIST_SOURCES` / `SELECT_SOURCE` reach the input through `CoreIo::source` (D-038 d). The NDI runtime is loaded at run time, never vendored (D-029); the default build has no GStreamer dependency.
+
+### Measured (developer evidence; no NDI runtime on either host, so every live-sender row is pending)
+
+Hosts: the Mac worker host (macOS, Apple silicon; GStreamer's NDI plugin installed, `libndi` not) and the Linux dev box (Linux x86_64, Ryzen 9 9950X3D, 32 threads, `powersave` governor; no plugin, no runtime). Release builds, 2026-12-13.
+
+| Value | Linux dev box | Mac worker host |
+|---|---|---|
+| `cargo test -p notele-io --features ndi ndi::` (release, `--test-threads=1`) | 25 passed, 0 failed, 1 ignored (the jitter probe) | 25 passed, 0 failed, 1 ignored |
+| `cargo test -p notele-io --features ndi` (debug, whole crate) | not run | 54 passed, 0 failed, 1 ignored |
+| `cargo test -p notele-engine --features ndi --test video_ndi` (release) | 4 passed | 4 passed |
+| `cargo test -p notele-engine --features ndi --lib` | not run | 53 passed |
+| `cargo clippy --workspace --all-targets -- -D warnings`, and `-p notele-engine --features ndi`, `-p notele-io --features ndi` | not run | clean |
+| test-source loop in the io crate, 120 host ticks at 59.94 (`live_source_paced_at_host_ticks_delivers_pictures_and_audio`): valid / frames / repeats / discarded / no-signal (2 of those are the priming ticks) | 120 / 121 / 0 / 0 / 2 | 120 / 113 / 8 / 8 / 3 (exact counts gated to Linux release) |
+| audio in that run: buffers / underruns / skipped samples | 123 / 0 / 109 (start-up alignment) | 123 / 31 / 12,809 (burst arrival, below) |
+| `capture` call, median / longest (widening a 1080p UYVY frame to Planar16 included) | 2.40 ms / 3.56 ms | 3.22 ms / 5.17 ms |
+| test-source loop through the video core (`test_source_loopback_through_the_core`, 120 frames, null output, control client selecting the source mid-run): frames out / 8-bit frames / repeats / discarded / no-signal | 120 / 120 / 0 / 1 / 0 | 120 / 116 / 4 / 5 / 0 |
+| audio in that run: buffers / underruns / skipped samples | 124 / 0 / 1,773 | 122 / 14 / 5,837 |
+| `narrow_to_uyvy8`, Planar16 1080p to UYVY 8-bit, per frame | 1.06 ms | 0.43 ms |
+| `notele-video --ndi-list` without the runtime | not run | exit 2, `NDI unavailable: the NDI runtime (libndi) could not be loaded: ...` |
+| `bash scripts/hil/ndi-loop.sh --minutes 10` | not run | exit 3 NOT RUN, same text; the live-sender rows are pending the runtime |
+| `videotestsrc is-live=true` inter-arrival at 60000/1001 (nominal 16.68 ms; the `#[ignore]` probe `test_source_arrival_jitter`), p50 / p90 / p99 / max | not run | smpte 6.4 / 46.4 / 68.1 / 72.1 ms, 73 of 300 gaps over 25 ms; black 0.43 / 60.9 / 73.6 / 75.7 ms |
+
+What the loop runs prove: the receiver thread, the synchroniser, the per-frame audio FIFO (800/801 cadence, 4004 per five frames), the 8-bit widening (`c10 = c8 * 4`, every output sample a multiple of 4), `WrongFormat` on a 720p or 1080i test description and recovery, a stopped source repeating `hold_frames` ticks then `NoSignal` and recovering on re-selection, a faster source discarded down to the cap with `device_sequence` gaps, the video core at house timing on that input with the control socket answering, and the run notes labelling `8-bit source` and `no ancillary data over NDI`. Exact counts hold on Linux in release; on the Mac the test source itself arrives in bursts (last row: `videotestsrc` on this host sleeps through `thread::sleep`'s overshoot, D-035 j), so a quarter of the frames are late by over a period and the synchroniser repeats and discards as designed; the Mac tests assert bounds and recovery, not exact counts (`strict()`, D-038 f). The Mac's audio underruns and skips are the same bursts seen from the audio side.
+
+### Not proven (pending Caleb: NDI runtime install and licence acceptance on the target)
+
+- Any live NDI sender: discovery, selection by name and by `ndi://host:port`, re-selection on a running core, a sender stopping and restarting, a sender switching format, a 10-bit sender passing unchanged (T-NDI, T-INPUT NDI variant, T-AV NDI variant target rows). `scripts/hil/ndi-loop.sh --minutes 10` is the run; it exits 3 NOT RUN here.
+- The NDI output on a real receiver: that `ndisink` takes every frame at 59.94 from the video core's `appsrc`, the frame count and order downstream (`record-ndi` on the loop's output sender), the sender's device lead (`lead_frames` stays configuration, D-035).
+- Audio from a live sender (sample-rate conversion by `ndisrcdemux` for a sender not at 48 kHz, channel counts other than 2); the input's FIFO is proven on `audiotestsrc` at 48 kHz stereo only.
+- Timing on the target Linux + NVIDIA machine; the Linux numbers above are a dev box with `powersave` and no RT setup.

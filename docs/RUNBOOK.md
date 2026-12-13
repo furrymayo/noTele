@@ -86,7 +86,22 @@ Written by M6-04. Alarms and what each means (SPEC §17.2), operator re-seed, pr
 
 ## 6. Hardware-in-the-loop scripts
 
-Written by M4-08, M4-09 and M4-11. `scripts/hil/ndi-loop.sh` and `scripts/hil/ndi-latency.sh` (NDI, target class), `scripts/hil/latency.sh`, `scripts/hil/soak.sh` (SDI, HIL): how to run them, how long they take, which report file to hand back.
+Written by M4-07, M4-08, M4-09 and M4-11. `scripts/hil/ndi-loop.sh` (below) and `scripts/hil/ndi-latency.sh` (NDI, target class), `scripts/hil/latency.sh`, `scripts/hil/soak.sh` (SDI, HIL): how to run them, how long they take, which report file to hand back.
+
+### The NDI loop (M4-07, `scripts/hil/ndi-loop.sh`)
+
+The video core receives a live NDI sender, runs at house timing and sends its output as a new NDI sender, `MACHINE (noTele loop)`; `notele-tools record-ndi` receives that output for the same span and checks frame count and order. Setup is the one under "Recording a clip from an NDI source" (GStreamer's NDI plugin, the NDI runtime you install, wired gigabit on the sender's VLAN).
+
+```sh
+bash scripts/hil/ndi-loop.sh --list                       # what discovery finds
+bash scripts/hil/ndi-loop.sh --minutes 10 --source 'MACHINE (SOURCE)'
+```
+
+- Takes `--minutes` plus about a minute of build and start-up. `--source` also takes `ndi://host:port`; without it the first sender found (not our own output) is used.
+- Exit 0 PASS, 1 FAIL (the report lists the failed checks), 3 NOT RUN (no runtime, no plugin, or no sender; the text says which). The PASS checks: every frame went out (`frames_out`), no wrong-format tick, no-signal ticks at most 3 s worth, the summary labels the bit depth (`8-bit source` or `10-bit source`, D-017) and says "no ancillary data over NDI", and `record-ndi` exit 0 on the output sender.
+- Hand back the directory it prints (`.../ndi-loop/<run>/`: `ndi-loop.txt`, `summary.json`, `frames.csv`, `record-ndi.txt`; the clip `loop.mov` can be deleted). Results are target class on the Linux + NVIDIA machine, developer class elsewhere.
+- Re-selection without a restart: while the core runs, `notele-video`'s control socket (`[control] socket`, SPEC §13.4) takes `LIST_SOURCES` and `SELECT_SOURCE <name or ndi://host:port>`; the operator path for that is M5-10 / M5-01. During the switch the output is black at the same timing (`NoSignal`), then the new sender's picture.
+- A sender that is not 1080p59.94 progressive shows as `WrongFormat` in the status and the run notes (`ndi last format refused: ...`), the output is black at house timing, nothing crashes; it recovers when the sender's format returns or another sender is selected.
 
 ## 7. Diagnostics
 
