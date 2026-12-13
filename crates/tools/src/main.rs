@@ -72,8 +72,9 @@ GPU checks (docs/SPEC.md §4.8; needs a GPU adapter, lavapipe in CI):
 test reports (docs/ACCEPTANCE.md §1):
   report emit --test <id> --metric <name>=<value> [--threshold '<name><=<value>'] ...
               [--unit <name>=<unit>] [--dataset <id>=<checksum>] [--note <text>]
-  report verify [--run <run>] [--reports <dir>] [--strict]
+  report verify [--run <run>] [--reports <dir>] [--strict] [--only <id>[,<id>...]]
                    --strict   a not-run report is a problem too (CI)
+                   --only <ids>  a sub-run holding exactly these tests (ci-local files the SYN-BB set under <run>.bb)
   report registry
 
 sport data (docs/SPEC.md §9.3, docs/PLAN.md M1-03, M2-09):

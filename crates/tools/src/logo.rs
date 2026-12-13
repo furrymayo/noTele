@@ -41,7 +41,12 @@ const DEFAULT_SIZE: u32 = 256;
 pub const TESTIMAGE_USAGE: &str =
     "usage: notele-tools testimage --seed <n> --out <file.png> [--size <w>x<h>]";
 pub const EVAL_USAGE: &str = "usage: notele-tools eval logo --sport <file> --preset <name> [--param <name>=<value>]... \
---graphics <file> [--images <dir>] [--poses <n>] [--seed <n>] [--contact-sheet <file.ppm>]";
+--graphics <file> [--images <dir>] [--poses <n>] [--seed <n>] [--contact-sheet <file.ppm>]
+       notele-tools eval logo --suite <MANIFEST.json|dir> [--graphics <file>] [--contact-sheet <file.ppm>]
+  --suite: the court clips of a synth suite manifest (SYN-BB, card M2-14) are the poses
+           (frame 0 of each clip, the clip's preset and --param overrides); the images are
+           the generated test images the clips carry, checked against the graphics file
+           (default data/graphics/bb-test.toml).";
 
 // ---------------------------------------------------------------------------
 // testimage
@@ -128,7 +133,13 @@ struct EvalArgs {
     poses: usize,
     seed: u64,
     contact_sheet: Option<PathBuf>,
+    /// A synth suite manifest whose court clips are the poses (M2-14).
+    suite: Option<PathBuf>,
 }
+
+/// The graphics file `--suite` checks the clips' image logos against when
+/// `--graphics` is not given.
+const SUITE_GRAPHICS: &str = "data/graphics/bb-test.toml";
 
 fn parse_eval(args: &[String]) -> Result<EvalArgs, String> {
     let mut a = EvalArgs {
@@ -140,6 +151,7 @@ fn parse_eval(args: &[String]) -> Result<EvalArgs, String> {
         poses: DEFAULT_POSES,
         seed: 1,
         contact_sheet: None,
+        suite: None,
     };
     let (mut sport, mut graphics) = (false, false);
     let mut it = args.iter();
@@ -178,12 +190,24 @@ fn parse_eval(args: &[String]) -> Result<EvalArgs, String> {
             }
             "--seed" => a.seed = value()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--contact-sheet" => a.contact_sheet = Some(PathBuf::from(value()?)),
+            "--suite" => a.suite = Some(PathBuf::from(value()?)),
             other => {
                 return Err(format!(
                     "eval logo: unknown argument '{other}'\n{EVAL_USAGE}"
                 ));
             }
         }
+    }
+    if a.suite.is_some() {
+        if sport || a.preset.is_some() || !a.params.is_empty() || a.images.is_some() {
+            return Err(format!(
+                "eval logo: --suite takes its sport, presets, params and images from the manifest's clips\n{EVAL_USAGE}"
+            ));
+        }
+        if !graphics {
+            a.graphics = PathBuf::from(SUITE_GRAPHICS);
+        }
+        return Ok(a);
     }
     if !sport || !graphics {
         return Err(format!(
@@ -264,6 +288,60 @@ pub fn load(
             ),
             Ok(d) => images.push((im.id, ImageTexels::from_decoded(&d))),
             Err(e) => refusals.push(e.to_string()),
+        }
+    }
+    Ok(LoadedLogo {
+        sport,
+        file,
+        images,
+        refusals,
+    })
+}
+
+/// Loads a sport and a graphics file as [`load`] does, but the images are
+/// the generated test images `(seed, width, height)` instead of files: an
+/// `[[image]]` row is satisfied by the generated image whose PNG hash it
+/// names, and refused when none matches (card M2-14: the suite's clips
+/// carry their image logos as recipes, never as files).
+pub fn load_generated(
+    sport_path: &Path,
+    options: &LoadOptions,
+    graphics_path: &Path,
+    generated: &[(u64, u32, u32)],
+) -> Result<LoadedLogo, String> {
+    let sport_text = std::fs::read_to_string(sport_path)
+        .map_err(|e| format!("{}: {e}", sport_path.display()))?;
+    let sport = SportDefinition::from_toml_str_with(
+        &sport_path.display().to_string(),
+        &sport_text,
+        options,
+    )
+    .map_err(|e| {
+        let lines: Vec<String> = e.errors.iter().map(|x| x.to_string()).collect();
+        format!("sport file did not load:\n{}", lines.join("\n"))
+    })?;
+    let gtext = std::fs::read_to_string(graphics_path)
+        .map_err(|e| format!("{}: {e}", graphics_path.display()))?;
+    let file = GraphicsFile::from_toml_str(&graphics_path.display().to_string(), &gtext, &sport)
+        .map_err(|e| {
+            let lines: Vec<String> = e.errors.iter().map(|x| x.to_string()).collect();
+            format!("graphics file did not load:\n{}", lines.join("\n"))
+        })?;
+    let decoded: Vec<_> = generated
+        .iter()
+        .map(|&(seed, w, h)| (seed, TestImage::generate(seed, w, h).decoded()))
+        .collect();
+    let mut images = Vec::new();
+    let mut refusals = Vec::new();
+    for im in file.images() {
+        match decoded.iter().find(|(_, d)| d.sha256 == im.sha256) {
+            Some((_, d)) => images.push((im.id, ImageTexels::from_decoded(d))),
+            None => refusals.push(format!(
+                "{}: no generated test image has sha256 {} (the clips carry seeds {:?})",
+                im.path.display(),
+                hash::hex(&im.sha256),
+                generated.iter().map(|g| g.0).collect::<Vec<_>>()
+            )),
         }
     }
     Ok(LoadedLogo {
@@ -413,6 +491,9 @@ fn measure_pose(
 
 pub fn eval_main(args: &[String]) -> Result<bool, String> {
     let a = parse_eval(args)?;
+    if a.suite.is_some() {
+        return eval_suite(&a);
+    }
     let options = LoadOptions {
         preset: a.preset.clone(),
         overrides: a.params.clone(),
@@ -538,6 +619,214 @@ pub fn eval_main(args: &[String]) -> Result<bool, String> {
     let ok = ctx.finish(&report)?;
     if let Some(path) = &a.contact_sheet {
         write_contact_sheet(&sheet_frames, &field, path)?;
+        println!("eval logo: contact sheet written to {}", path.display());
+    }
+    Ok(ok && violations.is_empty())
+}
+
+/// `eval logo --suite`: T-LOGO (a) on the court clips of a synth suite
+/// (card M2-14). Each court clip's frame-0 camera is one pose; its preset
+/// and `--param` overrides load the sport the graphics file is read
+/// against (the logo regions move with the court length); its image logos
+/// (seed, size) are the images, which must hash to what the graphics file
+/// names. Clips whose logo regions are out of view count as skipped poses,
+/// reported; the poses wanted are the clips that show one.
+fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
+    let manifest = a.suite.as_deref().ok_or("eval logo: --suite")?;
+    let m = crate::synth::suite::load_manifest(manifest)?;
+    let court: Vec<&serde_json::Value> = m
+        .clips()
+        .iter()
+        .filter(|c| {
+            c["recipe"]["image_logos"]
+                .as_array()
+                .is_some_and(|l| !l.is_empty())
+        })
+        .collect();
+    if court.is_empty() {
+        return Err(format!(
+            "eval logo: {} has no clips with image logos",
+            m.path.display()
+        ));
+    }
+    println!(
+        "eval logo: suite {} set {} ({}): {} clips with image logos; graphics {}",
+        m.suite.as_str(),
+        m.set.as_str(),
+        m.path.display(),
+        court.len(),
+        a.graphics.display()
+    );
+
+    let gpu = GpuContext::new().map_err(|e| e.to_string())?;
+    let adapter = gpu.describe();
+    println!("eval logo: adapter {adapter}");
+    let ctx = Context::from_env(&ProcessEnv)?;
+    let mut violations = Vec::new();
+    if ctx.class == EvidenceClass::Ci && !gpu.is_software() {
+        violations.push(format!(
+            "CI evidence needs the software rasterizer, got {adapter}"
+        ));
+    }
+    let surface = SurfaceModel::Flat;
+    // One loaded sport + graphics file per (preset, params); one image
+    // store (the image ids are the file's, the texels the same images).
+    let mut loaded: std::collections::BTreeMap<String, LoadedLogo> = Default::default();
+    let mut store = ImageStore::new();
+    let mut stored: std::collections::BTreeSet<notele_core::scene::ImageId> = Default::default();
+    let (mut images_named, mut images_loaded, mut images_refused) = (0usize, 0usize, 0usize);
+    let mut refusal_notes = Vec::new();
+    let mut renderer: Option<FieldGraphicsRenderer> = None;
+    let (mut pixels, mut max_px, mut misses, mut drawn, mut skipped, mut poses) =
+        (0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize);
+    let mut out_of_view = 0usize;
+    let mut sheet_frames: Vec<(CameraModel, Layer)> = Vec::new();
+    let mut sheet_field: Option<FieldModel> = None;
+    for clip in &court {
+        let id = clip["id"].as_str().unwrap_or_default();
+        let d = m.def_of(clip)?;
+        let key = d.sport_key();
+        if !loaded.contains_key(&key) {
+            let (_, sport) = crate::synth::resolve_preset_with(d.preset, &d.params_owned())?;
+            let generated: Vec<(u64, u32, u32)> = clip["recipe"]["image_logos"]
+                .as_array()
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|g| {
+                            Some((
+                                g["seed"].as_u64()?,
+                                u32::try_from(g["width"].as_u64()?).ok()?,
+                                u32::try_from(g["height"].as_u64()?).ok()?,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let l = load_generated(&sport.path, &sport.options, &a.graphics, &generated)?;
+            images_named += l.file.images().len();
+            images_loaded += l.images.len();
+            images_refused += l.refusals.len();
+            for r in &l.refusals {
+                println!("eval logo: ALARM image refused, its graphics stay undrawn: {r}");
+                refusal_notes.push(format!("refused: {r}"));
+            }
+            for (iid, texels) in &l.images {
+                if stored.insert(*iid)
+                    && let Err(e) = store.insert(&gpu, *iid, texels)
+                {
+                    println!("eval logo: ALARM {e}");
+                    images_refused += 1;
+                }
+            }
+            loaded.insert(key.clone(), l);
+        }
+        let l = &loaded[&key];
+        let dir = m.root.join(clip["dir"].as_str().unwrap_or_default());
+        let sc = crate::matte::clip::SynthClip::open(&dir)?;
+        let line = sc.truth(0)?;
+        let cam = sc
+            .camera(&line)
+            .ok_or_else(|| format!("{id}: frame 0 has no camera in truth.jsonl"))?;
+        let r = match &renderer {
+            Some(r) if r.raster() == cam.raster => r,
+            _ => {
+                renderer =
+                    Some(FieldGraphicsRenderer::new(&gpu, cam.raster).map_err(|e| e.to_string())?);
+                renderer.as_ref().ok_or("renderer")?
+            }
+        };
+        let graphics = l.file.graphics();
+        let mm = measure_pose(&gpu, r, &cam, &surface, graphics, &store)?;
+        skipped = skipped.max(mm.skipped);
+        if mm.drawn == 0 || mm.pixels < 500 {
+            out_of_view += 1;
+            println!(
+                "eval logo: {id}: logo regions out of view ({} pixels), not a pose",
+                mm.pixels
+            );
+            continue;
+        }
+        poses += 1;
+        pixels += mm.pixels;
+        max_px = max_px.max(mm.max_px);
+        misses += mm.misses;
+        drawn += mm.drawn;
+        println!(
+            "eval logo: {id}: focal {:.0} px, {} pixels, texel placement max {:.4} px, {} misses",
+            cam.pose.ptz.focal_px, mm.pixels, mm.max_px, mm.misses
+        );
+        if a.contact_sheet.is_some() && sheet_frames.len() < (COLUMNS * ROWS) as usize {
+            let field = l.sport.field_model(SurfaceModel::Flat, 0);
+            let markings = marking_graphics(&field, 10_000);
+            let items: Vec<DrawItem<'_>> = markings
+                .iter()
+                .chain(graphics.iter())
+                .map(|g| DrawItem {
+                    graphic: g,
+                    gain: 1.0,
+                })
+                .collect();
+            let (layer, _) = r
+                .draw_with(&gpu, &cam, &surface, &items, &store)
+                .map_err(|e| e.to_string())?;
+            sheet_frames.push((cam.clone(), layer));
+            sheet_field.get_or_insert(field);
+        }
+    }
+    let counts = RunCounts {
+        max_px,
+        misses,
+        poses,
+        poses_wanted: poses.max(1),
+        pixels,
+        drawn,
+        skipped,
+        images_named,
+        images_loaded,
+        images_refused,
+        wrong_limit_m: loaded
+            .values()
+            .next()
+            .map_or(0.0, |l| l.sport.wrong_limit_m()),
+    };
+    let mut metrics = counts.judge(&mut violations);
+    metrics.push(Metric::info(
+        "clips_with_logos",
+        court.len() as f64,
+        "count",
+    ));
+    metrics.push(Metric::info(
+        "clips_logo_out_of_view",
+        out_of_view as f64,
+        "count",
+    ));
+    let mut notes = vec![
+        format!("adapter: {adapter}"),
+        format!(
+            "suite: {} set {} ({})",
+            m.suite.as_str(),
+            m.set.as_str(),
+            m.path.display()
+        ),
+        format!("graphics: {}", a.graphics.display()),
+        format!(
+            "sports: {}",
+            loaded.keys().cloned().collect::<Vec<_>>().join("; ")
+        ),
+    ];
+    notes.extend(refusal_notes);
+    notes.extend(violations.iter().map(|v| format!("violation: {v}")));
+    let dataset = crate::report::Dataset {
+        id: format!("{}-{}", m.suite.as_str(), m.set.as_str()),
+        checksum: format!(
+            "fnv1a64:{:016x}",
+            crate::synth::suite::file_checksum(&m.path)?.0
+        ),
+    };
+    let report = ctx.report("T-LOGO", Some(dataset), metrics, notes)?;
+    let ok = ctx.finish(&report)?;
+    if let (Some(path), Some(field)) = (&a.contact_sheet, &sheet_field) {
+        write_contact_sheet(&sheet_frames, field, path)?;
         println!("eval logo: contact sheet written to {}", path.display());
     }
     Ok(ok && violations.is_empty())
