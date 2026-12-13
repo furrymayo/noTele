@@ -8,7 +8,6 @@
 //! arc is involved the two centre lines can meet twice, and the crossing's
 //! `which` picks one (see [`FieldIndex::crossing_candidates`]).
 
-use super::digest::sha256_bytes;
 use super::format::{Annotations, Feature, OccluderMask, Placed};
 use crate::synth::truth;
 use notele_core::camera::{CameraModel, CameraPose, Projection};
@@ -545,7 +544,7 @@ pub fn field_text(model: &FieldModel) -> String {
 
 /// SHA-256 of [`field_text`], lowercase hex.
 pub fn field_digest(model: &FieldModel) -> String {
-    sha256_bytes(field_text(model).as_bytes())
+    notele_core::hash::hex(&notele_core::hash::sha256(field_text(model).as_bytes()))
 }
 
 /// Where the centre lines of two stripes (extended) cross.

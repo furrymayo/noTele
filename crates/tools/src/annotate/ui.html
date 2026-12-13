@@ -107,7 +107,8 @@ async function load() {
   ann = S.annotations;
   for (const f of ann.frames) byFrame.set(f.frame, f);
   $("clipname").textContent = S.clip.path;
-  $("clipinfo").textContent = `${S.clip.width} × ${S.clip.height}, ${S.clip.frames} frames · sport ${S.sport.id}` + (S.split ? ` · ${S.split} set` : "");
+  $("clipinfo").textContent = `${S.clip.width} × ${S.clip.height}, ${S.clip.frames} frames · sport ${S.sport.id}` + (S.split ? ` · ${S.split} set` : "") + ((S.clip.notes || []).length ? ` · ${S.clip.notes.join(" · ")}` : "");
+  if ((S.clip.notes || []).length) status(`note: ${S.clip.notes.join("; ")}`, "");
   $("outpath").textContent = S.out;
   for (const sel of [$("selA"), $("selB")]) {
     for (const cls of ["line", "short_mark"]) {

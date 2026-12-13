@@ -21,7 +21,6 @@
 
 pub mod check;
 pub mod clip;
-pub mod digest;
 pub mod format;
 mod server;
 mod simulate;
@@ -87,10 +86,15 @@ usage:
   notele-tools annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>]
                         [--seed <n>] [--out <file.json>]
 
-<clip> is a video file or a `synth` clip directory. --frames takes frame
-numbers counted from 0: `0,30,120-180:30` (zero-based decoded frames of the
-file, not timecode). Default: 8 evenly spaced frames, plus any already
-annotated.
+<clip> is a video file or a `synth` clip directory. A video file must be in
+the internal format (ProRes 422 HQ or v210, 10-bit 4:2:2, 1080p59.94, BT.709
+limited): what the footage set refuses is refused here with the same reasons,
+and a camera file the ingest would accept is refused with `run notele-tools
+ingest on it first`. Untagged colour opens with the assumption printed and
+shown on the page. A video file needs --sport (a court preset); a synth clip
+defaults to its own. --frames takes frame numbers counted from 0:
+`0,30,120-180:30` (zero-based decoded frames of the file, not timecode).
+Default: 8 evenly spaced frames, plus any already annotated.
 
 The file is bound to the clip (its SHA-256), the preset, the --param
 overrides and the resolved field geometry (D-041): an existing file is
@@ -273,7 +277,10 @@ fn sport_for(
                 params.to_vec()
             },
         ),
-        (None, None) => ("ncaa".to_owned(), params.to_vec()),
+        // A video file carries no preset of its own (audit A8): the
+        // football default of M2-02 would silently annotate a court with
+        // the wrong markings.
+        (None, None) => return Err(NO_SPORT.into()),
     };
     let (sport, recorded) = load_sport_with(&name, &params)?;
     let r = sport_ref(&sport, &recorded, &params)?;
@@ -438,6 +445,9 @@ fn short_digest(d: &str) -> String {
     }
 }
 
+/// What a file clip needs on the command line (audit A8).
+pub const NO_SPORT: &str = "choose the court preset: --sport bb-ncaa, bb-nfhs or bb-nba (a video file has no preset of its own; only a synth clip defaults to the one it was made with)";
+
 /// Why a version-1 file is not continued.
 pub const NO_IDENTITY: &str = "is a schema_version 1 file with no clip digest and no field digest, so it cannot be known to belong to this clip and geometry; it can still be checked (annotate check), but new annotations go to a new file (give --out)";
 
@@ -510,6 +520,9 @@ fn run_ui(o: &Opts) -> Result<bool, String> {
         return Err(USAGE.into());
     };
     let clip = clip::open(Path::new(arg))?;
+    for n in &clip.notes {
+        println!("annotate: note: {n}");
+    }
     let truth = match &clip.synth_dir {
         Some(d) => SynthTruth::open(d)?,
         None => None,
@@ -652,6 +665,18 @@ fn run_check(o: &Opts) -> Result<bool, String> {
         return Err(USAGE.into());
     };
     let a = format::read(Path::new(file))?;
+    // The clip is opened first: a video file is judged by the classifier
+    // (audit A8) before anything is measured against it.
+    let opened = match &o.clip {
+        Some(c) => {
+            let src = clip::open(c)?;
+            for n in &src.notes {
+                println!("annotate: note: {n}");
+            }
+            Some(src)
+        }
+        None => None,
+    };
     let truth = match &o.clip {
         Some(c) => Some(
             SynthTruth::open(c)?
@@ -702,10 +727,9 @@ fn run_check(o: &Opts) -> Result<bool, String> {
             .map_or(String::new(), |x| format!(", {} set", x.as_str()))
     );
     // Against the synthetic clip itself: its bytes, preset and parameters.
-    if let (Some(t), Some(dir)) = (&truth, &o.clip)
+    if let (Some(t), Some(c)) = (&truth, &opened)
         && a.schema_version >= 2
     {
-        let c = clip::open(dir)?;
         let (tsport, trecorded) = load_sport_with(&t.preset, &t.params)?;
         let expect = Annotations {
             clip: ClipRef {

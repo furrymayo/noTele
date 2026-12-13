@@ -449,6 +449,7 @@ fn annotation_files_go_next_to_the_manifest() {
         rate_num: 60000,
         rate_den: 1001,
         sha256: "0".repeat(64),
+        notes: Vec::new(),
     };
     assert_eq!(c.default_out("ann"), real.join("ann/cam1/wide-001.json"));
     let s = ClipSource {
@@ -1149,6 +1150,7 @@ fn rendered_frame(
         rate_num: 60000,
         rate_den: 1001,
         sha256: "0".repeat(64),
+        notes: Vec::new(),
     };
     (t, c, clip::luma_of(&planar), spec)
 }
@@ -1246,6 +1248,7 @@ fn server_serves_the_page_and_refuses_foreign_requests() {
         rate_num: 60000,
         rate_den: 1001,
         sha256: "0".repeat(64),
+        notes: Vec::new(),
     };
     let ann = empty_annotations(&c, sport_ref(&sport, "ncaa", &[]).unwrap(), None);
     let x = (100.4, 80.6);
@@ -1639,6 +1642,7 @@ fn which_round_trips_and_is_checked() {
         rate_num: 60000,
         rate_den: 1001,
         sha256: "0".repeat(64),
+        notes: Vec::new(),
     };
     let mut a = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
     let spot = |a: &str, b: &str, which: Option<u32>, u: f64| Spot {
@@ -2124,6 +2128,7 @@ fn court_clip_source(dir: &std::path::Path, sha: &str) -> ClipSource {
         rate_num: 60000,
         rate_den: 1001,
         sha256: sha.to_owned(),
+        notes: Vec::new(),
     }
 }
 
@@ -2515,6 +2520,7 @@ fn a2_a_sample_at_a_tangent_junction_is_not_misplaced() {
         rate_num: 60000,
         rate_den: 1001,
         sha256: "0".repeat(64),
+        notes: Vec::new(),
     };
     let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
     let (a, counts) = simulate::simulate(&c, &t, &idx, base, &frames, &lumas, 3.0, 1);
@@ -2602,4 +2608,236 @@ fn snap_crossing_refuses_shallow_stepped_or_mixed_crossings() {
             (r, _) => panic!("{deg} deg mixed: {r:?}"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Audit A8 (annotation side, card M2-13a round 2): a video file is judged
+// by the camera-file classifier before it opens
+// ---------------------------------------------------------------------------
+
+/// A few frames of `testsrc2` at 1920x1080 encoded with `codec_args` (as
+/// the ingest tests build their fixtures).
+fn a8_lavfi(out: &std::path::Path, size_rate: &str, codec_args: &[&str]) {
+    let st = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2={size_rate}"))
+        .args(["-frames:v", "4"])
+        .args(codec_args)
+        .arg(out)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "ffmpeg could not write {}", out.display());
+}
+
+const A8_HD5994: &str = "size=1920x1080:rate=60000/1001";
+const A8_BT709: [&str; 8] = [
+    "-color_range",
+    "tv",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-colorspace",
+    "bt709",
+];
+
+/// NOT RUN without the FFmpeg tools, unless CI requires them.
+fn a8_tools_or_not_run() -> bool {
+    if crate::synth::fileio::tools_present() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("NOTELE_REQUIRE_FFMPEG").is_none(),
+        "{}",
+        crate::synth::fileio::NOT_RUN_REASON
+    );
+    println!("NOT RUN: {}", crate::synth::fileio::NOT_RUN_REASON);
+    false
+}
+
+/// Fixtures built with ffmpeg (judged by what ffprobe reports of them, as
+/// the audit did): interlaced, 29.97 progressive, full-range v210,
+/// PQ-tagged v210 and high-bitrate H.264 are refused by `clip::open`;
+/// tagged ProRes 422 HQ and untagged v210 open, the untagged one with the
+/// classifier's assumption note. On main every one of them opened a
+/// session.
+#[test]
+fn a8_a_video_file_is_judged_before_it_opens() {
+    if !a8_tools_or_not_run() {
+        return;
+    }
+    let d = temp_dir("a8");
+    fn prores(extra: &[&'static str]) -> Vec<&'static str> {
+        let mut v = vec![
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+        ];
+        v.extend_from_slice(&A8_BT709);
+        v.extend_from_slice(extra);
+        v
+    }
+    // Opens: ProRes 422 HQ tagged BT.709 limited.
+    let good = d.join("prores-hq.mov");
+    a8_lavfi(&good, A8_HD5994, &prores(&[]));
+    let c = clip::open(&good).unwrap_or_else(|e| panic!("ProRes HQ refused: {e}"));
+    assert_eq!((c.width, c.height, c.frames), (1920, 1080, 4));
+    // ProRes keeps only the tags its encoder writes: the note is there
+    // exactly when ffprobe reports something untagged.
+    let pv = crate::ingest::probe::probe(&good).unwrap().video.unwrap();
+    let tagged = !pv.color_range.is_empty()
+        && !pv.color_primaries.is_empty()
+        && !pv.color_transfer.is_empty()
+        && !pv.color_space.is_empty();
+    let noted = c
+        .notes
+        .iter()
+        .any(|n| n.starts_with(crate::ingest::classify::UNTAGGED_NOTE));
+    assert_eq!(noted, !tagged, "tags {pv:?}, notes {:?}", c.notes);
+    println!(
+        "ProRes HQ opened; ffprobe tags complete: {tagged}; notes {:?}",
+        c.notes
+    );
+    // Opens with the assumption note: v210 with no colour tags (judged by
+    // what ffprobe reports: this ffmpeg may tag it anyway).
+    let untagged = d.join("untagged-v210.mov");
+    a8_lavfi(
+        &untagged,
+        A8_HD5994,
+        &["-pix_fmt", "yuv422p10le", "-c:v", "v210"],
+    );
+    let p = crate::ingest::probe::probe(&untagged).unwrap();
+    let v = p.video.clone().unwrap();
+    let c = clip::open(&untagged).unwrap_or_else(|e| panic!("untagged v210 refused: {e}"));
+    if v.color_range.is_empty() || v.color_primaries.is_empty() {
+        assert!(
+            c.notes
+                .iter()
+                .any(|n| n.starts_with(crate::ingest::classify::UNTAGGED_NOTE)),
+            "{:?}",
+            c.notes
+        );
+        println!("untagged v210 opened with: {:?}", c.notes);
+    } else {
+        println!(
+            "note: this ffmpeg tagged the v210 file ({}, {}); the assumption line was not exercised",
+            v.color_range, v.color_primaries
+        );
+    }
+    // Refused, with the classifier's reasons.
+    let refuse = |name: &str, args: &[&str], want: &str, judged: Option<(&str, &str)>| {
+        let f = d.join(name);
+        a8_lavfi(&f, A8_HD5994, args);
+        if let Some((field, value)) = judged {
+            let p = crate::ingest::probe::probe(&f).unwrap();
+            let v = p.video.clone().unwrap();
+            let got = match field {
+                "color_range" => v.color_range.clone(),
+                "color_transfer" => v.color_transfer.clone(),
+                "color_space" => v.color_space.clone(),
+                "field_order" => v.field_order.clone(),
+                _ => String::new(),
+            };
+            let ok = if field == "field_order" {
+                matches!(got.as_str(), "tt" | "bb" | "tb" | "bt")
+            } else {
+                got == value
+            };
+            if !ok {
+                println!(
+                    "note: ffprobe reports {field} {got:?} for {name}, not {value:?}: not exercised"
+                );
+                return;
+            }
+        }
+        match clip::open(&f) {
+            Err(e) => assert!(e.contains(want), "{name}: {e}"),
+            Ok(_) => panic!("{name} opened"),
+        }
+    };
+    refuse(
+        "interlaced.mov",
+        &prores(&[
+            "-vf",
+            "tinterlace=interleave_top,setfield=tff",
+            "-flags",
+            "+ildct+ilme",
+        ]),
+        "interlaced",
+        Some(("field_order", "tt")),
+    );
+    let mut p2997 = prores(&[]);
+    p2997.splice(0..0, ["-r", "30000/1001"]);
+    refuse("p2997.mov", &p2997, "set the camera to 59.94 fps", None);
+    // A camera format the ingest accepts: refused until ingested; and the
+    // full-range case (this FFmpeg writes no range tag for v210 or ProRes
+    // in QuickTime, so the file ffprobe reports as `pc` is an H.264 one;
+    // the classifier's range rule runs before the format rule).
+    let x264 = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(" libx264 "))
+        .unwrap_or(false);
+    if x264 {
+        refuse(
+            "camera.mp4",
+            &["-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "1"],
+            clip::INGEST_FIRST,
+            None,
+        );
+        refuse(
+            "fullrange.mp4",
+            &[
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-qp",
+                "1",
+                "-color_range",
+                "pc",
+            ],
+            "full range",
+            Some(("color_range", "pc")),
+        );
+    } else {
+        println!(
+            "note: ffmpeg has no libx264 encoder; the ingest-first and full-range cases were not exercised"
+        );
+    }
+    // HDR tags: ProRes keeps the matrix tag; the transfer tag given to
+    // ffmpeg does not survive encoding here, so the refusal is judged on
+    // what ffprobe reports (the BT.2020 matrix).
+    refuse(
+        "pq.mov",
+        &prores(&[
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+        ]),
+        "BT.2020",
+        Some(("color_space", "bt2020nc")),
+    );
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A video file needs `--sport`: no football default (audit A8). A synth
+/// clip still defaults to its own preset.
+#[test]
+fn a8_a_video_file_needs_a_sport() {
+    let e = super::sport_for(None, &[], None).unwrap_err();
+    assert!(
+        e.contains("choose the court preset") && e.contains("bb-ncaa"),
+        "{e}"
+    );
+    let (sport, r) = super::sport_for(Some("bb-nfhs"), &[], None).unwrap();
+    assert_eq!((sport.id(), r.preset.as_str()), ("basketball", "bb-nfhs"));
 }

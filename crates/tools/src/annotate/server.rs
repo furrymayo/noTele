@@ -157,6 +157,7 @@ impl Session {
                 "frames": self.clip.frames,
                 "width": self.clip.width,
                 "height": self.clip.height,
+                "notes": self.clip.notes,
             },
             "out": self.out.display().to_string(),
             "frames": self.frames,
