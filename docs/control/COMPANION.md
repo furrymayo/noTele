@@ -13,7 +13,8 @@ process (OpenAPI 3.1, the authoritative list).
 
 Status: **the Companion/Stream Deck test is pending Caleb** (the card hands him
 the steps; the scripted equivalent, `scripts/api-smoke.sh --subset first-use`,
-drives the same five requests against the real video core and passes).
+drives the same five requests against the real video core, on its sim input
+and on a recorded clip, and passes).
 
 ## 1. Run `notele-control`
 
@@ -123,13 +124,19 @@ On the machine with the repo built (`cargo build -p notele-api -p notele-tools
 bash scripts/api-smoke.sh --subset first-use --keep
 ```
 
-`--keep` leaves the work directory (token file, show, logs) in place and prints
-its path; the video core and `notele-control` are stopped at the end of the
-script, so for a hands-on session start them yourself with the config files
-in that directory (`notele-video --config <work>/video.toml`, then
-`notele-control --config <work>/control.toml`) and point Companion at
+`--keep` leaves the work directory (token file, show, logs; the recorded clip
+is always deleted) in place and prints its path; the video core and
+`notele-control` are stopped at the end of the script, so for a hands-on
+session start them yourself with the sim leg's config files
+(`notele-video --config <work>/sim/video.toml`, then
+`notele-control --config <work>/sim/control.toml`) and point Companion at
 `127.0.0.1:8750` with the token from `<work>/token`. `GET /api/v1/graphics`
 shows `taken` flipping, `GET /api/v1/output` shows `clean`/`normal`.
+
+The script runs the button set twice: against the core's sim input, then
+against a ProRes HQ clip the release core records into the work directory and
+plays back (needs GStreamer; without it that leg prints `NOT RUN` and the
+script exits 3).
 
 Watch the state change live:
 
