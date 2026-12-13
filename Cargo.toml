@@ -68,3 +68,14 @@ dbg_macro = "deny"
 
 [profile.release]
 debug = "line-tables-only"
+
+# The NDI backend converts one 1080p frame per host tick (UYVY widened to
+# Planar16 on capture, narrowed back on output, crates/io/src/ndi). Measured
+# on the Mac worker host: 77 ms per capture and 18.7 ms per narrowing
+# unoptimised, 3.2 ms and 0.43 ms optimised. The debug test runs of the video
+# core on that input (ci-local, CI: crates/engine/tests/video_ndi.rs) need the
+# optimised crate to keep real time; debug assertions and overflow checks stay
+# on (they are not tied to opt-level). Nothing else about the dev profile
+# changes (card M4-07).
+[profile.dev.package.notele-io]
+opt-level = 2
