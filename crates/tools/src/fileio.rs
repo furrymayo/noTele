@@ -31,6 +31,58 @@ pub(crate) mod imp;
 #[cfg(feature = "fileio")]
 pub use imp::main;
 
+/// `sha256sum`, else `shasum -a 256` (macOS); the hex digest. Shared by
+/// `record-ndi` and `ingest`, which print the `SHA256SUMS` line of a clip.
+pub(crate) fn sha256(path: &std::path::Path) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let tries: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
+    for (tool, args) in tries {
+        let Ok(o) = Command::new(tool)
+            .args(args)
+            .arg(path)
+            .stdin(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if o.status.success()
+            && let Some(h) = String::from_utf8_lossy(&o.stdout).split_whitespace().next()
+            && h.len() == 64
+            && h.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Ok(h.to_ascii_lowercase());
+        }
+    }
+    Err("neither sha256sum nor shasum could hash the clip".into())
+}
+
+/// The ProRes profile ffprobe reads (`HQ` for 422 HQ).
+pub(crate) fn prores_profile(path: &std::path::Path) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let o = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=profile",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("ffprobe: {e}"))?;
+    // The first line only: ffprobe 9 repeats a stream under stream_groups.
+    Ok(String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned())
+}
+
 #[cfg(not(feature = "fileio"))]
 pub fn main(_args: &[String]) -> Result<bool, String> {
     Err("eval fileio needs the GStreamer file backend: cargo run -p notele-tools --features fileio -- eval fileio (scripts/bootstrap.sh tier 2)".into())
