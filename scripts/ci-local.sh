@@ -281,7 +281,7 @@ else
 fi
 echo "SYN-P1 reduced set + T-SYNLINE + T-MATTE + T-PASS: $(( $(date +%s) - syn_t0 )) s"
 rm -rf "$syn_dir"
-# SYN-BB (card M2-14, D-039): the reduced court set, generated fresh on this
+# SYN-BB (card M2-14, D-040): the reduced court set, generated fresh on this
 # host, verified against its own manifest (checksums and every clip's
 # preset.params), one clip re-rendered byte for byte; then T-SYNLINE on the
 # court lines and arcs (ACCEPTANCE SYN-BB <= 0.1 px) and T-LOGO on the
