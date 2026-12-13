@@ -1068,3 +1068,56 @@ Review minor notes: m1 (short output audio) is fixed with F5 (padded to the cade
 |---|---|---|---|---|
 | F7 the F5 guard ran in no gate | `cargo test -p notele-engine --features ndi --locked --test video_rt_alloc -- --test-threads=1 --nocapture` in ci-local.sh and the ci.yml "Video core on NDI" step; the 0/0 allocation asserts unchanged | the CI log names `ndi_input_and_output_rt_threads_do_not_allocate` | 0 lines in the CI log | passes on the Mac (3/3, 280 of 300 frames 8-bit, host load 36) and in CI |
 | F8 "same pid and run" PASS with no run id | an empty run id before or after the switch fails the row with "status unreachable"; `field` returns empty instead of failing, so an unreachable status no longer ends `ndi-loop.sh` under `set -e` before its verdict | `scripts/hil/ndi-loop-selftest.sh` (reselect_to read from the script, fake control client: ok, no signal, restarted, refused, down, down after, down before), in ci-local and CI | "down" row PASS, FAILED | 7/7 cases |
+
+## Court intake and annotation tooling (card M2-13a; D-042, D-043, D-044, D-045)
+
+Footage-free half of M2-13 (D-042): everything Caleb's court clips need except the clips. Real-footage items stay required and pending (M2-13b). Developer evidence, Mac worker host (FFmpeg 9.0.2 as a child process, GStreamer 1.28.8), 2026-12-13; generated media under `$NOTELE_DATA/m2-13a/`, outside git.
+
+### Readiness-audit findings closed here (audit of `main` at aeaaa2b)
+
+| Finding | Commit | Test that fails on `main` |
+|---|---|---|
+| A2 court wrong point (bb-ncaa seed 1, frame 90, 0.721 px) | 201cf79, 93cdcaf, 85b145e | `annotate::tests::a2_a_sample_at_a_tangent_junction_is_not_misplaced`, `snap_crossing_refuses_shallow_stepped_or_mixed_crossings` |
+| A3 lighting `indoor` refused | 3ce0ed5 | `check-testdata.sh --self-test` case `indoor` |
+| A7 intake passes files FileInput refuses | 3ce0ed5, 9ec8983 | `ingest::tests::the_footage_directory_takes_only_the_internal_format`, `an_8_bit_420_source_stays_described_as_such_in_the_manifest_row`; self-test `probe-raw-camera` |
+| A8 annotation and intake open what the engine refuses | 9ec8983, 1645f1e | `ingest::tests::the_audit_matrix_on_canned_probes`, `patched_v210_fixtures_are_judged_as_the_audit_matrix_says`, `rotated_anamorphic_and_variable_rate_files_are_refused_end_to_end`; `annotate::tests::a8_a_video_file_is_judged_before_it_opens`, `a8_a_video_file_needs_a_sport` |
+| A9 empty manifest, ffprobe absence, subfolders, names | 9ec8983 | self-test `empty-req`, `subfolder`, `upper-ext`, `spaces`, `probe-tools-noffprobe`, `probe-tools-noclassifier` |
+| A10 annotation not bound to preset or content | e4c9dca; `check --clip` on a video file in this PR | `annotate::tests::reopening_refuses_another_preset_clip_params_or_geometry`, `a_version_one_file_is_checked_but_not_continued`, `split_is_fixed_and_required_on_demand`, `check_against_a_clip_refuses_another_identity`, `check_against_a_video_file_binds_its_identity` |
+| A14 timecode not carried | 9ec8983 | `ingest::tests::ingest_records_the_source_timecode_and_frame_maps_a_timecode_to_a_clip_frame`, `drop_frame_timecodes_agree_with_ffmpegs_over_a_drop_and_a_non_drop_minute` |
+
+### Court annotation sweep (D-044)
+
+Ten `synth --preset bb-ncaa|bb-nfhs` clips (60 frames, the audit clip 120; static, pan and mixed motion; 0 to 8 occluders; gloss 0 or 0.3; light and dark boundary and arc paint), `annotate simulate` on **every frame** through `clip.mov` and FFmpeg, seeds 1, 2, 3, click error 3 px and 5 px (60 runs, annotate code at 85b145e; the placement code is unchanged since).
+
+| Click error | Placed positions over 0.5 px | Stripe crossings (max px) | Arc crossings (max px) | Line samples (max px) | Arc samples (max px) |
+|---|---|---|---|---|---|
+| 3 px | **0** | 361 (0.327) | 1275 (0.394) | 20 163 (0.353) | 3340 (0.298) |
+| 5 px | **0** | 311 (0.342) | 1065 (0.378) | 17 866 (0.353) | 2919 (0.301) |
+
+- The audit clip (bb-ncaa seed 1, mixed motion, 6 occluders, gloss 0.3, all 120 frames): at 5 px, 1369 / 1395 / 1364 placed, max 0.253 / 0.260 / 0.238 px.
+- Refused 29 % to 79 % of clicks per clip (static light court lowest, dark-paint pans highest). `bb-nfhs-pan-dark-s12` (a tight pan on the centre circle, focal 4241 px) places nothing (100 % refused: no stripe found, smeared edges) and `simulate` reports FAIL for too few positions, as `SYN-MOTION/nfl-pan-flat-s205` does on SYN-P1: coverage, not accuracy.
+- SYN-P1 regression (20 clips, every frame, seeds 1 to 3, 3 px): max 0.472 px (the M2-02 figure), refused 43.0 %; counts and maxima identical to the M2-02 table for 19 of 20 clips (`ncaa-mount-shift-crown-s404` places 10 or 11 fewer: shallow stepped crossings now refused, maxima unchanged).
+- Debug keep-lone run (5 px, seed 1): ten lone first samples over the limit (0.63 to 0.80 px arc first samples, 5.7 to 6.0 px hintless first clicks), all dropped in normal operation by the two-samples rule and absent from the runs above.
+
+### Camera-file intake (D-045)
+
+Two synthetic court clips (bb-ncaa seeds 7 and 11, 120 frames, v210) encoded by FFmpeg into each camera format, then `ingest check` and `ingest` (release, `--features fileio`):
+
+| Camera format | Verdict | Ingest | Frames | vs original v210, max Y / mean Y (10-bit codes) |
+|---|---|---|---|---|
+| ProRes 422 HQ, tagged or untagged | ACCEPT (untagged: BT.709 assumption noted) | remux, decode bit-identical to the camera file | 120 = 120 | 55 / 1.38 (the camera encode's own loss) |
+| H.264 High 4:2:0 8-bit, 76 to 78 Mb/s | ACCEPT | transcode | 120 = 120 | 155 / 2.90 |
+| H.264 High 4:2:2 10-bit, 70 Mb/s | ACCEPT | transcode | 120 = 120 | 125 / 2.70 |
+| HEVC Main 4:2:0 8-bit, 100 Mb/s | ACCEPT | transcode | 120 = 120 | 62 / 2.59 |
+| HEVC Rext 4:2:2 10-bit, 99 Mb/s | ACCEPT | transcode | 120 = 120 | 60 / 2.31 |
+| 1080i (ProRes, H.264), 1080p50, 1080p60.00, 720p59.94, H.264 at 14 Mb/s, ProRes LT, ProRes 4444, full-range H.264, BT.2020 | REFUSE, each naming the camera setting | nothing written | - | - |
+
+A one-pixel shift of the same file measures 744 to 755, so no geometric change is hidden in the differences above. T-FILEIO on every ingested file: 120/120 frames, FFmpeg and GStreamer decodes agree, profile HQ. The ingested clips annotate as their v210 originals do (`annotate simulate`, five frames each: max 0.19 to 0.25 px on every format). Unit tests: `ingest::tests`; `check-testdata.sh --self-test` runs the classifier on ffmpeg-written fixtures.
+
+### Not proven (M2-13a)
+
+- Any real camera file or real court picture (M2-13b): the snap thresholds, the dark-paint rule and the 50 Mb/s bar on real paint and real encoders.
+- HQX end to end: FFmpeg has no HQX encoder, so only canned probe data and the 16-to-10-bit mapping are measured.
+- Real-camera container quirks (edit lists, `tmcd` tracks with a non-zero start, vendor atoms) beyond what ffprobe reports for FFmpeg-written files.
+- A click just past a tangent junction is not refused by the snap; `simulate` avoids it and the RUNBOOK tells the annotator.
+- Measured on this Mac only: the Linux CI run is the gate of record.

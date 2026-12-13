@@ -24,14 +24,16 @@ Written by M5-04 (M2-03 tools until then). Field preset, surface and crown, came
 Ground truth for real clips (`REAL-ANN`, `REAL-GATEOFF`). No config file needed.
 
 ```sh
-cargo run -p notele-tools --release -- annotate testdata/real/<clip>.mov
+cargo run -p notele-tools --release -- annotate testdata/real/<clip>.mov --sport bb-ncaa
 ```
 
 - The page opens in the browser (`--no-browser` prints the address instead; `--port` picks the port). It listens on the loopback interface only.
-- Defaults: sport `ncaa` (`--sport nfl|nfhs|<file.toml>`), eight evenly spaced frames (`--frames 0,120,240`), file `testdata/real/ann/<clip>.json` (outside git; `--out` to change). Opening the same clip again resumes the file.
-- Tools (keys 1–4): **Crossing** (pick marking A and B, click where their centre lines cross), **Mark centre** (pick a hash or tick, click it), **Line** (pick a line, click several points along it), **Occluder** (click the outline, Enter closes it). Snap (key S) moves each click onto the paint; the status bar says how far. If it refuses, zoom in (wheel), click on the paint itself or away from other paint, or turn snap off and place by hand. Annotate sharp frames: snapping assumes the paint is not motion-blurred.
+- `--sport` is required for a video file (a court preset `bb-ncaa`, `bb-nfhs`, `bb-nba`; the football presets `ncaa`, `nfl`, `nfhs`; or a `.toml`); a `synth` clip directory defaults to its own preset. `--param <name>=<value>` overrides a preset value as `synth --param` does. Default frames: eight evenly spaced ones (`--frames 0,120,240-300:30`, zero-based decoded frames of the file, not timecode). Default file: `ann/<clip>.json` beside the clip (outside git; `--out` to change). `--split tuning|held-out` sets the file's half of the footage once (ACCEPTANCE §10.1).
+- Opening the same clip again resumes the file only if the clip's bytes (SHA-256), the preset, the parameters and the field geometry all match what the file recorded (D-043); otherwise it says what differs and stops. A video file the engine would refuse (interlaced, not 59.94, full range, HDR, a camera file not yet ingested) is refused here with the same reasons; an untagged clip opens with the BT.709 assumption printed and shown on the page.
+- Tools (keys 1–5): **Crossing** (pick marking A and B, click where their centre lines cross; where an arc meets a line or another arc twice, pick which crossing on the field map first), **Mark centre** (pick a hash or tick, click it; not on arcs), **Line** (pick a line or an arc, click several points along it), **Occluder** (click the outline, Enter closes it), **Reflection** (the same, for strong floor reflections; never draw a reflection as an occluder). Per frame, set **Shot** to `locked` or `moving`. Snap (key S) moves each click onto the paint, lighter or darker than the floor; the status bar says how far. If it refuses, zoom in (wheel), click on the paint itself or away from other paint, or turn snap off and place by hand. Annotate sharp frames: snapping assumes the paint is not motion-blurred.
+- Courts: arcs meet their straights tangentially (the three-point and restricted-area straights at their arcs, the free-throw circle at the lane lines). Those junctions are not crossings and are never offered; do not put line points within a few pixels of one, where the paint runs on without a break and a point may land on the other marking.
 - Backspace undoes the last thing on this frame, `[` `]` change frame, F fits the frame, right-drag or space-drag pans, Ctrl+S saves. The note box takes free text (for example why a segment must gate off).
-- Check a file: `notele-tools annotate check testdata/real/ann/<clip>.json`.
+- Check a file: `notele-tools annotate check ann/<clip>.json --clip <clip>.mov --require-split` (the clip's identity, the preset, every point's marking and feature, the split).
 
 ### Recording a clip from an NDI source (M2-01, `notele-tools record-ndi`)
 
@@ -74,7 +76,56 @@ Before rolling:
 - **Empty court first.** Record every locked shot for at least 30 s with the floor empty (lights at game level) before people walk on: those frames make the floor plates and the stillness reference.
 - **Label as you go**, in the manifest row or a note: camera number, lens, extender, zoom position (wide, medium, tight), locked or moving, empty or with players, anything that happened (a bump, a light change). Never the venue's name or the teams'.
 
-After: run `bash scripts/check-testdata.sh` with the clips present (it needs the `indoor` lighting value from M2-13; until then, keep the rows in a local note). Annotation follows in M2-13.
+After: camera files come in through `ingest` and are checked and annotated as in "Footage day" below.
+
+### Bringing camera files in (M2-13a, `notele-tools ingest`)
+
+Camera recordings (a card or SSD from the camera, a recorder, a server export) come into the footage set through `ingest`, so every clip the tools see is in one internal format: 1920x1080p59.94 (exactly 60000/1001), ProRes 422 HQ 10-bit 4:2:2, BT.709 limited range. Clips from `record-ndi` are already in it and skip this section.
+
+```sh
+cargo build --release -p notele-tools --features fileio    # once; fileio adds the GStreamer decode check
+B=target/release/notele-tools
+mkdir -p "$NOTELE_DATA/incoming" "$NOTELE_DATA/real"
+$B ingest check "$NOTELE_DATA/incoming/"*                   # ACCEPT or REFUSE per file, with what to change at the camera
+$B ingest "$NOTELE_DATA/incoming/<camera file>" --out "$NOTELE_DATA/real/cam1-wide-001.mov"
+```
+
+What the camera must record (anything else is refused, and the message names the setting to change):
+
+| Setting | Accepted | Refused (examples) |
+|---|---|---|
+| Raster and rate | 1920x1080, 59.94 progressive (exactly 60000/1001) | 1080i59.94, 1080p50, 1080p60.00, 1080p29.97, 720p, variable frame rate |
+| Codec | ProRes 422 HQ; HQX 4:2:2; H.264 or HEVC at 50 Mb/s or more | other ProRes profiles (422, LT, Proxy, 4444), H.264/HEVC under 50 Mb/s, other codecs |
+| Samples | Y'CbCr 4:2:2 or 4:2:0, 8- or 10-bit (ProRes and HQX 4:2:2) | 4:4:4, RGB, alpha, 12-bit, monochrome |
+| Range | legal/video (64 to 940), or untagged | full/data range |
+| Colour | Rec.709 SDR, or untagged (assumed Rec.709, said so) | BT.2020, HLG, PQ, Rec.601, log curves |
+| Audio | ignored | never a reason to refuse |
+
+- ProRes 422 HQ is remuxed: the pictures are not re-encoded (decoded frames are bit-identical to the original), only the BT.709 tags are set. Everything else is transcoded to ProRes 422 HQ; 8-bit codes become exactly `c10 = c8 * 4` and 4:2:0 chroma lines are doubled.
+- `ingest` writes `<out>.ingesting`, checks it (frame count equal to the original's, T-FILEIO's stream checks, and with `--features fileio` FFmpeg's decode against GStreamer's, frame by frame), and renames it into place only if every check passes. A leftover `*.ingesting` file is an interrupted ingest: delete it and run again.
+- On success it prints the `SHA256SUMS` line and a `MANIFEST.md` row (source `camera recording`, the original's format in the format column) and writes `<out>.ingest.json` beside the clip. Fill in the lighting (`indoor` for a gym), lens and shot columns; describe the shot, never the place.
+- Keep the camera originals yourself, outside `$NOTELE_DATA/real/`: only ingested clips belong in the footage directory, and `check-testdata.sh` fails on any file there that is not in the manifest, on any subfolder, and on any clip not in the internal format (it says to run `ingest` on it).
+- **Names.** Camera files often have uppercase extensions (`.MOV`, `.MXF`, `.MP4`), spaces, or sit in card folders (`PRIVATE/M4ROOT/CLIP/...`, `CONTENTS/CLIPS001/...`). Leave them as they are in `incoming/` (subfolders are fine there: point `ingest` at the file inside its folder); the name that matters is the one you give with `--out`, a generic lowercase `cam<n>-<shot>-<nnn>.mov` with no place names. If you do rename an original, `mv` it: SHA-256 hashes the bytes, not the name, so the source hash that `ingest` records in `<out>.ingest.json` still identifies it. Never "rename" by re-exporting from an editor; that changes the bytes.
+- **Timecode and audio are not carried.** The ingested clip's frames are numbered from 0 by every tool; camera timecode and audio are dropped (SPEC §6.4). `ingest` records the source's start timecode in `<out>.ingest.json`, and `$B ingest frame "$NOTELE_DATA/real/<clip>.mov" 01:02:03;04` turns a camera timecode into the clip frame number (59.94 drop-frame handled).
+
+### Footage day: from files on disk to annotated `REAL-ANN-BB` (M2-13a)
+
+The exact sequence for the day Caleb's court clips arrive (card M2-13b runs it). Every command runs from a checkout of `main` with `CARGO_TARGET_DIR` unset; `$NOTELE_DATA` is the data root outside git.
+
+1. Build once: `cargo build --release -p notele-tools --features fileio`, then `B=target/release/notele-tools`.
+2. Copy the camera files to `$NOTELE_DATA/incoming/` (not to `real/`). Keep the cards until step 6 passes.
+3. Check every file: `$B ingest check "$NOTELE_DATA/incoming/"*`. A refusal names the camera setting to change; such a file cannot be used, so note it and, if it matters, reshoot that item with the setting fixed.
+4. Ingest each accepted file under a generic name: `cam<n>-<shot>-<nnn>.mov`, where the shot is one word from the shot list (docs/STATUS.md, "Court footage"; for example `cam1-empty-wide-001.mov`, `cam1-sweep-ext-003.mov`):
+   `$B ingest "$NOTELE_DATA/incoming/<camera file>" --out "$NOTELE_DATA/real/cam1-empty-wide-001.mov"`
+5. Append each printed line to `testdata/real/SHA256SUMS` and each printed row to the table in `testdata/real/MANIFEST.md`; fill in lens, lighting `indoor`, shot content (shot-list item number, zoom position, locked or moving, empty or with players, extender or not, anything that happened), and leave "Annotated frames" as `-` for now.
+6. `bash scripts/check-testdata.sh --require-footage` must print `check-testdata: PASS` (it fails on an empty manifest, without ffprobe or the classifier, on subfolders and on any clip not ingested). Then `bash scripts/check-hygiene.sh`, and commit only `testdata/real/MANIFEST.md` and `testdata/real/SHA256SUMS` on the M2-13b branch.
+7. Fix the tuning / held-out split **before anything is tuned** (ACCEPTANCE §10.1): add a table to docs/STATUS.md ("Court footage: split"), one row per clip, `tuning` or `held-out`, locked shots of each zoom position in both halves, and commit it in the same commit as step 6. Each annotation file then records its split (`--split` in step 9) and `annotate` refuses to change it later.
+8. Turn Caleb's notes into frame numbers. Notes in camera timecode: `$B ingest frame "$NOTELE_DATA/real/<clip>.mov" <HH:MM:SS;FF>` prints the zero-based clip frame. Notes in elapsed time ("about 2:10 in"): frame ≈ seconds × 59.94; confirm on the page before annotating. Write the frame lists per clip into the STATUS table's notes column.
+9. Annotate each clip (court preset as painted: `bb-ncaa` or `bb-nfhs`; the file goes to `$NOTELE_DATA/real/ann/<clip>.json`):
+   `$B annotate --sport bb-ncaa --split tuning --frames <list> "$NOTELE_DATA/real/cam1-empty-wide-001.mov"`
+   `annotate` refuses a clip the engine would refuse (interlaced, wrong rate, full range, HDR) and prints the BT.709 assumption for an untagged clip; it refuses to continue a saved file made with a different preset, parameters or clip bytes. Frames: locked shots, 4 to 8 spread over the clip, each marked **locked**; zoom sweeps, one sharp frame per hold step; moving shots, sharp frames only (snap refuses motion blur), marked **moving**. Mark crossings (lines and arcs; where an arc crosses a line twice, pick 0 or 1 on the field map), points along lines and arcs, **occluder** outlines for players over painted areas and logo regions, and **reflection** outlines for strong floor reflections (a separate tool; never draw a reflection as an occluder). For `REAL-GATEOFF-BB` segments, a note on the frame saying why it must gate off.
+10. Check every file: `$B annotate check "$NOTELE_DATA/real/ann/<clip>.json" --sport bb-ncaa --clip "$NOTELE_DATA/real/<clip>.mov" --require-split`. Then fill in the "Annotated frames" column of each manifest row and rerun step 6's checks.
+11. Caleb spot-checks a few frames per clip in the page (rerunning step 9's command reopens the file) before M2-03 uses the set.
 
 ## 4. Pre-show checks
 
