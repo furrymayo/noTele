@@ -230,6 +230,12 @@ fi
 step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
 tools() { cargo run -q -p notele-tools --locked -- "$@"; }
+# The court set (M2-14) renders with the release build: a debug build takes
+# about 11 s per court frame on an M4 Max (hardwood, reflections, image
+# logos), release under 1 s, and the CI set must stay under 5 min on
+# ubuntu-latest. Generation and the byte-for-byte regeneration use the same
+# binary.
+tools_release() { cargo run -q -p notele-tools --release --locked -- "$@"; }
 gates_rc=0
 for g in lint-crates lint-types lint-sport lint-licences conv "render-check --arcs"; do
   echo "--- $g"
@@ -286,17 +292,18 @@ rm -rf "$syn_dir"
 # reported (the reflection-as-occluder number, D-038 d) under
 # "$NOTELE_RUN.bb-matte", which no step verifies: the colour keyer has no
 # hardwood preset until M2-15, so its field_holes line fails by design here.
-echo "--- SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite) (synth suite SYN-BB --set ci, synth verify, eval synline, eval logo --suite; sub-run $NOTELE_RUN.bb)"
+echo "--- SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite) (synth suite SYN-BB --set ci, synth verify, eval synline, eval logo --suite; release build; sub-run $NOTELE_RUN.bb)"
 bb_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/synth/SYN-BB-ci-$NOTELE_RUN"
 rm -rf "$bb_dir"
 bb_t0=$(date +%s)
-if tools synth suite SYN-BB --set ci --out "$bb_dir" \
-  && tools synth verify "$bb_dir/MANIFEST.json" \
-  && tools synth verify "$bb_dir/MANIFEST.json" --regenerate --clip SYN-BB-STATIC/bb-ncaa-static-s3101; then
-  NOTELE_RUN="$NOTELE_RUN.bb" tools eval synline "$bb_dir" || gates_rc=1
-  NOTELE_RUN="$NOTELE_RUN.bb" tools eval logo --suite "$bb_dir" || gates_rc=1
+cargo build -q -p notele-tools --release --locked
+if tools_release synth suite SYN-BB --set ci --out "$bb_dir" \
+  && tools_release synth verify "$bb_dir/MANIFEST.json" \
+  && tools_release synth verify "$bb_dir/MANIFEST.json" --regenerate --clip SYN-BB-STATIC/bb-ncaa-static-s3101; then
+  NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval synline "$bb_dir" || gates_rc=1
+  NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval logo --suite "$bb_dir" || gates_rc=1
   echo "--- T-MATTE on SYN-BB (reported under $NOTELE_RUN.bb-matte, not a gate until M2-15)"
-  if NOTELE_RUN="$NOTELE_RUN.bb-matte" tools eval matte "$bb_dir"; then
+  if NOTELE_RUN="$NOTELE_RUN.bb-matte" tools_release eval matte "$bb_dir"; then
     echo "T-MATTE SYN-BB: passed"
   else
     echo "T-MATTE SYN-BB: failed as expected before M2-15 (no hardwood keyer preset); not a gate"
