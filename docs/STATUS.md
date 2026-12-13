@@ -1006,6 +1006,7 @@ Hosts: the Mac worker host (macOS, Apple silicon; GStreamer's NDI plugin install
 | test-source loop through the video core (`test_source_loopback_through_the_core`, 120 frames, null output, control client selecting the source mid-run): frames out / 8-bit frames / repeats / discarded / no-signal | 120 / 120 / 0 / 1 / 0 | 120 / 116 / 4 / 5 / 0 |
 | audio in that run: buffers / underruns / skipped samples | 124 / 0 / 1,773 | 122 / 14 / 5,837 |
 | `narrow_to_uyvy8`, Planar16 1080p to UYVY 8-bit, per frame | 1.06 ms | 0.43 ms |
+| the same two conversions in the **debug** profile before / after `[profile.dev.package.notele-io] opt-level = 2` (ci-local and CI run debug): `capture` median / `narrow` | not run | 77.5 ms / 18.7 ms before; 2.27 ms / 0.12 ms after (the engine loopback went 491 output ticks for 120 captured frames before, 120 / 120 after) |
 | `notele-video --ndi-list` without the runtime | not run | exit 2, `NDI unavailable: the NDI runtime (libndi) could not be loaded: ...` |
 | `bash scripts/hil/ndi-loop.sh --minutes 10` | not run | exit 3 NOT RUN, same text; the live-sender rows are pending the runtime |
 | `videotestsrc is-live=true` inter-arrival at 60000/1001 (nominal 16.68 ms; the `#[ignore]` probe `test_source_arrival_jitter`), p50 / p90 / p99 / max | not run | smpte 6.4 / 46.4 / 68.1 / 72.1 ms, 73 of 300 gaps over 25 ms; black 0.43 / 60.9 / 73.6 / 75.7 ms |
