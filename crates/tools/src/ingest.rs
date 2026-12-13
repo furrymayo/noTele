@@ -25,6 +25,7 @@
 pub mod classify;
 pub mod convert;
 pub mod probe;
+pub mod timecode;
 
 #[cfg(test)]
 mod tests;
@@ -32,20 +33,117 @@ mod tests;
 use crate::fileio::{prores_profile, sha256};
 use crate::report::utc;
 use crate::synth::fileio as ff;
-use classify::{Verdict, classify};
+use classify::{Verdict, classify, classify_footage};
 use convert::{Plan, command_line, ffmpeg_args, run_ffmpeg};
 use probe::{MediaProbe, framemd5, is_tool_missing, probe};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use timecode::SmpteTimecode;
+
+/// The git commit the tools were built from (`build.rs`), for provenance.
+pub const TOOL_COMMIT: &str = env!("NOTELE_GIT_COMMIT");
+
+/// The classifier's answer for one file: the library form of `ingest
+/// check`, for the annotation tool and anything else that opens a camera
+/// file (A8 of the readiness audit: one policy, stated assumptions).
+///
+/// Stable contract: `Accept` means the file may be ingested (or, from
+/// [`classify_footage_path`], opened by the engine's `FileInput` as is);
+/// `format` is the manifest's description of the file; `notes` carry every
+/// assumption made (an untagged file carries a note starting with
+/// [`classify::UNTAGGED_NOTE`], "colour untagged: assumed BT.709 limited
+/// range") and every ignored stream. `Refuse` lists every reason, each
+/// ending in the camera setting that fixes it; `notes` are the same
+/// assumptions and ignored streams. A tool that shows pictures from a file
+/// must refuse to show a `Refuse`d file and must print the `notes` of an
+/// `Accept`ed one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Classification {
+    Accept {
+        format: String,
+        notes: Vec<String>,
+        /// How `ingest` would bring it in.
+        plan: Plan,
+        probe: MediaProbe,
+    },
+    Refuse {
+        reasons: Vec<String>,
+        notes: Vec<String>,
+        format: String,
+        /// `None` when ffprobe could not read the file at all.
+        probe: Option<MediaProbe>,
+    },
+}
+
+impl Classification {
+    pub fn accepted(&self) -> bool {
+        matches!(self, Classification::Accept { .. })
+    }
+
+    pub fn notes(&self) -> &[String] {
+        match self {
+            Classification::Accept { notes, .. } | Classification::Refuse { notes, .. } => notes,
+        }
+    }
+
+    fn from_verdict(p: Option<MediaProbe>, v: Verdict) -> Classification {
+        match (v.accepted(), p) {
+            (true, Some(p)) => {
+                let plan = p.video.as_ref().map_or(Plan::Transcode, |s| {
+                    Plan::for_codec(&s.codec_name, &s.profile)
+                });
+                Classification::Accept {
+                    format: v.format,
+                    notes: v.notes,
+                    plan,
+                    probe: p,
+                }
+            }
+            (_, p) => Classification::Refuse {
+                reasons: v.refusals,
+                notes: v.notes,
+                format: v.format,
+                probe: p,
+            },
+        }
+    }
+}
+
+/// Classifies a camera file for ingest (the rules of [`classify::classify`]).
+/// `Err` only when ffprobe itself is missing or cannot run (a tool error,
+/// exit 2 for a command); a file ffprobe cannot read is a `Refuse`.
+pub fn classify_path(path: &Path) -> Result<Classification, String> {
+    let (p, v) = probe_and_classify(path, classify)?;
+    Ok(Classification::from_verdict(p, v))
+}
+
+/// Classifies a file that sits in the footage directory: it must already be
+/// in the internal format ([`classify::classify_footage`]); a camera file
+/// is refused with "run `notele-tools ingest` on it".
+pub fn classify_footage_path(path: &Path) -> Result<Classification, String> {
+    let (p, v) = probe_and_classify(path, classify_footage)?;
+    Ok(Classification::from_verdict(p, v))
+}
 
 pub const USAGE: &str = "\
-usage: notele-tools ingest check <file>...
+usage: notele-tools ingest check [--footage] <file>...
        notele-tools ingest <in> --out <out.mov> [--overwrite] [--keep-failed]
+       notele-tools ingest frame <ingested.mov> <HH:MM:SS;FF | HH:MM:SS:FF>
 
 ingest check   probe each camera file with ffprobe and print ACCEPT or REFUSE
                with every reason, each phrased as the camera setting to change;
                exit 0 all accepted, 1 any refused, 2 usage or tool error
+  --footage    judge files already in the footage directory instead: they
+               must be in the internal format (ProRes 422 HQ or v210,
+               yuv422p10le, 1080p59.94, tagged BT.709 limited); a camera file
+               that would be accepted for ingest is refused here with
+               'run notele-tools ingest on it' (scripts/check-testdata.sh)
+ingest frame   the zero-based clip frame (what annotation files count) of a
+               camera timecode, from the start timecode recorded in
+               <ingested.mov>.ingest.json; drop-frame rules when the source
+               was drop-frame (';'); refuses a timecode before the start,
+               past the end, malformed, or in the other counting mode
 ingest <in>    bring one accepted camera file to the internal format
                (1920x1080p59.94, ProRes 422 HQ 10-bit 4:2:2, BT.709 limited):
                a ProRes 422 HQ file is remuxed with BT.709 tags, no re-encode;
@@ -86,20 +184,42 @@ struct IngestArgs {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Cmd {
-    Check(Vec<PathBuf>),
+    Check { files: Vec<PathBuf>, footage: bool },
+    Frame { clip: PathBuf, timecode: String },
     Ingest(IngestArgs),
 }
 
 fn parse(args: &[String]) -> Result<Cmd, String> {
     match args.first().map(String::as_str) {
-        None => return Err(format!("ingest: name a file or 'check'\n{USAGE}")),
+        None => return Err(format!("ingest: name a file, 'check' or 'frame'\n{USAGE}")),
         Some("-h" | "--help") => return Err(USAGE.into()),
         Some("check") => {
-            let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
-            if files.is_empty() || files.iter().any(|f| f.to_string_lossy().starts_with('-')) {
+            let mut footage = false;
+            let mut files = Vec::new();
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--footage" => footage = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("ingest check: unknown argument '{other}'\n{USAGE}"));
+                    }
+                    other => files.push(PathBuf::from(other)),
+                }
+            }
+            if files.is_empty() {
                 return Err(format!("ingest check: name the files to check\n{USAGE}"));
             }
-            return Ok(Cmd::Check(files));
+            return Ok(Cmd::Check { files, footage });
+        }
+        Some("frame") => {
+            return match &args[1..] {
+                [clip, tc] => Ok(Cmd::Frame {
+                    clip: PathBuf::from(clip),
+                    timecode: tc.clone(),
+                }),
+                _ => Err(format!(
+                    "ingest frame: name the ingested clip and one timecode\n{USAGE}"
+                )),
+            };
         }
         Some(_) => {}
     }
@@ -142,8 +262,44 @@ fn parse(args: &[String]) -> Result<Cmd, String> {
 
 pub fn main(args: &[String]) -> Result<bool, String> {
     match parse(args)? {
-        Cmd::Check(files) => check(&files),
+        Cmd::Check { files, footage } => check(&files, footage),
+        Cmd::Frame { clip, timecode } => frame(&clip, &timecode),
         Cmd::Ingest(a) => ingest(&a),
+    }
+}
+
+/// `ingest frame`: the clip frame of a camera timecode, from the sidecar.
+fn frame(clip: &Path, tc: &str) -> Result<bool, String> {
+    let side = sidecar_path(clip);
+    let text = std::fs::read_to_string(&side).map_err(|e| {
+        format!(
+            "{}: {e} (ingest frame needs the .ingest.json the ingest wrote beside the clip)",
+            side.display()
+        )
+    })?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", side.display()))?;
+    let frames = v["frames"]
+        .as_u64()
+        .ok_or_else(|| format!("{}: no frame count", side.display()))?;
+    let start = v["source_timecode"]["start"].as_str();
+    let Some(start) = start else {
+        println!(
+            "{}: the source file carried no timecode (source_timecode none); frames count from 0 at the first frame",
+            display_name(clip)
+        );
+        return Ok(false);
+    };
+    let start = SmpteTimecode::parse(start)?;
+    let tc = SmpteTimecode::parse(tc)?;
+    match timecode::frame_of(start, frames, tc) {
+        Ok(n) => {
+            println!("{n}");
+            Ok(true)
+        }
+        Err(e) => {
+            println!("{}: REFUSED: {e}", display_name(clip));
+            Ok(false)
+        }
     }
 }
 
@@ -169,10 +325,36 @@ fn print_verdict(name: &str, v: &Verdict, plan: Option<Plan>) {
     }
 }
 
-fn probe_and_classify(path: &Path) -> Result<(Option<MediaProbe>, Verdict), String> {
+/// The same lines for a [`Classification`]; `with_plan` adds what `ingest`
+/// would do (not for the footage-directory judgement).
+fn print_classification(name: &str, c: &Classification, with_plan: bool) {
+    match c {
+        Classification::Accept { format, plan, .. } => {
+            let how = if with_plan {
+                format!("; ingest: {}", plan.label())
+            } else {
+                String::new()
+            };
+            println!("{name}: ACCEPT: {format}{how}");
+        }
+        Classification::Refuse { reasons, .. } => {
+            for r in reasons {
+                println!("{name}: REFUSE: {r}");
+            }
+        }
+    }
+    for n in c.notes() {
+        println!("{name}: note: {n}");
+    }
+}
+
+fn probe_and_classify(
+    path: &Path,
+    judge: fn(&MediaProbe) -> Verdict,
+) -> Result<(Option<MediaProbe>, Verdict), String> {
     match probe(path) {
         Ok(p) => {
-            let v = classify(&p);
+            let v = judge(&p);
             Ok((Some(p), v))
         }
         Err(e) if is_tool_missing(&e) => Err(e),
@@ -189,25 +371,26 @@ fn probe_and_classify(path: &Path) -> Result<(Option<MediaProbe>, Verdict), Stri
     }
 }
 
-fn check(files: &[PathBuf]) -> Result<bool, String> {
+fn check(files: &[PathBuf], footage: bool) -> Result<bool, String> {
     let mut accepted = 0usize;
     for f in files {
         if !f.is_file() {
             return Err(format!("{}: no such file", f.display()));
         }
         let name = display_name(f);
-        let (p, v) = probe_and_classify(f)?;
-        let plan = p
-            .as_ref()
-            .and_then(|p| p.video.as_ref())
-            .map(|s| Plan::for_codec(&s.codec_name, &s.profile));
-        print_verdict(&name, &v, plan);
-        if v.accepted() {
+        let c = if footage {
+            classify_footage_path(f)?
+        } else {
+            classify_path(f)?
+        };
+        print_classification(&name, &c, !footage);
+        if c.accepted() {
             accepted += 1;
         }
     }
     println!(
-        "ingest check: {accepted} accepted, {} refused of {} file(s)",
+        "ingest check{}: {accepted} accepted, {} refused of {} file(s)",
+        if footage { " --footage" } else { "" },
         files.len() - accepted,
         files.len()
     );
@@ -370,7 +553,7 @@ fn ingest(a: &IngestArgs) -> Result<bool, String> {
     let in_name = display_name(&a.input);
 
     // 1. Classify; a refusal writes nothing.
-    let (p, verdict) = probe_and_classify(&a.input)?;
+    let (p, verdict) = probe_and_classify(&a.input, classify)?;
     let Some(p) = p.filter(|_| verdict.accepted()) else {
         print_verdict(&in_name, &verdict, None);
         println!("{TAG}: REFUSED: {in_name}: nothing written");
@@ -382,8 +565,12 @@ fn ingest(a: &IngestArgs) -> Result<bool, String> {
     let plan = Plan::for_codec(&video.codec_name, &video.profile);
     print_verdict(&in_name, &verdict, Some(plan));
 
-    // 2. The input's decoded frames (count, and for a remux the reference).
+    // 2. The input's identity and decoded frames (count, and for a remux
+    //    the reference).
     let t0 = Instant::now();
+    let source_sha256 = sha256(&a.input)?;
+    let source_tc = p.start_timecode().map(str::to_owned);
+    let source_tc_parsed = source_tc.as_deref().map(SmpteTimecode::parse);
     let in_md5 = framemd5(&a.input)?;
     let frames = in_md5.len() as u64;
     if frames == 0 {
@@ -472,22 +659,48 @@ fn ingest(a: &IngestArgs) -> Result<bool, String> {
     std::fs::rename(&tmp, &a.out)
         .map_err(|e| format!("renaming {} to {}: {e}", tmp.display(), a.out.display()))?;
     let secs = frames as f64 * 1001.0 / 60_000.0;
-    let format_col = match plan {
-        Plan::Remux => format!("{}, ingested (remuxed, BT.709 tagged)", verdict.format),
-        Plan::Transcode => format!("{}, ingested to ProRes 422 HQ", verdict.format),
+    // The manifest's format column: what the file is now, then what it came
+    // from, how, and from which bytes. An 8-bit 4:2:0 source stays described
+    // as such: nothing here claims restored precision.
+    let format_col = format!(
+        "ProRes 422 HQ 10-bit 4:2:2 (from {}, {}; source sha256 {source_sha256}; ingest {TOOL_COMMIT})",
+        verdict.format,
+        match plan {
+            Plan::Remux => "remuxed without re-encoding",
+            Plan::Transcode => "transcoded",
+        }
+    );
+    let tc_note = match (&source_tc, &source_tc_parsed) {
+        (Some(s), Some(Ok(tc))) => format!(
+            "source TC {s} ({}), frames count from 0 at it",
+            if tc.drop_frame {
+                "drop-frame"
+            } else {
+                "non-drop"
+            }
+        ),
+        (Some(s), _) => format!("source TC {s} (not understood as 59.94 timecode)"),
+        (None, _) => "source TC none".into(),
     };
     let sidecar = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "tool": "notele-tools ingest",
+        "tool_commit": TOOL_COMMIT,
         "file": name,
         "sha256": digest,
         "source": "camera recording",
         "input": {
             "name": in_name,
+            "sha256": source_sha256,
             "format": verdict.format,
             "video_bitrate_bps": verdict.bitrate,
             "decoded_frames": frames,
             "probe": p.raw,
+        },
+        "source_timecode": match (&source_tc, &source_tc_parsed) {
+            (Some(s), Some(Ok(tc))) => json!({"start": s, "drop_frame": tc.drop_frame, "rate": "60000/1001"}),
+            (Some(s), _) => json!({"start": s, "drop_frame": Value::Null, "note": "not understood as 59.94 timecode"}),
+            (None, _) => Value::Null,
         },
         "classifier": {
             "accepted": true,
@@ -510,6 +723,7 @@ fn ingest(a: &IngestArgs) -> Result<bool, String> {
         "encode_ms": encode_ms,
         "check_ms": check_ms,
         "manifest_format": format_col,
+        "manifest_shot_note": tc_note,
     });
     let side = sidecar_path(&a.out);
     std::fs::write(
@@ -528,9 +742,10 @@ fn ingest(a: &IngestArgs) -> Result<bool, String> {
     println!(
         "{TAG}: the original ({in_name}) stays with you, outside the footage set; put only {name} in the footage directory"
     );
+    println!("{TAG}: source sha256 {source_sha256}; {tc_note}");
     println!("add to testdata/real/SHA256SUMS:\n{digest}  {name}");
     println!(
-        "add to testdata/real/MANIFEST.md (fill in the <...> fields; describe the shot, never the place):\n| {name} | camera recording | <camera id> | <lens> | {format_col} | {frames} | {secs:.1} s | <day/night/shadow/mixed/indoor> | <shot content> | - | {} |",
+        "add to testdata/real/MANIFEST.md (fill in the <...> fields; describe the shot, never the place):\n| {name} | camera recording | <camera id> | <lens> | {format_col} | {frames} | {secs:.1} s | <day/night/shadow/mixed/indoor> | {tc_note}; <shot content> | - | {} |",
         &utc::rfc3339(started)[..10]
     );
     Ok(true)

@@ -4,9 +4,13 @@
 //! runs on tiny lavfi inputs where the FFmpeg CLI exists; with
 //! `NOTELE_REQUIRE_FFMPEG=1` (CI) a missing tool fails instead of NOT RUN.
 
-use super::classify::{Chroma, MIN_COMPRESSED_BITRATE, classify, pix_info, rational};
+use super::classify::{
+    Chroma, MIN_COMPRESSED_BITRATE, RUN_INGEST, UNTAGGED_NOTE, classify, classify_footage,
+    pix_info, rational,
+};
 use super::convert::{Plan, UPSAMPLE_FILTER, command_line, ffmpeg_args};
 use super::probe::{MediaProbe, parse_probe_json};
+use super::timecode::{SmpteTimecode, day_frames, frame_of};
 use super::*;
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
@@ -111,10 +115,8 @@ fn accepts_prores_422_hq_without_colour_tags_and_says_bt709_is_assumed() {
         );
     }));
     assert!(
-        v.notes
-            .iter()
-            .any(|n| n
-                .contains("colour primaries, transfer, colour matrix not tagged: assumed BT.709")),
+        v.notes.iter().any(|n| n.starts_with(UNTAGGED_NOTE)
+            && n.contains("colour primaries, transfer, colour matrix not tagged")),
         "{:?}",
         v.notes
     );
@@ -133,7 +135,9 @@ fn accepts_prores_422_hq_without_colour_tags_and_says_bt709_is_assumed() {
     assert!(
         v.notes
             .iter()
-            .any(|n| n.contains("range not tagged: assumed legal/video"))
+            .any(|n| n.starts_with(UNTAGGED_NOTE) && n.contains("(range, colour primaries")),
+        "{:?}",
+        v.notes
     );
 }
 
@@ -571,14 +575,7 @@ fn refuses_non_bt709_colour_tags() {
 
 #[test]
 fn refuses_other_codecs_and_missing_video() {
-    for codec in [
-        "dnxhd",
-        "mpeg2video",
-        "mjpeg",
-        "v210",
-        "rawvideo",
-        "prores_raw",
-    ] {
+    for codec in ["dnxhd", "mpeg2video", "mjpeg", "rawvideo", "prores_raw"] {
         refused_with(
             &canned(|st| {
                 set(
@@ -671,7 +668,7 @@ fn remux_copies_video_only_with_prores_metadata_and_container_tags() {
         "-c:v copy",
         "-bsf:v 'prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709'",
         "-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv",
-        "-f mov out.mov.ingesting",
+        "-write_tmcd 0 -f mov out.mov.ingesting",
         "-nostdin",
     ] {
         assert!(line.contains(want), "{want:?} not in {line}");
@@ -709,8 +706,27 @@ fn transcode_uses_prores_ks_hq_passthrough_and_the_upsample_filter() {
 fn parses_the_documented_forms_and_refuses_the_rest() {
     assert_eq!(
         parse(&s(&["check", "a.mov", "b.mp4"])).unwrap(),
-        Cmd::Check(vec![PathBuf::from("a.mov"), PathBuf::from("b.mp4")])
+        Cmd::Check {
+            files: vec![PathBuf::from("a.mov"), PathBuf::from("b.mp4")],
+            footage: false
+        }
     );
+    assert_eq!(
+        parse(&s(&["check", "--footage", "a.mov"])).unwrap(),
+        Cmd::Check {
+            files: vec![PathBuf::from("a.mov")],
+            footage: true
+        }
+    );
+    assert_eq!(
+        parse(&s(&["frame", "a.mov", "01:00:00;00"])).unwrap(),
+        Cmd::Frame {
+            clip: PathBuf::from("a.mov"),
+            timecode: "01:00:00;00".into()
+        }
+    );
+    assert!(parse(&s(&["frame", "a.mov"])).is_err());
+    assert!(parse(&s(&["check", "--footage"])).is_err());
     assert_eq!(
         parse(&s(&[
             "in.mp4",
@@ -968,7 +984,7 @@ fn transcodes_8_bit_h264_to_prores_hq_and_checks_it() {
         side["manifest_format"]
             .as_str()
             .unwrap()
-            .ends_with(", ingested to ProRes 422 HQ")
+            .starts_with("ProRes 422 HQ 10-bit 4:2:2 (from 1920x1080p59.94 H.264 4:2:0 8-bit")
     );
     assert_eq!(side["checks"]["remux_bit_identical"], Value::Null);
 
@@ -1231,5 +1247,977 @@ fn the_upsample_filter_maps_hqx_16_bit_codes_by_fixed_rounding_without_dither() 
     assert_eq!(want(code(2048)), 512);
     assert_eq!(want(code(3760)), 940);
     assert_eq!(want(code(4095)), 1023);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- round 2: the audit's matrix (A8), aspect, rotation, VFR, footage mode --
+
+fn v210(st: &mut serde_json::Map<String, Value>) {
+    set(
+        st,
+        &[
+            ("codec_name", json!("v210")),
+            ("codec_tag_string", json!("v210")),
+            ("profile", Value::Null),
+            ("bit_rate", json!("2654208000")),
+            ("bits_per_raw_sample", json!("10")),
+            ("color_range", Value::Null),
+            ("color_space", Value::Null),
+            ("color_transfer", Value::Null),
+            ("color_primaries", Value::Null),
+        ],
+    );
+}
+
+#[test]
+fn untagged_v210_is_accepted_with_the_explicit_assumption_line() {
+    let v = accepted(&canned(v210));
+    assert_eq!(v.format, "1920x1080p59.94 v210 4:2:2 10-bit");
+    let note = v
+        .notes
+        .iter()
+        .find(|n| n.starts_with(UNTAGGED_NOTE))
+        .expect("the assumption line");
+    assert!(
+        note.starts_with("colour untagged: assumed BT.709 limited range"),
+        "{note}"
+    );
+    assert!(
+        note.contains("range, colour primaries, transfer, colour matrix not tagged"),
+        "{note}"
+    );
+    assert_eq!(Plan::for_codec("v210", ""), Plan::Transcode);
+    // Tagged v210 (the synthetic clips): accepted, no assumption.
+    let v = accepted(&canned(|st| {
+        v210(st);
+        set(
+            st,
+            &[
+                ("color_range", json!("tv")),
+                ("color_space", json!("bt709")),
+                ("color_transfer", json!("bt709")),
+                ("color_primaries", json!("bt709")),
+            ],
+        );
+    }));
+    assert!(
+        v.notes.iter().all(|n| !n.starts_with(UNTAGGED_NOTE)),
+        "{:?}",
+        v.notes
+    );
+}
+
+#[test]
+fn the_audit_matrix_on_canned_probes() {
+    // fullrange-v210.mov: v210, nclx range flag set.
+    refused_with(
+        &canned(|st| {
+            v210(st);
+            set(
+                st,
+                &[
+                    ("color_range", json!("pc")),
+                    ("color_space", json!("bt709")),
+                    ("color_transfer", json!("bt709")),
+                    ("color_primaries", json!("bt709")),
+                ],
+            );
+        }),
+        "full range (pc): set the camera's recording range to legal/video (64 to 940), not full/data",
+    );
+    // hdr-tags.mov: BT.709 primaries and transfer, bt2020nc matrix.
+    let v = classify(&canned(|st| {
+        v210(st);
+        set(
+            st,
+            &[
+                ("color_range", json!("tv")),
+                ("color_space", json!("bt2020nc")),
+                ("color_transfer", json!("bt709")),
+                ("color_primaries", json!("bt709")),
+            ],
+        );
+    }));
+    assert_eq!(
+        v.refusals,
+        vec![
+            "colour matrix bt2020nc (BT.2020): set the camera to Rec.709 SDR, not BT.2020"
+                .to_owned()
+        ]
+    );
+    // pq-v210.mov: bt2020 primaries, smpte2084 transfer, bt2020nc matrix.
+    let v = classify(&canned(|st| {
+        v210(st);
+        set(
+            st,
+            &[
+                ("color_range", json!("tv")),
+                ("color_space", json!("bt2020nc")),
+                ("color_transfer", json!("smpte2084")),
+                ("color_primaries", json!("bt2020")),
+            ],
+        );
+    }));
+    assert_eq!(v.refusals.len(), 3, "{:?}", v.refusals);
+    assert!(v.refusals[0].starts_with("colour primaries bt2020 (BT.2020)"));
+    assert!(v.refusals[1].starts_with("transfer smpte2084 (PQ (HDR10))"));
+    // interlaced.mov: 30000/1001, field order tb (tinterlace=interleave_top).
+    let v = classify(&canned(|st| {
+        set(
+            st,
+            &[
+                ("r_frame_rate", json!("30000/1001")),
+                ("avg_frame_rate", json!("30000/1001")),
+                ("field_order", json!("tb")),
+            ],
+        );
+    }));
+    assert_eq!(v.refusals.len(), 2, "{:?}", v.refusals);
+    assert!(
+        v.refusals.iter().any(|r| r
+            == "interlaced (field order tb): set the camera to 1080p59.94 progressive, not 1080i"),
+        "{:?}",
+        v.refusals
+    );
+    assert!(
+        v.refusals
+            .iter()
+            .any(|r| r.starts_with("29.97 fps (30000/1001): set the camera to 59.94 fps")),
+        "{:?}",
+        v.refusals
+    );
+    assert!(v.format.starts_with("1920x1080i29.97"), "{}", v.format);
+    // p2997.mov: progressive 29.97, never frame-doubled.
+    let v = classify(&canned(|st| {
+        set(
+            st,
+            &[
+                ("r_frame_rate", json!("30000/1001")),
+                ("avg_frame_rate", json!("30000/1001")),
+            ],
+        );
+    }));
+    assert_eq!(v.refusals.len(), 1, "{:?}", v.refusals);
+    assert!(
+        v.refusals[0].contains("set the camera to 59.94 fps"),
+        "{:?}",
+        v.refusals
+    );
+    // prores-hq.mov tagged, h264-420 and hevc-420 at >= 50 Mb/s: accepted for ingest.
+    accepted(&canned(|_| {}));
+    accepted(&canned(|st| h264(st, "yuv420p", "High", 56)));
+    accepted(&canned(|st| {
+        h264(st, "yuv420p", "Main", 51);
+        set(st, &[("codec_name", json!("hevc"))]);
+    }));
+}
+
+#[test]
+fn refuses_non_square_pixels_and_display_rotation() {
+    refused_with(
+        &canned(|st| set(st, &[("sample_aspect_ratio", json!("4:3"))])),
+        "non-square pixels (sample aspect ratio 4:3): set the camera to 1920x1080 with square pixels, not an anamorphic or stretched mode",
+    );
+    for ok in ["1:1", "0:1", "N/A"] {
+        accepted(&canned(|st| set(st, &[("sample_aspect_ratio", json!(ok))])));
+    }
+    // ffprobe's Display Matrix side data.
+    refused_with(
+        &canned(|st| {
+            set(
+                st,
+                &[(
+                    "side_data_list",
+                    json!([{"side_data_type": "Display Matrix", "displaymatrix": "...", "rotation": -90}]),
+                )],
+            );
+        }),
+        "display rotation -90 degrees in the file: mount the camera upright and turn off auto-rotate and image flip",
+    );
+    // An older writer's rotate tag.
+    refused_with(
+        &canned(|st| set(st, &[("tags", json!({"rotate": "180"}))])),
+        "display rotation 180 degrees",
+    );
+    // A matrix with no rotation (identity) is fine.
+    accepted(&canned(|st| {
+        set(
+            st,
+            &[(
+                "side_data_list",
+                json!([{"side_data_type": "Display Matrix", "rotation": 0}]),
+            )],
+        );
+    }));
+}
+
+#[test]
+fn refuses_variable_frame_rate_from_the_packet_timestamps() {
+    // The rates agree but the timestamps do not: a 59.94 and a 29.97
+    // segment concatenated.
+    let mut p = canned(|_| {});
+    p.pts_intervals = Some((1001.0 / 60_000.0, 2002.0 / 60_000.0));
+    refused_with(
+        &p,
+        "variable frame rate (frame intervals from 16.683 ms to 33.367 ms in the file): set the camera to a fixed 59.94 fps recording, not variable frame rate",
+    );
+    // Regular, but not the declared 59.94.
+    p.pts_intervals = Some((2002.0 / 60_000.0, 2002.0 / 60_000.0));
+    refused_with(
+        &p,
+        "frame interval 33.367 ms does not match the declared 59.94 fps (16.683 ms)",
+    );
+    // Regular 59.94 to within a 90 kHz tick: accepted.
+    p.pts_intervals = Some((1501.0 / 90_000.0, 1502.0 / 90_000.0));
+    accepted(&p);
+    // MXF reports no average rate: judged on r_frame_rate and the intervals.
+    let v = accepted(&canned(|st| set(st, &[("avg_frame_rate", json!("0/0"))])));
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.contains("average frame rate not reported by the container")),
+        "{:?}",
+        v.notes
+    );
+    refused_with(
+        &canned(|st| {
+            set(
+                st,
+                &[
+                    ("r_frame_rate", json!("25/1")),
+                    ("avg_frame_rate", json!("0/0")),
+                ],
+            )
+        }),
+        "25 fps (25/1): set the camera to 59.94 fps",
+    );
+}
+
+#[test]
+fn the_footage_directory_takes_only_the_internal_format() {
+    // What ingest and record-ndi write: accepted.
+    let v = classify_footage(&canned(|_| {}));
+    assert!(v.accepted(), "{:?}", v.refusals);
+    // Tagged v210 (the synthetic clips, FileOutput's lossless codec): accepted.
+    let v = classify_footage(&canned(|st| {
+        v210(st);
+        set(
+            st,
+            &[
+                ("color_range", json!("tv")),
+                ("color_space", json!("bt709")),
+                ("color_transfer", json!("bt709")),
+                ("color_primaries", json!("bt709")),
+            ],
+        );
+    }));
+    assert!(v.accepted(), "{:?}", v.refusals);
+    // A camera file that `classify` accepts for ingest is refused here.
+    let v = classify_footage(&canned(|st| h264(st, "yuv420p", "High", 100)));
+    assert!(classify(&canned(|st| h264(st, "yuv420p", "High", 100))).accepted());
+    assert!(
+        v.refusals
+            .iter()
+            .any(|r| r == &format!("codec h264: not the internal format; {RUN_INGEST}")),
+        "{:?}",
+        v.refusals
+    );
+    assert!(
+        v.refusals.iter().any(|r| r.starts_with(
+            "pixel format yuv420p (internal is yuv422p10le): not the internal format"
+        )),
+        "{:?}",
+        v.refusals
+    );
+    assert!(
+        v.refusals
+            .iter()
+            .any(|r| r.contains("run `notele-tools ingest` on it"))
+    );
+    // Untagged v210 and ProRes: refused here (no assumptions in the footage set).
+    let v = classify_footage(&canned(v210));
+    assert_eq!(
+        v.refusals,
+        vec![format!(
+            "colour tags range untagged, primaries untagged, transfer untagged, matrix untagged (internal files are tagged tv, bt709, bt709, bt709): not the internal format; {RUN_INGEST}"
+        )]
+    );
+    assert!(
+        v.notes.iter().all(|n| !n.starts_with(UNTAGGED_NOTE)),
+        "{:?}",
+        v.notes
+    );
+    let v = classify_footage(&canned(|st| {
+        set(
+            st,
+            &[
+                ("color_space", Value::Null),
+                ("color_transfer", Value::Null),
+                ("color_primaries", Value::Null),
+            ],
+        )
+    }));
+    assert_eq!(v.refusals.len(), 1, "{:?}", v.refusals);
+    assert!(
+        v.refusals[0]
+            .starts_with("colour tags primaries untagged, transfer untagged, matrix untagged")
+    );
+    // Wrong tags, other profiles, unrecorded scan.
+    assert!(
+        classify_footage(&canned(|st| set(st, &[("color_range", json!("pc"))])))
+            .refusals
+            .len()
+            >= 2
+    );
+    let v = classify_footage(&canned(|st| set(st, &[("profile", json!("LT"))])));
+    assert!(
+        v.refusals
+            .iter()
+            .any(|r| r.starts_with("ProRes profile \"LT\": not the internal format")),
+        "{:?}",
+        v.refusals
+    );
+    let v = classify_footage(&canned(|st| set(st, &[("field_order", Value::Null)])));
+    assert_eq!(
+        v.refusals,
+        vec![format!(
+            "field order \"\" (internal files record progressive): not the internal format; {RUN_INGEST}"
+        )]
+    );
+    assert!(v.notes.iter().all(|n| !n.contains("assumed progressive")));
+}
+
+// ---- timecode (A14) ----------------------------------------------------------
+
+fn tc(s: &str) -> SmpteTimecode {
+    SmpteTimecode::parse(s).unwrap()
+}
+
+#[test]
+fn drop_frame_arithmetic_at_the_minute_and_ten_minute_boundaries() {
+    // Minute 1: frame numbers 0 to 3 are skipped.
+    assert_eq!(tc("00:00:59;59").plus_frames(1).to_string(), "00:01:00;04");
+    assert_eq!(
+        tc("00:01:00;04").to_frame_count() - tc("00:00:59;59").to_frame_count(),
+        1
+    );
+    // Minute 10: no skip.
+    assert_eq!(tc("00:09:59;59").plus_frames(1).to_string(), "00:10:00;00");
+    // Minute 11: skip again; minute 60 (an hour): no skip.
+    assert_eq!(tc("00:10:59;59").plus_frames(1).to_string(), "00:11:00;04");
+    assert_eq!(tc("00:59:59;59").plus_frames(1).to_string(), "01:00:00;00");
+    // One real minute of 59.94 is 3596.4 frames: 3596 or 3597 frame numbers
+    // between the same positions, 3600 nominal minus the 4 dropped.
+    assert_eq!(tc("00:01:00;04").to_frame_count(), 3600);
+    assert_eq!(tc("00:10:00;00").to_frame_count(), 36_000 - 4 * 9);
+    assert_eq!(tc("01:00:00;00").to_frame_count(), 216_000 - 4 * 54);
+    // Non-drop counts straight through.
+    assert_eq!(tc("00:00:59:59").plus_frames(1).to_string(), "00:01:00:00");
+    assert_eq!(tc("01:00:00:00").to_frame_count(), 216_000);
+    // A day.
+    assert_eq!(day_frames(true), 5_178_816);
+    assert_eq!(day_frames(false), 5_184_000);
+    assert_eq!(tc("23:59:59;59").plus_frames(1).to_string(), "00:00:00;00");
+    // Every frame number of a day round-trips in both modes.
+    for df in [true, false] {
+        let mut prev = None;
+        for n in (0..day_frames(df)).step_by(7) {
+            let t = SmpteTimecode::from_frame_count(n, df);
+            assert_eq!(t.to_frame_count(), n, "{t} (drop {df})");
+            assert!(SmpteTimecode::parse(&t.to_string()).is_ok(), "{t}");
+            if let Some(p) = prev {
+                assert!(t.to_frame_count() > p, "{t} not after frame {p}");
+            }
+            prev = Some(n);
+        }
+    }
+}
+
+#[test]
+fn timecode_parsing_refuses_malformed_and_dropped_numbers() {
+    assert_eq!(
+        tc("01:02:03;04"),
+        SmpteTimecode {
+            hours: 1,
+            minutes: 2,
+            seconds: 3,
+            frames: 4,
+            drop_frame: true
+        }
+    );
+    assert!(!tc("01:02:03:04").drop_frame);
+    assert!(tc("01:02:03,04").drop_frame);
+    assert!(tc("01:02:03.04").drop_frame);
+    for bad in [
+        "1:02:03;04",
+        "01:02:03;60",
+        "24:00:00;00",
+        "01:60:00:00",
+        "01:02:03",
+        "01:02:03;4",
+        "01-02-03-04",
+        "aa:bb:cc;dd",
+        "",
+    ] {
+        assert!(SmpteTimecode::parse(bad).is_err(), "{bad:?}");
+    }
+    // Dropped frame numbers do not exist in drop-frame.
+    let e = SmpteTimecode::parse("00:01:00;02").unwrap_err();
+    assert!(e.contains("drop-frame skips frame numbers 00 to 03"), "{e}");
+    assert!(SmpteTimecode::parse("00:10:00;02").is_ok());
+    assert!(SmpteTimecode::parse("00:01:00:02").is_ok());
+    assert!(SmpteTimecode::parse("00:01:00;04").is_ok());
+}
+
+#[test]
+fn frame_of_a_timecode_refuses_outside_and_other_mode() {
+    let start = tc("00:59:59;50");
+    assert_eq!(frame_of(start, 100, tc("00:59:59;50")).unwrap(), 0);
+    assert_eq!(frame_of(start, 100, tc("01:00:00;00")).unwrap(), 10);
+    assert_eq!(frame_of(start, 100, tc("01:00:01;29")).unwrap(), 99);
+    let e = frame_of(start, 100, tc("01:00:01;30")).unwrap_err();
+    assert!(
+        e.contains("is frame 100 of the clip, which holds 100 frames (00:59:59;50 to 01:00:01;29)"),
+        "{e}"
+    );
+    let e = frame_of(start, 100, tc("00:59:59;49")).unwrap_err();
+    assert!(
+        e.contains("1 frame(s) before the clip's first frame"),
+        "{e}"
+    );
+    let e = frame_of(start, 100, tc("01:00:00:00")).unwrap_err();
+    assert!(
+        e.contains("is non-drop (:) but the clip's timecode is drop-frame (;)")
+            && e.contains("write it as 01:00:00;00"),
+        "{e}"
+    );
+    // Across a drop minute the clip frame counts real frames, not numbers.
+    let start = tc("00:58:59;50");
+    assert_eq!(frame_of(start, 100, tc("00:59:00;04")).unwrap(), 10);
+    assert_eq!(frame_of(start, 100, tc("00:59:00;05")).unwrap(), 11);
+}
+
+/// FFmpeg's own drop-frame counting as the oracle: `mpeg2video -g 1` writes
+/// a GOP header with the timecode of every frame (`av_timecode_*`), and
+/// ffprobe reports each GOP header's timecode as "GOP timecode" side data
+/// on the frame output just before it (the decoder's one-frame delay; the
+/// last frame carries none). So `reported[k - 1]` is frame k's timecode.
+#[test]
+fn drop_frame_timecodes_agree_with_ffmpegs_over_a_drop_and_a_non_drop_minute() {
+    if !tools_or_not_run() {
+        return;
+    }
+    let d = scratch("tc-oracle");
+    let start = "00:09:59;50";
+    let frames = 3620usize; // minute 10 (no drop) at frame 10, minute 11 (drop) at frame 3610
+    let mpg = d.join("oracle.mpg");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=60000/1001",
+        ])
+        .args([
+            "-frames:v",
+            &frames.to_string(),
+            "-c:v",
+            "mpeg2video",
+            "-g",
+            "1",
+            "-timecode",
+            start,
+            "-b:v",
+            "2M",
+        ])
+        .arg(&mpg)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_frames",
+            "-show_entries",
+            "frame=side_data_list",
+            "-of",
+            "json",
+        ])
+        .arg(&mpg)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let reported: Vec<Option<String>> = v["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            f["side_data_list"].as_array().and_then(|l| {
+                l.iter()
+                    .find(|sd| sd["side_data_type"] == "GOP timecode")
+                    .and_then(|sd| sd["timecode"].as_str().map(str::to_owned))
+            })
+        })
+        .collect();
+    assert_eq!(reported.len(), frames);
+    assert!(
+        reported[frames - 1].is_none(),
+        "the last frame has no following GOP header"
+    );
+    let start = tc(start);
+    let mut checked = 0;
+    for k in 1..frames {
+        let want = start.plus_frames(k as u64).to_string();
+        let got = reported[k - 1].as_deref().unwrap_or("none");
+        assert_eq!(got, want, "frame {k}");
+        assert_eq!(frame_of(start, frames as u64, tc(got)).unwrap(), k as u64);
+        checked += 1;
+    }
+    assert_eq!(checked, frames - 1);
+    // The boundaries, spelled out.
+    // Frame 10 is 00:10:00;00 (minute 10: no numbers skipped); minute 10
+    // then holds 3600 frame numbers, so frame 3610 is 00:11:00;04 (numbers
+    // 00 to 03 skipped) and frame 3609 is 00:10:59;59.
+    assert_eq!(reported[9].as_deref(), Some("00:10:00;00"));
+    assert_eq!(reported[3610 - 1].as_deref(), Some("00:11:00;04"));
+    assert_eq!(reported[3609 - 1].as_deref(), Some("00:10:59;59"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ingest_records_the_source_timecode_and_frame_maps_a_timecode_to_a_clip_frame() {
+    if !tools_or_not_run() {
+        return;
+    }
+    let d = scratch("tc-ingest");
+    let input = d.join("camera-tc.mov");
+    lavfi(
+        &input,
+        8,
+        HD5994,
+        &[
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+            "-timecode",
+            "01:00:00;00",
+        ],
+    );
+    let out = d.join("cam1-wide-001.mov");
+    assert!(
+        main(&s(&[
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap()
+        ]))
+        .unwrap()
+    );
+    let side = read_sidecar(&out);
+    assert_eq!(side["source_timecode"]["start"], "01:00:00;00");
+    assert_eq!(side["source_timecode"]["drop_frame"], true);
+    assert_eq!(
+        side["manifest_shot_note"],
+        "source TC 01:00:00;00 (drop-frame), frames count from 0 at it"
+    );
+    // Provenance (A7 b).
+    assert_eq!(
+        side["input"]["sha256"].as_str().unwrap(),
+        sha256(&input).unwrap()
+    );
+    assert_eq!(side["tool_commit"], TOOL_COMMIT);
+    assert!(!TOOL_COMMIT.is_empty());
+    assert_eq!(side["plan"], "remux");
+    let fmt = side["manifest_format"].as_str().unwrap();
+    assert!(fmt.starts_with("ProRes 422 HQ 10-bit 4:2:2 (from 1920x1080p59.94 ProRes 422 HQ 4:2:2 10-bit, remuxed without re-encoding; source sha256 "), "{fmt}");
+    assert!(fmt.contains(&format!("; ingest {TOOL_COMMIT})")), "{fmt}");
+    // frame: inside, past the end, before the start, other mode, malformed.
+    let o = out.to_str().unwrap();
+    assert!(main(&s(&["frame", o, "01:00:00;00"])).unwrap());
+    assert!(main(&s(&["frame", o, "01:00:00;07"])).unwrap());
+    assert!(!main(&s(&["frame", o, "01:00:00;08"])).unwrap());
+    assert!(!main(&s(&["frame", o, "00:59:59;59"])).unwrap());
+    assert!(!main(&s(&["frame", o, "01:00:00:03"])).unwrap());
+    assert!(main(&s(&["frame", o, "01:00:00;3"])).is_err());
+    assert!(
+        main(&s(&[
+            "frame",
+            d.join("nothing.mov").to_str().unwrap(),
+            "01:00:00;00"
+        ]))
+        .is_err()
+    );
+    // A source without timecode: recorded as none; frame says so (exit 1).
+    let plain = d.join("camera-plain.mov");
+    lavfi(
+        &plain,
+        4,
+        HD5994,
+        &[
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+        ],
+    );
+    let out2 = d.join("cam1-wide-002.mov");
+    assert!(
+        main(&s(&[
+            plain.to_str().unwrap(),
+            "--out",
+            out2.to_str().unwrap()
+        ]))
+        .unwrap()
+    );
+    let side = read_sidecar(&out2);
+    assert!(side["source_timecode"].is_null());
+    assert_eq!(side["manifest_shot_note"], "source TC none");
+    assert!(!main(&s(&["frame", out2.to_str().unwrap(), "01:00:00;00"])).unwrap());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_8_bit_420_source_stays_described_as_such_in_the_manifest_row() {
+    if !tools_or_not_run() || !has_encoder("libx264") {
+        return;
+    }
+    let d = scratch("provenance");
+    let input = d.join("camera.mp4");
+    lavfi(
+        &input,
+        4,
+        HD5994,
+        &["-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "1"],
+    );
+    let out = d.join("cam1-wide-001.mov");
+    assert!(
+        main(&s(&[
+            input.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap()
+        ]))
+        .unwrap()
+    );
+    let side = read_sidecar(&out);
+    let fmt = side["manifest_format"].as_str().unwrap();
+    assert!(
+        fmt.starts_with("ProRes 422 HQ 10-bit 4:2:2 (from 1920x1080p59.94 H.264 4:2:0 8-bit "),
+        "{fmt}"
+    );
+    assert!(fmt.contains("Mb/s, transcoded; source sha256 "), "{fmt}");
+    assert!(fmt.contains(&sha256(&input).unwrap()), "{fmt}");
+    assert!(
+        side["input"]["format"]
+            .as_str()
+            .unwrap()
+            .contains("H.264 4:2:0 8-bit")
+    );
+    assert_eq!(side["plan"], "transcode");
+    // The ingested file passes the footage judgement; the source does not.
+    assert!(main(&s(&["check", "--footage", out.to_str().unwrap()])).unwrap());
+    assert!(!main(&s(&["check", "--footage", input.to_str().unwrap()])).unwrap());
+    assert!(main(&s(&["check", input.to_str().unwrap()])).unwrap());
+    let c = classify_footage_path(&input).unwrap();
+    let Classification::Refuse { reasons, .. } = c else {
+        panic!("accepted")
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r
+                .contains("codec h264: not the internal format; run `notele-tools ingest` on it")),
+        "{reasons:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The audit's v210 fixtures rebuilt the same way: a v210 QuickTime with
+/// an `nclx` colour atom (the synthetic generator's writer), then the atom
+/// patched in place: range flag set (fullrange-v210), PQ/BT.2020 values
+/// (pq-v210), a bt2020nc matrix (hdr-tags), or the atom renamed away
+/// (untagged-v210). Judged from what ffprobe reports, through the public
+/// `classify_path` and `classify_footage_path`.
+#[test]
+fn patched_v210_fixtures_are_judged_as_the_audit_matrix_says() {
+    if !tools_or_not_run() {
+        return;
+    }
+    use crate::synth::mov::MovWriter;
+    let d = scratch("v210-matrix");
+    let tagged = d.join("tagged-v210.mov");
+    {
+        let mut w = MovWriter::create(&tagged, 1920, 1080).unwrap();
+        let frame = vec![0u8; 1920 / 6 * 16 * 1080];
+        w.write_frame(&frame).unwrap();
+        w.write_frame(&frame).unwrap();
+        w.finish().unwrap();
+    }
+    let bytes = std::fs::read(&tagged).unwrap();
+    let at = bytes
+        .windows(8)
+        .position(|w| w == b"colrnclx")
+        .expect("the writer's nclx atom");
+    let patched = |name: &str, f: &dyn Fn(&mut Vec<u8>)| -> PathBuf {
+        let mut b = bytes.clone();
+        f(&mut b);
+        let p = d.join(name);
+        std::fs::write(&p, &b).unwrap();
+        p
+    };
+    // colr nclx: primaries(2) transfer(2) matrix(2) full_range_flag(1).
+    let fullrange = patched("fullrange-v210.mov", &|b| b[at + 14] = 0x80);
+    let pq = patched("pq-v210.mov", &|b| {
+        b[at + 8..at + 14].copy_from_slice(&[0, 9, 0, 16, 0, 9])
+    });
+    let hdr = patched("hdr-tags-v210.mov", &|b| {
+        b[at + 8..at + 14].copy_from_slice(&[0, 1, 0, 1, 0, 9])
+    });
+    let untagged = patched("untagged-v210.mov", &|b| {
+        b[at..at + 4].copy_from_slice(b"free")
+    });
+
+    let Classification::Accept {
+        format,
+        notes,
+        plan,
+        probe,
+    } = classify_path(&tagged).unwrap()
+    else {
+        panic!("tagged v210 refused")
+    };
+    assert_eq!(format, "1920x1080p59.94 v210 4:2:2 10-bit");
+    assert!(
+        notes.iter().all(|n| !n.starts_with(UNTAGGED_NOTE)),
+        "{notes:?}"
+    );
+    assert_eq!(plan, Plan::Transcode);
+    assert_eq!(probe.video.as_ref().unwrap().color_range, "tv");
+    assert!(classify_footage_path(&tagged).unwrap().accepted());
+
+    let Classification::Refuse { reasons, .. } = classify_path(&fullrange).unwrap() else {
+        panic!("fullrange accepted")
+    };
+    assert_eq!(reasons, vec!["full range (pc): set the camera's recording range to legal/video (64 to 940), not full/data".to_owned()]);
+    let Classification::Refuse { reasons, .. } = classify_path(&pq).unwrap() else {
+        panic!("pq accepted")
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("colour primaries bt2020 (BT.2020)")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("transfer smpte2084 (PQ (HDR10))")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("colour matrix bt2020nc (BT.2020)")),
+        "{reasons:?}"
+    );
+    let Classification::Refuse { reasons, .. } = classify_path(&hdr).unwrap() else {
+        panic!("hdr-tags accepted")
+    };
+    assert_eq!(
+        reasons,
+        vec![
+            "colour matrix bt2020nc (BT.2020): set the camera to Rec.709 SDR, not BT.2020"
+                .to_owned()
+        ]
+    );
+    let Classification::Accept { notes, .. } = classify_path(&untagged).unwrap() else {
+        panic!("untagged v210 refused")
+    };
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("colour untagged: assumed BT.709 limited range")),
+        "{notes:?}"
+    );
+    // In the footage directory every one of the four is refused; the
+    // untagged one with "run ingest".
+    for (p, needle) in [
+        (&fullrange, "colour tags range pc"),
+        (&pq, "colour primaries bt2020"),
+        (&hdr, "colour matrix bt2020nc"),
+        (
+            &untagged,
+            "colour tags range untagged, primaries untagged, transfer untagged, matrix untagged",
+        ),
+    ] {
+        let Classification::Refuse { reasons, .. } = classify_footage_path(p).unwrap() else {
+            panic!("{} accepted as footage", p.display())
+        };
+        assert!(
+            reasons.iter().any(|r| r.contains(needle)),
+            "{}: {reasons:?}",
+            p.display()
+        );
+    }
+    let Classification::Refuse { reasons, .. } = classify_footage_path(&untagged).unwrap() else {
+        panic!()
+    };
+    assert!(
+        reasons.iter().any(|r| r.ends_with(RUN_INGEST)),
+        "{reasons:?}"
+    );
+    // The untagged v210 ingests to tagged ProRes 422 HQ, which the footage judgement takes.
+    let out = d.join("cam1-wide-001.mov");
+    assert!(
+        main(&s(&[
+            untagged.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap()
+        ]))
+        .unwrap()
+    );
+    assert!(classify_footage_path(&out).unwrap().accepted());
+    let side = read_sidecar(&out);
+    assert_eq!(side["frames"], 2);
+    assert!(side["manifest_format"].as_str().unwrap().starts_with(
+        "ProRes 422 HQ 10-bit 4:2:2 (from 1920x1080p59.94 v210 4:2:2 10-bit, transcoded;"
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rotated_anamorphic_and_variable_rate_files_are_refused_end_to_end() {
+    if !tools_or_not_run() {
+        return;
+    }
+    let d = scratch("more-refusals");
+    let base = d.join("base.mov");
+    lavfi(
+        &base,
+        4,
+        HD5994,
+        &[
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+        ],
+    );
+    // Display rotation: the matrix a camera writes when held sideways.
+    let rot = d.join("rotated.mov");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-display_rotation",
+            "90",
+            "-i",
+        ])
+        .arg(&base)
+        .args(["-map", "0:v:0", "-c", "copy"])
+        .arg(&rot)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let Classification::Refuse { reasons, .. } = classify_path(&rot).unwrap() else {
+        panic!("rotated accepted")
+    };
+    assert_eq!(reasons, vec!["display rotation 90 degrees in the file: mount the camera upright and turn off auto-rotate and image flip".to_owned()]);
+    // Non-square pixels.
+    let sar = d.join("sar.mov");
+    lavfi(
+        &sar,
+        4,
+        HD5994,
+        &[
+            "-vf",
+            "setsar=4/3",
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+        ],
+    );
+    let Classification::Refuse { reasons, .. } = classify_path(&sar).unwrap() else {
+        panic!("sar accepted")
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("non-square pixels (sample aspect ratio 4:3)")),
+        "{reasons:?}"
+    );
+    // Variable frame rate: a 59.94 and a 29.97 segment joined (concat demuxer).
+    let b = d.join("b.mov");
+    lavfi(
+        &b,
+        4,
+        "size=1920x1080:rate=30000/1001",
+        &[
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+        ],
+    );
+    let list = d.join("list.txt");
+    std::fs::write(
+        &list,
+        format!("file '{}'\nfile '{}'\n", base.display(), b.display()),
+    )
+    .unwrap();
+    let vfr = d.join("vfr.mov");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i",
+        ])
+        .arg(&list)
+        .args(["-c", "copy", "-fps_mode", "passthrough"])
+        .arg(&vfr)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let Classification::Refuse { reasons, probe, .. } = classify_path(&vfr).unwrap() else {
+        panic!("vfr accepted")
+    };
+    assert!(
+        reasons.iter().any(|r| r.starts_with("variable frame rate")),
+        "{reasons:?}"
+    );
+    let (lo, hi) = probe.unwrap().pts_intervals.unwrap();
+    assert!(hi - lo > 0.001, "intervals {lo} {hi}");
+    // The 29.97 segment alone: refused on its rate, never frame-doubled.
+    let Classification::Refuse { reasons, .. } = classify_path(&b).unwrap() else {
+        panic!("29.97 accepted")
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.starts_with("29.97 fps (30000/1001): set the camera to 59.94 fps")),
+        "{reasons:?}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

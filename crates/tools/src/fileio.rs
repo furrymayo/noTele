@@ -74,7 +74,13 @@ pub(crate) fn prores_profile(path: &std::path::Path) -> Result<String, String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("ffprobe: {e}"))?;
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    // The first line only: ffprobe 9 repeats a stream under stream_groups.
+    Ok(String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned())
 }
 
 #[cfg(not(feature = "fileio"))]

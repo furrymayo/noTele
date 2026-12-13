@@ -7,14 +7,31 @@
 //! unrecorded field order is accepted with a note); ProRes 422 HQ, HQX
 //! 4:2:2, or H.264/HEVC 8- or 10-bit 4:2:0 or 4:2:2 at 50 Mb/s or more;
 //! legal (`tv`) or untagged range; BT.709 or untagged colour (untagged is
-//! assumed BT.709 and said so). Audio and other streams are reported, never
-//! refused. Everything else is refused with the camera setting that fixes
-//! it.
+//! assumed BT.709 limited range and said so in a note); square pixels; no
+//! display rotation; regular frame intervals (variable frame rate is
+//! refused from the rates and from the packet timestamps). v210 is accepted
+//! too (a lossless capture; it is transcoded like the others, see
+//! `convert`). Audio and other streams are reported, never refused.
+//! Everything else is refused with the camera setting that fixes it.
+//!
+//! [`classify_footage`] is the stricter judgement for a file already in the
+//! footage directory (`$NOTELE_DATA/real/`, D-029 g): it must be in the
+//! internal format the engine's `FileInput` opens (ProRes 422 HQ or v210,
+//! `yuv422p10le`, 1920x1080, 60000/1001, progressive, tagged BT.709 limited
+//! range); anything else says "run `notele-tools ingest` on it".
 
 use super::probe::{MediaProbe, VideoStream};
 
 /// The lowest accepted H.264/HEVC video bit rate, bits per second.
 pub const MIN_COMPRESSED_BITRATE: u64 = 50_000_000;
+/// Frame intervals may differ by this much (one tick of a 90 kHz container
+/// clock is 0.011 ms) before a file is variable frame rate.
+pub const PTS_TOLERANCE_S: f64 = 0.0001;
+/// The note every accepted file with untagged colour or range carries.
+pub const UNTAGGED_NOTE: &str = "colour untagged: assumed BT.709 limited range";
+/// What `classify_footage` says to do with a file that is not internal.
+pub const RUN_INGEST: &str =
+    "run `notele-tools ingest` on it (the original stays outside the footage directory)";
 
 /// What the classifier decided about one file.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -156,6 +173,7 @@ fn codec_label(v: &VideoStream) -> String {
             p => format!("ProRes 422 {p}"),
         },
         "hqx" => "HQX".into(),
+        "v210" => "v210".into(),
         "h264" => "H.264".into(),
         "hevc" => "HEVC".into(),
         "" => "unknown codec".into(),
@@ -245,7 +263,20 @@ pub fn classify(p: &MediaProbe) -> Verdict {
     let r = rational(&v.r_frame_rate);
     let avg = rational(&v.avg_frame_rate);
     let mut rate_text = String::from("?");
+    let avg_unknown = matches!(v.avg_frame_rate.as_str(), "" | "0/0");
     match (r, avg) {
+        (Some((rn, rd)), None) if avg_unknown => {
+            rate_text = rate_name(rn, rd);
+            out.notes.push(
+                "average frame rate not reported by the container (MXF does this): judged on r_frame_rate and the packet intervals"
+                    .into(),
+            );
+            if !is_5994(rn, rd) {
+                out.refusals.push(format!(
+                    "{rate_text} fps ({rn}/{rd}): set the camera to 59.94 fps (1080p59.94, exactly 60000/1001), not {rate_text}"
+                ));
+            }
+        }
         (Some((rn, rd)), Some((an, ad))) => {
             rate_text = rate_name(rn, rd);
             let same = rn.checked_mul(ad) == an.checked_mul(rd);
@@ -277,6 +308,38 @@ pub fn classify(p: &MediaProbe) -> Verdict {
             v.r_frame_rate, v.avg_frame_rate
         )),
     }
+    // The timestamps themselves: a fixed 59.94 recording presents every
+    // frame 1001/60000 s after the one before (to a container tick).
+    if let Some((lo, hi)) = p.pts_intervals {
+        let period = 1001.0 / 60_000.0;
+        if hi - lo > PTS_TOLERANCE_S {
+            out.refusals.push(format!(
+                "variable frame rate (frame intervals from {:.3} ms to {:.3} ms in the file): set the camera to a fixed 59.94 fps recording, not variable frame rate",
+                lo * 1e3,
+                hi * 1e3
+            ));
+        } else if r.is_some_and(|(n, d)| is_5994(n, d)) && (lo - period).abs() > PTS_TOLERANCE_S {
+            out.refusals.push(format!(
+                "frame interval {:.3} ms does not match the declared 59.94 fps (16.683 ms): set the camera to a fixed 59.94 fps recording",
+                lo * 1e3
+            ));
+        }
+    }
+
+    // Pixels: square, upright.
+    match v.sample_aspect_ratio.as_str() {
+        "" | "1:1" | "0:1" | "N/A" => {}
+        sar => out.refusals.push(format!(
+            "non-square pixels (sample aspect ratio {sar}): set the camera to 1920x1080 with square pixels, not an anamorphic or stretched mode"
+        )),
+    }
+    if let Some(rot) = v.rotation
+        && rot.rem_euclid(360.0) != 0.0
+    {
+        out.refusals.push(format!(
+            "display rotation {rot:.0} degrees in the file: mount the camera upright and turn off auto-rotate and image flip"
+        ));
+    }
 
     // Scan.
     let interlaced = matches!(v.field_order.as_str(), "tt" | "bb" | "tb" | "bt");
@@ -304,7 +367,7 @@ pub fn classify(p: &MediaProbe) -> Verdict {
                 ));
             }
         }
-        "hqx" => {}
+        "hqx" | "v210" => {}
         "h264" | "hevc" => match effective_bitrate(p, v) {
             Some((b, computed)) => {
                 out.bitrate = Some(b);
@@ -374,7 +437,7 @@ pub fn classify(p: &MediaProbe) -> Verdict {
             pix.depth, pix.depth
         ));
     }
-    if matches!(v.codec_name.as_str(), "prores" | "hqx") && pix.chroma == Chroma::C420 {
+    if matches!(v.codec_name.as_str(), "prores" | "hqx" | "v210") && pix.chroma == Chroma::C420 {
         out.refusals.push(format!(
             "{codec} with 4:2:0 chroma ({f}): set the camera to 4:2:2"
         ));
@@ -383,15 +446,14 @@ pub fn classify(p: &MediaProbe) -> Verdict {
     // Range. A `yuvj*` pixel format is full range whatever the tag says.
     const FULL_RANGE: &str =
         "set the camera's recording range to legal/video (64 to 940), not full/data";
+    let mut untagged = Vec::new();
     if pix.j_range {
         out.refusals.push(format!("full range ({f}): {FULL_RANGE}"));
     } else {
         match v.color_range.as_str() {
             "tv" => {}
             "pc" => out.refusals.push(format!("full range (pc): {FULL_RANGE}")),
-            "" => out
-                .notes
-                .push("range not tagged: assumed legal/video (tv), tagged so on ingest".into()),
+            "" => untagged.push("range"),
             other => out.refusals.push(format!(
                 "range {other:?} not understood: set the camera's recording range to legal/video (64 to 940)"
             )),
@@ -399,7 +461,6 @@ pub fn classify(p: &MediaProbe) -> Verdict {
     }
 
     // Colour: primaries, transfer, matrix.
-    let mut untagged = Vec::new();
     for (what, tag) in [
         ("colour primaries", &v.color_primaries),
         ("transfer", &v.color_transfer),
@@ -417,7 +478,7 @@ pub fn classify(p: &MediaProbe) -> Verdict {
     }
     if !untagged.is_empty() {
         out.notes.push(format!(
-            "{} not tagged: assumed BT.709, tagged so on ingest",
+            "{UNTAGGED_NOTE} ({} not tagged in the file; the ingest tags them)",
             untagged.join(", ")
         ));
     }
@@ -462,5 +523,72 @@ pub fn classify(p: &MediaProbe) -> Verdict {
         format.push_str(&mbps(b));
     }
     out.format = format;
+    out
+}
+
+/// Judges a file that sits in the footage directory. On top of every
+/// camera rule of [`classify`] it must be in the internal format the
+/// engine's `FileInput` opens without conversion (SPEC §6.1, D-026):
+/// ProRes 422 HQ or v210, `yuv422p10le`, progressive (recorded, not
+/// assumed), tagged `tv` and BT.709 primaries, transfer and matrix. A
+/// camera file that `classify` accepts for ingest is refused here with
+/// "run `notele-tools ingest` on it": only the ingested copy belongs in the
+/// footage set (D-029 g).
+pub fn classify_footage(p: &MediaProbe) -> Verdict {
+    let mut out = classify(p);
+    let Some(v) = &p.video else {
+        return out;
+    };
+    let mut not_internal = |what: String| {
+        out.refusals
+            .push(format!("{what}: not the internal format; {RUN_INGEST}"));
+    };
+    match (v.codec_name.as_str(), v.profile.as_str()) {
+        ("prores", "HQ") | ("v210", _) => {}
+        ("prores", other) => not_internal(format!("ProRes profile {other:?}")),
+        (codec, _) => not_internal(format!(
+            "codec {}",
+            if codec.is_empty() { "unknown" } else { codec }
+        )),
+    }
+    if v.pix_fmt != "yuv422p10le" {
+        not_internal(format!(
+            "pixel format {} (internal is yuv422p10le)",
+            v.pix_fmt
+        ));
+    }
+    if v.field_order != "progressive" {
+        not_internal(format!(
+            "field order {:?} (internal files record progressive)",
+            v.field_order
+        ));
+    }
+    let mut tags = Vec::new();
+    for (what, tag, want) in [
+        ("range", &v.color_range, "tv"),
+        ("primaries", &v.color_primaries, "bt709"),
+        ("transfer", &v.color_transfer, "bt709"),
+        ("matrix", &v.color_space, "bt709"),
+    ] {
+        if tag != want {
+            tags.push(format!(
+                "{what} {}",
+                if tag.is_empty() {
+                    "untagged"
+                } else {
+                    tag.as_str()
+                }
+            ));
+        }
+    }
+    if !tags.is_empty() {
+        not_internal(format!(
+            "colour tags {} (internal files are tagged tv, bt709, bt709, bt709)",
+            tags.join(", ")
+        ));
+    }
+    // The assumption notes do not apply: untagged is refused here.
+    out.notes
+        .retain(|n| !n.starts_with(UNTAGGED_NOTE) && !n.starts_with("field order not recorded"));
     out
 }

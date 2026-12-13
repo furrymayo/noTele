@@ -30,6 +30,13 @@ pub struct VideoStream {
     /// The container's frame count for the stream (not a decode).
     pub nb_frames: Option<u64>,
     pub duration_s: Option<f64>,
+    /// `sample_aspect_ratio` as reported (`1:1`, `4:3`, `0:1` or empty).
+    pub sample_aspect_ratio: String,
+    /// A display rotation in degrees from `side_data_list` (Display Matrix)
+    /// or a `rotate` tag; `None` when the file carries none.
+    pub rotation: Option<f64>,
+    /// The stream's `timecode` tag (QuickTime/MP4 `tmcd`, MXF), if any.
+    pub timecode: Option<String>,
 }
 
 /// An audio stream (reported, never judged).
@@ -56,6 +63,13 @@ pub struct MediaProbe {
     /// Bytes of the first video stream's packets, summed; filled by
     /// [`probe`] only when the stream header carries no bit rate.
     pub video_bytes: Option<u64>,
+    /// The first video stream's presentation intervals (sorted packet
+    /// `pts_time` differences), min and max in seconds; filled by [`probe`]
+    /// from a demux. `None` when fewer than two packets have a pts.
+    pub pts_intervals: Option<(f64, f64)>,
+    /// A `timecode` tag on a timecode data stream or the container, used
+    /// when the video stream has none.
+    pub other_timecode: Option<String>,
     /// The raw `ffprobe` JSON, for the sidecar.
     pub raw: Value,
 }
@@ -83,6 +97,35 @@ fn u64_of(v: &Value, key: &str) -> Option<u64> {
         Value::String(s) => s.parse().ok(),
         _ => None,
     }
+}
+
+/// A `tags.<key>` string, if any.
+fn tag_of(v: &Value, key: &str) -> Option<String> {
+    v.get("tags")
+        .and_then(|t| t.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
+}
+
+/// The display rotation ffprobe reports: `side_data_list[].rotation` for a
+/// Display Matrix, else a numeric `rotate` tag.
+fn rotation_of(v: &Value) -> Option<f64> {
+    if let Some(list) = v.get("side_data_list").and_then(Value::as_array) {
+        for sd in list {
+            if let Some(r) = sd.get("rotation") {
+                let r = match r {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) => s.parse().ok(),
+                    _ => None,
+                };
+                if let Some(r) = r {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    tag_of(v, "rotate").and_then(|s| s.parse().ok())
 }
 
 fn f64_of(v: &Value, key: &str) -> Option<f64> {
@@ -127,6 +170,9 @@ pub fn parse_probe_json(v: &Value) -> Result<MediaProbe, String> {
                     bit_rate: u64_of(s, "bit_rate"),
                     nb_frames: u64_of(s, "nb_frames"),
                     duration_s: f64_of(s, "duration"),
+                    sample_aspect_ratio: str_of(s, "sample_aspect_ratio"),
+                    rotation: rotation_of(s),
+                    timecode: tag_of(s, "timecode"),
                 });
             }
             "audio" => p.audio.push(AudioStream {
@@ -135,6 +181,9 @@ pub fn parse_probe_json(v: &Value) -> Result<MediaProbe, String> {
                 sample_rate: str_of(s, "sample_rate"),
             }),
             other => {
+                if p.other_timecode.is_none() {
+                    p.other_timecode = tag_of(s, "timecode");
+                }
                 let tag = str_of(s, "codec_tag_string");
                 let name = str_of(s, "codec_name");
                 p.other_streams
@@ -151,8 +200,22 @@ pub fn parse_probe_json(v: &Value) -> Result<MediaProbe, String> {
         p.format_bit_rate = u64_of(f, "bit_rate");
         p.format_duration_s = f64_of(f, "duration");
         p.format_size = u64_of(f, "size");
+        if p.other_timecode.is_none() {
+            p.other_timecode = tag_of(f, "timecode");
+        }
     }
     Ok(p)
+}
+
+impl MediaProbe {
+    /// The source's start timecode: the video stream's tag, else a
+    /// timecode track's or the container's.
+    pub fn start_timecode(&self) -> Option<&str> {
+        self.video
+            .as_ref()
+            .and_then(|v| v.timecode.as_deref())
+            .or(self.other_timecode.as_deref())
+    }
 }
 
 fn run_ffprobe(args: &[&str], path: &Path) -> Result<Vec<u8>, String> {
@@ -192,12 +255,47 @@ pub fn probe(path: &Path) -> Result<MediaProbe, String> {
     let out = run_ffprobe(&["-show_streams", "-show_format", "-of", "json"], path)?;
     let v: Value = serde_json::from_slice(&out).map_err(|e| format!("ffprobe output: {e}"))?;
     let mut p = parse_probe_json(&v)?;
-    if let Some(video) = &p.video
-        && video.bit_rate.is_none()
-    {
-        p.video_bytes = Some(video_stream_bytes(path)?);
+    if let Some(video) = &p.video {
+        if video.bit_rate.is_none() {
+            p.video_bytes = Some(video_stream_bytes(path)?);
+        }
+        p.pts_intervals = pts_intervals(path)?;
     }
     Ok(p)
+}
+
+/// Min and max interval between consecutive presentation times of the
+/// first video stream (packets sorted by `pts_time`; a demux, no decode).
+/// `None` with fewer than two timestamps.
+pub fn pts_intervals(path: &Path) -> Result<Option<(f64, f64)>, String> {
+    let out = run_ffprobe(
+        &[
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+        ],
+        path,
+    )?;
+    let text = String::from_utf8_lossy(&out);
+    let mut pts: Vec<f64> = text
+        .lines()
+        .filter_map(|l| l.split(',').next()?.trim().parse::<f64>().ok())
+        .filter(|t| t.is_finite())
+        .collect();
+    if pts.len() < 2 {
+        return Ok(None);
+    }
+    pts.sort_by(f64::total_cmp);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for w in pts.windows(2) {
+        let d = w[1] - w[0];
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    Ok(Some((lo, hi)))
 }
 
 /// Sum of the first video stream's packet sizes, in bytes.

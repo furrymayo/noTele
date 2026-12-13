@@ -113,7 +113,9 @@ pub fn ffmpeg_args(plan: Plan, input: &Path, output: &Path) -> Vec<OsString> {
         ),
     }
     a.extend(COLOUR_TAGS.iter().map(OsString::from));
-    a.extend(["-f", "mov"].iter().map(OsString::from));
+    // Video only: no timecode track either (the mov muxer would add one for
+    // a source `timecode` tag); the source timecode goes in the sidecar.
+    a.extend(["-write_tmcd", "0", "-f", "mov"].iter().map(OsString::from));
     a.push(output.as_os_str().to_owned());
     a
 }
