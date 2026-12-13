@@ -129,9 +129,12 @@ mod e2e {
     }
 
     /// The stand-in video core: records commands, answers status and mix.
+    /// `delay` is added before every mix reply (a slow core, for the order
+    /// test); status is answered at once.
     fn fake_core(
         listener: Listener,
         stop_after: usize,
+        delay: Duration,
     ) -> std::thread::JoinHandle<Vec<(u8, Option<String>)>> {
         std::thread::spawn(move || {
             let mut seen = Vec::new();
@@ -155,10 +158,12 @@ mod e2e {
                         seen.push((req.command, req.arg.clone()));
                         let (res, with_status) = match req.command {
                             command::MIX_ENABLE => {
+                                std::thread::sleep(delay);
                                 mix = true;
                                 (result::OK, true)
                             }
                             command::MIX_DISABLE => {
+                                std::thread::sleep(delay);
                                 mix = false;
                                 (result::OK, true)
                             }
@@ -208,11 +213,27 @@ mod e2e {
             body: Option<&str>,
             token: Option<&str>,
         ) -> (u16, Value, String) {
+            let auth = token.map(|t| format!("Bearer {t}"));
+            let extra: Vec<(&str, &str)> = auth
+                .as_deref()
+                .map(|a| vec![("Authorization", a)])
+                .unwrap_or_default();
+            self.call_with(method, path, body, &extra)
+        }
+
+        /// As `call`, with arbitrary extra headers (an `Origin`, a token).
+        fn call_with(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<&str>,
+            extra: &[(&str, &str)],
+        ) -> (u16, Value, String) {
             let mut s = TcpStream::connect(&self.addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
-            if let Some(t) = token {
-                req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+            for (k, v) in extra {
+                req.push_str(&format!("{k}: {v}\r\n"));
             }
             if let Some(b) = body {
                 req.push_str(&format!(
@@ -366,7 +387,7 @@ mod e2e {
         let fx = Fixture::new("main");
         let vsock = fx.p("sock/video.sock");
         let rsock = fx.p("sock/render.sock");
-        let core = fake_core(Listener::bind(&vsock).unwrap(), 5);
+        let core = fake_core(Listener::bind(&vsock).unwrap(), 5, Duration::ZERO);
         let hub = Hub::new(
             Control::new(0),
             Some(VcoreClient::new(&vsock)),
@@ -377,6 +398,7 @@ mod e2e {
             ServerConfig {
                 bind: "127.0.0.1:0".parse().unwrap(),
                 token: Some(TOKEN.to_owned()),
+                cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
             },
             hub,
@@ -702,6 +724,7 @@ mod e2e {
             ServerConfig {
                 bind: "127.0.0.1:0".parse().unwrap(),
                 token: None,
+                cors_origins: Vec::new(),
                 shm_prefix: None,
             },
             hub,
@@ -733,6 +756,411 @@ mod e2e {
         assert_eq!(
             Path::new(&show.images[0].path).file_name().unwrap(),
             "i.png"
+        );
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Review round 1 F1: on the default token-less loopback bind, a web
+    /// page open in a browser on the control host must not be able to drive
+    /// the API or read the event socket. Browsers send `Origin` on every
+    /// cross-origin request, every POST and every WebSocket upgrade; the
+    /// server refuses any `Origin` not in `cors_origins` and never answers
+    /// `Access-Control-Allow-Origin: *`. Companion and curl send no
+    /// `Origin` and are unaffected.
+    #[test]
+    fn foreign_origins_are_refused_before_anything_else() {
+        let fx = Fixture::new("origin");
+        let hub = Hub::new(Control::new(0), None, None, Some(fx.p("shows")));
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                cors_origins: vec!["http://localhost:8000".to_owned()],
+                shm_prefix: None,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let header = |head: &str, name: &str| -> Option<String> {
+            head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+            })
+        };
+        // Companion-shaped: no Origin, no token needed on loopback; no CORS
+        // header comes back (there is no `*` any more).
+        let (s, v, head) = http.call_with("POST", "/api/v1/shows/test/load", None, &[]);
+        assert_eq!(s, 200, "{v}");
+        assert!(
+            header(&head, "access-control-allow-origin").is_none(),
+            "{head}"
+        );
+        let rev = v["revision"].as_u64().unwrap();
+
+        let evil = [("Origin", "http://evil.example")];
+        // Preflight from a foreign page: refused, no allow headers.
+        let (s, v, head) = http.call_with("OPTIONS", "/api/v1/take", None, &evil);
+        assert_eq!(s, 403, "{head}");
+        assert_eq!(v["error"]["code"], "forbidden_origin");
+        assert!(
+            header(&head, "access-control-allow-origin").is_none(),
+            "{head}"
+        );
+        // The fetch() a page would send (JSON body, so it needs the
+        // preflight anyway): refused, nothing taken.
+        let (s, v, _) = http.call_with("POST", "/api/v1/take", Some("{}"), &evil);
+        assert_eq!(s, 403, "{v}");
+        assert_eq!(v["error"]["code"], "forbidden_origin");
+        let (_, g, _) = http.call_with("GET", "/api/v1/graphics", None, &[]);
+        assert!(
+            g.as_array().unwrap().iter().all(|g| g["taken"] == false),
+            "{g}"
+        );
+        assert_eq!(
+            http.call_with("GET", "/api/v1/state", None, &[]).1["revision"],
+            rev
+        );
+        // The no-preflight form (text/plain) and a GET are refused the same.
+        let (s, _, _) = http.call_with(
+            "POST",
+            "/api/v1/out",
+            Some("{}"),
+            &[
+                ("Origin", "http://evil.example"),
+                ("Content-Type", "text/plain"),
+            ],
+        );
+        assert_eq!(s, 403);
+        assert_eq!(http.call_with("GET", "/api/v1/state", None, &evil).0, 403);
+        // `null` (a file: page) is foreign too.
+        assert_eq!(
+            http.call_with("POST", "/api/v1/take", None, &[("Origin", "null")])
+                .0,
+            403
+        );
+        // The event socket upgrade from a foreign page: refused, no 101.
+        {
+            let mut s = TcpStream::connect(&http.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(b"GET /api/v1/events HTTP/1.1\r\nHost: x\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+        }
+        // A listed origin (the future web app): allowed, echoed, never `*`;
+        // the match ignores ASCII case; a different port is another origin.
+        let ok = [("Origin", "http://localhost:8000")];
+        let (s, v, head) = http.call_with("OPTIONS", "/api/v1/take", None, &ok);
+        assert_eq!(s, 204, "{v}");
+        assert_eq!(
+            header(&head, "access-control-allow-origin").as_deref(),
+            Some("http://localhost:8000")
+        );
+        assert_eq!(
+            header(&head, "access-control-allow-headers").as_deref(),
+            Some("Authorization, Content-Type")
+        );
+        let (s, v, head) = http.call_with("POST", "/api/v1/take", Some("{}"), &ok);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["state"]["graphics"][0]["taken"], true);
+        assert_eq!(
+            header(&head, "access-control-allow-origin").as_deref(),
+            Some("http://localhost:8000")
+        );
+        assert_eq!(header(&head, "vary").as_deref(), Some("Origin"));
+        assert_eq!(
+            http.call_with(
+                "POST",
+                "/api/v1/out",
+                None,
+                &[("Origin", "HTTP://LocalHost:8000")]
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            http.call_with(
+                "POST",
+                "/api/v1/out",
+                None,
+                &[("Origin", "http://localhost:8001")]
+            )
+            .0,
+            403
+        );
+        // A listed origin may open the event socket.
+        {
+            let mut s = TcpStream::connect(&http.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(b"GET /api/v1/events HTTP/1.1\r\nHost: x\r\nOrigin: http://localhost:8000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            assert!(line.starts_with("HTTP/1.1 101"), "{line}");
+        }
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// A core socket that accepts connections and never answers (the
+    /// jammed-core case CLEAN exists for). Keeps the connections open until
+    /// dropped.
+    struct HungCore {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HungCore {
+        fn start(listener: Listener) -> HungCore {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = stop.clone();
+            let thread = std::thread::spawn(move || {
+                let mut conns: Vec<Conn> = Vec::new();
+                let mut sink = Vec::new();
+                while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    while let Ok(Some(c)) = listener.accept() {
+                        conns.push(c);
+                    }
+                    // Read and drop whatever arrives; never reply.
+                    for c in &mut conns {
+                        sink.clear();
+                        let _ = c.recv(&mut sink);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            HungCore {
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for HungCore {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// Review round 1 F2: with a core that accepts and never answers, CLEAN
+    /// must still reach the render within a frame and must not hold up
+    /// other requests. On aed1ed6 the all-out scene left control only after
+    /// the 500 ms core timeout (0.5 to 1.0 s measured) and `GET /health`
+    /// queued behind it (0.9 s). Here the render must have the all-out
+    /// snapshot well under 50 ms after the request is sent, `/health` must
+    /// answer meanwhile, and the CLEAN reply itself still waits for the
+    /// core's verdict (not confirmed).
+    #[test]
+    fn clean_reaches_the_render_before_a_stalled_core_answers() {
+        let fx = Fixture::new("hung");
+        let vsock = fx.p("sock/video.sock");
+        let rsock = fx.p("sock/render.sock");
+        let core = HungCore::start(Listener::bind(&vsock).unwrap());
+        let hub = Hub::new(
+            Control::new(0),
+            Some(VcoreClient::new(&vsock)),
+            Some(RenderLink::bind(&rsock).unwrap()),
+            Some(fx.p("shows")),
+        );
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                cors_origins: Vec::new(),
+                shm_prefix: None,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let post = |path: &str| http.call_with("POST", path, None, &[]);
+        let (s, v, _) = post("/api/v1/shows/test/load");
+        assert_eq!(s, 200, "{v}");
+        let mut render = Conn::connect(&rsock).unwrap();
+        let mut msgs = Vec::new();
+        wait_until(
+            || {
+                let _ = render.recv(&mut msgs);
+                msgs.iter().any(|m| m.kind == MsgKind::SCENE_SNAPSHOT)
+            },
+            "scene on connect",
+        );
+        // TAKE needs no core; the render sees the graphic taken.
+        let (s, v, _) = post("/api/v1/take");
+        assert_eq!(s, 200, "{v}");
+        let rev_taken = v["revision"].as_u64().unwrap();
+        msgs.clear();
+        wait_until(
+            || {
+                let _ = render.recv(&mut msgs);
+                msgs.iter().any(|m| {
+                    m.kind == MsgKind::SCENE_SNAPSHOT
+                        && from_slice::<SceneSnapshot>(&m.payload)
+                            .map(|s| s.revision == rev_taken && s.graphics[0].taken)
+                            .unwrap_or(false)
+                })
+            },
+            "taken scene",
+        );
+        // Let the poller hit the stalled core at least once, so its 500 ms
+        // status round trips are in flight (they hold the client lock,
+        // never the hub).
+        std::thread::sleep(Duration::from_millis(150));
+
+        // CLEAN from another thread (it will wait for the core's timeout);
+        // time the render's all-out snapshot from the moment it is sent.
+        let addr = http.addr.clone();
+        let t_sent = Instant::now();
+        let clean = std::thread::spawn(move || {
+            let h = Http { addr };
+            let t0 = Instant::now();
+            let (s, v, _) = h.call_with("POST", "/api/v1/output/clean", None, &[]);
+            (s, v, t0.elapsed())
+        });
+        msgs.clear();
+        let mut t_render = None;
+        while t_sent.elapsed() < Duration::from_secs(3) {
+            let _ = render.recv(&mut msgs);
+            if msgs.iter().any(|m| {
+                m.kind == MsgKind::SCENE_SNAPSHOT
+                    && from_slice::<SceneSnapshot>(&m.payload)
+                        .map(|s| s.graphics.iter().all(|g| !g.taken))
+                        .unwrap_or(false)
+            }) {
+                t_render = Some(t_sent.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let t_render = t_render.expect("the render never got the all-out scene");
+        eprintln!("all-out scene reached the render {t_render:?} after CLEAN was sent");
+        assert!(
+            t_render < Duration::from_millis(50),
+            "all-out scene reached the render after {t_render:?}; the core's 500 ms timeout must not be in the way"
+        );
+        // Meanwhile a read does not queue behind the core round trip.
+        let t0 = Instant::now();
+        let (s, h, _) = http.call_with("GET", "/api/v1/health", None, &[]);
+        let t_health = t0.elapsed();
+        assert_eq!(s, 200, "{h}");
+        assert!(
+            t_health < Duration::from_millis(100),
+            "GET /health took {t_health:?} during a CLEAN against a stalled core"
+        );
+        // The CLEAN reply: 200, clean, the core not confirmed, and it did
+        // wait for the core's timeout (the stall was real).
+        let (s, v, t_clean) = clean.join().unwrap();
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["state"]["output"]["mode"], "clean");
+        assert!(
+            v["video_core"]
+                .as_str()
+                .unwrap()
+                .starts_with("mix disable not confirmed"),
+            "{v}"
+        );
+        assert!(
+            t_clean >= Duration::from_millis(400),
+            "CLEAN answered in {t_clean:?}: the stand-in core must have answered, which it never should"
+        );
+        // NORMAL is refused while the core stalls; the state stays clean.
+        let (s, v, _) = post("/api/v1/output/normal");
+        assert_eq!(s, 503, "{v}");
+        assert_eq!(v["error"]["code"], "video_core_unavailable");
+        assert_eq!(
+            http.call_with("GET", "/api/v1/output", None, &[]).1["mode"],
+            "clean"
+        );
+        drop(core);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Core commands leave the hub lock but keep request order: a CLEAN
+    /// followed at once by a NORMAL reaches a slow core as MIX_DISABLE then
+    /// MIX_ENABLE, and the state ends normal with the mix on.
+    #[test]
+    fn core_commands_keep_request_order_across_threads() {
+        let fx = Fixture::new("order");
+        let vsock = fx.p("sock/video.sock");
+        let core = fake_core(
+            Listener::bind(&vsock).unwrap(),
+            4,
+            Duration::from_millis(150),
+        );
+        let hub = Hub::new(
+            Control::new(0),
+            Some(VcoreClient::new(&vsock)),
+            None,
+            Some(fx.p("shows")),
+        );
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: None,
+                cors_origins: Vec::new(),
+                shm_prefix: None,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let (s, v, _) = http.call_with("POST", "/api/v1/shows/test/load", None, &[]);
+        assert_eq!(s, 200, "{v}");
+        wait_until(
+            || {
+                http.call_with("GET", "/api/v1/channels/1", None, &[]).1["video_core"]["connected"]
+                    == true
+            },
+            "video core",
+        );
+        // Two rounds of CLEAN then NORMAL, each pair sent 20 ms apart from
+        // two threads while the core takes 150 ms per mix reply.
+        for _ in 0..2 {
+            let a = http.addr.clone();
+            let clean = std::thread::spawn(move || {
+                Http { addr: a }.call_with("POST", "/api/v1/output/clean", None, &[])
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let b = http.addr.clone();
+            let normal = std::thread::spawn(move || {
+                Http { addr: b }.call_with("POST", "/api/v1/output/normal", None, &[])
+            });
+            let (s, v, _) = clean.join().unwrap();
+            assert_eq!(s, 200, "{v}");
+            assert_eq!(v["video_core"], "ok");
+            let (s, v, _) = normal.join().unwrap();
+            assert_eq!(s, 200, "{v}");
+            assert_eq!(v["state"]["output"]["mode"], "normal");
+            assert_eq!(v["state"]["output"]["mix_enabled"], true);
+        }
+        let seen: Vec<u8> = core
+            .join()
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c)
+            .filter(|c| *c != command::STATUS)
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                command::MIX_DISABLE,
+                command::MIX_ENABLE,
+                command::MIX_DISABLE,
+                command::MIX_ENABLE
+            ]
         );
         server.stop();
         let _ = std::fs::remove_dir_all(&fx.dir);

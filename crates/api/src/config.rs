@@ -11,6 +11,8 @@
 //! bind = "127.0.0.1:8750"        # default; a non-loopback bind needs a token
 //! token_file = "/etc/notele/control.token"   # optional: bearer token, one line
 //! allow_insecure_bind = false    # true: non-loopback bind with no token (bench only)
+//! cors_origins = []              # web origins whose pages may call the API from a browser
+//!                                # (e.g. ["http://localhost:8000"]); default none
 //!
 //! [video_core]
 //! socket = "/run/notele/video-1.sock"   # the core's control socket (its [control] socket)
@@ -42,6 +44,9 @@ pub struct ControlConfig {
     pub bind: SocketAddr,
     pub token_file: Option<PathBuf>,
     pub allow_insecure_bind: bool,
+    /// Web origins allowed to call the API from a browser page, lower-cased
+    /// `scheme://host[:port]`. Default: none.
+    pub cors_origins: Vec<String>,
     pub video_core_socket: Option<PathBuf>,
     pub render_socket: Option<PathBuf>,
     pub shows_dir: Option<PathBuf>,
@@ -57,6 +62,7 @@ impl Default for ControlConfig {
                 .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8750))),
             token_file: None,
             allow_insecure_bind: false,
+            cors_origins: Vec::new(),
             video_core_socket: None,
             render_socket: None,
             shows_dir: None,
@@ -218,6 +224,29 @@ impl ControlConfig {
                                         boolean(v2, "api.allow_insecure_bind", &mut sink)
                                             .unwrap_or(false);
                                 }
+                                "cors_origins" => match v2.get_ref() {
+                                    DeValue::Array(items) => {
+                                        for item in items {
+                                            match item.get_ref() {
+                                                DeValue::String(s) => match web_origin(s) {
+                                                    Ok(o) => cfg.cors_origins.push(o),
+                                                    Err(why) => sink.at(
+                                                        item.span(),
+                                                        format!("api.cors_origins: `{s}`: {why}"),
+                                                    ),
+                                                },
+                                                _ => sink.at(
+                                                    item.span(),
+                                                    "api.cors_origins: expected a string",
+                                                ),
+                                            }
+                                        }
+                                    }
+                                    _ => sink.at(
+                                        v2.span(),
+                                        "api.cors_origins: expected an array of strings",
+                                    ),
+                                },
                                 other => sink.at(k2.span(), format!("unknown key `api.{other}`")),
                             }
                         }
@@ -335,6 +364,44 @@ pub fn is_show_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// Checks one `api.cors_origins` entry: a serialised web origin,
+/// `http://host[:port]` or `https://host[:port]`, nothing after the
+/// authority (no path, query, fragment or trailing slash), no spaces, no
+/// credentials, no wildcard. Returned lower-cased. `null` (what a browser
+/// sends for a `file:` page) is refused: it would let any local file in.
+pub fn web_origin(s: &str) -> Result<String, String> {
+    let lower = s.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .ok_or("must start with http:// or https://")?;
+    if rest.is_empty() {
+        return Err("has no host".to_owned());
+    }
+    if let Some(c) = rest
+        .chars()
+        .find(|c| matches!(c, '/' | '?' | '#' | '@' | '*') || c.is_whitespace())
+    {
+        return Err(format!(
+            "`{c}` is not allowed: an origin is scheme://host[:port] only"
+        ));
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        // An IPv6 literal keeps its colons inside brackets.
+        Some((h, p)) if !rest.starts_with('[') || h.ends_with(']') => (h, Some(p)),
+        _ => (rest, None),
+    };
+    if host.is_empty() {
+        return Err("has no host".to_owned());
+    }
+    if let Some(p) = port
+        && !matches!(p.parse::<u16>(), Ok(n) if n != 0)
+    {
+        return Err(format!("port `{p}` is not 1 to 65535"));
+    }
+    Ok(lower)
+}
+
 /// Reads the bearer token: the file's first line, trimmed. The value is
 /// never logged or echoed; only its length is checked (8 to 256 bytes).
 pub fn read_token(path: &Path) -> Result<String, String> {
@@ -420,6 +487,73 @@ mod tests {
         )
         .unwrap();
         assert!(c.allow_insecure_bind);
+    }
+
+    #[test]
+    fn cors_origins_are_checked_and_lower_cased() {
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[api]\ncors_origins = [\"http://localhost:8000\", \"HTTPS://Panel.Example\"]\n",
+            Path::new("/x"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.cors_origins,
+            ["http://localhost:8000", "https://panel.example"]
+        );
+        assert!(
+            ControlConfig::from_toml_str(
+                "c.toml",
+                "format = \"notele-control\"\nschema_version = 1\n",
+                Path::new("/x"),
+            )
+            .unwrap()
+            .cors_origins
+            .is_empty()
+        );
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[api]\ncors_origins = [\"http://ok.example\", \"null\", \"http://a.example/\", \"*\", 7]\n",
+            Path::new("/x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("c.toml:4:38: api.cors_origins: `null`"), "{e}");
+        assert!(e.contains("`http://a.example/`: `/` is not allowed"), "{e}");
+        assert!(e.contains("`*`: must start with http://"), "{e}");
+        assert!(e.contains("expected a string"), "{e}");
+        assert!(
+            ControlConfig::from_toml_str(
+                "c.toml",
+                "format = \"notele-control\"\nschema_version = 1\n[api]\ncors_origins = \"http://a.example\"\n",
+                Path::new("/x"),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("expected an array")
+        );
+        // The entry check alone.
+        assert_eq!(
+            web_origin("http://[::1]:8000").unwrap(),
+            "http://[::1]:8000"
+        );
+        assert_eq!(web_origin(" https://A.B ").unwrap(), "https://a.b");
+        for bad in [
+            "http://",
+            "http://:80",
+            "http://a.b:0",
+            "http://a.b:70000",
+            "http://a.b:x",
+            "http://u@a.b",
+            "http://a.b?x",
+            "http://a.b#x",
+            "http://a b",
+            "ws://a.b",
+            "a.b",
+            "null",
+        ] {
+            assert!(web_origin(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

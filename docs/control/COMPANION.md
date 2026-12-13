@@ -20,7 +20,11 @@ drives the same five requests against the real video core and passes).
 The control process needs the video core's control socket (for CLEAN and
 status) and a shows directory. The bearer token lives in a file the config
 points to, never in the config or in git. A loopback bind needs no token; a
-bind Companion can reach from another machine needs one.
+bind Companion can reach from another machine needs one. Web pages in a
+browser are refused unless their origin is listed in `cors_origins`
+(Companion, curl and `websocat` send no `Origin` header and are not affected;
+a page open in a browser on the control host would otherwise be able to drive
+the API on the token-less loopback bind).
 
 ```toml
 # control.toml
@@ -30,6 +34,7 @@ schema_version = 1
 [api]
 bind = "0.0.0.0:8750"                 # Companion on another host; "127.0.0.1:8750" when local
 token_file = "/path/to/control.token" # one line, the bearer token; chmod 600
+cors_origins = []                     # browser pages allowed to call the API, e.g. ["http://localhost:8000"]; none by default
 
 [video_core]
 socket = "/run/notele/video-1.sock"   # = the video core's [control] socket

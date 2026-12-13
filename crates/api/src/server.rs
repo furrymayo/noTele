@@ -16,7 +16,7 @@ use notele_core::time::RunId;
 use notele_ipc::status::STATUS_COUNTERS;
 use notele_ipc::{ProcessRole, StatusWriter};
 
-use crate::api::{Hub, api_path};
+use crate::api::{Hub, Step, Turn, api_path, run_core};
 use crate::http::{Request, Response, read_request, write_response};
 use crate::ws::{
     Incoming, MessageReader, WsError, handshake_response, write_close, write_pong, write_text,
@@ -41,6 +41,12 @@ pub struct ServerConfig {
     /// The bearer token; `None` = no authentication (loopback only, by the
     /// config check).
     pub token: Option<String>,
+    /// Web origins (`scheme://host[:port]`, lower case) whose pages may use
+    /// the API from a browser. A request or WebSocket upgrade carrying an
+    /// `Origin` header not in this list is refused (403) before anything
+    /// else; one carrying none (Companion, curl) is unaffected. Empty =
+    /// no browser page may call the API.
+    pub cors_origins: Vec<String>,
     pub shm_prefix: Option<String>,
 }
 
@@ -56,6 +62,7 @@ pub struct Server {
 struct Shared {
     hub: Arc<Mutex<Hub>>,
     token: Option<String>,
+    cors_origins: Vec<String>,
     stop: Arc<AtomicBool>,
     connections: AtomicUsize,
 }
@@ -88,6 +95,7 @@ impl Server {
         let shared = Arc::new(Shared {
             hub: hub.clone(),
             token: cfg.token,
+            cors_origins: cfg.cors_origins,
             stop: stop.clone(),
             connections: AtomicUsize::new(0),
         });
@@ -205,6 +213,56 @@ fn authorised(req: &Request, token: Option<&str>) -> bool {
     }
 }
 
+/// What the request's `Origin` header says about where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OriginCheck {
+    /// No `Origin` header: not a browser page (Companion, curl, the app).
+    Absent,
+    /// A browser page on a listed origin; echo it in
+    /// `Access-Control-Allow-Origin`.
+    Allowed(String),
+    /// A browser page on any other origin (a web page open on the control
+    /// host is the attacker here: the default loopback bind has no token).
+    Forbidden(String),
+}
+
+/// Browsers send `Origin` on every cross-origin request, on every POST and
+/// on every WebSocket upgrade; the comparison is ASCII case-insensitive on
+/// the whole serialised origin (`scheme://host[:port]`).
+fn origin_check(req: &Request, allowed: &[String]) -> OriginCheck {
+    match req.header("origin") {
+        None => OriginCheck::Absent,
+        Some(o) => {
+            let o = o.trim();
+            if allowed.iter().any(|a| a.eq_ignore_ascii_case(o)) {
+                OriginCheck::Allowed(o.to_owned())
+            } else {
+                OriginCheck::Forbidden(o.to_owned())
+            }
+        }
+    }
+}
+
+/// Adds the CORS headers for an allowed origin; a request without one gets
+/// none (there is no `*`).
+fn with_cors(resp: Response, origin: Option<&str>, preflight: bool) -> Response {
+    let Some(o) = origin else {
+        return resp;
+    };
+    let resp = resp
+        .with_header("Access-Control-Allow-Origin", o)
+        .with_header("Vary", "Origin");
+    if preflight {
+        resp.with_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+            .with_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type",
+            )
+    } else {
+        resp
+    }
+}
+
 fn serve_connection(stream: TcpStream, shared: &Shared) {
     let t_accept = Instant::now();
     let _ = stream.set_nodelay(true);
@@ -231,33 +289,60 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
         let t_read = Instant::now();
         let _ = writer.set_read_timeout(Some(REQUEST_READ));
         let close = req.wants_close();
-        if req.method == "OPTIONS" {
-            let resp = Response::new(204, "text/plain", Vec::new())
-                .with_header("Allow", "GET, POST, PUT, OPTIONS")
-                .with_header("Access-Control-Allow-Origin", "*")
-                .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-                .with_header(
-                    "Access-Control-Allow-Headers",
-                    "Authorization, Content-Type",
+        // Origin first: a browser page on an unlisted origin gets nothing,
+        // not a preflight, not a 401 to probe, not an event socket.
+        let origin = match origin_check(&req, &shared.cors_origins) {
+            OriginCheck::Absent => None,
+            OriginCheck::Allowed(o) => Some(o),
+            OriginCheck::Forbidden(o) => {
+                log(&format!(
+                    "refused {} {} from origin {:?}: not in [api] cors_origins",
+                    req.method,
+                    req.path,
+                    o.chars().take(128).collect::<String>()
+                ));
+                let resp = Response::json_error(
+                    403,
+                    "forbidden_origin",
+                    "this web origin may not use the API; list it in [api] cors_origins",
+                    None,
                 );
+                let _ = write_response(&mut writer, &resp, true);
+                return;
+            }
+        };
+        if req.method == "OPTIONS" {
+            let resp = with_cors(
+                Response::new(204, "text/plain", Vec::new())
+                    .with_header("Allow", "GET, POST, PUT, OPTIONS"),
+                origin.as_deref(),
+                true,
+            );
             if write_response(&mut writer, &resp, close).is_err() || close {
                 return;
             }
             continue;
         }
         if !authorised(&req, shared.token.as_deref()) {
-            let resp =
+            let resp = with_cors(
                 Response::json_error(401, "unauthorized", "a bearer token is required", None)
-                    .with_header("WWW-Authenticate", "Bearer");
+                    .with_header("WWW-Authenticate", "Bearer"),
+                origin.as_deref(),
+                false,
+            );
             let _ = write_response(&mut writer, &resp, true);
             return;
         }
         let Some(path) = api_path(&req.path) else {
-            let resp = Response::json_error(
-                404,
-                "not_found",
-                "paths are under /api/v1 (see /api/v1/openapi.json)",
-                None,
+            let resp = with_cors(
+                Response::json_error(
+                    404,
+                    "not_found",
+                    "paths are under /api/v1 (see /api/v1/openapi.json)",
+                    None,
+                ),
+                origin.as_deref(),
+                false,
             );
             if write_response(&mut writer, &resp, close).is_err() || close {
                 return;
@@ -276,35 +361,58 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
             serve_events(reader, writer, shared);
             return;
         }
+        // The state step, under the hub lock; then any core command outside
+        // it (a stalled core must not hold up /health or the next CLEAN's
+        // render publish), in request order; then the reply step.
         let now = crate::now_ms();
-        let (resp, outcome) = {
-            let mut hub = match shared.hub.lock() {
-                Ok(h) => h,
-                Err(_) => {
-                    let _ = write_response(
-                        &mut writer,
-                        &Response::json_error(500, "internal", "state lock poisoned", None),
-                        true,
-                    );
-                    return;
-                }
+        let step = {
+            let Some(mut hub) = lock_hub(shared, &mut writer) else {
+                return;
             };
-            let out = hub.handle(&req, path, now);
+            let step = hub.begin(&req, path, now);
             hub.push_events(now);
-            out
+            match step {
+                Step::Done(r, o) => Ok((r, o)),
+                Step::Core { pending, ticket } => {
+                    Err((pending, ticket, hub.vcore.clone(), hub.turns.clone()))
+                }
+            }
+        };
+        let mut t_core = None;
+        let (resp, outcome) = match step {
+            Ok(done) => done,
+            Err((pending, ticket, vcore, turns)) => {
+                let t0 = Instant::now();
+                let result = {
+                    let _turn = Turn::take(&turns, ticket);
+                    run_core(vcore.as_ref(), &pending)
+                };
+                t_core = Some(t0.elapsed());
+                let now = crate::now_ms();
+                let Some(mut hub) = lock_hub(shared, &mut writer) else {
+                    return;
+                };
+                let out = hub.finish(pending, result, now);
+                hub.push_events(now);
+                out
+            }
         };
         let t_handled = Instant::now();
-        let resp = resp.with_header("Access-Control-Allow-Origin", "*");
+        let resp = with_cors(resp, origin.as_deref(), false);
         let written = write_response(&mut writer, &resp, close);
         if trace_enabled() {
             log(&format!(
-                "{} {} -> {} in {:.2} ms (accept->request {:.2}, handle {:.2}, write {:.2}){}",
+                "{} {} -> {} in {:.2} ms (accept->request {:.2}, handle {:.2}{}, write {:.2}){}",
                 req.method,
                 req.path,
                 resp.status,
                 t_accept.elapsed().as_secs_f64() * 1e3,
                 (t_read - t_accept).as_secs_f64() * 1e3,
                 (t_handled - t_read).as_secs_f64() * 1e3,
+                t_core.map_or(String::new(), |d| format!(
+                    " of which core {:.2}",
+                    d.as_secs_f64() * 1e3
+                )),
                 t_handled.elapsed().as_secs_f64() * 1e3,
                 if outcome.scene_changed {
                     " scene changed"
@@ -317,6 +425,25 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
             return;
         }
         let _ = writer.set_read_timeout(Some(KEEP_ALIVE));
+    }
+}
+
+/// Locks the hub; on a poisoned lock answers 500 and gives up the
+/// connection.
+fn lock_hub<'a>(
+    shared: &'a Shared,
+    writer: &mut TcpStream,
+) -> Option<std::sync::MutexGuard<'a, Hub>> {
+    match shared.hub.lock() {
+        Ok(h) => Some(h),
+        Err(_) => {
+            let _ = write_response(
+                writer,
+                &Response::json_error(500, "internal", "state lock poisoned", None),
+                true,
+            );
+            None
+        }
     }
 }
 
@@ -499,5 +626,83 @@ mod tests {
         assert!(authorised(&r(Some("bearer secret12")), Some("secret12")));
         assert!(!authorised(&r(Some("Basic secret12")), Some("secret12")));
         assert!(!authorised(&r(Some("Bearer wrong123")), Some("secret12")));
+    }
+
+    #[test]
+    fn origin_gate_and_cors_headers() {
+        let r = |origin: Option<&str>| Request {
+            method: "POST".into(),
+            path: "/api/v1/take".into(),
+            query: vec![],
+            headers: origin
+                .map(|v| vec![("origin".to_owned(), v.to_owned())])
+                .unwrap_or_default(),
+            body: vec![],
+        };
+        let allowed = vec!["http://localhost:8000".to_owned()];
+        // Companion and curl send no Origin: unaffected, whatever the list.
+        assert_eq!(origin_check(&r(None), &[]), OriginCheck::Absent);
+        assert_eq!(origin_check(&r(None), &allowed), OriginCheck::Absent);
+        // A browser page: refused unless listed; the match ignores ASCII case.
+        assert_eq!(
+            origin_check(&r(Some("http://evil.example")), &[]),
+            OriginCheck::Forbidden("http://evil.example".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("http://evil.example")), &allowed),
+            OriginCheck::Forbidden("http://evil.example".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("null")), &allowed),
+            OriginCheck::Forbidden("null".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("http://localhost:8000")), &allowed),
+            OriginCheck::Allowed("http://localhost:8000".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("HTTP://LocalHost:8000")), &allowed),
+            OriginCheck::Allowed("HTTP://LocalHost:8000".into())
+        );
+        // A different port is a different origin.
+        assert!(matches!(
+            origin_check(&r(Some("http://localhost:8001")), &allowed),
+            OriginCheck::Forbidden(_)
+        ));
+        // Headers: none without an origin, never `*`; echoed for an allowed
+        // one; the preflight extras only on OPTIONS.
+        let plain = with_cors(Response::json(200, &serde_json::json!({})), None, false);
+        assert!(
+            plain
+                .headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("access-control-allow-origin"))
+        );
+        let cors = with_cors(
+            Response::json(200, &serde_json::json!({})),
+            Some("http://localhost:8000"),
+            false,
+        );
+        let find = |resp: &Response, name: &str| {
+            resp.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            find(&cors, "access-control-allow-origin").as_deref(),
+            Some("http://localhost:8000")
+        );
+        assert_eq!(find(&cors, "vary").as_deref(), Some("Origin"));
+        assert!(find(&cors, "access-control-allow-methods").is_none());
+        let pre = with_cors(
+            Response::new(204, "text/plain", Vec::new()),
+            Some("http://localhost:8000"),
+            true,
+        );
+        assert_eq!(
+            find(&pre, "access-control-allow-headers").as_deref(),
+            Some("Authorization, Content-Type")
+        );
     }
 }

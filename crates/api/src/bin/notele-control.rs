@@ -126,6 +126,7 @@ fn run() -> Result<(), String> {
         ServerConfig {
             bind: cfg.bind,
             token,
+            cors_origins: cfg.cors_origins.clone(),
             shm_prefix: cfg.shm_prefix.clone(),
         },
         hub,

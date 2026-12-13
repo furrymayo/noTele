@@ -5,12 +5,18 @@
 //! The [`Hub`] owns the state and the two local links (video core socket,
 //! render link). It is shared behind one mutex by the connection threads and
 //! the background poller (`crate::server`); a request holds the lock for its
-//! own work only, which for video-core commands includes the socket round
-//! trip (bounded by `vcore::REQUEST_TIMEOUT`).
+//! own state work only. A video-core round trip (bounded by
+//! `vcore::REQUEST_TIMEOUT`) never runs under the hub lock: [`Hub::begin`]
+//! does the state step and hands back a [`Step::Core`], the server runs the
+//! command outside the lock in request order ([`CoreTurns`]), and
+//! [`Hub::finish`] builds the reply. So a stalled core delays the request
+//! that needs it and the core commands queued behind it, never a
+//! `GET /health` or the render's all-out scene on CLEAN.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
+use notele_ipc::vcore::Reply;
 use serde_json::{Value, json};
 
 use crate::config::is_show_name;
@@ -334,18 +340,133 @@ pub struct Outcome {
     pub scene_changed: bool,
 }
 
+/// A video-core command a request still needs after its state step; the
+/// server runs it outside the hub lock and hands the result to
+/// [`Hub::finish`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    /// CLEAN: the state is already clean and published; `changed` is for
+    /// the reply.
+    MixDisable {
+        changed: bool,
+    },
+    /// NORMAL: the mode flips only once the core confirms.
+    MixEnable,
+    ListSources,
+    SelectSource(String),
+}
+
+/// What [`Hub::begin`] produced.
+#[derive(Debug)]
+pub enum Step {
+    Done(Response, Outcome),
+    /// Run `pending` at the core in turn `ticket` (outside the hub lock),
+    /// then call [`Hub::finish`].
+    Core {
+        pending: Pending,
+        ticket: u64,
+    },
+}
+
+impl From<(Response, Outcome)> for Step {
+    fn from((r, o): (Response, Outcome)) -> Step {
+        Step::Done(r, o)
+    }
+}
+
+/// FIFO turns for the video-core commands requests issue. A ticket is
+/// drawn under the hub lock (so turns follow request order: a CLEAN then a
+/// NORMAL reach the core in that order whatever the threads do) and served
+/// outside it. The poller's status round trips take no ticket; they share
+/// only the client lock.
+#[derive(Debug, Default)]
+pub struct CoreTurns {
+    /// (next ticket to hand out, ticket being served).
+    counters: Mutex<(u64, u64)>,
+    served: Condvar,
+}
+
+impl CoreTurns {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, u64)> {
+        self.counters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Draws the next ticket; call under the hub lock.
+    pub fn draw(&self) -> u64 {
+        let mut g = self.lock();
+        let t = g.0;
+        g.0 += 1;
+        t
+    }
+
+    fn done(&self) {
+        let mut g = self.lock();
+        g.1 += 1;
+        self.served.notify_all();
+    }
+}
+
+/// The right to talk to the core; the next ticket is served when it drops
+/// (also on a panic, so a lost turn never jams the queue).
+pub struct Turn {
+    turns: Arc<CoreTurns>,
+}
+
+impl Turn {
+    /// Waits until `ticket` is up.
+    pub fn take(turns: &Arc<CoreTurns>, ticket: u64) -> Turn {
+        let mut g = turns.lock();
+        while g.1 != ticket {
+            g = turns.served.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
+        Turn {
+            turns: turns.clone(),
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.turns.done();
+    }
+}
+
+/// Runs one pending command at the core. Call outside the hub lock, holding
+/// the [`Turn`] for its ticket.
+pub fn run_core(
+    vcore: Option<&Arc<Mutex<VcoreClient>>>,
+    pending: &Pending,
+) -> Result<Reply, VcoreError> {
+    let Some(vc) = vcore else {
+        return Err(VcoreError::Connect(
+            "no video_core.socket is configured".to_owned(),
+        ));
+    };
+    let mut vc = vc
+        .lock()
+        .map_err(|_| VcoreError::Io("video core client lock poisoned".to_owned()))?;
+    match pending {
+        Pending::MixDisable { .. } => vc.mix_disable(),
+        Pending::MixEnable => vc.mix_enable(),
+        Pending::ListSources => vc.list_sources(),
+        Pending::SelectSource(name) => vc.select_source(name),
+    }
+}
+
 /// The control process's shared core.
 ///
 /// The video-core client sits behind its own lock so the background status
-/// poll (`crate::server`) can make its round trip without holding the hub:
-/// a CLEAN arriving meanwhile waits for the socket, not for the whole
-/// state. Lock order: hub, then vcore; the poller never holds vcore while
-/// taking the hub.
+/// poll (`crate::server`) can make its round trip without holding the hub,
+/// and so can the requests ([`Step::Core`]). Lock order: hub, then vcore;
+/// nothing holds vcore while taking the hub.
 pub struct Hub {
     pub control: Control,
     pub vcore: Option<Arc<Mutex<VcoreClient>>>,
     pub render: Option<RenderLink>,
     pub shows_dir: Option<PathBuf>,
+    /// Turn order for the requests' core commands.
+    pub turns: Arc<CoreTurns>,
     /// Event socket subscribers.
     pub subscribers: Vec<mpsc::Sender<String>>,
     /// Last published views, to push only on change.
@@ -366,6 +487,7 @@ impl Hub {
             vcore: vcore.map(|v| Arc::new(Mutex::new(v))),
             render,
             shows_dir,
+            turns: Arc::new(CoreTurns::default()),
             subscribers: Vec::new(),
             last_state: None,
             last_alarms: None,
@@ -460,8 +582,28 @@ impl Hub {
 
     // ----- dispatch --------------------------------------------------------
 
-    /// Handles one request whose path is already stripped of `/api/v1`.
+    /// Handles one request whose path is already stripped of `/api/v1`,
+    /// running any core command inline (under whatever lock the caller
+    /// holds). The server uses [`Hub::begin`] and [`Hub::finish`] instead so
+    /// the core round trip leaves the hub lock; this is for callers that
+    /// hold the hub alone (tests, tools).
     pub fn handle(&mut self, req: &Request, path: &str, now_ms: u64) -> (Response, Outcome) {
+        match self.begin(req, path, now_ms) {
+            Step::Done(r, o) => (r, o),
+            Step::Core { pending, ticket } => {
+                let result = {
+                    let _turn = Turn::take(&self.turns, ticket);
+                    run_core(self.vcore.as_ref(), &pending)
+                };
+                self.finish(pending, result, now_ms)
+            }
+        }
+    }
+
+    /// The state step of one request (path already stripped of `/api/v1`).
+    /// A [`Step::Core`] still needs its core command run, outside the hub
+    /// lock, then [`Hub::finish`].
+    pub fn begin(&mut self, req: &Request, path: &str, now_ms: u64) -> Step {
         let mut matched_path = false;
         for r in ROUTES {
             if let Some(params) = r.matches(&req.method, path) {
@@ -472,7 +614,7 @@ impl Hub {
             }
         }
         if matched_path {
-            return (
+            return Step::Done(
                 Response::json_error(
                     405,
                     "method_not_allowed",
@@ -482,7 +624,7 @@ impl Hub {
                 Outcome::default(),
             );
         }
-        (
+        Step::Done(
             Response::json_error(
                 404,
                 "not_found",
@@ -493,26 +635,104 @@ impl Hub {
         )
     }
 
-    fn dispatch(
+    /// The reply step after a core command ran ([`run_core`]); notes the
+    /// core's status or failure first, as the poller does.
+    pub fn finish(
         &mut self,
-        r: &Route,
-        params: &[String],
-        req: &Request,
+        pending: Pending,
+        result: Result<Reply, VcoreError>,
         now_ms: u64,
     ) -> (Response, Outcome) {
+        let core = match result {
+            Ok(reply) => {
+                self.control.note_vcore(now_ms, reply.status);
+                Ok(())
+            }
+            Err(e) => {
+                if e.is_connection() {
+                    self.control.note_vcore_error(now_ms, e.to_string());
+                }
+                Err(e)
+            }
+        };
+        match pending {
+            Pending::MixDisable { changed } => {
+                // The state and the render were handled in `begin`; a core
+                // failure is a note and an alarm, never a refusal (D-038 d).
+                let note = match core {
+                    Ok(()) => "ok".to_owned(),
+                    Err(e) => format!("mix disable not confirmed: {e}"),
+                };
+                self.reply(changed, Some(note), now_ms)
+            }
+            Pending::MixEnable => match core {
+                Ok(()) => {
+                    let r = self.control.normal(now_ms, None);
+                    self.mutation(r, Some("ok".to_owned()), now_ms)
+                }
+                Err(e) => (
+                    Response::json_error(
+                        503,
+                        "video_core_unavailable",
+                        &format!(
+                            "mix enable not confirmed, output stays {}: {e}",
+                            self.control.output().as_str()
+                        ),
+                        None,
+                    ),
+                    Outcome::default(),
+                ),
+            },
+            Pending::ListSources => {
+                // The core answers NOT_AVAILABLE until card M4-07 gives it
+                // an NDI input; a list reply format is defined there. Until
+                // then the honest answer is "not available" with the reason.
+                let v = match core {
+                    Ok(()) => json!({ "available": true, "message": null, "sources": [] }),
+                    Err(e) => {
+                        json!({ "available": false, "message": e.to_string(), "sources": [] })
+                    }
+                };
+                (Response::json(200, &v), Outcome::default())
+            }
+            Pending::SelectSource(_) => match core {
+                Ok(()) => self.mutation(Ok(true), Some("ok".to_owned()), now_ms),
+                Err(e) => {
+                    let (status, code) = match e {
+                        VcoreError::NotAvailable => (503, "not_available"),
+                        VcoreError::BadRequest => (400, "bad_request"),
+                        _ => (503, "video_core_unavailable"),
+                    };
+                    (
+                        Response::json_error(status, code, &e.to_string(), None),
+                        Outcome::default(),
+                    )
+                }
+            },
+        }
+    }
+
+    fn core_step(&self, pending: Pending) -> Step {
+        Step::Core {
+            pending,
+            ticket: self.turns.draw(),
+        }
+    }
+
+    fn dispatch(&mut self, r: &Route, params: &[String], req: &Request, now_ms: u64) -> Step {
         let body = match parse_body(req) {
             Ok(b) => b,
-            Err(resp) => return (resp, Outcome::default()),
+            Err(resp) => return Step::Done(resp, Outcome::default()),
         };
         let if_revision = match if_revision(req, &body) {
             Ok(v) => v,
-            Err(resp) => return (resp, Outcome::default()),
+            Err(resp) => return Step::Done(resp, Outcome::default()),
         };
         let none = Outcome::default();
-        let ok = |v: Value| (Response::json(200, &v), none);
+        let ok = |v: Value| Step::Done(Response::json(200, &v), none);
         match r.id {
             "getHealth" => ok(self.control.health_json(now_ms)),
-            "getMetrics" => (
+            "getMetrics" => Step::Done(
                 Response::text(200, &self.control.metrics_text(now_ms)),
                 none,
             ),
@@ -520,52 +740,79 @@ impl Hub {
             "getOpenapi" => ok(crate::openapi::document()),
             "listShows" => ok(self.list_shows()),
             "getShow" => ok(self.control.show_json()),
-            "loadShow" => self.load_show(&params[0], if_revision, now_ms),
+            "loadShow" => self.load_show(&params[0], if_revision, now_ms).into(),
             "listGraphics" => ok(self.control.graphics_json()),
             "getGraphic" => match self.control.resolve_graphic(&params[0]) {
                 Ok(id) => ok(self.control.graphic_json(id).unwrap_or(Value::Null)),
-                Err(e) => (refusal(&e), none),
+                Err(e) => Step::Done(refusal(&e), none),
             },
             "takeGraphic" | "outGraphic" | "toggleGraphic" => {
                 let id = match self.control.resolve_graphic(&params[0]) {
                     Ok(id) => id,
-                    Err(e) => return (refusal(&e), none),
+                    Err(e) => return Step::Done(refusal(&e), none),
                 };
                 let result = match r.id {
                     "takeGraphic" => self.control.take(now_ms, Some(id), if_revision),
                     "outGraphic" => self.control.out(now_ms, Some(id), if_revision),
                     _ => self.control.toggle(now_ms, id, if_revision),
                 };
-                self.mutation(result, None, now_ms)
+                self.mutation(result, None, now_ms).into()
             }
             "takeAll" => {
                 let result = self.control.take(now_ms, None, if_revision);
-                self.mutation(result, None, now_ms)
+                self.mutation(result, None, now_ms).into()
             }
             "outAll" => {
                 let result = self.control.out(now_ms, None, if_revision);
-                self.mutation(result, None, now_ms)
+                self.mutation(result, None, now_ms).into()
             }
             "getOutput" => ok(self.control.output_json()),
-            "cleanOutput" => self.clean(now_ms),
-            "normalOutput" => self.normal(if_revision, now_ms),
+            "cleanOutput" => {
+                // The safe direction: state first and straight to the
+                // render, so every graphic drops even if the core is
+                // unreachable or stalled; then the core, which is the
+                // authority for the mix, outside the hub lock. The scene is
+                // sent even when nothing changed: CLEAN re-asserts.
+                let changed = self.control.clean(now_ms);
+                self.publish_scene();
+                self.core_step(Pending::MixDisable { changed })
+            }
+            "normalOutput" => {
+                if let Some(rev) = if_revision
+                    && rev != self.control.revision()
+                {
+                    return Step::Done(
+                        refusal(&Refusal::Revision {
+                            expected: rev,
+                            current: self.control.revision(),
+                        }),
+                        none,
+                    );
+                }
+                // The core first: the mode only reads normal once the mix
+                // is back (`finish`).
+                self.core_step(Pending::MixEnable)
+            }
             "listChannels" => ok(Value::Array(vec![self.control.channel_json(now_ms)])),
             "getChannel" => match channel(&params[0]) {
                 Ok(()) => ok(self.control.channel_json(now_ms)),
-                Err(resp) => (resp, none),
+                Err(resp) => Step::Done(resp, none),
             },
             "listSources" => match channel(&params[0]) {
-                Ok(()) => ok(self.list_sources(now_ms)),
-                Err(resp) => (resp, none),
+                Ok(()) => self.core_step(Pending::ListSources),
+                Err(resp) => Step::Done(resp, none),
             },
             "selectSource" => match channel(&params[0]) {
-                Ok(()) => self.select_source(&body, now_ms),
-                Err(resp) => (resp, none),
+                Ok(()) => match source_name(&body) {
+                    Ok(name) => self.core_step(Pending::SelectSource(name)),
+                    Err(resp) => Step::Done(resp, none),
+                },
+                Err(resp) => Step::Done(resp, none),
             },
             "getAlarms" => ok(self.control.alarms_json(now_ms)),
             "ackAlarms" => {
                 self.control.ack_alarms(now_ms);
-                self.mutation(Ok(true), None, now_ms)
+                self.mutation(Ok(true), None, now_ms).into()
             }
             "listEvents" => {
                 let since = req
@@ -576,7 +823,7 @@ impl Hub {
                     .unwrap_or(0);
                 ok(self.control.events_json(since))
             }
-            other => (
+            other => Step::Done(
                 Response::json_error(
                     500,
                     "internal",
@@ -599,23 +846,28 @@ impl Hub {
                 if changed {
                     self.publish_scene();
                 }
-                let mut v = json!({
-                    "changed": changed,
-                    "revision": self.control.revision(),
-                    "state": self.control.state_json(now_ms),
-                });
-                if let Some(n) = vcore_note {
-                    v["video_core"] = Value::String(n);
-                }
-                (
-                    Response::json(200, &v),
-                    Outcome {
-                        scene_changed: changed,
-                    },
-                )
+                self.reply(changed, vcore_note, now_ms)
             }
             Err(e) => (refusal(&e), Outcome::default()),
         }
+    }
+
+    /// The 200 body of a mutation: `changed`, the revision and the state.
+    fn reply(&self, changed: bool, vcore_note: Option<String>, now_ms: u64) -> (Response, Outcome) {
+        let mut v = json!({
+            "changed": changed,
+            "revision": self.control.revision(),
+            "state": self.control.state_json(now_ms),
+        });
+        if let Some(n) = vcore_note {
+            v["video_core"] = Value::String(n);
+        }
+        (
+            Response::json(200, &v),
+            Outcome {
+                scene_changed: changed,
+            },
+        )
     }
 
     fn list_shows(&self) -> Value {
@@ -697,134 +949,31 @@ impl Hub {
             Err(e) => (show_refused(&e), none),
         }
     }
+}
 
-    fn vcore_call<F>(&mut self, now_ms: u64, f: F) -> Result<(), VcoreError>
-    where
-        F: FnOnce(&mut VcoreClient) -> Result<notele_ipc::vcore::Reply, VcoreError>,
-    {
-        let Some(vc) = &self.vcore else {
-            let e = VcoreError::Connect("no video_core.socket is configured".to_owned());
-            self.control.note_vcore_error(now_ms, e.to_string());
-            return Err(e);
-        };
-        let outcome = match vc.lock() {
-            Ok(mut vc) => f(&mut vc),
-            Err(_) => Err(VcoreError::Io("video core client lock poisoned".to_owned())),
-        };
-        match outcome {
-            Ok(reply) => {
-                self.control.note_vcore(now_ms, reply.status);
-                Ok(())
-            }
-            Err(e) => {
-                if e.is_connection() {
-                    self.control.note_vcore_error(now_ms, e.to_string());
-                }
-                Err(e)
-            }
-        }
+/// The `name` of a `PUT /channels/{ch}/source` body.
+fn source_name(body: &Value) -> Result<String, Response> {
+    let Some(name) = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(Response::json_error(
+            400,
+            "bad_request",
+            "body must be {\"name\": \"<source>\"}",
+            None,
+        ));
+    };
+    if name.len() > 256 {
+        return Err(Response::json_error(
+            400,
+            "bad_request",
+            "source name longer than 256 bytes",
+            None,
+        ));
     }
-
-    fn clean(&mut self, now_ms: u64) -> (Response, Outcome) {
-        // The safe direction: state first, so the render drops every graphic
-        // even if the core is unreachable; then the core, which is the
-        // authority for the mix.
-        let changed = self.control.clean(now_ms);
-        let core = self.vcore_call(now_ms, |vc| vc.mix_disable());
-        let note = match core {
-            Ok(()) => "ok".to_owned(),
-            Err(e) => format!("mix disable not confirmed: {e}"),
-        };
-        self.mutation(Ok(changed), Some(note), now_ms)
-    }
-
-    fn normal(&mut self, if_revision: Option<u64>, now_ms: u64) -> (Response, Outcome) {
-        if let Some(r) = if_revision
-            && r != self.control.revision()
-        {
-            return (
-                refusal(&Refusal::Revision {
-                    expected: r,
-                    current: self.control.revision(),
-                }),
-                Outcome::default(),
-            );
-        }
-        // The core first: the mode only reads normal once the mix is back.
-        match self.vcore_call(now_ms, |vc| vc.mix_enable()) {
-            Ok(()) => {
-                let r = self.control.normal(now_ms, None);
-                self.mutation(r, Some("ok".to_owned()), now_ms)
-            }
-            Err(e) => (
-                Response::json_error(
-                    503,
-                    "video_core_unavailable",
-                    &format!(
-                        "mix enable not confirmed, output stays {}: {e}",
-                        self.control.output().as_str()
-                    ),
-                    None,
-                ),
-                Outcome::default(),
-            ),
-        }
-    }
-
-    fn list_sources(&mut self, now_ms: u64) -> Value {
-        // The core answers NOT_AVAILABLE until card M4-07 gives it an NDI
-        // input; a list reply format is defined there. Until then the honest
-        // answer is "not available" with the reason.
-        match self.vcore_call(now_ms, |vc| vc.list_sources()) {
-            Ok(()) => json!({ "available": true, "message": null, "sources": [] }),
-            Err(e) => json!({ "available": false, "message": e.to_string(), "sources": [] }),
-        }
-    }
-
-    fn select_source(&mut self, body: &Value, now_ms: u64) -> (Response, Outcome) {
-        let Some(name) = body
-            .get("name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        else {
-            return (
-                Response::json_error(
-                    400,
-                    "bad_request",
-                    "body must be {\"name\": \"<source>\"}",
-                    None,
-                ),
-                Outcome::default(),
-            );
-        };
-        if name.len() > 256 {
-            return (
-                Response::json_error(
-                    400,
-                    "bad_request",
-                    "source name longer than 256 bytes",
-                    None,
-                ),
-                Outcome::default(),
-            );
-        }
-        let name = name.to_owned();
-        let result = self.vcore_call(now_ms, |vc| vc.select_source(&name));
-        match result {
-            Ok(()) => self.mutation(Ok(true), Some("ok".to_owned()), now_ms),
-            Err(e) => {
-                let (status, code) = match e {
-                    VcoreError::NotAvailable => (503, "not_available"),
-                    VcoreError::BadRequest => (400, "bad_request"),
-                    _ => (503, "video_core_unavailable"),
-                };
-                (
-                    Response::json_error(status, code, &e.to_string(), None),
-                    Outcome::default(),
-                )
-            }
-        }
-    }
+    Ok(name.to_owned())
 }
 
 impl Route {
@@ -1169,5 +1318,88 @@ mod tests {
         drop(rx);
         h.push_metrics(4);
         assert!(h.subscribers.is_empty());
+    }
+
+    #[test]
+    fn core_turns_are_served_in_ticket_order_and_survive_a_panic() {
+        let turns = Arc::new(CoreTurns::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // Tickets drawn 0, 1, 2 (as under the hub lock); the threads start
+        // in reverse order and the later ones sleep less, so only the
+        // ticket order can explain a sorted result.
+        let tickets: Vec<u64> = (0..3).map(|_| turns.draw()).collect();
+        let mut handles = Vec::new();
+        for (i, t) in tickets.iter().enumerate().rev() {
+            let turns = turns.clone();
+            let order = order.clone();
+            let t = *t;
+            handles.push(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(5 * i as u64));
+                let _turn = Turn::take(&turns, t);
+                order.lock().unwrap().push(t);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2]);
+        // A turn whose holder panics is still released.
+        let t = turns.draw();
+        let turns2 = turns.clone();
+        let r = std::thread::spawn(move || {
+            let _turn = Turn::take(&turns2, t);
+            panic!("holder died");
+        })
+        .join();
+        assert!(r.is_err());
+        let t = turns.draw();
+        let _turn = Turn::take(&turns, t); // would hang if the panic lost the turn
+    }
+
+    #[test]
+    fn begin_defers_core_commands_and_finish_replies() {
+        let mut h = hub();
+        // A read is done in one step.
+        let r = req("GET", "/api/v1/health", "");
+        assert!(matches!(h.begin(&r, "/health", 1), Step::Done(..)));
+        // CLEAN: the state is clean before the core is asked, the ticket is
+        // drawn, and the reply carries the core's verdict.
+        call(&mut h, "POST", "/api/v1/take", "");
+        let r = req("POST", "/api/v1/output/clean", "");
+        let Step::Core { pending, ticket } = h.begin(&r, "/output/clean", 2) else {
+            panic!("CLEAN must defer the core command");
+        };
+        assert_eq!(pending, Pending::MixDisable { changed: true });
+        assert_eq!(ticket, 0);
+        assert_eq!(h.control.output(), OutputMode::Clean);
+        assert!(h.control.taken().is_empty());
+        let result = {
+            let _turn = Turn::take(&h.turns, ticket);
+            run_core(h.vcore.as_ref(), &pending)
+        };
+        assert!(result.is_err());
+        let (resp, out) = h.finish(pending, result, 3);
+        assert_eq!(resp.status, 200);
+        assert!(out.scene_changed);
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(
+            v["video_core"]
+                .as_str()
+                .unwrap()
+                .starts_with("mix disable not confirmed")
+        );
+        // NORMAL defers too and leaves the mode alone until the core says
+        // yes.
+        let r = req("POST", "/api/v1/output/normal", "");
+        let Step::Core { pending, ticket } = h.begin(&r, "/output/normal", 4) else {
+            panic!("NORMAL must defer the core command");
+        };
+        assert_eq!(pending, Pending::MixEnable);
+        assert_eq!(ticket, 1);
+        assert_eq!(h.control.output(), OutputMode::Clean);
+        let (resp, _) = h.finish(pending, Err(VcoreError::Timeout), 5);
+        assert_eq!(resp.status, 503);
+        assert_eq!(h.control.output(), OutputMode::Clean);
     }
 }
