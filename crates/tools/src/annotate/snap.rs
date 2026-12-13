@@ -900,6 +900,25 @@ fn fit_line(
         .map(|q| ((q.0 - c.0) * nn.0 + (q.1 - c.1) * nn.1).powi(2))
         .sum();
     let rms = (ss / pts.len() as f64).sqrt();
+    if std::env::var_os("NOTELE_ANNOTATE_DEBUG_FIT").is_some() {
+        let res: Vec<String> = pts
+            .iter()
+            .map(|q| {
+                format!(
+                    "{:.1}:{:+.3}",
+                    (q.0 - c.0) * dd.0 + (q.1 - c.1) * dd.1,
+                    (q.0 - c.0) * nn.0 + (q.1 - c.1) * nn.1
+                )
+            })
+            .collect();
+        eprintln!(
+            "fit_line: len {len} p ({:.2},{:.2}) kept {}/{tried} width {med:.2} rms {rms:.3} residuals(along:across) {}",
+            p.0,
+            p.1,
+            pts.len(),
+            res.join(" ")
+        );
+    }
     // Quality gates: a clean stripe fits to a few hundredths of a pixel
     // over most of the window; anything else is refused, not guessed.
     if rms > MAX_FIT_RMS_PX || (pts.len() as f64) < MIN_KEPT_FRACTION * tried as f64 {

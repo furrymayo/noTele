@@ -2419,3 +2419,109 @@ fn check_against_a_clip_refuses_another_identity() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Audit A2 (card M2-13a round 1): on main, `annotate simulate` on the
+/// bb-ncaa clip of seed 1 (120 frames, mixed motion, 6 occluders, gloss
+/// 0.3, frames 0, 30, 60, 90 and 119 at the default 3 px click error)
+/// placed sample 0 of `restricted_area_straight#0.1` on frame 90 0.721 px
+/// off. The sample was planned 1.3 px from the straight's tangent junction
+/// with the restricted-area arc; the click error carried the click 0.65 px
+/// past the straight's end onto the arc, whose paint continues the
+/// straight to within 0.1 px, and the snap placed it on that paint 0.11 px
+/// from the true line but 0.72 px beyond the marking's painted extent. The
+/// same five frames are rendered here (with their mattes, as the file
+/// path has them) and annotated by the same simulated clicks: nothing may
+/// be placed over the limit.
+#[test]
+fn a2_a_sample_at_a_tangent_junction_is_not_misplaced() {
+    let (sport, idx) = bb("bb-ncaa");
+    let opts = Options {
+        motion: Motion::Mixed,
+        occluders: 6,
+        surface: SurfaceChoice::Flat,
+        floor: FloorKind::Hardwood,
+        gloss: Some(0.3),
+        ..Options::default()
+    };
+    let frames = [0u32, 30, 60, 90, 119];
+    let (spec, field) = prepare(&sport, 1, 120, &opts);
+    let scene = Scene::new(&spec, &field);
+    let window = Window::full(spec.raster);
+    let dir = temp_dir("a2");
+    std::fs::create_dir_all(dir.join("matte")).unwrap();
+    let mut cams = vec![None; 120];
+    let mut vis = vec![BTreeMap::new(); 120];
+    let mut lumas = Vec::new();
+    for &n in &frames {
+        let full = render_frame(&scene, n, Shading::Full, window, 0).unwrap();
+        let clean = render_frame(&scene, n, Shading::Clean, window, 0).unwrap();
+        let planar = colour::to_planar(
+            &full.rgb,
+            spec.raster.width,
+            spec.raster.height,
+            Some((spec.seed, n, &spec.noise)),
+        );
+        crate::synth::write_matte_pgm(
+            &dir.join(format!("matte/{n:06}.pgm")),
+            &full.matte,
+            spec.raster.width,
+            spec.raster.height,
+        )
+        .unwrap();
+        vis[n as usize] = truth::visibility(&scene, &clean, &full.matte)
+            .into_iter()
+            .map(|v| {
+                (
+                    v.id,
+                    if v.coverage_px > 0.0 {
+                        v.visible_px / v.coverage_px
+                    } else {
+                        0.0
+                    },
+                )
+            })
+            .collect();
+        cams[n as usize] = spec.camera_at(frame_time_s(n));
+        lumas.push(clip::luma_of(&planar));
+    }
+    let t = SynthTruth::from_parts("bb-ncaa", spec.surface.clone(), cams, vis);
+    let c = ClipSource {
+        video: dir.join("clip.mov"),
+        synth_dir: Some(dir.clone()),
+        root: dir.clone(),
+        rel: "audit-s1".into(),
+        width: spec.raster.width,
+        height: spec.raster.height,
+        frames: 120,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: "0".repeat(64),
+    };
+    let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    let (a, counts) = simulate::simulate(&c, &t, &idx, base, &frames, &lumas, 3.0, 1);
+    println!(
+        "{} features, {} refused, {} frames annotated",
+        counts.features,
+        counts.snap_failures.len(),
+        a.frames.len()
+    );
+    assert!(counts.features - counts.snap_failures.len() >= 10);
+    let (misses, errors) = t.compare(&a, &idx);
+    assert!(errors.is_empty(), "{errors:?}");
+    let s = stats(&misses.iter().map(|m| m.error_px).collect::<Vec<_>>());
+    println!(
+        "{} positions, max {:.3} px, rms {:.3} px, p95 {:.3} px",
+        s.count, s.max, s.rms, s.p95
+    );
+    let over: Vec<String> = misses
+        .iter()
+        .filter(|m| m.error_px > TRUTH_LIMIT_PX)
+        .map(|m| format!("frame {} {}: {:.3} px", m.frame, m.what, m.error_px))
+        .collect();
+    assert!(
+        over.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        over.join("\n")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
