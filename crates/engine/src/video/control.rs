@@ -472,7 +472,10 @@ mod tests {
         assert!(decode_reply(&bytes[..bytes.len() - 1]).is_err());
         let mut list = Reply::new(2, result::OK);
         list.sources = Some(vec![
-            ("HOST (Cam 1)".to_owned(), "ndi://cam1.example:5961".to_owned()),
+            (
+                "HOST (Cam 1)".to_owned(),
+                "ndi://cam1.example:5961".to_owned(),
+            ),
             ("HOST (Cam 2)".to_owned(), String::new()),
         ]);
         assert_eq!(decode_reply(&encode_reply(&list)).unwrap(), list);
