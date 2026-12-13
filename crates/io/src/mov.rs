@@ -1,12 +1,14 @@
 //! The colour atom fix-up of written QuickTime files.
 //!
-//! `qtmux` describes colour with a QuickTime `colr` atom of type `nclc`
-//! (primaries, transfer, matrix), which has no range field: `ffprobe` then
-//! reports the range of a v210 file as unknown. The house format is limited
+//! `qtmux`, and FFmpeg's `mov` muxer, describe colour with a QuickTime
+//! `colr` atom of type `nclc` (primaries, transfer, matrix), which has no
+//! range field: `ffprobe` then reports the range of a v210 file, and of a
+//! ProRes file on FFmpeg before 9, as unknown. The house format is limited
 //! range (SPEC §6.1), so after the muxer has finished, [`tag_limited_range`]
 //! rewrites the video sample entry's `nclc` as an `nclx` (the same three
 //! codes plus `full_range_flag = 0`), the form the SYN-P1 generator writes
-//! (`crates/tools/src/synth/mov.rs`). The atom grows by one byte; the
+//! (`crates/tools/src/synth/mov.rs`). Used by the file backend's output and
+//! by `notele-tools ingest`; std only, so it needs no feature. The atom grows by one byte; the
 //! sizes of its ancestors grow with it. The `moov` atom must be the file's
 //! last top-level atom (qtmux's default, `faststart` off), so no sample
 //! offset moves; any other layout is refused, never guessed at.
@@ -72,7 +74,7 @@ fn add_one(b: &mut [u8], at: usize) {
 /// Rewrites `moov` in memory: the video track's `colr nclc` becomes `colr
 /// nclx` with `full_range_flag = 0`. Returns the new `moov`, or `None` if
 /// it is already `nclx` and limited. The codes must be BT.709 (1, 1, 1).
-pub(super) fn retag_moov(moov: &[u8]) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn retag_moov(moov: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let bad = |what: &str| format!("unexpected moov layout: {what}");
     let mut path = vec![0usize];
     let mut video_trak = None;
@@ -151,7 +153,7 @@ pub(super) fn retag_moov(moov: &[u8]) -> Result<Option<Vec<u8>>, String> {
 
 /// Tags the finished file at `path` as limited range (see the module
 /// documentation).
-pub(super) fn tag_limited_range(path: &Path) -> Result<(), IoError> {
+pub fn tag_limited_range(path: &Path) -> Result<(), IoError> {
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)

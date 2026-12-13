@@ -899,6 +899,16 @@ fn remuxes_prores_hq_bit_identically_with_bt709_tags() {
     );
     assert_eq!(prores_profile(&out).unwrap(), "HQ");
     assert_eq!(framemd5(&input).unwrap(), framemd5(&out).unwrap());
+    // The range is in the file whatever FFmpeg wrote: an `nclx` colour atom
+    // with full-range flag 0, never the range-less `nclc` FFmpeg's mov
+    // muxer writes (FFmpeg 8 and earlier read that as range unknown; CI).
+    let bytes = std::fs::read(&out).unwrap();
+    let at = bytes
+        .windows(8)
+        .position(|w| w == b"colrnclx")
+        .expect("no nclx colr atom in the ingested file");
+    assert_eq!(&bytes[at + 8..at + 15], &[0, 1, 0, 1, 0, 1, 0]);
+    assert!(!bytes.windows(8).any(|w| w == b"colrnclc"));
     let side = read_sidecar(&out);
     assert_eq!(side["plan"], "remux");
     assert_eq!(side["frames"], 8);

@@ -33,7 +33,6 @@
 //! none; the output refuses frames that carry audio or ancillary packets.
 
 mod input;
-mod mov;
 mod output;
 
 #[cfg(test)]

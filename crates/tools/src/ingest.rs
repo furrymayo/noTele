@@ -601,6 +601,13 @@ fn ingest(a: &IngestArgs) -> Result<bool, String> {
     if let Err(e) = run_ffmpeg(&args) {
         return refuse(&format!("{e}\n  command: {cmd}"), a.keep_failed);
     }
+    // FFmpeg's mov muxer writes a range-less `nclc` colour atom, and FFmpeg
+    // before 9 reports a ProRes file's range as unknown: state limited
+    // range in the file, as the file backend does for its own output
+    // (notele-io `mov`). Sample data and offsets do not move.
+    if let Err(e) = notele_io::mov::tag_limited_range(&tmp) {
+        return refuse(&e.to_string(), a.keep_failed);
+    }
     let encode_ms = t1.elapsed().as_millis();
 
     // 4. Checks on what was written.

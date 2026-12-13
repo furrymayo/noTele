@@ -233,8 +233,15 @@ if [ "$self_test" -eq 1 ]; then
     # In the footage directory only the internal format passes: tagged
     # ProRes 422 HQ (what ingest and record-ndi write), here one .mov and one
     # .mxf (no nb_frames in the container: the count comes from a decode).
-    d="$base/probe-ok"; mkdir -p "$d/m" "$d/f"
-    gen "$d" ok-prores-001.mov 4 "$SRC" "${SETP[@]}" "${PRORES[@]}" "${TAGS[@]}"
+    # The .mov comes through `notele-tools ingest`, as a clip reaches the
+    # footage directory: FFmpeg's mov muxer writes a range-less colour atom
+    # (nclc), and FFmpeg 8 and earlier (CI) read such a .mov as range unknown.
+    d="$base/probe-ok"; mkdir -p "$d/m" "$d/f" "$d/ing"
+    gen "$d" cam-prores.mov 4 "$SRC" "${PRORES[@]}"
+    "${tools_cmd[@]}" ingest "$d/f/cam-prores.mov" --out "$d/ing/ok-prores-001.mov" >/dev/null 2>&1 \
+      && mv "$d/ing/ok-prores-001.mov" "$d/f/" \
+      || { echo "self-test FAIL: notele-tools ingest could not write the fixture ok-prores-001.mov" >&2; fails=$((fails + 1)); }
+    rm -f "$d/f/cam-prores.mov"
     gen "$d" ok-prores-002.mxf 4 "$SRC" "${SETP[@]}" "${PRORES[@]}" "${TAGS[@]}"
     manifest_for "$d"
     expect_probe 0 probe-ok "ok-prores-001.mov: ACCEPT: 1920x1080p59.94 ProRes 422 HQ 4:2:2 10-bit" \

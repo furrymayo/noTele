@@ -215,7 +215,7 @@ impl FileOutput {
         }
         // qtmux's colour atom has no range field; the house format is
         // limited range, so say so in the file (module `mov`).
-        super::mov::tag_limited_range(&self.path)?;
+        crate::mov::tag_limited_range(&self.path)?;
         let back = FileInput::open(&self.path)?;
         let frames_in_file = back.info().expected_frames.ok_or_else(|| {
             IoError::Device(format!(

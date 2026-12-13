@@ -9,7 +9,7 @@ license.workspace = true
 [features]
 # `eval fileio` (T-FILEIO, card M2-06): the GStreamer file backend of
 # notele-io. Off by default so the tools build without GStreamer.
-fileio = ["dep:notele-io", "notele-io/file"]
+fileio = ["notele-io/file"]
 # `record-ndi` (card M2-01): the NDI input of notele-io (GStreamer's NDI
 # plugin, NDI runtime loaded at run time; D-009, D-029). Builds wherever
 # `fileio` builds; without the plugin or runtime it reports "NDI unavailable".
@@ -19,7 +19,7 @@ ndi = ["fileio", "notele-io/ndi"]
 notele-core = { path = "../core" }
 notele-matte = { path = "../matte" }
 notele-render = { path = "../render" }
-notele-io = { path = "../io", optional = true }
+notele-io = { path = "../io" }
 # float_roundtrip: the ground-truth reader must parse every f64 back to the
 # exact value the writer printed (docs/DECISIONS.md D-022); the default parser
 # can be off by one ulp. No extra crates.

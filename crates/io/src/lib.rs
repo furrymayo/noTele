@@ -21,6 +21,7 @@ pub mod file;
 #[cfg(feature = "ndi")]
 pub mod ndi;
 
+pub mod mov;
 pub mod sim;
 pub mod v210;
 
