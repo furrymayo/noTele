@@ -74,6 +74,12 @@ pub struct NdiOutputSummary {
     pub frames_dropped: u64,
     /// Frames sent with silence in place of missing audio.
     pub silence_frames: u64,
+    /// Frames whose audio was short of the cadence and padded with silence
+    /// to the frame's full duration.
+    pub audio_padded_frames: u64,
+    /// Frames whose audio was not sent (every audio buffer still with the
+    /// sender).
+    pub audio_dropped_frames: u64,
     /// Frames whose ancillary packets were dropped (NDI carries none).
     pub anc_dropped_frames: u64,
     pub audio_channels: u16,
@@ -87,14 +93,39 @@ pub struct NdiOutput {
     video: gst_app::AppSrc,
     audio: Option<gst_app::AppSrc>,
     pool: gst::BufferPool,
+    /// Audio buffers, one per frame, so audio allocates nothing either.
+    audio_pool: Option<gst::BufferPool>,
     opts: OutputOptions,
     presented: u64,
     dropped: u64,
     silence_frames: u64,
+    /// Frames whose short audio was padded to the cadence.
+    audio_padded: u64,
+    /// Frames whose audio was not sent because every audio buffer was
+    /// still with the sender.
+    audio_dropped: u64,
     anc_dropped_frames: u64,
     sent: Arc<AtomicU64>,
-    audio_scratch: Vec<u8>,
     finished: bool,
+}
+
+/// Most samples per channel in one frame (801 at 59.94 Hz).
+const MAX_AUDIO_SAMPLES: usize = 801;
+
+/// An active pool of `count` buffers of `bytes`.
+fn make_pool(
+    caps: Option<&gst::Caps>,
+    bytes: usize,
+    count: u32,
+) -> Result<gst::BufferPool, IoError> {
+    let pool = gst::BufferPool::new();
+    let mut cfg = pool.config();
+    cfg.set_params(caps, u32::try_from(bytes).unwrap_or(u32::MAX), count, count);
+    pool.set_config(cfg)
+        .map_err(|e| IoError::Device(format!("configuring a buffer pool: {e:?}")))?;
+    pool.set_active(true)
+        .map_err(|e| IoError::Device(format!("activating a buffer pool: {e:?}")))?;
+    Ok(pool)
 }
 
 fn uyvy_caps() -> gst::Caps {
@@ -140,6 +171,19 @@ impl NdiOutput {
         if opts.ndi_name.trim().is_empty() {
             return Err(IoError::Device("the NDI sender needs a name".into()));
         }
+        NdiOutput::build(opts, true)
+    }
+
+    /// The same output with `fakesink`s in place of the NDI sender (**not
+    /// NDI**): everything up to the sender runs (narrowing, the frame and
+    /// audio pools, the leaky queues), so the output thread's work can be
+    /// proven on any host, the allocation test among it.
+    pub fn create_test(opts: OutputOptions) -> Result<NdiOutput, IoError> {
+        crate::file::init()?;
+        NdiOutput::build(opts, false)
+    }
+
+    fn build(opts: OutputOptions, ndi: bool) -> Result<NdiOutput, IoError> {
         let video = gst_app::AppSrc::builder()
             .name("video")
             .caps(&uyvy_caps())
@@ -150,21 +194,38 @@ impl NdiOutput {
             .max_buffers(u64::from(opts.queue_frames.max(1)))
             .leaky_type(gst_app::AppLeakyType::Downstream)
             .build();
-        let combiner = crate::file::make("ndisinkcombiner", "combiner")?;
-        let sink = crate::file::make("ndisink", "ndisink")?;
-        sink.set_property("ndi-name", opts.ndi_name.as_str());
-        sink.set_property("sync", false);
-        sink.set_property("async", false);
         let pipeline = gst::Pipeline::with_name("notele-ndi-out");
-        pipeline
-            .add_many([video.upcast_ref(), &combiner, &sink])
-            .map_err(|e| IoError::Device(format!("building the NDI output: {e}")))?;
+        let fakesink = |name: &str| -> Result<gst::Element, IoError> {
+            let s = crate::file::make("fakesink", name)?;
+            s.set_property("sync", false);
+            s.set_property("async", false);
+            Ok(s)
+        };
+        // `combiner` is where audio is linked and where frames taken are
+        // counted: the NDI combiner, or the test's video sink.
+        let combiner = if ndi {
+            let combiner = crate::file::make("ndisinkcombiner", "combiner")?;
+            let sink = crate::file::make("ndisink", "ndisink")?;
+            sink.set_property("ndi-name", opts.ndi_name.as_str());
+            sink.set_property("sync", false);
+            sink.set_property("async", false);
+            pipeline
+                .add_many([video.upcast_ref(), &combiner, &sink])
+                .map_err(|e| IoError::Device(format!("building the NDI output: {e}")))?;
+            combiner
+                .link(&sink)
+                .map_err(|e| IoError::Device(format!("linking ndisink: {e}")))?;
+            combiner
+        } else {
+            let sink = fakesink("video_sink")?;
+            pipeline
+                .add_many([video.upcast_ref(), &sink])
+                .map_err(|e| IoError::Device(format!("building the test output: {e}")))?;
+            sink
+        };
         video
             .link(&combiner)
             .map_err(|e| IoError::Device(format!("linking the video source: {e}")))?;
-        combiner
-            .link(&sink)
-            .map_err(|e| IoError::Device(format!("linking ndisink: {e}")))?;
         let audio = if opts.audio_channels > 0 {
             let a = gst_app::AppSrc::builder()
                 .name("audio")
@@ -179,9 +240,18 @@ impl NdiOutput {
             pipeline
                 .add(&a)
                 .map_err(|e| IoError::Device(format!("building the NDI output: {e}")))?;
-            let pad = combiner
-                .request_pad_simple("audio")
-                .ok_or_else(|| IoError::Device("ndisinkcombiner has no audio pad".into()))?;
+            let pad = if ndi {
+                combiner
+                    .request_pad_simple("audio")
+                    .ok_or_else(|| IoError::Device("ndisinkcombiner has no audio pad".into()))?
+            } else {
+                let s = fakesink("audio_sink")?;
+                pipeline
+                    .add(&s)
+                    .map_err(|e| IoError::Device(format!("building the test output: {e}")))?;
+                s.static_pad("sink")
+                    .ok_or_else(|| IoError::Device("fakesink without a pad".into()))?
+            };
             let src_pad = a
                 .static_pad("src")
                 .ok_or_else(|| IoError::Device("audio appsrc without a pad".into()))?;
@@ -192,29 +262,35 @@ impl NdiOutput {
         } else {
             None
         };
-        // Frames the sender took: a probe on the combiner's output.
+        // Frames the sender took: a probe on the combiner's output (the
+        // test sink's input).
         let sent = Arc::new(AtomicU64::new(0));
-        if let Some(p) = combiner.static_pad("src") {
+        let counted = if ndi {
+            combiner.static_pad("src")
+        } else {
+            combiner.static_pad("sink")
+        };
+        if let Some(p) = counted {
             let s = Arc::clone(&sent);
             p.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 s.fetch_add(1, Ordering::Relaxed);
                 gst::PadProbeReturn::Ok
             });
         }
-        // A pool of frame buffers so the output thread allocates nothing
-        // per frame; empty pool = the sender is behind = drop (never wait).
-        let pool = gst::BufferPool::new();
-        let mut cfg = pool.config();
-        cfg.set_params(
-            Some(&uyvy_caps()),
-            u32::try_from(UYVY_BYTES).unwrap_or(u32::MAX),
-            opts.queue_frames.max(1) + 2,
-            opts.queue_frames.max(1) + 2,
-        );
-        pool.set_config(cfg)
-            .map_err(|e| IoError::Device(format!("configuring the frame pool: {e:?}")))?;
-        pool.set_active(true)
-            .map_err(|e| IoError::Device(format!("activating the frame pool: {e:?}")))?;
+        // Pools of frame and audio buffers so the output thread allocates
+        // nothing per frame; an empty pool = the sender is behind = drop
+        // (never wait).
+        let pool = make_pool(Some(&uyvy_caps()), UYVY_BYTES, opts.queue_frames.max(1) + 2)?;
+        let channels = usize::from(opts.audio_channels);
+        let audio_pool = if channels > 0 {
+            Some(make_pool(
+                Some(&audio_caps(opts.audio_channels)),
+                MAX_AUDIO_SAMPLES * channels * 4,
+                opts.queue_frames.max(1) * 2 + 2,
+            )?)
+        } else {
+            None
+        };
         if pipeline.set_state(gst::State::Playing).is_err() {
             let e = pipeline
                 .bus()
@@ -223,17 +299,18 @@ impl NdiOutput {
             let _ = pipeline.set_state(gst::State::Null);
             return Err(e);
         }
-        let channels = usize::from(opts.audio_channels);
         Ok(NdiOutput {
             pipeline,
             video,
             audio,
             pool,
-            audio_scratch: vec![0u8; 801 * channels * 4],
+            audio_pool,
             opts,
             presented: 0,
             dropped: 0,
             silence_frames: 0,
+            audio_padded: 0,
+            audio_dropped: 0,
             anc_dropped_frames: 0,
             sent,
             finished: false,
@@ -261,6 +338,9 @@ impl NdiOutput {
             &[gst::MessageType::Eos, gst::MessageType::Error],
         );
         let _ = self.pool.set_active(false);
+        if let Some(p) = &self.audio_pool {
+            let _ = p.set_active(false);
+        }
         let _ = self.pipeline.set_state(gst::State::Null);
         if let Some(m) = msg
             && let Some(e) = error_of(&m)
@@ -272,6 +352,8 @@ impl NdiOutput {
             frames_presented: self.presented,
             frames_dropped: self.dropped,
             silence_frames: self.silence_frames,
+            audio_padded_frames: self.audio_padded,
+            audio_dropped_frames: self.audio_dropped,
             anc_dropped_frames: self.anc_dropped_frames,
             audio_channels: self.opts.audio_channels,
             frames_sent: self.sent.load(Ordering::Relaxed),
@@ -289,6 +371,9 @@ impl NdiOutput {
 impl Drop for NdiOutput {
     fn drop(&mut self) {
         let _ = self.pool.set_active(false);
+        if let Some(p) = &self.audio_pool {
+            let _ = p.set_active(false);
+        }
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -382,37 +467,45 @@ impl VideoOutput for NdiOutput {
             self.dropped += 1;
         }
 
-        if let Some(a) = &self.audio {
+        if let (Some(a), Some(audio_pool)) = (&self.audio, &self.audio_pool) {
             let channels = usize::from(self.opts.audio_channels);
-            let have = frame.audio.len() / channels;
-            let samples = if have > 0 {
-                have.min(801)
-            } else {
+            let have = (frame.audio.len() / channels).min(MAX_AUDIO_SAMPLES);
+            let cadence = usize::try_from(super::live::audio_cadence(n)).unwrap_or(800);
+            // Every frame sends at least its cadence's worth (800 or 801),
+            // so the buffer's duration is the frame's: a short frame (an
+            // input underrun) is padded with silence, a frame without audio
+            // is all silence, and the combiner never waits on the pad.
+            let samples = have.max(cadence);
+            if have == 0 {
                 self.silence_frames += 1;
-                usize::try_from(super::live::audio_cadence(n)).unwrap_or(800)
-            };
+            } else if have < cadence {
+                self.audio_padded += 1;
+            }
             let bytes = samples * channels * 4;
-            let scratch = &mut self.audio_scratch[..bytes];
-            if have > 0 {
-                for (dst, &s) in scratch
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(frame.audio.iter().take(samples * channels))
-                {
-                    *dst = i24_to_f32(s).to_le_bytes();
+            let acquired = audio_pool.acquire_buffer(Some(
+                &gst::BufferPoolAcquireParams::with_flags(gst::BufferPoolAcquireFlags::DONTWAIT),
+            ));
+            match acquired {
+                Ok(mut ab) => {
+                    if let Some(b) = ab.get_mut() {
+                        b.set_size(bytes);
+                        b.set_pts(gst::ClockTime::from_nseconds(pts));
+                        b.set_duration(gst::ClockTime::from_nseconds(duration));
+                        if let Ok(mut map) = b.map_writable() {
+                            let out = map.as_mut_slice();
+                            let (chunks, _) = out.as_chunks_mut::<4>();
+                            let mut src = frame.audio.iter().take(have * channels);
+                            for dst in chunks.iter_mut() {
+                                *dst = src.next().map_or(0f32, |&s| i24_to_f32(s)).to_le_bytes();
+                            }
+                        }
+                    }
+                    // A refused audio buffer is not a video fault; the
+                    // combiner simply pairs the frame with no audio.
+                    let _ = a.push_buffer(ab);
                 }
-            } else {
-                scratch.fill(0);
+                Err(_) => self.audio_dropped += 1,
             }
-            let mut ab = gst::Buffer::from_slice(scratch.to_vec());
-            if let Some(b) = ab.get_mut() {
-                b.set_pts(gst::ClockTime::from_nseconds(pts));
-                b.set_duration(gst::ClockTime::from_nseconds(duration));
-            }
-            // A refused audio buffer is not a video fault; the combiner
-            // simply pairs the frame with no audio.
-            let _ = a.push_buffer(ab);
         }
         self.presented += 1;
         Ok(PresentReport {

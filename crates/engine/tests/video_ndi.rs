@@ -25,6 +25,7 @@ mod ndi {
     use notele_engine::video::core::{
         CoreError, CoreIo, VideoCore, counter, io_from_config, state,
     };
+    use notele_engine::video::events::flags;
     use notele_engine::video::sink::{NullSink, Sink};
     use notele_io::ndi::live::{LiveInput, LiveOptions, TEST_SINK_AUDIO, TEST_SINK_VIDEO};
     use notele_io::ndi::{Availability, availability};
@@ -307,6 +308,20 @@ mod ndi {
             "{:?}",
             s.notes
         );
+        // The label reaches the frame ring (FrameMeta::source_bit_depth = 8)
+        // and so every picture that went out carries it (review F3).
+        let pictures = s
+            .records
+            .iter()
+            .filter(|r| r.flags & flags::INPUT_BLACK == 0 && r.flags & flags::RING_MISS == 0)
+            .count();
+        let labelled = s
+            .records
+            .iter()
+            .filter(|r| r.flags & flags::SOURCE_8BIT != 0)
+            .count();
+        assert!(pictures as u64 >= frames * 3 / 4, "{}", s.text());
+        assert_eq!(labelled, pictures, "8-bit label on every picture out");
         assert!(
             s.notes
                 .iter()

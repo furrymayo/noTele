@@ -64,12 +64,13 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
 use notele_core::time::MonoNs;
 use notele_core::video::{AudioFormat, PixelLayout, VideoFormat};
 
 use super::{
-    Availability, NdiSender, OpenOptions, Samples, SenderRef, availability, copy_picture,
-    described, judge, list_senders,
+    Availability, Facts, NdiSender, OpenOptions, Samples, SenderRef, availability, check,
+    copy_picture, described, judge, senders_of, start_finder,
 };
 use crate::file::{FORMAT, FRAME_BYTES, StreamFormat, frame_index_at, frame_pts_ns};
 use crate::{CaptureInfo, FrameBufMut, IoError, SignalStatus, VideoInput};
@@ -361,8 +362,31 @@ struct Shared {
     /// swap under the lock), `capture` reads them with `try_lock`.
     sinks: Mutex<Option<Sinks>>,
     status: Mutex<LiveStatus>,
+    /// The caps of the last judged frame, handed over by the capture thread
+    /// (`try_lock`, a refcount); [`SourceHandle::status`] turns them into
+    /// words on its own thread.
+    last_caps: Mutex<Option<gst::Caps>>,
+    /// The persistent discovery (SPEC §12.3), started by the first list and
+    /// kept running so a later list answers at once.
+    finder: Mutex<Option<Finder>>,
     counts: Counters,
     cmd: Mutex<Option<mpsc::Sender<Cmd>>>,
+}
+
+/// A running NDI device provider and when it started.
+struct Finder {
+    provider: gst::DeviceProvider,
+    started: Instant,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Ok(mut f) = self.finder.lock()
+            && let Some(f) = f.take()
+        {
+            f.provider.stop();
+        }
+    }
 }
 
 impl Shared {
@@ -421,18 +445,52 @@ impl SourceHandle {
         tx.send(cmd).map_err(|_| IoError::Disconnected)
     }
 
-    /// Discovery (SPEC §12.3): the senders found within `wait`.
+    /// Discovery (SPEC §12.3): the senders found. The first call starts a
+    /// finder that keeps running for the life of the input and waits until
+    /// it has had `wait`; later calls answer at once with what it knows.
+    /// May wait: call it off any RT or control-serving thread.
     pub fn list(&self, wait: Duration) -> Result<Vec<NdiSender>, IoError> {
         self.shared.unavailable()?;
-        list_senders(wait)
+        let mut g = self
+            .shared
+            .finder
+            .lock()
+            .map_err(|_| IoError::Device("NDI finder lock poisoned".into()))?;
+        if g.is_none() {
+            *g = Some(Finder {
+                provider: start_finder()?,
+                started: Instant::now(),
+            });
+        }
+        let Some(f) = g.as_ref() else {
+            return Err(IoError::Device("NDI finder not running".into()));
+        };
+        let had = f.started.elapsed();
+        if had < wait {
+            std::thread::sleep(wait - had);
+        }
+        Ok(senders_of(&f.provider))
     }
 
+    /// What the control side can see; the words about the last format are
+    /// made here, on the caller's thread, from the caps the capture thread
+    /// handed over.
     pub fn status(&self) -> LiveStatus {
-        self.shared
+        let mut s = self
+            .shared
             .status
             .lock()
             .map(|s| s.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let caps = self.shared.last_caps.lock().ok().and_then(|g| g.clone());
+        if let Some(caps) = caps {
+            s.last_format = Some(caps.to_string());
+            s.last_problems = match StreamFormat::from_caps(&caps) {
+                Ok(f) => judge(&f).err().unwrap_or_default(),
+                Err(e) => vec![e.to_string()],
+            };
+        }
+        s
     }
 
     pub fn counts(&self) -> LiveCounts {
@@ -505,11 +563,17 @@ impl SourceHandle {
 }
 
 /// The last judgement, kept while the caps do not change so a steady stream
-/// allocates nothing per frame.
+/// does nothing per frame. Holds no Rust heap data: it is made on the
+/// capture thread (D-039 e).
 struct Judged {
+    /// A reference to the caps (GStreamer refcount, no copy).
     caps: gst::Caps,
-    format: StreamFormat,
-    result: Result<Samples, Vec<String>>,
+    /// The parsed caps the picture is mapped with.
+    vinfo: gst_video::VideoInfo,
+    /// How the samples are taken; `None` = refused.
+    samples: Option<Samples>,
+    /// What [`SignalStatus::WrongFormat`] carries when refused.
+    wrong: VideoFormat,
 }
 
 /// Sender audio on a 48 kHz grid.
@@ -590,11 +654,29 @@ impl AudioGrid {
             (None, _) => end,
         };
         if at > end + AUDIO_SLACK_SAMPLES {
-            // A gap: silence up to the new buffer, bounded by the FIFO.
             add(&c.audio_gaps, 1);
-            let gap = (at - end).min(self.max_samples as u64);
-            for _ in 0..gap * self.channels as u64 {
-                self.fifo.push_back(0);
+            let gap = at - end;
+            if gap + frames as u64 > self.max_samples as u64 {
+                // Longer than the FIFO holds: none of what is queued can
+                // sit next to the new buffer, and silence of the full gap
+                // would not fit. Re-anchor: the FIFO starts at the new
+                // buffer's own grid index, so the audio that follows stays
+                // on its timestamps (review F4).
+                self.fifo.clear();
+                self.head = at;
+            } else {
+                // A short gap: silence up to the new buffer. Room is made
+                // first (oldest out), so the FIFO never grows past its
+                // capacity on the capture thread.
+                let have = self.len();
+                let over = (have + gap).saturating_sub(self.max_samples as u64);
+                if over > 0 {
+                    self.pop_samples(over);
+                    add(&c.audio_overrun_samples, over);
+                }
+                for _ in 0..gap * self.channels as u64 {
+                    self.fifo.push_back(0);
+                }
             }
         } else if at + AUDIO_SLACK_SAMPLES < end {
             // Backwards: the sender restarted its clock. Start over.
@@ -602,15 +684,21 @@ impl AudioGrid {
             self.fifo.clear();
             self.head = at;
         }
+        let take = frames.min(self.max_samples);
+        if take < frames {
+            // One buffer longer than the FIFO: only its newest part is kept,
+            // at that part's own index.
+            self.fifo.clear();
+            self.head = self.head.max(at + (frames - take) as u64);
+        }
         // Make room, dropping the oldest: the newest audio goes with the
         // newest picture.
         let have = self.len() as usize;
-        if have + frames > self.max_samples {
-            let drop = (have + frames - self.max_samples).min(have);
+        if have + take > self.max_samples {
+            let drop = (have + take - self.max_samples).min(have);
             self.pop_samples(drop as u64);
             add(&c.audio_overrun_samples, drop as u64);
         }
-        let take = frames.min(self.max_samples);
         for f in frames - take..frames {
             for ch in 0..self.channels {
                 let v = if ch < src_channels {
@@ -684,6 +772,8 @@ pub struct LiveInput {
     first_pts: Option<u64>,
     last_index: Option<u64>,
     judged: Option<Judged>,
+    /// The last judged caps are not yet handed to `Shared::last_caps`.
+    caps_unreported: bool,
     audio: Option<AudioGrid>,
 }
 
@@ -707,9 +797,16 @@ impl LiveInput {
                 selected,
                 ..LiveStatus::default()
             }),
+            last_caps: Mutex::new(None),
+            finder: Mutex::new(None),
             counts: Counters::default(),
             cmd: Mutex::new(None),
         });
+        // Take each lock the capture thread uses once here: a platform mutex
+        // may be set up on first use, and that must not happen on the RT
+        // thread.
+        drop(shared.sinks.lock());
+        drop(shared.last_caps.lock());
         let (tx, rx) = mpsc::channel();
         if let Ok(mut g) = shared.cmd.lock() {
             *g = Some(tx.clone());
@@ -738,6 +835,7 @@ impl LiveInput {
             first_pts: None,
             last_index: None,
             judged: None,
+            caps_unreported: false,
             audio: (channels > 0).then(|| AudioGrid::new(channels)),
         };
         (input, SourceHandle { shared })
@@ -750,25 +848,37 @@ impl LiveInput {
     }
 
     /// Judges `caps`, reusing the last judgement when they are the same.
+    /// Allocates nothing from the Rust heap (the capture thread is RT,
+    /// SPEC §3.4): the rule is [`check`] on GStreamer's own parse, and the
+    /// words for the status are made by [`SourceHandle::status`] on the
+    /// caller's thread from the caps handed over here.
     fn judge_caps(&mut self, caps: &gst::CapsRef) -> Result<&Judged, IoError> {
         let same = self
             .judged
             .as_ref()
             .is_some_and(|j| j.caps.as_ref() == caps);
         if !same {
-            let format = StreamFormat::from_caps(caps)?;
-            let result = judge(&format);
-            let caps_str = caps.to_string();
-            let problems = result.as_ref().err().cloned().unwrap_or_default();
-            self.shared.with_status(|s| {
-                s.last_format = Some(caps_str);
-                s.last_problems = problems;
-            });
+            let vinfo = gst_video::VideoInfo::from_caps(caps)
+                .map_err(|e| IoError::Device(format!("unreadable video caps {caps}: {e}")))?;
+            let facts = Facts::of_info(&vinfo);
+            let (samples, missed) = check(&facts);
+            let wrong = described(&facts);
             self.judged = Some(Judged {
                 caps: caps.to_owned(),
-                format,
-                result,
+                vinfo,
+                samples: samples.filter(|_| missed == 0),
+                wrong,
             });
+            self.caps_unreported = true;
+        }
+        if self.caps_unreported
+            && let Some(j) = self.judged.as_ref()
+            && let Ok(mut g) = self.shared.last_caps.try_lock()
+        {
+            // A refcount, no copy; a busy lock (a status reader) is retried
+            // next frame.
+            *g = Some(j.caps.clone());
+            self.caps_unreported = false;
         }
         self.judged
             .as_ref()
@@ -916,13 +1026,15 @@ impl VideoInput for LiveInput {
 
         // The synchroniser: queue what arrived, discard above the cap, take
         // the oldest once primed (module documentation).
-        while let Some(s) = sinks.video.try_pull_sample(gst::ClockTime::ZERO) {
-            self.pending.push_back(s);
-        }
+        // Never more than QUEUE_CAP held, so the queue never grows on the
+        // capture thread: the oldest goes as a newer one comes in.
         let mut discarded = 0u64;
-        while self.pending.len() > QUEUE_CAP {
-            self.pending.pop_front();
-            discarded += 1;
+        while let Some(s) = sinks.video.try_pull_sample(gst::ClockTime::ZERO) {
+            if self.pending.len() >= QUEUE_CAP {
+                self.pending.pop_front();
+                discarded += 1;
+            }
+            self.pending.push_back(s);
         }
         if self.pending.len() >= PRIME_FRAMES {
             self.primed = true;
@@ -993,12 +1105,18 @@ impl VideoInput for LiveInput {
                     add(&c.sender_gaps, 1);
                 }
                 self.last_index = Some(idx);
+            } else {
+                // The sender's clock went back past its first frame (a
+                // restart): count from here, so later gaps still count.
+                add(&c.sender_gaps, 1);
+                self.first_pts = Some(pts);
+                self.last_index = Some(0);
             }
         }
         let judged = self.judge_caps(caps)?;
-        match judged.result {
-            Err(_) => {
-                let v = described(&judged.format);
+        match judged.samples {
+            None => {
+                let v = judged.wrong;
                 add(&c.wrong_format, 1);
                 self.last_valid = false;
                 self.held = 0;
@@ -1013,8 +1131,8 @@ impl VideoInput for LiveInput {
                     source_bit_depth: 10,
                 })
             }
-            Ok(samples) => {
-                copy_picture(caps, buffer, samples, into.video)?;
+            Some(samples) => {
+                copy_picture(&judged.vinfo, buffer, samples, into.video)?;
                 let depth = samples.bit_depth();
                 add(&c.frames, 1);
                 add(
@@ -1691,5 +1809,67 @@ mod tests {
             assert_eq!(valid, 30, "{c:?}");
             assert!(c.discarded >= 25, "{c:?}");
         }
+    }
+
+    /// Feeds `frames` host frames of mono audio stamped from grid index
+    /// `base` (the sample values encode their own index), pushed two frames
+    /// ahead of the window taken, as a sender does; returns the frames whose
+    /// audio was wrong or short. Asserts the FIFO never outgrows its
+    /// capacity (a reallocation would be an allocation on the capture
+    /// thread).
+    fn feed_grid(g: &mut AudioGrid, c: &Counters, base: u64, frames: u64) -> u64 {
+        let ns = |idx: u64| idx * NS_PER_S / HOUSE_RATE;
+        let code = |idx: u64| (idx % 4096) as i32;
+        let mk = |start: u64, n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| (code(start + i as u64) as f32 / 8_388_608.0).to_le_bytes())
+                .collect()
+        };
+        let cap = g.fifo.capacity();
+        let mut out = vec![0i32; MAX_SAMPLES_PER_FRAME];
+        let mut pushed = base;
+        let mut bad = 0;
+        for k in 0..frames {
+            let from = base + k * 4004 / 5;
+            let to = base + (k + 1) * 4004 / 5;
+            while pushed < to + 1602 {
+                g.push(Some(ns(pushed)), &mk(pushed, 800), 1, c);
+                pushed += 800;
+                assert!(g.fifo.len() <= g.max_samples * g.channels);
+                assert_eq!(g.fifo.capacity(), cap, "the FIFO reallocated");
+            }
+            let n = u64::from(g.take(ns(from), ns(to), &mut out, c));
+            let ok =
+                n == to - from && (0..n as usize).all(|i| out[i] >> 8 == code(from + i as u64));
+            if !ok {
+                bad += 1;
+            }
+        }
+        bad
+    }
+
+    /// Review F4: after a sender pause longer than the FIFO (8 frames), the
+    /// grid re-anchors on the new audio's timestamps; every window after the
+    /// pause is whole and in place. A short pause is filled with silence
+    /// and stays in place as well.
+    #[test]
+    fn audio_grid_stays_aligned_after_long_and_short_gaps() {
+        let c = Counters::default();
+        let mut g = AudioGrid::new(1);
+        assert_eq!(feed_grid(&mut g, &c, 0, 60), 0, "steady state");
+        // The sender pauses 10 s (picture and sound), then resumes.
+        let resume = 10 * HOUSE_RATE;
+        assert_eq!(
+            feed_grid(&mut g, &c, resume, 120),
+            0,
+            "after a 10 s pause: {:?}",
+            c.snapshot()
+        );
+        // A short pause (2400 samples after the last window, well inside the
+        // FIFO): silence, in place.
+        let resume2 = resume + 120 * 4004 / 5 + 1602 + 2400;
+        let short = feed_grid(&mut g, &c, resume2, 60);
+        assert_eq!(short, 0, "after a short pause: {:?}", c.snapshot());
+        assert!(c.snapshot().audio_gaps >= 2, "{:?}", c.snapshot());
     }
 }

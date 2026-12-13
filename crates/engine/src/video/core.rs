@@ -518,6 +518,8 @@ struct OutBuf {
     audio_len: AtomicU64,
     anc: WordBuf,
     anc_len: AtomicU64,
+    /// The source's bit depth before widening (`FrameMeta::source_bit_depth`).
+    depth: AtomicU64,
 }
 
 impl OutBuf {
@@ -529,6 +531,7 @@ impl OutBuf {
             audio_len: AtomicU64::new(0),
             anc: WordBuf::with_bytes(HOUSE_ANC_CAPACITY as usize),
             anc_len: AtomicU64::new(0),
+            depth: AtomicU64::new(10),
         }
     }
 }
@@ -802,6 +805,9 @@ impl Capturer {
             Ok(info) => {
                 meta.device_sequence = info.device_sequence;
                 meta.timecode = info.timecode;
+                // 8 for an 8-bit source widened to 10 (SPEC §6.1, D-017):
+                // every reader of the ring sees the label.
+                meta.source_bit_depth = info.source_bit_depth;
                 if let Some(p) = self.prev_seq
                     && info.device_sequence != p.wrapping_add(1)
                 {
@@ -887,6 +893,8 @@ struct Mixed {
     mix_start: MonoNs,
     mix_end: MonoNs,
     valid: bool,
+    /// `FrameMeta::source_bit_depth` of the frame.
+    depth: u8,
     audio_len: usize,
     anc_len: usize,
 }
@@ -910,6 +918,7 @@ impl Mixer {
             mix_start,
             mix_end: mix_start,
             valid: false,
+            depth: 10,
             audio_len: 0,
             anc_len: 0,
         };
@@ -927,6 +936,7 @@ impl Mixer {
             return Ok(m);
         }
         m.valid = true;
+        m.depth = info.meta.source_bit_depth;
         let pb = self.picture.len();
         self.picture.copy_from_slice(&self.ring.picture[..pb]);
         m.audio_len = avcodec::decode_audio(
@@ -1048,6 +1058,7 @@ impl Mixer {
             out.audio_len.store(n as u64, Ordering::Relaxed);
             out.anc.store_bytes(&self.ring.anc[..m.anc_len]);
             out.anc_len.store(m.anc_len as u64, Ordering::Relaxed);
+            out.depth.store(u64::from(m.depth), Ordering::Relaxed);
             out.kind.store(KIND_PICTURE, Ordering::Relaxed);
         } else {
             out.audio_len.store(0, Ordering::Relaxed);
@@ -1074,6 +1085,8 @@ struct Presenter {
     /// Signal and capture time of the last clean fallback read.
     fallback_signal: u64,
     fallback_captured_at: u64,
+    /// Source bit depth of the loaded picture.
+    depth: u8,
     period_ns: u64,
     /// RealTime: the output clock exists, so "mix late" and "present late"
     /// are judged and counted. Offline has no output clock (SPEC §3.5): the
@@ -1092,6 +1105,7 @@ impl Presenter {
             return false;
         }
         out.picture.load_bytes(&mut self.picture);
+        self.depth = u8::try_from(out.depth.load(Ordering::Relaxed)).unwrap_or(10);
         self.audio_len = (out.audio_len.load(Ordering::Relaxed) as usize).min(self.audio.len());
         out.audio.load_samples(&mut self.audio[..self.audio_len]);
         let n = (out.anc_len.load(Ordering::Relaxed) as usize).min(self.anc_bytes.len());
@@ -1117,6 +1131,7 @@ impl Presenter {
         }
         let pb = self.picture.len();
         self.picture.copy_from_slice(&ring.picture[..pb]);
+        self.depth = info.meta.source_bit_depth;
         self.audio_len =
             avcodec::decode_audio(&ring.audio[..info.audio_bytes as usize], &mut self.audio);
         self.anc_count = avcodec::decode_anc(&ring.anc[..info.anc_bytes as usize], &mut self.anc)
@@ -1228,6 +1243,9 @@ fn present_tick(
     }
     if black && rec.flags & flags::RING_MISS == 0 {
         rec.flags |= flags::INPUT_BLACK;
+    }
+    if !black && p.depth == 8 {
+        rec.flags |= flags::SOURCE_8BIT;
     }
     let tick = Tick {
         index: k,
@@ -1625,8 +1643,15 @@ impl VideoCore {
             // Inputs reuse the packets already here (SPEC §3.4). The sim
             // delivers two per frame and truncates a longer Vec, so start
             // with exactly its count; an input with more packets grows the
-            // Vec once, on its first frame.
-            anc: avcodec::anc_pool(CAPTURE_ANC_PACKETS),
+            // Vec once, on its first frame. NDI carries no ancillary data
+            // (SPEC §6.4): its input clears the Vec every frame, so it gets
+            // an empty one (clearing packets would free them on the RT
+            // capture thread).
+            anc: if cfg.input.kind == InputKind::Ndi {
+                Vec::new()
+            } else {
+                avcodec::anc_pool(CAPTURE_ANC_PACKETS)
+            },
             anc_bytes: vec![0u8; HOUSE_ANC_CAPACITY as usize],
             channels,
             prev_seq: None,
@@ -1660,6 +1685,7 @@ impl VideoCore {
             fallback: Some((out_reader, RingBuf::new(&spec)?)),
             fallback_signal: signal::VALID,
             fallback_captured_at: 0,
+            depth: 10,
             period_ns,
             timing_verdicts: cfg.mode == Mode::RealTime,
         };

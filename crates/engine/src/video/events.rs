@@ -238,6 +238,10 @@ pub mod flags {
     pub const OUTPUT_ERROR: u64 = 1 << 3;
     /// `present_end > tick_ideal + T` (RealTime only).
     pub const PRESENT_LATE: u64 = 1 << 4;
+    /// The picture that went out came from an 8-bit source, widened
+    /// `c10 = c8 * 4` (the ring's `source_bit_depth` was 8; SPEC §6.1,
+    /// D-017, D-039).
+    pub const SOURCE_8BIT: u64 = 1 << 5;
 }
 
 /// `signal` codes of a [`FrameRecord`].

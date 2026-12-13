@@ -1072,6 +1072,18 @@ impl NdiSink {
         })
     }
 
+    /// The NDI output's whole path into `fakesink`s, **not NDI**
+    /// (`NdiOutput::create_test`): for tests on a host without the runtime.
+    pub fn create_test(
+        opts: notele_io::ndi::output::OutputOptions,
+        lead_frames: u32,
+    ) -> Result<NdiSink, IoError> {
+        Ok(NdiSink {
+            out: notele_io::ndi::output::NdiOutput::create_test(opts)?,
+            lead_frames,
+        })
+    }
+
     fn present(
         &mut self,
         tick: Tick,
@@ -1090,12 +1102,14 @@ impl NdiSink {
             notes: vec![
                 "output: NDI, 8-bit on the wire (Planar16 narrowed c8 = c10 >> 2, D-017); no ancillary data over NDI (SPEC §6.4)".to_owned(),
                 format!(
-                    "ndi sender \"{}\": {} frames presented, {} taken by the sender, {} dropped (sender behind), {} with silence for missing audio, {} with ancillary packets dropped, {} audio channels",
+                    "ndi sender \"{}\": {} frames presented, {} taken by the sender, {} dropped (sender behind), {} with silence for missing audio, {} with short audio padded with silence, {} with audio dropped (sender behind), {} with ancillary packets dropped, {} audio channels",
                     s.ndi_name,
                     s.frames_presented,
                     s.frames_sent,
                     s.frames_dropped,
                     s.silence_frames,
+                    s.audio_padded_frames,
+                    s.audio_dropped_frames,
                     s.anc_dropped_frames,
                     s.audio_channels
                 ),
