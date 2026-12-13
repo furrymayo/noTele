@@ -56,8 +56,6 @@ pub const TEST_ID: &str = "T-MATTE";
 pub const OCCLUDER_PAINTED_LIMIT: f64 = 0.005;
 /// ACCEPTANCE T-MATTE: field pixels keyed foreground, of footprint pixels.
 pub const FIELD_HOLES_LIMIT: f64 = 0.02;
-/// Sub-suite the evaluation takes from a suite manifest.
-pub const SUB_SUITE: &str = "SYN-OCCL";
 /// Rows of the contact sheet.
 pub const SHEET_FRAMES: usize = 6;
 /// Half width of the preview stripe, metres.
@@ -129,21 +127,23 @@ pub fn resolve_clips(path: &Path) -> Result<(Vec<PathBuf>, String, Option<PathBu
     };
     if let Some(mp) = manifest {
         let m = suite::load_manifest(&mp)?;
+        let subs = m.suite.matte_sub_suites();
         let clips: Vec<PathBuf> = m
             .clips()
             .iter()
-            .filter(|c| c["sub_suite"] == SUB_SUITE)
+            .filter(|c| c["sub_suite"].as_str().is_some_and(|s| subs.contains(&s)))
             .map(|c| m.root.join(c["dir"].as_str().unwrap_or_default()))
             .collect();
         if clips.is_empty() {
             return Err(format!(
-                "{}: no {SUB_SUITE} clips in the manifest",
-                mp.display()
+                "{}: no {} clips in the manifest",
+                mp.display(),
+                subs.join("/")
             ));
         }
         return Ok((
             clips,
-            format!("{}-{}-{SUB_SUITE}", suite::SUITE, m.set.as_str()),
+            format!("{}-{}-{}", m.suite.as_str(), m.set.as_str(), subs.join("+")),
             Some(mp),
         ));
     }
@@ -193,6 +193,15 @@ pub struct Sums {
     /// Σ m k by occluder colour name.
     pub painted_by_colour: BTreeMap<String, f64>,
     pub frames: u64,
+    /// Reflection pixels (card M2-14, D-038 d; court clips): over
+    /// footprint pixels with a non-zero reflection mask `r` and no
+    /// occluder (`m = 0`), `Σ r` and `Σ r k` (reflection weight the keyer
+    /// classified as occluder) and the hard count of such pixels with
+    /// `k >= 0.5`. Reflections are floor, so these are holes by cause.
+    pub reflection: f64,
+    pub reflection_as_occluder: f64,
+    pub reflection_px: u64,
+    pub reflection_px_as_occluder_hard: u64,
 }
 
 impl Sums {
@@ -209,6 +218,16 @@ impl Sums {
             *self.painted_by_colour.entry(k.clone()).or_default() += v;
         }
         self.frames += o.frames;
+        self.reflection += o.reflection;
+        self.reflection_as_occluder += o.reflection_as_occluder;
+        self.reflection_px += o.reflection_px;
+        self.reflection_px_as_occluder_hard += o.reflection_px_as_occluder_hard;
+    }
+
+    /// `Σ r k / Σ r`: the share of reflection weight keyed as occluder
+    /// (0 when there is no reflection).
+    pub fn reflection_as_occluder_of_reflection(&self) -> f64 {
+        ratio(self.reflection_as_occluder, self.reflection)
     }
 
     pub fn occluder_painted(&self) -> f64 {
@@ -381,6 +400,7 @@ fn accumulate(
     matte: &[u16],
     cam: &CameraModel,
     occs: &[ImageOccluder],
+    reflection: Option<&[u16]>,
 ) -> (f64, f64) {
     let w = fp.width as usize;
     let mut painted = 0.0;
@@ -413,6 +433,19 @@ fn accumulate(
             let p = ImagePoint::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
             let name = attribute(p, occs).unwrap_or("unattributed");
             *sums.painted_by_colour.entry(name.to_owned()).or_default() += mk;
+        }
+        // Reflection pixels (floor, D-038 d) the keyer called occluder.
+        if let Some(r) = reflection
+            && r[i] > 0
+            && truth[i] == 0
+        {
+            let r = f64::from(r[i]) / 65535.0;
+            sums.reflection += r;
+            sums.reflection_as_occluder += r * (1.0 - k);
+            sums.reflection_px += 1;
+            if matte[i] < 32768 {
+                sums.reflection_px_as_occluder_hard += 1;
+            }
         }
     }
     let _ = cam;
@@ -543,7 +576,29 @@ fn eval_clip(
             integrity.stats_mismatches += 1;
         }
         let occs = project_occluders(&cam, &clip.occluders, &line["occluders"]);
-        let (fp_painted, fp_holes) = accumulate(&mut sums, &fp, &truth, &keyed.matte, &cam, &occs);
+        // The reflection mask of a court clip (D-038 d): a missing or
+        // misshapen file is an integrity failure, not a skip.
+        let reflection = if clip.has_reflection() {
+            match clip.reflection(n) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    eprintln!("eval matte: {id} frame {n}: {e}");
+                    integrity.missing_files += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let (fp_painted, fp_holes) = accumulate(
+            &mut sums,
+            &fp,
+            &truth,
+            &keyed.matte,
+            &cam,
+            &occs,
+            reflection.as_deref(),
+        );
         if fp_painted > worst_painted.value || n == 0 {
             worst_painted = Worst {
                 frame: n,
@@ -620,6 +675,13 @@ fn sums_json(s: &Sums, worst_painted: Option<Worst>, worst_holes: Option<Worst>)
         "pure_field_px": s.pure_field,
         "pure_field_px_holes_hard": s.pure_field_holes,
         "occluder_painted_by_colour": by_colour,
+        "reflection": {
+            "px": s.reflection_px,
+            "weight": s.reflection,
+            "as_occluder": s.reflection_as_occluder,
+            "as_occluder_of_reflection": s.reflection_as_occluder_of_reflection(),
+            "px_as_occluder_hard": s.reflection_px_as_occluder_hard,
+        },
         "worst_frame_occluder_painted": worst_painted.map(|w| json!({ "frame": w.frame, "value": w.value })),
         "worst_frame_field_holes": worst_holes.map(|w| json!({ "frame": w.frame, "value": w.value })),
     })
@@ -682,7 +744,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             let r = eval_clip(dir, &mut keyer, a.threads, &at, &mut integrity, &mut rows)?;
             let (mean, max) = mean_max(&r.gpu_ms);
             println!(
-                "T-MATTE: {} ({}/{}): {} frames, footprint {} px, occluder_px {:.1}: occluder_painted {:.5} (of occluder {:.4}), field_holes {:.5} (of field {:.4}); hard: {} of {} pure occluder px painted, {} of {} pure field px holes; worst frame painted {} ({:.5}) holes {} ({:.5}); keyer {:.2} ms mean {:.2} max (rough)",
+                "T-MATTE: {} ({}/{}): {} frames, footprint {} px, occluder_px {:.1}: occluder_painted {:.5} (of occluder {:.4}), field_holes {:.5} (of field {:.4}); hard: {} of {} pure occluder px painted, {} of {} pure field px holes; reflection px {} of which keyed occluder {} (weight share {:.4}); worst frame painted {} ({:.5}) holes {} ({:.5}); keyer {:.2} ms mean {:.2} max (rough)",
                 r.id,
                 ci + 1,
                 dirs.len(),
@@ -697,6 +759,9 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 r.sums.pure_occluder,
                 r.sums.pure_field_holes,
                 r.sums.pure_field,
+                r.sums.reflection_px,
+                r.sums.reflection_px_as_occluder_hard,
+                r.sums.reflection_as_occluder_of_reflection(),
                 r.worst_painted.frame,
                 r.worst_painted.value,
                 r.worst_holes.frame,
@@ -817,6 +882,27 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "ms",
         ),
         ("keyer_gpu_ms_max_not_a_timing_result".into(), gpu_max, "ms"),
+        // Reflection pixels (card M2-14, D-038 d): floor by definition, so
+        // a reflection the keyer calls occluder is a hole by cause. Its
+        // own number, not a gate: the Phase 1 keyer is not expected to
+        // pass reflections (the hardwood keyer, M2-15, is).
+        ("reflection_px".into(), total.reflection_px as f64, "count"),
+        ("reflection_weight".into(), total.reflection, "px"),
+        (
+            "reflection_as_occluder".into(),
+            total.reflection_as_occluder,
+            "px",
+        ),
+        (
+            "reflection_as_occluder_of_reflection".into(),
+            total.reflection_as_occluder_of_reflection(),
+            "ratio",
+        ),
+        (
+            "reflection_px_as_occluder_hard".into(),
+            total.reflection_px_as_occluder_hard as f64,
+            "count",
+        ),
     ];
     for (name, v) in &total.painted_by_colour {
         info.push((
@@ -848,6 +934,23 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             c.sums.footprint as f64,
             "count",
         ));
+        if c.sums.reflection_px > 0 {
+            info.push((
+                format!("{s}.reflection_px"),
+                c.sums.reflection_px as f64,
+                "count",
+            ));
+            info.push((
+                format!("{s}.reflection_as_occluder_of_reflection"),
+                c.sums.reflection_as_occluder_of_reflection(),
+                "ratio",
+            ));
+            info.push((
+                format!("{s}.reflection_px_as_occluder_hard"),
+                c.sums.reflection_px_as_occluder_hard as f64,
+                "count",
+            ));
+        }
         info.push((
             format!("{s}.worst_frame_occluder_painted"),
             c.worst_painted.value,
@@ -904,6 +1007,16 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         gpu_mean,
         gpu_max
     );
+    if total.reflection_px > 0 {
+        println!(
+            "T-MATTE: {dataset_id}: reflection (floor, D-038 d): {} px with a reflection mask, {} of them keyed occluder (hard); reflection weight {:.1} px of which keyed occluder {:.1} px ({:.4}); reported, not a gate",
+            total.reflection_px,
+            total.reflection_px_as_occluder_hard,
+            total.reflection,
+            total.reflection_as_occluder,
+            total.reflection_as_occluder_of_reflection()
+        );
+    }
     if !total.painted_by_colour.is_empty() {
         let mut parts: Vec<(f64, String)> = total
             .painted_by_colour
@@ -1004,7 +1117,7 @@ mod tests {
         let cam = notele_core::conformance::random_camera(
             &mut notele_core::conformance::SplitMix64::new(1),
         );
-        let (p, h) = accumulate(&mut s, &fp, &truth, &matte, &cam, &[]);
+        let (p, h) = accumulate(&mut s, &fp, &truth, &matte, &cam, &[], None);
         assert_eq!(s.footprint, 3);
         let m2 = 32768.0 / 65535.0;
         assert!((s.painted - (1.0 + m2 * m2)).abs() < 1e-9);

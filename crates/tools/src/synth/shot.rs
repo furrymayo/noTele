@@ -29,6 +29,54 @@ pub fn frame_time_s(n: u32) -> f64 {
     f64::from(n) * f64::from(RATE.den) / f64::from(RATE.num)
 }
 
+/// Displacement of the view against a reference camera (card M2-14, the
+/// locked-camera ground truth of ACCEPTANCE T-STILL): on a 4 x 4 grid of
+/// picture points, the surface point the reference camera sees there is
+/// projected through `cam`; returns the median and the maximum distance
+/// from the grid point, pixels, over the points that meet the surface in
+/// both, `None` if fewer than half do.
+pub fn view_displacement_px(
+    reference: &CameraModel,
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+) -> Option<(f64, f64)> {
+    const N: u32 = 4;
+    let (w, h) = (
+        f64::from(reference.raster.width),
+        f64::from(reference.raster.height),
+    );
+    let mut d = Vec::with_capacity((N * N) as usize);
+    for j in 0..N {
+        for i in 0..N {
+            let p = ImagePoint::new(
+                (f64::from(i) + 0.5) * w / f64::from(N),
+                (f64::from(j) + 0.5) * h / f64::from(N),
+            );
+            let Some(q) = reference
+                .pixel_ray(p)
+                .and_then(|r| surface.intersect(&r))
+                .and_then(|s| cam.project(s))
+            else {
+                continue;
+            };
+            let dist = q.distance(p);
+            if dist.is_finite() {
+                d.push(dist);
+            }
+        }
+    }
+    if d.len() * 2 < (N * N) as usize {
+        return None;
+    }
+    d.sort_by(f64::total_cmp);
+    let median = if d.len().is_multiple_of(2) {
+        0.5 * (d[d.len() / 2 - 1] + d[d.len() / 2])
+    } else {
+        d[d.len() / 2]
+    };
+    Some((median, d[d.len() - 1]))
+}
+
 /// The camera path family (`--motion`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -319,8 +367,26 @@ pub struct TurfSpec {
 /// A generic logo shape (D6: no letters, no marks).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LogoShape {
-    Ring { outer_m: f64, inner_m: f64 },
-    Diamond { half_x_m: f64, half_y_m: f64 },
+    Ring {
+        outer_m: f64,
+        inner_m: f64,
+    },
+    Diamond {
+        half_x_m: f64,
+        half_y_m: f64,
+    },
+    /// A generated test image (`notele-tools testimage`, card M2-12) over
+    /// the axis-aligned rectangle `centre +- half` (card M2-14): image
+    /// column `u` runs along `+x`, row `v` toward `-y` (SPEC §9.1), the
+    /// texels regenerated in the renderer from `seed` and the size, so no
+    /// file is needed and `clip.json` carries the recipe (D-036 c).
+    Image {
+        seed: u64,
+        width: u32,
+        height: u32,
+        half_x_m: f64,
+        half_y_m: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -362,6 +428,29 @@ pub struct Extender {
     pub factor: f64,
 }
 
+/// A slow drift of the mount's attitude (card M2-14, `SYN-BB-GATEOFF`
+/// "drift"): from `t_s` on, the true attitude is the nominal one plus
+/// `rate * (t - t_s)` per axis, while pan and tilt keep following the path
+/// as aimed from the nominal mount. The ground truth records the true
+/// mount per frame and the view displacement against frame 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MountDrift {
+    pub t_s: f64,
+    pub roll_rate_rad_s: f64,
+    pub pitch_rate_rad_s: f64,
+}
+
+/// A sinusoidal shake of the mount's attitude (card M2-14,
+/// `SYN-BB-GATEOFF` "shake"): from `t_s` on, pitch adds
+/// `amp * sin(2 pi hz (t - t_s))` and roll `amp * roll_share * cos(...)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MountShake {
+    pub t_s: f64,
+    pub amp_rad: f64,
+    pub hz: f64,
+    pub roll_share: f64,
+}
+
 /// A generic crowd texture on the surround (card M1-05, `SYN-GATEOFF`
 /// "crowd"): beyond `margin_m` outside the field extent the surround is
 /// cells of `cell_m` with colours drawn from a fixed palette by the counter
@@ -395,6 +484,10 @@ pub struct ShotSpec {
     /// The court floor (card M2-11): `Some` for a hardwood floor, `None`
     /// for turf.
     pub court: Option<CourtSpec>,
+    /// Locked-camera disturbances (card M2-14); `None` on every generated
+    /// shot, set by the suite builder.
+    pub mount_drift: Option<MountDrift>,
+    pub mount_shake: Option<MountShake>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -605,6 +698,8 @@ impl ShotSpec {
             extender: None,
             crowd: None,
             court: None,
+            mount_drift: None,
+            mount_shake: None,
         }
     }
 
@@ -754,11 +849,13 @@ impl ShotSpec {
             extender: None,
             crowd: None,
             court: Some(court),
+            mount_drift: None,
+            mount_shake: None,
         }
     }
 
     /// The true mount at `t_s`: the nominal mount, plus the mount shift
-    /// once it has happened.
+    /// once it has happened, the drift since it began and the shake.
     pub fn mount_at(&self, t_s: f64) -> CameraMount {
         let mut m = self.mount.clone();
         if let Some(s) = self.mount_shift
@@ -766,6 +863,19 @@ impl ShotSpec {
         {
             m.attitude.roll_rad += s.d_roll_rad;
             m.attitude.pitch_rad += s.d_pitch_rad;
+        }
+        if let Some(d) = self.mount_drift
+            && t_s >= d.t_s
+        {
+            m.attitude.roll_rad += d.roll_rate_rad_s * (t_s - d.t_s);
+            m.attitude.pitch_rad += d.pitch_rate_rad_s * (t_s - d.t_s);
+        }
+        if let Some(s) = self.mount_shake
+            && t_s >= s.t_s
+        {
+            let phase = std::f64::consts::TAU * s.hz * (t_s - s.t_s);
+            m.attitude.pitch_rad += s.amp_rad * phase.sin();
+            m.attitude.roll_rad += s.amp_rad * s.roll_share * phase.cos();
         }
         m
     }
@@ -821,6 +931,55 @@ impl ShotSpec {
     /// (the true mount and the optics in use at `t_s`).
     pub fn camera_at(&self, t_s: f64) -> Option<CameraModel> {
         CameraModel::from_profile(self.mount_at(t_s), &self.optics_at(t_s), self.ptz_at(t_s))
+    }
+
+    /// Replaces the generated side logos with test images in `boxes`
+    /// (card M2-14: the sport data's default logo regions, `(x0, y0, x1,
+    /// y1)` in surface metres), image `k` from `seeds[k]` at `sizes[k]`.
+    /// The centre logo stays. Boxes that are empty or not finite are
+    /// skipped.
+    pub fn place_image_logos(&mut self, boxes: &[(f64, f64, f64, f64)], seeds: &[(u64, u32, u32)]) {
+        self.dressing
+            .logos
+            .retain(|l| !matches!(l.shape, LogoShape::Ring { .. }));
+        for (k, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+            let ok = [x0, y0, x1, y1].iter().all(|v| v.is_finite()) && x1 > x0 && y1 > y0;
+            let Some(&(seed, width, height)) = seeds.get(k) else {
+                break;
+            };
+            if !ok {
+                continue;
+            }
+            self.dressing.logos.push(LogoSpec {
+                centre: Xy::new(0.5 * (x0 + x1), 0.5 * (y0 + y1)),
+                shape: LogoShape::Image {
+                    seed,
+                    width,
+                    height,
+                    half_x_m: 0.5 * (x1 - x0),
+                    half_y_m: 0.5 * (y1 - y0),
+                },
+                rgb: [0.0; 3],
+            });
+        }
+    }
+
+    /// The image logos of the shot, in dressing order: `(seed, width,
+    /// height)` each.
+    pub fn image_logos(&self) -> Vec<(u64, u32, u32)> {
+        self.dressing
+            .logos
+            .iter()
+            .filter_map(|l| match l.shape {
+                LogoShape::Image {
+                    seed,
+                    width,
+                    height,
+                    ..
+                } => Some((seed, width, height)),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn occluder_states_at(&self, t_s: f64) -> Vec<OccluderState> {

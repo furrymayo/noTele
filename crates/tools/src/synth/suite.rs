@@ -32,13 +32,17 @@
 //! `ffmpeg` the suite still renders and T-FILEIO is reported NOT RUN per
 //! clip and in the manifest.
 
+use super::court::FloorKind;
 use super::coverage::{self, Xy};
 use super::hash;
 use super::raster::Scene;
+#[cfg(test)]
+use super::resolve_preset;
 use super::shot::{
-    CrowdSpec, Extender, Motion, MountShift, Options, ShotSpec, SurfaceChoice, frame_time_s,
+    self, CrowdSpec, Extender, Motion, MountDrift, MountShake, MountShift, Options, ShotSpec,
+    SurfaceChoice, frame_time_s,
 };
-use super::{Args, RunResult, fileio, load_sport, prepare, resolve_preset, run_spec};
+use super::{Args, RunResult, fileio, load_sport, prepare, resolve_preset_with, run_spec};
 use notele_core::camera::Projection;
 use notele_core::field::{FieldModel, MarkingClass, MarkingGeometry, Surface};
 use notele_core::geometry::ImagePoint;
@@ -50,6 +54,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const SUITE: &str = "SYN-P1";
+/// The court suite (card M2-14, ACCEPTANCE §10.1).
+pub const COURT_SUITE: &str = "SYN-BB";
 pub const MANIFEST: &str = "MANIFEST.json";
 pub const MANIFEST_FORMAT: &str = "notele-synth-suite-manifest";
 pub const MANIFEST_VERSION: u32 = 1;
@@ -60,13 +66,61 @@ pub const SUB_SUITES: [&str; 5] = [
     "SYN-GATEOFF",
     "SYN-AMBIG",
 ];
+pub const COURT_SUB_SUITES: [&str; 6] = [
+    "SYN-BB-STATIC",
+    "SYN-BB-MOTION",
+    "SYN-BB-OCCL",
+    "SYN-BB-GLOSS",
+    "SYN-BB-GATEOFF",
+    "SYN-BB-AMBIG",
+];
 /// A frame whose picture centre moves more than this many pixels to the
 /// next frame is a whip: the gate must be off (manifest `gate_off`).
 pub const WHIP_PX_PER_FRAME: f64 = 30.0;
+/// A locked camera whose view has moved by more than this (median over the
+/// picture, pixels) has lost its calibration: the gate must be off
+/// (ACCEPTANCE T-STILL's fade threshold; card M2-14).
+pub const LOCKED_MOVED_PX: f64 = 0.75;
 
 pub const SUITE_USAGE: &str = "\
-synth suite SYN-P1 --out <dir> [--set full|ci] [--only <sub-suite>] [--threads <n>]
+synth suite SYN-P1|SYN-BB --out <dir> [--set full|ci] [--only <sub-suite>] [--threads <n>]
 synth verify <dir>/MANIFEST.json [--regenerate] [--clip <sub-suite/name>]... [--threads <n>]";
+
+/// Which suite: the turf suite of card M1-05 or the court suite of M2-14.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Suite {
+    P1,
+    Court,
+}
+
+impl Suite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Suite::P1 => SUITE,
+            Suite::Court => COURT_SUITE,
+        }
+    }
+    pub fn parse(s: &str) -> Option<Suite> {
+        match s {
+            SUITE => Some(Suite::P1),
+            COURT_SUITE => Some(Suite::Court),
+            _ => None,
+        }
+    }
+    pub fn sub_suites(self) -> &'static [&'static str] {
+        match self {
+            Suite::P1 => &SUB_SUITES,
+            Suite::Court => &COURT_SUB_SUITES,
+        }
+    }
+    /// The sub-suites `eval matte` measures (T-MATTE).
+    pub fn matte_sub_suites(self) -> &'static [&'static str] {
+        match self {
+            Suite::P1 => &SUB_SUITES[2..3],
+            Suite::Court => &COURT_SUB_SUITES[2..4],
+        }
+    }
+}
 
 /// Which clips: the full suite or the reduced CI set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +161,22 @@ pub enum Kind {
     MountShift,
     /// A static shot with a 2x range extender switched in at half the clip.
     Extender,
+    /// A locked court camera bumped by 0.05 degree in pitch at 40 % of the
+    /// clip (card M2-14; ACCEPTANCE T-STILL "step bumps 0.02 to 1 degree").
+    SmallBump,
+    /// A locked court camera drifting in pitch at 0.03 degree per second
+    /// from 20 % of the clip (T-STILL "slow drifts 0.002 to 0.05 deg/s").
+    Drift,
+    /// A locked court camera shaking by 1.5 px at 4 Hz from 20 % of the
+    /// clip (T-STILL "shake 0.1 to 2 px, 1 to 10 Hz").
+    Shake,
+    /// A locked court camera whose zoom moves by 3 % at half the clip
+    /// (T-STILL "zoom moved 0.5 to 10 %").
+    ZoomMoved,
+    /// A static tight shot of one lane or one end in which every paint in
+    /// view has a mirror twin at the other end (card M2-14, `SYN-BB-AMBIG`
+    /// "mirror-image traps").
+    MirrorAmbig,
 }
 
 impl Kind {
@@ -118,6 +188,11 @@ impl Kind {
             Kind::Ambig => "tight-repeated-only",
             Kind::MountShift => "mount-shift",
             Kind::Extender => "extender",
+            Kind::SmallBump => "bump",
+            Kind::Drift => "drift",
+            Kind::Shake => "shake",
+            Kind::ZoomMoved => "zoom-moved",
+            Kind::MirrorAmbig => "tight-mirror-trap",
         }
     }
 }
@@ -128,6 +203,9 @@ pub struct ClipDef {
     pub sub_suite: &'static str,
     pub name: String,
     pub preset: &'static str,
+    /// `--param name=value` overrides on the preset (card M2-14), in order;
+    /// recorded in the manifest and in `clip.json` `preset.params`.
+    pub params: Vec<(&'static str, &'static str)>,
     pub seed: u64,
     pub frames: u32,
     pub options: Options,
@@ -137,6 +215,32 @@ pub struct ClipDef {
 impl ClipDef {
     pub fn id(&self) -> String {
         format!("{}/{}", self.sub_suite, self.name)
+    }
+
+    /// The sport this clip loads: preset plus overrides (the key of the
+    /// loaded-sport cache).
+    pub fn sport_key(&self) -> String {
+        let mut k = self.preset.to_owned();
+        for (n, v) in &self.params {
+            k.push_str(&format!(" {n}={v}"));
+        }
+        k
+    }
+
+    pub fn params_owned(&self) -> Vec<(String, String)> {
+        self.params
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    pub fn params_json(&self) -> Value {
+        Value::Array(
+            self.params
+                .iter()
+                .map(|(n, v)| json!({ "name": n, "value": v }))
+                .collect(),
+        )
     }
 }
 
@@ -172,6 +276,7 @@ fn def(
         sub_suite,
         name: format!("{preset}-{what}-{surf}-s{seed}"),
         preset,
+        params: Vec::new(),
         seed,
         frames,
         options: opts(motion, occluders, surface),
@@ -179,8 +284,153 @@ fn def(
     }
 }
 
+/// A court row (card M2-14): hardwood floor, flat surface, `gloss` as
+/// given (`None`: the court default), `params` on the preset. The name
+/// carries the parameter values (`court_length=94ft` -> `-94ft`).
+#[allow(clippy::too_many_arguments, reason = "a table row")]
+fn court(
+    sub_suite: &'static str,
+    preset: &'static str,
+    params: &[(&'static str, &'static str)],
+    seed: u64,
+    frames: u32,
+    motion: Motion,
+    occluders: u32,
+    gloss: Option<f64>,
+    kind: Kind,
+) -> ClipDef {
+    let what = match kind {
+        Kind::Plain => motion.as_str(),
+        k => k.as_str(),
+    };
+    let mut tag = String::new();
+    for (_, v) in params {
+        tag.push('-');
+        tag.extend(v.chars().filter(|c| c.is_ascii_alphanumeric()));
+    }
+    let gloss_tag = gloss.map_or(String::new(), |g| {
+        format!("-g{}", (g * 100.0).round() as u32)
+    });
+    let mut options = opts(motion, occluders, SurfaceChoice::Flat);
+    options.floor = FloorKind::Hardwood;
+    options.gloss = gloss;
+    ClipDef {
+        sub_suite,
+        name: format!("{preset}{tag}-{what}{gloss_tag}-s{seed}"),
+        preset,
+        params: params.to_vec(),
+        seed,
+        frames,
+        options,
+        kind,
+    }
+}
+
 /// Every clip of a set, in manifest order.
-pub fn clip_defs(set: Set) -> Vec<ClipDef> {
+pub fn clip_defs(suite: Suite, set: Set) -> Vec<ClipDef> {
+    match suite {
+        Suite::P1 => p1_clip_defs(set),
+        Suite::Court => court_clip_defs(set),
+    }
+}
+
+/// The court suite (card M2-14, ACCEPTANCE §10.1): `bb-ncaa` and
+/// `bb-nfhs` in every sub-suite, `bb-nfhs` also at the 90 and 94 ft ends of
+/// its length range and once with a 16 ft lane, `bb-nba` as data rows.
+/// The GLOSS rows run the gloss from 0 to 1 on high-side cameras and put
+/// gloss 0.8 and 1.0 on low end cameras, where the Schlick weight is
+/// largest (the seeds' camera heights are checked by a test).
+fn court_clip_defs(set: Set) -> Vec<ClipDef> {
+    use Kind::*;
+    use Motion::*;
+    const L94: &[(&str, &str)] = &[("court_length", "94 ft")];
+    const L90: &[(&str, &str)] = &[("court_length", "90 ft")];
+    const LANE16: &[(&str, &str)] = &[("lane_width_outside", "16 ft")];
+    let [st, mo, oc, gl, go, am] = COURT_SUB_SUITES;
+    match set {
+        Set::Full => vec![
+            court(st, "bb-ncaa", &[], 2101, 60, Static, 0, None, Plain),
+            court(st, "bb-nfhs", &[], 2102, 60, Static, 0, None, Plain),
+            court(st, "bb-nfhs", L94, 2103, 60, Static, 0, None, Plain),
+            court(st, "bb-nfhs", L90, 2104, 45, Static, 0, None, Plain),
+            court(st, "bb-nba", &[], 2105, 45, Static, 0, None, Plain),
+            court(st, "bb-ncaa", LANE16, 2106, 45, Static, 0, None, Plain),
+            court(mo, "bb-ncaa", &[], 2201, 90, Pan, 0, None, Plain),
+            court(mo, "bb-nfhs", &[], 2202, 90, Zoom, 0, None, Plain),
+            court(mo, "bb-ncaa", &[], 2203, 90, Whip, 0, None, Plain),
+            court(mo, "bb-nfhs", L94, 2204, 60, Mixed, 0, None, Plain),
+            court(mo, "bb-nba", &[], 2205, 60, Pan, 0, None, Plain),
+            court(oc, "bb-ncaa", &[], 2301, 90, Static, 16, None, Plain),
+            court(oc, "bb-nfhs", &[], 2302, 90, Mixed, 12, None, Plain),
+            court(oc, "bb-ncaa", &[], 2303, 60, Pan, 10, None, Plain),
+            court(oc, "bb-nba", &[], 2304, 45, Static, 10, None, Plain),
+            court(gl, "bb-ncaa", &[], 2401, 45, Static, 8, Some(0.0), Plain),
+            court(gl, "bb-ncaa", &[], 2402, 45, Static, 8, Some(0.3), Plain),
+            court(gl, "bb-ncaa", &[], 2403, 45, Static, 8, Some(0.6), Plain),
+            court(gl, "bb-ncaa", &[], 2404, 45, Static, 8, Some(1.0), Plain),
+            court(
+                gl,
+                "bb-nfhs",
+                &[],
+                LOW_END_SEEDS[0],
+                60,
+                Static,
+                8,
+                Some(0.8),
+                Plain,
+            ),
+            court(
+                gl,
+                "bb-ncaa",
+                &[],
+                LOW_END_SEEDS[1],
+                60,
+                Pan,
+                8,
+                Some(1.0),
+                Plain,
+            ),
+            court(go, "bb-ncaa", &[], 2501, 90, Static, 0, None, SmallBump),
+            court(go, "bb-nfhs", &[], 2502, 90, Static, 0, None, MountShift),
+            court(go, "bb-ncaa", &[], 2503, 90, Static, 0, None, Drift),
+            court(go, "bb-nfhs", &[], 2504, 90, Static, 0, None, Shake),
+            court(go, "bb-ncaa", &[], 2505, 90, Static, 0, None, ZoomMoved),
+            court(go, "bb-ncaa", &[], 2506, 90, Static, 6, None, Drift),
+            court(go, "bb-nfhs", &[], 2507, 45, Static, 0, None, Crowd),
+            court(go, "bb-ncaa", &[], 2508, 45, Static, 0, None, NoMarking),
+            court(go, "bb-nba", &[], 2509, 45, Static, 0, None, SmallBump),
+            court(am, "bb-ncaa", &[], 2601, 45, Static, 0, None, MirrorAmbig),
+            court(am, "bb-nfhs", &[], 2602, 45, Static, 0, None, MirrorAmbig),
+            court(am, "bb-nba", &[], 2603, 45, Static, 0, None, MirrorAmbig),
+        ],
+        Set::Ci => vec![
+            court(st, "bb-ncaa", &[], 3101, 3, Static, 0, None, Plain),
+            court(mo, "bb-nfhs", L94, 3201, 3, Pan, 0, None, Plain),
+            court(oc, "bb-ncaa", &[], 3301, 3, Static, 8, None, Plain),
+            court(
+                gl,
+                "bb-nfhs",
+                &[],
+                LOW_END_SEEDS[2],
+                2,
+                Static,
+                6,
+                Some(1.0),
+                Plain,
+            ),
+            court(go, "bb-ncaa", &[], 3501, 4, Static, 0, None, SmallBump),
+            court(am, "bb-nba", &[], 3601, 2, Static, 0, None, MirrorAmbig),
+        ],
+    }
+}
+
+/// Seeds whose generated court camera is the low end position (1.8 to
+/// 3.5 m up beyond the end line, D-038 g), found by `diag_court_cameras`
+/// and checked by `gloss_low_end_rows_use_low_end_cameras`.
+pub const LOW_END_SEEDS: [u64; 3] = [2406, 2410, 3402];
+
+/// The turf suite (card M1-05).
+fn p1_clip_defs(set: Set) -> Vec<ClipDef> {
     use Kind::*;
     use Motion::*;
     let flat = SurfaceChoice::Flat;
@@ -239,6 +489,9 @@ pub enum Check {
     /// Every present paint is a line or short mark of a repeated family,
     /// and at least two are present in every frame.
     OnlyRepeated,
+    /// Every present paint has a mirror twin across the court's centre
+    /// (card M2-14), and at least two are present in every frame.
+    OnlyMirrored,
 }
 
 /// A clip ready to render.
@@ -335,6 +588,37 @@ fn transverse_lines(field: &FieldModel, hw: f64) -> Vec<f64> {
         .collect();
     xs.sort_by(f64::total_cmp);
     xs
+}
+
+/// Paint indices with a mirror twin (card M2-14): another paint of the
+/// same layer whose box is this one's reflected in `x = 0` (within 1 cm),
+/// the paint itself clear of the centre (`|x| > 0.5 m` on its near side)
+/// and not an image (the two test images differ, so a logo box is never
+/// ambiguous).
+fn mirrored_paints(scene: &Scene<'_>) -> BTreeSet<usize> {
+    const TOL_M: f64 = 0.01;
+    let close = |a: f64, b: f64| (a - b).abs() <= TOL_M;
+    let mut out = BTreeSet::new();
+    for (k, p) in scene.paints.iter().enumerate() {
+        // Clear of the centre on one side, and not an image.
+        let clear = p.bbox.x0 > 0.5 || p.bbox.x1 < -0.5;
+        if p.image.is_some() || p.bbox.is_empty() || !clear {
+            continue;
+        }
+        let twin = scene.paints.iter().enumerate().any(|(j, q)| {
+            j != k
+                && q.layer == p.layer
+                && q.image.is_none()
+                && close(q.bbox.x0, -p.bbox.x1)
+                && close(q.bbox.x1, -p.bbox.x0)
+                && close(q.bbox.y0, p.bbox.y0)
+                && close(q.bbox.y1, p.bbox.y1)
+        });
+        if twin {
+            out.insert(k);
+        }
+    }
+    out
 }
 
 /// Holds the aim point and focal length for the whole clip.
@@ -473,11 +757,20 @@ pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
         }
         Kind::NoMarking => {
             let xs = transverse_lines(&field, hw);
-            let gaps: Vec<f64> = xs
+            let mut gaps: Vec<f64> = xs
                 .windows(2)
                 .map(|w| 0.5 * (w[0] + w[1]))
                 .filter(|x| x.abs() <= 0.75 * hl)
                 .collect();
+            if spec.court.is_some() {
+                // A court's full-width lines are the end and division
+                // lines only; the clear hardwood lies between the
+                // three-point arcs and the centre circle, so try a grid.
+                gaps = (0..)
+                    .map(|k| -0.75 * hl + 0.5 * f64::from(k))
+                    .take_while(|x| *x <= 0.75 * hl)
+                    .collect();
+            }
             let aims = aim_grid(&spec, &gaps, &Y_FRACTIONS, hw);
             search_hold(
                 &mut spec,
@@ -518,6 +811,105 @@ pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
             )?;
             identity = "ambiguous";
             check = Check::OnlyRepeated;
+        }
+        Kind::SmallBump => {
+            let k = d.frames * 2 / 5;
+            spec.mount_shift = Some(MountShift {
+                t_s: between_frames(k),
+                d_roll_rad: 0.0,
+                d_pitch_rad: 0.05_f64.to_radians(),
+            });
+        }
+        Kind::Drift => {
+            let k = d.frames / 5;
+            spec.mount_drift = Some(MountDrift {
+                t_s: between_frames(k),
+                roll_rate_rad_s: 0.0,
+                pitch_rate_rad_s: 0.03_f64.to_radians(),
+            });
+        }
+        Kind::Shake => {
+            let k = d.frames / 5;
+            let focal_px = spec.ptz_at(frame_time_s(0)).focal_px;
+            spec.mount_shake = Some(MountShake {
+                t_s: between_frames(k),
+                amp_rad: 1.5 / focal_px,
+                hz: 4.0,
+                roll_share: 0.3,
+            });
+            gate_off.push((k, d.frames, "shake 1.5 px at 4 Hz".into()));
+        }
+        Kind::ZoomMoved => {
+            let k = d.frames / 2;
+            spec.extender = Some(Extender {
+                t_s: between_frames(k),
+                factor: 1.03,
+            });
+        }
+        Kind::MirrorAmbig => {
+            // Aim at one lane or end: a grid over the half court beyond
+            // 0.5 hl, both ends.
+            let mut lines: Vec<f64> = Vec::new();
+            let mut x = 0.5 * hl;
+            while x <= 0.95 * hl {
+                lines.push(x);
+                lines.push(-x);
+                x += 0.5;
+            }
+            let aims = aim_grid(&spec, &lines, &Y_FRACTIONS, hw);
+            let probe = Scene::new(&spec, &field);
+            let mirrored = mirrored_paints(&probe);
+            search_hold(
+                &mut spec,
+                &field,
+                &aims,
+                &[10000.0, 12000.0, 15000.0, 8000.0, 18000.0, 6000.0],
+                &move |scene, view| {
+                    let hit = paints_in_view(scene, view, 0.15);
+                    view.iter().all(Option::is_some)
+                        && hit.len() >= 2
+                        && hit.iter().all(|k| mirrored.contains(k))
+                },
+                "mirror-trap",
+            )?;
+            identity = "ambiguous";
+            check = Check::OnlyMirrored;
+        }
+    }
+    // Locked-camera disturbances (card M2-14): gate off wherever the view
+    // has moved by more than LOCKED_MOVED_PX against frame 0 (the
+    // calibrated view). Court clips only; a turf clip's manifest is
+    // unchanged.
+    if spec.court.is_some()
+        && matches!(
+            d.kind,
+            Kind::SmallBump | Kind::Drift | Kind::ZoomMoved | Kind::MountShift | Kind::Extender
+        )
+        && let Some(cam0) = spec.camera_at(frame_time_s(0))
+    {
+        let why = match d.kind {
+            Kind::SmallBump => "bump 0.05 deg in pitch",
+            Kind::Drift => "drift 0.03 deg/s in pitch",
+            Kind::ZoomMoved => "zoom moved 3 %",
+            Kind::MountShift => "mount shifted 0.5 deg in pitch",
+            _ => "2x range extender switched in",
+        };
+        gate_off.clear();
+        let mut start: Option<u32> = None;
+        for n in 0..=d.frames {
+            let moved = n < d.frames
+                && spec
+                    .camera_at(frame_time_s(n))
+                    .and_then(|c| shot::view_displacement_px(&cam0, &c, &spec.surface))
+                    .is_none_or(|(median, _)| median > LOCKED_MOVED_PX);
+            match (moved, start) {
+                (true, None) => start = Some(n),
+                (false, Some(s)) => {
+                    gate_off.push((s, n, format!("{why}: view moved over {LOCKED_MOVED_PX} px")));
+                    start = None;
+                }
+                _ => {}
+            }
         }
     }
     // Whip frames: gate off wherever the picture centre moves faster than
@@ -574,6 +966,33 @@ pub fn check_rendered(b: &Built, r: &RunResult) -> Vec<String> {
                 problems.push(format!("frame {n}: {c} repeated markings in view (need 2)"));
             }
         }
+        Check::OnlyMirrored => {
+            let mirrored: BTreeSet<&str> = mirrored_paints(&scene)
+                .into_iter()
+                .map(|k| scene.paints[k].id.as_str())
+                .collect();
+            for id in r.paint_frames.keys() {
+                if !mirrored.contains(id.as_str()) {
+                    problems.push(format!("unmirrored paint {id} in view"));
+                }
+            }
+            if let Some((n, c)) = r.paints_per_frame.iter().enumerate().find(|(_, c)| **c < 2) {
+                problems.push(format!("frame {n}: {c} mirrored markings in view (need 2)"));
+            }
+        }
+    }
+    // Court region sanity (card M2-14, D-038 b): every court clip has 2
+    // lanes, 2 three-point areas and 1 centre disc, or it fails.
+    if b.spec.court.is_some() {
+        let r = super::court::court_regions(&b.field);
+        if r.lanes.len() != 2 || r.three_point.len() != 2 || r.centre_disc.is_none() {
+            problems.push(format!(
+                "court regions: {} lanes, {} three-point areas, {} centre disc (need 2, 2, 1)",
+                r.lanes.len(),
+                r.three_point.len(),
+                usize::from(r.centre_disc.is_some())
+            ));
+        }
     }
     problems
 }
@@ -610,7 +1029,8 @@ pub struct Sum {
 }
 
 /// Checksums of a clip directory: `clip.mov`, `clip.json`, `truth.jsonl`
-/// each, and `matte/` as one digest over (file name, bytes) in name order.
+/// each, and `matte/` (and `reflection/` when present, court clips) as one
+/// digest each over (file name, bytes) in name order.
 pub fn clip_sums(dir: &Path) -> Result<Vec<Sum>, String> {
     let mut sums = Vec::new();
     for name in ["clip.mov", "clip.json", "truth.jsonl"] {
@@ -622,27 +1042,32 @@ pub fn clip_sums(dir: &Path) -> Result<Vec<Sum>, String> {
             fnv1a64: h,
         });
     }
-    let mdir = dir.join("matte");
-    let mut names: Vec<String> = std::fs::read_dir(&mdir)
-        .map_err(|e| format!("{}: {e}", mdir.display()))?
-        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("{}: {e}", mdir.display()))?;
-    names.sort();
-    let mut state = hash::fnv1a64(&[]);
-    let mut bytes = 0u64;
-    for n in &names {
-        let (h, len) = file_checksum(&mdir.join(n))?;
-        state = hash::fnv1a64_continue(state, n.as_bytes());
-        state = hash::fnv1a64_continue(state, &h.to_le_bytes());
-        bytes += len;
+    for sub in ["matte", "reflection"] {
+        let mdir = dir.join(sub);
+        if sub != "matte" && !mdir.is_dir() {
+            continue;
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&mdir)
+            .map_err(|e| format!("{}: {e}", mdir.display()))?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("{}: {e}", mdir.display()))?;
+        names.sort();
+        let mut state = hash::fnv1a64(&[]);
+        let mut bytes = 0u64;
+        for n in &names {
+            let (h, len) = file_checksum(&mdir.join(n))?;
+            state = hash::fnv1a64_continue(state, n.as_bytes());
+            state = hash::fnv1a64_continue(state, &h.to_le_bytes());
+            bytes += len;
+        }
+        sums.push(Sum {
+            path: format!("{sub}/"),
+            files: names.len() as u64,
+            bytes,
+            fnv1a64: state,
+        });
     }
-    sums.push(Sum {
-        path: "matte/".into(),
-        files: names.len() as u64,
-        bytes,
-        fnv1a64: state,
-    });
     Ok(sums)
 }
 
@@ -701,6 +1126,7 @@ pub fn host_scope() -> Value {
 // synth suite
 
 struct SuiteArgs {
+    suite: Suite,
     out: PathBuf,
     set: Set,
     only: Option<String>,
@@ -709,15 +1135,15 @@ struct SuiteArgs {
 
 fn parse_suite(args: &[String]) -> Result<SuiteArgs, String> {
     let mut it = args.iter();
-    match it.next().map(String::as_str) {
-        Some(SUITE) => {}
-        Some(other) => {
-            return Err(format!(
-                "synth suite: unknown suite '{other}' (only {SUITE})\n{SUITE_USAGE}"
-            ));
-        }
+    let suite = match it.next().map(String::as_str) {
+        Some(name) => Suite::parse(name).ok_or_else(|| {
+            format!(
+                "synth suite: unknown suite '{name}' (only {SUITE}, {COURT_SUITE})\n{SUITE_USAGE}"
+            )
+        })?,
         None => return Err(format!("synth suite: name the suite\n{SUITE_USAGE}")),
-    }
+    };
+    let subs = suite.sub_suites();
     let mut out = None;
     let mut set = Set::Full;
     let mut only = None;
@@ -736,10 +1162,8 @@ fn parse_suite(args: &[String]) -> Result<SuiteArgs, String> {
             }
             "--only" => {
                 let v = value("--only")?;
-                if !SUB_SUITES.contains(&v.as_str()) {
-                    return Err(format!(
-                        "synth suite: --only: '{v}' is not one of {SUB_SUITES:?}"
-                    ));
+                if !subs.contains(&v.as_str()) {
+                    return Err(format!("synth suite: --only: '{v}' is not one of {subs:?}"));
                 }
                 only = Some(v.clone());
             }
@@ -760,6 +1184,7 @@ fn parse_suite(args: &[String]) -> Result<SuiteArgs, String> {
     }
     let out = out.ok_or_else(|| format!("synth suite: --out <dir> is required\n{SUITE_USAGE}"))?;
     Ok(SuiteArgs {
+        suite,
         out,
         set,
         only,
@@ -771,7 +1196,7 @@ fn clip_args(d: &ClipDef, out: PathBuf, threads: usize) -> Args {
     Args {
         out,
         preset: d.preset.to_owned(),
-        params: Vec::new(),
+        params: d.params_owned(),
         seed: d.seed,
         frames: d.frames,
         options: d.options,
@@ -796,7 +1221,26 @@ fn options_json(o: &Options) -> Value {
         "noise_sigma_y": o.noise_sigma_y,
         "blur": o.blur,
         "shadows": o.shadows,
+        "floor": match o.floor {
+            FloorKind::Turf => "turf",
+            FloorKind::Hardwood => "hardwood",
+        },
+        "gloss": o.gloss,
     })
+}
+
+/// Loads (once) the sport a clip needs: its preset with its `--param`
+/// overrides.
+fn sport_for<'s>(
+    d: &ClipDef,
+    sports: &'s mut BTreeMap<String, (String, SportDefinition)>,
+) -> Result<&'s (String, SportDefinition), String> {
+    let key = d.sport_key();
+    if !sports.contains_key(&key) {
+        let (name, path) = resolve_preset_with(d.preset, &d.params_owned())?;
+        sports.insert(key.clone(), (name, load_sport(&path)?));
+    }
+    Ok(&sports[&key])
 }
 
 /// Renders one clip into `dir` and returns its manifest entry and whether
@@ -806,14 +1250,10 @@ fn render_clip(
     dir: &Path,
     threads: usize,
     fileio_run: bool,
-    sports: &mut BTreeMap<&'static str, (String, SportDefinition)>,
+    sports: &mut BTreeMap<String, (String, SportDefinition)>,
     log: &mut dyn Write,
 ) -> Result<(Value, bool, Vec<Sum>), String> {
-    if !sports.contains_key(d.preset) {
-        let (name, path) = resolve_preset(d.preset)?;
-        sports.insert(d.preset, (name, load_sport(&path)?));
-    }
-    let (preset_name, sport) = &sports[d.preset];
+    let (preset_name, sport) = sport_for(d, sports)?;
     let b = build(d, sport)?;
     let a = clip_args(d, dir.to_path_buf(), threads);
     let _ = writeln!(
@@ -862,6 +1302,7 @@ fn render_clip(
         "name": d.name,
         "dir": d.id(),
         "preset": d.preset,
+        "params": d.params_json(),
         "sport": sport.id(),
         "seed": d.seed,
         "frames": d.frames,
@@ -870,7 +1311,11 @@ fn render_clip(
             "options": options_json(&d.options),
             "mount_shift": b.spec.mount_shift.map(|s| json!({"t_s": s.t_s, "d_roll_rad": s.d_roll_rad, "d_pitch_rad": s.d_pitch_rad})),
             "extender": b.spec.extender.map(|x| json!({"t_s": x.t_s, "factor": x.factor})),
+            "mount_drift": b.spec.mount_drift.map(|x| json!({"t_s": x.t_s, "roll_rate_rad_s": x.roll_rate_rad_s, "pitch_rate_rad_s": x.pitch_rate_rad_s})),
+            "mount_shake": b.spec.mount_shake.map(|x| json!({"t_s": x.t_s, "amp_rad": x.amp_rad, "hz": x.hz, "roll_share": x.roll_share})),
             "crowd": b.spec.crowd.is_some(),
+            "gloss_level": b.spec.court.as_ref().map(|c| c.gloss.gloss),
+            "image_logos": b.spec.image_logos().iter().map(|(s, w, h)| json!({"seed": s, "width": w, "height": h})).collect::<Vec<_>>(),
         },
         "expect": {
             "gate_off": b.expect.gate_off.iter().map(|(s, e, why)| json!({"from_frame": s, "to_frame": e, "reason": why})).collect::<Vec<_>>(),
@@ -883,6 +1328,8 @@ fn render_clip(
             "clip": "clip.json (seed, preset, full ShotSpec, mount, optics, surface, field markings, occluders)",
             "frames": "truth.jsonl (per frame: true mount, PTZ, lens distortion, camera centre and rotation, occluder states, full and clean-pass picture hashes, marking visibility)",
             "matte": "matte/NNNNNN.pgm (exact occluder matte)",
+            "reflection": if b.spec.court.is_some() { json!("reflection/NNNNNN.pgm (reflection mask, D-038 d; floor in the matte)") } else { Value::Null },
+            "view_displacement": if b.spec.court.is_some() { json!("truth.jsonl view_displacement_px per frame against frame 0 (median, max over a 4x4 grid; T-STILL)") } else { Value::Null },
         },
         "measured": {
             "pass": pass,
@@ -898,6 +1345,7 @@ fn render_clip(
             "paints_in_view_max": r.paints_per_frame.iter().copied().max().unwrap_or(0),
             "paints_in_view_min": r.paints_per_frame.iter().copied().min().unwrap_or(0),
             "centre_speed_max_px_per_frame": speed_max,
+            "reflection": r.reflection.map(|(mean, px)| json!({ "mean": mean, "nonzero_px": px })),
             "fileio": fileio_status,
         },
         "files": sums_json(&sums),
@@ -922,7 +1370,7 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
     let mut clips = Vec::new();
     let mut all_pass = true;
     let (mut frames, mut bytes, mut files) = (0u64, 0u64, 0u64);
-    for d in clip_defs(a.set) {
+    for d in clip_defs(a.suite, a.set) {
         if a.only.as_deref().is_some_and(|o| o != d.sub_suite) {
             continue;
         }
@@ -941,7 +1389,7 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
     let manifest = json!({
         "format": MANIFEST_FORMAT,
         "format_version": MANIFEST_VERSION,
-        "suite": SUITE,
+        "suite": a.suite.as_str(),
         "set": a.set.as_str(),
         "only": a.only,
         "generator": {
@@ -950,10 +1398,10 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
         },
         "host_scope": host_scope(),
         "checksum": {
-            "algorithm": "fnv1a64 over each file's bytes; matte/ is one digest over (file name, file fnv1a64) in name order",
+            "algorithm": "fnv1a64 over each file's bytes; matte/ and reflection/ are one digest each over (file name, file fnv1a64) in name order",
             "scope": "reproducible on the host scope above only (D-022 e); summary.json (timings) is not checksummed",
         },
-        "sub_suites": SUB_SUITES,
+        "sub_suites": a.suite.sub_suites(),
         "pass": all_pass,
         "fileio": if fileio_run { "run" } else { "NOT RUN" },
         "totals": {
@@ -963,7 +1411,7 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
             "bytes": bytes,
             "elapsed_s_informational": elapsed,
         },
-        "sub_suite_totals": sub_suite_totals(&clips),
+        "sub_suite_totals": sub_suite_totals(a.suite, &clips),
         "clips": clips,
     });
     let path = a.out.join(MANIFEST);
@@ -992,7 +1440,8 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
     }
     let _ = writeln!(
         log,
-        "synth suite: {SUITE} set {}: {} clips, {frames} frames, {files} files, {bytes} bytes in {elapsed:.1} s; manifest {}; {}",
+        "synth suite: {} set {}: {} clips, {frames} frames, {files} files, {bytes} bytes in {elapsed:.1} s; manifest {}; {}",
+        a.suite.as_str(),
         a.set.as_str(),
         manifest["totals"]["clips"],
         path.display(),
@@ -1001,14 +1450,14 @@ pub fn main_suite(args: &[String]) -> Result<bool, String> {
     Ok(all_pass)
 }
 
-/// Per sub-suite sums of the manifest's clip entries (in [`SUB_SUITES`]
-/// order): clips, frames, bytes, reprojection max and counts, the
+/// Per sub-suite sums of the manifest's clip entries (in the suite's
+/// sub-suite order): clips, frames, bytes, reprojection max and counts, the
 /// generator's `unusable_px` and `fallback_px`, gate-off frames, T-FILEIO
 /// status and pass.
-pub fn sub_suite_totals(clips: &[Value]) -> Value {
+pub fn sub_suite_totals(suite: Suite, clips: &[Value]) -> Value {
     let mut out = serde_json::Map::new();
-    for sub in SUB_SUITES {
-        let mine: Vec<&Value> = clips.iter().filter(|c| c["sub_suite"] == sub).collect();
+    for sub in suite.sub_suites() {
+        let mine: Vec<&Value> = clips.iter().filter(|c| c["sub_suite"] == *sub).collect();
         if mine.is_empty() {
             continue;
         }
@@ -1027,7 +1476,7 @@ pub fn sub_suite_totals(clips: &[Value]) -> Value {
             .filter_map(|c| c["measured"]["fileio"].as_str())
             .collect();
         out.insert(
-            sub.to_owned(),
+            (*sub).to_owned(),
             json!({
                 "clips": mine.len(),
                 "frames": sum(&|c| c["frames"].as_u64().unwrap_or(0)),
@@ -1053,6 +1502,7 @@ pub fn sub_suite_totals(clips: &[Value]) -> Value {
 pub struct Manifest {
     pub path: PathBuf,
     pub root: PathBuf,
+    pub suite: Suite,
     pub set: Set,
     pub value: Value,
 }
@@ -1072,6 +1522,10 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, String> {
             path.display()
         ));
     }
+    let suite = value["suite"]
+        .as_str()
+        .and_then(Suite::parse)
+        .ok_or_else(|| format!("{}: no known suite", path.display()))?;
     let set = value["set"]
         .as_str()
         .and_then(Set::parse)
@@ -1082,9 +1536,23 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, String> {
     Ok(Manifest {
         path,
         root,
+        suite,
         set,
         value,
     })
+}
+
+/// `[{name, value}]` as pairs.
+fn params_from_json(v: &Value) -> Option<Vec<(String, String)>> {
+    v.as_array()?
+        .iter()
+        .map(|p| {
+            Some((
+                p["name"].as_str()?.to_owned(),
+                p["value"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 impl Manifest {
@@ -1093,13 +1561,19 @@ impl Manifest {
     }
 
     /// The recipe of a manifest clip, checked against the entry's seed,
-    /// preset and frame count.
+    /// preset, `--param` overrides and frame count.
     pub fn def_of(&self, clip: &Value) -> Result<ClipDef, String> {
         let id = clip["id"].as_str().unwrap_or_default();
-        let d = clip_defs(self.set)
+        let d = clip_defs(self.suite, self.set)
             .into_iter()
             .find(|d| d.id() == id)
-            .ok_or_else(|| format!("{id}: not a clip of set {}", self.set.as_str()))?;
+            .ok_or_else(|| {
+                format!(
+                    "{id}: not a clip of {} set {}",
+                    self.suite.as_str(),
+                    self.set.as_str()
+                )
+            })?;
         if clip["seed"].as_u64() != Some(d.seed)
             || clip["frames"].as_u64() != Some(u64::from(d.frames))
             || clip["preset"].as_str() != Some(d.preset)
@@ -1108,7 +1582,50 @@ impl Manifest {
                 "{id}: manifest seed/frames/preset differ from the recipe"
             ));
         }
+        let params = clip
+            .get("params")
+            .map_or(Some(Vec::new()), params_from_json)
+            .ok_or_else(|| format!("{id}: bad params list"))?;
+        if params != d.params_owned() {
+            return Err(format!(
+                "{id}: manifest params {params:?} differ from the recipe's {:?}",
+                d.params
+            ));
+        }
         Ok(d)
+    }
+}
+
+/// Problems with a clip's `clip.json` `preset.params` against the manifest
+/// entry (card M2-14): `eval` rebuilds a parametrised court from them, so
+/// a clip whose params were stripped or changed is a FAIL even when the
+/// checksums are not compared.
+fn verify_clip_params(clip: &Value, dir: &Path) -> Vec<String> {
+    let id = clip["id"].as_str().unwrap_or_default();
+    let Some(want) = clip
+        .get("params")
+        .map_or(Some(Vec::new()), params_from_json)
+    else {
+        return vec![format!("{id}: bad params list in the manifest")];
+    };
+    let path = dir.join("clip.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("{id}: {}: {e}", path.display())],
+    };
+    let v: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return vec![format!("{id}: {}: {e}", path.display())],
+    };
+    let got = v["preset"]
+        .get("params")
+        .map_or(Some(Vec::new()), params_from_json);
+    match got {
+        Some(g) if g == want => Vec::new(),
+        Some(g) => vec![format!(
+            "{id}: clip.json preset.params {g:?}, manifest {want:?}"
+        )],
+        None => vec![format!("{id}: clip.json preset.params unreadable")],
     }
 }
 
@@ -1163,6 +1680,7 @@ pub fn main_verify(args: &[String]) -> Result<bool, String> {
         let dir = m.root.join(clip["dir"].as_str().unwrap_or_default());
         let got = clip_sums(&dir);
         let mut bad = compare_sums(&id, "on disk", &want, got.as_deref());
+        bad.extend(verify_clip_params(clip, &dir));
         if regenerate {
             let d = m.def_of(clip)?;
             let rdir = regen_root.join(d.id());
@@ -1247,52 +1765,189 @@ mod tests {
         load_sport(&path).unwrap()
     }
 
+    fn sport_of(d: &ClipDef) -> SportDefinition {
+        let (_, path) = resolve_preset_with(d.preset, &d.params_owned()).unwrap();
+        load_sport(&path).unwrap()
+    }
+
     #[test]
     fn clip_ids_are_unique_and_cover_every_sub_suite() {
-        for set in [Set::Full, Set::Ci] {
-            let defs = clip_defs(set);
-            let ids: BTreeSet<String> = defs.iter().map(ClipDef::id).collect();
-            assert_eq!(ids.len(), defs.len(), "{set:?}");
-            for s in SUB_SUITES {
-                assert!(defs.iter().any(|d| d.sub_suite == s), "{set:?} lacks {s}");
+        for suite in [Suite::P1, Suite::Court] {
+            for set in [Set::Full, Set::Ci] {
+                let defs = clip_defs(suite, set);
+                let ids: BTreeSet<String> = defs.iter().map(ClipDef::id).collect();
+                assert_eq!(ids.len(), defs.len(), "{suite:?} {set:?}");
+                for s in suite.sub_suites() {
+                    assert!(
+                        defs.iter().any(|d| d.sub_suite == *s),
+                        "{suite:?} {set:?} lacks {s}"
+                    );
+                }
+                let seeds: BTreeSet<u64> = defs.iter().map(|d| d.seed).collect();
+                assert_eq!(
+                    seeds.len(),
+                    defs.len(),
+                    "{suite:?} {set:?} seeds must be distinct"
+                );
             }
-            let seeds: BTreeSet<u64> = defs.iter().map(|d| d.seed).collect();
-            assert_eq!(seeds.len(), defs.len(), "{set:?} seeds must be distinct");
+        }
+        // The two suites' seeds are disjoint too, so a clip is never
+        // confused across suites.
+        let p1: BTreeSet<u64> = [Set::Full, Set::Ci]
+            .iter()
+            .flat_map(|s| clip_defs(Suite::P1, *s))
+            .map(|d| d.seed)
+            .collect();
+        let bb: BTreeSet<u64> = [Set::Full, Set::Ci]
+            .iter()
+            .flat_map(|s| clip_defs(Suite::Court, *s))
+            .map(|d| d.seed)
+            .collect();
+        assert!(p1.is_disjoint(&bb));
+    }
+
+    /// The court suite's coverage (card M2-14): ncaa and nfhs in every
+    /// sub-suite, nba present, the NFHS length range (90 and 94 ft) and a
+    /// lane-width `--param` row, gloss 0 to 1 with the low end seeds.
+    #[test]
+    fn court_suite_covers_the_presets_params_and_gloss_levels() {
+        let defs = clip_defs(Suite::Court, Set::Full);
+        for s in COURT_SUB_SUITES {
+            for p in ["bb-ncaa", "bb-nfhs"] {
+                assert!(
+                    defs.iter().any(|d| d.sub_suite == s && d.preset == p),
+                    "{s} lacks {p}"
+                );
+            }
+        }
+        assert!(defs.iter().any(|d| d.preset == "bb-nba"));
+        let has = |n: &str, v: &str| defs.iter().any(|d| d.params.contains(&(n, v)));
+        assert!(has("court_length", "90 ft") && has("court_length", "94 ft"));
+        assert!(has("lane_width_outside", "16 ft"));
+        let gloss: BTreeSet<u32> = defs
+            .iter()
+            .filter(|d| d.sub_suite == "SYN-BB-GLOSS")
+            .filter_map(|d| d.options.gloss.map(|g| (g * 100.0).round() as u32))
+            .collect();
+        assert_eq!(gloss, [0, 30, 60, 80, 100].into_iter().collect());
+        for d in &defs {
+            if d.sub_suite == "SYN-BB-GLOSS" {
+                assert!(d.options.gloss.is_some(), "{}", d.id());
+            }
+            assert_eq!(d.options.floor, FloorKind::Hardwood, "{}", d.id());
+        }
+        // Every court row has the test images in its logo regions.
+        let ci = clip_defs(Suite::Court, Set::Ci);
+        for d in defs.iter().chain(ci.iter()) {
+            let b = build(d, &sport_of(d)).unwrap();
+            assert_eq!(b.spec.image_logos().len(), 2, "{}", d.id());
+        }
+    }
+
+    /// The GLOSS rows that claim a low end camera get one (D-038 g, the
+    /// position where the Schlick weight is largest).
+    #[test]
+    fn gloss_low_end_rows_use_low_end_cameras() {
+        for set in [Set::Full, Set::Ci] {
+            for d in clip_defs(Suite::Court, set) {
+                if !LOW_END_SEEDS.contains(&d.seed) {
+                    continue;
+                }
+                let b = build(&d, &sport_of(&d)).unwrap();
+                let dims = coverage::field_dims(&b.field);
+                let c = b.spec.mount.rotation_centre;
+                assert!(
+                    c.x.abs() > dims.half_length_m && c.z <= 3.5,
+                    "{}: mount {c:?} is not a low end camera",
+                    d.id()
+                );
+            }
         }
     }
 
     #[test]
     fn every_recipe_builds_and_tight_shots_frame_what_they_claim() {
-        for set in [Set::Full, Set::Ci] {
-            for d in clip_defs(set) {
-                let s = sport(d.preset);
-                let b = build(&d, &s).unwrap_or_else(|e| panic!("{}: {e}", d.id()));
-                let scene = Scene::new(&b.spec, &b.field);
-                let view = footprint(&b.spec, 0, VIEW_COLS, VIEW_ROWS);
-                match d.kind {
-                    Kind::NoMarking => assert!(paints_in_view(&scene, &view, 0.15).is_empty()),
-                    Kind::Crowd => assert!(paints_in_view(&scene, &view, 0.2).is_empty()),
-                    _ => {}
-                }
-                // A clip built to show no paint has no reprojection samples,
-                // so it must be judged by the no-paint expectation.
-                if matches!(d.kind, Kind::NoMarking | Kind::Crowd) {
-                    assert_eq!(b.expect.check, Check::NoPaint, "{}", d.id());
-                }
-                match d.kind {
-                    Kind::Ambig => {
-                        let rep = repeated_paints(&scene);
-                        let hit = paints_in_view(&scene, &view, 0.15);
-                        assert!(hit.len() >= 2 && hit.is_subset(&rep), "{}", d.id());
+        for suite in [Suite::P1, Suite::Court] {
+            for set in [Set::Full, Set::Ci] {
+                for d in clip_defs(suite, set) {
+                    let s = sport_of(&d);
+                    let b = build(&d, &s).unwrap_or_else(|e| panic!("{}: {e}", d.id()));
+                    let scene = Scene::new(&b.spec, &b.field);
+                    let view = footprint(&b.spec, 0, VIEW_COLS, VIEW_ROWS);
+                    match d.kind {
+                        Kind::NoMarking => {
+                            assert!(paints_in_view(&scene, &view, 0.15).is_empty())
+                        }
+                        Kind::Crowd => assert!(paints_in_view(&scene, &view, 0.2).is_empty()),
+                        _ => {}
                     }
-                    Kind::MountShift | Kind::Extender => {
-                        let (s0, e0, _) = &b.expect.gate_off[0];
-                        assert!(*s0 > 0 && *e0 == d.frames, "{}", d.id());
-                        let before = b.spec.camera_at(frame_time_s(s0 - 1)).unwrap();
-                        let after = b.spec.camera_at(frame_time_s(*s0)).unwrap();
-                        assert_ne!(before, after);
+                    // A clip built to show no paint has no reprojection
+                    // samples, so it must be judged by the no-paint
+                    // expectation.
+                    if matches!(d.kind, Kind::NoMarking | Kind::Crowd) {
+                        assert_eq!(b.expect.check, Check::NoPaint, "{}", d.id());
                     }
-                    _ => {}
+                    match d.kind {
+                        Kind::Ambig => {
+                            let rep = repeated_paints(&scene);
+                            let hit = paints_in_view(&scene, &view, 0.15);
+                            assert!(hit.len() >= 2 && hit.is_subset(&rep), "{}", d.id());
+                        }
+                        Kind::MirrorAmbig => {
+                            let mir = mirrored_paints(&scene);
+                            let hit = paints_in_view(&scene, &view, 0.15);
+                            assert!(hit.len() >= 2 && hit.is_subset(&mir), "{}", d.id());
+                            assert_eq!(b.expect.check, Check::OnlyMirrored);
+                        }
+                        Kind::MountShift | Kind::Extender | Kind::SmallBump | Kind::ZoomMoved => {
+                            let (s0, e0, _) = &b.expect.gate_off[0];
+                            assert!(*s0 > 0 && *e0 == d.frames, "{}", d.id());
+                            let before = b.spec.camera_at(frame_time_s(s0 - 1)).unwrap();
+                            let after = b.spec.camera_at(frame_time_s(*s0)).unwrap();
+                            assert_ne!(before, after);
+                        }
+                        Kind::Drift => {
+                            // Gate off from some frame after the drift began
+                            // to the end, the view displaced by more than
+                            // LOCKED_MOVED_PX there and less before.
+                            let (s0, e0, _) = &b.expect.gate_off[0];
+                            let onset = b.spec.mount_drift.unwrap().t_s;
+                            assert!(frame_time_s(*s0) > onset && *e0 == d.frames, "{}", d.id());
+                            let cam0 = b.spec.camera_at(frame_time_s(0)).unwrap();
+                            let disp = |n: u32| {
+                                shot::view_displacement_px(
+                                    &cam0,
+                                    &b.spec.camera_at(frame_time_s(n)).unwrap(),
+                                    &b.spec.surface,
+                                )
+                                .unwrap()
+                                .0
+                            };
+                            assert!(disp(*s0) > LOCKED_MOVED_PX && disp(s0 - 1) <= LOCKED_MOVED_PX);
+                        }
+                        Kind::Shake => {
+                            let k = b.spec.mount_shake.unwrap();
+                            assert!(b.expect.gate_off[0].1 == d.frames);
+                            // Quarter period after onset: full amplitude.
+                            let t = k.t_s + 0.25 / k.hz;
+                            let m = b.spec.mount_at(t);
+                            let pitch = m.attitude.pitch_rad - b.spec.mount.attitude.pitch_rad;
+                            assert!((pitch - k.amp_rad).abs() < 1e-12);
+                        }
+                        _ => {}
+                    }
+                    // Court regions (D-038 b): 2 lanes, 2 three-point
+                    // areas, 1 centre disc for every preset and parameter
+                    // row, or the clip fails.
+                    if b.spec.court.is_some() {
+                        let r = super::super::court::court_regions(&b.field);
+                        assert_eq!(
+                            (r.lanes.len(), r.three_point.len(), r.centre_disc.is_some()),
+                            (2, 2, true),
+                            "{}",
+                            d.id()
+                        );
+                    }
                 }
             }
         }
@@ -1300,7 +1955,7 @@ mod tests {
 
     #[test]
     fn whip_clips_have_gate_off_frames() {
-        let d = clip_defs(Set::Full)
+        let d = clip_defs(Suite::P1, Set::Full)
             .into_iter()
             .find(|d| d.sub_suite == "SYN-GATEOFF" && d.options.motion == Motion::Whip)
             .unwrap();
@@ -1314,7 +1969,7 @@ mod tests {
 
     #[test]
     fn mount_shift_moves_the_mount_not_the_aim() {
-        let d = clip_defs(Set::Ci)
+        let d = clip_defs(Suite::P1, Set::Ci)
             .into_iter()
             .find(|d| d.kind == Kind::MountShift)
             .unwrap();
@@ -1326,10 +1981,51 @@ mod tests {
         assert!((m1.attitude.pitch_rad - m0.attitude.pitch_rad - s.d_pitch_rad).abs() < 1e-15);
     }
 
+    /// Lists the court cameras the suite's seeds generate (to pick
+    /// LOW_END_SEEDS).
+    #[test]
+    #[ignore = "diagnostic"]
+    fn diag_court_cameras() {
+        let s = sport("bb-ncaa");
+        let o = Options {
+            floor: FloorKind::Hardwood,
+            ..Options::default()
+        };
+
+        for seed in 2400..2420u64 {
+            let (spec, field) = prepare(&s, seed, 2, &o);
+            let dims = coverage::field_dims(&field);
+            let c = spec.mount.rotation_centre;
+            eprintln!(
+                "seed {seed}: mount {c:?} hl {} {}",
+                dims.half_length_m,
+                if c.x.abs() > dims.half_length_m && c.z <= 3.5 {
+                    "LOW END"
+                } else {
+                    ""
+                }
+            );
+        }
+        for seed in 3400..3410u64 {
+            let (spec, field) = prepare(&s, seed, 2, &o);
+            let dims = coverage::field_dims(&field);
+            let c = spec.mount.rotation_centre;
+            eprintln!(
+                "seed {seed}: mount {c:?} hl {} {}",
+                dims.half_length_m,
+                if c.x.abs() > dims.half_length_m && c.z <= 3.5 {
+                    "LOW END"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
     #[test]
     #[ignore = "diagnostic"]
     fn diag_no_marking() {
-        let d = clip_defs(Set::Ci)
+        let d = clip_defs(Suite::P1, Set::Ci)
             .into_iter()
             .find(|d| d.kind == Kind::NoMarking)
             .unwrap();
