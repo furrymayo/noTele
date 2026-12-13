@@ -2113,7 +2113,7 @@ fn court_frame_annotation_reproduces_ground_truth() {
 }
 
 // ---------------------------------------------------------------------------
-// D-041 (card M2-13a, audit A10): the file is bound to what it annotates
+// D-043 (card M2-13a, audit A10): the file is bound to what it annotates
 // ---------------------------------------------------------------------------
 
 fn court_clip_source(dir: &std::path::Path, sha: &str) -> ClipSource {

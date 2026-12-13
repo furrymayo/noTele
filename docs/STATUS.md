@@ -729,7 +729,7 @@ Caleb's decision (2026-11-30): basketball is the real-footage sport and the firs
 - docs/RESEARCH.md: new §7, the court research restated in our own words (dimensions per rule book, floor-logo rules, keying prior art and patents, datasets).
 - docs/RUNBOOK.md: "Shooting court footage".
 
-Moved by this re-plan: M2-04's pending real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off (above) now happen on court clips in M2-15. The M2-02 snap thresholds are retuned on real court paint in M2-13b (D-040).
+Moved by this re-plan: M2-04's pending real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off (above) now happen on court clips in M2-15. The M2-02 snap thresholds are retuned on real court paint in M2-13b (D-042).
 
 Needs Caleb: Q13 (court limit, proposal 3 in), Q14 (first-use court, camera and NDI path), Q15 (the logo and his clearance to air it), Q16 (approve the re-plan and open M2-05 and M2-08), Q17 (counsel on US 11,979,620 before a logo airs outside a test).
 

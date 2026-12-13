@@ -460,11 +460,11 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 - Why: NDI has no reference, so the only steady clock is the host tick (SPEC §5.1), and a capture that blocks on the sender's cadence would hand the sender's jitter to the output clock; two frames of input delay buy a frame of jitter tolerance and complete per-frame audio. 8-bit out is what the sink takes and what the switcher's NDI input will show (D-017); narrowing exactly inverse to the widening keeps T-PASS meaningful over NDI. One socket command set for every live input keeps M5-10's control core on one path.
 - Not decided here: the output's device lead over NDI (M4-08 measures it); whether `PRIME_FRAMES`/`QUEUE_CAP` become configuration (they are constants until a live sender shows a reason); the NDI runtime's install and licence acceptance on the target (Caleb); the live-sender rows of T-NDI, T-INPUT (NDI) and T-AV (NDI) (pending Caleb, `scripts/hil/ndi-loop.sh`).
 
-## D-040: Court footage path proven on synthetic first; M2-13 split into M2-13a (tools) and M2-13b (Caleb's clips)
+## D-042: Court footage path proven on synthetic first; M2-13 split into M2-13a (tools) and M2-13b (Caleb's clips)
 
 - Date: 2026-12-13
 - Decider: Caleb (2026-12-13: his court footage will take time; build and prove the footage path on synthetic first, so it works the day the clips arrive). Recorded by franky (card M2-13a).
-- Number: D-039 is claimed by three open branches (M5-10, M4-07, M2-14) at the time of writing; whichever of these merges later renumbers.
+- Number: D-039 went to M4-07 (NDI, on `main`); D-040 is claimed by two open PRs (M5-10, M2-14) and D-041 by the M4 RT-hardening branch at the time of writing, so this card takes D-042 to D-045. Whichever branch merges later renumbers.
 - Decisions:
   - (a) **M2-13 becomes two cards.** **M2-13a, "Court intake and annotation tooling"**, needs no real clips: camera-file intake (`check-testdata.sh`, the manifest, `notele-tools ingest`), annotation on courts (arcs, court presets, dark paint), the RUNBOOK footage-day checklist, all proven on synthetic court clips. **M2-13b, "Caleb's court clips: intake and annotation"**, waits for the footage: the clips ingested and listed, `REAL-ANN-BB` and `REAL-GATEOFF-BB` annotated with the split fixed before tuning, and the snap thresholds retuned on real court paint.
   - (b) **Edges.** M2-03's tool and synthetic proof follow M2-13a; its real-footage acceptance (T-ACC-REAL court, the lens profile from Caleb's sweeps, fixed poses on his locked shots) follows M2-13b. M2-15's synthetic proof (T-MATTE court on `SYN-BB-OCCL` and `SYN-BB-GLOSS`, plate and keyer tests) follows M2-03 and M2-14; its real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off follow M2-13b. M3-07's `SYN-BB` work follows M2-03, M2-14 and M2-15; T-CONFCAL on `REAL-ANN-BB` and the stillness thresholds on Caleb's locked clips follow M2-13b. M3-01 and M2-07 wait for M2-13b.
@@ -472,7 +472,7 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 - Why: the clips are the long pole, and most of what consumes them (intake, annotation, calibration, keyer, gate) can be built and measured against synthetic ground truth now. Proving on synthetic first also means a defect found on the day the clips arrive is a defect of real pictures, not of the tools.
 - Not decided here: whether a card that lands its synthetic proof stays open on the board or is closed with a follow-up card for its real-footage step (the orchestrator's choice per card).
 
-## D-041: Annotation files are bound to their clip and field; split, reflections and locked shots are structured; one format policy for intake and annotation
+## D-043: Annotation files are bound to their clip and field; split, reflections and locked shots are structured; one format policy for intake and annotation
 
 - Date: 2026-12-13
 - Decider: franky (card M2-13a), from the readiness audit of `main` at aeaaa2b (findings A2, A7, A8, A9, A10, A14), routed to this card by rayleigh. Posted to the consuming cards M2-03, M2-15 and M3-07 before the footage exists.

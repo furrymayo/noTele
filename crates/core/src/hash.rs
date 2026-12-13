@@ -3,7 +3,7 @@
 //! carries before it draws from it), for `[[image]]` rows in graphics
 //! files (SPEC §9.5), and, through the incremental [`Sha256`], for the
 //! clips the tools fingerprint (annotation files, `SHA256SUMS` lines; card
-//! M2-13a, D-041). Pure Rust, no dependency; tested against the FIPS
+//! M2-13a, D-043). Pure Rust, no dependency; tested against the FIPS
 //! vectors. Plain code, about 200 MB/s: fine for files read once per
 //! open, not for anything on the live path.
 

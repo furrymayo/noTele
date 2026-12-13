@@ -484,7 +484,7 @@ impl FieldIndex {
 }
 
 /// The canonical text of a field model's geometry, and its digest
-/// (D-041, `sport.field_digest`): one line per marking in id order,
+/// (D-043, `sport.field_digest`): one line per marking in id order,
 /// `marking <id> <class> <label> <ordinal or -> <shape> <numbers>`, the
 /// numbers in metres or radians with 6 decimals (`{:.6}`), after
 /// `sport <id>` and `extent <x_min> <x_max> <y_min> <y_max>`. It changes

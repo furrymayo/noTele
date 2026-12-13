@@ -1,5 +1,5 @@
 //! The annotation file (docs/DECISIONS.md D-028): one JSON file per clip,
-//! `format = "notele-annotations"`, `schema_version = 2` (D-041, card
+//! `format = "notele-annotations"`, `schema_version = 2` (D-043, card
 //! M2-13a).
 //!
 //! Version 2 binds the file to what it annotates: `clip.sha256` (the clip
@@ -261,7 +261,7 @@ pub struct Annotations {
 
 /// Written into every file so a reader without this source knows the
 /// coordinate convention.
-pub const ABOUT: &str = "notele-tools annotate (docs/DECISIONS.md D-028, D-041). Image positions use docs/SPEC.md 4.4: full-raster pixels, origin at the top-left corner of the top-left pixel, pixel (i, j) centred at (i + 0.5, j + 0.5). Frame numbers are zero-based decoded frames of the clip file as written (the n-th frame FFmpeg decodes from the file), not camera timecode. Features are named by marking id. A crossing of two markings that meet twice (an arc and a line, two arcs) carries `which`: the index of the crossing meant, ordered by angle along the first arc's sweep from its start. clip.sha256 is the SHA-256 of the clip file; sport.field_digest the SHA-256 of the canonical text of the resolved field geometry (marking ids and geometry, 6 decimals); the file belongs to that clip and geometry only.";
+pub const ABOUT: &str = "notele-tools annotate (docs/DECISIONS.md D-028, D-043). Image positions use docs/SPEC.md 4.4: full-raster pixels, origin at the top-left corner of the top-left pixel, pixel (i, j) centred at (i + 0.5, j + 0.5). Frame numbers are zero-based decoded frames of the clip file as written (the n-th frame FFmpeg decodes from the file), not camera timecode. Features are named by marking id. A crossing of two markings that meet twice (an arc and a line, two arcs) carries `which`: the index of the crossing meant, ordered by angle along the first arc's sweep from its start. clip.sha256 is the SHA-256 of the clip file; sport.field_digest the SHA-256 of the canonical text of the resolved field geometry (marking ids and geometry, 6 decimals); the file belongs to that clip and geometry only.";
 
 // ---------------------------------------------------------------------------
 // Writing

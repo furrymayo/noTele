@@ -34,7 +34,7 @@ pub use imp::main;
 /// The lowercase hex SHA-256 of a file's bytes, streamed through
 /// `notele_core::hash::Sha256` in 1 MiB reads (the clips are gigabytes).
 /// Shared by `record-ndi` and `ingest` (the `SHA256SUMS` line of a clip)
-/// and by `annotate` (the file's `clip.sha256`, D-041). One hasher for the
+/// and by `annotate` (the file's `clip.sha256`, D-043). One hasher for the
 /// workspace: no shell-out, no dependency.
 pub(crate) fn sha256(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;

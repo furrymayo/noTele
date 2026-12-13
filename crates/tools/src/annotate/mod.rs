@@ -97,7 +97,7 @@ defaults to its own. --frames takes frame numbers counted from 0:
 Default: 8 evenly spaced frames, plus any already annotated.
 
 The file is bound to the clip (its SHA-256), the preset, the --param
-overrides and the resolved field geometry (D-041): an existing file is
+overrides and the resolved field geometry (D-043): an existing file is
 continued only when all of them match, and a version-1 file (no identity)
 is not continued. --split fixes the file's tuning or held-out set once;
 check --require-split fails on a file without one. --param rides the sport
@@ -287,7 +287,7 @@ fn sport_for(
     Ok((sport, r))
 }
 
-/// The identity of a loaded sport for the file (D-041): the preset name,
+/// The identity of a loaded sport for the file (D-043): the preset name,
 /// the overrides as resolved numbers, and the digest of the resolved
 /// field geometry.
 pub fn sport_ref(
@@ -382,7 +382,7 @@ fn empty_annotations(c: &ClipSource, sport: SportRef, split: Option<Split>) -> A
     }
 }
 
-/// Every way `a`'s identity differs from `base`'s (D-041): the clip
+/// Every way `a`'s identity differs from `base`'s (D-043): the clip
 /// (path, length, raster, rate, digest) and the sport (id, preset,
 /// parameters, field digest). Empty = the same clip and geometry.
 pub fn identity_differences(a: &Annotations, base: &Annotations) -> Vec<String> {
@@ -452,7 +452,7 @@ pub const NO_SPORT: &str = "choose the court preset: --sport bb-ncaa, bb-nfhs or
 pub const NO_IDENTITY: &str = "is a schema_version 1 file with no clip digest and no field digest, so it cannot be known to belong to this clip and geometry; it can still be checked (annotate check), but new annotations go to a new file (give --out)";
 
 /// The annotations to start from: the existing file, which must be for
-/// this clip, preset, parameters and field geometry (D-041), else empty.
+/// this clip, preset, parameters and field geometry (D-043), else empty.
 /// `split`: the set asked for on the command line; a saved split is
 /// fixed, a different one is refused.
 fn start_from(
@@ -685,7 +685,7 @@ fn run_check(o: &Opts) -> Result<bool, String> {
         None => None,
     };
     // The sport: the file's own preset and parameters, unless --sport or
-    // --param say otherwise (then they must agree with the file, D-041).
+    // --param say otherwise (then they must agree with the file, D-043).
     let preset = o.sport.clone().unwrap_or_else(|| a.sport.preset.clone());
     let params: Vec<(String, String)> = if o.params.is_empty() && o.sport.is_none() {
         override_strings(&preset, &a.sport.params)?

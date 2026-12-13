@@ -50,7 +50,7 @@ pub struct ClipSource {
     pub frames: u32,
     pub rate_num: u32,
     pub rate_den: u32,
-    /// Lowercase hex SHA-256 of the video file's bytes (D-041): the
+    /// Lowercase hex SHA-256 of the video file's bytes (D-043): the
     /// annotation file is bound to it.
     pub sha256: String,
     /// The classifier's notes on a video file (the untagged-colour
