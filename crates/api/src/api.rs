@@ -658,7 +658,7 @@ impl Hub {
         match pending {
             Pending::MixDisable { changed } => {
                 // The state and the render were handled in `begin`; a core
-                // failure is a note and an alarm, never a refusal (D-038 d).
+                // failure is a note and an alarm, never a refusal (D-039 d).
                 let note = match core {
                     Ok(()) => "ok".to_owned(),
                     Err(e) => format!("mix disable not confirmed: {e}"),

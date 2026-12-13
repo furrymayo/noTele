@@ -95,7 +95,7 @@ scan() {
 # Semver build metadata such as "+sdk-1.4.341.0" (crate versions in
 # THIRD_PARTY.md must match Cargo.lock exactly) is not an address. Loopback and
 # the unspecified address (RFC 5735: 127.0.0.1, 0.0.0.0) name no host either;
-# the control API binds and documents them (D-038). Nothing else is exempt.
+# the control API binds and documents them (D-039). Nothing else is exempt.
 semver_build='\+[A-Za-z][A-Za-z]*-[0-9]+(\.[0-9]+)+'
 reserved_ip='127\.0\.0\.1|0\.0\.0\.0'
 scan "home-directory path" "$home_pat"
