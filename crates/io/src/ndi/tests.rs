@@ -8,7 +8,6 @@
 //! runtime, or reports what it found on a host that has one.
 
 use super::*;
-use notele_core::video::AncPacket;
 
 const T: Duration = Duration::from_secs(30);
 
@@ -188,7 +187,7 @@ fn raw_frames(description: &str) -> Vec<(gst_video::VideoInfo, Vec<u8>)> {
 
 fn capture_all(input: &mut NdiInput) -> Vec<(CaptureInfo, Option<SourceFrame>, Vec<u8>)> {
     let mut buf = vec![0u8; FRAME_BYTES];
-    let (mut audio, mut anc): (Vec<i32>, Vec<AncPacket>) = (Vec::new(), Vec::new());
+    let (mut audio, mut anc): (Vec<i32>, crate::AncBuf) = (Vec::new(), crate::AncBuf::default());
     let mut out = Vec::new();
     loop {
         match input.capture(
@@ -309,7 +308,8 @@ fn test_source_other_formats_are_wrong_format_not_converted() {
     ] {
         let mut input = NdiInput::open_test_source(desc).unwrap();
         let mut buf = vec![0x5Au8; FRAME_BYTES];
-        let (mut audio, mut anc): (Vec<i32>, Vec<AncPacket>) = (Vec::new(), Vec::new());
+        let (mut audio, mut anc): (Vec<i32>, crate::AncBuf) =
+            (Vec::new(), crate::AncBuf::default());
         let info = input
             .capture(
                 FrameBufMut {

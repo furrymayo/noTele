@@ -24,6 +24,7 @@ pub mod clock;
 pub mod config;
 pub mod control;
 pub mod core;
+pub mod encode;
 pub mod events;
 pub mod layer;
 pub mod mix;

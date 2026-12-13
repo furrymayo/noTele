@@ -2,10 +2,10 @@ use std::time::Duration;
 
 use notele_core::geometry::ImageSize;
 use notele_core::time::MonoNs;
-use notele_core::video::{AncPacket, PixelLayout};
+use notele_core::video::PixelLayout;
 
 use super::*;
-use crate::{FrameBufMut, IoError, SignalStatus, VideoInput};
+use crate::{ANC_MAX_PACKETS, AncBuf, FrameBufMut, IoError, SignalStatus, VideoInput};
 
 fn fixed_clock() -> MonoNs {
     MonoNs(1_234_567)
@@ -27,7 +27,7 @@ fn spec(layout: PixelLayout, channels: u16, anc: bool) -> SimSpec {
 struct Bufs {
     video: Vec<u8>,
     audio: Vec<i32>,
-    anc: Vec<AncPacket>,
+    anc: AncBuf,
 }
 
 impl Bufs {
@@ -35,7 +35,7 @@ impl Bufs {
         Bufs {
             video: vec![0u8; picture_bytes(s.layout, s.raster)],
             audio: vec![0i32; 801 * 16],
-            anc: Vec::new(),
+            anc: AncBuf::with_capacity(ANC_MAX_PACKETS),
         }
     }
 
@@ -180,7 +180,7 @@ fn audio_cadence_and_click() {
     }
     // A short audio buffer is an error, never a panic.
     let mut short = vec![0i32; 100];
-    let mut anc = Vec::new();
+    let mut anc = AncBuf::with_capacity(ANC_MAX_PACKETS);
     let r = input.capture(
         FrameBufMut {
             layout: s.layout,
@@ -201,7 +201,7 @@ fn no_audio_when_unconfigured() {
     assert_eq!(input.format().raster, s.raster);
     let mut video = vec![0u8; picture_bytes(s.layout, s.raster)];
     let mut audio: Vec<i32> = Vec::new();
-    let mut anc = Vec::new();
+    let mut anc = AncBuf::with_capacity(ANC_MAX_PACKETS);
     let info = input
         .capture(
             FrameBufMut {
@@ -219,61 +219,60 @@ fn no_audio_when_unconfigured() {
 
 #[test]
 fn anc_reuses_capacity_after_frame_zero() {
-    let mut out: Vec<AncPacket> = Vec::new();
+    let mut out = AncBuf::with_capacity(ANC_MAX_PACKETS);
     expected_anc(0, &mut out);
     assert_eq!(out.len(), 2);
-    assert_eq!(out[0].did, 0x60);
-    assert_eq!(out[0].sdid, 0x60);
-    assert_eq!(out[0].line, 9);
-    assert!(out[0].luma_stream);
-    assert_eq!(out[0].user_data, 0u64.to_le_bytes());
-    assert_eq!(out[1].did, 0x50);
-    assert_eq!(out[1].sdid, 0x01);
-    assert_eq!(out[1].line, 12);
-    assert!(!out[1].luma_stream);
-    assert_eq!(out[1].user_data, vec![0u8]);
-    let ptrs: Vec<*const u8> = out.iter().map(|p| p.user_data.as_ptr()).collect();
-    let caps: Vec<usize> = out.iter().map(|p| p.user_data.capacity()).collect();
-    let vec_ptr = out.as_ptr();
+    let p = out.packets();
+    assert_eq!(p[0].did, 0x60);
+    assert_eq!(p[0].sdid, 0x60);
+    assert_eq!(p[0].line, 9);
+    assert!(p[0].luma_stream);
+    assert_eq!(p[0].user_data, 0u64.to_le_bytes());
+    assert_eq!(p[1].did, 0x50);
+    assert_eq!(p[1].sdid, 0x01);
+    assert_eq!(p[1].line, 12);
+    assert!(!p[1].luma_stream);
+    assert_eq!(p[1].user_data, vec![0u8]);
+    let ptrs: Vec<*const u8> = p.iter().map(|p| p.user_data.as_ptr()).collect();
+    let vec_ptr = p.as_ptr();
     for n in 1..2000u64 {
         expected_anc(n, &mut out);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].user_data, n.to_le_bytes());
-        assert_eq!(out[1].user_data.len(), (n % 7 + 1) as usize);
-        assert!(out[1].user_data.iter().all(|&b| b == (n % 251) as u8));
-        for (i, p) in out.iter().enumerate() {
+        assert_eq!(out.refused(), 0);
+        let p = out.packets();
+        assert_eq!(p[0].user_data, n.to_le_bytes());
+        assert_eq!(p[1].user_data.len(), (n % 7 + 1) as usize);
+        assert!(p[1].user_data.iter().all(|&b| b == (n % 251) as u8));
+        for (i, q) in p.iter().enumerate() {
             assert_eq!(
-                p.user_data.as_ptr(),
+                q.user_data.as_ptr(),
                 ptrs[i],
                 "frame {n} packet {i} reallocated"
             );
-            assert_eq!(p.user_data.capacity(), caps[i]);
+            assert_eq!(q.user_data.capacity(), ANC_PAYLOAD_CAPACITY);
         }
-        assert_eq!(out.as_ptr(), vec_ptr);
+        assert_eq!(p.as_ptr(), vec_ptr);
     }
-    // A longer Vec is truncated to two; a reused Vec with spare elements
-    // keeps the first two in place.
-    let mut three = Vec::new();
-    expected_anc(5, &mut three);
-    three.push(three[0].clone());
-    expected_anc(6, &mut three);
-    assert_eq!(three.len(), 2);
-    assert_eq!(three[0].user_data, 6u64.to_le_bytes());
+    // A pool too small for two packets refuses and counts, never grows.
+    let mut one = AncBuf::with_capacity(1);
+    expected_anc(6, &mut one);
+    assert_eq!((one.len(), one.refused(), one.capacity()), (1, 1, 1));
+    assert_eq!(one.packets()[0].user_data, 6u64.to_le_bytes());
 
     // Through capture too.
     let s = spec(PixelLayout::Planar16, 2, true);
     let mut input = SimInput::new(s).unwrap();
     let mut bufs = Bufs::new(&s);
     input.capture(bufs.frame(s.layout), Duration::ZERO).unwrap();
-    let p0 = bufs.anc[0].user_data.as_ptr();
-    let p1 = bufs.anc[1].user_data.as_ptr();
+    let p0 = bufs.anc.packets()[0].user_data.as_ptr();
+    let p1 = bufs.anc.packets()[1].user_data.as_ptr();
+    let mut want = AncBuf::with_capacity(2);
     for n in 1..50u64 {
         input.capture(bufs.frame(s.layout), Duration::ZERO).unwrap();
-        let mut want = Vec::new();
         expected_anc(n, &mut want);
-        assert_eq!(bufs.anc, want);
-        assert_eq!(bufs.anc[0].user_data.as_ptr(), p0);
-        assert_eq!(bufs.anc[1].user_data.as_ptr(), p1);
+        assert_eq!(bufs.anc.packets(), want.packets());
+        assert_eq!(bufs.anc.packets()[0].user_data.as_ptr(), p0);
+        assert_eq!(bufs.anc.packets()[1].user_data.as_ptr(), p1);
     }
 }
 
@@ -316,7 +315,7 @@ fn rejects_bad_specs() {
     ));
     let mut tiny = vec![0u8; 10];
     let mut audio = vec![0i32; 801 * 2];
-    let mut anc = Vec::new();
+    let mut anc = AncBuf::with_capacity(ANC_MAX_PACKETS);
     assert!(matches!(
         input.capture(
             FrameBufMut {
@@ -334,6 +333,42 @@ fn rejects_bad_specs() {
         0,
         "a failed capture delivers nothing"
     );
+}
+
+#[test]
+fn scripted_faults_keep_the_anc_payloads() {
+    // A11: no signal / wrong format clear the pool's count only; the
+    // payload buffers in use before the fault are the ones after it.
+    let s = spec(PixelLayout::Planar16, 2, true);
+    let script = FaultScript {
+        no_signal: vec![(1, 3)],
+        wrong_format: vec![(4, 5)],
+        timeout: vec![],
+        end_at: None,
+    };
+    let mut input = Scripted::new(SimInput::new(s).unwrap(), script);
+    let mut bufs = Bufs::new(&s);
+    input.capture(bufs.frame(s.layout), Duration::ZERO).unwrap();
+    let ptrs: Vec<*const u8> = bufs
+        .anc
+        .packets()
+        .iter()
+        .map(|p| p.user_data.as_ptr())
+        .collect();
+    for n in 1..8u64 {
+        input.capture(bufs.frame(s.layout), Duration::ZERO).unwrap();
+        // Ranges are half-open: frames 1, 2 (no signal) and 4 (wrong
+        // format) are faulted, 3 is a clean frame between the two faults.
+        if matches!(n, 1 | 2 | 4) {
+            assert!(bufs.anc.is_empty(), "frame {n}");
+        } else {
+            assert_eq!(bufs.anc.len(), 2, "frame {n}");
+            for (p, ptr) in bufs.anc.packets().iter().zip(&ptrs) {
+                assert_eq!(p.user_data.as_ptr(), *ptr, "frame {n} reallocated");
+            }
+        }
+        assert_eq!(bufs.anc.capacity(), ANC_MAX_PACKETS);
+    }
 }
 
 #[test]

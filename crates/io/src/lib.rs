@@ -24,6 +24,108 @@ pub mod ndi;
 pub mod sim;
 pub mod v210;
 
+/// Most data bytes in one ancillary packet (SMPTE ST 291-1: the `len`
+/// byte). Every [`AncBuf`] packet holds this much payload capacity.
+pub const ANC_MAX_DATA: usize = 255;
+/// Most ancillary packets one frame carries through the video core
+/// (SPEC §6.4, D-041 a). The capture buffer holds exactly this many; a
+/// source with more refuses the excess, and the refusals are counted and
+/// alarmed, never grown into on a real-time thread.
+pub const ANC_MAX_PACKETS: usize = 64;
+
+/// A fixed pool of ancillary packets for one frame (SPEC §3.4, §6.4,
+/// D-041 a). Every packet and its 255-byte payload are allocated in
+/// [`AncBuf::with_capacity`]; after that nothing grows or shrinks:
+/// [`AncBuf::clear`] only resets the count, so payload buffers survive
+/// frames without packets (no signal, wrong format, a timeout), and
+/// [`AncBuf::push`] past the capacity, or with more than [`ANC_MAX_DATA`]
+/// bytes, is refused and counted ([`AncBuf::refused`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AncBuf {
+    packets: Vec<AncPacket>,
+    len: usize,
+    refused: u32,
+}
+
+impl AncBuf {
+    /// `capacity` packets with [`ANC_MAX_DATA`] bytes of payload each.
+    /// The only allocation an `AncBuf` ever makes.
+    pub fn with_capacity(capacity: usize) -> AncBuf {
+        AncBuf {
+            packets: (0..capacity)
+                .map(|_| AncPacket {
+                    did: 0,
+                    sdid: 0,
+                    line: 0,
+                    luma_stream: false,
+                    user_data: Vec::with_capacity(ANC_MAX_DATA),
+                })
+                .collect(),
+            len: 0,
+            refused: 0,
+        }
+    }
+
+    /// Packets this buffer can hold.
+    pub fn capacity(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// Packets in this frame.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// This frame's packets, in arrival order.
+    pub fn packets(&self) -> &[AncPacket] {
+        &self.packets[..self.len]
+    }
+
+    /// Packets refused since the last [`AncBuf::clear`]: no room left, or
+    /// a payload longer than [`ANC_MAX_DATA`].
+    pub fn refused(&self) -> u32 {
+        self.refused
+    }
+
+    /// Starts a new frame: no packets, no refusals. Keeps every packet and
+    /// payload buffer (nothing is freed).
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.refused = 0;
+    }
+
+    /// Appends one packet into the next pooled slot. `false` (and one more
+    /// [`AncBuf::refused`]) when the pool is full or `data` is longer than
+    /// [`ANC_MAX_DATA`]; nothing allocates either way.
+    pub fn push(&mut self, did: u8, sdid: u8, line: u16, luma_stream: bool, data: &[u8]) -> bool {
+        let Some(p) = self.packets.get_mut(self.len) else {
+            self.refused = self.refused.saturating_add(1);
+            return false;
+        };
+        if data.len() > ANC_MAX_DATA || p.user_data.capacity() < data.len() {
+            self.refused = self.refused.saturating_add(1);
+            return false;
+        }
+        p.did = did;
+        p.sdid = sdid;
+        p.line = line;
+        p.luma_stream = luma_stream;
+        p.user_data.clear();
+        p.user_data.extend_from_slice(data);
+        self.len += 1;
+        true
+    }
+
+    /// [`AncBuf::push`] of a whole packet.
+    pub fn push_packet(&mut self, p: &AncPacket) -> bool {
+        self.push(p.did, p.sdid, p.line, p.luma_stream, &p.user_data)
+    }
+}
+
 /// A writable frame buffer, normally a frame-ring slot (SPEC §13.1). Plane
 /// offsets and strides for each [`PixelLayout`] are defined in SPEC §6.3.
 pub struct FrameBufMut<'a> {
@@ -31,12 +133,12 @@ pub struct FrameBufMut<'a> {
     pub video: &'a mut [u8],
     /// Interleaved audio, 24-bit samples left-justified in `i32`.
     pub audio: &'a mut [i32],
-    /// Ancillary packets of this frame; the Vec's length is the count.
-    /// Inputs reuse the elements and capacity already in `anc` (overwrite a
-    /// packet in place, `clear` and `extend` its `user_data`, push only when
-    /// the Vec is too short), so a steady stream allocates nothing
-    /// (SPEC §3.4).
-    pub anc: &'a mut Vec<AncPacket>,
+    /// Ancillary packets of this frame, into a fixed pool (D-041 a). An
+    /// input calls [`AncBuf::clear`] and then [`AncBuf::push`]es this
+    /// frame's packets; packets past the pool's capacity are refused and
+    /// counted by the buffer, never grown into (SPEC §3.4). An input with
+    /// no ancillary data only clears it.
+    pub anc: &'a mut AncBuf,
 }
 
 /// A read-only view of one complete frame (SPEC §13.1).
