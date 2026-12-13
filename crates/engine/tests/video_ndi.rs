@@ -132,7 +132,7 @@ mod ndi {
         }
         let name = "without_runtime_the_core_runs_no_signal_and_reports_it";
         let mut cfg = ndi_cfg(name, 90);
-        cfg.input.source = Some("ndi://192.0.2.10:5961".to_owned());
+        cfg.input.source = Some("ndi://cam1.example:5961".to_owned());
         let sock = socket_path(name);
         cfg.control.socket = Some(sock.clone());
         cfg.validate("test").unwrap();
