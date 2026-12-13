@@ -194,7 +194,7 @@ The GPU gets `f32` only. Before upload, field geometry is made camera-relative o
 ### 5.1 Clock and frame identity
 
 - The output device's tick is the clock. On SDI the output is locked to house reference, and the camera is locked to the same reference, so input and output run at the same rate with a fixed phase. Without reference the device free-runs and frame slips can occur (§15 row V5).
-- On NDI there is no house reference: the video core ticks on the host clock at 60000/1001 (`DeviceTiming.reference_locked` is `None`), and the sender runs on its own clock. When the two drift apart the input gains or loses a frame now and then; each slip is counted like row V5, and the output never stops ticking.
+- On NDI there is no house reference: the video core ticks on the host clock at 60000/1001 (`DeviceTiming.reference_locked` is `None`), and the sender runs on its own clock. The NDI input is a frame synchroniser on that tick (D-039 a): the receiver queues what the sender delivers, `capture` takes the oldest frame at each tick once two are queued and keeps at most three, so a frame leaves two to three periods after it arrived and jitter up to a period moves nothing. When the two clocks drift apart the input gains or loses a frame now and then: a frame is discarded (sender fast) or the last picture repeated (sender slow); each slip is counted like row V5, and the output never stops ticking.
 - `FrameId` counts input frames per run of the video core; `RunId` changes on every video-core start. Every message about a frame carries both. Timecode is carried and logged, never used as identity.
 - All timing uses `CLOCK_MONOTONIC` (`MonoNs`); wall-clock jumps have no effect.
 
@@ -627,8 +627,9 @@ D-019. The NDI input is not tied to a fixed sender:
 - **Selection.** By command-line flag now (`--ndi-source <name or address>`; `--ndi-list` prints what discovery finds and exits), and through the control API (§14, `channels` area) and the operator UI later (M5-01, docs/design/UI.md). **Re-selection** goes to a running video core through its control socket (§13.4) and needs no restart: the input closes the old receiver and opens the new one; frames meanwhile are `NoSignal` (§15 V2: black out at the same timing, graphics cut), and graphics return through re-acquire.
 - **Format.** The input accepts whatever the sender offers and reports it in `CaptureInfo`. 1080p59.94 4:2:2 (8 or 10-bit, §6.1) is the expected format and the only one accepted for on-air output; any other resolution, rate or scan is `SignalStatus::WrongFormat` (§15 V3: alarm, black output at the same timing, graphics cut, no crash), and the input recovers when the sender changes back or another source is selected.
 - **Picture.** Any picture exercises the clock, delay and composite path. Line placement needs a field the solver can map (markings in view, or a hand-calibrated shot, M2-03); line-placement results only count when the source showed a field view, and reports say which it was.
-- **Runtime optional.** Without the NDI runtime the video core starts, lists no sources and reports "NDI unavailable"; a configured NDI input stays `NoSignal`.
-- **Clock.** NDI has no house reference: §5.1 (host-clock tick, counted slips).
+- **Runtime optional.** Without the NDI runtime the video core starts, lists no sources and reports "NDI unavailable" (the socket's list and select answer `FAILED` with that reason); a configured NDI input stays `NoSignal`. An NDI output without the runtime is a start error (D-039 e).
+- **Clock.** NDI has no house reference: §5.1 (host-clock tick, the input's frame synchroniser, counted slips; D-039 a).
+- **Output.** The NDI output sends the composited frame 8-bit on the wire, `c8 = c10 >> 2`, the inverse of the input's widening (D-017, D-039 c), with the channel's audio on every frame and no ancillary data (§6.4). The sender's name is configuration (`output.name`).
 
 ## 13. IPC
 
@@ -656,7 +657,7 @@ The serialisation format is pinned in M4-01: `notele_ipc::wire`, little-endian a
 
 ### 13.4 Video-core local control socket
 
-The video core listens on one local Unix socket only, owned by the service user, with exactly these commands: status, mix enable, mix disable (emergency clean), and, on a channel with an NDI input, list sources and select source (§12.3). The control API's emergency clean (§14) uses it, so taking graphics off air does not depend on the render. Requests and replies on this socket are delivered in order and never replaced by a newer one; a sender whose queue is full gets an explicit refusal, never a silent drop or a wait (D-033).
+The video core listens on one local Unix socket only, owned by the service user, with exactly these commands: status, mix enable, mix disable (emergency clean), and, on a channel with a live input that has selectable sources (NDI, §12.3), list sources and select source; on any other input those two answer "not available". A reply carries the result and one body: nothing, the status, the source list as (name, address) pairs, or the text of a refusal (D-039 d). Listing never waits on the control thread (it also serves emergency clean): discovery runs in the background from the first list, a list is answered once discovery has run 1.5 s, and other requests are answered meanwhile, so replies are matched by request id (D-039 d). The control API's emergency clean (§14) uses it, so taking graphics off air does not depend on the render. Messages on this socket are delivered in the order sent and never replaced by a newer one (a held list reply is sent after the replies to requests that came later); a sender whose queue is full gets an explicit refusal, never a silent drop or a wait (D-033).
 
 ## 14. Control API (outline for Companion; brief §3)
 

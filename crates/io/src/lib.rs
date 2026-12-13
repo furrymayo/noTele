@@ -70,6 +70,10 @@ pub struct CaptureInfo {
     /// Audio samples per channel written for this frame.
     pub audio_samples: u32,
     pub signal: SignalStatus,
+    /// Bits per sample the device delivered before any widening: 10 for
+    /// the house format, 8 for an 8-bit NDI sender (SPEC §6.1, D-017), so
+    /// reports can label the source. 10 when no picture came.
+    pub source_bit_depth: u8,
 }
 
 /// One tick of the output clock (SPEC §5.1).

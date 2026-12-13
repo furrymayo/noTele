@@ -477,6 +477,7 @@ impl VideoInput for SimInput {
             timecode: Some(expected_timecode(n)),
             audio_samples: samples,
             signal: SignalStatus::Valid,
+            source_bit_depth: 10,
         })
     }
 }
@@ -581,6 +582,7 @@ impl<I: VideoInput> Scripted<I> {
             timecode: None,
             audio_samples: 0,
             signal,
+            source_bit_depth: 10,
         }
     }
 }

@@ -695,4 +695,250 @@ mod video {
         assert!(!sock.exists(), "socket removed at clean shutdown");
         assert!(s.passed());
     }
+
+    /// Stands in for NDI discovery (card M4-07 review F2): starts on the
+    /// first call, never waits, knows one sender.
+    struct FakeDiscovery {
+        started: Mutex<Option<Instant>>,
+        selected: Mutex<Option<String>>,
+    }
+
+    impl notele_engine::video::core::SourceControl for FakeDiscovery {
+        fn discover(&self) -> Result<(Vec<(String, String)>, Duration), notele_io::IoError> {
+            let mut g = self.started.lock().unwrap_or_else(|e| e.into_inner());
+            let t = *g.get_or_insert_with(Instant::now);
+            Ok((
+                vec![("CAM 1".to_string(), "cam1.example:5961".to_string())],
+                t.elapsed(),
+            ))
+        }
+        fn select(&self, source: Option<&str>) -> Result<(), notele_io::IoError> {
+            if source == Some("refuse me") {
+                return Err(notele_io::IoError::Device("NDI unavailable: test".into()));
+            }
+            *self.selected.lock().unwrap_or_else(|e| e.into_inner()) = source.map(str::to_owned);
+            Ok(())
+        }
+        fn selected(&self) -> (Option<String>, bool) {
+            (
+                self.selected
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                false,
+            )
+        }
+        fn notes(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn send_request(conn: &mut Conn, id: u32, cmd: u8) {
+        conn.send(
+            MsgKind::VCORE_REQUEST,
+            &control::encode_request(id, cmd, None),
+        )
+        .unwrap();
+        conn.flush().unwrap();
+    }
+
+    /// Waits for the reply to `id`, keeping any other replies in `seen`
+    /// (in arrival order).
+    fn wait_for(conn: &mut Conn, id: u32, seen: &mut Vec<u32>) -> Reply {
+        let t = Instant::now();
+        let mut msgs: Vec<Msg> = Vec::new();
+        loop {
+            conn.flush().unwrap();
+            msgs.clear();
+            conn.recv(&mut msgs).unwrap();
+            let mut found = None;
+            for m in &msgs {
+                if m.kind == MsgKind::VCORE_REPLY {
+                    let r = control::decode_reply(&m.payload).unwrap();
+                    seen.push(r.request_id);
+                    if r.request_id == id {
+                        found = Some(r);
+                    }
+                }
+            }
+            if let Some(r) = found {
+                return r;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5), "no reply to {id}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Emergency clean is never held behind source discovery (card M4-07
+    /// review F2; SPEC §13.4): a `MIX_DISABLE` from one client while
+    /// another client's `LIST_SOURCES` is waiting for discovery is answered
+    /// within 50 ms on Linux release (250 ms elsewhere; 16ce52e: about
+    /// 1.5 s, the control thread slept in discovery). The list still gets
+    /// its full discovery time, and the listing client's own later requests
+    /// are not held behind it either.
+    #[test]
+    fn mix_disable_is_not_held_behind_a_list_in_discovery() {
+        let _g = serial();
+        let name = "mix_disable_is_not_held_behind_a_list";
+        let mut cfg = base(name, PixelLayout::Planar16, 240);
+        let sock = socket_path(name);
+        cfg.control.socket = Some(sock.clone());
+        cfg.validate("test").unwrap();
+        let mut io = io_with_check_copies(&cfg, check_copies(&cfg)).unwrap();
+        io.source = Some(std::sync::Arc::new(FakeDiscovery {
+            started: Mutex::new(None),
+            selected: Mutex::new(None),
+        }));
+        let core = VideoCore::start(&cfg, io).unwrap();
+        let mut a = connect_retry(&sock);
+        let mut b = connect_retry(&sock);
+        std::thread::sleep(Duration::from_millis(200));
+        let mut seen_a = Vec::new();
+        let mut seen_b = Vec::new();
+        let listed_at = Instant::now();
+        send_request(&mut a, 10, command::LIST_SOURCES);
+        std::thread::sleep(Duration::from_millis(50));
+        // Client B: emergency clean while A's list is in discovery.
+        let t = Instant::now();
+        send_request(&mut b, 2, command::MIX_DISABLE);
+        let r = wait_for(&mut b, 2, &mut seen_b);
+        let behind = t.elapsed();
+        assert_eq!(r.result, result::OK);
+        assert!(!r.status.unwrap().mix_enabled);
+        // 50 ms where timing is asserted exactly (Linux release); 250 ms on
+        // a debug or shared host, still a sixth of the 1.5 s it took when
+        // discovery slept on the control thread.
+        let strict = cfg!(target_os = "linux") && !cfg!(debug_assertions);
+        let bound = Duration::from_millis(if strict { 50 } else { 250 });
+        assert!(behind < bound, "MIX_DISABLE behind a list took {behind:?}");
+        // Client A's own STATUS, sent after its list, is not held either.
+        let t = Instant::now();
+        send_request(&mut a, 11, command::STATUS);
+        let r = wait_for(&mut a, 11, &mut seen_a);
+        let own = t.elapsed();
+        assert_eq!(r.result, result::OK);
+        assert_eq!(seen_a, vec![11], "the STATUS reply came before the list's");
+        // The list is answered once discovery has had LIST_WAIT.
+        let r = wait_for(&mut a, 10, &mut seen_a);
+        let list_took = listed_at.elapsed();
+        assert_eq!(r.result, result::OK);
+        assert_eq!(
+            r.sources.as_deref(),
+            Some(&[("CAM 1".to_string(), "cam1.example:5961".to_string())][..])
+        );
+        // A later list is answered at once: discovery keeps running.
+        let t = Instant::now();
+        send_request(&mut a, 12, command::LIST_SOURCES);
+        let r = wait_for(&mut a, 12, &mut seen_a);
+        let again = t.elapsed();
+        assert_eq!(r.result, result::OK);
+        eprintln!(
+            "F2: MIX_DISABLE behind a list {behind:?}; own STATUS {own:?}; first list {list_took:?}; second list {again:?}"
+        );
+        assert!(own < bound, "STATUS behind the list took {own:?}");
+        assert!(again < bound, "second list took {again:?}");
+        assert!(
+            list_took >= control::LIST_WAIT - Duration::from_millis(60),
+            "the list got its discovery time: {list_took:?}"
+        );
+        drop(a);
+        drop(b);
+        let s = core.wait().unwrap();
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], 240, "{}", s.text());
+    }
+
+    /// Runs `notele-video --control <sock> <words>`: (exit code, stdout,
+    /// stderr).
+    fn cli(sock: &Path, words: &[&str]) -> (i32, String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_notele-video"))
+            .arg("--control")
+            .arg(sock)
+            .args(words)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// The control client Caleb runs against a live core (card M4-07 review
+    /// F6): status, list, select and deselect without restarting the core
+    /// (same run id), mix-off, a refusal, and a core without selectable
+    /// sources.
+    #[test]
+    fn control_cli_status_list_select_against_a_running_core() {
+        let _g = serial();
+        let name = "control_cli_status_list_select";
+        let mut cfg = base(name, PixelLayout::Planar16, 600);
+        let sock = socket_path(name);
+        cfg.control.socket = Some(sock.clone());
+        cfg.validate("test").unwrap();
+        let mut io = io_with_check_copies(&cfg, check_copies(&cfg)).unwrap();
+        let fake = std::sync::Arc::new(FakeDiscovery {
+            started: Mutex::new(None),
+            selected: Mutex::new(None),
+        });
+        io.source = Some(fake.clone());
+        let core = VideoCore::start(&cfg, io).unwrap();
+        drop(connect_retry(&sock));
+        let field = |out: &str, key: &str| -> String {
+            out.lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let (rc, out, err) = cli(&sock, &["status"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        let run = field(&out, "run");
+        assert!(!run.is_empty() && run != "0", "{out}");
+        assert_eq!(field(&out, "mix_enabled"), "true", "{out}");
+        assert!(out.contains("frames_output="), "{out}");
+        let (rc, out, err) = cli(&sock, &["list"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        assert_eq!(out, "CAM 1\tcam1.example:5961\n");
+        let (rc, out, err) = cli(&sock, &["select", "CAM 2"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        assert_eq!(field(&out, "run"), run, "re-select keeps the run");
+        assert_eq!(
+            notele_engine::video::core::SourceControl::selected(&*fake)
+                .0
+                .as_deref(),
+            Some("CAM 2")
+        );
+        let (rc, out, err) = cli(&sock, &["deselect"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        assert_eq!(
+            notele_engine::video::core::SourceControl::selected(&*fake).0,
+            None
+        );
+        let (rc, out, err) = cli(&sock, &["select", "refuse me"]);
+        assert_eq!(rc, 1, "{out}{err}");
+        assert!(
+            err.contains("refused: ") && err.contains("NDI unavailable: test"),
+            "{err}"
+        );
+        let (rc, out, err) = cli(&sock, &["mix-off"]);
+        assert_eq!(rc, 0, "{out}{err}");
+        assert_eq!(field(&out, "mix_enabled"), "false", "{out}");
+        let (rc, _, err) = cli(&sock, &["select"]);
+        assert_eq!(rc, 2, "{err}");
+        let (rc, _, err) = cli(&sock.with_extension("absent"), &["status"]);
+        assert_eq!(rc, 2, "{err}");
+        let s = core.wait().unwrap();
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], 600, "{}", s.text());
+
+        // A core whose input has no selectable sources (the sim).
+        let name = "control_cli_not_available";
+        let mut cfg = base(name, PixelLayout::Planar16, 120);
+        let sock = socket_path(name);
+        cfg.control.socket = Some(sock.clone());
+        let core = start(&cfg);
+        drop(connect_retry(&sock));
+        let (rc, _, err) = cli(&sock, &["select", "CAM 1"]);
+        assert_eq!(rc, 1, "{err}");
+        assert!(err.contains("not available"), "{err}");
+        let _ = core.wait().unwrap();
+    }
 }

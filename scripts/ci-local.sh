@@ -200,6 +200,24 @@ if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/de
     0:*|2:*"NDI unavailable: "*) ;;
     *) echo "ci-local: record-ndi --list: exit $ndi_rc without the 'NDI unavailable' report" >&2; exit 1 ;;
   esac
+  # The video core on the NDI backend (card M4-07): live input and NDI
+  # output behind the engine's `ndi` feature. Without the runtime the core
+  # runs on NoSignal and reports it; the loopback test feeds the live input
+  # from a GStreamer test source. `--ndi-list` must name the missing runtime
+  # (exit 2) or list senders (exit 0).
+  cargo clippy -p notele-engine --features ndi --all-targets --locked -- -D warnings
+  cargo test -p notele-engine --features ndi --locked --test video_ndi -- --test-threads=1 --nocapture
+  # The RT-allocation guard for the NDI input and output threads (D-039 g)
+  # sits behind the `ndi` feature, so the plain workspace run never sees it.
+  cargo test -p notele-engine --features ndi --locked --test video_rt_alloc -- --test-threads=1 --nocapture
+  bash scripts/hil/ndi-loop-selftest.sh
+  vndi_rc=0
+  vndi_out=$(cargo run -q -p notele-engine --features ndi --locked --bin notele-video -- --ndi-list --wait-ms 1000 2>&1) || vndi_rc=$?
+  echo "$vndi_out"
+  case "$vndi_rc:$vndi_out" in
+    0:*|2:*"NDI unavailable: "*) ;;
+    *) echo "ci-local: notele-video --ndi-list: exit $vndi_rc without the 'NDI unavailable' report" >&2; exit 1 ;;
+  esac
 elif [ "$require_gstreamer" -eq 1 ]; then
   echo "ci-local: GStreamer or the FFmpeg CLI not found; --require-gstreamer needs both (scripts/bootstrap.sh --print --ci, D-026)" >&2
   exit 1

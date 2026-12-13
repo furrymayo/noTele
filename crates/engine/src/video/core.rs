@@ -272,6 +272,54 @@ impl From<notele_ipc::Error> for CoreError {
 pub struct CoreIo {
     pub input: Box<dyn VideoInput>,
     pub sink: Sink,
+    /// The live input's source control (card M4-07), when the input has
+    /// one: the control socket's `LIST_SOURCES` and `SELECT_SOURCE` go here.
+    pub source: Option<Arc<dyn SourceControl>>,
+}
+
+/// What the control side can do with a live input's source (SPEC §12.3):
+/// list the senders discovery finds and select one by name or address.
+/// Only the NDI input implements it; every other input answers
+/// `NOT_AVAILABLE`.
+pub trait SourceControl: Send + Sync {
+    /// Discovery without waiting (it runs on the control thread, which also
+    /// serves emergency clean): starts discovery if it is not running and
+    /// returns the senders known now, as `(name, address)` (`host:port`, or
+    /// empty), and how long discovery has been running.
+    fn discover(&self) -> Result<(Vec<(String, String)>, Duration), IoError>;
+    /// Selects `source` (a sender name or `ndi://host:port`); `None`
+    /// closes the receiver and leaves the input on `NoSignal`.
+    fn select(&self, source: Option<&str>) -> Result<(), IoError>;
+    /// The selection as given and whether a receiver is running.
+    fn selected(&self) -> (Option<String>, bool);
+    /// Lines for the run report (what the input was, 8-bit or 10-bit, the
+    /// last format seen).
+    fn notes(&self) -> Vec<String>;
+}
+
+#[cfg(feature = "ndi")]
+impl SourceControl for notele_io::ndi::live::SourceHandle {
+    fn discover(&self) -> Result<(Vec<(String, String)>, Duration), IoError> {
+        let (senders, had) = notele_io::ndi::live::SourceHandle::discover(self)?;
+        Ok((
+            senders.into_iter().map(|s| (s.name, s.address)).collect(),
+            had,
+        ))
+    }
+
+    fn select(&self, source: Option<&str>) -> Result<(), IoError> {
+        let s = source.map(notele_io::ndi::SenderRef::parse).transpose()?;
+        notele_io::ndi::live::SourceHandle::select(self, s)
+    }
+
+    fn selected(&self) -> (Option<String>, bool) {
+        let s = self.status();
+        (s.selected, s.receiving)
+    }
+
+    fn notes(&self) -> Vec<String> {
+        notele_io::ndi::live::SourceHandle::notes(self)
+    }
 }
 
 fn sim_spec(cfg: &Config) -> SimSpec {
@@ -295,6 +343,7 @@ pub fn io_from_config(cfg: &Config) -> Result<CoreIo, CoreError> {
 /// never leave a frame unchecked; the binary keeps the default.
 pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo, CoreError> {
     cfg.validate("config")?;
+    let mut source: Option<Arc<dyn SourceControl>> = None;
     let input: Box<dyn VideoInput> = match cfg.input.kind {
         InputKind::Sim => {
             let sim = SimInput::new(sim_spec(cfg))?;
@@ -304,6 +353,11 @@ pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo,
             }
         }
         InputKind::File => file_input(cfg)?,
+        InputKind::Ndi => {
+            let (input, handle) = ndi_input(cfg)?;
+            source = Some(handle);
+            input
+        }
     };
     let raster = input.format().raster;
     let layout = cfg.input.layout;
@@ -327,8 +381,74 @@ pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo,
             })?)
         }
         OutputKind::File => file_sink(cfg, layout, raster)?,
+        OutputKind::Ndi => ndi_sink(cfg, layout, raster)?,
     };
-    Ok(CoreIo { input, sink })
+    Ok(CoreIo {
+        input,
+        sink,
+        source,
+    })
+}
+
+/// A live input and its source control.
+type LiveIo = (Box<dyn VideoInput>, Arc<dyn SourceControl>);
+
+/// The live NDI input (card M4-07): `input.source` is the first selection,
+/// or none. Without the NDI runtime the input starts all the same, reports
+/// "NDI unavailable" and delivers `NoSignal` (SPEC §12.3).
+#[cfg(feature = "ndi")]
+fn ndi_input(cfg: &Config) -> Result<LiveIo, CoreError> {
+    use notele_io::ndi::live::{LiveInput, LiveOptions};
+    let initial = cfg
+        .input
+        .source
+        .as_deref()
+        .map(notele_io::ndi::SenderRef::parse)
+        .transpose()?;
+    let opts = LiveOptions {
+        receiver_name: format!("noTele video core ch{}", cfg.channel.0),
+        audio_channels: cfg.input.audio_channels,
+        ..LiveOptions::default()
+    };
+    let (input, handle) = LiveInput::new(initial, opts);
+    let input: Box<dyn VideoInput> = match &cfg.input.faults {
+        Some(f) => Box::new(Scripted::new(input, f.clone())),
+        None => Box::new(input),
+    };
+    Ok((input, Arc::new(handle)))
+}
+
+#[cfg(not(feature = "ndi"))]
+fn ndi_input(_cfg: &Config) -> Result<LiveIo, CoreError> {
+    Err(CoreError::Unsupported(
+        "input.kind = \"ndi\": built without the `ndi` feature".into(),
+    ))
+}
+
+#[cfg(feature = "ndi")]
+fn ndi_sink(cfg: &Config, layout: PixelLayout, raster: ImageSize) -> Result<Sink, CoreError> {
+    if layout != PixelLayout::Planar16 || raster != ImageSize::HD_1080 {
+        return Err(CoreError::Unsupported(format!(
+            "output.kind = \"ndi\" sends 1920x1080 frames from Planar16 (SPEC §6.3), the input is {}x{} {layout:?}",
+            raster.width, raster.height
+        )));
+    }
+    let opts = notele_io::ndi::output::OutputOptions {
+        ndi_name: cfg.output.name.clone(),
+        audio_channels: cfg.input.audio_channels,
+        ..notele_io::ndi::output::OutputOptions::default()
+    };
+    Ok(Sink::Ndi(super::sink::NdiSink::create(
+        opts,
+        cfg.output.lead_frames,
+    )?))
+}
+
+#[cfg(not(feature = "ndi"))]
+fn ndi_sink(_cfg: &Config, _layout: PixelLayout, _raster: ImageSize) -> Result<Sink, CoreError> {
+    Err(CoreError::Unsupported(
+        "output.kind = \"ndi\": built without the `ndi` feature".into(),
+    ))
 }
 
 #[cfg(feature = "file")]
@@ -402,6 +522,8 @@ struct OutBuf {
     audio_len: AtomicU64,
     anc: WordBuf,
     anc_len: AtomicU64,
+    /// The source's bit depth before widening (`FrameMeta::source_bit_depth`).
+    depth: AtomicU64,
 }
 
 impl OutBuf {
@@ -413,6 +535,7 @@ impl OutBuf {
             audio_len: AtomicU64::new(0),
             anc: WordBuf::with_bytes(HOUSE_ANC_CAPACITY as usize),
             anc_len: AtomicU64::new(0),
+            depth: AtomicU64::new(10),
         }
     }
 }
@@ -437,6 +560,9 @@ pub(crate) struct Shared {
     pub out_tick: AtomicU64,
     pub last_frame_plus_1: AtomicU64,
     pub input_signal: AtomicU64,
+    /// The live input's source control (card M4-07), control thread only;
+    /// set once at start, never touched by an RT thread.
+    pub source: Option<Arc<dyn SourceControl>>,
     pub mix_table: MixTable,
     pub frames: FrameQueue,
     /// One single-producer log queue per RT thread (`LOG_CAP`, `LOG_MIX`,
@@ -482,6 +608,7 @@ impl Shared {
             ready: std::array::from_fn(|_| AtomicU64::new(0)),
             claim: std::array::from_fn(|_| AtomicU8::new(claim::FREE)),
             out: std::array::from_fn(|_| OutBuf::new(picture_bytes)),
+            source: None,
         }
     }
 
@@ -575,6 +702,12 @@ impl CoreHandle {
     /// `signal` code of the last capture (`events::signal`).
     pub fn input_signal(&self) -> u64 {
         self.shared.input_signal.load(Ordering::Acquire)
+    }
+
+    /// The live input's source control (card M4-07); `None` for inputs
+    /// without one (sim, file).
+    pub fn source(&self) -> Option<&dyn SourceControl> {
+        self.shared.source.as_deref()
     }
 
     pub fn bump(&self, i: usize) {
@@ -676,6 +809,9 @@ impl Capturer {
             Ok(info) => {
                 meta.device_sequence = info.device_sequence;
                 meta.timecode = info.timecode;
+                // 8 for an 8-bit source widened to 10 (SPEC §6.1, D-017):
+                // every reader of the ring sees the label.
+                meta.source_bit_depth = info.source_bit_depth;
                 if let Some(p) = self.prev_seq
                     && info.device_sequence != p.wrapping_add(1)
                 {
@@ -761,6 +897,8 @@ struct Mixed {
     mix_start: MonoNs,
     mix_end: MonoNs,
     valid: bool,
+    /// `FrameMeta::source_bit_depth` of the frame.
+    depth: u8,
     audio_len: usize,
     anc_len: usize,
 }
@@ -784,6 +922,7 @@ impl Mixer {
             mix_start,
             mix_end: mix_start,
             valid: false,
+            depth: 10,
             audio_len: 0,
             anc_len: 0,
         };
@@ -801,6 +940,7 @@ impl Mixer {
             return Ok(m);
         }
         m.valid = true;
+        m.depth = info.meta.source_bit_depth;
         let pb = self.picture.len();
         self.picture.copy_from_slice(&self.ring.picture[..pb]);
         m.audio_len = avcodec::decode_audio(
@@ -922,6 +1062,7 @@ impl Mixer {
             out.audio_len.store(n as u64, Ordering::Relaxed);
             out.anc.store_bytes(&self.ring.anc[..m.anc_len]);
             out.anc_len.store(m.anc_len as u64, Ordering::Relaxed);
+            out.depth.store(u64::from(m.depth), Ordering::Relaxed);
             out.kind.store(KIND_PICTURE, Ordering::Relaxed);
         } else {
             out.audio_len.store(0, Ordering::Relaxed);
@@ -948,6 +1089,8 @@ struct Presenter {
     /// Signal and capture time of the last clean fallback read.
     fallback_signal: u64,
     fallback_captured_at: u64,
+    /// Source bit depth of the loaded picture.
+    depth: u8,
     period_ns: u64,
     /// RealTime: the output clock exists, so "mix late" and "present late"
     /// are judged and counted. Offline has no output clock (SPEC §3.5): the
@@ -966,6 +1109,7 @@ impl Presenter {
             return false;
         }
         out.picture.load_bytes(&mut self.picture);
+        self.depth = u8::try_from(out.depth.load(Ordering::Relaxed)).unwrap_or(10);
         self.audio_len = (out.audio_len.load(Ordering::Relaxed) as usize).min(self.audio.len());
         out.audio.load_samples(&mut self.audio[..self.audio_len]);
         let n = (out.anc_len.load(Ordering::Relaxed) as usize).min(self.anc_bytes.len());
@@ -991,6 +1135,7 @@ impl Presenter {
         }
         let pb = self.picture.len();
         self.picture.copy_from_slice(&ring.picture[..pb]);
+        self.depth = info.meta.source_bit_depth;
         self.audio_len =
             avcodec::decode_audio(&ring.audio[..info.audio_bytes as usize], &mut self.audio);
         self.anc_count = avcodec::decode_anc(&ring.anc[..info.anc_bytes as usize], &mut self.anc)
@@ -1102,6 +1247,9 @@ fn present_tick(
     }
     if black && rec.flags & flags::RING_MISS == 0 {
         rec.flags |= flags::INPUT_BLACK;
+    }
+    if !black && p.depth == 8 {
+        rec.flags |= flags::SOURCE_8BIT;
     }
     let tick = Tick {
         index: k,
@@ -1417,7 +1565,11 @@ impl VideoCore {
     /// and starts the threads.
     pub fn start(cfg: &Config, io: CoreIo) -> Result<VideoCore, CoreError> {
         cfg.validate("config")?;
-        let CoreIo { input, sink } = io;
+        let CoreIo {
+            input,
+            sink,
+            source,
+        } = io;
         let run = RunId(now().0);
         let names = ShmNames::new(&cfg.shm_prefix)?;
         let ch = cfg.channel;
@@ -1495,8 +1647,15 @@ impl VideoCore {
             // Inputs reuse the packets already here (SPEC §3.4). The sim
             // delivers two per frame and truncates a longer Vec, so start
             // with exactly its count; an input with more packets grows the
-            // Vec once, on its first frame.
-            anc: avcodec::anc_pool(CAPTURE_ANC_PACKETS),
+            // Vec once, on its first frame. NDI carries no ancillary data
+            // (SPEC §6.4): its input clears the Vec every frame, so it gets
+            // an empty one (clearing packets would free them on the RT
+            // capture thread).
+            anc: if cfg.input.kind == InputKind::Ndi {
+                Vec::new()
+            } else {
+                avcodec::anc_pool(CAPTURE_ANC_PACKETS)
+            },
             anc_bytes: vec![0u8; HOUSE_ANC_CAPACITY as usize],
             channels,
             prev_seq: None,
@@ -1530,10 +1689,13 @@ impl VideoCore {
             fallback: Some((out_reader, RingBuf::new(&spec)?)),
             fallback_signal: signal::VALID,
             fallback_captured_at: 0,
+            depth: 10,
             period_ns,
             timing_verdicts: cfg.mode == Mode::RealTime,
         };
-        let shared = Arc::new(Shared::new(run, cfg.latency.frames(), picture_bytes));
+        let mut shared = Shared::new(run, cfg.latency.frames(), picture_bytes);
+        shared.source = source;
+        let shared = Arc::new(shared);
         let handoff = cfg.handoff_ticks();
         let info = RunInfo {
             mode: cfg.mode,
@@ -1545,6 +1707,7 @@ impl VideoCore {
             input_kind: match cfg.input.kind {
                 InputKind::Sim => "sim",
                 InputKind::File => "file",
+                InputKind::Ndi => "ndi",
             },
             output_kind: presenter.sink.kind_name(),
             layer_source: match cfg.layers.source {
@@ -1763,6 +1926,9 @@ impl VideoCore {
             None => SinkReport::default(),
         };
         notes.extend(report.notes);
+        if let Some(src) = &sh.source {
+            notes.extend(src.notes());
+        }
         if let Some(e) = first_err {
             return Err(e);
         }

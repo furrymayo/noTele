@@ -436,6 +436,7 @@ impl VideoInput for FileInput {
             timecode: None,
             audio_samples: 0,
             signal: SignalStatus::Valid,
+            source_bit_depth: 10,
         };
         self.delivered += 1;
         Ok(info)

@@ -15,6 +15,9 @@
 //! - [`FileSink`] (feature `file`) wraps `notele_io::file::FileOutput`,
 //!   video only: audio and ancillary data are not carried by file output
 //!   (SPEC §6.4) and the summary says so.
+//! - [`NdiSink`] (feature `ndi`) wraps `notele_io::ndi::output::NdiOutput`:
+//!   an NDI sender taking video and audio, 8-bit on the wire (D-017), no
+//!   ancillary data (SPEC §6.4), and the summary says both.
 
 use std::fmt;
 use std::sync::Arc;
@@ -77,6 +80,8 @@ pub enum Sink {
     Check(CheckSink),
     #[cfg(feature = "file")]
     File(FileSink),
+    #[cfg(feature = "ndi")]
+    Ndi(NdiSink),
 }
 
 impl Sink {
@@ -86,6 +91,8 @@ impl Sink {
             Sink::Check(_) => "check",
             #[cfg(feature = "file")]
             Sink::File(_) => "file",
+            #[cfg(feature = "ndi")]
+            Sink::Ndi(_) => "ndi",
         }
     }
 
@@ -95,6 +102,8 @@ impl Sink {
             Sink::Check(s) => host_timing(s.lead_frames),
             #[cfg(feature = "file")]
             Sink::File(s) => host_timing(s.lead_frames),
+            #[cfg(feature = "ndi")]
+            Sink::Ndi(s) => host_timing(s.lead_frames),
         }
     }
 
@@ -115,6 +124,8 @@ impl Sink {
             Sink::Check(s) => s.present(tick, frame),
             #[cfg(feature = "file")]
             Sink::File(s) => s.present(tick, frame, timeout),
+            #[cfg(feature = "ndi")]
+            Sink::Ndi(s) => s.present(tick, frame, timeout),
         }
     }
 
@@ -131,6 +142,8 @@ impl Sink {
             }),
             #[cfg(feature = "file")]
             Sink::File(s) => s.finish(timeout),
+            #[cfg(feature = "ndi")]
+            Sink::Ndi(s) => s.finish(timeout),
         }
     }
 }
@@ -1033,6 +1046,72 @@ impl FileSink {
                     s.frames_in_file,
                     s.codec.as_str(),
                     s.reopened_with
+                ),
+            ],
+        })
+    }
+}
+
+/// An NDI sender (feature `ndi`, card M4-07): video and audio, 8-bit on the
+/// wire (`c8 = c10 >> 2`, D-017), no ancillary data (SPEC §6.4).
+#[cfg(feature = "ndi")]
+pub struct NdiSink {
+    out: notele_io::ndi::output::NdiOutput,
+    lead_frames: u32,
+}
+
+#[cfg(feature = "ndi")]
+impl NdiSink {
+    pub fn create(
+        opts: notele_io::ndi::output::OutputOptions,
+        lead_frames: u32,
+    ) -> Result<NdiSink, IoError> {
+        Ok(NdiSink {
+            out: notele_io::ndi::output::NdiOutput::create(opts)?,
+            lead_frames,
+        })
+    }
+
+    /// The NDI output's whole path into `fakesink`s, **not NDI**
+    /// (`NdiOutput::create_test`): for tests on a host without the runtime.
+    pub fn create_test(
+        opts: notele_io::ndi::output::OutputOptions,
+        lead_frames: u32,
+    ) -> Result<NdiSink, IoError> {
+        Ok(NdiSink {
+            out: notele_io::ndi::output::NdiOutput::create_test(opts)?,
+            lead_frames,
+        })
+    }
+
+    fn present(
+        &mut self,
+        tick: Tick,
+        frame: FrameBuf<'_>,
+        timeout: Duration,
+    ) -> Result<PresentReport, IoError> {
+        use notele_io::VideoOutput;
+        let r = self.out.present(frame, timeout)?;
+        Ok(PresentReport { tick, ..r })
+    }
+
+    fn finish(self, timeout: Duration) -> Result<SinkReport, IoError> {
+        let s = self.out.finish(timeout)?;
+        Ok(SinkReport {
+            check: None,
+            notes: vec![
+                "output: NDI, 8-bit on the wire (Planar16 narrowed c8 = c10 >> 2, D-017); no ancillary data over NDI (SPEC §6.4)".to_owned(),
+                format!(
+                    "ndi sender \"{}\": {} frames presented, {} taken by the sender, {} dropped (sender behind), {} with silence for missing audio, {} with short audio padded with silence, {} with audio dropped (sender behind), {} with ancillary packets dropped, {} audio channels",
+                    s.ndi_name,
+                    s.frames_presented,
+                    s.frames_sent,
+                    s.frames_dropped,
+                    s.silence_frames,
+                    s.audio_padded_frames,
+                    s.audio_dropped_frames,
+                    s.anc_dropped_frames,
+                    s.audio_channels
                 ),
             ],
         })
