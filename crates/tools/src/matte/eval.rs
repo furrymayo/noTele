@@ -1560,6 +1560,128 @@ mod tests {
         ));
     }
 
+    fn footprint_sample_inside(
+        mask: &[u8],
+        w: u32,
+        h: u32,
+        rect: notele_matte::sampler::Rect,
+    ) -> bool {
+        let (Some(x1), Some(y1)) = (rect.x.checked_add(rect.w), rect.y.checked_add(rect.h)) else {
+            return false;
+        };
+        if rect.w == 0
+            || rect.h == 0
+            || x1 > w
+            || y1 > h
+            || (w as usize).checked_mul(h as usize) != Some(mask.len())
+        {
+            return false;
+        }
+        (rect.y..y1).all(|y| (rect.x..x1).all(|x| mask[y as usize * w as usize + x as usize] != 0))
+    }
+
+    #[test]
+    #[ignore = "explicit fresh empty tuning clip only; emits actual footprint sampling windows"]
+    fn diag_tuning_footprint_windows() {
+        use notele_matte::frame::{FrameView, PlanarFrame};
+        use notele_matte::sampler::{Rect, sample_rect};
+        let dir = PathBuf::from(std::env::var("NOTELE_TUNING_CLIP").unwrap());
+        let mut clip = SynthClip::open(&dir).unwrap();
+        assert_eq!(clip.clip["empty_floor"], true);
+        assert!(
+            clip.clip["seed"].as_u64().unwrap() >= 4101,
+            "never sample acceptance clips"
+        );
+        let truth = clip.truth(0).unwrap();
+        let cam = clip.camera(&truth).unwrap();
+        let (picture, hash_ok) = clip.read_frame(0, &truth).unwrap();
+        assert!(hash_ok);
+        let frame = FrameView::Planar16(PlanarFrame {
+            width: picture.width,
+            height: picture.height,
+            y: &picture.y,
+            cb: &picture.cb,
+            cr: &picture.cr,
+        });
+        let regions = clip_regions(
+            &clip.clip,
+            &crate::workspace::root()
+                .unwrap()
+                .join(regions::DEFAULT_GRAPHICS),
+        )
+        .unwrap()
+        .unwrap();
+        let fp = footprint::footprint_regions(&cam, &clip.surface, &clip.extent, Some(&regions), 0);
+        // Large actual windows inside the measured footprint, including logo
+        // paints: do not discard rare chroma bins or force eight-code axes.
+        let mut bins = BTreeMap::<[u16; 3], (usize, f32, Rect)>::new();
+        for y in (0..picture.height).step_by(8) {
+            for x in (0..picture.width).step_by(8) {
+                let rect = Rect { x, y, w: 16, h: 16 };
+                if !footprint_sample_inside(&fp.mask, picture.width, picture.height, rect) {
+                    continue;
+                }
+                let entry = sample_rect(&frame, rect, 24.0, "footprint", "floor").unwrap();
+                let c = entry.centre;
+                let spread = entry.inner.iter().sum::<f32>();
+                bins.entry([c.y / 64, c.cb / 64, c.cr / 64])
+                    .and_modify(|b| {
+                        b.0 += 1;
+                        if spread > b.1 {
+                            b.1 = spread;
+                            b.2 = rect;
+                        }
+                    })
+                    .or_insert((1, spread, rect));
+            }
+        }
+        assert!(!bins.is_empty());
+        let previous = std::env::var("NOTELE_TUNING_PRESET")
+            .ok()
+            .map(|p| super::super::load_preset(Path::new(&p)).unwrap());
+        for (number, (bin, (population, _, rect))) in bins.into_iter().enumerate() {
+            let entry = sample_rect(&frame, rect, 24.0, "footprint", "floor").unwrap();
+            let old_score = previous
+                .as_ref()
+                .map(|p| notele_matte::palette::key_score(entry.centre.codes(), p));
+            eprintln!(
+                "footprint_rect {}",
+                json!({
+                    "clip": dir, "frame": 0, "rect": [rect.x,rect.y,rect.w,rect.h],
+                    "kind": "footprint", "number": number, "bin": bin,
+                    "population": population, "centre": [entry.centre.y,entry.centre.cb,entry.centre.cr],
+                    "inner": entry.inner, "outer": entry.outer, "previous_centre_score": old_score,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn footprint_sampling_requires_every_pixel_inside_and_nonempty_bounds() {
+        use notele_matte::sampler::Rect;
+        let mut mask = vec![1; 16];
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        };
+        assert!(footprint_sample_inside(&mask, 4, 4, rect));
+        mask[10] = 0;
+        assert!(!footprint_sample_inside(&mask, 4, 4, rect));
+        assert!(!footprint_sample_inside(&mask, 4, 4, Rect { w: 0, ..rect }));
+        assert!(!footprint_sample_inside(
+            &mask,
+            4,
+            4,
+            Rect {
+                x: u32::MAX,
+                ..rect
+            }
+        ));
+        assert!(!footprint_sample_inside(&mask[..15], 4, 4, rect));
+    }
+
     #[test]
     fn plate_eval_arguments_reject_ambiguous_views_and_nonfinite_offsets() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
