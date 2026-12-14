@@ -34,6 +34,7 @@ mod ingest;
 mod lint;
 mod logo;
 mod matte;
+mod plate;
 mod record_ndi;
 mod render;
 mod report;
@@ -114,11 +115,13 @@ evaluation (docs/ACCEPTANCE.md):
                    FFmpeg's decode and the backend's own decode, frame for
                    frame; build with --features fileio (GStreamer, FFmpeg CLI)
   eval matte <clip dir | dir of clip dirs | suite dir> [--preset <file>]
-             [--contact-sheet <file.ppm>] [--threads <n>]
-                   GPU colour keyer vs the exact occluder mattes of synthetic
+             [--plates <dir> | --venue <file> --shot <name>] [--draw-offset-px <p>]
+             [--contact-sheet <file.ppm>] [--threads <n>] [--graphics <file>] [--out <file>]
+                   GPU colour/plate keyer vs the exact occluder mattes of synthetic
                    clips inside the graphics footprint: occluder_painted <= 0.5 %,
                    field_holes <= 2 % (T-MATTE; default preset
-                   data/keyer/syn-p1.toml; needs a GPU adapter)
+                   data/keyer/syn-p1.toml on turf, syn-bb-<id>.toml on courts;
+                   difference presets require hash-checked plates; needs a GPU adapter)
   eval logo --sport <file> --preset <name> [--param <name>=<value>]... --graphics <file>
             [--images <dir>] [--poses <n>] [--seed <n>] [--contact-sheet <file.ppm>]
                    image-filled areas of a graphics file (docs/SPEC.md §9.5) on
@@ -149,13 +152,19 @@ offline compositor (docs/SPEC.md §11.2, §11.3, docs/DECISIONS.md D-034; needs 
                    frames (default 15); layer readback time reported
 
 colour keyer (docs/SPEC.md §10.2, docs/DECISIONS.md D-027):
+  plate capture (--clip <dir-or-file> | --clips <tree>) --graphics <file>
+                (--truth | --venue <file> --shot <name>) --out <dir>
+                [--frames A..B] [--revision N] [--write-venue]
+                   explicit empty-floor capture, immutable plate pairs with
+                   SHA-256 and increasing revisions; --truth is synthetic only
   matte sample --clip <clip-dir-or-file> --frame <n> --rect <x,y,w,h>
                --into include|exclude --preset <file> [--label <text>]
                [--margin <codes>] [--name <s> --camera <slug> --lighting <slug>]
                    sample a rectangle of a frame into the preset (created if
                    missing; revision bumped; written atomically)
   matte preset show <file> | save --store <dir> --from <file> | list --store <dir>
-  contact-sheet matte --clips <dir> [--preset <file>] --out <file.ppm> [--frames <k>]
+  contact-sheet matte --clips <dir> [--preset <file> | --venue <file> [--shot <name>]]
+                      --out <file.ppm> [--frames <k>]
                    picture | matte | test stripe for every clip under <dir>
                    (synthetic clip dirs natively, .mov/.mxf/.mp4 through the
                    ffmpeg CLI); exit 2 with 'no clips under <dir>' when empty
@@ -249,6 +258,7 @@ fn run(args: &[String]) -> u8 {
         "calibrate" => calibrate::main(rest),
         "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),
+        "plate" => plate::main(rest),
         "record-ndi" => record_ndi::main(rest),
         "ingest" => ingest::main(rest),
         "contact-sheet" => match rest.first().map(String::as_str) {

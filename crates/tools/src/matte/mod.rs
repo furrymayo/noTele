@@ -83,6 +83,15 @@ impl GpuKeyer {
         }
     }
 
+    pub fn set_preset(&mut self, preset: KeyerPreset) -> Result<(), String> {
+        preset.check().map_err(|e| e.to_string())?;
+        if self.preset != preset {
+            self.preset = preset;
+            self.keyer = None;
+        }
+        Ok(())
+    }
+
     /// Keys `planar` with the optional footprint mask (one byte per pixel).
     pub fn key(
         &mut self,
@@ -108,6 +117,32 @@ impl GpuKeyer {
         })
     }
 
+    pub fn key_with_plate(
+        &mut self,
+        planar: &Planar,
+        footprint: Option<&[u8]>,
+        frame: u64,
+        plate: &notele_matte::plate::PlateView,
+        params: &notele_matte::plate::DifferenceParams,
+    ) -> Result<Keyed, String> {
+        params.check().map_err(|e| e.to_string())?;
+        let view = FrameView::Planar16(PlanarFrame {
+            width: planar.width,
+            height: planar.height,
+            y: &planar.y,
+            cb: &planar.cb,
+            cr: &planar.cr,
+        });
+        let f = Frame::upload(&self.gpu, &view, footprint).map_err(|e| e.to_string())?;
+        let (m, stats, counts, gpu_ms) = self.compute(&f, frame, Some((plate, params)))?;
+        Ok(Keyed {
+            matte: m.read_back(&self.gpu).map_err(|e| e.to_string())?,
+            stats,
+            counts,
+            gpu_ms,
+        })
+    }
+
     /// Keys an uploaded frame; the matte stays on the GPU (the compositor
     /// binds it). Returns the matte, the stats, the counts and the rough
     /// submission time.
@@ -115,6 +150,24 @@ impl GpuKeyer {
         &mut self,
         f: &Frame,
         frame: u64,
+    ) -> Result<(Matte, MatteStats, Counts, f64), String> {
+        if self.preset.difference.is_some() {
+            return Err(
+                "difference preset requires hash-checked plates; colour-only fallback refused"
+                    .into(),
+            );
+        }
+        self.compute(f, frame, None)
+    }
+
+    fn compute(
+        &mut self,
+        f: &Frame,
+        frame: u64,
+        plate: Option<(
+            &notele_matte::plate::PlateView,
+            &notele_matte::plate::DifferenceParams,
+        )>,
     ) -> Result<(Matte, MatteStats, Counts, f64), String> {
         let raster = ImageSize {
             width: f.width,
@@ -128,6 +181,20 @@ impl GpuKeyer {
         let Some(keyer) = self.keyer.as_mut() else {
             return Err("keyer unavailable".into());
         };
+        match plate {
+            Some((view, params)) => {
+                keyer
+                    .set_plate(&self.gpu, Some(view))
+                    .map_err(|e| format!("plate integrity: {e}"))?;
+                keyer.set_difference(Some(params), notele_matte::plate::Correction::IDENTITY);
+            }
+            None => {
+                keyer
+                    .set_plate(&self.gpu, None)
+                    .map_err(|e| e.to_string())?;
+                keyer.set_difference(None, notele_matte::plate::Correction::IDENTITY);
+            }
+        }
         let mut m = Matte::new(&self.gpu, raster).map_err(|e| e.to_string())?;
         let ctx = MatteContext {
             frame: notele_core::time::FrameId(frame),

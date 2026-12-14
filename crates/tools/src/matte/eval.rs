@@ -71,11 +71,16 @@ pub const RESULTS: &str = "eval-matte.json";
 
 pub const USAGE: &str = "\
 eval matte <clip dir | dir of clip dirs | suite dir or MANIFEST.json> [--preset <file>]
+           [--plates <dir> | --venue <file> --shot <name>] [--draw-offset-px <p>]
            [--contact-sheet <file.ppm>] [--threads <n>] [--graphics <file>] [--out <file>]";
 
 struct Args {
     path: PathBuf,
     preset: Option<PathBuf>,
+    plates: Option<PathBuf>,
+    venue: Option<PathBuf>,
+    shot: Option<String>,
+    draw_offset_px: f64,
     graphics: Option<PathBuf>,
     out: Option<PathBuf>,
     contact_sheet: Option<PathBuf>,
@@ -85,6 +90,8 @@ struct Args {
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut path = None;
     let mut preset = None;
+    let (mut plates, mut venue, mut shot) = (None, None, None);
+    let mut draw_offset_px = 0.0;
     let mut graphics = None;
     let mut out = None;
     let mut contact_sheet = None;
@@ -92,6 +99,27 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--plates" => {
+                plates = Some(PathBuf::from(
+                    it.next().ok_or("eval matte: --plates needs a value")?,
+                ))
+            }
+            "--venue" => {
+                venue = Some(PathBuf::from(
+                    it.next().ok_or("eval matte: --venue needs a value")?,
+                ))
+            }
+            "--shot" => shot = Some(it.next().ok_or("eval matte: --shot needs a value")?.clone()),
+            "--draw-offset-px" => {
+                let value = it
+                    .next()
+                    .ok_or("eval matte: --draw-offset-px needs a value")?;
+                draw_offset_px = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or("eval matte: --draw-offset-px must be finite")?;
+            }
             "--graphics" | "--out" => {
                 let value = PathBuf::from(
                     it.next()
@@ -130,9 +158,18 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
         }
     }
+    if venue.is_some() != shot.is_some()
+        || venue.is_some() && (plates.is_some() || preset.is_some())
+    {
+        return Err("eval matte: --venue requires --shot and uses venue preset/plates, not --preset or --plates".into());
+    }
     Ok(Args {
         path: path.ok_or_else(|| format!("eval matte: name the clips\n{USAGE}"))?,
         preset,
+        plates,
+        venue,
+        shot,
+        draw_offset_px,
         graphics,
         out,
         contact_sheet,
@@ -286,6 +323,7 @@ pub struct Integrity {
     pub size_mismatches: u64,
     pub stats_mismatches: u64,
     pub preset_invalid: u64,
+    pub plate_invalid: u64,
     pub frames_unreadable: u64,
 }
 
@@ -296,6 +334,7 @@ impl Integrity {
             + self.size_mismatches
             + self.stats_mismatches
             + self.preset_invalid
+            + self.plate_invalid
             + self.frames_unreadable
     }
 }
@@ -498,6 +537,8 @@ pub struct ClipResult {
     pub worst_painted: Worst,
     pub worst_holes: Worst,
     pub gpu_ms: Vec<f64>,
+    pub plate_stats: Option<Value>,
+    pub preset: Value,
 }
 
 /// Which frames of a clip go on the contact sheet.
@@ -524,7 +565,10 @@ fn sheet_row(planar: &Planar, keyed: &Keyed, truth: &[u16], fp: &Footprint) -> V
     ]
 }
 
-fn clip_regions(clip: &Value, graphics: &Path) -> Result<Option<Vec<RegionRect>>, String> {
+pub(crate) fn clip_regions(
+    clip: &Value,
+    graphics: &Path,
+) -> Result<Option<Vec<RegionRect>>, String> {
     if clip["shot"]["court"].is_null() {
         return Ok(None);
     }
@@ -556,10 +600,88 @@ fn clip_regions(clip: &Value, graphics: &Path) -> Result<Option<Vec<RegionRect>>
     Ok(Some(regions::plate_regions(graphics, &sport)?))
 }
 
+fn default_clip_preset(clip: &Value) -> Result<PathBuf, String> {
+    if clip["shot"]["court"].is_null() {
+        return super::default_preset_path();
+    }
+    let name = clip["preset"]["name"]
+        .as_str()
+        .ok_or("clip.json: missing preset.name")?;
+    let id = name
+        .strip_prefix("bb-")
+        .filter(|s| notele_matte::palette::is_slug(s))
+        .ok_or("clip.json: invalid court preset.name")?;
+    Ok(crate::workspace::root()?.join(format!("data/keyer/syn-bb-{id}.toml")))
+}
+
+fn selected_preset(dir: &Path, args: &Args) -> Result<PathBuf, String> {
+    if let Some(path) = &args.venue {
+        let evidence = crate::calibrate::evidence::EvidenceSet::open(path, Path::new("."))?;
+        return crate::plate::live::venue_preset(path, &evidence);
+    }
+    if let Some(path) = &args.preset {
+        return Ok(path.clone());
+    }
+    let path = dir.join("clip.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let clip = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    default_clip_preset(&clip)
+}
+
+struct Prepared {
+    session: Option<crate::plate::live::Session>,
+    fixed: Option<CameraModel>,
+    surface: Option<notele_core::field::SurfaceModel>,
+}
+
+fn prepare_plates(
+    dir: &Path,
+    regions: Option<&[RegionRect]>,
+    preset: &notele_matte::KeyerPreset,
+    args: &Args,
+) -> Result<Prepared, String> {
+    let mut prepared = Prepared {
+        session: None,
+        fixed: None,
+        surface: None,
+    };
+    if preset.difference.is_none() {
+        return Ok(prepared);
+    }
+    let regions = regions.ok_or("difference presets require court area regions")?;
+    if let Some(path) = &args.venue {
+        let evidence = crate::calibrate::evidence::EvidenceSet::open(path, Path::new("."))?;
+        let shot = args.shot.as_deref().ok_or("venue needs --shot")?;
+        prepared.fixed = Some(evidence.fixed_camera_for_shot(shot)?);
+        prepared.surface = Some(evidence.venue.surface.clone());
+        let session = crate::plate::live::Session::from_venue(path, &evidence, shot, preset)?;
+        if !session.matches_regions(regions) {
+            return Err("venue plates do not match all resolved graphic regions".into());
+        }
+        prepared.session = Some(session);
+    } else {
+        let root = args.plates.as_deref().ok_or(
+            "court [difference] preset requires --plates (missing plates are an integrity failure)",
+        )?;
+        let id = dir.file_name().ok_or("clip has no id")?;
+        let mut target = root.to_path_buf();
+        if let Some(sub) = dir.parent().and_then(Path::file_name)
+            && sub.to_string_lossy().starts_with("SYN-")
+        {
+            target.push(sub);
+        }
+        target.push(id);
+        prepared.session = Some(crate::plate::live::Session::from_dir(
+            &target, regions, preset,
+        )?);
+    }
+    Ok(prepared)
+}
+
 fn eval_clip(
     dir: &Path,
     keyer: &mut GpuKeyer,
-    settings: (usize, &Path),
+    settings: (&Args, &Path),
     sheet_at: &[u32],
     integrity: &mut Integrity,
     rows: &mut Vec<Vec<Tile>>,
@@ -581,11 +703,15 @@ fn eval_clip(
                 worst_painted: Worst::default(),
                 worst_holes: Worst::default(),
                 gpu_ms: Vec::new(),
+                plate_stats: None,
+                preset: Value::Null,
             });
         }
     };
-    let (threads, graphics) = settings;
+    let (args, graphics) = settings;
+    let threads = args.threads;
     let regions = clip_regions(&clip.clip, graphics)?;
+    let mut prepared = prepare_plates(dir, regions.as_deref(), &keyer.preset, args)?;
     let mut field = regions.as_ref().map(|_| Sums::default());
     let mut sums = Sums::default();
     let mut worst_painted = Worst::default();
@@ -644,7 +770,20 @@ fn eval_clip(
             regions.as_deref(),
             threads,
         );
-        let keyed = keyer.key(&planar, Some(&fp.mask), u64::from(n))?;
+        let keyed = if let Some(session) = &mut prepared.session {
+            let mut draw_view = prepared.fixed.as_ref().unwrap_or(&cam).clone();
+            draw_view.pose.ptz.pan_rad += args.draw_offset_px / draw_view.pose.ptz.focal_px;
+            session.key(
+                keyer,
+                &planar,
+                Some(&fp.mask),
+                u64::from(n),
+                &draw_view,
+                prepared.surface.as_ref().unwrap_or(&clip.surface),
+            )?
+        } else {
+            keyer.key(&planar, Some(&fp.mask), u64::from(n))?
+        };
         let cpu = recount(&keyed.matte, Some(&fp.mask));
         if cpu != keyed.counts {
             eprintln!(
@@ -732,6 +871,8 @@ fn eval_clip(
         worst_painted,
         worst_holes,
         gpu_ms,
+        plate_stats: prepared.session.as_ref().map(|p| p.stats.json()),
+        preset: Value::Null,
     })
 }
 
@@ -799,10 +940,7 @@ fn sums_json(
 pub fn main(args: &[String]) -> Result<bool, String> {
     let a = parse(args)?;
     let (dirs, dataset_id, manifest) = resolve_clips(&a.path)?;
-    let preset_path = match &a.preset {
-        Some(p) => p.clone(),
-        None => super::default_preset_path()?,
-    };
+    let preset_path = selected_preset(dirs.first().ok_or("eval matte: no clips")?, &a)?;
     let graphics = match &a.graphics {
         Some(path) => path.clone(),
         None => crate::workspace::root()?.join(regions::DEFAULT_GRAPHICS),
@@ -850,18 +988,40 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             0
         };
         for (ci, dir) in dirs.iter().enumerate() {
+            let selected = selected_preset(dir, &a)?;
+            let preset = match super::load_preset(&selected) {
+                Ok(preset) => preset,
+                Err(e) => {
+                    eprintln!("eval matte: {}: {e}", dir.display());
+                    integrity.preset_invalid += 1;
+                    continue;
+                }
+            };
+            keyer.set_preset(preset)?;
+            let preset_info = json!({ "path": selected.to_string_lossy(), "sha256": crate::fileio::sha256(&selected)?, "name": keyer.preset.name, "revision": keyer.preset.revision });
             let remaining = SHEET_FRAMES.saturating_sub(rows.len());
             let take = per_clip.min(remaining);
             let frames = SynthClip::open(dir).map(|c| c.frames).unwrap_or(0);
             let at = sheet_frames(frames, take);
-            let r = eval_clip(
+            let mut r = match eval_clip(
                 dir,
                 &mut keyer,
-                (a.threads, &graphics),
+                (&a, &graphics),
                 &at,
                 &mut integrity,
                 &mut rows,
-            )?;
+            ) {
+                Ok(result) => result,
+                Err(e) => {
+                    eprintln!("eval matte: {}: integrity failure: {e}", dir.display());
+                    integrity.plate_invalid += 1;
+                    continue;
+                }
+            };
+            r.preset = preset_info;
+            if let Some(stats) = &r.plate_stats {
+                println!("PlateStats: {}: {stats}", r.id);
+            }
             let (mean, max) = mean_max(&r.gpu_ms);
             println!(
                 "T-MATTE: {} ({}/{}): {} frames, footprint {} px, occluder_px {:.1}: occluder_painted {:.5} (of occluder {:.4}), field_holes {:.5} (of field {:.4}); hard: {} of {} pure occluder px painted, {} of {} pure field px holes; worst frame painted {} ({:.5}) holes {} ({:.5}); keyer {:.2} ms mean {:.2} max (rough)",
@@ -946,6 +1106,13 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         (
             "frames_unreadable",
             integrity.frames_unreadable as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+        (
+            "plate_invalid",
+            integrity.plate_invalid as f64,
             "count",
             Op::Eq,
             0.0,
@@ -1203,6 +1370,8 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         "adapter": adapter,
         "evidence_class": ctx.class.as_str(),
         "dataset": { "id": dataset_id, "checksum": checksum },
+        "draw_offset_px": a.draw_offset_px,
+        "plate_draw_view": if a.venue.is_some() { "venue-fixed" } else { "truth" },
         "preset": { "path": preset_path.to_string_lossy(), "fnv1a64": preset_sum },
         "integrity": {
             "hash_mismatches": integrity.hash_mismatches,
@@ -1211,11 +1380,14 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "stats_mismatches": integrity.stats_mismatches,
             "frames_unreadable": integrity.frames_unreadable,
             "preset_invalid": integrity.preset_invalid,
+            "plate_invalid": integrity.plate_invalid,
         },
         "total": sums_json(&total, None, None, has_court),
         "whole_field_court_only": if has_court { sums_json(&field_total, None, None, true) } else { Value::Null },
         "clips": clips.iter().map(|c| json!({
             "id": c.id,
+            "preset": c.preset,
+            "plate_stats": c.plate_stats,
             "footprint": if c.regions.is_some() { "court-regions" } else { "field" },
             "regions": c.regions.as_ref().map(|rs| rs.iter().map(|r| json!({ "graphic_id": r.graphic_id, "graphic": r.graphic, "region": r.region })).collect::<Vec<_>>()).unwrap_or_default(),
             "whole_field": c.field.as_ref().map(|s| sums_json(s, None, None, true)),
@@ -1255,6 +1427,177 @@ pub fn main(args: &[String]) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "explicit fresh tuning empty-floor clip via NOTELE_TUNING_CLIP; not acceptance evidence"]
+    fn diag_tuning_palette_rectangles() {
+        use notele_core::field::{MarkingGeometry, Surface};
+        use notele_core::geometry::SurfacePoint;
+        use notele_matte::frame::{FrameView, PlanarFrame};
+        use notele_matte::sampler::{Rect, sample_rect};
+        let dir = PathBuf::from(std::env::var("NOTELE_TUNING_CLIP").unwrap());
+        let mut clip = SynthClip::open(&dir).unwrap();
+        assert_eq!(clip.clip["empty_floor"], true);
+        assert!(
+            clip.clip["seed"].as_u64().unwrap() >= 4101,
+            "never sample acceptance clips"
+        );
+        let truth = clip.truth(0).unwrap();
+        let cam = clip.camera(&truth).unwrap();
+        let (picture, hash_ok) = clip.read_frame(0, &truth).unwrap();
+        assert!(hash_ok);
+        let frame = FrameView::Planar16(PlanarFrame {
+            width: picture.width,
+            height: picture.height,
+            y: &picture.y,
+            cb: &picture.cb,
+            cr: &picture.cr,
+        });
+        let rs = clip_regions(
+            &clip.clip,
+            &crate::workspace::root()
+                .unwrap()
+                .join(regions::DEFAULT_GRAPHICS),
+        )
+        .unwrap()
+        .unwrap();
+        // Reuse the same core-projected footprint, including surface height.
+        // Every sampled pixel is outside the expanded image-logo regions.
+        let fp = footprint::footprint(&cam, &clip.surface, &clip.extent, 0);
+        let permitted = |x: u32, y: u32| {
+            let i = (y * picture.width + x) as usize;
+            let [sx, sy] = fp.field_xy[i];
+            fp.mask[i] != 0
+                && !rs.iter().any(|r| {
+                    (r.region[0]..=r.region[1]).contains(&f64::from(sx))
+                        && (r.region[2]..=r.region[3]).contains(&f64::from(sy))
+                })
+        };
+        let show = |kind: &str, rect: Rect, number: usize| {
+            let entry = sample_rect(&frame, rect, 24.0, kind, "floor").unwrap();
+            eprintln!(
+                "tuning_rect {}",
+                json!({ "clip": dir, "frame": 0, "rect": [rect.x, rect.y, rect.w, rect.h], "kind": kind, "number": number, "group": "floor", "centre": [entry.centre.y, entry.centre.cb, entry.centre.cr], "inner": entry.inner, "outer": entry.outer })
+            );
+        };
+        let mut bins = BTreeMap::<[u16; 3], (usize, Rect)>::new();
+        assert!(picture.width >= 4 && picture.height >= 4);
+        for y in (0..picture.height - 3).step_by(16) {
+            for x in (0..picture.width - 3).step_by(16) {
+                if !(y..y + 4).all(|v| (x..x + 4).all(|u| permitted(u, v))) {
+                    continue;
+                }
+                let rect = Rect { x, y, w: 4, h: 4 };
+                let entry = sample_rect(&frame, rect, 24.0, "floor", "floor").unwrap();
+                if entry.inner.iter().any(|v| *v > 24.0) {
+                    continue;
+                }
+                let c = entry.centre;
+                bins.entry([c.y / 16, c.cb / 16, c.cr / 16])
+                    .and_modify(|v| v.0 += 1)
+                    .or_insert((1, rect));
+            }
+        }
+        let mut material: Vec<_> = bins.into_iter().collect();
+        material.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+        assert!(!material.is_empty());
+        for (n, (_, (_, rect))) in material.into_iter().take(5).enumerate() {
+            show("material", rect, n);
+        }
+        let mut lines = Vec::new();
+        for marking in clip.clip["field"]["markings"].as_array().unwrap() {
+            let geometry = crate::synth::truth::geometry_from_json(&marking["geometry"]).unwrap();
+            if let MarkingGeometry::Stripe { a, b, .. } = geometry {
+                let surface = SurfacePoint::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+                if let Some(pixel) = cam.project(clip.surface.point(surface)) {
+                    let (x, y) = ((pixel.u - 0.5).round(), (pixel.v - 0.5).round());
+                    if x < 0.0
+                        || y < 0.0
+                        || x >= f64::from(picture.width)
+                        || y >= f64::from(picture.height)
+                    {
+                        continue;
+                    }
+                    let (x, y) = (x as u32, y as u32);
+                    if permitted(x, y) {
+                        let rect = Rect { x, y, w: 1, h: 1 };
+                        let entry = sample_rect(&frame, rect, 24.0, "line", "floor").unwrap();
+                        lines.push((entry.centre.y, x, y, rect));
+                    }
+                }
+            }
+        }
+        lines.sort_by_key(|(luma, x, y, _)| (std::cmp::Reverse(*luma), *x, *y));
+        assert!(!lines.is_empty());
+        for (n, (_, _, _, rect)) in lines.into_iter().take(3).enumerate() {
+            show("line", rect, n);
+        }
+    }
+
+    #[test]
+    fn plate_eval_arguments_reject_ambiguous_views_and_nonfinite_offsets() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let a = parse(&s(&[
+            "clips",
+            "--plates",
+            "plates",
+            "--draw-offset-px",
+            "0.25",
+        ]))
+        .unwrap();
+        assert_eq!(a.draw_offset_px, 0.25);
+        assert_eq!(a.plates, Some(PathBuf::from("plates")));
+        for extra in [
+            vec!["--draw-offset-px", "nan"],
+            vec!["--draw-offset-px", "inf"],
+            vec!["--venue", "v"],
+            vec!["--shot", "wide"],
+            vec!["--plates", "p", "--venue", "v", "--shot", "wide"],
+        ] {
+            let mut args = s(&["clips"]);
+            args.extend(s(&extra));
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn hardwood_default_preset_is_selected_per_clip_and_missing_is_refused() {
+        let root = crate::workspace::root().unwrap();
+        let clip = json!({ "shot": { "court": { "floor": "hardwood" } }, "preset": { "name": "bb-ncaa" } });
+        assert_eq!(
+            default_clip_preset(&clip).unwrap(),
+            root.join("data/keyer/syn-bb-ncaa.toml")
+        );
+        assert_eq!(
+            default_clip_preset(&json!({})).unwrap(),
+            super::super::default_preset_path().unwrap()
+        );
+        let mut bad = clip.clone();
+        bad["preset"]["name"] = json!("../escape");
+        assert!(default_clip_preset(&bad).is_err());
+        assert!(super::super::load_preset(&root.join("data/keyer/not-a-preset.toml")).is_err());
+    }
+
+    #[test]
+    fn difference_eval_refuses_missing_plate_before_any_keying() {
+        let preset_path = super::super::default_preset_path().unwrap();
+        let mut preset = super::super::load_preset(&preset_path).unwrap();
+        preset.difference = Some(notele_matte::plate::DifferenceParams::default());
+        let args = parse(&["clips".into()]).unwrap();
+        let rs = vec![RegionRect {
+            graphic_id: 1001,
+            graphic: [-1.0, 1.0, -1.0, 1.0],
+            region: [-1.5, 1.5, -1.5, 1.5],
+        }];
+        assert!(prepare_plates(Path::new("clip"), Some(&rs), &preset, &args).is_err());
+        preset.difference = None;
+        assert!(
+            prepare_plates(Path::new("clip"), Some(&rs), &preset, &args)
+                .unwrap()
+                .session
+                .is_none()
+        );
+    }
 
     #[test]
     fn all_pixel_holes_preserve_frame_sum_order_without_reflections() {

@@ -1,0 +1,465 @@
+//! Per-region scalar lighting/health state and cached draws of immutable plates.
+use super::*;
+use crate::matte::{GpuKeyer, Keyed};
+use crate::synth::colour::Planar;
+use notele_matte::lut::Lut;
+use notele_matte::plate::{self, Correction, LightingHold, PlateHealth, PlateView};
+use serde_json::{Value, json};
+
+struct Region {
+    plate: Plate,
+    health: PlateHealth,
+    cached: Option<(CameraModel, PlateView)>,
+}
+
+#[derive(Default)]
+pub struct PlateStats {
+    samples: u64,
+    fit_samples: u64,
+    patches_min: Option<usize>,
+    patches_sum: u64,
+    paintable_min: Option<f64>,
+    paintable_sum: f64,
+    pub lighting_hold_frames: u64,
+    pub lighting_alarms: u64,
+    pub stale_alarms: u64,
+    pub offset_only: [u64; 3],
+    pub gain_offset: [u64; 3],
+    pub draws: u64,
+}
+impl PlateStats {
+    pub fn json(&self) -> Value {
+        json!({
+            "region_frame_samples": self.samples,
+            "patches_used_min": self.patches_min,
+            "patches_used_mean": self.patches_sum as f64 / self.fit_samples.max(1) as f64,
+            "region_paintable_min": self.paintable_min,
+            "region_paintable_mean": self.paintable_sum / self.samples.max(1) as f64,
+            "lighting_hold_frames": self.lighting_hold_frames,
+            "lighting_alarms": self.lighting_alarms,
+            "stale_alarms": self.stale_alarms,
+            "offset_only_fits_y_cb_cr": self.offset_only,
+            "gain_offset_fits_y_cb_cr": self.gain_offset,
+            "plate_draws": self.draws,
+        })
+    }
+}
+
+pub struct Session {
+    regions: Vec<Region>,
+    hold: LightingHold,
+    lut: Lut,
+    pub stats: PlateStats,
+}
+impl Session {
+    pub fn from_dir(
+        dir: &Path,
+        regions: &[RegionRect],
+        preset: &notele_matte::KeyerPreset,
+    ) -> Result<Self, String> {
+        let mut plates = Vec::new();
+        for r in regions {
+            let plate = load(&dir.join(format!("plate-{}.toml", r.graphic_id)))?;
+            if plate.region().graphic != r.graphic || plate.region().region != r.region {
+                return Err(format!(
+                    "graphic {}: plate region differs from resolved graphics",
+                    r.graphic_id
+                ));
+            }
+            plates.push(plate);
+        }
+        Self::new(plates, preset)
+    }
+
+    pub fn from_venue(
+        path: &Path,
+        evidence: &EvidenceSet,
+        shot: &str,
+        preset: &notele_matte::KeyerPreset,
+    ) -> Result<Self, String> {
+        let mut plates = Vec::new();
+        for entry in evidence.venue.plates.iter().filter(|p| p.shot == shot) {
+            let header = path.parent().unwrap_or(Path::new(".")).join(&entry.file);
+            if crate::fileio::sha256(&header)? != entry.sha256 {
+                return Err(format!(
+                    "{}: plate.sha256 differs from header bytes",
+                    header.display()
+                ));
+            }
+            let plate = load(&header)?;
+            if plate.region().graphic_id != entry.graphic_id
+                || plate.revision() != entry.revision
+                || plate.source().view != shot
+            {
+                return Err(format!(
+                    "{}: plate graphic_id/revision/source.view differs from venue",
+                    header.display()
+                ));
+            }
+            plates.push(plate);
+        }
+        Self::new(plates, preset)
+    }
+
+    fn new(mut plates: Vec<Plate>, preset: &notele_matte::KeyerPreset) -> Result<Self, String> {
+        if plates.is_empty() {
+            return Err("difference preset requires captured plates for every graphic".into());
+        }
+        preset.check().map_err(|e| e.to_string())?;
+        plates.sort_by_key(|p| p.region().graphic_id);
+        if plates
+            .windows(2)
+            .any(|ps| ps[0].region().graphic_id == ps[1].region().graphic_id)
+        {
+            return Err("duplicate plate graphic_id".into());
+        }
+        Ok(Self {
+            regions: plates
+                .into_iter()
+                .map(|plate| Region {
+                    plate,
+                    health: PlateHealth::default(),
+                    cached: None,
+                })
+                .collect(),
+            hold: LightingHold::default(),
+            lut: Lut::bake(preset),
+            stats: PlateStats::default(),
+        })
+    }
+
+    pub fn regions(&self) -> Vec<RegionRect> {
+        self.regions
+            .iter()
+            .map(|r| RegionRect {
+                graphic_id: r.plate.region().graphic_id,
+                graphic: r.plate.region().graphic,
+                region: r.plate.region().region,
+            })
+            .collect()
+    }
+
+    pub fn matches_regions(&self, regions: &[RegionRect]) -> bool {
+        let mut expected = regions.to_vec();
+        expected.sort_by_key(|r| r.graphic_id);
+        self.regions() == expected
+    }
+
+    pub fn key(
+        &mut self,
+        keyer: &mut GpuKeyer,
+        planar: &Planar,
+        mask: Option<&[u8]>,
+        frame: u64,
+        cam: &CameraModel,
+        surface: &SurfaceModel,
+    ) -> Result<Keyed, String> {
+        let params = keyer
+            .preset
+            .difference
+            .ok_or("plate key requires preset [difference]")?;
+        let combined = self.prepare(planar, cam, surface)?;
+        let keyed = keyer.key_with_plate(planar, mask, frame, &combined, &params)?;
+        self.health(&keyed.matte);
+        Ok(keyed)
+    }
+
+    fn prepare(
+        &mut self,
+        planar: &Planar,
+        cam: &CameraModel,
+        surface: &SurfaceModel,
+    ) -> Result<PlateView, String> {
+        let frame = FrameView::Planar16(PlanarFrame {
+            width: planar.width,
+            height: planar.height,
+            y: &planar.y,
+            cb: &planar.cb,
+            cr: &planar.cr,
+        });
+        frame.check().map_err(|e| e.to_string())?;
+        if cam.raster.width != planar.width || cam.raster.height != planar.height {
+            return Err("plate draw camera raster differs from frame".into());
+        }
+        let raw = notele_matte::reference::raw_key(&frame, &self.lut);
+        let n = planar.width as usize * planar.height as usize;
+        let mut combined = PlateView {
+            width: planar.width,
+            height: planar.height,
+            y: vec![0.0; n],
+            cb: vec![0.0; n],
+            cr: vec![0.0; n],
+            valid: vec![0; n],
+            patch: vec![0; n],
+        };
+        for region in &mut self.regions {
+            if region
+                .cached
+                .as_ref()
+                .is_none_or(|(previous, _)| previous != cam)
+            {
+                region.cached = Some((cam.clone(), plate::draw(&region.plate, cam, surface, 0)));
+                self.stats.draws += 1;
+            }
+        }
+        let views: Vec<&PlateView> = self
+            .regions
+            .iter()
+            .map(|r| {
+                r.cached
+                    .as_ref()
+                    .map(|(_, view)| view)
+                    .ok_or("plate draw cache unavailable")
+            })
+            .collect::<Result<_, _>>()?;
+        let fit = plate::fit_correction_regions(&frame, &views, &raw)
+            .map_err(|e| format!("plate integrity: {e}"))?;
+        self.stats.fit_samples += 1;
+        self.stats.patches_min = Some(
+            self.stats
+                .patches_min
+                .map_or(fit.patches_used, |v| v.min(fit.patches_used)),
+        );
+        self.stats.patches_sum += fit.patches_used as u64;
+        if fit.correction.is_some() {
+            for ch in 0..3 {
+                if fit.offset_only[ch] {
+                    self.stats.offset_only[ch] += 1;
+                } else {
+                    self.stats.gain_offset[ch] += 1;
+                }
+            }
+        }
+        let lighting = self.hold.update(fit.correction);
+        for view in views {
+            correct_into(&mut combined, view, lighting.correction)?;
+        }
+        self.stats.lighting_hold_frames += u64::from(lighting.held_frames > 0);
+        self.stats.lighting_alarms += u64::from(lighting.alarm);
+        Ok(combined)
+    }
+
+    fn health(&mut self, matte: &[u16]) {
+        let mut stale = false;
+        for region in &mut self.regions {
+            if let Some((_, view)) = &region.cached {
+                let mut n = 0u64;
+                let mut paintable = 0u64;
+                for (valid, key) in view.valid.iter().zip(matte) {
+                    if *valid != 0 {
+                        n += 1;
+                        paintable += u64::from(*key >= 58982);
+                    }
+                }
+                let fraction = paintable as f64 / n.max(1) as f64;
+                stale |= region.health.update(fraction as f32);
+                self.stats.samples += 1;
+                self.stats.paintable_min = Some(
+                    self.stats
+                        .paintable_min
+                        .map_or(fraction, |f| f.min(fraction)),
+                );
+                self.stats.paintable_sum += fraction;
+            }
+        }
+        self.stats.stale_alarms += u64::from(stale);
+    }
+}
+
+/// The first graphic id wins an overlapping margin. Only captured colours are
+/// cached; corrected views are transient per-frame inputs, never learned state.
+fn correct_into(
+    target: &mut PlateView,
+    view: &PlateView,
+    correction: Correction,
+) -> Result<(), String> {
+    view.check().map_err(|e| e.to_string())?;
+    correction.check().map_err(|e| e.to_string())?;
+    if target.width != view.width || target.height != view.height {
+        return Err("plate raster mismatch".into());
+    }
+    for i in 0..view.valid.len() {
+        if view.valid[i] == 1 && target.valid[i] == 0 {
+            target.y[i] = correction.gain[0] * view.y[i] + correction.offset[0];
+            target.cb[i] = correction.gain[1] * view.cb[i] + correction.offset[1];
+            target.cr[i] = correction.gain[2] * view.cr[i] + correction.offset[2];
+            target.valid[i] = 1;
+        }
+    }
+    target.check().map_err(|e| e.to_string())
+}
+
+pub fn venue_preset(path: &Path, evidence: &EvidenceSet) -> Result<PathBuf, String> {
+    let keyer = evidence
+        .venue
+        .keyer
+        .as_ref()
+        .ok_or("venue has no [keyer] preset")?;
+    let preset = path.parent().unwrap_or(Path::new(".")).join(&keyer.preset);
+    if crate::fileio::sha256(&preset)? != keyer.sha256 {
+        return Err(format!(
+            "{}: keyer.sha256 differs from preset bytes",
+            preset.display()
+        ));
+    }
+    Ok(preset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> PlateView {
+        PlateView {
+            width: 2,
+            height: 1,
+            y: vec![400.0; 2],
+            cb: vec![480.0; 2],
+            cr: vec![520.0; 2],
+            valid: vec![1, 0],
+            patch: vec![0; 2],
+        }
+    }
+
+    #[test]
+    fn corrected_views_are_transient_and_overlap_order_is_stable() {
+        let source = view();
+        let mut combined = view();
+        combined.valid.fill(0);
+        correct_into(
+            &mut combined,
+            &source,
+            Correction {
+                gain: [1.5, 0.5, 2.0],
+                offset: [3.0, -4.0, 5.0],
+            },
+        )
+        .unwrap();
+        assert_eq!(combined.y, vec![603.0, 400.0]);
+        assert_eq!(combined.cb[0], 236.0);
+        assert_eq!(combined.cr[0], 1045.0);
+        assert_eq!(source, view());
+        let before = combined.clone();
+        correct_into(&mut combined, &source, Correction::IDENTITY).unwrap();
+        assert_eq!(combined, before);
+        let mut bad = source;
+        bad.width = 4;
+        assert!(correct_into(&mut combined, &bad, Correction::IDENTITY).is_err());
+    }
+
+    #[test]
+    fn immutable_draw_cache_changes_only_with_view_and_shape_errors_do_not_hold() {
+        let plate = crate::plate::tests::fixture();
+        let bytes = plate.data_bytes();
+        let mut session = Session {
+            regions: vec![Region {
+                plate,
+                health: PlateHealth::default(),
+                cached: None,
+            }],
+            hold: LightingHold::default(),
+            lut: Lut {
+                nodes: vec![1.0; notele_matte::lut::LUT_LEN],
+            },
+            stats: PlateStats::default(),
+        };
+        let mut cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(4101),
+        );
+        cam.raster = notele_core::geometry::ImageSize {
+            width: 48,
+            height: 24,
+        };
+        cam.principal_point = notele_core::geometry::ImagePoint::new(24.0, 12.0);
+        let mut picture = Planar {
+            width: 48,
+            height: 24,
+            y: vec![400; 48 * 24],
+            cb: vec![480; 24 * 24],
+            cr: vec![520; 24 * 24],
+        };
+        let first = session
+            .prepare(&picture, &cam, &SurfaceModel::Flat)
+            .unwrap();
+        let second = session
+            .prepare(&picture, &cam, &SurfaceModel::Flat)
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(session.stats.draws, 1);
+        cam.pose.ptz.pan_rad += 0.001;
+        session
+            .prepare(&picture, &cam, &SurfaceModel::Flat)
+            .unwrap();
+        assert_eq!(session.stats.draws, 2);
+        assert_eq!(session.regions[0].plate.data_bytes(), bytes);
+        let holds = session.stats.lighting_hold_frames;
+        picture.y.pop();
+        assert!(
+            session
+                .prepare(&picture, &cam, &SurfaceModel::Flat)
+                .is_err()
+        );
+        assert_eq!(session.stats.lighting_hold_frames, holds);
+    }
+
+    #[test]
+    fn multi_region_hold_is_global_and_region_order_is_not_identity() {
+        let mut session = Session {
+            regions: [1001, 1002]
+                .into_iter()
+                .map(|id| Region {
+                    plate: crate::plate::tests::fixture_with_id(id),
+                    health: PlateHealth::default(),
+                    cached: None,
+                })
+                .collect(),
+            hold: LightingHold::default(),
+            lut: Lut {
+                nodes: vec![0.0; notele_matte::lut::LUT_LEN],
+            },
+            stats: PlateStats::default(),
+        };
+        let mut expected = session.regions();
+        expected.reverse();
+        assert!(session.matches_regions(&expected));
+        expected[0].graphic[0] += 0.01;
+        assert!(!session.matches_regions(&expected));
+        let mut cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(4101),
+        );
+        cam.raster = notele_core::geometry::ImageSize {
+            width: 48,
+            height: 24,
+        };
+        cam.principal_point = notele_core::geometry::ImagePoint::new(24.0, 12.0);
+        let picture = Planar {
+            width: 48,
+            height: 24,
+            y: vec![400; 48 * 24],
+            cb: vec![480; 24 * 24],
+            cr: vec![520; 24 * 24],
+        };
+        // Zero colour key deliberately makes every sensor patch unusable.
+        for _ in 0..30 {
+            session
+                .prepare(&picture, &cam, &SurfaceModel::Flat)
+                .unwrap();
+        }
+        assert_eq!(session.stats.lighting_hold_frames, 30);
+        assert_eq!(session.stats.lighting_alarms, 0);
+        assert_eq!(session.stats.draws, 2);
+        session
+            .prepare(&picture, &cam, &SurfaceModel::Flat)
+            .unwrap();
+        assert_eq!(session.stats.lighting_alarms, 1);
+        assert_eq!(session.stats.fit_samples, 31);
+    }
+
+    #[test]
+    fn empty_plate_stats_are_explicit_not_fabricated_samples() {
+        let stats = PlateStats::default().json();
+        assert_eq!(stats["region_frame_samples"], 0);
+        assert!(stats["region_paintable_min"].is_null());
+        assert!(stats["patches_used_min"].is_null());
+    }
+}

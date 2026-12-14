@@ -2231,6 +2231,33 @@ mod tests {
 
     #[test]
     #[ignore = "diagnostic"]
+    fn diag_matte_tuning_mounts() {
+        let options = Options {
+            floor: FloorKind::Hardwood,
+            ..Options::default()
+        };
+        // Fresh candidates, outside the full/CI ranges. Recipe metadata only:
+        // mount class is not rendered evidence or a substitute for T-MATTE.
+        for preset in ["bb-ncaa", "bb-nfhs", "bb-nba"] {
+            let tuning = sport(preset);
+            for seed in 4101..4121u64 {
+                let (spec, field) = prepare(&tuning, seed, 8, &options);
+                let dims = coverage::field_dims(&field);
+                let c = spec.mount.rotation_centre;
+                eprintln!(
+                    "tuning {preset} seed {seed}: mount {c:?} {}",
+                    if c.x.abs() > dims.half_length_m && c.z <= 3.5 {
+                        "LOW END"
+                    } else {
+                        "HIGH SIDE"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic"]
     fn diag_no_marking() {
         let d = clip_defs(Suite::P1, Set::Ci)
             .into_iter()

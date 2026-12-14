@@ -19,7 +19,7 @@ use notele_render::GpuContext;
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "\
-contact-sheet matte --clips <dir> [--preset <file>] --out <file.ppm> [--frames <k>]";
+contact-sheet matte --clips <dir> [--preset <file> | --venue <file> [--shot <name>]] --out <file.ppm> [--frames <k>]";
 
 /// Default frames per clip.
 pub const DEFAULT_FRAMES: u32 = 3;
@@ -29,12 +29,15 @@ const MAX_DEPTH: usize = 4;
 struct Args {
     clips: PathBuf,
     preset: Option<PathBuf>,
+    venue: Option<PathBuf>,
+    shot: Option<String>,
     out: PathBuf,
     frames: u32,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut clips, mut preset, mut out, mut frames) = (None, None, None, DEFAULT_FRAMES);
+    let (mut venue, mut shot) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str| -> Result<&String, String> {
@@ -44,6 +47,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         match a.as_str() {
             "--clips" => clips = Some(PathBuf::from(value("--clips")?)),
             "--preset" => preset = Some(PathBuf::from(value("--preset")?)),
+            "--venue" => venue = Some(PathBuf::from(value("--venue")?)),
+            "--shot" => shot = Some(value("--shot")?.clone()),
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--frames" => {
                 let v = value("--frames")?;
@@ -59,9 +64,17 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
         }
     }
+    if shot.is_some() && venue.is_none() || venue.is_some() && preset.is_some() {
+        return Err(
+            "contact-sheet matte: --shot needs --venue; venue uses its bound preset, not --preset"
+                .into(),
+        );
+    }
     Ok(Args {
         clips: clips.ok_or_else(|| format!("contact-sheet matte: --clips is required\n{USAGE}"))?,
         preset,
+        venue,
+        shot,
         out: out.ok_or_else(|| format!("contact-sheet matte: --out is required\n{USAGE}"))?,
         frames,
     })
@@ -120,6 +133,9 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "no clips under {} (real footage arrives with card M2-01)",
             a.clips.display()
         ));
+    }
+    if let Some(venue) = &a.venue {
+        return venue_sheet(&a, &clips, venue);
     }
     let any_real = clips.iter().any(|c| !c.is_dir());
     let preset_path = match (&a.preset, any_real) {
@@ -195,9 +211,121 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
+fn venue_sheet(args: &Args, clips: &[PathBuf], venue: &Path) -> Result<bool, String> {
+    let evidence = crate::calibrate::evidence::EvidenceSet::open(venue, Path::new("."))?;
+    let preset_path = crate::plate::live::venue_preset(venue, &evidence)?;
+    let preset = super::load_preset(&preset_path)?;
+    let field = evidence
+        .sport
+        .field_model(evidence.venue.surface.clone(), evidence.venue.revision);
+    let gpu = GpuContext::new().map_err(|e| e.to_string())?;
+    println!(
+        "contact-sheet matte: adapter {}; venue fixed view; no truth geometry or masks",
+        gpu.describe()
+    );
+    let mut keyer = GpuKeyer::new(gpu, preset);
+    let mut rows = Vec::new();
+    for clip in clips {
+        let inferred = if evidence.venue.fixed_poses.len() == 1 {
+            Some(evidence.venue.fixed_poses[0].shot.as_str())
+        } else {
+            clip.file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| evidence.venue.fixed_poses.iter().any(|p| p.shot == *s))
+        };
+        let shot = args
+            .shot
+            .as_deref()
+            .or(inferred)
+            .ok_or("contact-sheet matte: ambiguous shot; supply --shot")?;
+        let fixed = evidence.fixed_camera_for_shot(shot)?;
+        let mut session = if keyer.preset.difference.is_some() {
+            Some(crate::plate::live::Session::from_venue(
+                venue,
+                &evidence,
+                shot,
+                &keyer.preset,
+            )?)
+        } else {
+            None
+        };
+        let rs = session.as_ref().map(|s| s.regions());
+        let fp =
+            footprint::footprint_regions(&fixed, &field.surface, &field.extent, rs.as_deref(), 0);
+        let stripe = sheet::stripe_position(&fp).map_or_else(
+            || vec![0.0; fp.mask.len()],
+            |x| sheet::field_stripe(&fp, x, super::eval::STRIPE_HALF_WIDTH_M),
+        );
+        // Intentionally use the real-file decoder even for synthetic proof
+        // movies: this path does not open truth.jsonl or an occluder mask.
+        let movie = if clip.is_dir() {
+            clip.join("clip.mov")
+        } else {
+            clip.clone()
+        };
+        let source = clip::FfmpegClip::open(&movie)?;
+        for n in spread(source.frames, args.frames) {
+            let planar = source.read_frame(n)?;
+            let keyed = if let Some(s) = &mut session {
+                s.key(
+                    &mut keyer,
+                    &planar,
+                    Some(&fp.mask),
+                    u64::from(n),
+                    &fixed,
+                    &field.surface,
+                )?
+            } else {
+                keyer.key(&planar, Some(&fp.mask), u64::from(n))?
+            };
+            if keyed.counts != notele_matte::reference::recount(&keyed.matte, Some(&fp.mask)) {
+                return Err("contact-sheet matte: GPU stats differ from CPU recount".into());
+            }
+            println!(
+                "contact-sheet matte: {} shot {shot} frame {n}: paintable {:.6} uncertain {:.6}",
+                clip.display(),
+                keyed.stats.paintable_in_graphics,
+                keyed.stats.uncertain_in_graphics
+            );
+            rows.push(vec![
+                sheet::picture_tile(&planar),
+                sheet::matte_tile(&keyed.matte, planar.width as usize, planar.height as usize),
+                sheet::stripe_tile(&planar, &keyed.matte, &stripe),
+            ]);
+        }
+        if let Some(s) = session {
+            println!("PlateStats: {}: {}", clip.display(), s.stats.json());
+        }
+    }
+    sheet::write_ppm(&args.out, &rows, 3).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    println!(
+        "contact-sheet matte: {} ({} rows; venue fixed view, real-file decoder)",
+        args.out.display(),
+        rows.len()
+    );
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn venue_contact_arguments_keep_operator_view_explicit() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let a = parse(&s(&[
+            "--clips", "c", "--venue", "v", "--shot", "wide", "--out", "p.ppm",
+        ]))
+        .unwrap();
+        assert_eq!(a.shot.as_deref(), Some("wide"));
+        assert!(parse(&s(&["--clips", "c", "--shot", "wide", "--out", "p"])).is_err());
+        assert!(
+            parse(&s(&[
+                "--clips", "c", "--venue", "v", "--preset", "p", "--out", "p"
+            ]))
+            .is_err()
+        );
+    }
 
     #[test]
     fn arguments_and_empty_directories() {
