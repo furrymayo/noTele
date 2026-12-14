@@ -1,0 +1,72 @@
+# noTele keyer preset (docs/SPEC.md §10.2, schema_version 2).
+# Colours are 10-bit Y'CbCr code values; inner and outer are ellipsoid
+# semi-axes in codes. Exclude wins over include. Written by notele-tools;
+# comments are not preserved by a rewrite.
+schema_version = 2
+name = "syn-bb-nba"
+revision = 1
+camera = "synth"
+lighting = "indoor"
+blend = [["floor", "floor"]]
+
+[[include]]
+label = "footprint-0"
+group = "floor"
+centre = [386, 484, 544]
+inner = [300.0, 344.5, 342.25]
+outer = [450.0, 516.75, 513.375]
+
+[[include]]
+label = "footprint-1"
+group = "floor"
+centre = [639, 372, 547]
+inner = [245.0, 341.25, 176.25]
+outer = [367.5, 511.875, 264.375]
+
+[[include]]
+label = "footprint-2"
+group = "floor"
+centre = [248, 425, 699]
+inner = [194.0, 172.0, 339.5]
+outer = [291.0, 258.0, 509.25]
+
+[[include]]
+label = "footprint-3"
+group = "floor"
+centre = [277, 788, 478]
+inner = [255.0, 318.75, 344.75]
+outer = [382.5, 478.125, 517.125]
+
+[[include]]
+label = "footprint-4"
+group = "floor"
+centre = [599, 267, 237]
+inner = [189.5, 130.0, 301.5]
+outer = [284.25, 195.0, 452.25]
+
+[[include]]
+label = "footprint-5"
+group = "floor"
+centre = [505, 599, 281]
+inner = [272.0, 217.0, 223.5]
+outer = [408.0, 325.5, 335.25]
+
+[[include]]
+label = "footprint-6"
+group = "floor"
+centre = [74, 515, 513]
+inner = [118.0, 44.0, 8.0]
+outer = [177.0, 68.0, 32.0]
+
+[[include]]
+label = "footprint-7"
+group = "floor"
+centre = [290, 778, 783]
+inner = [20.5, 140.0, 178.5]
+outer = [44.5, 210.0, 267.75]
+
+[difference]
+mode = "min"
+d_lo = 24.0
+d_hi = 64.0
+w_c = 2.0

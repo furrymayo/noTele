@@ -1386,3 +1386,58 @@ All three have zero integrity failures; **all fail the 2% field-hole limit**. Re
 The new fresh-empty-only `diag_tuning_footprint_windows` uses the existing core-projected court footprint and 16×16 observed windows **inside** the regions, including logo paints. It retains rare colour bins rather than just the five dominant wood windows. On the same empty clip it emits 59 representatives, 52 of whose centres score zero under the original palette. Sampled inner-axis ranges are Y 25.5..303.5, Cb 29.5..345.25, Cr 8..371.75; axes come from the real sampler percentiles, not manually fixed values. The rectangle-bounds/whole-mask regression was run before implementation (expected missing-helper compile failure), then passes in 0.00 s; the actual new diagnostic passes in 1.04 s. `cargo clippy --workspace --all-targets -- -D warnings` passes (1.04 s). This is offline palette observation selection, not live per-pixel learning or a changed cleanup algorithm.
 
 The resumed eight-frame matrix and actual large-window palette sampling/sweep are in progress; no final mode/parameter choice or acceptance result is asserted at this checkpoint. CI wiring and its coupled regression remain staged until the specified CI step.
+
+### M2-15 completed fresh-seed sweep and presets
+
+Commands: `synth --preset bb-<id> --seed <4101|4103> --motion static --focal 1800 --aim 0,0 --frames 8 --occluders 8 --gloss <0.3|0.6|1.0> [--empty-floor] --out <tuning clip>` (the original first pair retains 12 frames); `plate capture --truth --clip <empty twin> --graphics data/graphics/bb-test.toml --out <tuning plates>/<clip>`. All 18 played/empty pairs and captures completed. No acceptance input was rendered or sampled.
+
+Palettes use real `matte sample` on selected 16×16 in-footprint windows from both camera seeds at gloss 0.3/1.0, followed by `matte preset blend ... floor floor` and `matte preset save`. Actual windows are selected deterministically by inner-ellipsoid coverage of observed centres/populations; no centre/axis is manually edited. All three presets use `camera = "synth"`, `lighting = "indoor"`, schema 2. This is offline observation selection, not a live background model.
+
+For every row/case: `eval matte <fresh played clip> --preset <candidate> --plates <tuning plates> --out <case.json>`. Each candidate covers six fresh cases. Results below are footprint-weighted totals, not an average of percentages. Choose candidates meeting the unchanged joint limits first, then P/R/H; exact metric ties retain Min for its additional colour veto, then candidate name. Individual failures remain recorded: aggregate pass does not imply every clip passes.
+
+| Preset | Mode | d_lo | d_hi | w_c | Painted % | Holes % | Reflection holes % | Aggregate gates |
+|---|---|---|---|---|---|---|---|---|
+| ncaa | min | 24 | 64 | 2 | 0.024031666 | 4.384233142 | 0 | FAIL |
+| ncaa | difference | 24 | 64 | 2 | 0.024031666 | 4.384233142 | 0 | FAIL |
+| ncaa | min | 16 | 48 | 2 | 0.014974107 | 9.112754938 | 0 | FAIL |
+| ncaa | min | 32 | 96 | 2 | 0.065877821 | 1.770092017 | 0 | PASS |
+| ncaa | min | 24 | 64 | 1 | 0.083783212 | 3.662518484 | 0 | FAIL |
+| ncaa | min | 24 | 64 | 4 | 0.011621045 | 6.239458749 | 0 | FAIL |
+| ncaa | difference | 16 | 48 | 2 | 0.014974107 | 9.112754938 | 0 | FAIL |
+| ncaa | difference | 32 | 96 | 2 | 0.065877821 | 1.770092017 | 0 | PASS |
+| ncaa | difference | 24 | 64 | 1 | 0.083783212 | 3.662518484 | 0 | FAIL |
+| ncaa | difference | 24 | 64 | 4 | 0.011621045 | 6.239458749 | 0 | FAIL |
+
+NCAA choice: **Min / 32 / 96 / 2**, from 159 observed windows and nine sampled entries. It retains the colour veto on an exact P/R/H tie with Difference. The individual `bb-ncaa-s4101-g30` case still fails despite aggregate pass. Gain+offset Y/Cb/Cr fit counts [52,0,0]; offset-only [0,52,52].
+
+| Preset | Mode | d_lo | d_hi | w_c | Painted % | Holes % | Reflection holes % | Aggregate gates |
+|---|---|---|---|---|---|---|---|---|
+| nfhs | min | 24 | 64 | 2 | 0.017686972 | 1.973361173 | 0 | PASS |
+| nfhs | difference | 24 | 64 | 2 | 0.017686972 | 1.942751848 | 0 | PASS |
+| nfhs | min | 16 | 48 | 2 | 0.011815976 | 3.836459055 | 0 | FAIL |
+| nfhs | min | 32 | 96 | 2 | 0.038169478 | 0.843499238 | 0 | PASS |
+| nfhs | min | 24 | 64 | 1 | 0.048791124 | 1.286792725 | 0 | PASS |
+| nfhs | min | 24 | 64 | 4 | 0.009473569 | 3.529929098 | 0 | FAIL |
+| nfhs | difference | 16 | 48 | 2 | 0.011815976 | 3.809122894 | 0 | FAIL |
+| nfhs | difference | 32 | 96 | 2 | 0.038169481 | 0.809806948 | 0 | PASS |
+| nfhs | difference | 24 | 64 | 1 | 0.048791302 | 1.250161206 | 0 | PASS |
+| nfhs | difference | 24 | 64 | 4 | 0.009473569 | 3.502943570 | 0 | FAIL |
+
+NFHS choice: **Difference / 24 / 64 / 2**, from 172 observations and six sampled entries. Difference has fewer measured holes and ranks best by feasible P/R/H; Min also passes aggregate limits and is not called infeasible. Individual `bb-nfhs-s4101-g30` and `bb-nfhs-s4101-g60` still fail. Gain+offset counts [48,1,0]; offset-only [0,47,48].
+
+| Preset | Mode | d_lo | d_hi | w_c | Painted % | Holes % | Reflection holes % | Aggregate gates |
+|---|---|---|---|---|---|---|---|---|
+| nba | min | 24 | 64 | 2 | 0.018006615 | 1.473427728 | 0 | PASS |
+| nba | difference | 24 | 64 | 2 | 0.018006615 | 1.473427728 | 0 | PASS |
+| nba | min | 16 | 48 | 2 | 0.011104852 | 3.538471291 | 0 | FAIL |
+| nba | min | 32 | 96 | 2 | 0.043809463 | 0.627104975 | 0 | PASS |
+| nba | min | 24 | 64 | 1 | 0.051071762 | 0.802062203 | 0 | PASS |
+| nba | min | 24 | 64 | 4 | 0.008587230 | 3.025804437 | 0 | FAIL |
+| nba | difference | 16 | 48 | 2 | 0.011104852 | 3.538471291 | 0 | FAIL |
+| nba | difference | 32 | 96 | 2 | 0.043809463 | 0.627104975 | 0 | PASS |
+| nba | difference | 24 | 64 | 1 | 0.051071762 | 0.802062203 | 0 | PASS |
+| nba | difference | 24 | 64 | 4 | 0.008587230 | 3.025804437 | 0 | FAIL |
+
+NBA choice: **Min / 24 / 64 / 2**, from 168 observations and eight sampled entries, retaining the colour veto on an exact metric tie. Individual `bb-nba-s4101-g30` still fails. Gain+offset counts [48,0,0]; offset-only [0,48,48]. All three final files were written through the preset store and read back using `matte preset show data/keyer/syn-bb-<id>.toml` (exit 0).
+
+**Limits:** reflection weight within these short tuning footprints is zero. The R column is empty-support, **not demonstrated reflection acceptance or a reflection-optimised choice**; acceptance GLOSS remains essential. Full per-case JSONs, source-window coordinates and command/exit/wall records remain in private tuning artifacts. No acceptance-driven retuning is permitted. Real footage, REAL-ANN-BB thresholds, target timing and Caleb's sign-off remain unproven.
