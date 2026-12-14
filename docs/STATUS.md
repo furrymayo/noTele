@@ -1176,10 +1176,25 @@ Two synthetic court clips (bb-ncaa seeds 7 and 11, 120 frames, v210) encoded by 
 
 A one-pixel shift of the same file measures 744 to 755, so no geometric change is hidden in the differences above. T-FILEIO on every ingested file: 120/120 frames, FFmpeg and GStreamer decodes agree, profile HQ. The ingested clips annotate as their v210 originals do (`annotate simulate`, five frames each: max 0.19 to 0.25 px on every format). Unit tests: `ingest::tests`; `check-testdata.sh --self-test` runs the classifier on ffmpeg-written fixtures.
 
+**Track timescales (review r1, F1).** A regular 59.94 file at a track timescale that cannot hold 1001/60000 s gets an ffprobe average a tick off 60000/1001; 3a0de28 refused it as variable frame rate. Measured with FFmpeg 9.0.2 (120 frames of testsrc2, libx264 and prores_ks, `-video_track_timescale`):
+
+| Timescale | avg_frame_rate | Packet intervals (ticks) | Verdict now | Ingest |
+|---|---|---|---|---|
+| 60000 | 60000/1001 | 1001 | ACCEPT | 60000/1001 (unchanged) |
+| 24000 | 60000/1001 | 400, 401 | ACCEPT | 60000/1001 on both rates |
+| 90000 | 10800000/180181 | 1501, 1502 | ACCEPT, rounding noted (1.00 tick; 121 frames with B-frames 0.50) | 60000/1001 on both rates, every interval 1001/60000; ProRes remux decode bit-identical; T-FILEIO incl. GStreamer (`files_at_90k_and_30k_...`) |
+| 30000 | 3600000/60061 | 500, 501 | ACCEPT, rounding noted (1.00 tick) | as 90000 |
+| 600 | 72000/1201 | 10, 11 | ACCEPT, rounding noted (0.20 tick) | ProRes remux 60000/1001 on both rates, 120 frames (release binary without `fileio`: ffprobe checks only) |
+
+The average may sit within 1.5 ticks of 60000/1001 over the file, and only when packet intervals were read; the intervals decide variable frame rate (tolerance max(0.1 ms, one tick)). Uneven intervals, a dropped or doubled frame and an average two ticks off stay refused. The footage directory demands exactly 60000/1001 on both rates, so such a file there says to ingest it. Tests failing on 3a0de28: `a_5994_file_at_a_timescale_that_rounds_its_average_is_not_variable_frame_rate`, `files_at_90k_and_30k_timescales_are_accepted_and_ingested_at_exactly_5994`, the two command-line tests; guard: `an_average_further_off_than_rounding_or_irregular_intervals_stay_refused`; self-test 90 kHz ProRes and 30 kHz H.264 fixtures.
+
+**Camera extensions in the footage directory (review r1, F2).** A top-level `.MTS`, `.m2ts`, `.mkv` or `.avi` (any case) now fails with "ingest it", using the subfolder rule's extension list; 3a0de28 passed it silently. Self-test cases `top-MTS`, `top-m2ts`, `top-mkv`, `top-AVI`.
+
 ### Not proven (M2-13a)
 
 - Any real camera file or real court picture (M2-13b): the snap thresholds, the dark-paint rule and the 50 Mb/s bar on real paint and real encoders.
 - HQX end to end: FFmpeg has no HQX encoder, so only canned probe data and the 16-to-10-bit mapping are measured.
 - Real-camera container quirks (edit lists, `tmcd` tracks with a non-zero start, vendor atoms) beyond what ffprobe reports for FFmpeg-written files.
+- At a coarse timescale (1/600) a short clip cannot tell 59.94 from 60.00 by its average (the difference is about a tick per 2 s); such a file is judged on its declared `r_frame_rate`, and from about 2.5 s on the average refuses it. Conversely ffprobe guesses `r_frame_rate` 60/1 for a 15-frame 59.94 clip at 1/600, so a very short coarse-timescale clip is refused as 60 fps (120 frames read correctly).
 - A click just past a tangent junction is not refused by the snap; `simulate` avoids it and the RUNBOOK tells the annotator.
 - Measured on this Mac only: the Linux CI run is the gate of record.
