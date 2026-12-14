@@ -6,6 +6,8 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -36,6 +38,29 @@ class ProofFiles(unittest.TestCase):
         (suite / "MANIFEST.json").write_text("{}")
         with self.assertRaises(ValueError):
             PROOF.check_output(suite / "new/output", repo)
+
+    def test_guard_refusal_never_runs_tools_inside_shell_conditionals(self):
+        # These are refusal probes, not synthetic image/evaluation evidence.
+        guard = self.root / "guard.sh"
+        guard.write_text("#!/bin/bash\nexit 75\n")
+        guard.chmod(0o755)
+        marker = self.root / "tool-was-invoked"
+        tool = self.root / "tool.sh"
+        tool.write_text("#!/bin/bash\nprintf invoked > " + shlex.quote(str(marker)) + "\n")
+        tool.chmod(0o755)
+        env = dict(os.environ, NOTELE_QUIET_GUARD=str(guard),
+                   NOTELE_TOOLS=str(tool), NOTELE_CALIB_PRESET="bb-ncaa")
+        env.pop("NOTELE_CALIB_SHOT", None)
+        scripts = Path(__file__).resolve().parent
+        for name, stage in (("plate-synth-proof.sh", ["eval", "wide", "0.6"]),
+                            ("calib-synth-proof.sh", ["all"])):
+            with self.subTest(script=name):
+                result = subprocess.run(["bash", str(scripts / name),
+                                         str(self.root / name), *stage],
+                                        env=env, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(marker.exists(), result.stdout)
 
     def test_space_guard_keeps_forty_gib_free(self):
         limit = 40 * 1024 ** 3

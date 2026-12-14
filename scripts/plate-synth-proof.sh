@@ -25,7 +25,9 @@ quiet() {
   if [[ -n ${NOTELE_QUIET_GUARD:-} ]]; then "$NOTELE_QUIET_GUARD" wait; fi
 }
 run() {
-  quiet
+  # eval_case calls run in an OR-list, where bash disables errexit.
+  # Guard failure must return explicitly, never fall through to the tool.
+  quiet || return $?
   if [[ $1 == synth ]]; then
     df -h ~
     python3 "$HELPER" check-space "$OUT"
@@ -53,7 +55,7 @@ each_case() {
   done
 }
 calibration() {
-  quiet
+  quiet || return $?
   # Do not reproduce M2-03's venue plan/annotation/solve here.
   NOTELE_CALIB_PRESET=bb-ncaa bash "$ROOT/scripts/calib-synth-proof.sh" \
     "$CAL" "${NOTELE_CALIB_STAGE:-all}"
@@ -115,7 +117,7 @@ case "$STAGE" in
   eval) each_case eval_case; table ;;
   contact) each_case contact_case ;;
   table) table ;;
-  self-test) quiet; python3 -B -m unittest discover -s "$ROOT/scripts" -p test_plate_synth_proof.py ;;
+  self-test) quiet && python3 -B -m unittest discover -s "$ROOT/scripts" -p test_plate_synth_proof.py ;;
   all)
     calibration
     each_case bind_case

@@ -52,7 +52,7 @@ render_one() { # dir args...
     return
   fi
   say "  synth $(basename "$dir"): $*"
-  quiet
+  quiet || return $?
   "$BIN" synth --out "$dir" "$@" >> "$LOG" 2>&1
 }
 
@@ -95,7 +95,7 @@ simulate() { # clip name split shot frames seed
     return
   fi
   say "  simulate $name $split frames $frames"
-  quiet
+  quiet || return $?
   "$BIN" annotate simulate "$clip" --frames "$frames" --seed "$seed" \
     --split "$split" --shot "$shot" --out "$ann" >> "$LOG" 2>&1
 }
@@ -148,7 +148,7 @@ calibration_step() { # label command...
   local label=$1 rc=0
   shift
   say "  $label"
-  quiet
+  quiet || return $?
   "$@" >> "$LOG" 2>&1 || rc=$?
   say "  $label: exit $rc"
   return "$rc"
@@ -158,7 +158,7 @@ expect_refusal() { # label expected-reason output command...
   local label=$1 expected=$2 output=$3 rc=0 matched=0 line
   shift 3
   say "  refusal $label (expected exit 1 and reason: $expected)"
-  quiet
+  quiet || return $?
   "$@" > "$output" 2>&1 || rc=$?
   while IFS= read -r line || [[ -n $line ]]; do
     printf '%s\n' "$line" >> "$LOG"
