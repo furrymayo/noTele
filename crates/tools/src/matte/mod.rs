@@ -18,6 +18,7 @@ pub mod clip;
 pub mod contact;
 pub mod eval;
 pub mod footprint;
+pub mod regions;
 pub mod sheet;
 
 use crate::synth::colour::Planar;
