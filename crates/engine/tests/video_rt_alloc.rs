@@ -208,6 +208,299 @@ mod video {
         assert!(after.1 > before.1, "deallocations counted: {after:?}");
     }
 
+    fn small(name: &str, frames: u64) -> Config {
+        let mut cfg = Config {
+            shm_prefix: prefix(name),
+            frames,
+            ..Config::default()
+        };
+        cfg.input.layout = PixelLayout::Planar16;
+        cfg.input.raster = ImageSize {
+            width: 384,
+            height: 288,
+        };
+        cfg.input.audio_channels = 16;
+        cfg.input.anc = true;
+        cfg
+    }
+
+    fn assert_no_rt_allocations(before: (u64, u64), after: (u64, u64)) {
+        assert_eq!(
+            after.0 - before.0,
+            0,
+            "allocations on real-time threads (SPEC §3.4)"
+        );
+        assert_eq!(
+            after.1 - before.1,
+            0,
+            "deallocations on real-time threads (SPEC §3.4)"
+        );
+    }
+
+    /// Audit A11: the input fault paths. The simulator with ancillary data
+    /// and 16 audio channels goes through no signal, wrong format and
+    /// timeouts and recovers each time; the checked output stays correct
+    /// and no RT thread allocates or frees (on main 5a372cb this run
+    /// counted 4 allocations and 4 deallocations: the packet payloads were
+    /// freed on the fault and reallocated on recovery).
+    #[test]
+    fn rt_threads_do_not_allocate_across_input_faults() {
+        use notele_io::sim::FaultScript;
+
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = small("rt_threads_do_not_allocate_across_input_faults", 240);
+        cfg.output.kind = OutputKind::Check;
+        cfg.layers.source = LayerSource::Test;
+        cfg.input.faults = Some(FaultScript {
+            no_signal: vec![(30, 40), (150, 152)],
+            wrong_format: vec![(60, 70)],
+            timeout: vec![(90, 95)],
+            end_at: None,
+        });
+        cfg.validate("alloc").unwrap();
+        let io = notele_engine::video::core::io_with_check_copies(&cfg, 240).unwrap();
+        let before = counts();
+        let s = VideoCore::start(&cfg, io).unwrap().wait().unwrap();
+        let after = counts();
+        eprintln!("{}", s.text());
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], 240, "{}", s.text());
+        // The fault paths ran.
+        assert_eq!(s.counters[counter::INPUT_NO_SIGNAL], 12, "{}", s.text());
+        assert_eq!(s.counters[counter::INPUT_WRONG_FORMAT], 10, "{}", s.text());
+        assert_eq!(s.counters[counter::INPUT_TIMEOUTS], 5, "{}", s.text());
+        let c = s.check.as_ref().unwrap();
+        assert_eq!(c.frames_bad, 0, "{c}");
+        assert_eq!(c.anc_mismatch_frames, 0, "{c}");
+        assert_eq!(s.anc_dropped, 0);
+        assert_no_rt_allocations(before, after);
+    }
+
+    /// 70 packets of 255 bytes per frame: the capture pool keeps 64 and
+    /// refuses 6, the 16 KiB ring payload holds 62 of those and the encode
+    /// drops 2 (62 x 261 = 16 182 bytes).
+    struct Flood {
+        inner: Box<dyn notele_io::VideoInput>,
+    }
+
+    pub const FLOOD_PACKETS: usize = 70;
+    pub const FLOOD_DROPS_PER_FRAME: u64 = 6 + 2;
+    static PAYLOAD: [u8; 255] = [0x5A; 255];
+
+    impl notele_io::VideoInput for Flood {
+        fn format(&self) -> notele_core::video::VideoFormat {
+            self.inner.format()
+        }
+        fn audio_format(&self) -> Option<notele_core::video::AudioFormat> {
+            self.inner.audio_format()
+        }
+        fn capture(
+            &mut self,
+            into: notele_io::FrameBufMut<'_>,
+            timeout: Duration,
+        ) -> Result<notele_io::CaptureInfo, notele_io::IoError> {
+            let notele_io::FrameBufMut {
+                layout,
+                video,
+                audio,
+                anc,
+            } = into;
+            let info = self.inner.capture(
+                notele_io::FrameBufMut {
+                    layout,
+                    video,
+                    audio,
+                    anc: &mut *anc,
+                },
+                timeout,
+            )?;
+            anc.clear();
+            for i in 0..FLOOD_PACKETS {
+                anc.push(0x45, 0x01, 10 + i as u16, false, &PAYLOAD);
+            }
+            Ok(info)
+        }
+    }
+
+    /// Audit A12: more ancillary packets than the pool holds. Nothing grows
+    /// on an RT thread (on main 5a372cb a flood of 100 packets per frame
+    /// counted 43 RT allocations); every dropped packet is counted in the
+    /// summary and in the status-block payload, which a reader sees while
+    /// the core runs.
+    #[test]
+    fn ancillary_overflow_is_refused_and_counted_without_allocating() {
+        use notele_engine::video::core::{CoreIo, status_payload};
+        use notele_ipc::{ProcessRole, ShmNames, StatusReader};
+
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "ancillary_overflow_is_refused_and_counted_without_allocating";
+        let mut cfg = small(name, 120);
+        cfg.output.kind = OutputKind::Null;
+        cfg.layers.source = LayerSource::None;
+        cfg.validate("alloc").unwrap();
+        let io = io_from_config(&cfg).unwrap();
+        let io = CoreIo {
+            input: Box::new(Flood { inner: io.input }),
+            sink: io.sink,
+            source: io.source,
+        };
+        let status = ShmNames::new(&cfg.shm_prefix)
+            .unwrap()
+            .status(ProcessRole::VideoCore, Some(cfg.channel));
+        let before = counts();
+        let core = VideoCore::start(&cfg, io).unwrap();
+        let reader = std::thread::spawn(move || {
+            let t = Instant::now();
+            let mut buf = Vec::new();
+            let mut seen = 0u64;
+            while t.elapsed() < Duration::from_secs(5) && seen == 0 {
+                if let Ok(r) = StatusReader::open(&status)
+                    && r.payload(&mut buf).is_ok()
+                    && let Some(e) = status_payload::decode(&buf)
+                {
+                    seen = e.anc_dropped;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            seen
+        });
+        let s = core.wait().unwrap();
+        let after = counts();
+        let seen = reader.join().unwrap();
+        eprintln!("{}", s.text());
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], 120, "{}", s.text());
+        assert_eq!(s.anc_dropped, 120 * FLOOD_DROPS_PER_FRAME, "{}", s.text());
+        assert!(
+            s.text()
+                .contains("ALARM ancillary data: 960 packets dropped")
+        );
+        assert!(
+            seen > 0 && seen % FLOOD_DROPS_PER_FRAME == 0,
+            "status payload anc_dropped {seen}"
+        );
+        assert_no_rt_allocations(before, after);
+    }
+
+    /// Stands in for the GStreamer encoder: slower than the frame rate and
+    /// allocating on every frame, like the real one. It must never run on an
+    /// RT thread.
+    struct SlowEncoder {
+        frames: u64,
+    }
+
+    impl notele_engine::video::encode::FrameEncoder for SlowEncoder {
+        fn encode(
+            &mut self,
+            frame: notele_io::FrameBuf<'_>,
+            _wait: Duration,
+        ) -> Result<(), notele_io::IoError> {
+            assert!(
+                !notele_engine::video::rt::is_rt_thread(),
+                "the file encoder ran on an RT thread"
+            );
+            let copy = frame.video.to_vec();
+            std::hint::black_box(&copy);
+            std::thread::sleep(Duration::from_millis(30));
+            self.frames += 1;
+            Ok(())
+        }
+
+        fn end(self: Box<Self>, _timeout: Duration) -> Result<Vec<String>, notele_io::IoError> {
+            Ok(vec![format!("slow encoder: {} frames", self.frames)])
+        }
+    }
+
+    /// Audit A11: the file sink's output-thread path, in every build. The
+    /// encoder is slower than the clock and allocates per frame; the output
+    /// thread only copies into the preallocated slots or drops and counts
+    /// (`device_slipped`), and allocates nothing.
+    #[test]
+    fn file_sink_output_thread_does_not_allocate_or_wait() {
+        use notele_engine::video::Mode;
+        use notele_engine::video::core::CoreIo;
+        use notele_engine::video::sink::{FileSink, Sink};
+
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = small("file_sink_output_thread_does_not_allocate_or_wait", 120);
+        cfg.input.anc = false;
+        cfg.output.kind = OutputKind::Null;
+        cfg.layers.source = LayerSource::None;
+        cfg.validate("alloc").unwrap();
+        let io = io_from_config(&cfg).unwrap();
+        let bytes = notele_io::sim::picture_bytes(cfg.input.layout, cfg.input.raster);
+        let sink = FileSink::with_encoder(
+            Box::new(SlowEncoder { frames: 0 }),
+            bytes,
+            cfg.output.lead_frames,
+            Mode::RealTime,
+        )
+        .unwrap();
+        let io = CoreIo {
+            input: io.input,
+            sink: Sink::File(sink),
+            source: io.source,
+        };
+        let before = counts();
+        let s = VideoCore::start(&cfg, io).unwrap().wait().unwrap();
+        let after = counts();
+        eprintln!("{}", s.text());
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], 120, "{}", s.text());
+        // At 30 ms a frame the encoder takes about 60 of 120: the rest are
+        // dropped and counted, never waited for.
+        let slipped = s.counters[counter::DEVICE_SLIPPED];
+        assert!(slipped > 0, "{}", s.text());
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains(&format!("{slipped} dropped (encoder behind"))),
+            "{:?}",
+            s.notes
+        );
+        assert_no_rt_allocations(before, after);
+    }
+
+    /// Audit A11 with the real GStreamer file output (feature `file`): the
+    /// output thread allocates nothing in Rust and no longer calls
+    /// GStreamer at all (the encoder thread does). The Rust allocator
+    /// cannot see GStreamer's C allocations; what this proves is that they
+    /// are not on an RT thread, because no RT thread calls the encoder.
+    #[cfg(feature = "file")]
+    #[test]
+    fn real_file_sink_output_thread_does_not_allocate() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "real_file_sink_output_thread_does_not_allocate";
+        let mut cfg = small(name, 120);
+        cfg.input.raster = ImageSize::HD_1080;
+        cfg.input.anc = false;
+        cfg.input.audio_channels = 0;
+        cfg.output.kind = OutputKind::File;
+        cfg.output.codec = "v210".into();
+        let dir = std::env::temp_dir().join(format!("{}-{}", prefix(name), std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rt-file.mov");
+        cfg.output.path = Some(path.clone());
+        cfg.layers.source = LayerSource::None;
+        cfg.validate("alloc").unwrap();
+        let io = io_from_config(&cfg).unwrap();
+        let before = counts();
+        let s = VideoCore::start(&cfg, io).unwrap().wait().unwrap();
+        let after = counts();
+        eprintln!("{}", s.text());
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], 120, "{}", s.text());
+        let slipped = s.counters[counter::DEVICE_SLIPPED];
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("file encoder off the output thread")
+                    && n.contains(&format!(" {slipped} dropped (encoder behind"))
+                    && n.contains(", 0 lost to the encoder's queue")),
+            "{:?}",
+            s.notes
+        );
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_no_rt_allocations(before, after);
+    }
+
     /// The NDI backend's RT paths (card M4-07, review F5): the live input's
     /// capture (on a GStreamer test source, UYVY 8-bit + stereo audio, so
     /// the format judgement, the synchroniser, widening and the audio grid
