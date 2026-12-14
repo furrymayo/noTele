@@ -243,6 +243,125 @@ fn locked_evaluation_does_not_refit_and_compare_requires_truth() {
     assert!(!acc::run(&options(&f, "acc-real")).unwrap());
 }
 
+fn hand_fixture(role: PlanRole) -> TestFiles {
+    let mut f = fixture();
+    let mut v = VenueFile::parse(&input::text(&f.venue).unwrap()).unwrap();
+    v.calibration.sources[1].role = role;
+    v.calibration.sources[1].shot = None;
+    output::atomic(&f.venue, &v.to_toml().unwrap()).unwrap();
+    f.ann.clip.frames = 2;
+    let mut sparse = FrameAnn::default();
+    let mut trace = f.ann.frames[&0].traces[0].clone();
+    trace.samples.truncate(1);
+    sparse.traces.push(trace);
+    f.ann.frames.insert(1, sparse);
+    annotate::format::write(&f.root.join("held.json"), &f.ann).unwrap();
+    f
+}
+
+#[test]
+fn hand_evaluation_reports_sparse_frames_and_keeps_good_frames() {
+    for role in [PlanRole::Sweep, PlanRole::Moving] {
+        let f = hand_fixture(role);
+        let mut lines = Vec::new();
+        assert!(acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+        let report = lines.join("\n");
+        assert!(
+            report.contains("held-out held.json#1: not evaluable: too few observations:"),
+            "{report}"
+        );
+        assert!(report.contains("evaluated 1 not-evaluable 1"), "{report}");
+        assert!(
+            report.contains("total evaluated 1 not-evaluable 1"),
+            "{report}"
+        );
+        println!("{report}");
+    }
+}
+
+#[test]
+fn hand_evaluation_fails_a_group_with_only_sparse_frames() {
+    let mut f = hand_fixture(PlanRole::Moving);
+    f.ann.frames.remove(&0);
+    annotate::format::write(&f.root.join("held.json"), &f.ann).unwrap();
+    let mut lines = Vec::new();
+    assert!(!acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+    let report = lines.join("\n");
+    assert!(report.contains("evaluated 0 not-evaluable 1"), "{report}");
+    assert!(
+        report.contains("FAIL: no evaluable held-out frame"),
+        "{report}"
+    );
+    println!("{report}");
+}
+
+#[test]
+fn hand_evaluation_cannot_hide_an_empty_group_behind_a_good_group() {
+    let f = hand_fixture(PlanRole::Moving);
+    let mut sparse = f.ann.clone();
+    sparse.frames.remove(&0);
+    annotate::format::write(&f.root.join("sparse.json"), &sparse).unwrap();
+    let mut v = VenueFile::parse(&input::text(&f.venue).unwrap()).unwrap();
+    let mut source = v.calibration.sources[1].clone();
+    source.annotations = "sparse.json".into();
+    source.role = PlanRole::Sweep;
+    v.calibration.sources.push(source);
+    output::atomic(&f.venue, &v.to_toml().unwrap()).unwrap();
+    let mut lines = Vec::new();
+    assert!(!acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+    let report = lines.join("\n");
+    assert!(
+        report.contains("zoom Moving optic1: evaluated 1 not-evaluable 1"),
+        "{report}"
+    );
+    assert!(
+        report.contains("zoom Sweep optic1: evaluated 0 not-evaluable 1"),
+        "{report}"
+    );
+    assert!(
+        report.contains("FAIL: no evaluable held-out frame"),
+        "{report}"
+    );
+    assert!(
+        report.contains("total evaluated 1 not-evaluable 2"),
+        "{report}"
+    );
+}
+
+#[test]
+fn locked_evaluation_counts_sparse_annotations_as_evaluated_without_refitting() {
+    let mut f = fixture();
+    f.ann.frames.get_mut(&0).unwrap().traces.truncate(1);
+    f.ann.frames.get_mut(&0).unwrap().traces[0]
+        .samples
+        .truncate(1);
+    annotate::format::write(&f.root.join("held.json"), &f.ann).unwrap();
+    let mut lines = Vec::new();
+    assert!(acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+    let report = lines.join("\n");
+    assert!(
+        report.contains("zoom fixed wide: evaluated 1 not-evaluable 0"),
+        "{report}"
+    );
+    assert!(!report.contains("not evaluable:"), "{report}");
+}
+
+#[test]
+fn hand_evaluation_aborts_on_non_coverage_solver_errors() {
+    let f = hand_fixture(PlanRole::Moving);
+    let mut v = VenueFile::parse(&input::text(&f.venue).unwrap()).unwrap();
+    // A valid mount pointing away from the annotated court cannot fit these rows.
+    v.cameras[0].rotation_centre.z = -100.0;
+    output::atomic(&f.venue, &v.to_toml().unwrap()).unwrap();
+    let error = acc::run(&options(&f, "acc-real")).unwrap_err();
+    assert!(
+        error.contains("held.json#0: hand calibration refused:"),
+        "{error}"
+    );
+    assert!(!error.contains("too few observations"), "{error}");
+    println!("{error}");
+}
+
 #[test]
 fn incomplete_synthetic_directory_is_not_labelled_court() {
     let f = fixture();

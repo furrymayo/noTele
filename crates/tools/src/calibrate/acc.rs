@@ -3,7 +3,8 @@ use super::cli::Options;
 use super::evidence::{self, EvidenceSet, SampleTally, verdict};
 use super::observe;
 use notele_core::camera::CameraModel;
-use notele_core::venue::{file::PlanRole, solve};
+use notele_core::venue::{CalError, file::PlanRole, solve};
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct ZoomBin {
@@ -15,7 +16,17 @@ struct ZoomBin {
     frames: usize,
 }
 
+#[derive(Default)]
+struct Coverage {
+    evaluated: usize,
+    not_evaluable: usize,
+}
+
 pub fn run(o: &Options) -> Result<bool, String> {
+    evaluate(o, |line| println!("{line}"))
+}
+
+pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bool, String> {
     let set = EvidenceSet::open(o.venue.as_deref().ok_or("missing venue")?, &o.annotations)?;
     let files = set.held_out()?;
     let samples = evidence::sample_xy(&set.idx, &crate::synth::logo_boxes(&set.sport));
@@ -24,16 +35,17 @@ pub fn run(o: &Options) -> Result<bool, String> {
         .camera_mount(&set.venue.cameras[0].id)
         .ok_or("missing mount")?;
     let mut bins: Vec<ZoomBin> = Vec::new();
+    let mut coverage: BTreeMap<String, Coverage> = BTreeMap::new();
     let mut synthetic_files = 0;
     let total_files = files.len();
     let mut pass = true;
-    println!(
-        "Held-out only; RMS of core solver scalar residuals: point 2D, curve signed normal distance. Limit <= 2.5 px per zoom position (T-ACC-REAL). No tuning files opened."
+    report(
+        "Held-out only; RMS of core solver scalar residuals: point 2D, curve signed normal distance. Limit <= 2.5 px per zoom position (T-ACC-REAL). No tuning files opened.".into()
     );
     for (source, ann) in files {
         let truth = set.truth(&ann)?;
         synthetic_files += usize::from(truth.is_some());
-        println!(
+        report(format!(
             "T-ACC-REAL ({}) file {}",
             if truth.is_some() {
                 "synthetic"
@@ -41,25 +53,52 @@ pub fn run(o: &Options) -> Result<bool, String> {
                 "court"
             },
             source.annotations
-        );
+        ));
         let profile = set.profile(&source.lens)?;
+        let name = if source.role == PlanRole::Locked {
+            format!(
+                "fixed {}",
+                source.shot.as_deref().ok_or("missing locked shot")?
+            )
+        } else {
+            format!(
+                "{:?} {}",
+                source.role,
+                source.shot.as_deref().unwrap_or(&source.lens)
+            )
+        };
+        let group = coverage.entry(name.clone()).or_default();
         for (&n, frame) in &ann.frames {
             let observed = observe::observations(frame, &set.idx)
                 .map_err(|e| format!("{}#{n}: {e}", source.annotations))?;
             let cam = if source.role == PlanRole::Locked {
                 set.fixed_camera(&source)?
             } else {
-                let (ptz, _, _, _) = solve::solve_frame_pose(
+                let result = solve::solve_frame_pose(
                     &mount,
                     &profile,
                     &set.venue.surface,
                     profile.raster,
                     &observed.obs,
                     None,
-                )
-                .map_err(|e| {
-                    format!("{}#{n}: hand calibration refused: {e}", source.annotations)
-                })?;
+                );
+                let (ptz, _, _, _) = match result {
+                    Ok(fit) => fit,
+                    Err(e @ CalError::TooFewObservations { .. }) => {
+                        report(format!(
+                            "held-out {}#{n}: not evaluable: {e}",
+                            source.annotations
+                        ));
+                        group.not_evaluable += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "{}#{n}: hand calibration refused: {e}",
+                            source.annotations
+                        ));
+                    }
+                };
                 CameraModel::from_profile(mount.clone(), &profile, ptz)
                     .ok_or("hand pose outside lens profile")?
             };
@@ -70,7 +109,7 @@ pub fn run(o: &Options) -> Result<bool, String> {
             for row in rows {
                 residual.add(row);
             }
-            println!(
+            report(format!(
                 "held-out {}#{n} {:?} focal {:.6}: residual RMS {:.6} px residuals {}; {}",
                 source.annotations,
                 source.role,
@@ -78,20 +117,9 @@ pub fn run(o: &Options) -> Result<bool, String> {
                 residual.rms(),
                 residual.n,
                 verdict(residual.rms() <= 2.5)
-            );
+            ));
             pass &= residual.rms() <= 2.5;
-            let name = if source.role == PlanRole::Locked {
-                format!(
-                    "fixed {}",
-                    source.shot.as_deref().ok_or("missing locked shot")?
-                )
-            } else {
-                format!(
-                    "{:?} {}",
-                    source.role,
-                    source.shot.as_deref().unwrap_or(&source.lens)
-                )
-            };
+            group.evaluated += 1;
             let focal = cam.pose.ptz.focal_px;
             let index = bins.iter().position(|b| {
                 b.name == name
@@ -101,7 +129,7 @@ pub fn run(o: &Options) -> Result<bool, String> {
                 &mut bins[index]
             } else {
                 bins.push(ZoomBin {
-                    name,
+                    name: name.clone(),
                     focal,
                     ..ZoomBin::default()
                 });
@@ -112,14 +140,14 @@ pub fn run(o: &Options) -> Result<bool, String> {
             if let Some(truth) = &truth {
                 let (px, inches) =
                     evidence::true_errors(&cam, &set.venue.surface, truth, n, &samples, frame)?;
-                println!(
+                report(format!(
                     "  true 0.25 m samples: RMS {:.6} max {:.6} px; field RMS {:.6} max {:.6} in (2D); n {}",
                     px.rms(),
                     px.max,
                     inches.rms(),
                     inches.max,
                     px.n
-                );
+                ));
                 bin.truth.merge(&px);
                 bin.inches.merge(&inches);
             }
@@ -127,28 +155,52 @@ pub fn run(o: &Options) -> Result<bool, String> {
     }
     bins.sort_by(|a, b| a.name.cmp(&b.name).then(a.focal.total_cmp(&b.focal)));
     for bin in bins {
-        let good = bin.residual.rms() <= 2.5;
+        let good = bin.frames > 0 && bin.residual.rms() <= 2.5;
         pass &= good;
-        println!(
-            "zoom {} focal {:.6} (+/-5% for moving/sweep) frames {}: residual RMS {:.6} px, n {}; {}",
+        report(format!(
+            "zoom {} focal {:.6} (+/-5% for moving/sweep) evaluated {}: residual RMS {:.6} px, n {}; {}",
             bin.name,
             bin.focal,
             bin.frames,
             bin.residual.rms(),
             bin.residual.n,
             verdict(good)
-        );
+        ));
         if bin.truth.n > 0 {
-            println!(
+            report(format!(
                 "  true RMS {:.6} max {:.6} px; field RMS {:.6} max {:.6} in (2D), n {}",
                 bin.truth.rms(),
                 bin.truth.max,
                 bin.inches.rms(),
                 bin.inches.max,
                 bin.truth.n
-            );
+            ));
         }
     }
+    let mut total = Coverage::default();
+    for (name, group) in coverage {
+        total.evaluated += group.evaluated;
+        total.not_evaluable += group.not_evaluable;
+        // A refused hand fit has no focal. Do not assign it an invented zoom
+        // position, or let another shot/lens conceal a wholly unevaluable group.
+        let good = group.evaluated > 0;
+        pass &= good;
+        report(format!(
+            "zoom {name}: evaluated {} not-evaluable {} (not-evaluable focal unavailable); {}{}",
+            group.evaluated,
+            group.not_evaluable,
+            verdict(good),
+            if good {
+                ""
+            } else {
+                ": no evaluable held-out frame"
+            }
+        ));
+    }
+    report(format!(
+        "total evaluated {} not-evaluable {}",
+        total.evaluated, total.not_evaluable
+    ));
     let label = if synthetic_files == total_files {
         "T-ACC-REAL (synthetic)"
     } else if synthetic_files == 0 {
@@ -156,10 +208,11 @@ pub fn run(o: &Options) -> Result<bool, String> {
     } else {
         "T-ACC-REAL (mixed synthetic/court; see per-file labels)"
     };
-    println!("{label}: {}", verdict(pass));
+    report(format!("{label}: {}", verdict(pass)));
     if synthetic_files > 0 {
-        println!(
+        report(
             "Synthetic evidence is not real-footage acceptance; T-ACC-REAL (court) PENDING M2-13b."
+                .into(),
         );
     }
     Ok(pass)
