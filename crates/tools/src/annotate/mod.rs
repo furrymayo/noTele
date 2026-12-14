@@ -13,6 +13,11 @@
 //! - `annotate simulate <synth clip>` annotates a synthetic clip by
 //!   simulated clicks through the same snap and file path, then measures
 //!   the result against the ground truth (limit 0.5 px).
+//!
+//! Card M2-13a adds the court: arc markings (centre and free-throw
+//! circles, three-point and restricted-area arcs) can be traced and
+//! crossed, a crossing that an arc makes twice carries `which`, and the
+//! snap reads paint darker than the ground as well as lighter.
 
 pub mod check;
 pub mod clip;
@@ -24,11 +29,11 @@ pub mod snap;
 #[cfg(test)]
 mod tests;
 
-use check::{FieldIndex, SynthTruth, TRUTH_LIMIT_PX, stats, validate};
+use check::{FieldIndex, MISS_KINDS, SynthTruth, TRUTH_LIMIT_PX, field_digest, stats, validate};
 use clip::ClipSource;
-use format::{Annotations, ClipRef, SportRef};
+use format::{Annotations, ClipRef, Split, SportRef};
 use notele_core::field::SurfaceModel;
-use notele_core::sport::{LoadOptions, SportDefinition};
+use notele_core::sport::{LoadOptions, SportDefinition, Value as SportValue};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -73,19 +78,47 @@ const COURT_PREFIX: &str = "bb-";
 
 const USAGE: &str = "\
 usage:
-  notele-tools annotate <clip> [--sport <preset|bb-ncaa|bb-nfhs|bb-nba|file.toml>] [--frames <list>]
+  notele-tools annotate <clip> [--sport <preset|bb-ncaa|bb-nfhs|bb-nba|file.toml>] [--param <name>=<value>]...
+                        [--split tuning|held-out] [--frames <list>]
                         [--out <file.json>] [--port <n>] [--no-browser]
-  notele-tools annotate check <file.json> [--sport <preset|file.toml>] [--clip <synth clip dir>]
+  notele-tools annotate check <file.json> [--sport <preset|file.toml>] [--param <name>=<value>]...
+                        [--clip <clip file or synth clip dir>] [--require-split]
   notele-tools annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>]
                         [--seed <n>] [--out <file.json>]
 
-<clip> is a video file or a `synth` clip directory. --frames takes frame
-numbers counted from 0: `0,30,120-180:30`. Default: 8 evenly spaced frames,
-plus any already annotated.";
+<clip> is a video file or a `synth` clip directory. A video file must be in
+the internal format (ProRes 422 HQ or v210, 10-bit 4:2:2, 1080p59.94, BT.709
+limited): what the footage set refuses is refused here with the same reasons,
+and a camera file the ingest would accept is refused with `run notele-tools
+ingest on it first`. Untagged colour opens with the assumption printed and
+shown on the page. A video file needs --sport (a court preset); a synth clip
+defaults to its own. --frames takes frame numbers counted from 0:
+`0,30,120-180:30` (zero-based decoded frames of the file, not timecode).
+Default: 8 evenly spaced frames, plus any already annotated.
+
+The file is bound to the clip (its SHA-256), the preset, the --param
+overrides and the resolved field geometry (D-043): an existing file is
+continued only when all of them match, and a version-1 file (no identity)
+is not continued. `check --clip` checks the file against a clip (its bytes,
+length, raster and rate; a synth clip also against its ground truth).
+--split fixes the file's tuning or held-out set once;
+check --require-split fails on a file without one. --param rides the sport
+loader's override path (as `synth --param`) and is recorded as a number.
+
+Sports: the football presets ncaa, nfl, nfhs (and toy), or a court by name
+(bb-ncaa, bb-nfhs, bb-nba: data/sports/basketball.toml with that preset).
+On a court the arcs (centre_circle, free_throw_circle, three_point_arc,
+restricted_area_arc) are traced with the Line tool and crossed with a stripe
+or another arc; where the two meet twice (a circle and a line) the field map
+numbers the two crossings and the point records `which` one. Paint darker
+than the floor is snapped like lighter paint.";
 
 struct Opts {
     positional: Vec<String>,
     sport: Option<String>,
+    params: Vec<(String, String)>,
+    split: Option<Split>,
+    require_split: bool,
     frames: Option<String>,
     out: Option<PathBuf>,
     port: u16,
@@ -99,6 +132,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         positional: Vec::new(),
         sport: None,
+        params: Vec::new(),
+        split: None,
+        require_split: false,
         frames: None,
         out: None,
         port: DEFAULT_PORT,
@@ -116,6 +152,17 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         };
         match a.as_str() {
             "--sport" => o.sport = Some(value("--sport")?),
+            "--param" => o
+                .params
+                .push(crate::synth::parse_param(&value("--param")?)?),
+            "--split" => {
+                let v = value("--split")?;
+                o.split = Some(
+                    Split::parse(&v)
+                        .ok_or_else(|| format!("--split: `{v}` is not tuning or held-out"))?,
+                );
+            }
+            "--require-split" => o.require_split = true,
             "--frames" => o.frames = Some(value("--frames")?),
             "--out" => o.out = Some(PathBuf::from(value("--out")?)),
             "--clip" => o.clip = Some(PathBuf::from(value("--clip")?)),
@@ -148,11 +195,22 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 /// Loads a sport: a built-in preset name, a court name `bb-<preset>`, or a
 /// `.toml` file. Returns the definition and the name recorded in the
 /// annotation file (the court name as given, so `bb-ncaa` reloads the same
-/// preset). `--param` overrides are not taken here: the annotation file
-/// records a preset name only, and venue overrides come with venue files
-/// (card M2-03).
+/// preset).
+#[cfg(test)]
 pub fn load_sport(name: &str) -> Result<(SportDefinition, String), String> {
+    load_sport_with(name, &[])
+}
+
+/// [`load_sport`] with `--param` overrides, through the sport loader's
+/// override path (the one `synth --param` uses, D-031 a2).
+pub fn load_sport_with(
+    name: &str,
+    params: &[(String, String)],
+) -> Result<(SportDefinition, String), String> {
     let mut options = LoadOptions::default();
+    for (n, v) in params {
+        options = options.with_override(n, v);
+    }
     let (origin, text, recorded) = if let Some((n, t)) =
         BUILTIN_SPORTS.iter().find(|(n, _)| *n == name)
     {
@@ -203,21 +261,114 @@ pub fn field_index(sport: &SportDefinition) -> FieldIndex {
     FieldIndex::new(&sport.field_model(SurfaceModel::Flat, 0))
 }
 
-/// The sport for a clip: `--sport`, else a synthetic clip's own preset,
-/// else `ncaa`.
+/// The sport for a clip: `--sport`, else a synthetic clip's own preset
+/// (with its own `--param` overrides when none are given), else `ncaa`.
+/// Returns the definition and its [`SportRef`].
 fn sport_for(
     opt: Option<&str>,
+    params: &[(String, String)],
     synth: Option<&SynthTruth>,
-) -> Result<(SportDefinition, String), String> {
-    match (opt, synth) {
-        (Some(s), _) => load_sport(s),
-        (None, Some(t)) => load_sport(&t.preset),
-        (None, None) => load_sport("ncaa"),
-    }
+) -> Result<(SportDefinition, SportRef), String> {
+    let (name, params): (String, Vec<(String, String)>) = match (opt, synth) {
+        (Some(s), _) => (s.to_owned(), params.to_vec()),
+        (None, Some(t)) => (
+            t.preset.clone(),
+            if params.is_empty() {
+                t.params.clone()
+            } else {
+                params.to_vec()
+            },
+        ),
+        // A video file carries no preset of its own (audit A8): the
+        // football default of M2-02 would silently annotate a court with
+        // the wrong markings.
+        (None, None) => return Err(NO_SPORT.into()),
+    };
+    let (sport, recorded) = load_sport_with(&name, &params)?;
+    let r = sport_ref(&sport, &recorded, &params)?;
+    Ok((sport, r))
 }
 
-fn empty_annotations(c: &ClipSource, sport: &SportDefinition, preset: &str) -> Annotations {
+/// The identity of a loaded sport for the file (D-043): the preset name,
+/// the overrides as resolved numbers, and the digest of the resolved
+/// field geometry.
+pub fn sport_ref(
+    sport: &SportDefinition,
+    preset: &str,
+    params: &[(String, String)],
+) -> Result<SportRef, String> {
+    let mut map = BTreeMap::new();
+    for (n, _) in params {
+        let p = sport
+            .parameters()
+            .iter()
+            .find(|p| p.name == *n)
+            .ok_or_else(|| format!("--param {n}: no such parameter in {}", sport.id()))?;
+        let x = match &p.value {
+            SportValue::Number(v) | SportValue::Length(v) => *v,
+            SportValue::Bool(b) => f64::from(u8::from(*b)),
+            SportValue::Enum(e) => {
+                return Err(format!(
+                    "--param {n}: `{}.{}` is an enumeration and cannot be recorded as a number",
+                    e.ty, e.variant
+                ));
+            }
+        };
+        map.insert(n.clone(), x);
+    }
+    Ok(SportRef {
+        id: sport.id().to_owned(),
+        preset: preset.to_owned(),
+        params: map,
+        field_digest: field_digest(&sport.field_model(SurfaceModel::Flat, 0)),
+    })
+}
+
+/// The recorded parameter numbers of a file as the loader's override
+/// strings (a length gets its unit back, `m`; a flag `true`/`false`), so
+/// the file's sport can be loaded again as it was.
+fn override_strings(
+    preset: &str,
+    params: &BTreeMap<String, f64>,
+) -> Result<Vec<(String, String)>, String> {
+    if params.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (base, _) = load_sport_with(preset, &[])?;
+    let mut out = Vec::new();
+    for (n, v) in params {
+        let p = base
+            .parameters()
+            .iter()
+            .find(|p| p.name == *n)
+            .ok_or_else(|| format!("sport.params.{n}: no such parameter in {}", base.id()))?;
+        let text = match &p.value {
+            SportValue::Length(_) => {
+                // Lengths are written in the sport's own first unit (the
+                // loader knows no `m`); the digest's 6 decimals absorb the
+                // last-bit noise of the conversion, and parameters are
+                // compared to a relative 1e-9.
+                let (unit, factor) = base
+                    .units()
+                    .iter()
+                    .min_by(|a, b| a.0.cmp(&b.0))
+                    .ok_or_else(|| format!("sport.params.{n}: {} declares no units", base.id()))?;
+                format!("{} {unit}", v / factor)
+            }
+            SportValue::Number(_) => v.to_string(),
+            SportValue::Bool(_) => (*v != 0.0).to_string(),
+            SportValue::Enum(_) => {
+                return Err(format!("sport.params.{n}: an enumeration is not a number"));
+            }
+        };
+        out.push((n.clone(), text));
+    }
+    Ok(out)
+}
+
+fn empty_annotations(c: &ClipSource, sport: SportRef, split: Option<Split>) -> Annotations {
     Annotations {
+        schema_version: format::SCHEMA_VERSION,
         clip: ClipRef {
             path: c.rel.clone(),
             frames: c.frames,
@@ -225,38 +376,119 @@ fn empty_annotations(c: &ClipSource, sport: &SportDefinition, preset: &str) -> A
             height: c.height,
             rate_num: c.rate_num,
             rate_den: c.rate_den,
+            sha256: c.sha256.clone(),
         },
-        sport: SportRef {
-            id: sport.id().to_owned(),
-            preset: preset.to_owned(),
-        },
+        sport,
+        split,
         frames: BTreeMap::new(),
     }
 }
 
-/// The annotations to start from: the existing file (which must be for
-/// this clip and sport), else empty.
-fn start_from(out: &Path, base: Annotations, idx: &FieldIndex) -> Result<Annotations, String> {
+/// Every way `a`'s identity differs from `base`'s (D-043): the clip
+/// (path, length, raster, rate, digest) and the sport (id, preset,
+/// parameters, field digest). Empty = the same clip and geometry.
+pub fn identity_differences(a: &Annotations, base: &Annotations) -> Vec<String> {
+    let mut out = Vec::new();
+    let (c, d) = (&a.clip, &base.clip);
+    if c.path != d.path {
+        out.push(format!("clip path `{}` vs `{}`", c.path, d.path));
+    }
+    if c.frames != d.frames {
+        out.push(format!("clip length {} vs {} frames", c.frames, d.frames));
+    }
+    if (c.width, c.height) != (d.width, d.height) {
+        out.push(format!(
+            "raster {} x {} vs {} x {}",
+            c.width, c.height, d.width, d.height
+        ));
+    }
+    if (c.rate_num, c.rate_den) != (d.rate_num, d.rate_den) {
+        out.push(format!(
+            "frame rate {}/{} vs {}/{}",
+            c.rate_num, c.rate_den, d.rate_num, d.rate_den
+        ));
+    }
+    if c.sha256 != d.sha256 {
+        out.push(format!(
+            "clip digest {} vs {} (different bytes)",
+            short_digest(&c.sha256),
+            short_digest(&d.sha256)
+        ));
+    }
+    let (s, t) = (&a.sport, &base.sport);
+    if s.id != t.id {
+        out.push(format!("sport `{}` vs `{}`", s.id, t.id));
+    }
+    if s.preset != t.preset {
+        out.push(format!("preset `{}` vs `{}`", s.preset, t.preset));
+    }
+    let same_params = s.params.len() == t.params.len()
+        && s.params.iter().zip(&t.params).all(|((n1, v1), (n2, v2))| {
+            n1 == n2 && (v1 - v2).abs() <= 1e-9 * v1.abs().max(v2.abs()).max(1e-9)
+        });
+    if !same_params {
+        out.push(format!("parameters {:?} vs {:?}", s.params, t.params));
+    }
+    if s.field_digest != t.field_digest {
+        out.push(format!(
+            "field geometry digest {} vs {}",
+            short_digest(&s.field_digest),
+            short_digest(&t.field_digest)
+        ));
+    }
+    out
+}
+
+fn short_digest(d: &str) -> String {
+    if d.is_empty() {
+        "(none)".to_owned()
+    } else {
+        d.chars().take(12).collect()
+    }
+}
+
+/// What a file clip needs on the command line (audit A8).
+pub const NO_SPORT: &str = "choose the court preset: --sport bb-ncaa, bb-nfhs or bb-nba (a video file has no preset of its own; only a synth clip defaults to the one it was made with)";
+
+/// Why a version-1 file is not continued.
+pub const NO_IDENTITY: &str = "is a schema_version 1 file with no clip digest and no field digest, so it cannot be known to belong to this clip and geometry; it can still be checked (annotate check), but new annotations go to a new file (give --out)";
+
+/// The annotations to start from: the existing file, which must be for
+/// this clip, preset, parameters and field geometry (D-043), else empty.
+/// `split`: the set asked for on the command line; a saved split is
+/// fixed, a different one is refused.
+fn start_from(
+    out: &Path,
+    base: Annotations,
+    idx: &FieldIndex,
+    split: Option<Split>,
+) -> Result<Annotations, String> {
     if !out.exists() {
-        return Ok(base);
+        return Ok(Annotations { split, ..base });
     }
-    let a = format::read(out)?;
-    if a.clip != base.clip {
+    let mut a = format::read(out)?;
+    if a.schema_version < 2 {
+        return Err(format!("{} {NO_IDENTITY}", out.display()));
+    }
+    let diffs = identity_differences(&a, &base);
+    if !diffs.is_empty() {
         return Err(format!(
-            "{} is for another clip or a different version of it ({} vs {}); give --out",
+            "{} is not for this clip and geometry, so it is not continued (give --out for a new file):\n  {}",
             out.display(),
-            a.clip.path,
-            base.clip.path
+            diffs.join("\n  ")
         ));
     }
-    if a.sport.id != base.sport.id {
-        return Err(format!(
-            "{} uses sport `{}`, not `{}`; give --sport {}",
-            out.display(),
-            a.sport.id,
-            base.sport.id,
-            a.sport.preset
-        ));
+    match (a.split, split) {
+        (Some(have), Some(want)) if have != want => {
+            return Err(format!(
+                "{} is in the {} set, which is fixed; --split {} is refused",
+                out.display(),
+                have.as_str(),
+                want.as_str()
+            ));
+        }
+        (None, Some(want)) => a.split = Some(want),
+        _ => {}
     }
     let problems = validate(&a, idx);
     if !problems.is_empty() {
@@ -290,14 +522,18 @@ fn run_ui(o: &Opts) -> Result<bool, String> {
         return Err(USAGE.into());
     };
     let clip = clip::open(Path::new(arg))?;
+    for n in &clip.notes {
+        println!("annotate: note: {n}");
+    }
     let truth = match &clip.synth_dir {
         Some(d) => SynthTruth::open(d)?,
         None => None,
     };
-    let (sport, preset) = sport_for(o.sport.as_deref(), truth.as_ref())?;
+    let (sport, sref) = sport_for(o.sport.as_deref(), &o.params, truth.as_ref())?;
+    let preset = sref.preset.clone();
     let idx = field_index(&sport);
     let out = o.out.clone().unwrap_or_else(|| clip.default_out(ANN_DIR));
-    let ann = start_from(&out, empty_annotations(&clip, &sport, &preset), &idx)?;
+    let ann = start_from(&out, empty_annotations(&clip, sref, o.split), &idx, o.split)?;
     let mut frames = clip::choose_frames(o.frames.as_deref(), clip.frames)?;
     frames.extend(ann.frames.keys().copied());
     frames.sort_unstable();
@@ -328,8 +564,10 @@ fn run_ui(o: &Opts) -> Result<bool, String> {
         .port();
     let url = format!("http://localhost:{port}/");
     println!(
-        "annotate: sport {} ({preset}); saving to {}",
+        "annotate: sport {} ({preset}{}); saving to {}",
         sport.id(),
+        ann.split
+            .map_or(String::new(), |s| format!(", {} set", s.as_str())),
         out.display()
     );
     println!("annotate: open {url} (Quit in the page, or Ctrl-C, stops the server)");
@@ -381,14 +619,28 @@ fn report_truth(truth: &SynthTruth, a: &Annotations, idx: &FieldIndex) -> bool {
             );
         }
     }
+    // By kind (card M2-13a: arc crossings and arc samples must show up in
+    // the report, a count of zero included).
+    for kind in MISS_KINDS {
+        let v: Vec<f64> = misses
+            .iter()
+            .filter(|m| m.kind == kind)
+            .map(|m| m.error_px)
+            .collect();
+        let s = stats(&v);
+        println!(
+            "  truth by kind: {kind}: {} positions, max {:.3} px, rms {:.3} px, p95 {:.3} px",
+            s.count, s.max, s.rms, s.p95
+        );
+    }
     let over: Vec<_> = misses
         .iter()
         .filter(|m| m.error_px > TRUTH_LIMIT_PX)
         .collect();
     if std::env::var_os("NOTELE_ANNOTATE_DEBUG").is_some() {
-        for m in misses.iter().filter(|m| m.error_px > 0.6 * TRUTH_LIMIT_PX) {
+        for m in &misses {
             eprintln!(
-                "debug error: frame {} {}: {:.3} px",
+                "debug miss: frame {} {}: {:.3} px",
                 m.frame, m.what, m.error_px
             );
         }
@@ -415,27 +667,97 @@ fn run_check(o: &Opts) -> Result<bool, String> {
         return Err(USAGE.into());
     };
     let a = format::read(Path::new(file))?;
-    let truth = match &o.clip {
-        Some(c) => Some(
-            SynthTruth::open(c)?
-                .ok_or_else(|| format!("{}: not a synth clip directory", c.display()))?,
-        ),
+    // The clip is opened first: a video file is judged by the classifier
+    // (audit A8) before anything is measured against it.
+    let opened = match &o.clip {
+        Some(c) => {
+            let src = clip::open(c)?;
+            for n in &src.notes {
+                println!("annotate: note: {n}");
+            }
+            Some(src)
+        }
         None => None,
     };
+    // A synth clip directory also has ground truth to measure against; a
+    // video file (a real clip, the footage-day check) has only its
+    // identity.
+    let truth = match &o.clip {
+        Some(c) => SynthTruth::open(c)?,
+        None => None,
+    };
+    // The sport: the file's own preset and parameters, unless --sport or
+    // --param say otherwise (then they must agree with the file, D-043).
     let preset = o.sport.clone().unwrap_or_else(|| a.sport.preset.clone());
-    let (sport, _) = load_sport(&preset)?;
+    let params: Vec<(String, String)> = if o.params.is_empty() && o.sport.is_none() {
+        override_strings(&preset, &a.sport.params)?
+    } else {
+        o.params.clone()
+    };
+    let (sport, recorded) = load_sport_with(&preset, &params)?;
+    let sref = sport_ref(&sport, &recorded, &params)?;
     let idx = field_index(&sport);
-    let problems = validate(&a, &idx);
-    let (mut p, mut s, mut occ) = (0, 0, 0);
+    let mut problems = validate(&a, &idx);
+    if a.schema_version >= 2 {
+        let expect = Annotations {
+            sport: sref.clone(),
+            ..a.clone()
+        };
+        for d in identity_differences(&a, &expect) {
+            problems.push(format!("the file is not for this sport: {d}"));
+        }
+    } else {
+        println!("  note: schema_version 1 file: no clip or field digest to check");
+    }
+    if o.require_split && a.split.is_none() {
+        problems.push(
+            "no split: the file is neither in the tuning nor the held-out set (--split)".into(),
+        );
+    }
+    let (mut p, mut s, mut occ, mut refl) = (0, 0, 0, 0);
     for f in a.frames.values() {
         p += f.spots.len();
         s += f.traces.iter().map(|t| t.samples.len()).sum::<usize>();
         occ += f.occluders.len();
+        refl += f.reflections.len();
     }
     println!(
-        "annotate check {file}: {} frames, {p} points, {s} line samples, {occ} occluders",
-        a.frames.len()
+        "annotate check {file}: schema_version {}, {} frames, {p} points, {s} line samples, {occ} occluders, {refl} reflections{}",
+        a.schema_version,
+        a.frames.len(),
+        a.split
+            .map_or(String::new(), |x| format!(", {} set", x.as_str()))
     );
+    // Against the clip itself: its bytes, length, raster and rate; for a
+    // synth clip also the preset and parameters it was generated with (a
+    // video file's sport was checked above against --sport or the file's).
+    if let Some(c) = &opened
+        && a.schema_version >= 2
+    {
+        let sport = match &truth {
+            Some(t) => {
+                let (tsport, trecorded) = load_sport_with(&t.preset, &t.params)?;
+                sport_ref(&tsport, &trecorded, &t.params)?
+            }
+            None => a.sport.clone(),
+        };
+        let expect = Annotations {
+            clip: ClipRef {
+                sha256: c.sha256.clone(),
+                frames: c.frames,
+                width: c.width,
+                height: c.height,
+                rate_num: c.rate_num,
+                rate_den: c.rate_den,
+                ..a.clip.clone()
+            },
+            sport,
+            ..a.clone()
+        };
+        for d in identity_differences(&a, &expect) {
+            problems.push(format!("the file is not for this clip: {d}"));
+        }
+    }
     for e in &problems {
         println!("  problem: {e}");
     }
@@ -476,7 +798,7 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
             clip.frames
         ));
     }
-    let (sport, preset) = sport_for(o.sport.as_deref(), Some(&truth))?;
+    let (sport, sref) = sport_for(o.sport.as_deref(), &o.params, Some(&truth))?;
     let idx = field_index(&sport);
     let out = o
         .out
@@ -484,7 +806,7 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
         .unwrap_or_else(|| clip.default_out(&format!("{ANN_DIR}-simulated")));
     let frames = clip::choose_frames(o.frames.as_deref(), clip.frames)?;
     let lumas = simulate::load_lumas(&clip, &frames)?;
-    let base = empty_annotations(&clip, &sport, &preset);
+    let base = empty_annotations(&clip, sref, o.split);
     let (a, counts) = simulate::simulate(
         &clip,
         &truth,

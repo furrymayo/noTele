@@ -3,19 +3,26 @@
 //! known sub-pixel truth, the HTTP guard, and annotation of a rendered
 //! synthetic frame against its ground truth (limit 0.5 px).
 
-use super::check::{FieldIndex, SynthTruth, TRUTH_LIMIT_PX, crossing_xy, stats, validate};
+use super::check::{
+    CentreLine, FieldIndex, MIN_ARC_CROSSING_DEG, Stripe, SynthTruth, TRUTH_LIMIT_PX, crossing_xy,
+    meetings, stats, validate,
+};
 use super::clip::{self, ClipSource};
 use super::format::{
     self, Annotations, ClipRef, Feature, FrameAnn, OccluderMask, Placed, SportRef, Spot, Trace,
 };
 use super::snap::{self, Luma};
-use super::{empty_annotations, field_index, load_sport, server, simulate};
+use super::{empty_annotations, field_index, load_sport, server, simulate, sport_ref};
 use crate::synth::colour::{self, Planar};
+use crate::synth::court::FloorKind;
 use crate::synth::raster::{Scene, Shading, Window, render_frame};
-use crate::synth::shot::{Motion, Options, SurfaceChoice, frame_time_s};
+use crate::synth::shot::{Motion, Options, ShotSpec, SurfaceChoice, frame_time_s};
 use crate::synth::{prepare, truth};
-use notele_core::field::{MarkingClass, MarkingGeometry, SurfaceModel};
+use notele_core::field::{ArcBand, MarkingClass, MarkingGeometry, SurfaceModel};
+use notele_core::geometry::SurfacePoint;
+use notele_core::sport::SportDefinition;
 use std::collections::BTreeMap;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -99,6 +106,7 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
                     feature: Feature::Crossing {
                         a: a.clone(),
                         b: b.clone(),
+                        which: None,
                     },
                     at: Placed {
                         u: 960.123_456_789_012_3,
@@ -123,6 +131,16 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
                 label: "player".into(),
                 vertices: vec![(100.0, 100.0), (140.5, 100.0), (120.0, 180.75)],
             }],
+            reflections: vec![OccluderMask {
+                label: "light".into(),
+                vertices: vec![
+                    (300.0, 300.0),
+                    (340.5, 300.0),
+                    (320.0, 380.75),
+                    (301.0, 350.0),
+                ],
+            }],
+            shot: Some(format::Shot::Locked),
             note: "a note with \"quotes\" and unicode ×".into(),
         },
     );
@@ -134,6 +152,7 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
         },
     );
     Annotations {
+        schema_version: format::SCHEMA_VERSION,
         clip: ClipRef {
             path: "cam1/wide-001.mov".into(),
             frames: 600,
@@ -141,11 +160,20 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
             height: 1080,
             rate_num: 60000,
             rate_den: 1001,
+            sha256: "a".repeat(64),
         },
         sport: SportRef {
             id: "football-ncaa".into(),
             preset: "ncaa".into(),
+            params: BTreeMap::new(),
+            field_digest: super::check::field_digest(
+                &load_sport("ncaa")
+                    .unwrap()
+                    .0
+                    .field_model(SurfaceModel::Flat, 0),
+            ),
         },
+        split: None,
         frames,
     }
 }
@@ -216,8 +244,33 @@ fn reader_is_strict_and_locates_errors() {
         "annotations.frames[0]: missing key `note`",
     );
     reject(
-        &good.replacen("\"schema_version\": 1", "\"schema_version\": 2", 1),
-        "unsupported schema_version 2",
+        &good.replacen("\"schema_version\": 2", "\"schema_version\": 3", 1),
+        "unsupported schema_version 3",
+    );
+    // Version 2 identity and the new keys are strict too.
+    reject(
+        &good.replacen("\"sha256\": \"aaaa", "\"sha256\": \"AAAA", 1),
+        "annotations.clip.sha256: expected 64 lowercase hex digits",
+    );
+    reject(
+        &good.replacen("\"params\": {}", "\"params\": {\"x\": \"1\"}", 1),
+        "annotations.sport.params.x: expected a finite number",
+    );
+    reject(
+        &good.replacen("\"shot\": \"locked\"", "\"shot\": \"still\"", 1),
+        "shot: `still` is not locked or moving",
+    );
+    reject(
+        &good.replacen(
+            "\"schema_version\": 2",
+            "\"schema_version\": 2, \"split\": \"test\"",
+            1,
+        ),
+        "annotations.split: `test` is not tuning or held-out",
+    );
+    reject(
+        &good.replacen("\"reflections\": [", "\"reflectionz\": [", 1),
+        "missing key `reflections`",
     );
     reject(
         &good.replacen("notele-annotations", "something-else", 1),
@@ -261,6 +314,7 @@ fn validation_finds_bad_ids_frames_and_bounds() {
         feature: Feature::Crossing {
             a: "no-such-line".into(),
             b: a_id.clone(),
+            which: None,
         },
         at: Placed::at(1.0, 1.0),
     });
@@ -269,6 +323,7 @@ fn validation_finds_bad_ids_frames_and_bounds() {
         feature: Feature::Crossing {
             a: b_id.clone(),
             b: a_id.clone(),
+            which: None,
         },
         at: Placed::at(2.0, 2.0),
     });
@@ -277,6 +332,7 @@ fn validation_finds_bad_ids_frames_and_bounds() {
         feature: Feature::Crossing {
             a: a_id.clone(),
             b: a_id.clone(),
+            which: None,
         },
         at: Placed::at(3.0, 3.0),
     });
@@ -324,6 +380,7 @@ fn validation_finds_bad_ids_frames_and_bounds() {
         .feature_xy(&Feature::Crossing {
             a: a0.id.clone(),
             b: par.id.clone(),
+            which: None,
         })
         .unwrap_err();
     assert!(e.contains("parallel"), "{e}");
@@ -391,6 +448,8 @@ fn annotation_files_go_next_to_the_manifest() {
         frames: 10,
         rate_num: 60000,
         rate_den: 1001,
+        sha256: "0".repeat(64),
+        notes: Vec::new(),
     };
     assert_eq!(c.default_out("ann"), real.join("ann/cam1/wide-001.json"));
     let s = ClipSource {
@@ -527,7 +586,8 @@ fn snap_line_finds_the_centre_line() {
             line_dist((u, v), centre, deg) <= width / 2.0
         });
         let click = (centre.0 + click_off.0, centre.1 + click_off.1);
-        let s = snap::snap_line(&img, click, None).unwrap_or_else(|e| panic!("{deg} deg: {e}"));
+        let s =
+            snap::snap_line(&img, click, None, false).unwrap_or_else(|e| panic!("{deg} deg: {e}"));
         let d = line_dist((s.u, s.v), centre, deg);
         worst = worst.max(d);
         assert!(
@@ -553,7 +613,7 @@ fn snap_line_hint_keeps_the_traced_line_at_a_junction() {
         a: (100.0 - 40.0 * c, 80.0 - 40.0 * s),
         b: (100.0 + 40.0 * c, 80.0 + 40.0 * s),
     };
-    let s = snap::snap_line(&img, click, Some(hint)).unwrap();
+    let s = snap::snap_line(&img, click, Some(hint), false).unwrap();
     assert!(
         line_dist((s.u, s.v), (100.0, 80.0), 10.0) < LINE_TOL_PX,
         "{}",
@@ -571,7 +631,7 @@ fn snap_crossing_finds_the_intersection() {
         let img = render(200, 160, 6.0, |u, v| {
             line_dist((u, v), x, d1) <= w1 / 2.0 || line_dist((u, v), x, d2) <= w2 / 2.0
         });
-        let s = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0)).unwrap();
+        let s = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0), false).unwrap();
         let e = (s.u - x.0).hypot(s.v - x.1);
         let tol = crossing_tol_px(d1, d2);
         assert!(
@@ -590,10 +650,10 @@ fn snap_refuses_a_click_off_the_paint() {
         line_dist((u, v), (100.0, 80.0), 30.0) <= 1.5
     });
     let n = (-(30f64.to_radians().sin()), 30f64.to_radians().cos());
-    let e = snap::snap_line(&img, (100.0 + 8.0 * n.0, 80.0 + 8.0 * n.1), None).unwrap_err();
+    let e = snap::snap_line(&img, (100.0 + 8.0 * n.0, 80.0 + 8.0 * n.1), None, false).unwrap_err();
     assert!(e.contains("from the click"), "{e}");
     // ... and 3 px off, it snaps.
-    assert!(snap::snap_line(&img, (100.0 + 3.0 * n.0, 80.0 + 3.0 * n.1), None).is_ok());
+    assert!(snap::snap_line(&img, (100.0 + 3.0 * n.0, 80.0 + 3.0 * n.1), None, false).is_ok());
 }
 
 #[test]
@@ -603,7 +663,7 @@ fn snap_crossing_handles_a_t_junction() {
     let img = render(200, 160, 4.0, |u, v| {
         line_dist((u, v), x, 0.0) <= 2.0 || (line_dist((u, v), x, 90.0) <= 2.0 && v >= x.1)
     });
-    let s = snap::snap_crossing(&img, (102.0, 74.0)).unwrap();
+    let s = snap::snap_crossing(&img, (102.0, 74.0), false).unwrap();
     let e = (s.u - x.0).hypot(s.v - x.1);
     assert!(e < crossing_tol_px(0.0, 90.0), "{e} px off ({})", s.detail);
 }
@@ -642,7 +702,7 @@ fn snap_line_refuses_a_click_between_near_parallel_stripes() {
             line_dist((u, v), p, 0.0) <= 0.7 || line_dist((u, v), q, off_deg) <= 1.7
         });
         let between = (p.0, p.1 + 2.8);
-        match snap::snap_line(&img, between, None) {
+        match snap::snap_line(&img, between, None, false) {
             Err(e) => assert!(e.contains("beside"), "{off_deg} deg: {e}"),
             Ok(s) => panic!(
                 "{off_deg} deg: placed at ({:.2},{:.2}): {}",
@@ -664,7 +724,7 @@ fn snap_line_refuses_a_stripe_of_the_wrong_width_for_the_trace() {
         a: (40.0, 80.0),
         b: (100.0, 80.0),
     };
-    let e = snap::snap_line(&img, (170.0, 83.0), Some(hint)).unwrap_err();
+    let e = snap::snap_line(&img, (170.0, 83.0), Some(hint), false).unwrap_err();
     assert!(e.contains("wide"), "{e}");
 }
 
@@ -686,7 +746,7 @@ fn snap_line_is_not_pulled_by_a_shade_step_beside_it() {
         }
     });
     for off in [-1.5, 1.0] {
-        let s = snap::snap_line(&img, (p.0 + 3.0, p.1 + off), None).unwrap();
+        let s = snap::snap_line(&img, (p.0 + 3.0, p.1 + off), None, false).unwrap();
         let d = line_dist((s.u, s.v), p, deg);
         assert!(d < 0.1, "{off}: {d:.3} px off ({})", s.detail);
     }
@@ -706,13 +766,13 @@ fn snap_refuses_smeared_paint() {
     assert!(e.contains("soft"), "{e}");
     let line = |u: f64, v: f64| line_dist((u, v), (100.0, 80.0), 80.0) <= 2.5;
     let img = render_with(200, 160, 4.0, smeared(line, (1.0, 0.0), 4.0));
-    let e = snap::snap_line(&img, (101.0, 80.0), None).unwrap_err();
+    let e = snap::snap_line(&img, (101.0, 80.0), None, false).unwrap_err();
     assert!(e.contains("smeared"), "{e}");
     // Unsmeared, both snap.
     let img = render(120, 80, 4.0, mark);
     assert!(snap::snap_centre(&img, (c.0 + 1.0, c.1 + 2.0)).is_ok());
     let img = render(200, 160, 4.0, line);
-    assert!(snap::snap_line(&img, (101.0, 80.0), None).is_ok());
+    assert!(snap::snap_line(&img, (101.0, 80.0), None, false).is_ok());
 }
 
 #[test]
@@ -822,7 +882,7 @@ fn snap_line_refuses_a_hintless_click_beside_a_thicker_stripe() {
         let img = render(200, 160, 4.0, |u, v| {
             line_dist((u, v), p, 0.0) <= 0.7 || line_dist((u, v), x, deg) <= 1.7
         });
-        match snap::snap_line(&img, (p.0 + click.0, p.1 + click.1), None) {
+        match snap::snap_line(&img, (p.0 + click.0, p.1 + click.1), None, false) {
             Err(e) => println!("{deg} deg: refused: {e}"),
             Ok(s) => panic!(
                 "{deg} deg, click {click:?}: placed {:.2} px from the line: {}",
@@ -831,7 +891,7 @@ fn snap_line_refuses_a_hintless_click_beside_a_thicker_stripe() {
             ),
         }
         // Clicked on the line well away from the other stripe, it snaps.
-        let s = snap::snap_line(&img, (p.0 + 60.0, p.1 - 1.0), None)
+        let s = snap::snap_line(&img, (p.0 + 60.0, p.1 - 1.0), None, false)
             .unwrap_or_else(|e| panic!("{deg} deg, on the line: {e}"));
         assert!(line_dist((s.u, s.v), p, 0.0) < LINE_TOL_PX, "{}", s.detail);
     }
@@ -851,9 +911,9 @@ fn snap_line_needs_two_samples_that_agree() {
         a: (30.0, 80.4),
         b: (30.0, 80.4),
     };
-    let e = snap::snap_line(&img, (190.0, 101.0), Some(first)).unwrap_err();
+    let e = snap::snap_line(&img, (190.0, 101.0), Some(first), false).unwrap_err();
     assert!(e.contains("off the direction"), "{e}");
-    let s = snap::snap_line(&img, (190.0, 81.0), Some(first)).unwrap();
+    let s = snap::snap_line(&img, (190.0, 81.0), Some(first), false).unwrap();
     assert!(
         line_dist((s.u, s.v), (100.0, 80.4), 0.0) < LINE_TOL_PX,
         "{}",
@@ -904,7 +964,7 @@ fn snap_line_refuses_a_crisp_stripe_across_a_smeared_line() {
     // ground beside the crisp stripe at the click, so it is refused.
     for (deg, hy, hw, blur, split) in WHIP_CASES {
         let img = whip_crossing(deg, hy, hw, blur, split);
-        match snap::snap_line(&img, (150.8, 101.0), None) {
+        match snap::snap_line(&img, (150.8, 101.0), None, false) {
             Err(e) => println!("{deg} deg, stripe at {hy}: refused: {e}"),
             Ok(s) => panic!(
                 "{deg} deg, stripe at {hy}: placed {:.2} px off the line: {}",
@@ -914,7 +974,7 @@ fn snap_line_refuses_a_crisp_stripe_across_a_smeared_line() {
         }
         // The same crisp stripe on its own, clicked: placed.
         let alone = render(560, 400, 4.0, |_, v| (v - hy).abs() <= hw);
-        let s = snap::snap_line(&alone, (150.8, 101.0), None)
+        let s = snap::snap_line(&alone, (150.8, 101.0), None, false)
             .unwrap_or_else(|e| panic!("{deg} deg, stripe alone: {e}"));
         assert!((s.v - hy).abs() < LINE_TOL_PX, "{}", s.detail);
     }
@@ -930,7 +990,7 @@ fn a_trace_on_a_smeared_line_keeps_no_sample_off_it() {
     // a sample over 0.5 px off.
     for (deg, hy, hw, blur, split) in WHIP_CASES {
         let img = whip_crossing(deg, hy, hw, blur, split);
-        let Ok(s1) = snap::snap_line(&img, (150.8, 101.0), None) else {
+        let Ok(s1) = snap::snap_line(&img, (150.8, 101.0), None, false) else {
             continue;
         };
         let q = on_p3(deg, 320.0);
@@ -938,7 +998,7 @@ fn a_trace_on_a_smeared_line_keeps_no_sample_off_it() {
             a: (s1.u, s1.v),
             b: (s1.u, s1.v),
         };
-        if let Ok(s2) = snap::snap_line(&img, (q.0 + 0.4, q.1 + 0.3), Some(hint)) {
+        if let Ok(s2) = snap::snap_line(&img, (q.0 + 0.4, q.1 + 0.3), Some(hint), false) {
             for s in [&s1, &s2] {
                 let e = line_dist((s.u, s.v), P3, deg);
                 assert!(
@@ -967,7 +1027,7 @@ fn snap_line_checks_an_earlier_sample_both_ways() {
         assert!(off > 0.5, "{off}");
         let hint = snap::LineHint { a: e, b: e };
         let q = on_p3(deg, 320.0);
-        match snap::snap_line(&img, (q.0 + 0.4, q.1 + 0.3), Some(hint)) {
+        match snap::snap_line(&img, (q.0 + 0.4, q.1 + 0.3), Some(hint), false) {
             Err(m) => println!("{deg} deg, earlier sample {off:.2} px off: refused: {m}"),
             Ok(s) => panic!(
                 "{deg} deg: earlier sample {off:.2} px off the line, second placed: {}",
@@ -988,7 +1048,7 @@ fn snap_line_checks_an_earlier_sample_both_ways() {
         a: (40.0, 70.4),
         b: (40.0, 70.4),
     };
-    let e = snap::snap_line(&img, (340.0, 76.8), Some(hint)).unwrap_err();
+    let e = snap::snap_line(&img, (340.0, 76.8), Some(hint), false).unwrap_err();
     assert!(e.contains("cannot be followed"), "{e}");
     // An earlier sample 0.6 px off the centre of an otherwise clean
     // stripe: the new sample on it is refused (sub-pixel, both ways).
@@ -999,9 +1059,9 @@ fn snap_line_checks_an_earlier_sample_both_ways() {
         a: (40.0, 71.0),
         b: (40.0, 71.0),
     };
-    let e = snap::snap_line(&img, (340.0, 70.8), Some(off)).unwrap_err();
+    let e = snap::snap_line(&img, (340.0, 70.8), Some(off), false).unwrap_err();
     assert!(e.contains("off the centre"), "{e}");
-    let s = snap::snap_line(&img, (340.0, 70.8), Some(hint)).unwrap();
+    let s = snap::snap_line(&img, (340.0, 70.8), Some(hint), false).unwrap();
     assert!((s.v - 70.4).abs() < LINE_TOL_PX, "{}", s.detail);
     // A gently curved line (constant curvature, 2.4 px of sagitta over
     // the 300 px chord) is not refused for its bend.
@@ -1014,7 +1074,7 @@ fn snap_line_checks_an_earlier_sample_both_ways() {
     let a = on_arc(50.0);
     let hint = snap::LineHint { a, b: a };
     let b = on_arc(350.0);
-    let s = snap::snap_line(&img, (b.0, b.1 + 1.0), Some(hint))
+    let s = snap::snap_line(&img, (b.0, b.1 + 1.0), Some(hint), false)
         .unwrap_or_else(|e| panic!("curved line: {e}"));
     let err = (s.u - ctr.0).hypot(s.v - ctr.1) - rad;
     assert!(err.abs() < LINE_TOL_PX, "{err} {}", s.detail);
@@ -1023,16 +1083,16 @@ fn snap_line_checks_an_earlier_sample_both_ways() {
 #[test]
 fn snap_fails_cleanly_on_a_blank_frame() {
     let img = render(120, 80, 6.0, |_, _| false);
-    assert!(snap::snap_line(&img, (60.0, 40.0), None).is_err());
-    assert!(snap::snap_crossing(&img, (60.0, 40.0)).is_err());
+    assert!(snap::snap_line(&img, (60.0, 40.0), None, false).is_err());
+    assert!(snap::snap_crossing(&img, (60.0, 40.0), false).is_err());
     assert!(snap::snap_centre(&img, (60.0, 40.0)).is_err());
     // A single line has no crossing.
     let one = render(120, 80, 0.0, |u, v| {
         line_dist((u, v), (60.0, 40.0), 30.0) <= 2.0
     });
-    assert!(snap::snap_crossing(&one, (60.0, 40.0)).is_err());
+    assert!(snap::snap_crossing(&one, (60.0, 40.0), false).is_err());
     // Clicks off the raster do not panic.
-    assert!(snap::snap_line(&img, (-50.0, 900.0), None).is_err());
+    assert!(snap::snap_line(&img, (-50.0, 900.0), None, false).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1104,57 @@ fn snap_fails_cleanly_on_a_blank_frame() {
 /// generator (noise, shadows and blur on), annotated by simulated clicks
 /// 3 px off the truth through snap and the file format, and every position
 /// is measured against the true camera.
+/// One frame of a synthetic shot rendered in-process by the generator
+/// (noise, shadows and blur on): its ground truth, clip description and
+/// luma, and the shot itself.
+fn rendered_frame(
+    sport: &SportDefinition,
+    preset: &str,
+    seed: u64,
+    opts: &Options,
+) -> (SynthTruth, ClipSource, Luma, ShotSpec) {
+    let (spec, field) = prepare(sport, seed, 1, opts);
+    let scene = Scene::new(&spec, &field);
+    let window = Window::full(spec.raster);
+    let full = render_frame(&scene, 0, Shading::Full, window, 0).unwrap();
+    let clean = render_frame(&scene, 0, Shading::Clean, window, 0).unwrap();
+    let planar = colour::to_planar(
+        &full.rgb,
+        spec.raster.width,
+        spec.raster.height,
+        Some((spec.seed, 0, &spec.noise)),
+    );
+    let vis: BTreeMap<String, f64> = truth::visibility(&scene, &clean, &full.matte)
+        .into_iter()
+        .map(|v| {
+            (
+                v.id,
+                if v.coverage_px > 0.0 {
+                    v.visible_px / v.coverage_px
+                } else {
+                    0.0
+                },
+            )
+        })
+        .collect();
+    let cam = spec.camera_at(frame_time_s(0));
+    let t = SynthTruth::from_parts(preset, spec.surface.clone(), vec![cam], vec![vis]);
+    let c = ClipSource {
+        video: PathBuf::from("clip.mov"),
+        synth_dir: None,
+        root: PathBuf::from("."),
+        rel: format!("seed-{seed}"),
+        width: spec.raster.width,
+        height: spec.raster.height,
+        frames: 1,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: "0".repeat(64),
+        notes: Vec::new(),
+    };
+    (t, c, clip::luma_of(&planar), spec)
+}
+
 #[test]
 fn synthetic_frame_annotation_reproduces_ground_truth() {
     let (sport, idx) = ncaa();
@@ -1059,54 +1170,9 @@ fn synthetic_frame_annotation_reproduces_ground_truth() {
             surface,
             ..Options::default()
         };
-        let (spec, field) = prepare(&sport, seed, 1, &opts);
-        let scene = Scene::new(&spec, &field);
-        let window = Window::full(spec.raster);
-        let full = render_frame(&scene, 0, Shading::Full, window, 0).unwrap();
-        let clean = render_frame(&scene, 0, Shading::Clean, window, 0).unwrap();
-        let planar = colour::to_planar(
-            &full.rgb,
-            spec.raster.width,
-            spec.raster.height,
-            Some((spec.seed, 0, &spec.noise)),
-        );
-        let vis: BTreeMap<String, f64> = truth::visibility(&scene, &clean, &full.matte)
-            .into_iter()
-            .map(|v| {
-                (
-                    v.id,
-                    if v.coverage_px > 0.0 {
-                        v.visible_px / v.coverage_px
-                    } else {
-                        0.0
-                    },
-                )
-            })
-            .collect();
-        let cam = spec.camera_at(frame_time_s(0));
-        let t = SynthTruth::from_parts("ncaa", spec.surface.clone(), vec![cam], vec![vis]);
-        let c = ClipSource {
-            video: PathBuf::from("clip.mov"),
-            synth_dir: None,
-            root: PathBuf::from("."),
-            rel: format!("seed-{seed}"),
-            width: spec.raster.width,
-            height: spec.raster.height,
-            frames: 1,
-            rate_num: 60000,
-            rate_den: 1001,
-        };
-        let base = empty_annotations(&c, &sport, "ncaa");
-        let (a, counts) = simulate::simulate(
-            &c,
-            &t,
-            &idx,
-            base,
-            &[0],
-            &[clip::luma_of(&planar)],
-            3.0,
-            seed,
-        );
+        let (t, c, luma, _) = rendered_frame(&sport, "ncaa", seed, &opts);
+        let base = empty_annotations(&c, sport_ref(&sport, "ncaa", &[]).unwrap(), None);
+        let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 3.0, seed);
         let refused = counts.snap_failures.len();
         println!(
             "seed {seed}: {} features, {refused} refused: {:?}",
@@ -1181,8 +1247,10 @@ fn server_serves_the_page_and_refuses_foreign_requests() {
         frames: 3,
         rate_num: 60000,
         rate_den: 1001,
+        sha256: "0".repeat(64),
+        notes: Vec::new(),
     };
-    let ann = empty_annotations(&c, &sport, "ncaa");
+    let ann = empty_annotations(&c, sport_ref(&sport, "ncaa", &[]).unwrap(), None);
     let x = (100.4, 80.6);
     let img = render(200, 160, 0.0, |u, v| {
         line_dist((u, v), x, 0.0) <= 2.0 || line_dist((u, v), x, 90.0) <= 2.0
@@ -1266,7 +1334,11 @@ fn server_serves_the_page_and_refuses_foreign_requests() {
         1,
         FrameAnn {
             spots: vec![Spot {
-                feature: Feature::Crossing { a: a_id, b: b_id },
+                feature: Feature::Crossing {
+                    a: a_id.clone(),
+                    b: b_id.clone(),
+                    which: None,
+                },
                 at: Placed::at(100.4, 80.6),
             }],
             ..FrameAnn::default()
@@ -1276,7 +1348,1548 @@ fn server_serves_the_page_and_refuses_foreign_requests() {
     assert!(r.contains("\"ok\":true"), "{r}");
     assert_eq!(format::read(&out).unwrap(), good);
 
+    // The crossing candidates route (card M2-13a): one place for two
+    // stripes, an error for a marking crossing itself or an unknown one.
+    let r = post(
+        "/api/candidates",
+        &format!("{{\"a\":\"{a_id}\",\"b\":\"{b_id}\"}}"),
+    );
+    let v: serde_json::Value = serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["candidates"].as_array().unwrap().len(), 1, "{v}");
+    let r = post(
+        "/api/candidates",
+        &format!("{{\"a\":\"{a_id}\",\"b\":\"{a_id}\"}}"),
+    );
+    assert!(
+        r.contains("\"ok\":false") && r.contains("two different markings"),
+        "{r}"
+    );
+    let r = post("/api/candidates", "{\"a\":\"nope\",\"b\":\"nope2\"}");
+    assert!(r.contains("unknown marking id"), "{r}");
+    // A snap request carries `curved`; on a straight stripe it still snaps.
+    let snapped = post(
+        "/api/snap",
+        r#"{"frame":1,"kind":"line","u":60.0,"v":81.0,"curved":true}"#,
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(snapped.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert!((v["v"].as_f64().unwrap() - x.1).abs() < LINE_TOL_PX, "{v}");
+
     assert!(post("/api/quit", "{}").contains("\"ok\":true"));
     th.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------------------
+// Card M2-13a: arcs, `which`, dark paint
+// ---------------------------------------------------------------------------
+
+fn stripe(a: (f64, f64), b: (f64, f64), width_m: f64) -> CentreLine {
+    CentreLine::Stripe(Stripe { a, b, width_m })
+}
+
+fn arc(centre: (f64, f64), r: f64, start: f64, sweep: f64, width_m: f64) -> CentreLine {
+    CentreLine::Arc(
+        ArcBand::new(
+            SurfacePoint::new(centre.0, centre.1),
+            r,
+            start,
+            sweep,
+            width_m,
+        )
+        .unwrap(),
+    )
+}
+
+fn bb(name: &str) -> (SportDefinition, FieldIndex) {
+    let (sport, _) = load_sport(name).unwrap();
+    let idx = field_index(&sport);
+    (sport, idx)
+}
+
+/// Candidates of a crossing with an arc: the meetings inside both painted
+/// extents at `MIN_ARC_CROSSING_DEG` or more, ordered along the first
+/// arc's sweep from its start (`which` indexes them).
+#[test]
+fn arc_crossings_have_ordered_candidates() {
+    let w = 0.05;
+    // A full ring of radius 2 about the origin, started at angle 0, and a
+    // vertical line at x = 1: it meets the ring at angles +-60 deg, so the
+    // candidate at +60 deg (above) comes first, the one at 300 deg second.
+    let ring = arc((0.0, 0.0), 2.0, 0.0, TAU, w);
+    let vertical = stripe((1.0, -5.0), (1.0, 5.0), w);
+    let m = meetings(&ring, &vertical);
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert!(
+        m.iter()
+            .all(|x| x.painted && (x.angle_deg - 60.0).abs() < 1e-9)
+    );
+    assert!((m[0].xy.1 - 3f64.sqrt()).abs() < 1e-9 && (m[1].xy.1 + 3f64.sqrt()).abs() < 1e-9);
+    // The same two from the line's side: the first arc of (a, b) is still
+    // the ring, so the order is the same.
+    let m2 = meetings(&vertical, &ring);
+    assert_eq!(
+        m2.iter().map(|x| x.xy).collect::<Vec<_>>(),
+        m.iter().map(|x| x.xy).collect::<Vec<_>>()
+    );
+    // A ring started at 90 deg puts the lower crossing first (300 - 90 =
+    // 210 deg along the sweep, against 60 + 360 - 90 = 330 for the upper).
+    let ring90 = arc((0.0, 0.0), 2.0, FRAC_PI_2, TAU, w);
+    let m = meetings(&ring90, &vertical);
+    assert!(m[0].xy.1 < 0.0 && m[1].xy.1 > 0.0, "{m:?}");
+    // A half ring (the right half, -90 to 90 deg) crossed by the same line:
+    // both meetings are inside the sweep; a half ring on the left has
+    // neither painted.
+    let right = arc((0.0, 0.0), 2.0, -FRAC_PI_2, PI, w);
+    assert_eq!(
+        meetings(&right, &vertical)
+            .iter()
+            .filter(|x| x.painted)
+            .count(),
+        2
+    );
+    let left = arc((0.0, 0.0), 2.0, FRAC_PI_2, PI, w);
+    assert_eq!(
+        meetings(&left, &vertical)
+            .iter()
+            .filter(|x| x.painted)
+            .count(),
+        0
+    );
+    // A quarter ring (0 to 90 deg): one of the two is inside the sweep,
+    // and a crossing just beyond its end (within the slack) still counts.
+    let quarter = arc((0.0, 0.0), 2.0, 0.0, FRAC_PI_2, w);
+    let m = meetings(&quarter, &vertical);
+    assert_eq!(m.iter().filter(|x| x.painted).count(), 1);
+    let horizontal = stripe((-5.0, 0.0), (5.0, 0.0), w);
+    let m = meetings(&quarter, &horizontal);
+    // The line y = 0 meets the ring at angles 0 (the start, painted) and
+    // 180 (not painted).
+    assert_eq!(m.iter().filter(|x| x.painted).count(), 1, "{m:?}");
+    // A line stopping short of the ring by more than the slack is not a
+    // painted meeting; one stopping within it is.
+    let short = stripe((1.0, -5.0), (1.0, -3f64.sqrt() - 0.2), w);
+    assert_eq!(
+        meetings(&ring, &short).iter().filter(|x| x.painted).count(),
+        0
+    );
+    let near = stripe((1.0, -5.0), (1.0, -3f64.sqrt() - 0.05), w);
+    assert_eq!(
+        meetings(&ring, &near).iter().filter(|x| x.painted).count(),
+        1
+    );
+    // A tangent line: one meeting at 0 degrees; a line at 20 degrees to
+    // the ring (x = 2 cos 20) is under the minimum.
+    let tangent = stripe((2.0, -5.0), (2.0, 5.0), w);
+    let m = meetings(&ring, &tangent);
+    assert_eq!(m.len(), 1);
+    assert!(m[0].angle_deg < 1e-6, "{m:?}");
+    let shallow = stripe(
+        (2.0 * 20f64.to_radians().cos(), -5.0),
+        (2.0 * 20f64.to_radians().cos(), 5.0),
+        w,
+    );
+    let m = meetings(&ring, &shallow);
+    assert!(m.iter().all(|x| (x.angle_deg - 20.0).abs() < 1e-9), "{m:?}");
+    // Two circles: radius 2 about the origin and about (2, 0) meet at
+    // (1, +-sqrt 3) at 60 degrees; ordered along the first one's sweep.
+    let other = arc((2.0, 0.0), 2.0, 0.0, TAU, w);
+    let m = meetings(&ring, &other);
+    assert_eq!(m.len(), 2);
+    assert!(
+        m.iter()
+            .all(|x| (x.angle_deg - 60.0).abs() < 1e-9 && x.painted)
+    );
+    assert!(m[0].xy.1 > 0.0 && m[1].xy.1 < 0.0);
+    // From the other circle's side the order follows its own sweep: its
+    // crossings are at 120 and 240 degrees, so the upper one is first
+    // again; a start at 180 degrees puts the lower one first.
+    let m = meetings(&other, &ring);
+    assert!(m[0].xy.1 > 0.0);
+    let other180 = arc((2.0, 0.0), 2.0, PI, TAU, w);
+    let m = meetings(&other180, &ring);
+    assert!(m[0].xy.1 < 0.0);
+    // Concentric circles, and circles apart, do not meet.
+    assert!(meetings(&ring, &arc((0.0, 0.0), 1.0, 0.0, TAU, w)).is_empty());
+    assert!(meetings(&ring, &arc((5.0, 0.0), 2.0, 0.0, TAU, w)).is_empty());
+    // Two stripes keep D-028's one extended crossing, with no key.
+    let m = meetings(&vertical, &horizontal);
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0].key, 0.0);
+    assert!((m[0].angle_deg - 90.0).abs() < 1e-9);
+}
+
+/// On the real court: the centre circle and the free-throw circles cross
+/// their lines twice, the tangent junctions are not crossings, and
+/// `feature_xy` demands `which` exactly when there are two.
+#[test]
+fn court_crossings_need_which_where_there_are_two() {
+    let (_, idx) = bb("bb-ncaa");
+    let two = idx
+        .crossing_candidates("centre_circle", "division_line")
+        .unwrap();
+    assert_eq!(two.len(), 2);
+    // Ordered along the circle's sweep from its start (angle 0): 90 deg
+    // (y > 0) then 270 deg.
+    assert!(two[0].1 > 0.0 && two[1].1 < 0.0, "{two:?}");
+    assert!(two.iter().all(|p| p.0.abs() < 1e-9));
+    // The free-throw circle meets its line where a lane line is tangent to
+    // the circle (three markings at one point): no crossing to annotate.
+    let e = idx
+        .crossing_candidates("free_throw_circle#0", "free_throw_line#0")
+        .unwrap_err();
+    assert!(
+        e.contains("three markings") && e.contains("lane_line#0"),
+        "{e}"
+    );
+    let e = idx
+        .crossing_candidates("lane_line#0.0", "free_throw_line#0")
+        .unwrap_err();
+    assert!(
+        e.contains("three markings") && e.contains("free_throw_circle#0"),
+        "{e}"
+    );
+    // Where only two meet (a lane line and the end line), a crossing.
+    assert_eq!(
+        idx.crossing_candidates("lane_line#0.0", "end_line#0")
+            .unwrap()
+            .len(),
+        1
+    );
+    // Tangent junctions are refused with a reason.
+    for (a, b) in [
+        ("free_throw_circle#0", "lane_line#0.0"),
+        ("three_point_arc#0", "three_point_straight#0.0"),
+        ("restricted_area_arc#0", "restricted_area_straight#0.0"),
+    ] {
+        let e = idx.crossing_candidates(a, b).unwrap_err();
+        assert!(
+            e.contains("tangent") && e.contains(&format!("{MIN_ARC_CROSSING_DEG:.0}")),
+            "{a} x {b}: {e}"
+        );
+    }
+    // Markings that do not meet.
+    let e = idx
+        .crossing_candidates("centre_circle", "free_throw_line#0")
+        .unwrap_err();
+    assert!(e.contains("no crossing"), "{e}");
+    // `which`: needed for two, forbidden for one, in range.
+    let cross = |a: &str, b: &str, which: Option<u32>| {
+        idx.feature_xy(&Feature::Crossing {
+            a: a.into(),
+            b: b.into(),
+            which,
+        })
+    };
+    let e = cross("centre_circle", "division_line", None).unwrap_err();
+    assert!(e.contains("cross 2 times") && e.contains("`which`"), "{e}");
+    assert_eq!(
+        cross("centre_circle", "division_line", Some(1)).unwrap(),
+        two[1]
+    );
+    assert_eq!(
+        cross("division_line", "centre_circle", Some(0)).unwrap(),
+        two[0]
+    );
+    let e = cross("centre_circle", "division_line", Some(2)).unwrap_err();
+    assert!(e.contains("`which` is 2") && e.contains("0 to 1"), "{e}");
+    let one = cross("sideline#0", "division_line", None).unwrap();
+    assert!(one.0.abs() < 1e-9);
+    let e = cross("sideline#0", "division_line", Some(0)).unwrap_err();
+    assert!(e.contains("must not be given"), "{e}");
+    // The centre of a curved short mark is not a feature (D6): the NBA
+    // free-throw dashes are arcs.
+    let (_, nba) = bb("bb-nba");
+    let dash = nba
+        .markings
+        .iter()
+        .find(|m| m.class == MarkingClass::ShortMark && m.arc.is_some())
+        .expect("an arc short mark on the NBA court");
+    let e = nba
+        .feature_xy(&Feature::Centre {
+            marking: dash.id.clone(),
+        })
+        .unwrap_err();
+    assert!(e.contains("curved mark"), "{e}");
+    // Arcs can be traced; validation says so for a polygon.
+    assert!(idx.centre_line("three_point_arc#1").unwrap().is_curved());
+    assert!(!idx.centre_line("sideline#0").unwrap().is_curved());
+    let (_, nfhs) = bb("bb-nfhs");
+    if let Some(m) = nfhs.markings.iter().find(|m| m.centre_line().is_none()) {
+        let e = nfhs.centre_line(&m.id).unwrap_err();
+        assert!(e.contains("no centre line"), "{e}");
+    }
+    let e = idx.centre_line("no-such").unwrap_err();
+    assert!(e.contains("unknown marking id"), "{e}");
+}
+
+/// The file carries `which` on a crossing exactly when given, reads it
+/// back bit for bit, refuses a `which` that is not a whole number, and
+/// validation locates a missing, forbidden or out-of-range one.
+#[test]
+fn which_round_trips_and_is_checked() {
+    let (sport, idx) = bb("bb-ncaa");
+    let c = ClipSource {
+        video: PathBuf::from("clip.mov"),
+        synth_dir: None,
+        root: PathBuf::from("."),
+        rel: "court.mov".into(),
+        width: 1920,
+        height: 1080,
+        frames: 10,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: "0".repeat(64),
+        notes: Vec::new(),
+    };
+    let mut a = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    let spot = |a: &str, b: &str, which: Option<u32>, u: f64| Spot {
+        feature: Feature::Crossing {
+            a: a.into(),
+            b: b.into(),
+            which,
+        },
+        at: Placed::at(u, 500.0),
+    };
+    a.frames.insert(
+        3,
+        FrameAnn {
+            spots: vec![
+                spot("centre_circle", "division_line", Some(0), 100.0),
+                spot("centre_circle", "division_line", Some(1), 200.0),
+                spot("sideline#0", "division_line", None, 300.0),
+            ],
+            traces: vec![Trace {
+                marking: "three_point_arc#0".into(),
+                samples: vec![Placed::at(10.0, 20.0), Placed::at(30.0, 40.0)],
+            }],
+            ..FrameAnn::default()
+        },
+    );
+    assert!(validate(&a, &idx).is_empty(), "{:?}", validate(&a, &idx));
+    let text = format::to_text(&a);
+    assert_eq!(text.matches("\"which\"").count(), 2, "{text}");
+    let back = format::from_text(&text).unwrap();
+    assert_eq!(back, a);
+    assert_eq!(format::to_text(&back), text);
+    // The reader: a whole number from 0 up, or an error with its place.
+    for (bad, want) in [
+        ("\"which\": -1", "which: expected a whole number"),
+        ("\"which\": 1.5", "which: expected a whole number"),
+        ("\"which\": \"0\"", "which: expected a whole number"),
+    ] {
+        reject(&text.replacen("\"which\": 0", bad, 1), want);
+    }
+    assert!(
+        format::from_text(&text.replacen("\"which\": 0", "\"which\": 4294967296", 1))
+            .unwrap_err()
+            .contains("which: expected a whole number")
+    );
+    // Validation: missing where there are two, forbidden where there is
+    // one, out of range, and the same crossing twice (by `which`, and the
+    // same position named from the other side).
+    let mut b = a.clone();
+    let f = b.frames.get_mut(&3).unwrap();
+    f.spots.push(spot(
+        "free_throw_circle#1",
+        "free_throw_line#1",
+        Some(0),
+        400.0,
+    ));
+    f.spots
+        .push(spot("sideline#0", "end_line#0", Some(0), 500.0));
+    f.spots
+        .push(spot("centre_circle", "division_line", Some(2), 600.0));
+    f.spots
+        .push(spot("division_line", "centre_circle", Some(1), 700.0));
+    f.spots
+        .push(spot("free_throw_circle#0", "lane_line#0.0", Some(0), 800.0));
+    let p = validate(&b, &idx);
+    let joined = p.join("\n");
+    for want in [
+        "frame 3 point 3 (crossing free_throw_circle#1 x free_throw_line#1 #0): `free_throw_circle#1` and `free_throw_line#1` meet where `lane_line#1",
+        "frame 3 point 4 (crossing sideline#0 x end_line#0 #0): `sideline#0` and `end_line#0` cross once, so `which` must not be given",
+        "frame 3 point 5 (crossing centre_circle x division_line #2): `which` is 2 but `centre_circle` and `division_line` cross 2 times (0 to 1)",
+        "frame 3 point 6 (crossing division_line x centre_circle #1): annotated more than once on this frame",
+        "frame 3 point 7 (crossing free_throw_circle#0 x lane_line#0.0 #0): `free_throw_circle#0` and `lane_line#0.0` meet at under 30 degrees",
+    ] {
+        assert!(joined.contains(want), "missing `{want}` in:\n{joined}");
+    }
+    assert_eq!(p.len(), 5, "{joined}");
+    // An old file (schema 1, no `which` anywhere) still reads.
+    let (_, ncaa_idx) = ncaa();
+    let old = format::to_text(&sample_annotations(&ncaa_idx));
+    assert!(!old.contains("\"which\""));
+    assert!(validate(&format::from_text(&old).unwrap(), &ncaa_idx).is_empty());
+}
+
+/// Dark paint: a stripe darker than the ground is snapped like a lighter
+/// one, within the same pixel-phase bound, in every tool; the detail
+/// names the polarity.
+#[test]
+fn snap_reads_dark_paint_like_light_paint() {
+    let dark = |inside: &dyn Fn(f64, f64) -> bool| {
+        render_with(200, 160, 6.0, |u, v| if inside(u, v) { BG } else { PAINT })
+    };
+    let mut worst: f64 = 0.0;
+    for (deg, width, centre, click_off) in [
+        (0.0, 3.0, (100.3, 80.7), (5.0, 2.5)),
+        (90.0, 5.5, (101.45, 80.0), (-3.0, 7.0)),
+        (17.0, 2.2, (99.81, 79.13), (4.0, -1.5)),
+        (141.0, 4.0, (100.27, 81.66), (1.5, 2.5)),
+    ] {
+        let img = dark(&|u, v| line_dist((u, v), centre, deg) <= width / 2.0);
+        let click = (centre.0 + click_off.0, centre.1 + click_off.1);
+        let s =
+            snap::snap_line(&img, click, None, false).unwrap_or_else(|e| panic!("{deg} deg: {e}"));
+        assert!(s.detail.contains("dark paint"), "{}", s.detail);
+        let d = line_dist((s.u, s.v), centre, deg);
+        worst = worst.max(d);
+        assert!(d < LINE_TOL_PX, "{deg} deg: {d} px off ({})", s.detail);
+    }
+    println!("dark snap_line worst {worst:.4} px");
+    // A crossing of two dark stripes, and of a dark one with a light one
+    // (a dark boundary line crossed by a light lane line).
+    let x = (100.4, 80.6);
+    let img = dark(&|u, v| line_dist((u, v), x, 0.0) <= 2.0 || line_dist((u, v), x, 90.0) <= 2.0);
+    let s = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0), false).unwrap();
+    assert!(s.detail.contains("dark and dark"), "{}", s.detail);
+    let e = (s.u - x.0).hypot(s.v - x.1);
+    assert!(e < crossing_tol_px(0.0, 90.0), "{e} ({})", s.detail);
+    let mid = 0.5 * (BG + PAINT);
+    let mixed = render_with(200, 160, 6.0, |u, v| {
+        if line_dist((u, v), x, 0.0) <= 2.0 {
+            BG
+        } else if line_dist((u, v), x, 90.0) <= 2.0 {
+            PAINT
+        } else {
+            mid
+        }
+    });
+    let s = snap::snap_crossing(&mixed, (x.0 - 2.0, x.1 + 2.5), false).unwrap();
+    assert!(
+        s.detail.contains("light and dark") || s.detail.contains("dark and light"),
+        "{}",
+        s.detail
+    );
+    let e = (s.u - x.0).hypot(s.v - x.1);
+    assert!(e < crossing_tol_px(0.0, 90.0), "{e} ({})", s.detail);
+    // A T-junction of a light stripe ending on a dark one.
+    let tee = render_with(200, 160, 4.0, |u, v| {
+        if line_dist((u, v), x, 0.0) <= 2.0 {
+            BG
+        } else if line_dist((u, v), x, 90.0) <= 2.0 && v >= x.1 {
+            PAINT
+        } else {
+            mid
+        }
+    });
+    let s = snap::snap_crossing(&tee, (x.0 + 2.0, x.1 + 3.0), false).unwrap();
+    let e = (s.u - x.0).hypot(s.v - x.1);
+    assert!(e < crossing_tol_px(0.0, 90.0), "{e} ({})", s.detail);
+    // A dark short mark.
+    let c = (60.37, 40.81);
+    let img = render_with(120, 80, 5.0, |u, v| {
+        if (u - c.0).abs() <= 7.0 && (v - c.1).abs() <= 1.5 {
+            BG
+        } else {
+            PAINT
+        }
+    });
+    let r = snap::snap_centre(&img, (c.0 + 2.0, c.1 + 1.0)).unwrap();
+    assert!(r.detail.contains("dark paint"), "{}", r.detail);
+    assert!((r.u - c.0).hypot(r.v - c.1) < 0.05, "{}", r.detail);
+}
+
+/// Polarity is decided from the image, and refused when unclear: a band
+/// lighter than one side and darker than the other is no paint; a light
+/// line with a dark line within reach of the click could be either; a
+/// dark line farther off is ignored. Light paint beside a shade step
+/// (D-028) still snaps as before.
+#[test]
+fn snap_refuses_mixed_sign_and_unclear_polarity() {
+    // A 3 px band at mid level between ground at BG on one side and at
+    // PAINT on the other: a step, not a band.
+    let p = (100.0, 80.4);
+    let step = render_with(200, 160, 4.0, |_, v| {
+        let t = v - p.1;
+        if t.abs() <= 1.5 {
+            0.5 * (BG + PAINT)
+        } else if t > 0.0 {
+            PAINT
+        } else {
+            BG
+        }
+    });
+    let e = snap::snap_line(&step, (p.0, p.1 + 0.5), None, false).unwrap_err();
+    assert!(e.contains("no stripe found"), "{e}");
+    // A light line with a dark line 5 px away (within reach): refused;
+    // the same dark line 12 px away: the light line is placed.
+    let mid = 0.5 * (BG + PAINT);
+    for (gap, ok) in [(5.0, false), (12.0, true)] {
+        let img = render_with(200, 160, 4.0, |u, v| {
+            if line_dist((u, v), p, 0.0) <= 1.0 {
+                PAINT
+            } else if line_dist((u, v), (p.0, p.1 + gap), 0.0) <= 1.0 {
+                BG
+            } else {
+                mid
+            }
+        });
+        let click = (p.0 + 3.0, p.1 + 1.0);
+        match (snap::snap_line(&img, click, None, false), ok) {
+            (Ok(s), true) => assert!(line_dist((s.u, s.v), p, 0.0) < LINE_TOL_PX, "{}", s.detail),
+            (Err(e), false) => assert!(e.contains("lighter and darker"), "{e}"),
+            (r, _) => panic!("gap {gap}: {r:?}"),
+        }
+        // A click on the dark line at 12 px: the dark one is placed.
+        if ok {
+            let s = snap::snap_line(&img, (p.0 + 3.0, p.1 + gap - 1.0), None, false).unwrap();
+            assert!(s.detail.contains("dark paint"), "{}", s.detail);
+            assert!(
+                line_dist((s.u, s.v), (p.0, p.1 + gap), 0.0) < LINE_TOL_PX,
+                "{}",
+                s.detail
+            );
+        }
+    }
+    // A light mark beside a dark mark of its own size: refused.
+    let c = (60.4, 40.7);
+    let img = render_with(140, 80, 4.0, |u, v| {
+        if (u - c.0).abs() <= 7.0 && (v - c.1).abs() <= 1.5 {
+            PAINT
+        } else if (u - c.0).abs() <= 7.0 && (v - c.1 - 5.0).abs() <= 1.5 {
+            BG
+        } else {
+            mid
+        }
+    });
+    // (The light polarity refuses it for its uneven ground before the
+    // polarity question arises; either way nothing is placed.)
+    let e = snap::snap_centre(&img, (c.0 + 1.0, c.1 + 1.0)).unwrap_err();
+    assert!(
+        e.contains("lighter and darker") || e.contains("not even"),
+        "{e}"
+    );
+    // The shade step beside a light line (D-028's end-zone case) is still
+    // snapped to within 0.1 px: a step is not a dark band.
+    let q = (100.0, 80.35);
+    let img = render_with(200, 160, 4.0, |u, v| {
+        let t = (u - q.0) * -12f64.to_radians().sin() + (v - q.1) * 12f64.to_radians().cos();
+        if t.abs() <= 0.75 {
+            PAINT
+        } else if t > 0.75 {
+            BG + 120.0
+        } else {
+            BG
+        }
+    });
+    let s = snap::snap_line(&img, (q.0 + 3.0, q.1 - 1.5), None, false).unwrap();
+    assert!(line_dist((s.u, s.v), q, 12.0) < 0.1, "{}", s.detail);
+}
+
+/// A curved marking: the local fit is a quadratic, so a circle's stripe
+/// is snapped to its centre line within the pixel-phase bound where a
+/// straight fit would be refused; a trace around it is checked by
+/// following; and a curved snap on a straight stripe places and refuses
+/// as the straight one does.
+#[test]
+fn snap_line_follows_a_curved_marking() {
+    // Circles whose top is at (200, 150.4) in a 400 x 560 image (the
+    // smaller two whole, the largest only its top).
+    for (rad, width, second_deg) in [(60.0, 3.0, 50.0), (120.0, 2.0, 50.0), (400.0, 4.0, 70.0)] {
+        let ctr = (200.0, 150.4 + rad);
+        let img = render(400, 560, 4.0, |u, v| {
+            ((u - ctr.0).hypot(v - ctr.1) - rad).abs() <= width / 2.0
+        });
+        let on = |deg: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            (ctr.0 + rad * c, ctr.1 - rad * s)
+        };
+        // The top of the circle and a point some way round it.
+        let q = on(90.0);
+        let s = snap::snap_line(&img, (q.0 + 1.5, q.1 + 1.0), None, true)
+            .unwrap_or_else(|e| panic!("radius {rad}: {e}"));
+        let err = ((s.u - ctr.0).hypot(s.v - ctr.1) - rad).abs();
+        assert!(
+            err < LINE_TOL_PX,
+            "radius {rad}: {err} px off ({})",
+            s.detail
+        );
+        assert!(s.detail.contains("curvature radius"), "{}", s.detail);
+        // A second sample along the circle, hinted by the first: followed.
+        let e = on(second_deg);
+        let hint = snap::LineHint {
+            a: (s.u, s.v),
+            b: (s.u, s.v),
+        };
+        let s2 = snap::snap_line(&img, (e.0 - 1.0, e.1 + 1.2), Some(hint), true)
+            .unwrap_or_else(|e| panic!("radius {rad}, second sample: {e}"));
+        let err = ((s2.u - ctr.0).hypot(s2.v - ctr.1) - rad).abs();
+        assert!(
+            err < LINE_TOL_PX,
+            "radius {rad}: {err} px off ({})",
+            s2.detail
+        );
+        // An earlier sample 0.8 px off the circle is refused (both ways).
+        let off = snap::LineHint {
+            a: (q.0, q.1 - 0.8),
+            b: (q.0, q.1 - 0.8),
+        };
+        let e = snap::snap_line(&img, (e.0 - 1.0, e.1 + 1.2), Some(off), true).unwrap_err();
+        assert!(e.contains("off"), "{e}");
+        // Samples 120 degrees apart round the smaller circles (as three
+        // samples spread round a ring are), hinted by the first and then
+        // by the first and the second together.
+        if rad <= 120.0 {
+            let far = on(90.0 - 120.0);
+            let s3 = snap::snap_line(&img, (far.0 + 0.8, far.1 - 1.1), Some(hint), true)
+                .unwrap_or_else(|e| panic!("radius {rad}, sample 120 deg round: {e}"));
+            let err = ((s3.u - ctr.0).hypot(s3.v - ctr.1) - rad).abs();
+            assert!(
+                err < LINE_TOL_PX,
+                "radius {rad}: {err} px off ({})",
+                s3.detail
+            );
+            let both = snap::LineHint {
+                a: (s.u, s.v),
+                b: (s3.u, s3.v),
+            };
+            let back = on(90.0 + 120.0);
+            let s4 = snap::snap_line(&img, (back.0 - 0.9, back.1 - 0.7), Some(both), true)
+                .unwrap_or_else(|e| panic!("radius {rad}, sample 240 deg round: {e}"));
+            let err = ((s4.u - ctr.0).hypot(s4.v - ctr.1) - rad).abs();
+            assert!(
+                err < LINE_TOL_PX,
+                "radius {rad}: {err} px off ({})",
+                s4.detail
+            );
+        }
+    }
+    // The 60 px circle's stripe is refused by the straight fit (it is not
+    // straight over the window), so the curved fit is what makes it
+    // annotatable; it does not loosen the straight checks: on a straight
+    // stripe the curved snap places within the bound, and a click
+    // between near-parallel stripes is still refused.
+    let ctr = (200.0, 210.4);
+    let img = render(400, 300, 4.0, |u, v| {
+        ((u - ctr.0).hypot(v - ctr.1) - 60.0).abs() <= 1.5
+    });
+    assert!(snap::snap_line(&img, (ctr.0 + 1.5, ctr.1 - 59.0), None, false).is_err());
+    let p = (100.3, 80.6);
+    let img = render(200, 160, 4.0, |u, v| line_dist((u, v), p, 20.0) <= 1.5);
+    let s = snap::snap_line(&img, (p.0 + 2.0, p.1 + 1.0), None, true).unwrap();
+    assert!(line_dist((s.u, s.v), p, 20.0) < LINE_TOL_PX, "{}", s.detail);
+    let q = (p.0, p.1 + 0.7 + 3.0 + 1.7);
+    let img = render(200, 160, 4.0, |u, v| {
+        line_dist((u, v), p, 0.0) <= 0.7 || line_dist((u, v), q, 0.0) <= 1.7
+    });
+    let e = snap::snap_line(&img, (p.0, p.1 + 2.8), None, true).unwrap_err();
+    assert!(e.contains("beside"), "{e}");
+}
+
+/// D6 evidence: the centroid of a short arc is not its mid-sweep point.
+/// A 30 degree arc of radius 150 px, 4 px wide: the centroid lies
+/// `r (1 - sin(a) / a)` inside the chord, 1.7 px for this arc, so the
+/// centre snap cannot place a curved mark within the limit and arc short
+/// marks are not offered as centre features.
+#[test]
+fn a_short_arc_centroid_is_not_its_mid_sweep_point() {
+    let ctr = (150.0, 200.0);
+    let rad = 150.0;
+    let half = 15f64.to_radians();
+    let img = render(300, 120, 4.0, |u, v| {
+        let (x, y) = (u - ctr.0, ctr.1 - v);
+        let r = x.hypot(y);
+        let t = y.atan2(x);
+        (r - rad).abs() <= 2.0 && (t - FRAC_PI_2).abs() <= half
+    });
+    let mid = (ctr.0, ctr.1 - rad);
+    let expected_bias = rad * (1.0 - half.sin() / half);
+    match snap::snap_centre(&img, (mid.0 + 0.5, mid.1 + 0.5)) {
+        Ok(s) => {
+            let off = (s.u - mid.0).hypot(s.v - mid.1);
+            println!(
+                "short arc centroid {off:.3} px from the mid-sweep point (expected {expected_bias:.3})"
+            );
+            assert!(off > TRUTH_LIMIT_PX, "{off} ({})", s.detail);
+            assert!(
+                (off - expected_bias).abs() < 0.2,
+                "{off} vs {expected_bias}"
+            );
+        }
+        Err(e) => println!("short arc centre refused: {e}"),
+    }
+}
+
+/// Card M2-13a P1: two rendered bb-ncaa court frames, one with light
+/// boundary lines and one with dark ones (the paint colours are drawn
+/// from the seed; the test checks which it got), annotated by simulated
+/// clicks 5 px off through the snap and the file format; every position
+/// is measured against the true camera, and stripe crossings, arc
+/// crossings and arc samples are each placed at least once.
+#[test]
+fn court_frame_annotation_reproduces_ground_truth() {
+    let (sport, idx) = bb("bb-ncaa");
+    let mut all = Vec::new();
+    let mut bad = Vec::new();
+    let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
+    // Seeds 2 and 7 (static, no occluders): seed 2 draws light boundary
+    // lines and light arcs, seed 7 dark boundary lines (0.08 R'G'B' on
+    // hardwood) and light arcs; seed 2 with no gloss, seed 7 with the
+    // court's default gloss.
+    for (seed, gloss, want_dark) in [(2u64, Some(0.0), false), (7, None, true)] {
+        let opts = Options {
+            motion: Motion::Static,
+            occluders: 0,
+            surface: SurfaceChoice::Flat,
+            floor: FloorKind::Hardwood,
+            gloss,
+            ..Options::default()
+        };
+        let (t, c, luma, spec) = rendered_frame(&sport, "bb-ncaa", seed, &opts);
+        let paint = &spec.court.as_ref().expect("a court").paint;
+        let dark = paint.boundary_rgb.iter().all(|&x| x < 0.2);
+        assert_eq!(
+            dark, want_dark,
+            "seed {seed}: boundary {:?}",
+            paint.boundary_rgb
+        );
+        let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+        let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 5.0, seed);
+        let refused = counts.snap_failures.len();
+        println!(
+            "seed {seed} (boundary {:?}, arcs {:?}): {} features, {refused} refused",
+            paint.boundary_rgb, paint.arc_rgb, counts.features
+        );
+        for f in &counts.snap_failures {
+            println!("  refused: {f}");
+        }
+        assert!(
+            counts.features - refused >= 10,
+            "seed {seed}: only {} placed",
+            counts.features - refused
+        );
+        assert!(validate(&a, &idx).is_empty(), "{:?}", validate(&a, &idx));
+        let back = format::from_text(&format::to_text(&a)).unwrap();
+        assert_eq!(back, a);
+        let (misses, errors) = t.compare(&back, &idx);
+        assert!(errors.is_empty(), "{errors:?}");
+        for m in &misses {
+            *by_kind.entry(m.kind).or_default() += 1;
+            if m.error_px > 0.3 {
+                println!(
+                    "seed {seed}: {} ({}) is {:.3} px off",
+                    m.what, m.kind, m.error_px
+                );
+            }
+            if m.error_px > TRUTH_LIMIT_PX {
+                bad.push(format!(
+                    "seed {seed}: {} is {:.3} px off",
+                    m.what, m.error_px
+                ));
+            }
+        }
+        all.extend(misses.iter().map(|m| m.error_px));
+    }
+    let s = stats(&all);
+    println!(
+        "court ground truth: {} positions, max {:.3} px, rms {:.3} px, p95 {:.3} px; by kind {by_kind:?}",
+        s.count, s.max, s.rms, s.p95
+    );
+    assert!(
+        bad.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        bad.join("\n")
+    );
+    for kind in ["crossing", "arc crossing", "arc sample"] {
+        assert!(
+            by_kind.get(kind).copied().unwrap_or(0) >= 1,
+            "no {kind} placed: {by_kind:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D-043 (card M2-13a, audit A10): the file is bound to what it annotates
+// ---------------------------------------------------------------------------
+
+fn court_clip_source(dir: &std::path::Path, sha: &str) -> ClipSource {
+    ClipSource {
+        video: dir.join("clip.mov"),
+        synth_dir: None,
+        root: dir.to_path_buf(),
+        rel: "clip.mov".into(),
+        width: 1920,
+        height: 1080,
+        frames: 100,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: sha.to_owned(),
+        notes: Vec::new(),
+    }
+}
+
+fn one_spot(a: &mut Annotations) {
+    a.frames.insert(
+        3,
+        FrameAnn {
+            spots: vec![Spot {
+                feature: Feature::Crossing {
+                    a: "sideline#0".into(),
+                    b: "division_line".into(),
+                    which: None,
+                },
+                at: Placed::at(400.0, 500.0),
+            }],
+            ..FrameAnn::default()
+        },
+    );
+}
+
+/// A saved file is continued only for the same clip bytes, preset,
+/// parameters and field geometry; each mismatch is refused with its
+/// name. (On main, `start_from` compared `sport.id` only, and every court
+/// preset is `basketball`.)
+#[test]
+fn reopening_refuses_another_preset_clip_params_or_geometry() {
+    let (sport, idx) = bb("bb-ncaa");
+    let dir = temp_dir("identity");
+    let sha = "1".repeat(64);
+    let c = court_clip_source(&dir, &sha);
+    let mut saved = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    one_spot(&mut saved);
+    let out = dir.join("ann/clip.json");
+    format::write(&out, &saved).unwrap();
+    // The same identity continues.
+    let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    assert_eq!(
+        super::start_from(&out, base.clone(), &idx, None).unwrap(),
+        saved
+    );
+    // Another preset of the same sport file: refused by preset and
+    // geometry.
+    let (nba, nba_idx) = bb("bb-nba");
+    let base_nba = empty_annotations(&c, sport_ref(&nba, "bb-nba", &[]).unwrap(), None);
+    let e = super::start_from(&out, base_nba, &nba_idx, None).unwrap_err();
+    assert!(
+        e.contains("preset `bb-ncaa` vs `bb-nba`") && e.contains("field geometry digest"),
+        "{e}"
+    );
+    // Different bytes at the same path.
+    let c2 = court_clip_source(&dir, &"2".repeat(64));
+    let base2 = empty_annotations(&c2, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    let e = super::start_from(&out, base2, &idx, None).unwrap_err();
+    assert!(
+        e.contains("clip digest") && e.contains("different bytes"),
+        "{e}"
+    );
+    // A parameter override: refused by the parameters and the geometry.
+    let params = vec![("court_length".to_owned(), "90 ft".to_owned())];
+    let (short, _) = super::load_sport_with("bb-ncaa", &params).unwrap();
+    let sref = sport_ref(&short, "bb-ncaa", &params).unwrap();
+    assert!(
+        (sref.params["court_length"] - 90.0 * 0.3048).abs() < 1e-9,
+        "{:?}",
+        sref.params
+    );
+    let base3 = empty_annotations(&c, sref, None);
+    let e = super::start_from(&out, base3, &idx, None).unwrap_err();
+    assert!(
+        e.contains("parameters")
+            && e.contains("court_length")
+            && e.contains("field geometry digest"),
+        "{e}"
+    );
+    // The geometry alone (the same names, another digest).
+    let mut base4 = base.clone();
+    base4.sport.field_digest = "4".repeat(64);
+    let e = super::start_from(&out, base4, &idx, None).unwrap_err();
+    assert!(
+        e.contains("field geometry digest") && !e.contains("preset"),
+        "{e}"
+    );
+    // The field digest is stable and geometry-only: the same preset
+    // loaded twice, and the field text names every marking.
+    let again = sport_ref(&sport, "bb-ncaa", &[]).unwrap();
+    assert_eq!(again.field_digest, base.sport.field_digest);
+    let text = super::check::field_text(&sport.field_model(SurfaceModel::Flat, 0));
+    assert!(text.starts_with("sport basketball\nextent "));
+    assert!(text.contains("marking centre_circle line centre_circle - arc "));
+    assert_ne!(
+        again.field_digest,
+        sport_ref(&nba, "bb-nba", &[]).unwrap().field_digest
+    );
+    // An enumeration cannot be recorded as a number.
+    let p = vec![("restricted_area".to_owned(), "false".to_owned())];
+    let (s2, _) = super::load_sport_with("bb-ncaa", &p).unwrap();
+    let r = sport_ref(&s2, "bb-ncaa", &p);
+    assert!(r.is_ok() || r.unwrap_err().contains("enumeration"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A schema_version 1 file is read and checked, but not continued: it
+/// has no identity. (On main every file was version 1 and continued.)
+#[test]
+fn a_version_one_file_is_checked_but_not_continued() {
+    let (sport, idx) = bb("bb-ncaa");
+    let dir = temp_dir("v1");
+    let c = court_clip_source(&dir, &"1".repeat(64));
+    let mut a = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    one_spot(&mut a);
+    // What M2-02 wrote: no digests, parameters, split, reflections or shot.
+    let mut v = format::to_json(&a);
+    v["schema_version"] = serde_json::json!(1);
+    v["clip"].as_object_mut().unwrap().remove("sha256");
+    v["sport"].as_object_mut().unwrap().remove("params");
+    v["sport"].as_object_mut().unwrap().remove("field_digest");
+    for f in v["frames"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("reflections");
+        f.as_object_mut().unwrap().remove("shot");
+    }
+    let v1 = serde_json::to_string_pretty(&v).unwrap();
+    let old = format::from_text(&v1).unwrap();
+    assert_eq!(old.schema_version, 1);
+    assert!(old.clip.sha256.is_empty() && old.sport.field_digest.is_empty());
+    assert_eq!(old.frames, a.frames);
+    assert!(validate(&old, &idx).is_empty());
+    let out = dir.join("ann/clip.json");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(&out, &v1).unwrap();
+    let e = super::start_from(&out, a.clone(), &idx, None).unwrap_err();
+    assert!(e.contains(super::NO_IDENTITY), "{e}");
+    // `annotate check` still reads it (and says it has no digests).
+    let ok = super::main(&["check".into(), out.display().to_string()]).unwrap();
+    assert!(ok);
+    // Written again it becomes version 2 with the identity it was given.
+    assert!(format::to_text(&old).contains("\"schema_version\": 2"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The split is fixed once saved; `--require-split` fails a file without
+/// one. Reflections and the shot round-trip with the frame.
+#[test]
+fn split_is_fixed_and_required_on_demand() {
+    let (sport, idx) = bb("bb-ncaa");
+    let dir = temp_dir("split");
+    let c = court_clip_source(&dir, &"1".repeat(64));
+    let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    let out = dir.join("ann/clip.json");
+    let mut a = base.clone();
+    one_spot(&mut a);
+    a.frames
+        .get_mut(&3)
+        .unwrap()
+        .reflections
+        .push(OccluderMask {
+            label: "light".into(),
+            vertices: vec![(10.0, 10.0), (20.0, 10.0), (15.0, 30.0)],
+        });
+    a.frames.get_mut(&3).unwrap().shot = Some(format::Shot::Moving);
+    format::write(&out, &a).unwrap();
+    // No split saved: --require-split fails, plain check passes, and
+    // --split sets it on reopen.
+    let path = out.display().to_string();
+    assert!(super::main(&["check".into(), path.clone()]).unwrap());
+    assert!(!super::main(&["check".into(), path.clone(), "--require-split".into()]).unwrap());
+    let got = super::start_from(&out, base.clone(), &idx, Some(format::Split::Tuning)).unwrap();
+    assert_eq!(got.split, Some(format::Split::Tuning));
+    assert_eq!(got.frames[&3].reflections.len(), 1);
+    assert_eq!(got.frames[&3].shot, Some(format::Shot::Moving));
+    format::write(&out, &got).unwrap();
+    assert!(super::main(&["check".into(), path.clone(), "--require-split".into()]).unwrap());
+    // Saved as tuning: held-out is refused, none keeps tuning.
+    let e = super::start_from(&out, base.clone(), &idx, Some(format::Split::HeldOut)).unwrap_err();
+    assert!(
+        e.contains("tuning set, which is fixed") && e.contains("held-out is refused"),
+        "{e}"
+    );
+    let kept = super::start_from(&out, base.clone(), &idx, None).unwrap();
+    assert_eq!(kept.split, Some(format::Split::Tuning));
+    // A reflection with two vertices is a located problem, like an
+    // occluder's.
+    let mut bad = got.clone();
+    bad.frames.get_mut(&3).unwrap().reflections[0]
+        .vertices
+        .pop();
+    let p = validate(&bad, &idx).join("\n");
+    assert!(
+        p.contains("frame 3 reflection 0: a polygon needs at least 3 vertices"),
+        "{p}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `annotate check --clip` refuses a file whose digests are not the synth
+/// clip's: a tiny clip is generated in-process, annotated with the right
+/// identity (accepted) and with the wrong clip digest, preset and
+/// parameters (refused, each named). Needs ffprobe (the clip is opened as
+/// a user would); without it the test says so and stops.
+#[test]
+fn check_against_a_clip_refuses_another_identity() {
+    if std::process::Command::new("ffprobe")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_err()
+    {
+        println!("ffprobe not found: the clip part of this test did not run");
+        return;
+    }
+    let dir = temp_dir("checkclip");
+    let clip_dir = dir.join("court");
+    let (sport, _) = bb("bb-ncaa");
+    let args = crate::synth::Args {
+        out: clip_dir.clone(),
+        preset: "bb-ncaa".into(),
+        params: Vec::new(),
+        seed: 3,
+        frames: 2,
+        options: Options {
+            motion: Motion::Static,
+            occluders: 0,
+            surface: SurfaceChoice::Flat,
+            floor: FloorKind::Hardwood,
+            gloss: Some(0.0),
+            blur: false,
+            ..Options::default()
+        },
+        threads: 0,
+        contact_sheet: None,
+    };
+    let (spec, field) = prepare(&sport, args.seed, args.frames, &args.options);
+    let mut log = Vec::new();
+    crate::synth::run_spec(&args, "bb-ncaa", &sport, &spec, &field, false, &mut log).unwrap();
+    let c = clip::open(&clip_dir).unwrap();
+    assert_eq!(c.sha256.len(), 64);
+    let sref = sport_ref(&sport, "bb-ncaa", &[]).unwrap();
+    let mut good = empty_annotations(&c, sref.clone(), None);
+    // One crossing placed by hand exactly where the truth projects it on
+    // frame 1 (so the ground-truth comparison has something to pass).
+    let truth = SynthTruth::open(&clip_dir).unwrap().unwrap();
+    let idx = field_index(&sport);
+    let mut placed = None;
+    'outer: for a in &idx.markings {
+        for b in &idx.markings {
+            let f = Feature::Crossing {
+                a: a.id.clone(),
+                b: b.id.clone(),
+                which: None,
+            };
+            if let Ok(xy) = idx.feature_xy(&f)
+                && let Some(p) = truth.project_xy(1, xy)
+                && super::check::inside(p, 1920.0, 1080.0, 10.0)
+            {
+                placed = Some((f, p));
+                break 'outer;
+            }
+        }
+    }
+    let (f, p) = placed.expect("a crossing in view on frame 1");
+    good.frames.insert(
+        1,
+        FrameAnn {
+            spots: vec![Spot {
+                feature: f,
+                at: Placed::at(p.u, p.v),
+            }],
+            ..FrameAnn::default()
+        },
+    );
+    let out = dir.join("good.json");
+    format::write(&out, &good).unwrap();
+    let check = |p: &std::path::Path| {
+        super::main(&[
+            "check".into(),
+            p.display().to_string(),
+            "--clip".into(),
+            clip_dir.display().to_string(),
+        ])
+        .unwrap()
+    };
+    // The right identity passes (nothing to measure is fine for check).
+    assert!(check(&out), "the matching file failed");
+    // Another clip's bytes, another preset, other parameters: refused.
+    let mut wrong = good.clone();
+    wrong.clip.sha256 = "9".repeat(64);
+    let w = dir.join("wrong-clip.json");
+    format::write(&w, &wrong).unwrap();
+    assert!(!check(&w));
+    let (nba, _) = bb("bb-nba");
+    let mut wrong = good.clone();
+    wrong.sport = sport_ref(&nba, "bb-nba", &[]).unwrap();
+    let w = dir.join("wrong-preset.json");
+    format::write(&w, &wrong).unwrap();
+    assert!(!check(&w));
+    let params = vec![("court_length".to_owned(), "90 ft".to_owned())];
+    let (short, _) = super::load_sport_with("bb-ncaa", &params).unwrap();
+    let mut wrong = good.clone();
+    wrong.sport = sport_ref(&short, "bb-ncaa", &params).unwrap();
+    let w = dir.join("wrong-params.json");
+    format::write(&w, &wrong).unwrap();
+    assert!(!check(&w));
+    // `--sport` on the command line must agree with the file.
+    assert!(
+        !super::main(&[
+            "check".into(),
+            out.display().to_string(),
+            "--sport".into(),
+            "bb-nba".into(),
+        ])
+        .unwrap()
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Audit A2 (card M2-13a round 1): on main, `annotate simulate` on the
+/// bb-ncaa clip of seed 1 (120 frames, mixed motion, 6 occluders, gloss
+/// 0.3, frames 0, 30, 60, 90 and 119 at the default 3 px click error)
+/// placed sample 0 of `restricted_area_straight#0.1` on frame 90 0.721 px
+/// off. The sample was planned 1.3 px from the straight's tangent junction
+/// with the restricted-area arc; the click error carried the click 0.65 px
+/// past the straight's end onto the arc, whose paint continues the
+/// straight to within 0.1 px, and the snap placed it on that paint 0.11 px
+/// from the true line but 0.72 px beyond the marking's painted extent. The
+/// same five frames are rendered here (with their mattes, as the file
+/// path has them) and annotated by the same simulated clicks: nothing may
+/// be placed over the limit.
+#[test]
+fn a2_a_sample_at_a_tangent_junction_is_not_misplaced() {
+    let (sport, idx) = bb("bb-ncaa");
+    let opts = Options {
+        motion: Motion::Mixed,
+        occluders: 6,
+        surface: SurfaceChoice::Flat,
+        floor: FloorKind::Hardwood,
+        gloss: Some(0.3),
+        ..Options::default()
+    };
+    let frames = [0u32, 30, 60, 90, 119];
+    let (spec, field) = prepare(&sport, 1, 120, &opts);
+    let scene = Scene::new(&spec, &field);
+    let window = Window::full(spec.raster);
+    let dir = temp_dir("a2");
+    std::fs::create_dir_all(dir.join("matte")).unwrap();
+    let mut cams = vec![None; 120];
+    let mut vis = vec![BTreeMap::new(); 120];
+    let mut lumas = Vec::new();
+    for &n in &frames {
+        let full = render_frame(&scene, n, Shading::Full, window, 0).unwrap();
+        let clean = render_frame(&scene, n, Shading::Clean, window, 0).unwrap();
+        let planar = colour::to_planar(
+            &full.rgb,
+            spec.raster.width,
+            spec.raster.height,
+            Some((spec.seed, n, &spec.noise)),
+        );
+        crate::synth::write_matte_pgm(
+            &dir.join(format!("matte/{n:06}.pgm")),
+            &full.matte,
+            spec.raster.width,
+            spec.raster.height,
+        )
+        .unwrap();
+        vis[n as usize] = truth::visibility(&scene, &clean, &full.matte)
+            .into_iter()
+            .map(|v| {
+                (
+                    v.id,
+                    if v.coverage_px > 0.0 {
+                        v.visible_px / v.coverage_px
+                    } else {
+                        0.0
+                    },
+                )
+            })
+            .collect();
+        cams[n as usize] = spec.camera_at(frame_time_s(n));
+        lumas.push(clip::luma_of(&planar));
+    }
+    let t = SynthTruth::from_parts("bb-ncaa", spec.surface.clone(), cams, vis);
+    let c = ClipSource {
+        video: dir.join("clip.mov"),
+        synth_dir: Some(dir.clone()),
+        root: dir.clone(),
+        rel: "audit-s1".into(),
+        width: spec.raster.width,
+        height: spec.raster.height,
+        frames: 120,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: "0".repeat(64),
+        notes: Vec::new(),
+    };
+    let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
+    let (a, counts) = simulate::simulate(&c, &t, &idx, base, &frames, &lumas, 3.0, 1);
+    println!(
+        "{} features, {} refused, {} frames annotated",
+        counts.features,
+        counts.snap_failures.len(),
+        a.frames.len()
+    );
+    assert!(counts.features - counts.snap_failures.len() >= 10);
+    let (misses, errors) = t.compare(&a, &idx);
+    assert!(errors.is_empty(), "{errors:?}");
+    let s = stats(&misses.iter().map(|m| m.error_px).collect::<Vec<_>>());
+    println!(
+        "{} positions, max {:.3} px, rms {:.3} px, p95 {:.3} px",
+        s.count, s.max, s.rms, s.p95
+    );
+    let over: Vec<String> = misses
+        .iter()
+        .filter(|m| m.error_px > TRUTH_LIMIT_PX)
+        .map(|m| format!("frame {} {}: {:.3} px", m.frame, m.what, m.error_px))
+        .collect();
+    assert!(
+        over.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        over.join("\n")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Card M2-13a round 1: a crossing under 45 degrees is refused when the
+/// ground steps strongly across one of its stripes, or the stripes are of
+/// opposite polarity; the same stripes nearer a right angle are placed.
+#[test]
+fn snap_crossing_refuses_shallow_stepped_or_mixed_crossings() {
+    let x = (100.4, 80.6);
+    for (deg, ok) in [(40.0f64, false), (75.0, true)] {
+        // A lane corner: a light line along the pixel row crossed by a
+        // light line at `deg`, with a dark fill in the quadrant between
+        // them (the ground steps by far more than the line's contrast over
+        // the lighter side, along one side of each line).
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let img = render_with(200, 160, 4.0, |u, v| {
+            if line_dist((u, v), x, 0.0) <= 2.0 || line_dist((u, v), x, deg) <= 2.0 {
+                700.0
+            } else if v > x.1 && (u - x.0) * sn - (v - x.1) * cs < 0.0 {
+                150.0
+            } else {
+                500.0
+            }
+        });
+        let r = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0), false);
+        println!("{deg} deg stepped: {r:?}");
+        match (r, ok) {
+            (Err(e), false) => assert!(e.contains("ground steps strongly"), "{e}"),
+            (Ok(s), true) => {
+                let e = (s.u - x.0).hypot(s.v - x.1);
+                assert!(e < 0.3, "{deg} deg: {e} px off ({})", s.detail);
+            }
+            (r, _) => panic!("{deg} deg: {r:?}"),
+        }
+        // A dark line crossed by a light one.
+        let mid = 0.5 * (BG + PAINT);
+        let img = render_with(200, 160, 4.0, |u, v| {
+            if line_dist((u, v), x, 0.0) <= 2.0 {
+                BG
+            } else if line_dist((u, v), x, deg) <= 2.0 {
+                PAINT
+            } else {
+                mid
+            }
+        });
+        let r = snap::snap_crossing(&img, (x.0 + 2.5, x.1 - 2.0), false);
+        println!("{deg} deg mixed: {r:?}");
+        match (r, ok) {
+            (Err(e), false) => assert!(e.contains("opposite polarity"), "{e}"),
+            (Ok(s), true) => {
+                let e = (s.u - x.0).hypot(s.v - x.1);
+                assert!(
+                    e < crossing_tol_px(0.0, deg),
+                    "{deg} deg: {e} px off ({})",
+                    s.detail
+                );
+            }
+            (r, _) => panic!("{deg} deg mixed: {r:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audit A8 (annotation side, card M2-13a round 2): a video file is judged
+// by the camera-file classifier before it opens
+// ---------------------------------------------------------------------------
+
+/// A few frames of `testsrc2` at 1920x1080 encoded with `codec_args` (as
+/// the ingest tests build their fixtures).
+fn a8_lavfi(out: &std::path::Path, size_rate: &str, codec_args: &[&str]) {
+    let st = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2={size_rate}"))
+        .args(["-frames:v", "4"])
+        .args(codec_args)
+        .arg(out)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "ffmpeg could not write {}", out.display());
+}
+
+const A8_HD5994: &str = "size=1920x1080:rate=60000/1001";
+const A8_BT709: [&str; 8] = [
+    "-color_range",
+    "tv",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-colorspace",
+    "bt709",
+];
+
+/// NOT RUN without the FFmpeg tools, unless CI requires them.
+fn a8_tools_or_not_run() -> bool {
+    if crate::synth::fileio::tools_present() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("NOTELE_REQUIRE_FFMPEG").is_none(),
+        "{}",
+        crate::synth::fileio::NOT_RUN_REASON
+    );
+    println!("NOT RUN: {}", crate::synth::fileio::NOT_RUN_REASON);
+    false
+}
+
+/// Fixtures built with ffmpeg (judged by what ffprobe reports of them, as
+/// the audit did): interlaced, 29.97 progressive, full-range v210,
+/// PQ-tagged v210 and high-bitrate H.264 are refused by `clip::open`;
+/// tagged ProRes 422 HQ and untagged v210 open, the untagged one with the
+/// classifier's assumption note. On main every one of them opened a
+/// session.
+#[test]
+fn a8_a_video_file_is_judged_before_it_opens() {
+    if !a8_tools_or_not_run() {
+        return;
+    }
+    let d = temp_dir("a8");
+    fn prores(extra: &[&'static str]) -> Vec<&'static str> {
+        let mut v = vec![
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "3",
+        ];
+        v.extend_from_slice(&A8_BT709);
+        v.extend_from_slice(extra);
+        v
+    }
+    // Opens: ProRes 422 HQ tagged BT.709 limited.
+    let good = d.join("prores-hq.mov");
+    a8_lavfi(&good, A8_HD5994, &prores(&[]));
+    let c = clip::open(&good).unwrap_or_else(|e| panic!("ProRes HQ refused: {e}"));
+    assert_eq!((c.width, c.height, c.frames), (1920, 1080, 4));
+    // ProRes keeps only the tags its encoder writes: the note is there
+    // exactly when ffprobe reports something untagged.
+    let pv = crate::ingest::probe::probe(&good).unwrap().video.unwrap();
+    let tagged = !pv.color_range.is_empty()
+        && !pv.color_primaries.is_empty()
+        && !pv.color_transfer.is_empty()
+        && !pv.color_space.is_empty();
+    let noted = c
+        .notes
+        .iter()
+        .any(|n| n.starts_with(crate::ingest::classify::UNTAGGED_NOTE));
+    assert_eq!(noted, !tagged, "tags {pv:?}, notes {:?}", c.notes);
+    println!(
+        "ProRes HQ opened; ffprobe tags complete: {tagged}; notes {:?}",
+        c.notes
+    );
+    // Opens with the assumption note: v210 with no colour tags (judged by
+    // what ffprobe reports: this ffmpeg may tag it anyway).
+    let untagged = d.join("untagged-v210.mov");
+    a8_lavfi(
+        &untagged,
+        A8_HD5994,
+        &["-pix_fmt", "yuv422p10le", "-c:v", "v210"],
+    );
+    let p = crate::ingest::probe::probe(&untagged).unwrap();
+    let v = p.video.clone().unwrap();
+    let c = clip::open(&untagged).unwrap_or_else(|e| panic!("untagged v210 refused: {e}"));
+    if v.color_range.is_empty() || v.color_primaries.is_empty() {
+        assert!(
+            c.notes
+                .iter()
+                .any(|n| n.starts_with(crate::ingest::classify::UNTAGGED_NOTE)),
+            "{:?}",
+            c.notes
+        );
+        println!("untagged v210 opened with: {:?}", c.notes);
+    } else {
+        println!(
+            "note: this ffmpeg tagged the v210 file ({}, {}); the assumption line was not exercised",
+            v.color_range, v.color_primaries
+        );
+    }
+    // Refused, with the classifier's reasons.
+    let refuse = |name: &str, args: &[&str], want: &str, judged: Option<(&str, &str)>| {
+        let f = d.join(name);
+        a8_lavfi(&f, A8_HD5994, args);
+        if let Some((field, value)) = judged {
+            let p = crate::ingest::probe::probe(&f).unwrap();
+            let v = p.video.clone().unwrap();
+            let got = match field {
+                "color_range" => v.color_range.clone(),
+                "color_transfer" => v.color_transfer.clone(),
+                "color_space" => v.color_space.clone(),
+                "field_order" => v.field_order.clone(),
+                _ => String::new(),
+            };
+            let ok = if field == "field_order" {
+                matches!(got.as_str(), "tt" | "bb" | "tb" | "bt")
+            } else {
+                got == value
+            };
+            if !ok {
+                println!(
+                    "note: ffprobe reports {field} {got:?} for {name}, not {value:?}: not exercised"
+                );
+                return;
+            }
+        }
+        match clip::open(&f) {
+            Err(e) => assert!(e.contains(want), "{name}: {e}"),
+            Ok(_) => panic!("{name} opened"),
+        }
+    };
+    refuse(
+        "interlaced.mov",
+        &prores(&[
+            "-vf",
+            "tinterlace=interleave_top,setfield=tff",
+            "-flags",
+            "+ildct+ilme",
+        ]),
+        "interlaced",
+        Some(("field_order", "tt")),
+    );
+    let mut p2997 = prores(&[]);
+    p2997.splice(0..0, ["-r", "30000/1001"]);
+    refuse("p2997.mov", &p2997, "set the camera to 59.94 fps", None);
+    // A camera format the ingest accepts: refused until ingested; and the
+    // full-range case (this FFmpeg writes no range tag for v210 or ProRes
+    // in QuickTime, so the file ffprobe reports as `pc` is an H.264 one;
+    // the classifier's range rule runs before the format rule).
+    let x264 = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(" libx264 "))
+        .unwrap_or(false);
+    if x264 {
+        refuse(
+            "camera.mp4",
+            &["-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "1"],
+            clip::INGEST_FIRST,
+            None,
+        );
+        refuse(
+            "fullrange.mp4",
+            &[
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-qp",
+                "1",
+                "-color_range",
+                "pc",
+            ],
+            "full range",
+            Some(("color_range", "pc")),
+        );
+    } else {
+        println!(
+            "note: ffmpeg has no libx264 encoder; the ingest-first and full-range cases were not exercised"
+        );
+    }
+    // HDR tags: ProRes keeps the matrix tag; the transfer tag given to
+    // ffmpeg does not survive encoding here, so the refusal is judged on
+    // what ffprobe reports (the BT.2020 matrix).
+    refuse(
+        "pq.mov",
+        &prores(&[
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+        ]),
+        "BT.2020",
+        Some(("color_space", "bt2020nc")),
+    );
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The footage-day check (RUNBOOK step 10): `annotate check --clip` takes a
+/// video file too, binds the annotation file to its bytes, length, raster
+/// and rate, and refuses another clip's file. Before this a video file was
+/// an error (`not a synth clip directory`), so a real clip's identity could
+/// not be checked from the command line.
+#[test]
+fn check_against_a_video_file_binds_its_identity() {
+    if !a8_tools_or_not_run() {
+        return;
+    }
+    let d = temp_dir("checkvideo");
+    let mut args = vec![
+        "-pix_fmt",
+        "yuv422p10le",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+    ];
+    args.extend_from_slice(&A8_BT709);
+    let mov = d.join("cam1-wide-001.mov");
+    a8_lavfi(&mov, A8_HD5994, &args);
+    let other = d.join("cam1-wide-002.mov");
+    let mut moved = args.clone();
+    moved.extend_from_slice(&["-vf", "hflip"]);
+    a8_lavfi(&other, A8_HD5994, &moved);
+    let c = clip::open(&mov).unwrap();
+    let (sport, _) = bb("bb-ncaa");
+    let sref = sport_ref(&sport, "bb-ncaa", &[]).unwrap();
+    let ann = empty_annotations(&c, sref, None);
+    let file = d.join("cam1-wide-001.json");
+    format::write(&file, &ann).unwrap();
+    let check = |clip: &std::path::Path| {
+        super::main(&[
+            "check".into(),
+            file.display().to_string(),
+            "--sport".into(),
+            "bb-ncaa".into(),
+            "--clip".into(),
+            clip.display().to_string(),
+        ])
+        .unwrap()
+    };
+    assert!(check(&mov), "the clip's own file failed");
+    assert!(!check(&other), "another clip's bytes passed");
+    let mut short = ann.clone();
+    short.clip.frames = 3;
+    format::write(&file, &short).unwrap();
+    assert!(!check(&mov), "a wrong clip length passed");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A video file needs `--sport`: no football default (audit A8). A synth
+/// clip still defaults to its own preset.
+#[test]
+fn a8_a_video_file_needs_a_sport() {
+    let e = super::sport_for(None, &[], None).unwrap_err();
+    assert!(
+        e.contains("choose the court preset") && e.contains("bb-ncaa"),
+        "{e}"
+    );
+    let (sport, r) = super::sport_for(Some("bb-nfhs"), &[], None).unwrap();
+    assert_eq!((sport.id(), r.preset.as_str()), ("basketball", "bb-nfhs"));
 }

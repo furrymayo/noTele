@@ -5,10 +5,11 @@
 //! a JSON content type (cross-site form posts). On a remote machine,
 //! forward the port over ssh.
 //!
-//! Routes: `GET /` (the page), `GET /api/session` (clip, frames, markings,
-//! current annotations), `GET /frame/<n>.bmp`, `POST /api/snap`,
-//! `POST /api/save` (validate, then write the file atomically),
-//! `POST /api/quit`.
+//! Routes: `GET /` (the page), `GET /api/session` (clip, frames, markings
+//! with their stripes and arcs, current annotations), `GET /frame/<n>.bmp`,
+//! `POST /api/snap` (`curved` for an arc marking), `POST /api/candidates`
+//! (where two markings cross, for `which`, card M2-13a), `POST /api/save`
+//! (validate, then write the file atomically), `POST /api/quit`.
 
 use super::check::{FieldIndex, class_name, validate};
 use super::clip::ClipSource;
@@ -140,6 +141,10 @@ impl Session {
                     "stripe": m.stripe.map(|s| json!({
                         "a": [s.a.0, s.a.1], "b": [s.b.0, s.b.1], "width_m": s.width_m,
                     })),
+                    "arc": m.arc.map(|a| json!({
+                        "centre": [a.centre.x, a.centre.y], "radius_m": a.radius_m,
+                        "start_rad": a.start_rad, "sweep_rad": a.sweep_rad, "width_m": a.width_m,
+                    })),
                     "outline": m.outline.iter().map(|p| json!([p.0, p.1])).collect::<Vec<_>>(),
                 })
             })
@@ -152,10 +157,12 @@ impl Session {
                 "frames": self.clip.frames,
                 "width": self.clip.width,
                 "height": self.clip.height,
+                "notes": self.clip.notes,
             },
             "out": self.out.display().to_string(),
             "frames": self.frames,
             "sport": { "id": self.ann.sport.id, "preset": self.ann.sport.preset },
+            "split": self.ann.split.map(|s| s.as_str()),
             "extent": [x0, x1, y0, y1],
             "markings": markings,
             "annotations": format::to_json(&self.ann),
@@ -179,14 +186,30 @@ impl Session {
             (Some(a), Some(b)) => Some(snap::LineHint { a, b }),
             _ => None,
         };
+        let curved = body["curved"].as_bool().unwrap_or(false);
         let r = match body["kind"].as_str() {
-            Some("line") => snap::snap_line(img, (u, v), hint),
-            Some("crossing") => snap::snap_crossing(img, (u, v)),
+            Some("line") => snap::snap_line(img, (u, v), hint, curved),
+            Some("crossing") => snap::snap_crossing(img, (u, v), curved),
             Some("centre") => snap::snap_centre(img, (u, v)),
             _ => Err("kind must be line, crossing or centre".into()),
         };
         match r {
             Ok(s) => json!({ "ok": true, "u": s.u, "v": s.v, "detail": s.detail }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+
+    /// Where markings `a` and `b` cross (`crossing_candidates`): the field
+    /// positions a `which` indexes, or why there is no crossing.
+    fn candidates(&self, body: &Value) -> Value {
+        let (Some(a), Some(b)) = (body["a"].as_str(), body["b"].as_str()) else {
+            return json!({ "ok": false, "error": "candidates needs a and b" });
+        };
+        match self.idx.crossing_candidates(a, b) {
+            Ok(c) => json!({
+                "ok": true,
+                "candidates": c.iter().map(|p| json!([p.0, p.1])).collect::<Vec<_>>(),
+            }),
             Err(e) => json!({ "ok": false, "error": e }),
         }
     }
@@ -201,20 +224,24 @@ impl Session {
             problems
                 .push("the clip or sport in the posted annotations is not this session's".into());
         }
+        if a.split != self.ann.split {
+            problems.push("the split is fixed on the command line (--split) and cannot be changed by the page".into());
+        }
         if !problems.is_empty() {
             return json!({ "ok": false, "problems": problems });
         }
         if let Err(e) = format::write(&self.out, &a) {
             return json!({ "ok": false, "problems": [e] });
         }
-        let (mut p, mut s, mut o) = (0, 0, 0);
+        let (mut p, mut s, mut o, mut r) = (0, 0, 0, 0);
         for f in a.frames.values() {
             p += f.spots.len();
             s += f.traces.iter().map(|t| t.samples.len()).sum::<usize>();
             o += f.occluders.len();
+            r += f.reflections.len();
         }
         println!(
-            "annotate: saved {p} points, {s} line samples, {o} occluders on {} frames -> {}",
+            "annotate: saved {p} points, {s} line samples, {o} occluders, {r} reflections on {} frames -> {}",
             a.frames.values().filter(|f| !f.is_empty()).count(),
             self.out.display()
         );
@@ -269,6 +296,10 @@ impl Session {
             }
             ("POST", "/api/snap") => {
                 let r = self.snap(&body());
+                respond_json(stream, &r);
+            }
+            ("POST", "/api/candidates") => {
+                let r = self.candidates(&body());
                 respond_json(stream, &r);
             }
             ("POST", "/api/save") => {

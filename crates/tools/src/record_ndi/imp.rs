@@ -1,6 +1,7 @@
 //! The `record-ndi` implementation (built with `--features ndi`).
 
 use crate::fileio::imp::{Case, Reference, check_written};
+use crate::fileio::{prores_profile, sha256};
 use crate::report::utc;
 use crate::synth::fileio as ff;
 use notele_core::video::PixelLayout;
@@ -11,7 +12,6 @@ use notele_io::ndi::{
 use notele_io::{FrameBuf, FrameBufMut, IoError, SignalStatus, VideoInput, VideoOutput};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -302,49 +302,6 @@ fn capture_loop(input: &mut NdiInput, out: &mut FileOutput, r: &Record) -> Outco
         }
     }
     o
-}
-
-/// `sha256sum`, else `shasum -a 256` (macOS); the hex digest.
-fn sha256(path: &Path) -> Result<String, String> {
-    let tries: [(&str, &[&str]); 2] = [("sha256sum", &[]), ("shasum", &["-a", "256"])];
-    for (tool, args) in tries {
-        let Ok(o) = Command::new(tool)
-            .args(args)
-            .arg(path)
-            .stdin(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if o.status.success()
-            && let Some(h) = String::from_utf8_lossy(&o.stdout).split_whitespace().next()
-            && h.len() == 64
-            && h.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Ok(h.to_ascii_lowercase());
-        }
-    }
-    Err("neither sha256sum nor shasum could hash the clip".into())
-}
-
-/// The ProRes profile ffprobe reads (`HQ` for 422 HQ).
-fn prores_profile(path: &Path) -> Result<String, String> {
-    let o = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=profile",
-            "-of",
-            "default=nw=1:nk=1",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("ffprobe: {e}"))?;
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
 }
 
 fn source_label(input: &NdiInput, first: Option<&SourceFrame>) -> String {

@@ -729,7 +729,7 @@ Caleb's decision (2026-11-30): basketball is the real-footage sport and the firs
 - docs/RESEARCH.md: new §7, the court research restated in our own words (dimensions per rule book, floor-logo rules, keying prior art and patents, datasets).
 - docs/RUNBOOK.md: "Shooting court footage".
 
-Moved by this re-plan: M2-04's pending real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off (above) now happen on court clips in M2-15. The M2-02 snap thresholds are retuned on real court paint in M2-13.
+Moved by this re-plan: M2-04's pending real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off (above) now happen on court clips in M2-15. The M2-02 snap thresholds are retuned on real court paint in M2-13b (D-042).
 
 Needs Caleb: Q13 (court limit, proposal 3 in), Q14 (first-use court, camera and NDI path), Q15 (the logo and his clearance to air it), Q16 (approve the re-plan and open M2-05 and M2-08), Q17 (counsel on US 11,979,620 before a logo airs outside a test).
 
@@ -743,7 +743,7 @@ For Caleb's session tonight (2026-12-01) and any later court session. How to sho
 | 2 | Empty court, locked medium (half court) and locked tight (one lane or the centre circle) | 30 s each | locked | as 1, per zoom position |
 | 3 | Zoom sweep wide to tight to wide, about 6 steps each way, 2 s hold per step, **without extender** | 2 x 30 s | locked head, zoom moves | lens profile across the zoom range (M2-03) |
 | 4 | Same sweep **with extender** | 2 x 30 s | locked head, zoom moves | lens profile with extender (M2-03) |
-| 5 | Locked wide, medium and tight with play or people walking across lines, the centre circle, the lanes and the logo regions (the NCAA commercial-logo boxes: about 8.5 ft from the division line and 4.5 ft from the sideline, one per half) | 2 to 5 min each | locked | matte on hardwood, occlusion over painted areas, reflections, jerseys against paint (M2-13, M2-15) |
+| 5 | Locked wide, medium and tight with play or people walking across lines, the centre circle, the lanes and the logo regions (the NCAA commercial-logo boxes: about 8.5 ft from the division line and 4.5 ft from the sideline, one per half) | 2 to 5 min each | locked | matte on hardwood, occlusion over painted areas, reflections, jerseys against paint (M2-13b, M2-15) |
 | 6 | Slow pans end to end at wide and medium | 2 x 60 s | moving | annotation variety, tracking later (M3) |
 | 7 | Whip pans away and back | 30 s | moving | gate-off and re-acquire (`REAL-GATEOFF-BB`, M3) |
 | 8 | Crowd and bench shots, and tight shots with no lines | 60 s | either | gate-off (`REAL-GATEOFF-BB`) |
@@ -1172,3 +1172,71 @@ Each guard fails when its fix is undone (mutation run; the probe, its configs an
 - The real NDI backend's RT paths keep the guard of D-039 g (`ndi_input_and_output_rt_threads_do_not_allocate`, test sources into `fakesink`s); a live sender and a real `ndisink` wait for Caleb's NDI runtime (M4-07 pending rows). NDI carries no ancillary data (D-039 c).
 - SDI (M4-09): real ancillary sources against the 64-packet bound, the capture backend's own RT paths.
 - Timing on the target Linux + NVIDIA machine; the encoder thread's effect on output lateness under a real 1080p59.94 ProRes or H.264 encode load.
+
+## Court intake and annotation tooling (card M2-13a; D-042, D-043, D-044, D-045)
+
+Footage-free half of M2-13 (D-042): everything Caleb's court clips need except the clips. Real-footage items stay required and pending (M2-13b). Developer evidence, Mac worker host (FFmpeg 9.0.2 as a child process, GStreamer 1.28.8), 2026-12-13; generated media under `$NOTELE_DATA/m2-13a/`, outside git.
+
+### Readiness-audit findings closed here (audit of `main` at aeaaa2b)
+
+| Finding | Commit | Test that fails on `main` |
+|---|---|---|
+| A2 court wrong point (bb-ncaa seed 1, frame 90, 0.721 px) | 201cf79, 93cdcaf, 85b145e | `annotate::tests::a2_a_sample_at_a_tangent_junction_is_not_misplaced`, `snap_crossing_refuses_shallow_stepped_or_mixed_crossings` |
+| A3 lighting `indoor` refused | 3ce0ed5 | `check-testdata.sh --self-test` case `indoor` |
+| A7 intake passes files FileInput refuses | 3ce0ed5, 9ec8983 | `ingest::tests::the_footage_directory_takes_only_the_internal_format`, `an_8_bit_420_source_stays_described_as_such_in_the_manifest_row`; self-test `probe-raw-camera` |
+| A8 annotation and intake open what the engine refuses | 9ec8983, 1645f1e | `ingest::tests::the_audit_matrix_on_canned_probes`, `patched_v210_fixtures_are_judged_as_the_audit_matrix_says`, `rotated_anamorphic_and_variable_rate_files_are_refused_end_to_end`; `annotate::tests::a8_a_video_file_is_judged_before_it_opens`, `a8_a_video_file_needs_a_sport` |
+| A9 empty manifest, ffprobe absence, subfolders, names | 9ec8983 | self-test `empty-req`, `subfolder`, `upper-ext`, `spaces`, `probe-tools-noffprobe`, `probe-tools-noclassifier` |
+| A10 annotation not bound to preset or content | e4c9dca; `check --clip` on a video file in this PR | `annotate::tests::reopening_refuses_another_preset_clip_params_or_geometry`, `a_version_one_file_is_checked_but_not_continued`, `split_is_fixed_and_required_on_demand`, `check_against_a_clip_refuses_another_identity`, `check_against_a_video_file_binds_its_identity` |
+| A14 timecode not carried | 9ec8983 | `ingest::tests::ingest_records_the_source_timecode_and_frame_maps_a_timecode_to_a_clip_frame`, `drop_frame_timecodes_agree_with_ffmpegs_over_a_drop_and_a_non_drop_minute` |
+
+### Court annotation sweep (D-044)
+
+Ten `synth --preset bb-ncaa|bb-nfhs` clips (60 frames, the audit clip 120; static, pan and mixed motion; 0 to 8 occluders; gloss 0 or 0.3; light and dark boundary and arc paint), `annotate simulate` on **every frame** through `clip.mov` and FFmpeg, seeds 1, 2, 3, click error 3 px and 5 px (60 runs, annotate code at 85b145e; the placement code is unchanged since).
+
+| Click error | Placed positions over 0.5 px | Stripe crossings (max px) | Arc crossings (max px) | Line samples (max px) | Arc samples (max px) |
+|---|---|---|---|---|---|
+| 3 px | **0** | 361 (0.327) | 1275 (0.394) | 20 163 (0.353) | 3340 (0.298) |
+| 5 px | **0** | 311 (0.342) | 1065 (0.378) | 17 866 (0.353) | 2919 (0.301) |
+
+- The audit clip (bb-ncaa seed 1, mixed motion, 6 occluders, gloss 0.3, all 120 frames): at 5 px, 1369 / 1395 / 1364 placed, max 0.253 / 0.260 / 0.238 px.
+- Refused 29 % to 79 % of clicks per clip (static light court lowest, dark-paint pans highest). `bb-nfhs-pan-dark-s12` (a tight pan on the centre circle, focal 4241 px) places nothing (100 % refused: no stripe found, smeared edges) and `simulate` reports FAIL for too few positions, as `SYN-MOTION/nfl-pan-flat-s205` does on SYN-P1: coverage, not accuracy.
+- SYN-P1 regression (20 clips, every frame, seeds 1 to 3, 3 px): max 0.472 px (the M2-02 figure), refused 43.0 %; counts and maxima identical to the M2-02 table for 19 of 20 clips (`ncaa-mount-shift-crown-s404` places 10 or 11 fewer: shallow stepped crossings now refused, maxima unchanged).
+- Debug keep-lone run (5 px, seed 1): ten lone first samples over the limit (0.63 to 0.80 px arc first samples, 5.7 to 6.0 px hintless first clicks), all dropped in normal operation by the two-samples rule and absent from the runs above.
+
+### Camera-file intake (D-045)
+
+Two synthetic court clips (bb-ncaa seeds 7 and 11, 120 frames, v210) encoded by FFmpeg into each camera format, then `ingest check` and `ingest` (release, `--features fileio`):
+
+| Camera format | Verdict | Ingest | Frames | vs original v210, max Y / mean Y (10-bit codes) |
+|---|---|---|---|---|
+| ProRes 422 HQ, tagged or untagged | ACCEPT (untagged: BT.709 assumption noted) | remux, decode bit-identical to the camera file | 120 = 120 | 55 / 1.38 (the camera encode's own loss) |
+| H.264 High 4:2:0 8-bit, 76 to 78 Mb/s | ACCEPT | transcode | 120 = 120 | 155 / 2.90 |
+| H.264 High 4:2:2 10-bit, 70 Mb/s | ACCEPT | transcode | 120 = 120 | 125 / 2.70 |
+| HEVC Main 4:2:0 8-bit, 100 Mb/s | ACCEPT | transcode | 120 = 120 | 62 / 2.59 |
+| HEVC Rext 4:2:2 10-bit, 99 Mb/s | ACCEPT | transcode | 120 = 120 | 60 / 2.31 |
+| 1080i (ProRes, H.264), 1080p50, 1080p60.00, 720p59.94, H.264 at 14 Mb/s, ProRes LT, ProRes 4444, full-range H.264, BT.2020 | REFUSE, each naming the camera setting | nothing written | - | - |
+
+A one-pixel shift of the same file measures 744 to 755, so no geometric change is hidden in the differences above. T-FILEIO on every ingested file: 120/120 frames, FFmpeg and GStreamer decodes agree, profile HQ. The ingested clips annotate as their v210 originals do (`annotate simulate`, five frames each: max 0.19 to 0.25 px on every format). Unit tests: `ingest::tests`; `check-testdata.sh --self-test` runs the classifier on ffmpeg-written fixtures.
+
+**Track timescales (review r1, F1).** A regular 59.94 file at a track timescale that cannot hold 1001/60000 s gets an ffprobe average a tick off 60000/1001; 3a0de28 refused it as variable frame rate. Measured with FFmpeg 9.0.2 (120 frames of testsrc2, libx264 and prores_ks, `-video_track_timescale`):
+
+| Timescale | avg_frame_rate | Packet intervals (ticks) | Verdict now | Ingest |
+|---|---|---|---|---|
+| 60000 | 60000/1001 | 1001 | ACCEPT | 60000/1001 (unchanged) |
+| 24000 | 60000/1001 | 400, 401 | ACCEPT | 60000/1001 on both rates |
+| 90000 | 10800000/180181 | 1501, 1502 | ACCEPT, rounding noted (1.00 tick; 121 frames with B-frames 0.50) | 60000/1001 on both rates, every interval 1001/60000; ProRes remux decode bit-identical; T-FILEIO incl. GStreamer (`files_at_90k_and_30k_...`) |
+| 30000 | 3600000/60061 | 500, 501 | ACCEPT, rounding noted (1.00 tick) | as 90000 |
+| 600 | 72000/1201 | 10, 11 | ACCEPT, rounding noted (0.20 tick) | ProRes remux 60000/1001 on both rates, 120 frames (release binary without `fileio`: ffprobe checks only) |
+
+The average may sit within 1.5 ticks of 60000/1001 over the file, and only when packet intervals were read; the intervals decide variable frame rate (tolerance max(0.1 ms, one tick)). Uneven intervals, a dropped or doubled frame and an average two ticks off stay refused. The footage directory demands exactly 60000/1001 on both rates, so such a file there says to ingest it. Tests failing on 3a0de28: `a_5994_file_at_a_timescale_that_rounds_its_average_is_not_variable_frame_rate`, `files_at_90k_and_30k_timescales_are_accepted_and_ingested_at_exactly_5994`, the two command-line tests; guard: `an_average_further_off_than_rounding_or_irregular_intervals_stay_refused`; self-test 90 kHz ProRes and 30 kHz H.264 fixtures.
+
+**Camera extensions in the footage directory (review r1, F2).** A top-level `.MTS`, `.m2ts`, `.mkv` or `.avi` (any case) now fails with "ingest it", using the subfolder rule's extension list; 3a0de28 passed it silently. Self-test cases `top-MTS`, `top-m2ts`, `top-mkv`, `top-AVI`.
+
+### Not proven (M2-13a)
+
+- Any real camera file or real court picture (M2-13b): the snap thresholds, the dark-paint rule and the 50 Mb/s bar on real paint and real encoders.
+- HQX end to end: FFmpeg has no HQX encoder, so only canned probe data and the 16-to-10-bit mapping are measured.
+- Real-camera container quirks (edit lists, `tmcd` tracks with a non-zero start, vendor atoms) beyond what ffprobe reports for FFmpeg-written files.
+- At a coarse timescale (1/600) a short clip cannot tell 59.94 from 60.00 by its average (the difference is about a tick per 2 s); such a file is judged on its declared `r_frame_rate`, and from about 2.5 s on the average refuses it. Conversely ffprobe guesses `r_frame_rate` 60/1 for a 15-frame 59.94 clip at 1/600, so a very short coarse-timescale clip is refused as 60 fps (120 frames read correctly).
+- A click just past a tangent junction is not refused by the snap; `simulate` avoids it and the RUNBOOK tells the annotator.
+- Measured on this Mac only: the Linux CI run is the gate of record.
