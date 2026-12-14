@@ -157,10 +157,39 @@ fn spread<'a>(all: &[&'a Observation], limit: usize) -> Vec<&'a Observation> {
     selected.into_iter().map(|i| all[i]).collect()
 }
 
-pub(super) fn initialise(input: &CalInput, all: Vec<&Observation>) -> Option<([f64; 3], f64)> {
-    search(Local {
+pub(super) fn initialise(
+    input: &CalInput,
+    all: Vec<&Observation>,
+    mount: Option<&crate::camera::CameraMount>,
+    approx: Option<crate::camera::Ptz>,
+) -> Option<([f64; 3], f64)> {
+    let mut local = initial_local(input, all, mount);
+    if let Some(p) = approx
+        && let Ok(fit) = lm::solve(
+            &local,
+            vec![p.pan_rad, p.tilt_rad, p.focal_px.ln()],
+            &[1e-7; 3],
+        )
+    {
+        local.cap = false;
+        let r = local.residuals(&fit.x, None, &[]);
+        let rms = (r.iter().map(|r| r * r).sum::<f64>() / r.len() as f64).sqrt();
+        if rms <= 20.0 {
+            return Some(([fit.x[0], fit.x[1], fit.x[2]], rms));
+        }
+        local.cap = true;
+    }
+    search(local)
+}
+
+fn initial_local<'a>(
+    input: &CalInput,
+    all: Vec<&'a Observation>,
+    mount: Option<&crate::camera::CameraMount>,
+) -> Local<'a> {
+    Local {
         cam: camera(
-            initial_mount(input),
+            mount.cloned().unwrap_or_else(|| initial_mount(input)),
             input.raster,
             ImagePoint::new(
                 f64::from(input.raster.width) / 2.0,
@@ -175,7 +204,37 @@ pub(super) fn initialise(input: &CalInput, all: Vec<&Observation>) -> Option<([f
         cap: true,
         profile: None,
         surface: None,
-    })
+    }
+}
+
+/// Refit focal with an actual shared sweep head, then score every scalar row.
+/// A frame is not admitted on the RMS of a different, independently fitted
+/// head. Try the complete focal grid, so an ambiguous frame need not supply
+/// its own reliable pan/tilt or even a successful independent search.
+pub(super) fn with_head(
+    input: &CalInput,
+    observations: Vec<&Observation>,
+    head: [f64; 2],
+    mount: Option<&crate::camera::CameraMount>,
+) -> Option<([f64; 3], f64)> {
+    let mut local = initial_local(input, observations, mount);
+    let seed = (0..=32)
+        .map(|i| {
+            let x = [
+                head[0],
+                head[1],
+                (500.0_f64.ln() + f64::from(i) * 0.15).min(60000.0_f64.ln()),
+            ];
+            let r = local.residuals(&x, None, &[]);
+            (r.iter().map(|r| r * r).sum::<f64>(), x)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?
+        .1;
+    let fit = lm::solve(&local, seed.to_vec(), &[0.0, 0.0, 1e-7]).ok()?;
+    local.cap = false;
+    let r = local.residuals(&fit.x, None, &[]);
+    let rms = (r.iter().map(|r| r * r).sum::<f64>() / r.len() as f64).sqrt();
+    Some(([fit.x[0], fit.x[1], fit.x[2]], rms))
 }
 
 pub(super) fn search(local: Local<'_>) -> Option<([f64; 3], f64)> {
@@ -273,6 +332,11 @@ fn search_samples(mut local: Local<'_>, limit: usize) -> Option<([f64; 3], f64)>
     let mut answer = None;
     for (_, seed) in best {
         let Ok(fit) = lm::solve(&local, seed.to_vec(), &[1e-7; 3]) else {
+            continue;
+        };
+        // Ranking alone cannot repair a subset's line/arc ambiguity. Refine
+        // every shortlisted basin on ALL available rows before choosing it.
+        let Ok(fit) = lm::solve(&scoring, fit.x, &[1e-7; 3]) else {
             continue;
         };
         // A subset can have an exact but ambiguous fit (notably crossings

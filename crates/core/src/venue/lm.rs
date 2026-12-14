@@ -6,6 +6,20 @@
 
 pub(super) trait Problem {
     fn residuals(&self, x: &[f64], changed: Option<usize>, baseline: &[f64]) -> Vec<f64>;
+
+    /// Optional offline diagnostics; never changes the fitted problem.
+    fn parameter_names(&self) -> Option<Vec<String>> {
+        None
+    }
+}
+
+fn trace_end(trace: bool, x: &[f64], j: &[Vec<f64>]) {
+    if trace {
+        eprintln!("CAL_END x={x:?}");
+        for row in j {
+            eprintln!("CAL_J {row:?}");
+        }
+    }
 }
 
 pub(super) struct Fit {
@@ -150,6 +164,11 @@ pub(super) fn solve(problem: &impl Problem, mut x: Vec<f64>, steps: &[f64]) -> R
         return Err("invalid parameter difference steps".into());
     }
     let active: Vec<_> = (0..x.len()).filter(|&i| steps[i] > 0.0).collect();
+    let names = problem.parameter_names();
+    let trace = names.is_some();
+    if let Some(names) = names {
+        eprintln!("CAL_BEGIN names={names:?} active={active:?}");
+    }
     let mut r = problem.residuals(&x, None, &[]);
     let cost = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>() * 0.5;
     let mut c = cost(&r);
@@ -187,13 +206,22 @@ pub(super) fn solve(problem: &impl Problem, mut x: Vec<f64>, steps: &[f64]) -> R
         let b: Vec<_> = g.iter().zip(&d).map(|(g, d)| -g / d).collect();
         let z = substitute(&l, &b);
         let delta: Vec<_> = z.iter().zip(&d).map(|(z, d)| z / d).collect();
-        let norm = delta
-            .iter()
-            .zip(&active)
-            .map(|(s, &i)| (s / x[i].abs().max(1.0)).powi(2))
-            .sum::<f64>()
-            .sqrt();
+        // Marquardt units: ||D delta|| / max(1, ||D x||). Using
+        // raw parameter units made a metre, a pixel and a radial coefficient
+        // impose unrelated stopping accuracy on weakly observable directions.
+        let norm = z.iter().map(|s| s * s).sum::<f64>().sqrt()
+            / active
+                .iter()
+                .zip(&d)
+                .map(|(&i, d)| (d * x[i]).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                .max(1.0);
+        if trace {
+            eprintln!("CAL_ITER {iteration} cost={c:?} step={norm:?} lambda={damping:?}");
+        }
         if norm < 1e-10 {
+            trace_end(trace, &x, &j);
             return Ok(Fit {
                 x,
                 residuals: r,
@@ -215,14 +243,25 @@ pub(super) fn solve(problem: &impl Problem, mut x: Vec<f64>, steps: &[f64]) -> R
                 .zip(&b)
                 .map(|(z, b)| z * (damping * z + b))
                 .sum::<f64>();
-        let gain = (c - tc) / prediction;
+        let reduction = c - tc;
+        let gain = reduction / prediction;
+        if trace {
+            eprintln!("CAL_GAIN actual={reduction:?} predicted={prediction:?} gain={gain:?}");
+        }
+        // Moré's cost test needs BOTH actual and model-predicted relative
+        // reduction to be small. Test it even when rounding prevents strict
+        // improvement; a rejected trial must not need a fabricated cost drop.
+        // In particular, small actual gain alone is not convergence when the
+        // linear model still predicts a useful step.
+        let cost_converged =
+            reduction.abs() <= 1e-12 * c && prediction >= 0.0 && prediction <= 1e-12 * c;
         if gain > 0.0 && tc.is_finite() {
-            let relative = (c - tc) / c.max(f64::MIN_POSITIVE);
             x = trial;
             r = tr;
             c = tc;
             j = jacobian(problem, &x, steps, &r)?;
-            if relative < 1e-12 {
+            if cost_converged {
+                trace_end(trace, &x, &j);
                 return Ok(Fit {
                     x,
                     residuals: r,
@@ -234,6 +273,14 @@ pub(super) fn solve(problem: &impl Problem, mut x: Vec<f64>, steps: &[f64]) -> R
             damping = damping.max(1e-15);
             nu = 2.0;
             rebuild = true;
+        } else if cost_converged && tc.is_finite() {
+            trace_end(trace, &x, &j);
+            return Ok(Fit {
+                x,
+                residuals: r,
+                jacobian: j,
+                iterations: iteration,
+            });
         } else {
             damping *= nu;
             nu *= 2.0;
@@ -242,6 +289,7 @@ pub(super) fn solve(problem: &impl Problem, mut x: Vec<f64>, steps: &[f64]) -> R
             }
         }
     }
+    trace_end(trace, &x, &j);
     Err(format!(
         "LM exceeded 200 iterations; squared residual sum = {}",
         2.0 * c

@@ -111,9 +111,13 @@ pub(super) fn profiles(
             });
             begin = end;
         }
+        // A radius must be safe for both the merged profile and the
+        // independently reported step estimates (which file consumers can
+        // validate too). Merging k need not preserve its conditioned radius.
         let max_valid_radius = samples
             .iter()
             .map(|s| s.distortion.conditioned_radius())
+            .chain(steps.iter().map(|s| s.distortion.conditioned_radius()))
             .fold(2.0, f64::min);
         let profile = LensProfile {
             raster: joint.input.raster,

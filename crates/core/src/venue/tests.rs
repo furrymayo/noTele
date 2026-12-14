@@ -392,6 +392,133 @@ fn assert_mount(f: &Fixture, fit: &Calibration) {
 }
 
 #[test]
+fn line_only_sparse_noisy_frames_converge() {
+    let mut f = fixture(73, 0.0);
+    // High-side centre from the second proof recipe; the operator's offset
+    // is the proof script's (+1.5, -2.0, +1.0) m, not a near-truth pose seed.
+    f.mount.rotation_centre = FieldPoint::new(-1.524071099, -17.086296394, 7.275377172);
+    f.input.approx_centre = FieldPoint::new(-0.024071099, -19.086296394, 8.275377172);
+    let mut rng = SplitMix64::new(73);
+    for i in 0..f.input.frames.len() {
+        let (lens, focal, aim) = match i {
+            0..=4 => (
+                0,
+                1800.0 * (6000.0_f64 / 1800.0).powf(i as f64 / 4.0),
+                [-8.54, 0.0],
+            ),
+            5..=9 => (1, 3600.0 * 2.5_f64.powf((i - 5) as f64 / 4.0), [-8.54, 0.0]),
+            10..=12 => (0, 1900.0, [0.0, 0.0]),
+            13..=15 => (0, 3200.0, [-11.43, 0.0]),
+            16..=18 => (0, 5000.0, [8.54, 0.0]),
+            _ => (0, 2500.0, [if i == 19 { -6.0 } else { 6.0 }, 0.0]),
+        };
+        f.truth[i] = CameraModel::from_profile(
+            f.mount.clone(),
+            &f.profiles[lens],
+            aimed(&f.mount, aim, focal, &f.surface),
+        )
+        .unwrap();
+        f.input.frames[i].obs = observations(&f.truth[i], &f.surface, &f.curves, &mut rng);
+    }
+    for (frame, cam) in f.input.frames.iter_mut().zip(&f.truth) {
+        let mut by_label = std::collections::BTreeMap::<String, Vec<Observation>>::new();
+        for o in frame
+            .obs
+            .drain(..)
+            .filter(|o| matches!(o.target, Target::Curve(_)))
+        {
+            by_label.entry(o.label.clone()).or_default().push(o);
+        }
+        // Sparse annotation traces, not dense crossings: at most twenty
+        // scalar rows per frame, spread across the visible marking labels.
+        for i in 0..20 {
+            let labels = by_label.len();
+            let obs = by_label.values().nth(i % labels).unwrap();
+            let mut o = obs[(i / labels) * (obs.len() - 1) / (20 / labels).max(1)].clone();
+            o.px.u += 3.0 * normal_noise(&mut rng);
+            o.px.v += 3.0 * normal_noise(&mut rng);
+            // Like the rendered proof, 3 px is CLICK error, not the
+            // post-snap normal residual. Model the snap geometrically here
+            // (no renderer): keep its noisy along-curve location and add
+            // 0.03 px localisation noise to the snapped pixel. The production
+            // solver sees only these sparse observations, never the truth.
+            let hit = f.surface.intersect(&cam.pixel_ray(o.px).unwrap()).unwrap();
+            let Target::Curve(curve) = o.target else {
+                unreachable!()
+            };
+            let xy = match curve {
+                CentreCurve::Segment { a, b } => {
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let t = ((hit.x - a[0]) * dx + (hit.y - a[1]) * dy) / (dx * dx + dy * dy);
+                    [a[0] + t * dx, a[1] + t * dy]
+                }
+                CentreCurve::Arc {
+                    centre, radius_m, ..
+                } => {
+                    let dx = hit.x - centre[0];
+                    let dy = hit.y - centre[1];
+                    let scale = radius_m / dx.hypot(dy);
+                    [centre[0] + dx * scale, centre[1] + dy * scale]
+                }
+            };
+            o.px = cam
+                .project(f.surface.point(SurfacePoint::new(xy[0], xy[1])))
+                .unwrap();
+            o.px.u += 0.03 * normal_noise(&mut rng);
+            o.px.v += 0.03 * normal_noise(&mut rng);
+            frame.obs.push(o);
+        }
+    }
+    // A zoom-out returns to the same holds without declaring their focal
+    // lengths equal: they remain independent fitted samples, as in the proof.
+    for source in [2, 0, 7, 5] {
+        let mut frame = f.input.frames[source].clone();
+        frame.id = format!("return-{source}");
+        for o in &mut frame.obs {
+            o.px.u += 0.03 * normal_noise(&mut rng);
+            o.px.v += 0.03 * normal_noise(&mut rng);
+        }
+        f.input.frames.push(frame);
+        f.truth.push(f.truth[source].clone());
+    }
+    // Three outward holds per lens plus two returning holds exercise the
+    // duplicate-knot failure. Moving frames add runtime, not coverage of this
+    // regression; retain all three tuning frames of every locked shot.
+    let retained = [0, 2, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+    (f.input.frames, f.truth) = f
+        .input
+        .frames
+        .into_iter()
+        .zip(f.truth)
+        .enumerate()
+        .filter(|(i, _)| *i >= 21 || retained.contains(i))
+        .map(|(_, pair)| pair)
+        .unzip();
+    let start = Instant::now();
+    let fit = calibrate(&f.input).unwrap();
+    println!(
+        "sparse line-only solve wall time = {:.6} s, RMS = {} px",
+        start.elapsed().as_secs_f64(),
+        fit.residual_px_rms
+    );
+    assert_eq!(fit.fixed_poses.len(), 3, "{:?}", fit.skipped);
+    assert_mount(&f, &fit);
+    assert_lenses(&f, &fit);
+    assert_fixed_grid(&f, &fit);
+    for lens in &fit.lenses {
+        // Step evidence remains independently fitted, and must also have a
+        // conservative valid radius when consumed as a profile by file I/O.
+        assert!(
+            lens.steps
+                .iter()
+                .all(|s| lens.profile.max_valid_radius <= s.distortion.conditioned_radius())
+        );
+        file::LensFile::from_fit(lens, 1.0).to_toml().unwrap();
+    }
+}
+
+#[test]
 fn recovers_mount_lens_and_fixed_poses() {
     let (f, fit) = solved_flat();
     assert_mount(f, fit);
@@ -981,6 +1108,31 @@ fn lm_solves_unequally_scaled_parameters_and_covariance() {
     let inverse = lm::information_inverse(&fit.jacobian).unwrap();
     assert!((inverse[0][0] - 0.2).abs() < 1e-8);
     assert!((inverse[1][1] - 10_000.0).abs() < 1e-4);
+}
+
+#[test]
+fn lm_stopping_is_invariant_to_parameter_units() {
+    struct Rescaled([f64; 2]);
+    impl Problem for Rescaled {
+        fn residuals(&self, x: &[f64], _: Option<usize>, _: &[f64]) -> Vec<f64> {
+            let a = x[0] / self.0[0];
+            let b = x[1] / self.0[1];
+            vec![a * a - 4.0, b.exp() - 3.0, 0.1]
+        }
+    }
+    let mut iterations = Vec::new();
+    for units in [[1.0, 1.0], [2.0_f64.powi(30), 2.0_f64.powi(-30)]] {
+        let fit = lm::solve(
+            &Rescaled(units),
+            vec![units[0], units[1]],
+            &[1e-6 * units[0], 1e-6 * units[1]],
+        )
+        .unwrap();
+        assert!((fit.x[0] / units[0] - 2.0).abs() < 1e-9);
+        assert!((fit.x[1] / units[1] - 3.0_f64.ln()).abs() < 1e-9);
+        iterations.push(fit.iterations);
+    }
+    assert_eq!(iterations[0], iterations[1]);
 }
 
 #[test]
