@@ -30,7 +30,24 @@
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
 #
-# Usage: scripts/ci-local.sh [--require-swrast] [--require-ffmpeg] [--require-gstreamer]
+# Parts (D-048): by default (--part all) one run does every step above, in
+# order. CI runs the same steps as three parallel jobs, one part each, so no
+# job carries the whole gate against its timeout; together the parts run
+# every step and every test of --part all, nothing more and nothing less:
+#   --part unit         steps 3 and 4, step 5 without the notele-tools unit
+#                       tests (cargo test --workspace --exclude notele-tools),
+#                       and the rest of step 5 (GPU tests, synth end-to-end,
+#                       file backend, NDI, video core features)
+#   --part tools-tests  step 5's notele-tools unit tests (cargo test -p
+#                       notele-tools), the longest single test binary
+#   --part gates        steps 6 and 7 (every report is written and verified
+#                       inside this part)
+# Steps 1 and 2 (hygiene, lavapipe) run in every part. Excluding notele-tools
+# from the workspace run builds the same artifacts, features included, and
+# lists the same tests as the two runs together (checked for D-048).
+#
+# Usage: scripts/ci-local.sh [--part all|unit|tools-tests|gates]
+#                            [--require-swrast] [--require-ffmpeg] [--require-gstreamer]
 #   --require-swrast  fail if the lavapipe Vulkan driver is not installed
 #                     (CI passes this; on a dev box it is a warning).
 #   --require-ffmpeg  fail if ffprobe/ffmpeg are not installed, so T-FILEIO
@@ -59,15 +76,45 @@ set -euo pipefail
 require_swrast=0
 require_ffmpeg=0
 require_gstreamer=0
-for a in "$@"; do
-  case "$a" in
+part=all
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --require-swrast) require_swrast=1 ;;
     --require-ffmpeg) require_ffmpeg=1 ;;
     --require-gstreamer) require_gstreamer=1 ;;
-    -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
-    *) echo "ci-local: unknown argument: $a" >&2; exit 64 ;;
+    --part) [ "$#" -ge 2 ] || { echo "ci-local: --part needs a value" >&2; exit 64; }
+      part=$2; shift ;;
+    --part=*) part=${1#--part=} ;;
+    -h|--help) sed -n '2,73p' "$0"; exit 0 ;;
+    *) echo "ci-local: unknown argument: $1" >&2; exit 64 ;;
   esac
+  shift
 done
+case "$part" in
+  all|unit|tools-tests|gates) ;;
+  *) echo "ci-local: unknown part: $part (all, unit, tools-tests or gates)" >&2; exit 64 ;;
+esac
+# want <part>...: true when this run includes one of the named parts.
+want() {
+  [ "$part" = all ] && return 0
+  local p
+  for p in "$@"; do [ "$p" = "$part" ] && return 0; done
+  return 1
+}
+
+# Wall time of the run, and on GitHub Actions a warning annotation when it
+# passes NOTELE_CI_WARN_S (default 1200 s; the workflow sets each part's
+# slowest measured duration, D-048), so creep shows before a job is
+# cancelled.
+ci_t0=$(date +%s)
+ci_elapsed() {
+  local s=$(( $(date +%s) - ci_t0 ))
+  echo "ci-local: part $part: ${s} s wall"
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$s" -gt "${NOTELE_CI_WARN_S:-1200}" ]; then
+    echo "::warning title=CI headroom (D-048)::ci-local part $part took ${s} s, over its ${NOTELE_CI_WARN_S:-1200} s warning line (the slowest measured; the job timeout is about 1.5 times that)"
+  fi
+}
+trap ci_elapsed EXIT
 
 cd "$(dirname "$0")/.."
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}"
@@ -88,6 +135,7 @@ step "host"
 echo "os: $(uname -srm)"
 echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-(unset: ./target)}"
 echo "NOTELE_RUN=$NOTELE_RUN"
+echo "part: $part"
 
 step "1/7 repository hygiene"
 hygiene_rc=0
@@ -141,14 +189,51 @@ step "toolchain (pinned by rust-toolchain.toml)"
 rustc --version
 cargo --version
 
+# The file backend's tools (GStreamer and the FFmpeg CLI): step 5 runs its
+# tests and step 6 T-FILEIO when they are installed.
+fileio=0
+if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/dev/null \
+  && command -v gst-inspect-1.0 >/dev/null 2>&1 \
+  && command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1; then
+  fileio=1
+fi
+# Step 5 enforces --require-ffmpeg and --require-gstreamer where it needs the
+# tools; the gates part skips step 5 and needs the same tools in step 6
+# (T-FILEIO inside `synth suite`, eval fileio), so it checks them here.
+if [ "$part" = gates ]; then
+  if [ "$require_ffmpeg" -eq 1 ] && ! { command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1; }; then
+    echo "ci-local: ffprobe/ffmpeg not found; --require-ffmpeg needs the FFmpeg CLI (scripts/bootstrap.sh --print --ci, D-025)" >&2
+    exit 1
+  fi
+  if [ "$require_gstreamer" -eq 1 ] && [ "$fileio" -eq 0 ]; then
+    echo "ci-local: GStreamer or the FFmpeg CLI not found; --require-gstreamer needs both (scripts/bootstrap.sh --print --ci, D-026)" >&2
+    exit 1
+  fi
+fi
+
+if want unit; then # --- part unit: steps 3 and 4 ---
 step "3/7 cargo fmt --all --check"
 cargo fmt --all --check
 
 step "4/7 cargo clippy --workspace --all-targets --locked -- -D warnings"
 cargo clippy --workspace --all-targets --locked -- -D warnings
+fi # --- end of part unit: steps 3 and 4 ---
 
-step "5/7 cargo test --workspace --locked"
-cargo test --workspace --locked
+if want unit tools-tests; then # --- parts unit and tools-tests: step 5 ---
+case "$part" in
+  all)
+    step "5/7 cargo test --workspace --locked"
+    cargo test --workspace --locked ;;
+  unit)
+    step "5/7 cargo test --workspace --exclude notele-tools --locked (notele-tools: part tools-tests)"
+    cargo test --workspace --exclude notele-tools --locked ;;
+  tools-tests)
+    step "5/7 cargo test -p notele-tools --locked (the rest of step 5: part unit)"
+    cargo test -p notele-tools --locked ;;
+esac
+fi # --- end of parts unit and tools-tests: step 5 ---
+
+if want unit; then # --- part unit: the rest of step 5 ---
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 echo "--- GPU tests (notele-render, --ignored)"
@@ -176,11 +261,7 @@ fi
 # and the FFmpeg CLI are installed (the D-012 regression test decodes an
 # FFmpeg-written file); T-FILEIO in step 6 follows the same rule.
 echo "--- file backend (notele-io --features file; needs GStreamer and the FFmpeg CLI)"
-fileio=0
-if pkg-config --exists gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 2>/dev/null \
-  && command -v gst-inspect-1.0 >/dev/null 2>&1 \
-  && command -v ffprobe >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1; then
-  fileio=1
+if [ "$fileio" -eq 1 ]; then
   echo "gstreamer: $(pkg-config --modversion gstreamer-1.0) (development files); runtime: $(gst-inspect-1.0 --version | sed -n 2p)"
   cargo clippy -p notele-io --features file --all-targets --locked -- -D warnings
   cargo clippy -p notele-tools --features fileio --all-targets --locked -- -D warnings
@@ -231,7 +312,9 @@ elif [ "$require_gstreamer" -eq 1 ]; then
 else
   echo "NOT RUN: file backend tests and T-FILEIO: GStreamer development files, plugins or the FFmpeg CLI not installed (bootstrap tier 2; CI installs them, D-026)" >&2
 fi
+fi # --- end of part unit: the rest of step 5 ---
 
+if want gates; then # --- part gates: steps 6 and 7 ---
 step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
 tools() { cargo run -q -p notele-tools --locked -- "$@"; }
@@ -427,4 +510,9 @@ if [ "$gates_rc" -ne 0 ]; then
   echo "ci-local: FAIL (workspace gates or reports; see above)" >&2
   exit 1
 fi
-printf '\nci-local: PASS\n'
+fi # --- end of part gates: steps 6 and 7 ---
+if [ "$part" = all ]; then
+  printf '\nci-local: PASS\n'
+else
+  printf '\nci-local: PASS (part %s only; the other parts run as their own jobs, D-048)\n' "$part"
+fi
