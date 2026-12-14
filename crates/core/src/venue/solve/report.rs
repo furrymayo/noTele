@@ -51,7 +51,7 @@ pub(super) fn profiles(
             let n = f.end - f.start;
             steps.push(StepFit {
                 frame: joint.input.frames[f.source].id.clone(),
-                focal_px: x[f.block + 2].exp(),
+                focal_px: x[f.focal].exp(),
                 distortion: joint.distortion(x, f),
                 se_k: [se[k], se[k + 1]],
                 residual_px_rms: rms(&fit.residuals[f.start..f.end]),
@@ -148,6 +148,18 @@ pub(super) fn fixed(
             shots.entry(shot.clone()).or_default().push(i);
         }
     }
+    // FixedPoseFit carries the marginal stage-A block, not the conditional
+    // stage-B inverse: nuisance calibration uncertainty is part of this fit.
+    let inverse =
+        lm::information_inverse(&fit.jacobian).ok_or_else(|| CalError::NoConvergence {
+            detail: "joint information is singular; fixed-pose covariance is undefined".into(),
+        })?;
+    let column = |parameter: usize| {
+        joint.steps[..parameter]
+            .iter()
+            .filter(|s| **s > 0.0)
+            .count()
+    };
     let mut answer = Vec::new();
     for (shot, sources) in shots {
         let frame = &joint.frames[sources[0]];
@@ -178,6 +190,7 @@ pub(super) fn fixed(
             half_width: joint.input.crown_half_width_m,
             cap: false,
             profile: Some(&lens.profile),
+            surface: None,
         };
         let solved = lm::solve(
             &local,
@@ -194,15 +207,12 @@ pub(super) fn fixed(
                 focal_px: ptz.focal_px,
             }
         })?;
-        let inverse =
-            lm::information_inverse(&solved.jacobian).ok_or_else(|| CalError::NoConvergence {
-                detail: format!("fixed shot {shot}: singular covariance"),
-            })?;
-        let ssr: f64 = solved.residuals.iter().map(|r| r * r).sum();
-        let shot_variance = ssr / (solved.residuals.len() - 3) as f64;
-        let scale = variance.max(shot_variance);
         let covariance = PoseCovariance {
-            m: std::array::from_fn(|i| std::array::from_fn(|k| scale * inverse[i][k])),
+            m: std::array::from_fn(|i| {
+                std::array::from_fn(|k| {
+                    variance * inverse[column(frame.block + i)][column(frame.block + k)]
+                })
+            }),
         };
         answer.push(FixedPoseFit {
             shot,
@@ -235,7 +245,7 @@ pub(super) fn frame_reports(
     let mut answer = Vec::new();
     for f in &joint.frames {
         let source = &joint.input.frames[f.source];
-        let mut ptz = ptz(&fit.x[f.block..]);
+        let mut ptz = joint.ptz(&fit.x, f);
         let mut distortion = joint.distortion(&fit.x, f);
         if source.role == FrameRole::Moving {
             if let Some(k) = lenses[f.lens].profile.distortion_at(ptz.focal_px) {

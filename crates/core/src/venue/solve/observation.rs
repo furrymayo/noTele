@@ -80,20 +80,47 @@ pub(super) fn residual(
     h: f64,
     width: f64,
 ) -> Option<([f64; 2], usize)> {
+    evaluate(
+        cam,
+        obs,
+        |xy| surface(xy, h, width),
+        || intersect(cam, obs.px, h, width),
+    )
+}
+
+pub(super) fn residual_on_surface(
+    cam: &CameraModel,
+    obs: &Observation,
+    surface: &crate::field::SurfaceModel,
+) -> Option<([f64; 2], usize)> {
+    use crate::field::Surface;
+    evaluate(
+        cam,
+        obs,
+        |xy| surface.point(crate::geometry::SurfacePoint::new(xy[0], xy[1])),
+        || surface.intersect(&cam.pixel_ray(obs.px)?),
+    )
+}
+
+fn evaluate(
+    cam: &CameraModel,
+    obs: &Observation,
+    point: impl Fn([f64; 2]) -> FieldPoint,
+    hit: impl FnOnce() -> Option<FieldPoint>,
+) -> Option<([f64; 2], usize)> {
     let value = match obs.target {
         Target::Point(xy) => {
-            let q = cam.project(surface(xy, h, width))?;
+            let q = cam.project(point(xy))?;
             ([q.u - obs.px.u, q.v - obs.px.v], 2)
         }
         Target::Curve(c) => {
-            let p = intersect(cam, obs.px, h, width)?;
+            let p = hit()?;
             let (xy, tangent) = supporting(c, p)?;
-            let q = cam.project(surface(xy, h, width))?;
-            let t = cam.project(surface(
-                [xy[0] + 0.01 * tangent[0], xy[1] + 0.01 * tangent[1]],
-                h,
-                width,
-            ))?;
+            let q = cam.project(point(xy))?;
+            let t = cam.project(point([
+                xy[0] + 0.01 * tangent[0],
+                xy[1] + 0.01 * tangent[1],
+            ]))?;
             let dx = t.u - q.u;
             let dy = t.v - q.v;
             let len = dx.hypot(dy);

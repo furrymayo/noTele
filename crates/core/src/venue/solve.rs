@@ -1,5 +1,5 @@
 //! Offline venue calibration: truth-free initialisation, joint fit, rejection,
-//! crown decision, lens validation and conditional fixed-shot fits (M2-03).
+//! crown decision, lens validation and joint-covariance fixed-shot fits (M2-03).
 
 mod init;
 mod joint;
@@ -132,6 +132,7 @@ fn validate(input: &CalInput) -> Result<(), CalError> {
     }
     let mut ids = BTreeSet::new();
     let mut shots = BTreeMap::new();
+    let mut sweeps = BTreeMap::new();
     for frame in &input.frames {
         if frame.id.is_empty() || frame.lens.is_empty() || !ids.insert(&frame.id) {
             return Err(bad("empty or duplicate frame id, or empty lens id"));
@@ -144,6 +145,16 @@ fn validate(input: &CalInput) -> Result<(), CalError> {
                 && previous != &frame.lens
             {
                 return Err(bad("a locked shot uses two lenses"));
+            }
+        }
+        if let FrameRole::Sweep { sweep } = &frame.role {
+            if sweep.is_empty() {
+                return Err(bad("empty sweep id"));
+            }
+            if let Some(previous) = sweeps.insert(sweep, &frame.lens)
+                && previous != &frame.lens
+            {
+                return Err(bad("a sweep uses two lenses"));
             }
         }
         for obs in &frame.obs {
@@ -248,6 +259,7 @@ pub(super) fn fit_known_model(
         half_width,
         cap: false,
         profile: None,
+        surface: None,
     };
     let fit = lm::solve(
         &local,
@@ -262,6 +274,147 @@ pub(super) fn fit_known_model(
         PoseCovariance {
             m: std::array::from_fn(|i| std::array::from_fn(|k| variance * inv[i][k])),
         },
+    ))
+}
+
+/// Hand-calibrate a frame with the mount, surface and lens held fixed.
+/// Without an approximate pose, use the same robust coarse search as the
+/// joint calibration. Only pan, tilt and log focal are fitted; distortion is
+/// interpolated from the supplied profile, never extrapolated in the result.
+pub fn solve_frame_pose(
+    mount: &CameraMount,
+    profile: &LensProfile,
+    surface: &SurfaceModel,
+    raster: ImageSize,
+    obs: &[Observation],
+    approx: Option<Ptz>,
+) -> Result<(Ptz, RadialDistortion, f64, usize), CalError> {
+    profile.check().map_err(|error| CalError::BadProfile {
+        lens: "frame".into(),
+        error: ProfileFault::Check(error),
+    })?;
+    surface.check().map_err(|error| CalError::BadInput {
+        detail: format!("frame surface: {error}"),
+    })?;
+    if raster != profile.raster
+        || ![
+            mount.attitude.roll_rad,
+            mount.attitude.pitch_rad,
+            mount.nodal_offset_m,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        || approx.is_some_and(|p| {
+            ![p.pan_rad, p.tilt_rad, p.focal_px]
+                .iter()
+                .all(|v| v.is_finite())
+                || p.focal_px <= 0.0
+        })
+    {
+        return Err(CalError::BadInput {
+            detail: "frame raster differs from profile, or mount/approximate pose is invalid"
+                .into(),
+        });
+    }
+    // Use the same identifier, marking and finite-value validation as calibrate.
+    validate(&CalInput {
+        camera: mount.camera.clone(),
+        raster,
+        approx_centre: mount.rotation_centre,
+        crown_half_width_m: 1.0,
+        frames: vec![CalFrame {
+            id: "frame".into(),
+            role: FrameRole::Moving,
+            lens: "frame".into(),
+            obs: obs.to_vec(),
+        }],
+        settings: CalSettings::DEFAULT,
+    })?;
+    let enough = |observations: &[&Observation]| {
+        observations
+            .iter()
+            .map(|o| observation::rows(o))
+            .sum::<usize>()
+            >= CalSettings::DEFAULT.min_residuals_per_frame
+            && observations
+                .iter()
+                .map(|o| &o.label)
+                .collect::<BTreeSet<_>>()
+                .len()
+                >= 3
+    };
+    let mut local = init::Local {
+        cam: camera(
+            mount.clone(),
+            raster,
+            profile.principal_point,
+            approx.unwrap_or(Ptz {
+                pan_rad: 0.0,
+                tilt_rad: 0.0,
+                focal_px: profile.focal_range_px.0,
+            }),
+            RadialDistortion::NONE,
+        ),
+        observations: obs.iter().collect(),
+        height: 0.0,
+        half_width: 1.0,
+        cap: false,
+        profile: Some(profile),
+        surface: Some(surface),
+    };
+    local.cam.max_valid_radius = profile.max_valid_radius;
+    if !enough(&local.observations) {
+        return Err(CalError::TooFewObservations {
+            detail: "frame needs at least eight scalar residuals from three labels".into(),
+        });
+    }
+    let seed = if let Some(p) = approx {
+        [p.pan_rad, p.tilt_rad, p.focal_px.ln()]
+    } else {
+        init::search(local.clone())
+            .filter(|(_, rms)| *rms <= 20.0)
+            .ok_or_else(|| CalError::NoConvergence {
+                detail: "frame: no pose found (best RMS exceeds 20 px)".into(),
+            })?
+            .0
+    };
+    let fit =
+        lm::solve(&local, seed.to_vec(), &[1e-7; 3]).map_err(|detail| CalError::NoConvergence {
+            detail: format!("frame pose: {detail}"),
+        })?;
+    let p = ptz(&fit.x);
+    let distortion =
+        profile
+            .distortion_at(p.focal_px)
+            .ok_or_else(|| CalError::FocalOutsideProfile {
+                shot: "frame".into(),
+                focal_px: p.focal_px,
+            })?;
+    local.cam.pose = CameraPose { ptz: p, distortion };
+    local
+        .observations
+        .retain(|o| observation::residual_on_surface(&local.cam, o, surface).is_some());
+    if !enough(&local.observations) {
+        return Err(CalError::TooFewObservations {
+            detail: "frame has too few evaluable residuals from three labels".into(),
+        });
+    }
+    let fit = lm::solve(&local, fit.x, &[1e-7; 3]).map_err(|detail| CalError::NoConvergence {
+        detail: format!("frame pose refit: {detail}"),
+    })?;
+    let p = ptz(&fit.x);
+    let distortion =
+        profile
+            .distortion_at(p.focal_px)
+            .ok_or_else(|| CalError::FocalOutsideProfile {
+                shot: "frame".into(),
+                focal_px: p.focal_px,
+            })?;
+    Ok((
+        p,
+        distortion,
+        report::rms(&fit.residuals),
+        fit.residuals.len(),
     ))
 }
 

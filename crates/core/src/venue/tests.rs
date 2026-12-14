@@ -202,7 +202,7 @@ fn observations(
         let mut previous: Option<ImagePoint> = None;
         for k in 0..=n {
             if let Some(px) = visible(cam, surface, at(a, k as f64 / n as f64))
-                && previous.is_none_or(|p| p.distance(px) >= 40.0)
+                && previous.is_none_or(|p| p.distance(px) >= 80.0)
             {
                 obs.push(Observation {
                     px,
@@ -285,7 +285,9 @@ fn fixture(seed: u64, height: f64) -> Fixture {
     for lens in 0..2 {
         for i in 0..5 {
             add(
-                FrameRole::Sweep,
+                FrameRole::Sweep {
+                    sweep: format!("sweep-{lens}"),
+                },
                 lens,
                 1800.0 * 4.0_f64.powf(f64::from(i) / 4.0) * if lens == 0 { 1.0 } else { 2.0 },
                 [8.54, 0.0],
@@ -301,7 +303,7 @@ fn fixture(seed: u64, height: f64) -> Fixture {
             add(FrameRole::Locked { shot: shot.into() }, 0, focal, aim);
         }
     }
-    for x in [-9.0, -3.0, 3.0, 9.0] {
+    for x in [-6.0, 6.0] {
         add(FrameRole::Moving, 0, 2500.0, [x, 0.0]);
     }
     Fixture {
@@ -363,6 +365,10 @@ fn recovers_mount_lens_and_fixed_poses() {
     assert_eq!(fit.lenses.len(), 2);
     assert_eq!(fit.fixed_poses.len(), 3);
     assert!(fit.skipped.is_empty(), "{:?}", fit.skipped);
+    assert_lenses(f, fit);
+}
+
+fn assert_lenses(f: &Fixture, fit: &Calibration) {
     for (i, lens) in fit.lenses.iter().enumerate() {
         let truth = &f.profiles[i];
         println!(
@@ -424,6 +430,10 @@ fn recovers_mount_lens_and_fixed_poses() {
 #[test]
 fn fixed_poses_reproject_the_held_out_marking_grid() {
     let (f, fit) = solved_flat();
+    assert_fixed_grid(f, fit);
+}
+
+fn assert_fixed_grid(f: &Fixture, fit: &Calibration) {
     for shot in &fit.fixed_poses {
         let index = f
             .input
@@ -536,13 +546,48 @@ fn conditional_covariance_control_with_known_mount_and_optics() {
     assert!((0.5..=6.0).contains(&mean));
 }
 
+fn covariance_case(seed: u64) -> (Fixture, Calibration) {
+    // The covariance property needs both sweeps and all three locked
+    // shots, not moving frames or repeated tuning frames. Use three
+    // steps per sweep (including the distortion-table knots), one frame
+    // per shot, and no moving frames for this eight-seed experiment.
+    let mut f = fixture(seed, 0.0);
+    let retained = [0, 2, 4, 5, 7, 9, 10, 13, 16];
+    f.input.frames = f
+        .input
+        .frames
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| retained.contains(i))
+        .map(|(_, f)| f)
+        .collect();
+    f.truth = f
+        .truth
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| retained.contains(i))
+        .map(|(_, c)| c)
+        .collect();
+    let fit = calibrate(&f.input).unwrap();
+    (f, fit)
+}
+
 #[test]
 fn fixed_pose_covariance_is_honest() {
     let mut total = 0.0;
     let mut count = 0;
-    for seed in 50..58 {
-        let f = fixture(seed, 0.0);
-        let fit = calibrate(&f.input).unwrap();
+    let solved = std::thread::scope(|scope| {
+        let handles: Vec<_> = (50..58)
+            .map(|seed| scope.spawn(move || covariance_case(seed)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for (seed, (f, fit)) in (50..58).zip(solved) {
+        assert!(fit.skipped.is_empty(), "{:?}", fit.skipped);
+        assert_eq!(fit.fixed_poses.len(), 3);
         let mut seed_total = 0.0;
         for shot in &fit.fixed_poses {
             let index = f
@@ -613,11 +658,256 @@ fn refuses_too_few_points() {
 #[test]
 fn refuses_without_a_sweep() {
     let mut f = fixture(1, 0.0);
-    f.input.frames.retain(|fr| fr.role != FrameRole::Sweep);
+    f.input
+        .frames
+        .retain(|fr| !matches!(fr.role, FrameRole::Sweep { .. }));
     assert!(matches!(
         calibrate(&f.input),
         Err(CalError::NoZoomRange { .. })
     ));
+}
+
+#[test]
+fn refuses_a_short_zoom_range() {
+    let mut f = fixture(44, 0.0);
+    let mut rng = SplitMix64::new(44);
+    for i in 0..10 {
+        let focal = 3000.0 * 1.2_f64.powf((i % 5) as f64 / 4.0) * if i < 5 { 1.0 } else { 2.0 };
+        let mut cam = f.truth[i].clone();
+        cam.pose.ptz.focal_px = focal;
+        cam.pose.distortion = f.profiles[usize::from(i >= 5)]
+            .distortion_at(focal)
+            .unwrap();
+        f.input.frames[i].obs = observations(&cam, &f.surface, &f.curves, &mut rng);
+    }
+    let error = calibrate(&f.input).unwrap_err();
+    println!("short-zoom refusal: {error}");
+    assert!(
+        matches!(error, CalError::NoZoomRange { detail, .. } if detail.contains("spanning ratio"))
+    );
+}
+
+// One contaminated solve covers independent rejection/reporting assertions,
+// rather than paying for three identical truth-free searches in debug.
+type Contaminated = (
+    Fixture,
+    Calibration,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+);
+
+fn solved_contaminated() -> &'static Contaminated {
+    static SOLVED: OnceLock<Contaminated> = OnceLock::new();
+    SOLVED.get_or_init(|| {
+        let mut f = fixture(42, 0.0);
+        let mut extent = Vec::new();
+        let mut outliers = Vec::new();
+        // Continue the positive lane's two side lines 0.5 m past the free-throw end.
+        for i in [0, 1, 2, 13] {
+            for (j, y) in [-1.83, 1.83].into_iter().enumerate() {
+                let curve = CentreCurve::Segment {
+                    a: [14.33, y],
+                    b: [8.54, y],
+                };
+                let px = visible(&f.truth[i], &f.surface, [8.04, y]).unwrap();
+                let label = format!("injected-extent-{i}-{j}");
+                extent.push((f.input.frames[i].id.clone(), label.clone()));
+                f.input.frames[i].obs.push(Observation {
+                    px,
+                    target: Target::Curve(curve),
+                    label,
+                });
+            }
+        }
+        for i in [0, 5, 10, 13, 19] {
+            let mut obs = f.input.frames[i]
+                .obs
+                .iter()
+                .find(|o| matches!(o.target, Target::Point(_)))
+                .unwrap()
+                .clone();
+            obs.px.u += 15.0;
+            obs.px.v -= 15.0;
+            obs.label = format!("injected-outlier-{i}");
+            outliers.push((f.input.frames[i].id.clone(), obs.label.clone()));
+            f.input.frames[i].obs.push(obs);
+        }
+        let mut sparse = f.input.frames[19].clone();
+        sparse.id = "sparse-frame".into();
+        sparse.obs.truncate(3);
+        f.input.frames.push(sparse);
+        let fit = calibrate(&f.input).unwrap();
+        println!("contaminated fixture: injected extent = {}, injected outliers = {}, dropped extent = {}, dropped outliers = {}, skipped = {}", extent.len(), outliers.len(), fit.dropped.iter().filter(|d| matches!(d.reason, DropReason::OutsideExtent { .. })).count(), fit.dropped.iter().filter(|d| matches!(d.reason, DropReason::Outlier { .. })).count(), fit.skipped.len());
+        (f, fit, extent, outliers)
+    })
+}
+
+#[test]
+fn skips_a_frame_with_too_few_residuals() {
+    let (_, fit, _, _) = solved_contaminated();
+    assert_eq!(fit.skipped.len(), 1);
+    assert_eq!(fit.skipped[0].frame, "sparse-frame");
+    assert!(fit.skipped[0].reason.contains("scalar residuals"));
+    assert!(fit.frames.iter().all(|f| f.id != "sparse-frame"));
+}
+
+#[test]
+fn drops_curve_samples_beyond_the_painted_extent() {
+    let (f, fit, injected, _) = solved_contaminated();
+    for (frame, label) in injected {
+        let dropped: Vec<_> = fit
+            .dropped
+            .iter()
+            .filter(|d| &d.frame == frame && &d.label == label)
+            .collect();
+        assert_eq!(dropped.len(), 1);
+        assert!(
+            matches!(dropped[0].reason, DropReason::OutsideExtent { by_m } if (0.45..0.55).contains(&by_m))
+        );
+    }
+    assert_mount(f, fit);
+    assert_lenses(f, fit);
+    assert_fixed_grid(f, fit);
+    for frame in &fit.frames {
+        assert_eq!(
+            frame.dropped,
+            fit.dropped.iter().filter(|d| d.frame == frame.id).count()
+        );
+    }
+}
+
+#[test]
+fn drops_gross_outliers() {
+    let (f, fit, _, injected) = solved_contaminated();
+    for (frame, label) in injected {
+        let dropped: Vec<_> = fit
+            .dropped
+            .iter()
+            .filter(|d| &d.frame == frame && &d.label == label)
+            .collect();
+        assert_eq!(dropped.len(), 1);
+        assert!(
+            matches!(dropped[0].reason, DropReason::Outlier { sigmas } if sigmas > CalSettings::DEFAULT.outlier_sigmas)
+        );
+    }
+    assert_mount(f, fit);
+    assert_lenses(f, fit);
+    assert_fixed_grid(f, fit);
+}
+
+#[test]
+fn solve_frame_pose_recovers_a_held_out_frame() {
+    let (f, fit) = solved_flat();
+    let lens = &fit.lenses[0].profile;
+    let true_ptz = aimed(&f.mount, [-3.0, 1.0], 2700.0, &f.surface);
+    let truth = CameraModel::from_profile(f.mount.clone(), &f.profiles[0], true_ptz).unwrap();
+    let obs = observations(&truth, &f.surface, &f.curves, &mut SplitMix64::new(71));
+    for approx in [
+        None,
+        Some(Ptz {
+            pan_rad: true_ptz.pan_rad + 0.01,
+            tilt_rad: true_ptz.tilt_rad - 0.01,
+            focal_px: 2800.0,
+        }),
+    ] {
+        let (ptz, distortion, rms, count) = super::solve::solve_frame_pose(
+            &fit.mount.mount,
+            lens,
+            &fit.crown.surface,
+            f.input.raster,
+            &obs,
+            approx,
+        )
+        .unwrap();
+        assert_eq!(distortion, lens.distortion_at(ptz.focal_px).unwrap());
+        assert_eq!(
+            count,
+            obs.iter()
+                .map(|o| if matches!(o.target, Target::Point(_)) {
+                    2
+                } else {
+                    1
+                })
+                .sum::<usize>()
+        );
+        assert!(rms < 0.3);
+        let recovered = CameraModel::from_profile(fit.mount.mount.clone(), lens, ptz).unwrap();
+        let errors: Vec<_> = f
+            .curves
+            .iter()
+            .flat_map(|&curve| {
+                let n = (length(curve) / 0.25).ceil() as usize;
+                (0..=n)
+                    .filter_map(|k| {
+                        let xy = at(curve, k as f64 / n as f64);
+                        visible(&truth, &f.surface, xy).map(|p| {
+                            p.distance(
+                                recovered
+                                    .project(
+                                        fit.crown.surface.point(SurfacePoint::new(xy[0], xy[1])),
+                                    )
+                                    .unwrap(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let true_rms = (errors.iter().map(|e| e * e).sum::<f64>() / errors.len() as f64).sqrt();
+        println!(
+            "held-out frame true reprojection RMS = {true_rms:.6} px; fitted residual RMS = {rms:.6} px; rows = {count}"
+        );
+        assert!(true_rms < 0.5);
+    }
+    assert!(matches!(
+        super::solve::solve_frame_pose(
+            &fit.mount.mount,
+            lens,
+            &fit.crown.surface,
+            f.input.raster,
+            &obs[..2],
+            None
+        ),
+        Err(CalError::TooFewObservations { .. })
+    ));
+    let mut narrow = lens.clone();
+    narrow.focal_range_px = (3000.0, 4000.0);
+    assert!(matches!(
+        super::solve::solve_frame_pose(
+            &fit.mount.mount,
+            &narrow,
+            &fit.crown.surface,
+            f.input.raster,
+            &obs,
+            Some(true_ptz)
+        ),
+        Err(CalError::FocalOutsideProfile { .. })
+    ));
+}
+
+#[test]
+fn sweep_head_is_shared_and_lenses_cannot_mix() {
+    let (f, fit) = solved_flat();
+    for lens in ["lens1", "lens1-x2"] {
+        let steps: Vec<_> = fit
+            .frames
+            .iter()
+            .filter(|fr| fr.lens == lens && matches!(fr.role, FrameRole::Sweep { .. }))
+            .collect();
+        assert_eq!(steps.len(), 5);
+        assert!(
+            steps.iter().all(|s| s.ptz.pan_rad == steps[0].ptz.pan_rad
+                && s.ptz.tilt_rad == steps[0].ptz.tilt_rad)
+        );
+    }
+    let mut input = f.input.clone();
+    input.frames[1].lens = "lens1-x2".into();
+    assert!(matches!(calibrate(&input), Err(CalError::BadInput { .. })));
+    input = f.input.clone();
+    input.frames[0].role = FrameRole::Sweep {
+        sweep: String::new(),
+    };
+    assert!(matches!(calibrate(&input), Err(CalError::BadInput { .. })));
 }
 
 #[test]

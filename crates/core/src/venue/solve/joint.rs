@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Frame {
     pub source: usize,
     pub lens: usize,
+    /// Pan/tilt block, shared by a locked shot or a named sweep.
     pub block: usize,
+    pub focal: usize,
     pub k: Option<usize>,
     pub kept: Vec<bool>,
     pub active: Vec<(usize, usize)>,
@@ -68,7 +70,8 @@ impl<'a> Joint<'a> {
             let n = usable
                 .iter()
                 .filter(|&&i| {
-                    input.frames[i].lens == *name && input.frames[i].role == FrameRole::Sweep
+                    input.frames[i].lens == *name
+                        && matches!(input.frames[i].role, FrameRole::Sweep { .. })
                 })
                 .count();
             if n < input.settings.min_sweep_steps {
@@ -103,10 +106,40 @@ impl<'a> Joint<'a> {
             };
             groups.entry(key).or_default().push(i);
         }
+        // Independent searches use the complete same grid and produce seeds
+        // in stable group order. Bound threads so large annotation sets cannot
+        // create one OS thread per frame (this is offline, not the live path).
+        let groups: Vec<_> = groups.into_values().collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        let mut seeds = Vec::with_capacity(groups.len());
+        for batch in groups.chunks(workers) {
+            let batch_seeds = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|sources| {
+                        scope.spawn(move || {
+                            let observations =
+                                sources.iter().flat_map(|&i| &input.frames[i].obs).collect();
+                            initialise(input, observations).filter(|(_, rms)| *rms <= 20.0)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| CalError::NoConvergence {
+                            detail: "initialisation worker panicked".into(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?;
+            seeds.extend(batch_seeds);
+        }
         let mut frames = Vec::new();
-        for sources in groups.values() {
-            let observations = sources.iter().flat_map(|&i| &input.frames[i].obs).collect();
-            let seed = initialise(input, observations).filter(|(_, rms)| *rms <= 20.0);
+        let mut sweep_heads = BTreeMap::new();
+        for (sources, seed) in groups.iter().zip(seeds) {
             let Some((seed, _)) = seed else {
                 for &i in sources {
                     skipped.push(SkippedFrame {
@@ -116,9 +149,22 @@ impl<'a> Joint<'a> {
                 }
                 continue;
             };
-            let block = x.len();
-            x.extend(seed);
-            steps.extend([1e-7; 3]);
+            let block = if let FrameRole::Sweep { sweep } = &input.frames[sources[0]].role {
+                *sweep_heads.entry(sweep).or_insert_with(|| {
+                    let block = x.len();
+                    x.extend_from_slice(&seed[..2]);
+                    steps.extend([1e-7; 2]);
+                    block
+                })
+            } else {
+                let block = x.len();
+                x.extend_from_slice(&seed[..2]);
+                steps.extend([1e-7; 2]);
+                block
+            };
+            let focal = x.len();
+            x.push(seed[2]);
+            steps.push(1e-7);
             for &source in sources {
                 let f = &input.frames[source];
                 let lens = lenses
@@ -127,7 +173,7 @@ impl<'a> Joint<'a> {
                     .ok_or_else(|| CalError::BadInput {
                         detail: "missing lens layout".into(),
                     })?;
-                let k = if f.role == FrameRole::Sweep {
+                let k = if matches!(f.role, FrameRole::Sweep { .. }) {
                     let k = x.len();
                     x.extend([0.0; 2]);
                     steps.extend([1e-6; 2]);
@@ -140,6 +186,7 @@ impl<'a> Joint<'a> {
                     source,
                     lens,
                     block,
+                    focal,
                     k,
                     kept: vec![true; f.obs.len()],
                     active: Vec::new(),
@@ -158,12 +205,13 @@ impl<'a> Joint<'a> {
             for (i, f) in frames.iter().enumerate() {
                 column[i] = k < 7
                     || (lenses[f.lens].pp..lenses[f.lens].pp + 2).contains(&k)
-                    || (f.block..f.block + 3).contains(&k)
+                    || (f.block..f.block + 2).contains(&k)
+                    || k == f.focal
                     || f.k.is_some_and(|s| (s..s + 2).contains(&k));
                 if f.k.is_none() {
                     column[i] |= lenses[f.lens].sweeps.iter().any(|&s| {
                         let sweep = &frames[s];
-                        k == sweep.block + 2 || sweep.k.is_some_and(|s| (s..s + 2).contains(&k))
+                        k == sweep.focal || sweep.k.is_some_and(|s| (s..s + 2).contains(&k))
                     });
                 }
             }
@@ -205,7 +253,7 @@ impl<'a> Joint<'a> {
             .iter()
             .map(|&i| &self.frames[i])
             .collect();
-        samples.sort_by(|a, b| x[a.block + 2].total_cmp(&x[b.block + 2]));
+        samples.sort_by(|a, b| x[a.focal].total_cmp(&x[b.focal]));
         let at = |s: &Frame| {
             s.k.map_or(RadialDistortion::NONE, |k| RadialDistortion {
                 k1: x[k],
@@ -215,16 +263,15 @@ impl<'a> Joint<'a> {
         let Some(first) = samples.first() else {
             return RadialDistortion::NONE;
         };
-        let focal = x[frame.block + 2];
-        if focal <= x[first.block + 2] {
+        let focal = x[frame.focal];
+        if focal <= x[first.focal] {
             return at(first);
         }
         for pair in samples.windows(2) {
             let a = pair[0];
             let b = pair[1];
-            if focal <= x[b.block + 2] {
-                let t =
-                    ((focal - x[a.block + 2]) / (x[b.block + 2] - x[a.block + 2])).clamp(0.0, 1.0);
+            if focal <= x[b.focal] {
+                let t = ((focal - x[a.focal]) / (x[b.focal] - x[a.focal])).clamp(0.0, 1.0);
                 let ka = at(a);
                 let kb = at(b);
                 return RadialDistortion {
@@ -236,6 +283,10 @@ impl<'a> Joint<'a> {
         samples.last().map_or(RadialDistortion::NONE, |s| at(s))
     }
 
+    pub fn ptz(&self, x: &[f64], frame: &Frame) -> Ptz {
+        ptz(&[x[frame.block], x[frame.block + 1], x[frame.focal]])
+    }
+
     pub fn camera(&self, x: &[f64], i: usize) -> CameraModel {
         let f = &self.frames[i];
         let pp = self.lenses[f.lens].pp;
@@ -243,7 +294,7 @@ impl<'a> Joint<'a> {
             self.mount(x),
             self.input.raster,
             ImagePoint::new(x[pp], x[pp + 1]),
-            ptz(&x[f.block..]),
+            self.ptz(x, f),
             self.distortion(x, f),
         )
     }
