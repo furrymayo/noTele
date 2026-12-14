@@ -221,9 +221,9 @@ pub struct Sums {
     pub frames: u64,
     /// Reflection pixels (card M2-14, D-038 d; court clips): over
     /// footprint pixels with a non-zero reflection mask `r` and no
-    /// occluder (`m = 0`), `Σ r` and `Σ r k` (reflection weight the keyer
+    /// occluder (`m = 0`), `Σ r` and `Σ r (1 - k)` (reflection weight the keyer
     /// classified as occluder) and the hard count of such pixels with
-    /// `k >= 0.5`. Reflections are floor, so these are holes by cause.
+    /// `k < 0.5`. Reflections are floor, so these are holes by cause.
     pub reflection: f64,
     pub reflection_as_occluder: f64,
     pub reflection_px: u64,
@@ -251,7 +251,7 @@ impl Sums {
         self.reflection_px_as_occluder_hard += o.reflection_px_as_occluder_hard;
     }
 
-    /// `Σ r k / Σ r`: the share of reflection weight keyed as occluder
+    /// `Σ r (1 - k) / Σ r`: the share of reflection weight keyed as occluder
     /// (0 when there is no reflection).
     pub fn reflection_as_occluder_of_reflection(&self) -> f64 {
         ratio(self.reflection_as_occluder, self.reflection)
@@ -432,6 +432,7 @@ fn accumulate(
     let w = fp.width as usize;
     let mut painted = 0.0;
     let mut holes = 0.0;
+    let mut holes_incl_reflections = 0.0;
     let mut f = 0u64;
     for (i, inside) in fp.mask.iter().enumerate() {
         if *inside == 0 {
@@ -443,7 +444,7 @@ fn accumulate(
         let mk = m * k;
         let hole = (1.0 - m) * (1.0 - k);
         painted += mk;
-        sums.holes_incl_reflections += hole;
+        holes_incl_reflections += hole;
         if reflection.is_none_or(|r| r[i] == 0) {
             holes += hole;
         }
@@ -482,6 +483,7 @@ fn accumulate(
     sums.footprint += f;
     sums.painted += painted;
     sums.holes += holes;
+    sums.holes_incl_reflections += holes_incl_reflections;
     sums.frames += 1;
     (ratio(painted, f as f64), ratio(holes, f as f64))
 }
@@ -1253,6 +1255,27 @@ pub fn main(args: &[String]) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_pixel_holes_preserve_frame_sum_order_without_reflections() {
+        let fp = Footprint {
+            width: 32,
+            height: 1,
+            mask: vec![1; 32],
+            field_xy: vec![[0.0; 2]; 32],
+            count: 32,
+        };
+        let cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(1),
+        );
+        let truth: Vec<u16> = (0..32).map(|i| (i * 1237) as u16).collect();
+        let key: Vec<u16> = (0..32).map(|i| (i * 937) as u16).collect();
+        let mut sums = Sums::default();
+        for _ in 0..5 {
+            accumulate(&mut sums, &fp, &truth, &key, &cam, &[], Some(&[0; 32]));
+        }
+        assert_eq!(sums.holes_incl_reflections, sums.holes);
+    }
 
     #[test]
     fn court_holes_exclude_reflections_without_changing_the_denominator() {
