@@ -623,7 +623,7 @@ fn hand_evaluation_reports_outside_profile_range_and_keeps_good_frames() {
             .find_map(|s| s.strip_prefix("held-out held.json#2: not evaluable: focal "))
             .unwrap();
         let (focal, range) = refusal
-            .split_once(" px outside the measured profile range ")
+            .split_once(" px outside the written profile range ")
             .unwrap();
         let focal: f64 = focal.parse().unwrap();
         assert_eq!(range, format!("[{lo}, {hi}] px"));
@@ -731,6 +731,12 @@ fn venue_writer_decodes_a_bound_movie_and_persists_reference_evidence() {
         skipped: vec![],
         dropped: vec![],
         residual_px_rms: 0.01,
+        error_model: notele_core::venue::ErrorModel {
+            within_px: 0.01,
+            between_px: 0.0,
+            between_estimated_px: 0.0,
+            clusters: 3,
+        },
         iterations: 1,
         notes: vec![],
     };

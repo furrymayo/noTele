@@ -111,6 +111,23 @@ pub struct CalSettings {
     pub min_sweep_steps: usize,
     /// ... spanning at least this ratio of largest to smallest focal length.
     pub min_zoom_ratio: f64,
+    /// Sorted focals within this ratio of the knot's smallest focal merge
+    /// into one sweep knot (bounded span, not chained adjacent ratios); the
+    /// written range is `(fmin / ratio, fmax * ratio)`, holding end distortion.
+    /// Default 1.01: one mechanical zoom position scatters under fitting noise
+    /// (1799.6/1799.7 versus 1800 px, about 0.02% in the synthetic proof).
+    /// The existing 1% knot resolution is also the end tolerance, at least
+    /// 50 times that scatter, not an assumption that held-end error is small:
+    /// corner checks and truth comparisons cover the entire written range.
+    /// Must be finite, greater than 1.0 and at most 1.05 (D-049).
+    pub focal_end_ratio: f64,
+    /// Minimum shared marking-bias sigma in pixels, finite and nonnegative.
+    /// Default 0.05: the snap's documented +/-0.086 px per-line pixel-phase
+    /// bias (D-028; measured placed-position RMS 0.055 px, STATUS M2-02)
+    /// has sigma 0.086/sqrt(3) = 0.0497 px as a uniform error, rounded up.
+    /// Bias absorbed into the fit cannot be recovered from its residuals;
+    /// a larger estimated component takes over. Real snap bias is M2-13b.
+    pub bias_floor_px: f64,
     /// A curve sample whose surface position lies beyond its marking's
     /// painted extent by more than this, after a fit, is dropped and
     /// counted (M2-13a A2 follow-up).
@@ -130,6 +147,8 @@ impl CalSettings {
         min_residuals_per_frame: 8,
         min_sweep_steps: 3,
         min_zoom_ratio: 1.5,
+        focal_end_ratio: 1.01,
+        bias_floor_px: 0.05,
         extent_tolerance_m: 0.10,
         outlier_sigmas: 5.0,
         crown_significance: 2.0,
@@ -176,8 +195,9 @@ pub struct StepFit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LensFit {
     pub lens: String,
-    /// Passes [`LensProfile::check`]; its focal range is the range the
-    /// sweep covered, never extrapolated.
+    /// Passes [`LensProfile::check`]; its fitted swept range is widened by
+    /// [`CalSettings::focal_end_ratio`], with distortion held at the end
+    /// samples there. Corner validation covers the whole written range.
     pub profile: LensProfile,
     /// Standard errors of the principal point, pixels.
     pub principal_point_se_px: [f64; 2],
@@ -208,8 +228,10 @@ pub struct FixedPoseFit {
     /// Over `(pan_rad, tilt_rad, ln focal_px)`: the shot's block of the
     /// joint calibration covariance (so it carries the mount's, principal
     /// point's and lens profile's own uncertainty, not only the pose's given
-    /// them), scaled by the fit's residual variance. Conservative when used
-    /// with the recovered mount, which is correlated with it.
+    /// them), using absorption-aware within/between marking-error moments
+    /// and the shared snap-bias floor (D-049).
+    /// All frames of a locked shot share image-group marking biases.
+    /// This is marginal uncertainty, not conditioning on the recovered mount.
     pub covariance: PoseCovariance,
     pub quality: SolveQuality,
     /// The tuning frames it was solved from.
@@ -254,6 +276,25 @@ pub struct SkippedFrame {
     pub reason: String,
 }
 
+/// Estimated observation error components used by every reported covariance
+/// and standard error (D-049). Exchangeable rows share a bias within each
+/// (image group, marking label, residual component) cluster; components are
+/// estimated globally by exact linearised residual moment equations that
+/// account for fit absorption (no extra N/(N-p) scaling). The shared sigma
+/// used is at least the documented snap-bias floor. Priors are not clustered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ErrorModel {
+    /// Independent within-cluster standard deviation, pixels.
+    pub within_px: f64,
+    /// Shared between-cluster bias sigma actually used, pixels: the larger
+    /// of the estimated component and [`CalSettings::bias_floor_px`].
+    pub between_px: f64,
+    /// Estimated shared marking-bias sigma before the documented snap floor.
+    pub between_estimated_px: f64,
+    /// Number of nonempty observation-row clusters, not image groups.
+    pub clusters: usize,
+}
+
 /// The whole result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Calibration {
@@ -266,6 +307,9 @@ pub struct Calibration {
     pub dropped: Vec<Dropped>,
     /// Over every kept scalar residual, pixels.
     pub residual_px_rms: f64,
+    /// Observation components used for every reported SE and covariance.
+    /// Printed by calibration; the schema-1 venue format is unchanged.
+    pub error_model: ErrorModel,
     pub iterations: u32,
     /// Plain statements about what the data could not determine (for
     /// example a nodal offset not separable from the rotation centre).

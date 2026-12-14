@@ -369,7 +369,8 @@ impl<'a> Joint<'a> {
                 k2: x[k + 1],
             })
         };
-        // The published profile merges returning holds within 1% in focal.
+        // The published profile merges returning holds within a bounded
+        // focal span from the knot's smallest focal (1% by default).
         // Apply the same knot resolution while evaluating its consumers:
         // otherwise independently fitted k values can form an arbitrarily
         // steep, near-zero-width interval as two holds exchange order. Central
@@ -381,7 +382,8 @@ impl<'a> Joint<'a> {
         while begin < samples.len() {
             let mut end = begin + 1;
             while end < samples.len()
-                && (x[samples[end].focal] - x[samples[begin].focal]).exp() < 1.01
+                && (x[samples[end].focal] - x[samples[begin].focal]).exp()
+                    < self.input.settings.focal_end_ratio
             {
                 end += 1;
             }
@@ -534,6 +536,95 @@ impl Problem for Joint<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_zoom_uses_span_bounded_knots_in_fit_report_and_file() {
+        let focals = [1000.0_f64, 1006.0, 1012.0, 1018.0];
+        let input = CalInput {
+            camera: crate::CameraId("bounded".into()),
+            raster: crate::geometry::ImageSize::HD_1080,
+            approx_centre: FieldPoint::new(0.0, -15.0, 7.0),
+            crown_half_width_m: 7.62,
+            frames: (0..4)
+                .map(|i| CalFrame {
+                    id: format!("hold-{i}"),
+                    role: FrameRole::Sweep {
+                        sweep: "one".into(),
+                    },
+                    lens: "optic".into(),
+                    obs: Vec::new(),
+                })
+                .collect(),
+            settings: CalSettings {
+                min_zoom_ratio: 1.001,
+                ..CalSettings::DEFAULT
+            },
+        };
+        let mut x = Vec::new();
+        for (i, f) in focals.into_iter().enumerate() {
+            x.extend([f.ln(), 0.01 * (i + 1) as f64, 0.0]);
+        }
+        x.extend([960.0, 540.0, 1000.0_f64.ln()]);
+        let frame = |source, focal, k| Frame {
+            source,
+            lens: 0,
+            block: 0,
+            focal,
+            k,
+            kept: Vec::new(),
+            active: Vec::new(),
+            start: 3 * source,
+            end: 3 * source + 3,
+        };
+        let joint = Joint {
+            input: &input,
+            frames: (0..4).map(|i| frame(i, 3 * i, Some(3 * i + 1))).collect(),
+            lenses: vec![Lens {
+                name: "optic".into(),
+                pp: 12,
+                sweeps: (0..4).collect(),
+            }],
+            steps: vec![1.0; x.len()],
+            observation_rows: 0,
+            total_rows: 0,
+            touches: Vec::new(),
+        };
+        let moving = frame(0, 14, None);
+        assert!((joint.distortion(&x, &moving).k1 - 0.015).abs() < 1e-12);
+        x[14] = 1018.0_f64.ln();
+        assert!((joint.distortion(&x, &moving).k1 - 0.035).abs() < 1e-12);
+        let fit = super::super::super::lm::Fit {
+            x,
+            residuals: vec![0.2; 12],
+            jacobian: Vec::new(),
+            iterations: 0,
+        };
+        let lenses =
+            super::super::report::profiles(&joint, &fit, &vec![0.01; fit.x.len()]).unwrap();
+        let lens = &lenses[0];
+        let expected = [
+            ((1000.0_f64.ln() + 1006.0_f64.ln()) / 2.0).exp(),
+            ((1012.0_f64.ln() + 1018.0_f64.ln()) / 2.0).exp(),
+        ];
+        assert_eq!(
+            lens.profile
+                .samples
+                .iter()
+                .map(|s| s.focal_px)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let file = crate::venue::file::LensFile::from_fit(lens, 1.0);
+        assert_eq!(
+            file.samples.iter().map(|s| s.k1).collect::<Vec<_>>(),
+            vec![0.015, 0.035]
+        );
+        assert_eq!(
+            file.samples.iter().map(|s| s.residuals).collect::<Vec<_>>(),
+            vec![6, 6]
+        );
+        file.to_toml().unwrap();
+    }
 
     #[test]
     fn returning_sweep_holds_use_one_continuous_profile_knot() {
