@@ -9,7 +9,8 @@
 //! `truth.jsonl`; the exact matte gives the occluder weight `m` per pixel
 //! (paintable truth `t = 1 - m`); the **footprint** is the set of pixels
 //! whose centre ray through the truth camera meets the surface inside the
-//! field extent ([`footprint`]); the GPU keyer runs with that footprint as
+//! field extent ([`footprint`]); on hardwood this is intersected with the
+//! union of the resolved logo-area bounds grown by 0.5 m. The GPU keyer runs with that footprint as
 //! its mask and gives the key `k` per pixel (filtered matte / 65535) and
 //! `MatteStats`, which are checked against a CPU recount of the GPU's own
 //! matte (exact).
@@ -18,7 +19,10 @@
 //! the worst frame), `F` = footprint pixel count:
 //!
 //! - gate: `occluder_painted = Σ m k / F <= 0.005`,
-//!   `field_holes = Σ (1 - m)(1 - k) / F <= 0.02`;
+//!   `field_holes = Σ (1 - m)(1 - k) / F <= 0.02`; on courts this sum
+//!   excludes nonzero reflection-mask pixels, keeping the same F, and the
+//!   D-046(g) reflection-weight hole ratio is gated at <= 0.05. The old
+//!   all-pixel holes and the whole court are reported separately;
 //! - reported: `occluder_painted_of_occluder = Σ m k / Σ m`,
 //!   `field_holes_of_field = Σ (1 - m)(1 - k) / Σ (1 - m)`, hard counts on
 //!   pure pixels (`m` exactly 0 or 1) with `k >= 0.5` / `k < 0.5`,
@@ -36,6 +40,7 @@
 
 use super::clip::{OccluderShape, SynthClip};
 use super::footprint::{self, Footprint};
+use super::regions::{self, RegionRect};
 use super::sheet::{self, Tile};
 use super::{GpuKeyer, Keyed};
 use crate::report::context::{Context, ProcessEnv};
@@ -56,6 +61,8 @@ pub const TEST_ID: &str = "T-MATTE";
 pub const OCCLUDER_PAINTED_LIMIT: f64 = 0.005;
 /// ACCEPTANCE T-MATTE: field pixels keyed foreground, of footprint pixels.
 pub const FIELD_HOLES_LIMIT: f64 = 0.02;
+/// Provisional court reflection-hole threshold, ACCEPTANCE §10.3.
+pub const REFLECTION_HOLES_LIMIT: f64 = 0.05;
 /// Rows of the contact sheet.
 pub const SHEET_FRAMES: usize = 6;
 /// Half width of the preview stripe, metres.
@@ -64,11 +71,13 @@ pub const RESULTS: &str = "eval-matte.json";
 
 pub const USAGE: &str = "\
 eval matte <clip dir | dir of clip dirs | suite dir or MANIFEST.json> [--preset <file>]
-           [--contact-sheet <file.ppm>] [--threads <n>]";
+           [--contact-sheet <file.ppm>] [--threads <n>] [--graphics <file>] [--out <file>]";
 
 struct Args {
     path: PathBuf,
     preset: Option<PathBuf>,
+    graphics: Option<PathBuf>,
+    out: Option<PathBuf>,
     contact_sheet: Option<PathBuf>,
     threads: usize,
 }
@@ -76,11 +85,24 @@ struct Args {
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut path = None;
     let mut preset = None;
+    let mut graphics = None;
+    let mut out = None;
     let mut contact_sheet = None;
     let mut threads = 0usize;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--graphics" | "--out" => {
+                let value = PathBuf::from(
+                    it.next()
+                        .ok_or_else(|| format!("eval matte: {a} needs a value"))?,
+                );
+                if a == "--graphics" {
+                    graphics = Some(value);
+                } else {
+                    out = Some(value);
+                }
+            }
             "--preset" => {
                 preset = Some(PathBuf::from(
                     it.next().ok_or("eval matte: --preset needs a value")?,
@@ -111,6 +133,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(Args {
         path: path.ok_or_else(|| format!("eval matte: name the clips\n{USAGE}"))?,
         preset,
+        graphics,
+        out,
         contact_sheet,
         threads,
     })
@@ -184,6 +208,8 @@ pub struct Sums {
     pub painted: f64,
     /// Σ (1 - m)(1 - k).
     pub holes: f64,
+    /// Old all-pixel Σ (1 - m)(1 - k), including reflections.
+    pub holes_incl_reflections: f64,
     /// Σ m.
     pub occluder: f64,
     pub pure_occluder: u64,
@@ -195,9 +221,9 @@ pub struct Sums {
     pub frames: u64,
     /// Reflection pixels (card M2-14, D-038 d; court clips): over
     /// footprint pixels with a non-zero reflection mask `r` and no
-    /// occluder (`m = 0`), `Σ r` and `Σ r k` (reflection weight the keyer
+    /// occluder (`m = 0`), `Σ r` and `Σ r (1 - k)` (reflection weight the keyer
     /// classified as occluder) and the hard count of such pixels with
-    /// `k >= 0.5`. Reflections are floor, so these are holes by cause.
+    /// `k < 0.5`. Reflections are floor, so these are holes by cause.
     pub reflection: f64,
     pub reflection_as_occluder: f64,
     pub reflection_px: u64,
@@ -209,6 +235,7 @@ impl Sums {
         self.footprint += o.footprint;
         self.painted += o.painted;
         self.holes += o.holes;
+        self.holes_incl_reflections += o.holes_incl_reflections;
         self.occluder += o.occluder;
         self.pure_occluder += o.pure_occluder;
         self.pure_occluder_painted += o.pure_occluder_painted;
@@ -224,7 +251,7 @@ impl Sums {
         self.reflection_px_as_occluder_hard += o.reflection_px_as_occluder_hard;
     }
 
-    /// `Σ r k / Σ r`: the share of reflection weight keyed as occluder
+    /// `Σ r (1 - k) / Σ r`: the share of reflection weight keyed as occluder
     /// (0 when there is no reflection).
     pub fn reflection_as_occluder_of_reflection(&self) -> f64 {
         ratio(self.reflection_as_occluder, self.reflection)
@@ -405,6 +432,7 @@ fn accumulate(
     let w = fp.width as usize;
     let mut painted = 0.0;
     let mut holes = 0.0;
+    let mut holes_incl_reflections = 0.0;
     let mut f = 0u64;
     for (i, inside) in fp.mask.iter().enumerate() {
         if *inside == 0 {
@@ -416,7 +444,10 @@ fn accumulate(
         let mk = m * k;
         let hole = (1.0 - m) * (1.0 - k);
         painted += mk;
-        holes += hole;
+        holes_incl_reflections += hole;
+        if reflection.is_none_or(|r| r[i] == 0) {
+            holes += hole;
+        }
         sums.occluder += m;
         if truth[i] == 65535 {
             sums.pure_occluder += 1;
@@ -452,6 +483,7 @@ fn accumulate(
     sums.footprint += f;
     sums.painted += painted;
     sums.holes += holes;
+    sums.holes_incl_reflections += holes_incl_reflections;
     sums.frames += 1;
     (ratio(painted, f as f64), ratio(holes, f as f64))
 }
@@ -459,6 +491,9 @@ fn accumulate(
 /// One clip's results.
 pub struct ClipResult {
     pub id: String,
+    /// The unfiltered field footprint, informational on court clips.
+    pub field: Option<Sums>,
+    pub regions: Option<Vec<RegionRect>>,
     pub sums: Sums,
     pub worst_painted: Worst,
     pub worst_holes: Worst,
@@ -489,10 +524,42 @@ fn sheet_row(planar: &Planar, keyed: &Keyed, truth: &[u16], fp: &Footprint) -> V
     ]
 }
 
+fn clip_regions(clip: &Value, graphics: &Path) -> Result<Option<Vec<RegionRect>>, String> {
+    if clip["shot"]["court"].is_null() {
+        return Ok(None);
+    }
+    if clip["shot"]["court"]["floor"] != "hardwood" {
+        return Err("clip.json: shot.court.floor must be hardwood".into());
+    }
+    let preset = clip["preset"]["name"]
+        .as_str()
+        .ok_or("clip.json: preset.name missing")?;
+    let params = clip["preset"]["params"]
+        .as_array()
+        .ok_or("clip.json: preset.params missing")?
+        .iter()
+        .map(|p| {
+            Ok((
+                p["name"]
+                    .as_str()
+                    .ok_or("clip.json: preset.params.name must be a string")?
+                    .to_owned(),
+                p["value"]
+                    .as_str()
+                    .ok_or("clip.json: preset.params.value must be a string")?
+                    .to_owned(),
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let (_, reference) = crate::synth::resolve_preset_with(preset, &params)?;
+    let sport = crate::synth::load_sport(&reference)?;
+    Ok(Some(regions::plate_regions(graphics, &sport)?))
+}
+
 fn eval_clip(
     dir: &Path,
     keyer: &mut GpuKeyer,
-    threads: usize,
+    settings: (usize, &Path),
     sheet_at: &[u32],
     integrity: &mut Integrity,
     rows: &mut Vec<Vec<Tile>>,
@@ -508,6 +575,8 @@ fn eval_clip(
             integrity.missing_files += 1;
             return Ok(ClipResult {
                 id,
+                field: None,
+                regions: None,
                 sums: Sums::default(),
                 worst_painted: Worst::default(),
                 worst_holes: Worst::default(),
@@ -515,6 +584,9 @@ fn eval_clip(
             });
         }
     };
+    let (threads, graphics) = settings;
+    let regions = clip_regions(&clip.clip, graphics)?;
+    let mut field = regions.as_ref().map(|_| Sums::default());
     let mut sums = Sums::default();
     let mut worst_painted = Worst::default();
     let mut worst_holes = Worst::default();
@@ -565,7 +637,13 @@ fn eval_clip(
             integrity.size_mismatches += 1;
             continue;
         }
-        let fp = footprint::footprint(&cam, &clip.surface, &clip.extent, threads);
+        let fp = footprint::footprint_regions(
+            &cam,
+            &clip.surface,
+            &clip.extent,
+            regions.as_deref(),
+            threads,
+        );
         let keyed = keyer.key(&planar, Some(&fp.mask), u64::from(n))?;
         let cpu = recount(&keyed.matte, Some(&fp.mask));
         if cpu != keyed.counts {
@@ -578,8 +656,13 @@ fn eval_clip(
         let occs = project_occluders(&cam, &clip.occluders, &line["occluders"]);
         // The reflection mask of a court clip (D-038 d): a missing or
         // misshapen file is an integrity failure, not a skip.
-        let reflection = if clip.has_reflection() {
-            match clip.reflection(n) {
+        let reflection = if regions.is_some() {
+            let read = if clip.has_reflection() {
+                clip.reflection(n)
+            } else {
+                Err("court clip is missing its reflection directory".into())
+            };
+            match read {
                 Ok(r) => Some(r),
                 Err(e) => {
                     eprintln!("eval matte: {id} frame {n}: {e}");
@@ -599,6 +682,18 @@ fn eval_clip(
             &occs,
             reflection.as_deref(),
         );
+        if let Some(field) = &mut field {
+            let full = footprint::footprint(&cam, &clip.surface, &clip.extent, threads);
+            accumulate(
+                field,
+                &full,
+                &truth,
+                &keyed.matte,
+                &cam,
+                &occs,
+                reflection.as_deref(),
+            );
+        }
         if fp_painted > worst_painted.value || n == 0 {
             worst_painted = Worst {
                 frame: n,
@@ -631,6 +726,8 @@ fn eval_clip(
     }
     Ok(ClipResult {
         id,
+        field,
+        regions,
         sums,
         worst_painted,
         worst_holes,
@@ -647,7 +744,12 @@ fn mean_max(v: &[f64]) -> (f64, f64) {
     (mean, max)
 }
 
-fn sums_json(s: &Sums, worst_painted: Option<Worst>, worst_holes: Option<Worst>) -> Value {
+fn sums_json(
+    s: &Sums,
+    worst_painted: Option<Worst>,
+    worst_holes: Option<Worst>,
+    court: bool,
+) -> Value {
     let by_colour: serde_json::Map<String, Value> = s
         .painted_by_colour
         .iter()
@@ -662,7 +764,7 @@ fn sums_json(s: &Sums, worst_painted: Option<Worst>, worst_holes: Option<Worst>)
             )
         })
         .collect();
-    json!({
+    let mut result = json!({
         "frames": s.frames,
         "footprint_px": s.footprint,
         "occluder_px": s.occluder,
@@ -684,7 +786,14 @@ fn sums_json(s: &Sums, worst_painted: Option<Worst>, worst_holes: Option<Worst>)
         },
         "worst_frame_occluder_painted": worst_painted.map(|w| json!({ "frame": w.frame, "value": w.value })),
         "worst_frame_field_holes": worst_holes.map(|w| json!({ "frame": w.frame, "value": w.value })),
-    })
+    });
+    if court {
+        result["field_holes_incl_reflections"] =
+            json!(ratio(s.holes_incl_reflections, s.footprint as f64));
+    } else if let Some(object) = result.as_object_mut() {
+        object.remove("reflection");
+    }
+    result
 }
 
 pub fn main(args: &[String]) -> Result<bool, String> {
@@ -693,6 +802,10 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let preset_path = match &a.preset {
         Some(p) => p.clone(),
         None => super::default_preset_path()?,
+    };
+    let graphics = match &a.graphics {
+        Some(path) => path.clone(),
+        None => crate::workspace::root()?.join(regions::DEFAULT_GRAPHICS),
     };
     let ctx = Context::from_env(&ProcessEnv)?;
     let gpu = GpuContext::new().map_err(|e| e.to_string())?;
@@ -741,10 +854,17 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             let take = per_clip.min(remaining);
             let frames = SynthClip::open(dir).map(|c| c.frames).unwrap_or(0);
             let at = sheet_frames(frames, take);
-            let r = eval_clip(dir, &mut keyer, a.threads, &at, &mut integrity, &mut rows)?;
+            let r = eval_clip(
+                dir,
+                &mut keyer,
+                (a.threads, &graphics),
+                &at,
+                &mut integrity,
+                &mut rows,
+            )?;
             let (mean, max) = mean_max(&r.gpu_ms);
             println!(
-                "T-MATTE: {} ({}/{}): {} frames, footprint {} px, occluder_px {:.1}: occluder_painted {:.5} (of occluder {:.4}), field_holes {:.5} (of field {:.4}); hard: {} of {} pure occluder px painted, {} of {} pure field px holes; reflection px {} of which keyed occluder {} (weight share {:.4}); worst frame painted {} ({:.5}) holes {} ({:.5}); keyer {:.2} ms mean {:.2} max (rough)",
+                "T-MATTE: {} ({}/{}): {} frames, footprint {} px, occluder_px {:.1}: occluder_painted {:.5} (of occluder {:.4}), field_holes {:.5} (of field {:.4}); hard: {} of {} pure occluder px painted, {} of {} pure field px holes; worst frame painted {} ({:.5}) holes {} ({:.5}); keyer {:.2} ms mean {:.2} max (rough)",
                 r.id,
                 ci + 1,
                 dirs.len(),
@@ -759,9 +879,6 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 r.sums.pure_occluder,
                 r.sums.pure_field_holes,
                 r.sums.pure_field,
-                r.sums.reflection_px,
-                r.sums.reflection_px_as_occluder_hard,
-                r.sums.reflection_as_occluder_of_reflection(),
                 r.worst_painted.frame,
                 r.worst_painted.value,
                 r.worst_holes.frame,
@@ -777,7 +894,12 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let elapsed = t0.elapsed().as_secs_f64();
     let (gpu_mean, gpu_max) = mean_max(&all_ms);
 
-    let judged = [
+    let has_court = clips.iter().any(|c| c.regions.is_some());
+    let mut field_total = Sums::default();
+    for field in clips.iter().filter_map(|c| c.field.as_ref()) {
+        field_total.merge(field);
+    }
+    let mut judged = vec![
         (
             "occluder_painted",
             total.occluder_painted(),
@@ -836,6 +958,15 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             0.0,
         ),
     ];
+    if has_court {
+        judged.push((
+            "reflection_as_occluder_of_reflection",
+            total.reflection_as_occluder_of_reflection(),
+            "ratio",
+            Op::Le,
+            REFLECTION_HOLES_LIMIT,
+        ));
+    }
     let mut metrics = Vec::new();
     for (name, value, unit, op, limit) in judged {
         if !op.holds(value, limit) {
@@ -882,10 +1013,8 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "ms",
         ),
         ("keyer_gpu_ms_max_not_a_timing_result".into(), gpu_max, "ms"),
-        // Reflection pixels (card M2-14, D-038 d): floor by definition, so
-        // a reflection the keyer calls occluder is a hole by cause. Its
-        // own number, not a gate: the Phase 1 keyer is not expected to
-        // pass reflections (the hardwood keyer, M2-15, is).
+        // Reflection cause figures on court clips; the ratio is judged
+        // separately, with these supporting counts informational.
         ("reflection_px".into(), total.reflection_px as f64, "count"),
         ("reflection_weight".into(), total.reflection, "px"),
         (
@@ -904,6 +1033,19 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "count",
         ),
     ];
+    // Reflection totals are meaningful only on hardwood; the ratio is
+    // already judged above, never also emitted as an unjudged duplicate.
+    info.retain(|(name, _, _)| {
+        !name.starts_with("reflection_")
+            || (has_court && name != "reflection_as_occluder_of_reflection")
+    });
+    if has_court {
+        info.push((
+            "field_holes_incl_reflections".into(),
+            ratio(total.holes_incl_reflections, total.footprint as f64),
+            "ratio",
+        ));
+    }
     for (name, v) in &total.painted_by_colour {
         info.push((
             format!("occluder_painted_by_colour.{name}"),
@@ -934,7 +1076,12 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             c.sums.footprint as f64,
             "count",
         ));
-        if c.sums.reflection_px > 0 {
+        if c.regions.is_some() {
+            info.push((
+                format!("{s}.field_holes_incl_reflections"),
+                ratio(c.sums.holes_incl_reflections, c.sums.footprint as f64),
+                "ratio",
+            ));
             info.push((
                 format!("{s}.reflection_px"),
                 c.sums.reflection_px as f64,
@@ -1007,9 +1154,9 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         gpu_mean,
         gpu_max
     );
-    if total.reflection_px > 0 {
+    if has_court {
         println!(
-            "T-MATTE: {dataset_id}: reflection (floor, D-038 d): {} px with a reflection mask, {} of them keyed occluder (hard); reflection weight {:.1} px of which keyed occluder {:.1} px ({:.4}); reported, not a gate",
+            "T-MATTE: {dataset_id}: reflection (floor, D-038 d): {} px with a reflection mask, {} of them keyed occluder (hard); reflection weight {:.1} px of which keyed occluder {:.1} px ({:.4}); gate <= {REFLECTION_HOLES_LIMIT}",
             total.reflection_px,
             total.reflection_px_as_occluder_hard,
             total.reflection,
@@ -1042,11 +1189,17 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 .join(", ")
         );
     }
+    let mut limits =
+        json!({ "occluder_painted": OCCLUDER_PAINTED_LIMIT, "field_holes": FIELD_HOLES_LIMIT });
+    if has_court {
+        limits["reflection_as_occluder_of_reflection"] = json!(REFLECTION_HOLES_LIMIT);
+        notes.push("court footprint intersects the field with the union of resolved area bounds + 0.5 m; field_holes excludes nonzero reflection-mask pixels, with F unchanged; field_holes_incl_reflections retains the old sum; reflection_as_occluder_of_reflection is judged <= 0.05".into());
+    }
     let results = json!({
         "format": "notele-eval-matte",
         "format_version": 1,
         "test": TEST_ID,
-        "limits": { "occluder_painted": OCCLUDER_PAINTED_LIMIT, "field_holes": FIELD_HOLES_LIMIT },
+        "limits": limits,
         "adapter": adapter,
         "evidence_class": ctx.class.as_str(),
         "dataset": { "id": dataset_id, "checksum": checksum },
@@ -1059,10 +1212,14 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "frames_unreadable": integrity.frames_unreadable,
             "preset_invalid": integrity.preset_invalid,
         },
-        "total": sums_json(&total, None, None),
+        "total": sums_json(&total, None, None, has_court),
+        "whole_field_court_only": if has_court { sums_json(&field_total, None, None, true) } else { Value::Null },
         "clips": clips.iter().map(|c| json!({
             "id": c.id,
-            "result": sums_json(&c.sums, Some(c.worst_painted), Some(c.worst_holes)),
+            "footprint": if c.regions.is_some() { "court-regions" } else { "field" },
+            "regions": c.regions.as_ref().map(|rs| rs.iter().map(|r| json!({ "graphic_id": r.graphic_id, "graphic": r.graphic, "region": r.region })).collect::<Vec<_>>()).unwrap_or_default(),
+            "whole_field": c.field.as_ref().map(|s| sums_json(s, None, None, true)),
+            "result": sums_json(&c.sums, Some(c.worst_painted), Some(c.worst_holes), c.regions.is_some()),
             "keyer_gpu_ms_not_a_timing_result": { "mean": mean_max(&c.gpu_ms).0, "max": mean_max(&c.gpu_ms).1 },
         })).collect::<Vec<_>>(),
         "keyer_gpu_ms_not_a_timing_result": { "mean": gpu_mean, "max": gpu_max },
@@ -1075,12 +1232,10 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
     };
-    let out = out_dir.join(RESULTS);
+    let out = a.out.unwrap_or_else(|| out_dir.join(RESULTS));
     let text = serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?;
-    match std::fs::write(&out, text + "\n") {
-        Ok(()) => println!("eval matte: results {}", out.display()),
-        Err(e) => eprintln!("eval matte: could not write {}: {e}", out.display()),
-    }
+    std::fs::write(&out, text + "\n").map_err(|e| format!("{}: {e}", out.display()))?;
+    println!("eval matte: results {}", out.display());
     if let Some(p) = &a.contact_sheet {
         sheet::write_ppm(p, &rows, 4).map_err(|e| format!("{}: {e}", p.display()))?;
         println!(
@@ -1100,6 +1255,72 @@ pub fn main(args: &[String]) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_pixel_holes_preserve_frame_sum_order_without_reflections() {
+        let fp = Footprint {
+            width: 32,
+            height: 1,
+            mask: vec![1; 32],
+            field_xy: vec![[0.0; 2]; 32],
+            count: 32,
+        };
+        let cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(1),
+        );
+        let truth: Vec<u16> = (0..32).map(|i| (i * 1237) as u16).collect();
+        let key: Vec<u16> = (0..32).map(|i| (i * 937) as u16).collect();
+        let mut sums = Sums::default();
+        for _ in 0..5 {
+            accumulate(&mut sums, &fp, &truth, &key, &cam, &[], Some(&[0; 32]));
+        }
+        assert_eq!(sums.holes_incl_reflections, sums.holes);
+    }
+
+    #[test]
+    fn court_holes_exclude_reflections_without_changing_the_denominator() {
+        let fp = Footprint {
+            width: 4,
+            height: 1,
+            mask: vec![1, 1, 1, 0],
+            field_xy: vec![[0.0; 2]; 4],
+            count: 3,
+        };
+        let cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(1),
+        );
+        let truth = [0, 0, 32768, 0];
+        let key = [0, 32768, 0, 0];
+        let mut turf = Sums::default();
+        let mut court = Sums::default();
+        accumulate(&mut turf, &fp, &truth, &key, &cam, &[], None);
+        accumulate(
+            &mut court,
+            &fp,
+            &truth,
+            &key,
+            &cam,
+            &[],
+            Some(&[65535, 0, 1, 0]),
+        );
+        let half = 32768.0 / 65535.0;
+        assert_eq!(court.footprint, 3);
+        assert!((court.holes - (1.0 - half)).abs() < 1e-12);
+        assert_eq!(court.holes_incl_reflections, turf.holes);
+        assert_eq!(court.reflection, 1.0);
+        assert_eq!(court.reflection_as_occluder_of_reflection(), 1.0);
+        assert!(court.reflection_as_occluder_of_reflection() > REFLECTION_HOLES_LIMIT);
+        assert_eq!(turf.holes, turf.holes_incl_reflections);
+        let mut merged = Sums::default();
+        merged.merge(&court);
+        merged.merge(&court);
+        assert_eq!(
+            merged.holes_incl_reflections,
+            2.0 * court.holes_incl_reflections
+        );
+        assert_eq!(merged.field_holes(), court.field_holes());
+        assert_eq!(Sums::default().reflection_as_occluder_of_reflection(), 0.0);
+    }
 
     #[test]
     fn sums_and_ratios() {
@@ -1147,6 +1368,49 @@ mod tests {
     }
 
     #[test]
+    fn court_metadata_and_result_fields_do_not_leak_into_turf() {
+        let file = crate::workspace::root()
+            .unwrap()
+            .join(regions::DEFAULT_GRAPHICS);
+        let turf = json!({"shot": {"court": null}});
+        assert!(
+            clip_regions(&turf, Path::new("missing.toml"))
+                .unwrap()
+                .is_none()
+        );
+        let court = json!({"shot": {"court": {"floor": "hardwood"}}, "preset": {"name": "bb-nfhs", "params": [{"name": "court_length", "value": "74 ft"}]}});
+        let (_, reference) = crate::synth::resolve_preset_with(
+            "bb-nfhs",
+            &[("court_length".into(), "74 ft".into())],
+        )
+        .unwrap();
+        let sport = crate::synth::load_sport(&reference).unwrap();
+        assert_eq!(
+            clip_regions(&court, &file).unwrap().unwrap(),
+            regions::plate_regions(&file, &sport).unwrap()
+        );
+        let mut bad = court.clone();
+        bad["preset"]["params"][0]["value"] = json!(74);
+        assert!(clip_regions(&bad, &file).unwrap_err().contains("value"));
+        bad = court;
+        bad["shot"]["court"]["floor"] = json!("unknown");
+        assert!(clip_regions(&bad, &file).unwrap_err().contains("floor"));
+        let s = Sums {
+            footprint: 4,
+            holes: 1.0,
+            holes_incl_reflections: 3.0,
+            ..Sums::default()
+        };
+        let court = sums_json(&s, None, None, true);
+        assert_eq!(court["field_holes"], 0.25);
+        assert_eq!(court["field_holes_incl_reflections"], 0.75);
+        assert!(court.get("reflection").is_some());
+        let turf = sums_json(&s, None, None, false);
+        assert!(turf.get("reflection").is_none());
+        assert!(turf.get("field_holes_incl_reflections").is_none());
+    }
+
+    #[test]
     fn cli_arguments_and_input_resolution() {
         assert!(parse(&[]).is_err());
         assert!(parse(&["d".into(), "--threads".into(), "0".into()]).is_err());
@@ -1158,6 +1422,18 @@ mod tests {
             "s.ppm".into(),
         ])
         .unwrap();
+        assert!(parse(&["d".into(), "--graphics".into()]).is_err());
+        assert!(parse(&["d".into(), "--out".into()]).is_err());
+        let options = parse(&[
+            "d".into(),
+            "--graphics".into(),
+            "g.toml".into(),
+            "--out".into(),
+            "r.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(options.graphics, Some(PathBuf::from("g.toml")));
+        assert_eq!(options.out, Some(PathBuf::from("r.json")));
         assert_eq!(a.preset, Some(PathBuf::from("p")));
         assert_eq!(a.contact_sheet, Some(PathBuf::from("s.ppm")));
         assert!(resolve_clips(Path::new("/nonexistent/notele")).is_err());
