@@ -450,16 +450,55 @@ pub fn solve_frame_pose(
 pub fn calibrate(input: &CalInput) -> Result<Calibration, CalError> {
     validate(input)?;
     let mut skipped = Vec::new();
-    let (mut joint, mut x) = joint::Joint::build(input, &mut skipped)?;
+    let (mut joint, mut x) = joint::Joint::build(input, &mut skipped, None, None)?;
     let mut dropped = Vec::new();
     let mut iterations = 0;
     let mut final_fit = None;
     for round in 0..4 {
         joint.rebuild(&x)?;
-        let fit = lm::solve(&joint, x, &joint.steps).map_err(|detail| CalError::NoConvergence {
-            detail: format!("joint round {}: {detail}", round + 1),
-        })?;
+        let mut fit =
+            lm::solve(&joint, x, &joint.steps).map_err(|detail| CalError::NoConvergence {
+                detail: format!("joint round {}: {detail}", round + 1),
+            })?;
         iterations += fit.iterations;
+        // A rough operator centre can make a correct line-only shot exceed
+        // the 20 px admission limit even at its best three-parameter fit.
+        // Retry search ONCE using the mount inferred from the admitted data,
+        // before rejecting any observation. Keep the same coverage/RMS gates
+        // and only replace the layout if all old frames survive and new ones
+        // enter. This is a truth-free bootstrap, not a relaxed admission rule.
+        if round == 0
+            && skipped
+                .iter()
+                .any(|s| s.reason.starts_with("no pose found"))
+        {
+            let mount = joint.mount(&fit.x);
+            let mut retry_skipped = Vec::new();
+            // Already fitted frames need only a local refit at the bootstrap
+            // mount; retain a full search fallback under the same RMS gate.
+            let previous = joint
+                .frames
+                .iter()
+                .map(|f| (f.source, joint.ptz(&fit.x, f)))
+                .collect();
+            if let Ok((retry, seed)) =
+                joint::Joint::build(input, &mut retry_skipped, Some(&mount), Some(&previous))
+                && retry.frames.len() > joint.frames.len()
+                && joint
+                    .frames
+                    .iter()
+                    .all(|old| retry.frames.iter().any(|f| f.source == old.source))
+            {
+                fit = lm::solve(&retry, seed, &retry.steps).map_err(|detail| {
+                    CalError::NoConvergence {
+                        detail: format!("mount-bootstrap joint fit: {detail}"),
+                    }
+                })?;
+                iterations += fit.iterations;
+                joint = retry;
+                skipped = retry_skipped;
+            }
+        }
         // There must be a solve after the final rejection; never return
         // statistics or covariance for data we say was left out.
         if round == 3 {

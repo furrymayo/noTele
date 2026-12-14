@@ -43,6 +43,8 @@ impl<'a> Joint<'a> {
     pub fn build(
         input: &'a CalInput,
         skipped: &mut Vec<SkippedFrame>,
+        mount: Option<&crate::camera::CameraMount>,
+        previous: Option<&BTreeMap<usize, crate::camera::Ptz>>,
     ) -> Result<(Self, Vec<f64>), CalError> {
         let mut usable = Vec::new();
         for (i, f) in input.frames.iter().enumerate() {
@@ -81,8 +83,17 @@ impl<'a> Joint<'a> {
                 });
             }
         }
-        let c = input.approx_centre;
-        let mut x = vec![c.x, c.y, c.z, 0.0, 0.0, 0.0, 0.0];
+        let guess = mount.cloned().unwrap_or_else(|| initial_mount(input));
+        let c = guess.rotation_centre;
+        let mut x = vec![
+            c.x,
+            c.y,
+            c.z,
+            guess.attitude.roll_rad,
+            guess.attitude.pitch_rad,
+            guess.nodal_offset_m,
+            0.0,
+        ];
         let mut steps = vec![1e-6, 1e-6, 1e-6, 1e-7, 1e-7, 1e-6, 1e-6];
         let mut lenses = Vec::new();
         for name in names {
@@ -110,6 +121,29 @@ impl<'a> Joint<'a> {
         // in stable group order. Bound threads so large annotation sets cannot
         // create one OS thread per frame (this is offline, not the live path).
         let groups: Vec<_> = groups.into_values().collect();
+        let mut sweeps: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (g, sources) in groups.iter().enumerate() {
+            if let FrameRole::Sweep { sweep } = &input.frames[sources[0]].role {
+                sweeps.entry(sweep).or_default().push(g);
+            }
+        }
+        // A sweep has ONE head, not one independent angular search per hold.
+        // Search its two best-covered anchors; every other hold gets the full
+        // focal search at those candidate heads below. Prefer distinct labels,
+        // then scalar coverage, with stable group order breaking ties. Returning
+        // holds do not multiply the expensive full-circle search in debug.
+        let mut anchors = BTreeSet::new();
+        for indices in sweeps.values() {
+            let mut ranked = indices.clone();
+            ranked.sort_by_key(|&g| {
+                let obs = &input.frames[groups[g][0]].obs;
+                std::cmp::Reverse((
+                    obs.iter().map(|o| &o.label).collect::<BTreeSet<_>>().len(),
+                    obs.iter().map(rows).sum::<usize>(),
+                ))
+            });
+            anchors.extend(ranked.into_iter().take(2).map(|g| groups[g][0]));
+        }
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(16);
@@ -119,10 +153,18 @@ impl<'a> Joint<'a> {
                 let handles: Vec<_> = batch
                     .iter()
                     .map(|sources| {
+                        let anchor = anchors.contains(&sources[0]);
                         scope.spawn(move || {
+                            if matches!(input.frames[sources[0]].role, FrameRole::Sweep { .. })
+                                && !anchor
+                            {
+                                return None;
+                            }
                             let observations =
                                 sources.iter().flat_map(|&i| &input.frames[i].obs).collect();
-                            initialise(input, observations).filter(|(_, rms)| *rms <= 20.0)
+                            let approx = previous.and_then(|p| p.get(&sources[0])).copied();
+                            initialise(input, observations, mount, approx)
+                                .filter(|(_, rms)| *rms <= 20.0)
                         })
                     })
                     .collect();
@@ -137,9 +179,76 @@ impl<'a> Joint<'a> {
             })?;
             seeds.extend(batch_seeds);
         }
+        // Rank candidate heads on the entire named sweep, fitting each
+        // frame's focal at that SAME head. Independent line-only fits can be
+        // ambiguous; blindly installing the first head invalidates every other
+        // frame's previously checked RMS. No focal ratios or truth are used.
+        for indices in sweeps.values() {
+            // If both anchors were uninitialisable, try the remaining holds
+            // before refusing a sweep; coverage ranking is not an admission
+            // shortcut and must not hide a usable alternative head.
+            if indices.iter().all(|&g| seeds[g].is_none()) {
+                for &g in indices {
+                    if anchors.contains(&groups[g][0]) {
+                        continue;
+                    }
+                    let obs = groups[g]
+                        .iter()
+                        .flat_map(|&i| &input.frames[i].obs)
+                        .collect();
+                    seeds[g] = initialise(input, obs, mount, None).filter(|(_, rms)| *rms <= 20.0);
+                    if seeds[g].is_some() {
+                        break;
+                    }
+                }
+            }
+            let mut best = None;
+            for candidate in indices.iter().filter_map(|&g| seeds[g]) {
+                let trial: Vec<_> = indices
+                    .iter()
+                    .map(|&g| {
+                        let observations = groups[g]
+                            .iter()
+                            .flat_map(|&i| &input.frames[i].obs)
+                            .collect();
+                        super::init::with_head(
+                            input,
+                            observations,
+                            [candidate.0[0], candidate.0[1]],
+                            mount,
+                        )
+                    })
+                    .collect();
+                let score = trial
+                    .iter()
+                    .zip(indices)
+                    .map(|(seed, &g)| {
+                        let rows: usize = groups[g]
+                            .iter()
+                            .flat_map(|&i| &input.frames[i].obs)
+                            .map(rows)
+                            .sum();
+                        seed.map_or(2500.0, |(_, rms)| rms * rms) * rows as f64
+                    })
+                    .sum::<f64>();
+                if best.as_ref().is_none_or(|(old, _)| score < *old) {
+                    best = Some((score, trial));
+                }
+            }
+            if let Some((_, trial)) = best {
+                for (&g, seed) in indices.iter().zip(trial) {
+                    seeds[g] = seed.filter(|(_, rms)| *rms <= 20.0);
+                }
+            }
+        }
         let mut frames = Vec::new();
         let mut sweep_heads = BTreeMap::new();
         for (sources, seed) in groups.iter().zip(seeds) {
+            if std::env::var_os("NOTELE_CAL_TRACE").is_some() {
+                for &i in sources {
+                    eprintln!("CAL_INIT {:?} {seed:?}", input.frames[i].id);
+                }
+            }
             let Some((seed, _)) = seed else {
                 for &i in sources {
                     skipped.push(SkippedFrame {
@@ -260,27 +369,51 @@ impl<'a> Joint<'a> {
                 k2: x[k + 1],
             })
         };
-        let Some(first) = samples.first() else {
+        // The published profile merges returning holds within 1% in focal.
+        // Apply the same knot resolution while evaluating its consumers:
+        // otherwise independently fitted k values can form an arbitrarily
+        // steep, near-zero-width interval as two holds exchange order. Central
+        // differences then cross that interval and LM no longer sees a local
+        // linear model. This averages profile samples, NOT observation rows;
+        // every sweep still fits its own f/k against all its own observations.
+        let mut knots = Vec::new();
+        let mut begin = 0;
+        while begin < samples.len() {
+            let mut end = begin + 1;
+            while end < samples.len()
+                && (x[samples[end].focal] - x[samples[begin].focal]).exp() < 1.01
+            {
+                end += 1;
+            }
+            let group = &samples[begin..end];
+            let count = group.len() as f64;
+            let f = group.iter().map(|s| x[s.focal]).sum::<f64>() / count;
+            let k = RadialDistortion {
+                k1: group.iter().map(|s| at(s).k1).sum::<f64>() / count,
+                k2: group.iter().map(|s| at(s).k2).sum::<f64>() / count,
+            };
+            knots.push((f, k));
+            begin = end;
+        }
+        let Some(first) = knots.first() else {
             return RadialDistortion::NONE;
         };
         let focal = x[frame.focal];
-        if focal <= x[first.focal] {
-            return at(first);
+        if focal <= first.0 {
+            return first.1;
         }
-        for pair in samples.windows(2) {
-            let a = pair[0];
-            let b = pair[1];
-            if focal <= x[b.focal] {
-                let t = ((focal - x[a.focal]) / (x[b.focal] - x[a.focal])).clamp(0.0, 1.0);
-                let ka = at(a);
-                let kb = at(b);
+        for pair in knots.windows(2) {
+            let (a, ka) = pair[0];
+            let (b, kb) = pair[1];
+            if focal <= b {
+                let t = ((focal - a) / (b - a)).clamp(0.0, 1.0);
                 return RadialDistortion {
                     k1: (1.0 - t) * ka.k1 + t * kb.k1,
                     k2: (1.0 - t) * ka.k2 + t * kb.k2,
                 };
             }
         }
-        samples.last().map_or(RadialDistortion::NONE, |s| at(s))
+        knots.last().map_or(RadialDistortion::NONE, |s| s.1)
     }
 
     pub fn ptz(&self, x: &[f64], frame: &Frame) -> Ptz {
@@ -345,6 +478,29 @@ impl<'a> Joint<'a> {
 }
 
 impl Problem for Joint<'_> {
+    fn parameter_names(&self) -> Option<Vec<String>> {
+        std::env::var_os("NOTELE_CAL_TRACE")?;
+        let mut names: Vec<String> = ["cx", "cy", "cz", "roll", "pitch", "nodal", "crown"]
+            .map(String::from)
+            .to_vec();
+        names.resize(self.steps.len(), String::new());
+        for lens in &self.lenses {
+            names[lens.pp] = format!("{}:cu", lens.name);
+            names[lens.pp + 1] = format!("{}:cv", lens.name);
+        }
+        for f in &self.frames {
+            let id = &self.input.frames[f.source].id;
+            names[f.block] = format!("{id}:pan");
+            names[f.block + 1] = format!("{id}:tilt");
+            names[f.focal] = format!("{id}:ln_f");
+            if let Some(k) = f.k {
+                names[k] = format!("{id}:k1");
+                names[k + 1] = format!("{id}:k2");
+            }
+        }
+        Some(names)
+    }
+
     fn residuals(&self, x: &[f64], changed: Option<usize>, baseline: &[f64]) -> Vec<f64> {
         let mut r = if changed.is_some() {
             baseline.to_vec()
@@ -372,5 +528,64 @@ impl Problem for Joint<'_> {
             }
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returning_sweep_holds_use_one_continuous_profile_knot() {
+        let input = CalInput {
+            camera: crate::CameraId("sweep".into()),
+            raster: crate::geometry::ImageSize::HD_1080,
+            approx_centre: FieldPoint::new(0.0, -15.0, 7.0),
+            crown_half_width_m: 7.62,
+            frames: Vec::new(),
+            settings: CalSettings::DEFAULT,
+        };
+        let frame = |focal, k| Frame {
+            source: 0,
+            lens: 0,
+            block: 0,
+            focal,
+            k,
+            kept: Vec::new(),
+            active: Vec::new(),
+            start: 0,
+            end: 0,
+        };
+        let joint = Joint {
+            input: &input,
+            frames: vec![frame(0, Some(1)), frame(3, Some(4)), frame(6, None)],
+            lenses: vec![Lens {
+                name: "optic".into(),
+                pp: 0,
+                sweeps: vec![0, 1],
+            }],
+            steps: Vec::new(),
+            observation_rows: 0,
+            total_rows: 0,
+            touches: Vec::new(),
+        };
+        // Two returning holds have almost identical fitted focal lengths,
+        // but independent radial estimates. They are one report-profile knot
+        // (the existing 1% merge rule), not a near-zero-width interpolation.
+        let mut x = vec![
+            3000.0_f64.ln(),
+            -0.03,
+            0.002,
+            3000.0_f64.ln() + 5e-8,
+            -0.04,
+            0.004,
+            3000.0_f64.ln(),
+        ];
+        for offset in [-1e-7, 0.0, 1e-7] {
+            x[0] = 3000.0_f64.ln() + offset;
+            let k = joint.distortion(&x, &joint.frames[2]);
+            assert!((k.k1 + 0.035).abs() < 1e-12);
+            assert!((k.k2 - 0.003).abs() < 1e-12);
+        }
     }
 }
