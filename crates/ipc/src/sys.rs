@@ -46,6 +46,34 @@ pub fn now() -> MonoNs {
     MonoNs(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
 }
 
+/// Waits up to `timeout` for `fd` to become readable (or hung up), with
+/// `poll(2)`. Returns `Ok(true)` when it is, `Ok(false)` on timeout. The
+/// descriptor's blocking mode is untouched. For non-real-time clients only
+/// (card M5-10: the control process waiting for a video-core reply).
+pub fn wait_readable(fd: std::os::fd::RawFd, timeout: std::time::Duration) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    loop {
+        // SAFETY: `pfd` is one valid, writable `pollfd` and the count is 1;
+        // `poll` writes only `revents`. The descriptor is owned by the caller's
+        // open socket for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        // Readable, or an error/hang-up the following read will report.
+        return Ok(rc > 0);
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 fn unsupported(what: &str) -> io::Error {
     io::Error::new(

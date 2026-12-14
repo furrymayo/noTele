@@ -1,0 +1,161 @@
+# Companion button set for the first use (card M5-10)
+
+The first-use panel: a Stream Deck through Bitfocus Companion, each key one
+HTTP request to `notele-control` with Companion's built-in **Generic: HTTP
+Requests** connection. No Companion module is written for this (docs/PLAN.md
+M5-10: "over Companion's generic HTTP actions"). Key positions follow the
+approved design, docs/design/UI.md §8: **TAKE key 8, OUT key 16, CLEAN key 32**
+on both pages, NORMAL key 31 and SEEN key 24 on page 2.
+
+Everything below is also reachable by `curl`; the panel adds nothing the API
+lacks. The API is described by `GET /api/v1/openapi.json` on the running
+process (OpenAPI 3.1, the authoritative list).
+
+Status: **the Companion/Stream Deck test is pending Caleb** (the card hands him
+the steps; the scripted equivalent, `scripts/api-smoke.sh --subset first-use`,
+drives the same five requests against the real video core, on its sim input
+and on a recorded clip, and passes).
+
+## 1. Run `notele-control`
+
+The control process needs the video core's control socket (for CLEAN and
+status) and a shows directory. The bearer token lives in a file the config
+points to, never in the config or in git. A loopback bind needs no token; a
+bind Companion can reach from another machine needs one. Web pages in a
+browser are refused unless their origin is listed in `cors_origins`
+(Companion, curl and `websocat` send no `Origin` header and are not affected;
+a page open in a browser on the control host would otherwise be able to drive
+the API on the token-less loopback bind).
+
+```toml
+# control.toml
+format = "notele-control"
+schema_version = 1
+
+[api]
+bind = "0.0.0.0:8750"                 # Companion on another host; "127.0.0.1:8750" when local
+token_file = "/path/to/control.token" # one line, the bearer token; chmod 600
+cors_origins = []                     # browser pages allowed to call the API, e.g. ["http://localhost:8000"]; none by default
+
+[video_core]
+socket = "/run/notele/video-1.sock"   # = the video core's [control] socket
+
+[render]
+socket = "/run/notele/control-1.sock" # the render connects here (absent until M4-04 ships)
+
+[shows]
+dir = "/var/lib/notele/shows"
+autoload = "floor"                    # loads <dir>/floor.toml at start
+```
+
+```sh
+notele-control --config control.toml --check   # loads config, token and the autoload show; exits 0 or 2
+notele-control --config control.toml           # serves until SIGINT/SIGTERM
+curl -s -H "Authorization: Bearer $(cat /path/to/control.token)" http://HOST:8750/health
+```
+
+`/health` answers `{"status":"ok"|"alarm", "output":"normal"|"clean", "taken":N,
+"video_core_connected":…, "render_connected":…}`. A show file for the floor
+logo:
+
+```toml
+# shows/floor.toml
+format = "notele-show"
+schema_version = 1
+name = "Floor logo"
+sport = "data/sports/basketball.toml"   # relative to the repo, or absolute
+preset = "ncaa"
+graphics = ["data/graphics/bb-test.toml"]
+images = "/path/to/images"              # PNGs the graphics file names, outside git
+```
+
+A show with a missing image, or a graphics file for another sport, is refused
+with a located error (`file:line:col`, in the `--check` output and in the
+`POST /shows/{name}/load` response), and the previous show stays loaded.
+
+## 2. Companion connection
+
+Companion 3.x. **Connections → Add connection → search "HTTP" → Generic: HTTP
+Requests** (`generic-http`). Settings:
+
+| Field | Value |
+|---|---|
+| Base URL | `http://HOST:8750/api/v1` (`HOST` = the machine running `notele-control`) |
+| Reject unauthorized certificates | leave default (plain HTTP) |
+
+Every action below is **Generic HTTP → POST** with:
+
+| Field | Value |
+|---|---|
+| URI | the path from the table, e.g. `/take` (appended to the base URL) |
+| Body | `{}` |
+| Content type | `application/json` |
+| Headers | `{"Authorization": "Bearer <token>"}` (omit on a loopback bind with no `token_file`) |
+
+Companion accepts headers as a JSON object; the token is read from the same
+file as the server's. Keep the Companion config export out of git (it carries
+the token).
+
+## 3. Keys
+
+Page 1 (LIVE) and page 2 (ENGINEERING) carry TAKE, OUT and CLEAN in the same
+places (design §8). Page 1 keys for game state, digits and the per-graphic
+toggles come with M5-01/M5-02 and are not part of this set.
+
+| Key | Label | Request | Button colour (static) | Notes |
+|---|---|---|---|---|
+| 8 | TAKE | `POST /take` | white text on dark | Takes every graphic of the show (the floor logo). Idempotent: a second press answers 200 with no change. Answers **409 `clean_on`** while emergency clean is on. |
+| 16 | OUT | `POST /out` | grey | Every graphic out, with its fade. Idempotent. |
+| 32 | CLEAN | `POST /output/clean` | red | Emergency: `MIX_DISABLE` straight to the video core over its socket (works with the render down), every graphic out, mode `clean`. **Never refused**; the response's `video_core` field says `ok` or carries the error, and the `clean_on` alarm goes red. One press, no confirmation (design §4.7). |
+| 31 (page 2) | NORMAL | `POST /output/normal` | amber | Back to normal mix. Refused **503 `video_core_unavailable`** until the core confirms; refused **409 `superseded_by_clean`** if CLEAN is pressed before the core confirmed it (the later press wins: output stays clean); graphics stay out until TAKE (two deliberate actions, design §4.7). Set the key's **Press duration** so a 1 s hold fires it (Companion: button → "Press and hold" with a 1000 ms step), or leave it a plain press on the bench. |
+| 24 (page 2) | SEEN | `POST /alarms/ack` | blue | Acknowledges every alarm; the alarm count on the panel drops to 0. |
+
+Optional display keys (no request): Companion's **Generic HTTP → GET** action
+with "store result in a custom variable" against `/health` every 1–2 s, then a
+button text of `$(custom:health)`. Live feedback colours (red ON AIR, flashing
+CLEAN) are M5-08's job; this card documents polling only, as the plan says.
+
+## 4. Try it (bench, no camera)
+
+On the machine with the repo built (`cargo build -p notele-api -p notele-tools
+-p notele-engine`):
+
+```sh
+bash scripts/api-smoke.sh --subset first-use --keep
+```
+
+`--keep` leaves the work directory (token file, show, logs; the recorded clip
+is always deleted) in place and prints its path; the video core and
+`notele-control` are stopped at the end of the script, so for a hands-on
+session start them yourself with the sim leg's config files
+(`notele-video --config <work>/sim/video.toml`, then
+`notele-control --config <work>/sim/control.toml`) and point Companion at
+`127.0.0.1:8750` with the token from `<work>/token`. `GET /api/v1/graphics`
+shows `taken` flipping, `GET /api/v1/output` shows `clean`/`normal`.
+
+The script runs the button set twice: against the core's sim input, then
+against a ProRes HQ clip the release core records into the work directory and
+plays back (needs GStreamer; without it that leg prints `NOT RUN` and the
+script exits 3).
+
+Watch the state change live:
+
+```sh
+# event socket (WebSocket, same bearer token): one JSON message per change
+websocat -H "Authorization: Bearer $TOKEN" ws://HOST:8750/api/v1/events
+```
+
+Message types: `state` (whole state with `revision`), `alarms`, `gate` (per
+graphic, from the render), `event` (the log), `metrics` (health every second).
+
+## 5. What a key gets back
+
+Every mutation answers the whole state with its `revision`. Scripts that must
+not race a human may send `{"if_revision": N}` in the body and get **409
+`revision_mismatch`** if the state moved; the Companion keys send `{}` and
+never do. Errors are `{"error": {"code", "message"}}`: `unauthorized` (401),
+`not_found` (404, no such route), `no_such_graphic` (404), `bad_request`
+(400), `clean_on` (409), `no_show` (409), `revision_mismatch` (409),
+`show_refused` (422, with `problems` and `where`), `video_core_unavailable`
+(503), `not_available` (503, NDI listing before M4-07), `busy` (503, more than
+the connection limit).
