@@ -1,4 +1,4 @@
-use super::codec::{Decode, Table, Value, Writer, filename, hash, quote, relative, require, shot};
+use super::codec::{Decode, Table, Value, Writer, filename, hash, quote, relative, require};
 use super::*;
 use crate::field::CrownProfile;
 
@@ -335,7 +335,7 @@ fn check_covariance(m: &[[f64; 3]; 3], key: &str) -> Result<(), FileError> {
             let a = if i == j {
                 1.0
             } else {
-                (m[i][j] * 0.5 + m[j][i] * 0.5) / scale[i] / scale[j]
+                (m[i][j] / scale[i] / scale[j] + m[j][i] / scale[i] / scale[j]) * 0.5
             };
             let sum = a - (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
             if i == j {
@@ -436,7 +436,8 @@ impl Decode for SourceEntry {
             &t.key("split"),
             "expected tuning or held-out",
         )?;
-        shot(s.role, s.shot.as_deref(), &t.key("shot"))?;
+        // Provenance permits an absent shot even for a locked source; only
+        // the input plan requires locked-shot grouping.
         t.finish()?;
         Ok(s)
     }

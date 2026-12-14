@@ -112,10 +112,20 @@ impl LensFile {
             max_valid_radius: self.max_valid_radius,
         };
         profile.check().map_err(|e| {
-            FileError::new(
-                "sample / focal_range_px / raster / principal_point / max_valid_radius",
-                e.to_string(),
-            )
+            use crate::camera::LensProfileError;
+            let key = match e {
+                LensProfileError::NoSamples => "sample".into(),
+                LensProfileError::BadSampleFocal(i) => format!("sample[{i}].focal_px"),
+                LensProfileError::BadSampleDistortion(i) => {
+                    format!("sample[{i}].k1 / sample[{i}].k2")
+                }
+                LensProfileError::BadFocalRange => "focal_range_px".into(),
+                LensProfileError::BadValidRadius
+                | LensProfileError::ValidRadiusBeyondConditioned(_)
+                | LensProfileError::CornerOutsideValidRadius(_) => "max_valid_radius".into(),
+                LensProfileError::BadPrincipalPoint => "principal_point".into(),
+            };
+            FileError::new(key, e.to_string())
         })?;
         Ok(profile)
     }

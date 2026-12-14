@@ -234,14 +234,9 @@ pub(super) fn filename(value: &str, key: &str) -> Result<(), FileError> {
 }
 pub(super) fn relative(value: &str, key: &str) -> Result<(), FileError> {
     require(
-        !value.is_empty()
-            && !value.starts_with(['/', '\\'])
-            && !value.contains([':', '\\', '\0'])
-            && !value
-                .split('/')
-                .any(|p| p.is_empty() || p == "." || p == ".."),
+        !value.is_empty() && !value.starts_with(['/', '\\']) && !value.contains([':', '\\', '\0']),
         key,
-        "expected a relative path without empty, '.' or '..' components",
+        "expected a relative slash-separated lens file path",
     )
 }
 pub(super) fn shot(role: PlanRole, value: Option<&str>, key: &str) -> Result<(), FileError> {

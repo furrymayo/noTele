@@ -672,6 +672,292 @@ mod tests {
     }
 
     #[test]
+    fn optional_source_shot_and_parent_relative_lens_path_round_trip() {
+        let mut v = venue();
+        v.calibration.sources[0].shot = None;
+        v.lenses[0].file = "../optics/lens1.toml".into();
+        assert_eq!(VenueFile::parse(&v.to_toml().unwrap()).unwrap(), v);
+    }
+
+    type CheckFile = fn(&str) -> Result<(), FileError>;
+
+    #[test]
+    fn every_file_rejects_wrong_types_missing_fields_and_unknown_nested_keys() {
+        let files: [(String, CheckFile); 3] = [
+            (venue().to_toml().unwrap(), |s| {
+                VenueFile::parse(s).map(|_| ())
+            }),
+            (lens().to_toml().unwrap(), |s| {
+                LensFile::parse(s).map(|_| ())
+            }),
+            (plan().to_toml().unwrap(), |s| {
+                CalibrationPlan::parse(s).map(|_| ())
+            }),
+        ];
+        let mut checks = 0;
+        for (text, parse) in files {
+            let mut offset = 0;
+            for line in text.split_inclusive('\n') {
+                let end = offset + line.len();
+                if line.starts_with('[') {
+                    let altered = format!("{}unknown_key = true\n{}", &text[..end], &text[end..]);
+                    let err = parse(&altered).unwrap_err();
+                    assert!(err.key.contains("unknown_key"), "{err}");
+                    checks += 1;
+                } else if let Some((key, value)) = line.split_once(" = ") {
+                    let wrong = if value.starts_with('"') {
+                        "true"
+                    } else {
+                        "\"wrong type\""
+                    };
+                    let altered = format!("{}{key} = {wrong}\n{}", &text[..offset], &text[end..]);
+                    let err = parse(&altered).unwrap_err();
+                    assert!(err.key.contains(key), "{key}: {err}");
+                    checks += 1;
+                    if !matches!(key, "held_out_rms_px" | "shot") {
+                        let altered = format!("{}{}", &text[..offset], &text[end..]);
+                        let err = parse(&altered).unwrap_err();
+                        assert!(err.key.contains(key), "{key}: {err}");
+                        checks += 1;
+                    }
+                }
+                offset = end;
+            }
+            let err = parse(&format!("unknown_key = true\n{text}")).unwrap_err();
+            assert_eq!(err.key, "unknown_key");
+            let err =
+                parse(&text.replacen("schema_version = 1", "schema_version = 99", 1)).unwrap_err();
+            assert_eq!(err.key, "schema_version");
+            let err = parse(&text.replacen("format = ", "format = \"wrong\" # ", 1)).unwrap_err();
+            assert_eq!(err.key, "format");
+            checks += 3;
+        }
+        println!("strict_field_mutations = {checks}");
+    }
+
+    #[test]
+    fn plan_parse_enforces_consistency_not_only_writer() {
+        let text = plan().to_toml().unwrap();
+        for (from, to, key) in [
+            ("optic = \"lens1\"", "optic = \"unknown\"", "file[0].optic"),
+            ("id = \"lens2\"", "id = \"lens1\"", "optic[1].id"),
+            (
+                "annotations = \"tuning.json\"",
+                "annotations = \"sweep.json\"",
+                "file[1].annotations",
+            ),
+            (
+                "annotations = \"sweep.json\"",
+                "annotations = \"dir/file.json\"",
+                "file[0].annotations",
+            ),
+            ("shot = \"wide\"\n", "", "file[1].shot"),
+            (
+                "role = \"sweep\"",
+                "role = \"sweep\"\nshot = \"wide\"",
+                "file[0].shot",
+            ),
+            (
+                "extender_factor = 1.0",
+                "extender_factor = 0.5",
+                "optic[0].extender_factor",
+            ),
+            (
+                "extender_factor = 1.0",
+                "extender_factor = inf",
+                "optic[0].extender_factor",
+            ),
+            (
+                "extender_factor = 1.0",
+                "extender_factor = nan",
+                "optic[0].extender_factor",
+            ),
+            ("role = \"sweep\"", "role = \"other\"", "file[0].role"),
+        ] {
+            let err = CalibrationPlan::parse(&text.replacen(from, to, 1)).unwrap_err();
+            assert_eq!(err.key, key, "{err}");
+        }
+        let text = text.replacen(
+            "annotations = \"held-out.json\"\nrole = \"locked\"\noptic = \"lens1\"",
+            "annotations = \"held-out.json\"\nrole = \"locked\"\noptic = \"lens2\"",
+            1,
+        );
+        assert_eq!(
+            CalibrationPlan::parse(&text).unwrap_err().key,
+            "file[2].optic"
+        );
+    }
+
+    #[test]
+    fn venue_parse_refuses_invalid_schema_values() {
+        let text = venue().to_toml().unwrap();
+        for (from, to, key) in [
+            ("revision = 1", "revision = 0", "revision"),
+            ("revision = 1", "revision = -1", "revision"),
+            ("reference-sideline-minus-y", "other", "reference_sideline"),
+            ("model = \"crown\"", "model = \"grid\"", "surface.model"),
+            (
+                "half_width_m = 7.62",
+                "half_width_m = 0.0",
+                "surface.half_width_m",
+            ),
+            ("se_m = 0.001", "se_m = -1.0", "surface.crown_fit.se_m"),
+            (
+                "adopted = true",
+                "adopted = false",
+                "surface.crown_fit.adopted",
+            ),
+            (
+                "height_m = 0.02\nse_m",
+                "height_m = 0.03\nse_m",
+                "surface.crown_fit.height_m",
+            ),
+            (
+                "focal_px = 1200.0",
+                "focal_px = 0.0",
+                "fixed_pose[0].focal_px",
+            ),
+            (
+                "held_out_rms_px = 0.4",
+                "held_out_rms_px = -0.1",
+                "fixed_pose[0].held_out_rms_px",
+            ),
+            (
+                "split = \"tuning\"",
+                "split = \"other\"",
+                "calibration.source[0].split",
+            ),
+            (
+                "annotations = \"tuning.json\"",
+                "annotations = \"../tuning.json\"",
+                "calibration.source[0].annotations",
+            ),
+            (
+                "file = \"optics/lens1.toml\"",
+                "file = \"/optics/lens1.toml\"",
+                "lens[0].file",
+            ),
+            ("sha256 =", "bad_hash =", "lens[0].sha256"),
+            (
+                "size_px = 2",
+                "size_px = 3",
+                "fixed_pose[0].patch[0].size_px",
+            ),
+            (
+                "00003f2003ff",
+                "40003f2003ff",
+                "fixed_pose[0].patch[0].luma",
+            ),
+            (
+                "00003f2003ff",
+                "00003F2003ff",
+                "fixed_pose[0].patch[0].luma",
+            ),
+            ("00003f2003ff", "00003f", "fixed_pose[0].patch[0].luma"),
+            ("pan_rad = 0.1", "pan_rad = nan", "fixed_pose[0].pan_rad"),
+        ] {
+            assert!(text.contains(from), "missing mutation target {from}");
+            let err = VenueFile::parse(&text.replacen(from, to, 1)).unwrap_err();
+            assert_eq!(err.key, key, "{err}");
+        }
+        for (from, key) in [
+            ("cd".repeat(32), "lens[0].sha256"),
+            ("ef".repeat(32), "calibration.source[0].clip_sha256"),
+        ] {
+            let err = VenueFile::parse(&text.replace(&from, "012")).unwrap_err();
+            assert_eq!(err.key, key);
+        }
+    }
+
+    #[test]
+    fn lens_parse_refuses_invalid_profile_and_nonfinite_evidence() {
+        let text = lens().to_toml().unwrap();
+        for (from, to, key) in [
+            (
+                "extender_factor = 1.0",
+                "extender_factor = 0.5",
+                "extender_factor",
+            ),
+            (
+                "principal_point_se_px = [0.1, 0.2]",
+                "principal_point_se_px = [0.1, nan]",
+                "principal_point_se_px",
+            ),
+            ("focal_px = 2000.0", "focal_px = 1000.0", "sample"),
+            ("k1 = -0.01", "k1 = inf", "sample[0].k1"),
+            ("se_k1 = 0.0001", "se_k1 = -0.1", "sample[0].se_k1"),
+            ("residuals = 40", "residuals = -1", "sample[0].residuals"),
+            ("raster = [1920, 1080]", "raster = [1920]", "raster"),
+        ] {
+            assert!(text.contains(from), "missing mutation target {from}");
+            let err = LensFile::parse(&text.replacen(from, to, 1)).unwrap_err();
+            assert!(err.key.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn covariance_relative_symmetry_and_extreme_scales() {
+        let mut v = venue();
+        v.fixed_poses[0].covariance[1][0] *= 1.0 + 0.5e-12;
+        assert_eq!(VenueFile::parse(&v.to_toml().unwrap()).unwrap(), v);
+        v.fixed_poses[0].covariance[1][0] *= 1.0 + 2e-12;
+        assert!(v.to_toml().is_err());
+        for variance in [1e-300, 1.0, 1e300, f64::from_bits(1)] {
+            let mut v = venue();
+            v.fixed_poses[0].covariance = [[variance; 3]; 3];
+            // A perfectly correlated covariance is singular at every scale.
+            assert!(v.to_toml().is_err(), "singular variance {variance:?}");
+            for (i, row) in v.fixed_poses[0].covariance.iter_mut().enumerate() {
+                for (j, value) in row.iter_mut().enumerate() {
+                    if i != j {
+                        *value = 0.0;
+                    }
+                }
+            }
+            assert_eq!(VenueFile::parse(&v.to_toml().unwrap()).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn profile_errors_name_the_exact_key() {
+        let mut l = lens();
+        l.samples[1].focal_px = 1000.0;
+        assert_eq!(l.profile().unwrap_err().key, "sample[1].focal_px");
+        let mut l = lens();
+        l.focal_range_px = [2000.0, 1000.0];
+        assert_eq!(l.profile().unwrap_err().key, "focal_range_px");
+        let mut l = lens();
+        l.principal_point.u = -1.0;
+        assert_eq!(l.profile().unwrap_err().key, "principal_point");
+        let mut l = lens();
+        l.max_valid_radius = 0.0;
+        assert_eq!(l.profile().unwrap_err().key, "max_valid_radius");
+        let mut l = lens();
+        l.samples.clear();
+        assert_eq!(l.profile().unwrap_err().key, "sample");
+    }
+
+    #[test]
+    fn float_bits_and_escaped_strings_round_trip_exactly() {
+        for value in [
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            -f64::MAX,
+            1.2345678901234567,
+        ] {
+            let mut v = venue();
+            v.survey_corrections[0].dx_m = value;
+            v.fixed_poses[0].frames = vec!["quote\" backslash\\ newline\n null\0".into()];
+            let parsed = VenueFile::parse(&v.to_toml().unwrap()).unwrap();
+            assert_eq!(parsed.survey_corrections[0].dx_m.to_bits(), value.to_bits());
+            assert_eq!(parsed, v);
+        }
+    }
+
+    #[test]
     fn all_writers_refuse_nonfinite_and_preserve_large_unsigned_counts() {
         let mut v = venue();
         v.revision = u64::MAX;
