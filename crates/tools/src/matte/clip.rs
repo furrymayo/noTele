@@ -464,6 +464,19 @@ impl SynthClip {
         let p = self.dir.join(format!("matte/{n:06}.pgm"));
         read_pgm16(&p, self.table.width, self.table.height)
     }
+
+    /// Whether the clip has a reflection mask (`clip.json` `reflection`,
+    /// court clips; D-038 d).
+    pub fn has_reflection(&self) -> bool {
+        self.dir.join("reflection").is_dir()
+    }
+
+    /// The reflection mask of frame `n` (`reflection/NNNNNN.pgm`, same
+    /// format as the matte), checked to be the picture size.
+    pub fn reflection(&self, n: u32) -> Result<Vec<u16>, String> {
+        let p = self.dir.join(format!("reflection/{n:06}.pgm"));
+        read_pgm16(&p, self.table.width, self.table.height)
+    }
 }
 
 /// The surface model of a `clip.json`.

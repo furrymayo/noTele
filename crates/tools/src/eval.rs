@@ -63,10 +63,12 @@ use crate::synth::measure::{
     self, Exclusions, FULL_COVERAGE, SAMPLE_SPACING_PX, Section, Stats, WindowMiss,
 };
 use crate::synth::raster::{self, Scene, Shading, Touch, Window};
+#[cfg(test)]
+use crate::synth::resolve_preset;
 use crate::synth::sheet::{self, Tile};
 use crate::synth::shot::{Motion, Options, ShotSpec, SurfaceChoice, frame_time_s};
 use crate::synth::suite::{self, Manifest};
-use crate::synth::{clean_pass, load_sport, prepare, resolve_preset, resolve_preset_with, truth};
+use crate::synth::{clean_pass, load_sport, prepare, resolve_preset_with, truth};
 use notele_core::camera::CameraModel;
 use notele_core::field::{FieldModel, MarkingGeometry};
 use notele_core::geometry::SurfacePoint;
@@ -454,7 +456,7 @@ struct Job {
 fn suite_job(
     m: &Manifest,
     clip: &Value,
-    sports: &mut BTreeMap<&'static str, SportDefinition>,
+    sports: &mut BTreeMap<String, SportDefinition>,
     sheet_frame: Option<(u32, usize)>,
 ) -> Result<Job, String> {
     let id = clip["id"].as_str().unwrap_or_default().to_owned();
@@ -462,11 +464,14 @@ fn suite_job(
     // The suite on disk is the suite of the manifest.
     let problems = suite::verify_clip_files(clip, &dir);
     let d = m.def_of(clip)?;
-    if !sports.contains_key(d.preset) {
-        let (_, path) = resolve_preset(d.preset)?;
-        sports.insert(d.preset, load_sport(&path)?);
+    // The preset with the clip's `--param` overrides (card M2-14): a
+    // parametrised court is rebuilt from them.
+    let key = d.sport_key();
+    if !sports.contains_key(&key) {
+        let (_, path) = resolve_preset_with(d.preset, &d.params_owned())?;
+        sports.insert(key.clone(), load_sport(&path)?);
     }
-    let built = suite::build(&d, &sports[d.preset])?;
+    let built = suite::build(&d, &sports[&key])?;
     Ok(Job {
         id,
         group: clip["sub_suite"].as_str().unwrap_or_default().to_owned(),
@@ -978,7 +983,7 @@ fn synline_main(args: &[String]) -> Result<bool, String> {
                     continue;
                 }
                 let sub = clip["sub_suite"].as_str().unwrap_or_default();
-                let slot = suite::SUB_SUITES.iter().position(|s| *s == sub);
+                let slot = m.suite.sub_suites().iter().position(|s| *s == sub);
                 let sheet_frame = slot
                     .filter(|k| {
                         a.contact_sheet.is_some()
@@ -996,16 +1001,16 @@ fn synline_main(args: &[String]) -> Result<bool, String> {
             let set = m.set.as_str();
             let frames: u64 = by_group.values().map(|t| t.frames).sum();
             let clips: u64 = by_group.values().map(|t| t.clips).sum();
-            tile_order = suite::SUB_SUITES.join(", ");
+            tile_order = m.suite.sub_suites().join(", ");
             (
                 Dataset {
-                    id: format!("{}-{set}", suite::SUITE),
+                    id: format!("{}-{set}", m.suite.as_str()),
                     checksum: format!("fnv1a64:{manifest_sum:016x}"),
                 },
                 m.root.join(RESULTS),
                 format!(
                     "dataset: {} set {set}, {clips} clips, {frames} frames; manifest host scope {} ({})",
-                    suite::SUITE,
+                    m.suite.as_str(),
                     m.value["host_scope"],
                     if same_scope {
                         "this host's"
@@ -1203,7 +1208,7 @@ fn synline_main(args: &[String]) -> Result<bool, String> {
     match &src {
         Input::Suite(m) => println!(
             "T-SYNLINE: {} set {}: {} clips {} frames: max {:.4} px rms {:.4} px n {} (wide n {} max {:.4}; thin n {} max {:.4}){arcs_line} in {elapsed:.1} s",
-            suite::SUITE,
+            m.suite.as_str(),
             m.set.as_str(),
             total.clips,
             total.frames,
@@ -1436,7 +1441,7 @@ mod tests {
             assert_eq!(truth::shot_json(&rebuilt), clip["shot"]);
         }
         // A suite clip has an edited shot: its recorded shot differs.
-        let d = suite::clip_defs(suite::Set::Ci)
+        let d = suite::clip_defs(suite::Suite::P1, suite::Set::Ci)
             .into_iter()
             .find(|d| d.kind == suite::Kind::MountShift)
             .unwrap();

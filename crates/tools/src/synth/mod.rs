@@ -233,6 +233,7 @@ const COURT_PREFIX: &str = "bb-";
 /// preset, docs/SPEC.md §9.2), or a path to a `.toml` file. Returns
 /// `(display name, sport reference)`; the display name is what `clip.json`
 /// records as the preset.
+#[cfg(test)]
 pub fn resolve_preset(preset: &str) -> Result<(String, SportRef), String> {
     resolve_preset_with(preset, &[])
 }
@@ -313,7 +314,11 @@ pub fn load_sport(r: &SportRef) -> Result<SportDefinition, String> {
     )
 }
 
-/// Builds the shot and field model for a preset and options.
+/// Builds the shot and field model for a preset and options. On a court
+/// (card M2-14) the sport data's default logo regions, the constants
+/// `logo_box_<k>_{x,y}_{min,max}` for `k = 1, 2` (docs/RESEARCH.md §7.3),
+/// get the generated test images 1 and 2 (`testimage --seed 1`, 256 x 256;
+/// `--seed 2 --size 192x192`, the images data/graphics/bb-test.toml names).
 pub fn prepare(
     sport: &SportDefinition,
     seed: u64,
@@ -322,9 +327,47 @@ pub fn prepare(
 ) -> (ShotSpec, FieldModel) {
     let nominal = sport.field_model(notele_core::field::SurfaceModel::Flat, 0);
     let dims = coverage::field_dims(&nominal);
-    let spec = ShotSpec::generate(seed, frames, dims, options);
+    let mut spec = ShotSpec::generate(seed, frames, dims, options);
+    if spec.court.is_some() {
+        let boxes = logo_boxes(sport);
+        if !boxes.is_empty() {
+            spec.place_image_logos(&boxes, &TEST_IMAGES);
+        }
+    }
     let field = sport.field_model(spec.surface.clone(), 0);
     (spec, field)
+}
+
+/// The test images placed in the default logo regions (card M2-14):
+/// `(seed, width, height)`, image 1 then image 2.
+pub const TEST_IMAGES: [(u64, u32, u32); 2] = [(1, 256, 256), (2, 192, 192)];
+
+/// The default logo regions a sport file declares as constants
+/// `logo_box_<k>_{x,y}_{min,max}` (metres), `k` from 1 while all four exist.
+pub fn logo_boxes(sport: &SportDefinition) -> Vec<(f64, f64, f64, f64)> {
+    let length = |name: &str| -> Option<f64> {
+        sport
+            .constants()
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| match c.value {
+                notele_core::sport::Value::Length(m) => Some(m),
+                _ => None,
+            })
+    };
+    let mut out = Vec::new();
+    for k in 1.. {
+        let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+            length(&format!("logo_box_{k}_x_min")),
+            length(&format!("logo_box_{k}_x_max")),
+            length(&format!("logo_box_{k}_y_min")),
+            length(&format!("logo_box_{k}_y_max")),
+        ) else {
+            break;
+        };
+        out.push((x0, y0, x1, y1));
+    }
+    out
 }
 
 /// Makes `out` an empty directory for a new run (D3): a previous synth
@@ -392,6 +435,10 @@ pub struct RunResult {
     pub paints_per_frame: Vec<u32>,
     /// Per frame, [`centre_speed_px`].
     pub centre_speed_px: Vec<f64>,
+    /// Over the clip, the reflection mask's mean and its non-zero pixel
+    /// count (court clips; card M2-14's `SYN-BB-GLOSS` evidence). `None`
+    /// without a court.
+    pub reflection: Option<(f64, u64)>,
     pub timing: Timing,
     pub mov_bytes: u64,
 }
@@ -518,6 +565,7 @@ pub fn run_spec(
     let mut paint_frames = std::collections::BTreeMap::new();
     let mut paints_per_frame = Vec::with_capacity(a.frames as usize);
     let mut centre_speed = Vec::with_capacity(a.frames as usize);
+    let (mut reflection_sum, mut reflection_n, mut reflection_px) = (0.0_f64, 0u64, 0u64);
     let mut v210 = Vec::new();
 
     for n in 0..a.frames {
@@ -551,6 +599,9 @@ pub fn run_spec(
                 raster.height,
             )
             .map_err(|e| io(e, "reflection"))?;
+            reflection_sum += full.reflection.iter().sum::<f64>();
+            reflection_n += full.reflection.len() as u64;
+            reflection_px += full.reflection_px;
         }
         let t2 = Instant::now();
         timing.write_s += (t2 - t1).as_secs_f64();
@@ -573,13 +624,30 @@ pub fn run_spec(
         }
         paints_per_frame.push(painted);
         centre_speed.push(centre_speed_px(spec, n));
-        let line = truth::frame_json(
+        let mut line = truth::frame_json(
             &full,
             &cam,
             &spec.mount_at(frame_time_s(n)),
             [hash, clean_hash],
             &vis,
         );
+        // Locked-camera truth (card M2-14, ACCEPTANCE T-STILL): the view's
+        // displacement against the calibrated view, frame 0's true camera.
+        // Court clips only, so turf clips keep their bytes.
+        if spec.court.is_some()
+            && let Some(cam0) = spec.camera_at(frame_time_s(0))
+        {
+            line["view_displacement_px"] =
+                match shot::view_displacement_px(&cam0, &cam, &spec.surface) {
+                    Some((median, max)) => json!({ "median": median, "max": max }),
+                    None => Value::Null,
+                };
+        }
+        // Lighting flicker truth (card M2-14): the frame's light gain,
+        // written only when the shot flickers.
+        if spec.light_flicker.is_some() {
+            line["light_gain"] = json!(spec.light_gain(n));
+        }
         serde_json::to_writer(&mut truth_file, &line).map_err(|e| format!("truth.jsonl: {e}"))?;
         truth_file
             .write_all(b"\n")
@@ -652,6 +720,16 @@ pub fn run_spec(
         paint_frames,
         paints_per_frame,
         centre_speed_px: centre_speed,
+        reflection: with_reflection.then(|| {
+            (
+                if reflection_n == 0 {
+                    0.0
+                } else {
+                    reflection_sum / reflection_n as f64
+                },
+                reflection_px,
+            )
+        }),
         timing,
         mov_bytes,
     };

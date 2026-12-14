@@ -293,6 +293,10 @@ pub struct Paint {
     pub rgb: [f64; 3],
     pub parts: Vec<PaintPart>,
     pub bbox: Bbox,
+    /// For an image logo (card M2-14): index into the scene's test images;
+    /// the colour comes from the image at the pixel's floor point, `rgb`
+    /// is ignored.
+    pub image: Option<u16>,
 }
 
 impl Paint {
@@ -318,6 +322,7 @@ impl Paint {
             rgb,
             parts,
             bbox,
+            image: None,
         }
     }
 
@@ -742,7 +747,9 @@ pub fn build_paints(
             ));
         }
     }
+    let mut images = 0u16;
     for (k, logo) in dressing.logos.iter().enumerate() {
+        let mut image = None;
         let parts = match logo.shape {
             LogoShape::Ring { outer_m, inner_m } => vec![
                 PaintPart::new(disc_polygon(logo.centre, outer_m), 1.0),
@@ -760,14 +767,34 @@ pub fn build_paints(
                     1.0,
                 )]
             }
+            LogoShape::Image {
+                half_x_m, half_y_m, ..
+            } => {
+                // The image's rectangle; the k-th image logo samples the
+                // k-th test image of the scene (card M2-14).
+                let c = logo.centre;
+                image = Some(images);
+                images += 1;
+                vec![PaintPart::new(
+                    rect_polygon(&Bbox {
+                        x0: c.x - half_x_m,
+                        y0: c.y - half_y_m,
+                        x1: c.x + half_x_m,
+                        y1: c.y + half_y_m,
+                    }),
+                    1.0,
+                )]
+            }
         };
-        out.push(Paint::new(
+        let mut paint = Paint::new(
             format!("dressing/logo#{k}"),
             PaintSource::Dressing,
             PaintLayer::Logo,
             logo.rgb,
             parts,
-        ));
+        );
+        paint.image = image;
+        out.push(paint);
     }
     out
 }

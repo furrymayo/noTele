@@ -214,7 +214,7 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - Crates / SPEC: tools (annotate thresholds), testdata / §4.4, §9.2.
 - After: M2-13a. Lane: eng. **Caleb: the court footage (shot list); spot-checks the annotations.**
 
-**M2-14 Synthetic court suite `SYN-BB`** (new)
+**M2-14 Synthetic court suite `SYN-BB`** (new, D-046; status in `docs/STATUS.md` "SYN-BB court suite")
 - Outcome: one command produces the court sub-suites of ACCEPTANCE §10.1 (`SYN-BB-STATIC`, `SYN-BB-MOTION`, `SYN-BB-OCCL`, `SYN-BB-GATEOFF`, `SYN-BB-GLOSS`, `SYN-BB-AMBIG`) across the three presets and the NFHS length range, with test logos in the default logo regions, a manifest, checksums and a reduced CI set; `eval synline`, `eval matte` and `eval logo` accept the suite.
 - Accept: manifest lists every clip with seed and ground truth; rerun reproduces checksums (generating host scope, D-022 e); CI set runs in under 5 min on `ubuntu-latest`; T-SYNLINE (court) <= 0.1 px on the reduced set; the locked-camera clips include bumps and slow drifts with their ground truth for M3-07.
 - Prove: `cargo run -p notele-tools --release -- synth suite SYN-BB --out "$NOTELE_DATA/synth/SYN-BB"`; `cargo run -p notele-tools -- synth verify "$NOTELE_DATA/synth/SYN-BB/MANIFEST.json"`; `cargo run -p notele-tools --release -- eval synline "$NOTELE_DATA/synth/SYN-BB"`.

@@ -24,6 +24,7 @@ use super::shot::{OccluderSpec, OccluderState, ShotSpec, frame_time_s};
 use notele_core::camera::{CameraModel, Projection, Ptz, RadialDistortion};
 use notele_core::field::{FieldModel, Surface};
 use notele_core::geometry::{FieldPoint, FieldRay, FieldVector, ImagePoint, ImageSize, Rotation};
+use notele_render::testimage::TestImage;
 use std::sync::{Mutex, mpsc};
 
 /// Footprints with a side longer than this (near the horizon) are not
@@ -89,20 +90,73 @@ pub struct Scene<'a> {
     /// Field dimensions derived from the markings (for suite builders).
     #[allow(dead_code, reason = "for card M1-05's suite builder")]
     pub dims: FieldDims,
+    /// The test images of the image logos (card M2-14), in dressing order;
+    /// `Paint::image` indexes this.
+    pub images: Vec<TestImage>,
 }
 
 impl<'a> Scene<'a> {
     pub fn new(spec: &'a ShotSpec, field: &'a FieldModel) -> Scene<'a> {
         let paints = build_paints(field, &spec.dressing, spec.court.as_ref());
         let index = SpatialIndex::build(&paints, &field.extent, 1.0);
+        let images = spec
+            .image_logos()
+            .into_iter()
+            .map(|(seed, w, h)| TestImage::generate(seed, w, h))
+            .collect();
         Scene {
             spec,
             field,
             paints,
             index,
             dims: field_dims(field),
+            images,
         }
     }
+}
+
+/// Bilinear sample of a test image at texel coordinates `(u, v)` (texel
+/// `(i, j)` centred on `(i + 0.5, j + 0.5)`), clamped to the edge; straight
+/// R'G'B'A in `0..1`.
+pub fn sample_image(img: &TestImage, u: f64, v: f64) -> [f64; 4] {
+    let (w, h) = (i64::from(img.width), i64::from(img.height));
+    let (x, y) = (u - 0.5, v - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let texel = |i: i64, j: i64| -> [f64; 4] {
+        let i = i.clamp(0, w - 1);
+        let j = j.clamp(0, h - 1);
+        img.rgba[(j * w + i) as usize].map(|c| f64::from(c) / 65535.0)
+    };
+    let (x0, y0) = (x0 as i64, y0 as i64);
+    let (a, b, c, d) = (
+        texel(x0, y0),
+        texel(x0 + 1, y0),
+        texel(x0, y0 + 1),
+        texel(x0 + 1, y0 + 1),
+    );
+    let mut out = [0.0; 4];
+    for k in 0..4 {
+        let top = a[k] * (1.0 - fx) + b[k] * fx;
+        let bottom = c[k] * (1.0 - fx) + d[k] * fx;
+        out[k] = top * (1.0 - fy) + bottom * fy;
+    }
+    out
+}
+
+/// The colour and alpha an image logo contributes at floor point `c`:
+/// the image spans the paint's box, column `u` along `+x`, row `v` toward
+/// `-y` (SPEC §9.1, `AreaImage::texel`).
+fn image_logo_rgba(scene: &Scene<'_>, p: &Paint, c: Xy) -> Option<[f64; 4]> {
+    let img = scene.images.get(usize::from(p.image?))?;
+    let b = &p.bbox;
+    let s = (c.x - b.x0) / (b.x1 - b.x0);
+    let t = (b.y1 - c.y) / (b.y1 - b.y0);
+    Some(sample_image(
+        img,
+        s * f64::from(img.width),
+        t * f64::from(img.height),
+    ))
 }
 
 /// Non-zero paint coverage of one paint on one pixel (clean pass only).
@@ -748,13 +802,23 @@ fn shade_pixel(
                     )
                 }
             };
-            // Dressing layers: fills, then logos (D4.2).
+            // Dressing layers: fills, then logos (D4.2). An image logo
+            // (card M2-14) takes its colour and alpha from the test image
+            // at the pixel's floor point.
             for layer in [PaintLayer::Fill, PaintLayer::Logo] {
                 for &(k, c) in &scratch.hits {
                     if let Some(p) = scene.paints.get(k as usize)
                         && p.layer == layer
                     {
-                        rgb = lerp3(rgb, p.rgb, c);
+                        match (p.image, centre) {
+                            (Some(_), Some(fp)) => {
+                                if let Some(t) = image_logo_rgba(scene, p, fp) {
+                                    rgb = lerp3(rgb, [t[0], t[1], t[2]], c * t[3]);
+                                }
+                            }
+                            (Some(_), None) => {}
+                            (None, _) => rgb = lerp3(rgb, p.rgb, c),
+                        }
                     }
                 }
             }
@@ -774,8 +838,12 @@ fn shade_pixel(
             if let (Some(ct), Some(c)) = (court, centre)
                 && on_floor
             {
-                // Indoor lighting (D-038 e): gentle falloff, no hard shadow.
-                let f = ct.lighting.factor(c);
+                // Indoor lighting (D-038 e): gentle falloff, no hard shadow;
+                // times the lights' flicker gain where set (M2-14).
+                let mut f = ct.lighting.factor(c);
+                if spec.light_flicker.is_some() {
+                    f *= spec.light_gain(frame);
+                }
                 rgb = [rgb[0] * f, rgb[1] * f, rgb[2] * f];
             }
             if spec.shadow.enabled
@@ -913,7 +981,10 @@ fn gloss_reflection(
     let d = centre_ray.direction;
     let w = court.gloss.weight(-d.z);
     let m = court::mirror(d);
-    let (light, light_rgb) = court::light_highlight(court, p, m);
+    let (mut light, light_rgb) = court::light_highlight(court, p, m);
+    if spec.light_flicker.is_some() {
+        light *= spec.light_gain(frame);
+    }
     let arena = spec.turf.sky_high_rgb;
 
     // Players: supersample where a mirrored box contains the pixel.
