@@ -141,6 +141,31 @@ Before rolling:
 
 After: camera files come in through `ingest` and are checked and annotated as in "Footage day" below.
 
+### Capture a floor plate for each locked shot (M2-15)
+
+This is an explicit operator action, per event and per locked shot, not a background learner. Package-B end-to-end verification is still pending (STATUS); no real-frame result or visual sign-off is claimed before M2-13b.
+
+1. Calibrate the mount, lens/extender and locked shot first (M2-03). Lock pan, tilt, zoom, exposure and white balance at those settings. Lights must be at event level. Record an empty-floor clip before people enter; every graphic region and its 0.5 m margin should be visible and unoccluded. Do not use a played clip to make a plate, and never use synthetic `--truth` on a real clip.
+2. Sample the event's wood, paint and lines into an operator keyer preset with `matte sample`; declare touching colour groups with `matte preset blend` and save/version it with `matte preset save`. Keep the files outside git. The venue's schema-2 `[keyer]` must name that preset relative to the venue file and bind the SHA-256 of its exact bytes. A preset edit requires updating that binding, not suppressing the hash check. Plate capture's `--write-venue` updates plate references, not the preset binding.
+3. Capture through the calibrated fixed shot. `A..B` is an end-exclusive frame range; omit it for all frames. For example, from the checkout with `B=target/release/notele-tools` and `V` naming the venue file:
+
+   ```sh
+   $B plate capture --clip "$NOTELE_DATA/real/cam1-empty-wide-001.mov" \
+     --graphics data/graphics/bb-test.toml --venue "$V" --shot wide \
+     --frames 0..120 --write-venue --out "$NOTELE_DATA/venues/plates/wide"
+   ```
+
+   The output is one `plate-<graphic_id>.toml` / `.bin` pair per area. Record the printed graphic-valid fraction, region-valid fraction and patch count. A graphic below 95% valid texels is refused: fix framing or capture another shot, never weaken the check. Default revision is the existing revision plus one (or 1 initially); `--revision N` must exceed the stored revision. A corrupt newest file is an error, not an invitation to fall back. `--write-venue` updates only this shot's matching graphic references and increments the venue revision atomically.
+4. Assemble an inspection directory containing only played clips of that same locked shot (outside git; the canonical `real/` intake remains flat). Run the real-file-decoder path:
+
+   ```sh
+   $B contact-sheet matte --venue "$V" --shot wide \
+     --clips "$NOTELE_DATA/inspection/wide" --out "$NOTELE_DATA/inspection/wide.ppm"
+   ```
+
+   It uses the venue's fixed pose, bound preset and hash-checked plates, not truth geometry. Inspect players and reflections crossing each graphic. A successful command is not Caleb's visual sign-off or real T-MATTE acceptance. Ambiguous shot selection requires `--shot`; never apply one shot's plate to another camera or zoom.
+5. Re-capture for a new event, changed floor/lighting or a changed calibrated shot. During use, lighting hold/alarm and scalar stale-region alarms are diagnostics, not permission to keep graphics up after a confidence/stillness failure. The live stream never updates a plate per pixel. Retain source clip hashes, chosen frame numbers, revisions and the inspection output with the private event record.
+
 ### Bringing camera files in (M2-13a, `notele-tools ingest`)
 
 Camera recordings (a card or SSD from the camera, a recorder, a server export) come into the footage set through `ingest`, so every clip the tools see is in one internal format: 1920x1080p59.94 (exactly 60000/1001), ProRes 422 HQ 10-bit 4:2:2, BT.709 limited range. Clips from `record-ndi` are already in it and skip this section.

@@ -1314,3 +1314,43 @@ Refusals on degenerate input (each exits 1 with the intended reason, both preset
 - `composite --venue` (the A4 seam from the readiness audit): not built on this card; the M2-07 rehearsal needs it.
 - Unsnapped 3 px normal noise: a solver experiment converged but its roll error was 0.72 mrad (> 0.5); the committed tests use snapped clicks like the tool.
 - Named sweeps in the plan file (schema 1 names a sweep by its optic id; sweep files of one optic from different clips are refused until named sweeps exist).
+
+## M2-15 package-B checkpoint (incomplete; 2026-12-14)
+
+The two required package-A review fixes are committed: malformed plate-key and lighting-fit inputs are errors, not silent colour fallback; a channel below six codes of plate standard deviation fits offset-only, otherwise gain and offset. Venue schema 2 references are committed with strict parsing and a schema-1 byte-compatible writer. The existing court footprint and reflection gates from package C are retained; no threshold has been relaxed.
+
+The capture CLI, hash/revision-bound plate files, write-venue update, per-clip preset selection, GPU keyed evaluation and venue real-file-decoder contact path are committed and unit-tested but **not yet exercised end to end**. The implementation uses one global six-scalar lighting correction and one hold counter, pooling immutable regions' sensor patches. It does not retain separate corrections per region or learn per-pixel colours. Pooled-fit, once-per-frame multi-region hold, order-independent graphic identity, hash/revision and cache regressions pass. This is not completed synthetic acceptance.
+
+Verification so far (Mac developer evidence, not CI):
+
+| Command | Actual result | Scope / limitation |
+|---|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | `Finished dev profile [unoptimized + debuginfo] target(s) in 1m 32s` | Pooled-fit/tools source compiled before later order/hold regressions, diagnostics and paired GPU benchmark; follow-ups still need recompilation |
+| `cargo test -p notele-core -p notele-matte -p notele-render` (earlier free interval) | core 261 passed / 2 ignored; matte 50 passed / 1 ignored; render 42 passed / 26 ignored; 0 failed | Before the pooled-fit and tools changes |
+| Same combined test command after the pooled-fit change | core `261 passed; 0 failed; 2 ignored`, 257.70 s; `region_patches_pool_into_one_frame_correction` passed | Foreground command hit its 350 s limit before matte completion and before render; **not a passing full run** |
+| `cargo test -p notele-tools plate:: -- --nocapture` behind the required quiet-window wait | Wait timed out at 350 s; **no tests started** | Studio quiet lease reacquired |
+| `cargo clippy --workspace --all-targets -- -D warnings` (renewed free window) | `Finished dev profile [unoptimized + debuginfo] target(s) in 1.70s` | All follow-up Rust source and tests compiled |
+| `cargo test -p notele-tools` | `329 passed; 0 failed; 6 ignored`, 290.86 s | Integration worktree, including the staged CI source-contract regression |
+| `cargo test -p notele-tools plate:: -- --nocapture` | `10 passed; 0 failed`, 0.41 s | New capture/file/cache/global-hold tests |
+| `cargo test -p notele-matte` | `51 passed; 0 failed; 1 ignored`, 27.11 s | Includes pooled-fit and malformed-input regressions; doc tests also pass |
+| `cargo test -p notele-render` | `42 passed; 0 failed; 27 ignored`, 2.71 s | Doc tests also pass |
+| `cargo test -p notele-render keyer_plate -- --ignored --nocapture --test-threads=1` | `4 passed; 0 failed`, 29.40 s | Metal, including paired benchmark below; reported max CPU error 0.000015259 full scale and exact counts |
+| `python3 -B -m unittest discover -s scripts -p test_plate_synth_proof.py` | `Ran 6 tests in 0.007s`, `OK` | Standard-library proof-file guards, hashes, selection, equality and refusal checks; not rendered proof |
+| `cargo fmt --all --check`; `git diff --cached --check`; `bash scripts/check-hygiene.sh` | exit 0; exit 0; `hygiene: OK (316 tracked files checked)` | Source checks; required `cargo run -q -p notele-tools -- lint-types` and final-head gate rerun remain pending |
+
+Blocker and alternatives tried: implementation proceeded without builds while the quiet lease was held; free intervals were used for the checks above and one tuning pair. The next real `plate capture --truth --clips <tuning empty tree>` command never started: its guard wait hit 350 s after the lease was reacquired and extended again. No further build, test, render, encode or evaluation is permitted until it reports free. Runs must remain split by crate/clip/stage to stay inside the foreground limit. No lease exemption is used.
+
+The committed fixed-pose proof driver reuses the calibration builder with optional per-case/per-render selection and a host quiet guard. Each shot/gloss has its own venue binding, so one capture cannot replace another gloss's reference. Medium selects the original negative-x graphic without inventing geometry. Its table refuses mismatched recorded views, integrity failures, truth-drawn results and zero player footprint; helper tests pass, but the rendered proof has **not run**. Draft CI twin/capture/eval/report-verification wiring and its coupled source-contract regression remain uncommitted until sampled presets exist. The pushed branch does not advertise a passing court gate. D-050, SPEC, PLAN and RUNBOOK retain the pending evidence explicitly.
+
+Paired 1080p submission wall cost on Apple M4 Max / Metal (`cargo test -p notele-render keyer_plate -- --ignored --nocapture --test-threads=1`), five submissions after one warm-up per mode, same input/preset/adapter/layout:
+
+| Layout | Colour-only mean ms | Plate Min mean ms | Plate Difference mean ms |
+|---|---|---|---|
+| Planar16 | 0.529900 | 0.517667 | 1.413417 |
+| V210 | 0.542734 | 0.565800 | 0.562408 |
+
+These exclude upload/readback, are rough developer submission wall costs, not GPU timestamps or target throughput, and do not establish an improvement from small differences. Every mode/layout kept the existing 1e-3 CPU-reference tolerance and exact CPU counter recount.
+
+Tuning started, not chosen: the metadata diagnostic (`cargo test -p notele-tools diag_matte_tuning_mounts -- --ignored --nocapture`) confirms 4101 is high-side and 4103 low-end on all three presets. Only the first `bb-ncaa` seed-4101 gloss-0.3 played/empty pair has rendered: `synth --preset bb-ncaa --seed 4101 --motion static --focal 1800 --aim 0,0 --frames 12 --occluders 8 --gloss 0.3 [--empty-floor] --out <scratch>`. Both self-checks pass, with 12/12 decoded hashes matching and reprojection max 0.00133 px. Empty wall time 76.91 s, played 138.12 s on this host; these are offline render costs, not T-MATTE or real-time engine evidence. No palette or parameter has been selected from them yet.
+
+**Not done:** the remaining fresh-seed tuning clips, sampled hardwood presets, parameter sweep/choice, real capture/evaluation CLI exercise, calibrated wide/medium played-shot proof execution, OCCL/GLOSS baseline and keyed results, registration sensitivity, SYN-P1 equality, STATIC flicker evidence, synthetic gloss contact image, CI court gate execution and before/after stage timings, final evidence-backed documentation and final-head gates. No acceptance number is substituted for a blocked run. **Not proven:** real frames, REAL-ANN-BB thresholds, target hardware and Caleb's visual sign-off; these remain M2-13b / the relevant hardware cards.
