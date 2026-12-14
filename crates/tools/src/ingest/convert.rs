@@ -73,12 +73,14 @@ impl Plan {
 /// The video filter of a transcode (see the module notes).
 pub const UPSAMPLE_FILTER: &str = "scale=flags=neighbor+accurate_rnd+bitexact:sws_dither=none,format=yuv422p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
 
-/// The bitstream filter that times frame `N` (0-based, in output order) at
-/// exactly `N * 1001/60000` s (see the module notes). `prescale` makes the
-/// expression count in the output time base (FFmpeg 8.0.1 on CI and 9.0.2
-/// on the Mac have it; without it the rates come out wrong, not refused, so
-/// `ingest`'s output check is what catches an FFmpeg that lacks it).
-pub const RETIME_BSF: &str = "setts=ts=N*1001:duration=1001:time_base=1/60000:prescale=1";
+/// The bitstream filters that time frame `N` (0-based, in output order) at
+/// exactly `N * 1001/60000` s (see the module notes). The first `setts`
+/// only moves the packets to the 1/60000 time base; the second then counts
+/// `N * 1001` in it. (One `setts` with `time_base` would evaluate the
+/// expression in the camera's time base; its `prescale` option, which
+/// fixes that, is missing from FFmpeg 8.0.1 on CI. This pair gives the same
+/// output on FFmpeg 6.1.1 and 9.0.2, measured.)
+pub const RETIME_BSF: &str = "setts=time_base=1/60000,setts=ts=N*1001:duration=1001";
 
 /// The `prores_metadata` filter of a remux: BT.709 in every frame header.
 const PRORES_TAGS_BSF: &str =

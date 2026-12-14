@@ -700,7 +700,12 @@ fn transcode_uses_prores_ks_hq_passthrough_and_the_upsample_filter() {
     ] {
         assert!(line.contains(want), "{want:?} not in {line}");
     }
-    assert!(RETIME_BSF.starts_with("setts=ts=N*1001:duration=1001:time_base=1/60000"));
+    // Two setts: into the 1/60000 time base, then count in it (no
+    // `prescale`, which FFmpeg 8.0.1 lacks).
+    assert_eq!(
+        RETIME_BSF,
+        "setts=time_base=1/60000,setts=ts=N*1001:duration=1001"
+    );
     assert!(!line.contains("-c:a") && !line.contains("copy"), "{line}");
     assert!(UPSAMPLE_FILTER.starts_with("scale=flags=neighbor"));
     assert!(UPSAMPLE_FILTER.contains("format=yuv422p10le"));
