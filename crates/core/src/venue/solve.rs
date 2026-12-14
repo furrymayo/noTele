@@ -277,6 +277,33 @@ pub(super) fn fit_known_model(
     ))
 }
 
+/// Evaluate every held-out observation with exactly the solver's residual
+/// definition (two scalar rows per point, one signed normal row per curve).
+/// No fitting or rejection is performed: an unevaluable observation is an
+/// error rather than silently improving the held-out score.
+pub fn frame_residuals(
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    obs: &[Observation],
+) -> Result<Vec<f64>, CalError> {
+    if obs.is_empty() {
+        return Err(CalError::TooFewObservations {
+            detail: "held-out frame has no observations".into(),
+        });
+    }
+    let mut rows = Vec::new();
+    for o in obs {
+        let (values, count) =
+            observation::residual_on_surface(cam, o, surface).ok_or_else(|| {
+                CalError::BadInput {
+                    detail: format!("held-out observation {} cannot be projected", o.label),
+                }
+            })?;
+        rows.extend_from_slice(&values[..count]);
+    }
+    Ok(rows)
+}
+
 /// Hand-calibrate a frame with the mount, surface and lens held fixed.
 /// Without an approximate pose, use the same robust coarse search as the
 /// joint calibration. Only pan, tilt and log focal are fitted; distortion is

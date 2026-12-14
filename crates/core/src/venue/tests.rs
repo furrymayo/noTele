@@ -15,6 +15,39 @@ use std::f64::consts::{PI, TAU};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+#[test]
+fn held_out_residuals_share_solver_rows_and_refuse_unevaluable_data() {
+    let f = fixture(1, 0.0);
+    let cam = &f.truth[0];
+    let p = cam
+        .project(f.surface.point(SurfacePoint::new(0.0, 0.0)))
+        .unwrap();
+    let obs = Observation {
+        px: ImagePoint::new(p.u + 3.0, p.v - 4.0),
+        target: Target::Point([0.0, 0.0]),
+        label: "centre".into(),
+    };
+    assert_eq!(
+        solve::frame_residuals(cam, &f.surface, std::slice::from_ref(&obs)).unwrap(),
+        vec![-3.0, 4.0]
+    );
+    let curve = Observation {
+        px: p,
+        target: Target::Curve(CentreCurve::Segment {
+            a: [-1.0, 0.0],
+            b: [1.0, 0.0],
+        }),
+        label: "line".into(),
+    };
+    let rows = solve::frame_residuals(cam, &f.surface, &[curve]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].abs() < 1e-8);
+    let mut bad = obs;
+    bad.px.u = f64::NAN;
+    assert!(solve::frame_residuals(cam, &f.surface, &[bad]).is_err());
+    assert!(solve::frame_residuals(cam, &f.surface, &[]).is_err());
+}
+
 #[derive(Clone)]
 struct Fixture {
     input: CalInput,

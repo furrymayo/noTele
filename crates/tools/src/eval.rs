@@ -97,10 +97,12 @@ pub const RESULTS: &str = "eval-synline.json";
 pub const USAGE: &str = "\
 eval synline <SYN-P1 dir | MANIFEST.json | synth clip dir> [--clip <sub-suite/name>]...
              [--threads <n>] [--contact-sheet <file.ppm>]
+eval acc-real --hand --venue <venue.toml> --annotations <DIR>
 eval fileio [--out <dir>] [--keep]   (needs --features fileio)";
 
 pub fn main(args: &[String]) -> Result<bool, String> {
     match args.first().map(String::as_str) {
+        Some("acc-real") => crate::calibrate::acc_real_main(&args[1..]),
         Some("synline") => synline_main(&args[1..]),
         Some("fileio") => crate::fileio::main(&args[1..]),
         Some("matte") => crate::matte::eval::main(&args[1..]),

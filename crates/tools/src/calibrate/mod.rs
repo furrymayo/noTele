@@ -1,9 +1,16 @@
 //! Offline venue calibration and held-out evidence (M2-03).
 
+mod evidence;
+#[cfg(test)]
+mod evidence_tests;
+#[cfg(test)]
+mod file_tests;
 #[cfg(test)]
 mod tests;
 
+mod acc;
 mod cli;
+mod compare;
 pub mod contrast;
 mod input;
 pub mod observe;
@@ -12,9 +19,32 @@ pub mod patches;
 
 pub fn main(args: &[String]) -> Result<bool, String> {
     let options = cli::parse(args)?;
-    if options.command != "venue" {
-        return Err(cli::USAGE.into());
+    let result = match options.command.as_str() {
+        "venue" => venue(&options),
+        "compare" => compare::run(&options),
+        _ => return Err(cli::USAGE.into()),
+    };
+    refusal(result)
+}
+
+pub fn acc_real_main(args: &[String]) -> Result<bool, String> {
+    let mut all = vec!["acc-real".to_owned()];
+    all.extend_from_slice(args);
+    let options = cli::parse(&all)?;
+    refusal(acc::run(&options))
+}
+
+fn refusal(result: Result<bool, String>) -> Result<bool, String> {
+    match result {
+        Ok(pass) => Ok(pass),
+        Err(error) => {
+            eprintln!("calibration evidence refused: {error}");
+            Ok(false)
+        }
     }
+}
+
+fn venue(options: &cli::Options) -> Result<bool, String> {
     let mut binding = notele_core::venue::file::SportEntry {
         file: options.sport.clone().ok_or("missing sport")?,
         id: String::new(),
@@ -36,7 +66,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             return Ok(false);
         }
     };
-    output::save(&options, &plan, &loaded, &sport, binding, &fit, reflections)?;
+    output::save(options, &plan, &loaded, &sport, binding, &fit, reflections)?;
     Ok(true)
 }
 

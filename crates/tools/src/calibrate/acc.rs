@@ -1,0 +1,166 @@
+//! Hand evaluation reads held-out annotations only; locked shots never re-solve.
+use super::cli::Options;
+use super::evidence::{self, EvidenceSet, SampleTally, verdict};
+use super::observe;
+use notele_core::camera::CameraModel;
+use notele_core::venue::{file::PlanRole, solve};
+
+#[derive(Default)]
+struct ZoomBin {
+    name: String,
+    focal: f64,
+    residual: SampleTally,
+    truth: SampleTally,
+    inches: SampleTally,
+    frames: usize,
+}
+
+pub fn run(o: &Options) -> Result<bool, String> {
+    let set = EvidenceSet::open(o.venue.as_deref().ok_or("missing venue")?, &o.annotations)?;
+    let files = set.held_out()?;
+    let samples = evidence::sample_xy(&set.idx, &crate::synth::logo_boxes(&set.sport));
+    let mount = set
+        .venue
+        .camera_mount(&set.venue.cameras[0].id)
+        .ok_or("missing mount")?;
+    let mut bins: Vec<ZoomBin> = Vec::new();
+    let mut synthetic_files = 0;
+    let total_files = files.len();
+    let mut pass = true;
+    println!(
+        "Held-out only; RMS of core solver scalar residuals: point 2D, curve signed normal distance. Limit <= 2.5 px per zoom position (T-ACC-REAL). No tuning files opened."
+    );
+    for (source, ann) in files {
+        let truth = set.truth(&ann)?;
+        synthetic_files += usize::from(truth.is_some());
+        println!(
+            "T-ACC-REAL ({}) file {}",
+            if truth.is_some() {
+                "synthetic"
+            } else {
+                "court"
+            },
+            source.annotations
+        );
+        let profile = set.profile(&source.lens)?;
+        for (&n, frame) in &ann.frames {
+            let observed = observe::observations(frame, &set.idx)
+                .map_err(|e| format!("{}#{n}: {e}", source.annotations))?;
+            let cam = if source.role == PlanRole::Locked {
+                set.fixed_camera(&source)?
+            } else {
+                let (ptz, _, _, _) = solve::solve_frame_pose(
+                    &mount,
+                    &profile,
+                    &set.venue.surface,
+                    profile.raster,
+                    &observed.obs,
+                    None,
+                )
+                .map_err(|e| {
+                    format!("{}#{n}: hand calibration refused: {e}", source.annotations)
+                })?;
+                CameraModel::from_profile(mount.clone(), &profile, ptz)
+                    .ok_or("hand pose outside lens profile")?
+            };
+            // Evaluate ALL annotations, not just rows the hand solver could retain.
+            let rows = solve::frame_residuals(&cam, &set.venue.surface, &observed.obs)
+                .map_err(|e| format!("{}#{n}: {e}", source.annotations))?;
+            let mut residual = SampleTally::default();
+            for row in rows {
+                residual.add(row);
+            }
+            println!(
+                "held-out {}#{n} {:?} focal {:.6}: residual RMS {:.6} px residuals {}; {}",
+                source.annotations,
+                source.role,
+                cam.pose.ptz.focal_px,
+                residual.rms(),
+                residual.n,
+                verdict(residual.rms() <= 2.5)
+            );
+            pass &= residual.rms() <= 2.5;
+            let name = if source.role == PlanRole::Locked {
+                format!(
+                    "fixed {}",
+                    source.shot.as_deref().ok_or("missing locked shot")?
+                )
+            } else {
+                format!(
+                    "{:?} {}",
+                    source.role,
+                    source.shot.as_deref().unwrap_or(&source.lens)
+                )
+            };
+            let focal = cam.pose.ptz.focal_px;
+            let index = bins.iter().position(|b| {
+                b.name == name
+                    && (source.role == PlanRole::Locked || (focal / b.focal - 1.0).abs() <= 0.05)
+            });
+            let bin = if let Some(index) = index {
+                &mut bins[index]
+            } else {
+                bins.push(ZoomBin {
+                    name,
+                    focal,
+                    ..ZoomBin::default()
+                });
+                bins.last_mut().ok_or("missing new zoom bin")?
+            };
+            bin.frames += 1;
+            bin.residual.merge(&residual);
+            if let Some(truth) = &truth {
+                let (px, inches) =
+                    evidence::true_errors(&cam, &set.venue.surface, truth, n, &samples, frame)?;
+                println!(
+                    "  true 0.25 m samples: RMS {:.6} max {:.6} px; field RMS {:.6} max {:.6} in (2D); n {}",
+                    px.rms(),
+                    px.max,
+                    inches.rms(),
+                    inches.max,
+                    px.n
+                );
+                bin.truth.merge(&px);
+                bin.inches.merge(&inches);
+            }
+        }
+    }
+    bins.sort_by(|a, b| a.name.cmp(&b.name).then(a.focal.total_cmp(&b.focal)));
+    for bin in bins {
+        let good = bin.residual.rms() <= 2.5;
+        pass &= good;
+        println!(
+            "zoom {} focal {:.6} (+/-5% for moving/sweep) frames {}: residual RMS {:.6} px, n {}; {}",
+            bin.name,
+            bin.focal,
+            bin.frames,
+            bin.residual.rms(),
+            bin.residual.n,
+            verdict(good)
+        );
+        if bin.truth.n > 0 {
+            println!(
+                "  true RMS {:.6} max {:.6} px; field RMS {:.6} max {:.6} in (2D), n {}",
+                bin.truth.rms(),
+                bin.truth.max,
+                bin.inches.rms(),
+                bin.inches.max,
+                bin.truth.n
+            );
+        }
+    }
+    let label = if synthetic_files == total_files {
+        "T-ACC-REAL (synthetic)"
+    } else if synthetic_files == 0 {
+        "T-ACC-REAL (court)"
+    } else {
+        "T-ACC-REAL (mixed synthetic/court; see per-file labels)"
+    };
+    println!("{label}: {}", verdict(pass));
+    if synthetic_files > 0 {
+        println!(
+            "Synthetic evidence is not real-footage acceptance; T-ACC-REAL (court) PENDING M2-13b."
+        );
+    }
+    Ok(pass)
+}
