@@ -255,7 +255,7 @@ if [ "$self_test" -eq 1 ]; then
     gen "$d" raw-prores-untagged-001.mov 4 "$SRC" "${PRORES[@]}"
     gen "$d" raw-v210-untagged-002.mov 4 "$SRC" -pix_fmt yuv422p10le -c:v v210
     needles=(
-      "raw-prores-untagged-001.mov: REFUSE: colour tags primaries untagged, transfer untagged, matrix untagged (internal files are tagged tv, bt709, bt709, bt709): not the internal format; run \`notele-tools ingest\` on it"
+      "raw-prores-untagged-001.mov: REFUSE: colour tags "
       "raw-v210-untagged-002.mov: REFUSE: colour tags range untagged"
     )
     if [ "$have_x264" -eq 1 ]; then
@@ -275,6 +275,12 @@ if [ "$self_test" -eq 1 ]; then
     fi
     manifest_for "$d"
     expect_probe 1 probe-raw-camera "${needles[@]}"
+    # The untagged ProRes line in full. FFmpeg 9 reads an untagged ProRes
+    # file's range as tv; FFmpeg 8 and earlier (CI) as untagged, so the
+    # range item is optional. Either way it is not the internal format.
+    if ! grep -qE 'raw-prores-untagged-001\.mov: REFUSE: colour tags (range untagged, )?primaries untagged, transfer untagged, matrix untagged \(internal files are tagged tv, bt709, bt709, bt709\): not the internal format; run `notele-tools ingest` on it' <<<"$out"; then
+      echo "self-test FAIL: probe-raw-camera: the untagged ProRes refusal is not the expected line" >&2; fails=$((fails + 1))
+    fi
 
     # Camera settings refused outright (the audit's Appendix A matrix in
     # file form; the v210 cases carry only container colour tags, patched in
