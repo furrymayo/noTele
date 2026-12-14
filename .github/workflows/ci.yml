@@ -40,7 +40,7 @@ jobs:
   # runners. No build cache: compiling is about half a minute of the longest
   # part (D-048). Each part's timeout is about 1.5 times the slowest duration
   # measured for it (the p95 proxy, D-048), and ci-local.sh warns
-  # (NOTELE_CI_WARN_S) when a part runs past that measured slowest duration,
+  # (NOTELE_CI_WARN_S) when a part runs past its slowest measured run,
   # so growth shows as an annotation long before a cancel.
   gate:
     name: ${{ matrix.name }}
@@ -53,15 +53,15 @@ jobs:
           - part: unit
             name: "gate unit: fmt + clippy + test (lavapipe) + file/NDI backends"
             timeout: 15
-            warn_s: 600
+            warn_s: 600 # slowest ci-local wall 556 s; job 603 s
           - part: tools-tests
             name: "gate tools-tests: notele-tools unit tests"
             timeout: 20
-            warn_s: 810
+            warn_s: 810 # slowest ci-local wall 774 s; job 821 s
           - part: gates
             name: "gate gates: workspace gates + T-REPORT (lavapipe)"
             timeout: 21
-            warn_s: 830
+            warn_s: 830 # slowest ci-local wall 792 s; job 831 s
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
