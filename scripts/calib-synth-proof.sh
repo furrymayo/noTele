@@ -8,6 +8,9 @@
 # the repository.
 #
 # usage: scripts/calib-synth-proof.sh <out dir> [render|annotate|calibrate|all]
+# Optional NOTELE_CALIB_PRESET=bb-ncaa|bb-nfhs selects one case;
+# NOTELE_CALIB_SHOT selects one render (render stage only), for bounded
+# foreground proof commands. Unset preserves the original complete proof.
 #
 # The operator's rough camera position in the plan is simulated as the true
 # rotation centre plus a fixed (+1.5, -2.0, +1.0) m offset.
@@ -19,6 +22,16 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${NOTELE_TOOLS:-$ROOT/target/release/notele-tools}
 mkdir -p "$OUT"
 LOG="$OUT/proof.log"
+
+case ${NOTELE_CALIB_PRESET:-all} in all|bb-ncaa|bb-nfhs) ;; *) exit 64 ;; esac
+case ${NOTELE_CALIB_SHOT:-all} in all|sweep|sweep-x2|stop|wide|medium|tight|pan) ;; *) exit 64 ;; esac
+if [[ ${NOTELE_CALIB_SHOT:-all} != all && $STAGE != render ]]; then
+  printf 'NOTELE_CALIB_SHOT requires the render stage\n' >&2
+  exit 64
+fi
+quiet() {
+  if [[ -n ${NOTELE_QUIET_GUARD:-} ]]; then "$NOTELE_QUIET_GUARD" wait; fi
+}
 
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG"; }
 
@@ -33,11 +46,13 @@ CASES=(
 render_one() { # dir args...
   local dir=$1
   shift
+  [[ ${NOTELE_CALIB_SHOT:-all} == all || ${dir##*/} == "$NOTELE_CALIB_SHOT" ]] || return 0
   if [[ -f "$dir/clip.json" ]]; then
     say "  have $(basename "$dir")"
     return
   fi
   say "  synth $(basename "$dir"): $*"
+  quiet
   "$BIN" synth --out "$dir" "$@" >> "$LOG" 2>&1
 }
 
@@ -80,6 +95,7 @@ simulate() { # clip name split shot frames seed
     return
   fi
   say "  simulate $name $split frames $frames"
+  quiet
   "$BIN" annotate simulate "$clip" --frames "$frames" --seed "$seed" \
     --split "$split" --shot "$shot" --out "$ann" >> "$LOG" 2>&1
 }
@@ -132,6 +148,7 @@ calibration_step() { # label command...
   local label=$1 rc=0
   shift
   say "  $label"
+  quiet
   "$@" >> "$LOG" 2>&1 || rc=$?
   say "  $label: exit $rc"
   return "$rc"
@@ -141,6 +158,7 @@ expect_refusal() { # label expected-reason output command...
   local label=$1 expected=$2 output=$3 rc=0 matched=0 line
   shift 3
   say "  refusal $label (expected exit 1 and reason: $expected)"
+  quiet
   "$@" > "$output" 2>&1 || rc=$?
   while IFS= read -r line || [[ -n $line ]]; do
     printf '%s\n' "$line" >> "$LOG"
@@ -229,6 +247,7 @@ calibrate_case() { # preset seed
 [[ -x "$BIN" ]] || { echo "missing $BIN: cargo build --release -p notele-tools" >&2; exit 2; }
 for c in "${CASES[@]}"; do
   read -r p s lane ft <<< "$c"
+  [[ ${NOTELE_CALIB_PRESET:-all} == all || $p == "$NOTELE_CALIB_PRESET" ]] || continue
   say "case $p seed $s"
   case "$STAGE" in
     render) render_case "$p" "$s" "$lane" "$ft" ;;
