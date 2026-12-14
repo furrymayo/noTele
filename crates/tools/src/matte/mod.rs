@@ -323,6 +323,7 @@ fn sample(args: &[String]) -> Result<bool, String> {
             include: Vec::new(),
             exclude: Vec::new(),
             blend: Vec::new(),
+            difference: None,
         }
     };
     if a.into_exclude {
@@ -636,6 +637,7 @@ mod tests {
             }],
             exclude: vec![],
             blend: Vec::new(),
+            difference: None,
         };
         preset::write_atomic(&file, &p).unwrap();
         let f = file.to_string_lossy().into_owned();

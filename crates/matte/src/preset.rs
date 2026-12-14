@@ -1,5 +1,7 @@
 //! The keyer preset file (SPEC §10.2; D-027 item 6): TOML with
-//! `schema_version = 1`.
+//! `schema_version = 1` for colour-only presets, or `2` with a required
+//! `[difference]` table (`mode`, `d_lo`, `d_hi`, `w_c`). Schema 1 forbids
+//! that table and its deterministic writer remains byte-identical.
 //!
 //! ```toml
 //! schema_version = 1
@@ -42,8 +44,8 @@ use std::path::Path;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
-/// The one schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Latest supported schema (schema 1 remains supported for colour-only presets).
+pub const SCHEMA_VERSION: i64 = 2;
 /// Largest preset file, bytes.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// Most entries per list.
@@ -543,31 +545,26 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<KeyerPreset> {
         }
     };
     let mut top = Table::new(&root, "", sink)?;
-    let version_ok = match top.require("schema_version", sink) {
-        Some(v) => match &v.node {
-            Node::Int(n) if *n == SCHEMA_VERSION => true,
-            Node::Int(n) => {
-                sink.at(
-                    v.span,
-                    "schema_version",
-                    format!("unsupported schema_version {n} (this build reads {SCHEMA_VERSION})"),
-                );
-                false
-            }
-            other => {
-                sink.at(
-                    v.span,
-                    "schema_version",
-                    format!("expected an integer, found {}", other.type_name()),
-                );
-                false
-            }
-        },
-        None => false,
+    let v = top.require("schema_version", sink)?;
+    let version = match &v.node {
+        Node::Int(n @ (1 | 2)) => *n,
+        Node::Int(n) => {
+            sink.at(
+                v.span,
+                "schema_version",
+                format!("unsupported schema_version {n} (this build reads 1 and 2)"),
+            );
+            return None;
+        }
+        other => {
+            sink.at(
+                v.span,
+                "schema_version",
+                format!("expected an integer, found {}", other.type_name()),
+            );
+            return None;
+        }
     };
-    if !version_ok {
-        return None;
-    }
     let name = top
         .require("name", sink)
         .and_then(|v| as_text(v, "name", sink))
@@ -598,6 +595,11 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<KeyerPreset> {
     let include = entries(&mut top, "include", true, sink);
     let exclude = entries(&mut top, "exclude", false, sink);
     let blend_item = top.get("blend");
+    let difference = if version == 2 {
+        Some(difference(top.require("difference", sink)?, sink)?)
+    } else {
+        None // In schema 1, finish reports a difference table as unknown.
+    };
     top.finish(sink);
     let mut preset = KeyerPreset {
         name: name?,
@@ -607,11 +609,52 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<KeyerPreset> {
         include: include?,
         exclude: exclude?,
         blend: Vec::new(),
+        difference,
     };
     if let Some(item) = blend_item {
         preset.blend = blends(item, &preset, sink)?;
     }
     Some(preset)
+}
+
+fn difference(item: &Item, sink: &mut Sink<'_>) -> Option<crate::plate::DifferenceParams> {
+    use crate::plate::{Combine, DifferenceParams};
+    let mut table = Table::new(item, "difference", sink)?;
+    let mode =
+        table
+            .require("mode", sink)
+            .and_then(|v| match as_text(v, "difference.mode", sink)? {
+                "min" => Some(Combine::Min),
+                "difference" => Some(Combine::Difference),
+                _ => {
+                    sink.at(v.span, "difference.mode", "expected min or difference");
+                    None
+                }
+            });
+    let mut values = [0.0f32; 3];
+    for (i, key) in ["d_lo", "d_hi", "w_c"].iter().enumerate() {
+        let path = format!("difference.{key}");
+        let v = table.require(key, sink)?;
+        values[i] = as_number(v, &path, sink)? as f32;
+        if !values[i].is_finite() {
+            sink.at(v.span, &path, "must be finite as f32");
+            return None;
+        }
+    }
+    table.finish(sink);
+    let p = DifferenceParams {
+        mode: mode?,
+        d_lo: values[0],
+        d_hi: values[1],
+        w_c: values[2],
+    };
+    if let Err(e) = p.check() {
+        let message = e.to_string();
+        let key = message.split(':').next().unwrap_or("parameters");
+        sink.at(item.span, &format!("difference.{key}"), message);
+        return None;
+    }
+    Some(p)
 }
 
 /// `blend = [["a", "b"], ...]`: every item two strings naming include
@@ -768,8 +811,13 @@ fn write_entry(out: &mut String, list: &str, e: &PaletteEntry) {
 
 /// The preset as TOML text (the file format above with [`HEADER`]).
 pub fn to_toml(p: &KeyerPreset) -> String {
-    let mut out = String::from(HEADER);
-    out.push_str(&format!("schema_version = {SCHEMA_VERSION}\n"));
+    let version = if p.difference.is_some() { 2 } else { 1 };
+    let mut out = if version == 1 {
+        String::from(HEADER)
+    } else {
+        HEADER.replace("schema_version 1", "schema_version 2")
+    };
+    out.push_str(&format!("schema_version = {version}\n"));
     out.push_str(&format!("name = {}\n", toml_string(&p.name)));
     out.push_str(&format!("revision = {}\n", p.revision));
     out.push_str(&format!("camera = {}\n", toml_string(&p.camera)));
@@ -787,6 +835,16 @@ pub fn to_toml(p: &KeyerPreset) -> String {
     }
     for e in &p.exclude {
         write_entry(&mut out, "exclude", e);
+    }
+    if let Some(d) = &p.difference {
+        let mode = match d.mode {
+            crate::plate::Combine::Min => "min",
+            crate::plate::Combine::Difference => "difference",
+        };
+        out.push_str(&format!(
+            "\n[difference]\nmode = {mode:?}\nd_lo = {:?}\nd_hi = {:?}\nw_c = {:?}\n",
+            d.d_lo, d.d_hi, d.w_c
+        ));
     }
     out
 }
@@ -838,6 +896,9 @@ pub fn write_atomic(path: &Path, p: &KeyerPreset) -> Result<(), WriteError> {
 }
 
 #[cfg(test)]
+mod difference_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use notele_core::conformance::SplitMix64;
@@ -884,6 +945,7 @@ pub(crate) mod tests {
                 outer: [44.0, 44.0, 44.0],
             }],
             blend: Vec::new(),
+            difference: None,
         }
     }
 
@@ -1032,8 +1094,8 @@ outer = [3.0, 8.0, 8.0]
             "p.toml:11:10: include[0].outer[0]: y: must be finite and >= inner (4)"
         );
         // Missing include, wrong schema, syntax error.
-        let e = parse("q", "schema_version = 2\n").unwrap_err();
-        assert!(e.errors[0].message.contains("unsupported schema_version 2"));
+        let e = parse("q", "schema_version = 3\n").unwrap_err();
+        assert!(e.errors[0].message.contains("unsupported schema_version 3"));
         let e = parse(
             "q",
             "schema_version = 1\nname = \"x\"\nrevision = 1\ncamera = \"c\"\nlighting = \"day\"\n",

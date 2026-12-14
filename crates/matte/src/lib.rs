@@ -156,6 +156,8 @@ pub struct KeyerPreset {
     /// paintable too ([`palette::blend_score`], D-027 l). A pair may name one
     /// group twice (mixtures inside the group).
     pub blend: Vec<(String, String)>,
+    /// Optional floor difference key; schema 2 when present.
+    pub difference: Option<plate::DifferenceParams>,
 }
 
 #[cfg(test)]
