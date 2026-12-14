@@ -189,6 +189,79 @@ fn keyer_plate_matches_cpu_reference_difference() {
 
 #[test]
 #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn keyer_plate_colour_only_comparison_1080p() {
+    let g = gpu();
+    let raster = ImageSize::HD_1080;
+    let preset = preset();
+    let lut = Lut::bake(&preset);
+    let picture = picture(&cam(raster));
+    let planar = frame(&picture, raster);
+    let FrameView::Planar16(planes) = planar else {
+        unreachable!()
+    };
+    let packed = pack_v210(&planes);
+    let plate = view(raster);
+    let colour_reference = notele_matte::reference::key_frame(&planar, &lut);
+    for (layout, input) in [
+        ("Planar16", planar),
+        (
+            "V210",
+            FrameView::V210(V210Frame {
+                width: raster.width,
+                height: raster.height,
+                bytes: &packed,
+            }),
+        ),
+    ] {
+        let uploaded = Frame::upload(&g, &input, None).unwrap();
+        let mut keyer = ColourKeyer::new(&g, raster).unwrap();
+        keyer.set_preset(&preset).unwrap();
+        let mut matte = Matte::new(&g, raster).unwrap();
+        for mode in [None, Some(Combine::Min), Some(Combine::Difference)] {
+            let params = DifferenceParams {
+                mode: mode.unwrap_or(Combine::Min),
+                ..DifferenceParams::default()
+            };
+            keyer.set_plate(&g, mode.map(|_| &plate)).unwrap();
+            keyer.set_difference(mode.map(|_| &params), Correction::IDENTITY);
+            // Same frame, preset, adapter and raster. Exclude the first
+            // submission's warm-up from both sides of the comparison.
+            keyer.compute(&uploaded, &ctx(), &mut matte).unwrap();
+            let mut elapsed = Vec::new();
+            for _ in 0..5 {
+                keyer.compute(&uploaded, &ctx(), &mut matte).unwrap();
+                elapsed.push(keyer.last_submission_ms().unwrap());
+            }
+            assert!(elapsed.iter().all(|v| v.is_finite() && *v >= 0.0));
+            let got = matte.read_back(&g).unwrap();
+            assert_eq!(
+                keyer.last_counts(),
+                notele_matte::reference::recount(&got, None)
+            );
+            let reference = if mode.is_some() {
+                plate::key_frame(&input, &lut, &plate, Correction::IDENTITY, &params).unwrap()
+            } else {
+                colour_reference.clone()
+            };
+            let worst = got
+                .iter()
+                .zip(reference)
+                .map(|(a, b)| f64::from(a.abs_diff(b)) / 65535.0)
+                .fold(0.0, f64::max);
+            assert!(worst <= 1e-3, "{worst}");
+            let mean = elapsed.iter().sum::<f64>() / elapsed.len() as f64;
+            let min = elapsed.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = elapsed.iter().copied().fold(0.0, f64::max);
+            eprintln!(
+                "paired keyer {layout} 1080p mode={mode:?}: submissions=5 mean_ms={mean:.6} min_ms={min:.6} max_ms={max:.6}; max_cpu_error={worst:.9}; {} (submission wall cost, not target hardware timing)",
+                g.describe()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
 fn keyer_plate_has_no_state_between_frames() {
     let g = gpu();
     let r = ImageSize {
