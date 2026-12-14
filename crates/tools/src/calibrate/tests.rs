@@ -65,6 +65,18 @@ fn cli_requires_plan_inputs_and_rejects_bad_numbers() {
 }
 
 #[test]
+fn plan_hand_evaluation_command_requires_annotations() {
+    let mut args: Vec<String> = ["acc-real", "--hand", "--venue", "venues/court1.toml"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(cli::parse(&args).is_err());
+    args.extend(["--annotations".into(), "real/ann".into()]);
+    let options = cli::parse(&args).unwrap();
+    assert_eq!(options.annotations, std::path::Path::new("real/ann"));
+}
+
+#[test]
 fn tuning_conversion_never_interprets_held_out_features() {
     let tune = ann(Split::Tuning);
     let mut held = ann(Split::HeldOut);
