@@ -136,6 +136,25 @@ fn bound(name: &str, recovered: f64, truth: f64, limit: f64, unit: &str) -> bool
     pass
 }
 
+/// Mean of per-shot means, maximum of individual held-out frames, and verdict.
+/// An empty/non-finite set is not evidence of honest covariance.
+fn covariance_honesty(shots: &[Vec<f64>]) -> (f64, f64, bool) {
+    if shots.is_empty()
+        || shots
+            .iter()
+            .any(|frames| frames.is_empty() || frames.iter().any(|v| !v.is_finite() || *v < 0.0))
+    {
+        return (f64::INFINITY, f64::INFINITY, false);
+    }
+    let mean = shots
+        .iter()
+        .map(|frames| frames.iter().sum::<f64>() / frames.len() as f64)
+        .sum::<f64>()
+        / shots.len() as f64;
+    let max = shots.iter().flatten().copied().fold(0.0, f64::max);
+    (mean, max, mean <= 6.0 && max <= 11.34)
+}
+
 pub fn run(o: &Options) -> Result<bool, String> {
     let set = EvidenceSet::open(o.venue.as_deref().ok_or("missing venue")?, &o.annotations)?;
     println!("Synthetic comparison bounds (not real-footage acceptance):");
@@ -150,7 +169,9 @@ pub fn run(o: &Options) -> Result<bool, String> {
     println!(
         "  fixed held-out true reprojection RMS <= 0.5 px, max <= 1.5 px per shot: far inside 2.5 px; every visible line/arc and default logo outline at 0.25 m (ACCEPTANCE §10.3). Field error is 2D inches."
     );
-    println!("  e^T C^-1 e, 3 dof: informational covariance honesty, no pass bound.");
+    println!(
+        "  e^T C^-1 e <= 11.34 per held-out fixed frame (chi-squared 3 dof, 0.99 quantile); mean over shots <= 6.0 (honest mean 3; allows 2x variance misstatement)."
+    );
     let mut pass = true;
     let mut checked_mount = false;
     let mut checked_lenses = BTreeSet::new();
@@ -242,6 +263,7 @@ pub fn run(o: &Options) -> Result<bool, String> {
     );
     let samples = evidence::sample_xy(&set.idx, &crate::synth::logo_boxes(&set.sport));
     let mut groups: BTreeMap<String, (SampleTally, SampleTally)> = BTreeMap::new();
+    let mut covariance_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for (source, ann) in set.held_out()? {
         if source.role != PlanRole::Locked {
             continue;
@@ -277,15 +299,30 @@ pub fn run(o: &Options) -> Result<bool, String> {
                 ],
                 fixed.covariance,
             )?;
+            let honest = honesty.is_finite() && (0.0..=11.34).contains(&honesty);
             println!(
-                "covariance {}#{n} {}: e^T C^-1 e = {honesty:.6} (3 dof, informational)",
-                source.annotations, fixed.shot
+                "covariance {}#{n} {}: e^T C^-1 e = {honesty:.6} (3 dof, <= 11.34): {}",
+                source.annotations,
+                fixed.shot,
+                verdict(honest)
             );
+            covariance_values
+                .entry(fixed.shot.clone())
+                .or_default()
+                .push(honesty);
+            pass &= honest;
             // A bad held-out frame must not be hidden by averaging other frames.
             pass &= px.rms() <= 0.5 && px.max <= 1.5;
         }
     }
+    let mut shot_values = Vec::new();
     for fixed in &set.venue.fixed_poses {
+        shot_values.push(
+            covariance_values
+                .get(&fixed.shot)
+                .ok_or_else(|| format!("{}: no held-out covariance measurements", fixed.shot))?
+                .clone(),
+        );
         let (px, inches) = groups
             .get(&fixed.shot)
             .ok_or_else(|| format!("{}: no held-out locked frames", fixed.shot))?;
@@ -305,6 +342,40 @@ pub fn run(o: &Options) -> Result<bool, String> {
     if groups.is_empty() {
         return Err("no fixed-pose held-out synthetic measurements".into());
     }
+    let (mean, max, honest) = covariance_honesty(&shot_values);
+    pass &= honest;
+    println!(
+        "covariance honesty: {} shots, mean {mean:.6} (<= 6.0), max {max:.6} (<= 11.34): {}",
+        shot_values.len(),
+        verdict(honest)
+    );
     println!("calibrate compare: {}", verdict(pass));
     Ok(pass)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covariance_honesty_judges_every_frame_and_weights_shots_equally() {
+        let (mean, max, pass) = covariance_honesty(&[vec![3.0; 10], vec![6.0]]);
+        assert!(pass);
+        assert_eq!(mean, 4.5);
+        assert_eq!(max, 6.0);
+        // One frame must fail even if its shot and the venue average pass.
+        assert!(!covariance_honesty(&[vec![0.0, 11.35], vec![0.0]]).2);
+        // Every individual value passes, but the venue mean does not.
+        assert!(!covariance_honesty(&[vec![6.1], vec![6.1]]).2);
+        assert!(covariance_honesty(&[vec![11.34], vec![0.66]]).2);
+        for invalid in [
+            vec![],
+            vec![vec![]],
+            vec![vec![f64::NAN]],
+            vec![vec![f64::INFINITY]],
+            vec![vec![-1.0]],
+        ] {
+            assert!(!covariance_honesty(&invalid).2);
+        }
+    }
 }
