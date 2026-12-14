@@ -30,7 +30,7 @@
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
 #
-# Parts (D-047): by default (--part all) one run does every step above, in
+# Parts (D-048): by default (--part all) one run does every step above, in
 # order. CI runs the same steps as three parallel jobs, one part each, so no
 # job carries the whole gate against its timeout; together the parts run
 # every step and every test of --part all, nothing more and nothing less:
@@ -44,7 +44,7 @@
 #                       inside this part)
 # Steps 1 and 2 (hygiene, lavapipe) run in every part. Excluding notele-tools
 # from the workspace run builds the same artifacts, features included, and
-# lists the same tests as the two runs together (checked for D-047).
+# lists the same tests as the two runs together (checked for D-048).
 #
 # Usage: scripts/ci-local.sh [--part all|unit|tools-tests|gates]
 #                            [--require-swrast] [--require-ffmpeg] [--require-gstreamer]
@@ -102,16 +102,16 @@ want() {
   return 1
 }
 
-# Wall time of the run, and on GitHub Actions a warning annotation when a
-# part uses more than two thirds of the job's 30-minute timeout
-# (NOTELE_CI_WARN_S, default 1200 s), so creep shows before a job is
-# cancelled (D-047).
+# Wall time of the run, and on GitHub Actions a warning annotation when it
+# passes NOTELE_CI_WARN_S (default 1200 s; the workflow sets each part's
+# slowest measured duration, D-048), so creep shows before a job is
+# cancelled.
 ci_t0=$(date +%s)
 ci_elapsed() {
   local s=$(( $(date +%s) - ci_t0 ))
   echo "ci-local: part $part: ${s} s wall"
   if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$s" -gt "${NOTELE_CI_WARN_S:-1200}" ]; then
-    echo "::warning title=CI headroom (D-047)::ci-local part $part took ${s} s, over ${NOTELE_CI_WARN_S:-1200} s of the job's 30 min timeout"
+    echo "::warning title=CI headroom (D-048)::ci-local part $part took ${s} s, over its ${NOTELE_CI_WARN_S:-1200} s warning line (the slowest measured; the job timeout is about 1.5 times that)"
   fi
 }
 trap ci_elapsed EXIT
@@ -514,5 +514,5 @@ fi # --- end of part gates: steps 6 and 7 ---
 if [ "$part" = all ]; then
   printf '\nci-local: PASS\n'
 else
-  printf '\nci-local: PASS (part %s only; the other parts run as their own jobs, D-047)\n' "$part"
+  printf '\nci-local: PASS (part %s only; the other parts run as their own jobs, D-048)\n' "$part"
 fi
