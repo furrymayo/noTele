@@ -133,8 +133,18 @@ pub struct Verdict {
 /// Checks every report of `run` under `root`: each parses and validates
 /// (`Report::from_json`), names a registered test with the registered
 /// required class, and does not fail; every `in_ci` test has one. With
-/// `strict`, `not-run` is a problem too (CI must prove, not skip).
-pub fn check_run(root: &std::path::Path, run: &str, strict: bool) -> Verdict {
+/// `strict`, `not-run` is a problem too (CI must prove, not skip). With
+/// `only`, the run is a sub-run that is expected to hold exactly those
+/// test ids (card M2-14: the court set's T-SYNLINE and T-LOGO are filed
+/// under `<run>.bb` so they do not overwrite the turf set's reports); a
+/// report for any other test id in that run is a problem, and only the
+/// listed ids must be present.
+pub fn check_run(
+    root: &std::path::Path,
+    run: &str,
+    strict: bool,
+    only: Option<&[String]>,
+) -> Verdict {
     let mut v = Verdict::default();
     let file = format!("{run}.json");
     let mut dirs: Vec<PathBuf> = match std::fs::read_dir(root) {
@@ -185,7 +195,21 @@ pub fn check_run(root: &std::path::Path, run: &str, strict: bool) -> Verdict {
             }
         }
     }
+    if let Some(only) = only {
+        for r in &v.reports {
+            if !only.contains(&r.test_id) {
+                v.problems.push(format!(
+                    "{}: not one of the tests expected in sub-run {run} ({})",
+                    r.test_id,
+                    only.join(", ")
+                ));
+            }
+        }
+    }
     for reg in REGISTRY.iter().filter(|r| r.in_ci) {
+        if only.is_some_and(|o| !o.iter().any(|id| *id == reg.id)) {
+            continue;
+        }
         if !v.reports.iter().any(|r| r.test_id == reg.id) {
             v.problems.push(format!(
                 "{}: no report for run {run} (expected from: {})",
@@ -203,18 +227,36 @@ fn verify(args: &[String]) -> Result<bool, String> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut strict = false;
+    let mut only: Option<Vec<String>> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--run" => run = it.next().cloned(),
             "--reports" => root = it.next().map(PathBuf::from),
             "--strict" => strict = true,
+            "--only" => {
+                let v = it
+                    .next()
+                    .ok_or("report verify: --only needs <id>[,<id>...]")?;
+                let ids: Vec<String> = v
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if ids.is_empty() {
+                    return Err("report verify: --only needs at least one test id".into());
+                }
+                for id in &ids {
+                    registry::lookup(id)?;
+                }
+                only = Some(ids);
+            }
             other => return Err(format!("report verify: unknown argument '{other}'")),
         }
     }
     let run = run.ok_or("report verify: give --run or set NOTELE_RUN")?;
     let root = root.ok_or("report verify: give --reports or set NOTELE_REPORTS")?;
-    let v = check_run(&root, &run, strict);
+    let v = check_run(&root, &run, strict, only.as_deref());
     for r in &v.reports {
         let (o, why) = r.outcome();
         println!(
@@ -309,23 +351,23 @@ mod tests {
         for r in REGISTRY.iter().filter(|r| r.in_ci) {
             rep(r.id, "run1", 0.0).write(&root).unwrap();
         }
-        let v = check_run(&root, "run1", false);
+        let v = check_run(&root, "run1", false, None);
         assert!(v.problems.is_empty(), "{:?}", v.problems);
-        assert!(check_run(&root, "run1", true).problems.is_empty());
+        assert!(check_run(&root, "run1", true, None).problems.is_empty());
 
         // The same values from a developer host are not-run: fine locally,
         // a problem under --strict (what CI runs).
         let mut dev = rep("T-LICENCE", "run1", 0.0);
         dev.class = EvidenceClass::Developer;
         dev.write(&root).unwrap();
-        assert!(check_run(&root, "run1", false).problems.is_empty());
-        let strict = check_run(&root, "run1", true).problems;
+        assert!(check_run(&root, "run1", false, None).problems.is_empty());
+        let strict = check_run(&root, "run1", true, None).problems;
         assert_eq!(strict.len(), 1, "{strict:?}");
         assert!(strict[0].starts_with("T-LICENCE not run"));
         rep("T-LICENCE", "run1", 0.0).write(&root).unwrap();
         // One missing report fails the run.
         std::fs::remove_file(root.join("T-CRATES/run1.json")).unwrap();
-        let v = check_run(&root, "run1", false);
+        let v = check_run(&root, "run1", false, None);
         assert!(
             v.problems
                 .iter()
@@ -334,9 +376,52 @@ mod tests {
 
         // Another run's reports do not count.
         assert!(
-            check_run(&root, "run2", false).problems.len()
+            check_run(&root, "run2", false, None).problems.len()
                 >= REGISTRY.iter().filter(|r| r.in_ci).count()
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A sub-run verified with `only` must hold exactly the listed tests
+    /// (card M2-14: the court set's reports under `<run>.bb`).
+    #[test]
+    fn verify_only_checks_a_sub_run() {
+        let root = tmp("only");
+        rep("T-SYNLINE", "run1.bb", 0.0).write(&root).unwrap();
+        rep("T-LOGO", "run1.bb", 0.0).write(&root).unwrap();
+        let only = ["T-SYNLINE".to_owned(), "T-LOGO".to_owned()];
+        assert!(
+            check_run(&root, "run1.bb", true, Some(&only))
+                .problems
+                .is_empty()
+        );
+        // A failing report in the sub-run fails it.
+        rep("T-SYNLINE", "run1.bb", 3.0).write(&root).unwrap();
+        let v = check_run(&root, "run1.bb", false, Some(&only));
+        assert!(
+            v.problems.iter().any(|p| p == "T-SYNLINE failed"),
+            "{:?}",
+            v.problems
+        );
+        rep("T-SYNLINE", "run1.bb", 0.0).write(&root).unwrap();
+        // A missing listed test is a problem; an unlisted one present is too.
+        std::fs::remove_file(root.join("T-LOGO/run1.bb.json")).unwrap();
+        let v = check_run(&root, "run1.bb", false, Some(&only));
+        assert!(
+            v.problems
+                .iter()
+                .any(|p| p.starts_with("T-LOGO: no report"))
+        );
+        rep("T-LOGO", "run1.bb", 0.0).write(&root).unwrap();
+        rep("T-MATTE", "run1.bb", 0.0).write(&root).unwrap();
+        let v = check_run(&root, "run1.bb", false, Some(&only));
+        assert!(
+            v.problems
+                .iter()
+                .any(|p| p.starts_with("T-MATTE: not one of the tests expected"))
+        );
+        // Without `only` the sub-run lacks every other in-CI report.
+        assert!(!check_run(&root, "run1.bb", false, None).problems.is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -347,7 +432,7 @@ mod tests {
             rep(r.id, "run1", 0.0).write(&root).unwrap();
         }
         rep("T-LICENCE", "run1", 3.0).write(&root).unwrap();
-        let v = check_run(&root, "run1", false);
+        let v = check_run(&root, "run1", false, None);
         assert!(
             v.problems.iter().any(|p| p == "T-LICENCE failed"),
             "{:?}",
@@ -361,7 +446,7 @@ mod tests {
             .replace("\"pass\": true", "\"pass\": false");
         std::fs::write(&p, text).unwrap();
         assert!(
-            check_run(&root, "run1", false)
+            check_run(&root, "run1", false, None)
                 .problems
                 .iter()
                 .any(|p| p.starts_with("invalid report"))
@@ -372,7 +457,7 @@ mod tests {
         r.required = EvidenceClass::Developer;
         r.write(&root).unwrap();
         assert!(
-            check_run(&root, "run1", false)
+            check_run(&root, "run1", false, None)
                 .problems
                 .iter()
                 .any(|p| p.contains("registry says"))

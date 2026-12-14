@@ -354,6 +354,22 @@ fn dressing_json(d: &DressingSpec) -> Value {
             "shape": match l.shape {
                 LogoShape::Ring { outer_m, inner_m } => json!({ "kind": "ring", "outer_m": outer_m, "inner_m": inner_m }),
                 LogoShape::Diamond { half_x_m, half_y_m } => json!({ "kind": "diamond", "half_x_m": half_x_m, "half_y_m": half_y_m }),
+                // The image is `notele-tools testimage --seed <seed> --size
+                // <width>x<height>`; its PNG's SHA-256 is what a graphics
+                // file would name for it (card M2-14).
+                LogoShape::Image { seed, width, height, half_x_m, half_y_m } => json!({
+                    "kind": "image",
+                    "seed": seed,
+                    "width": width,
+                    "height": height,
+                    "half_x_m": half_x_m,
+                    "half_y_m": half_y_m,
+                    "x_min_m": l.centre.x - half_x_m,
+                    "x_max_m": l.centre.x + half_x_m,
+                    "y_min_m": l.centre.y - half_y_m,
+                    "y_max_m": l.centre.y + half_y_m,
+                    "png_sha256": notele_core::hash::hex(&notele_render::testimage::TestImage::generate(seed, width, height).decoded().sha256),
+                }),
             },
         })).collect::<Vec<_>>(),
     })
@@ -364,7 +380,7 @@ fn motion_str(m: Motion) -> &'static str {
 }
 
 pub fn shot_json(s: &ShotSpec) -> Value {
-    json!({
+    let mut v = json!({
         "seed": s.seed,
         "frames": s.frames,
         "motion": motion_str(s.motion),
@@ -385,7 +401,33 @@ pub fn shot_json(s: &ShotSpec) -> Value {
         "extender": s.extender.map(|e| json!({ "t_s": e.t_s, "factor": e.factor })),
         "crowd": s.crowd.map(|c| json!({ "margin_m": c.margin_m, "cell_m": c.cell_m })),
         "court": s.court.as_ref().map(court_json),
-    })
+    });
+    // Locked-camera disturbances (card M2-14) are written only when set,
+    // so a turf clip's bytes are unchanged.
+    if let Some(d) = s.mount_drift {
+        v["mount_drift"] = json!({
+            "t_s": d.t_s,
+            "roll_rate_rad_s": d.roll_rate_rad_s,
+            "pitch_rate_rad_s": d.pitch_rate_rad_s,
+        });
+    }
+    if let Some(k) = s.mount_shake {
+        v["mount_shake"] = json!({
+            "t_s": k.t_s,
+            "amp_rad": k.amp_rad,
+            "hz": k.hz,
+            "roll_share": k.roll_share,
+        });
+    }
+    if let Some(f) = s.light_flicker {
+        v["light_flicker"] = json!({
+            "model": "per-frame light gain = 1 + amp * sin(2 pi hz t + phase_rad), t the frame time; scales the floor illumination and the lights' highlights",
+            "amp": f.amp,
+            "hz": f.hz,
+            "phase_rad": f.phase_rad,
+        });
+    }
+    v
 }
 
 /// The court block (card M2-11, D-038): floor kind, hardwood, lights,

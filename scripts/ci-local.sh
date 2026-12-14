@@ -21,7 +21,9 @@
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
 #      render-check --arcs (T-CONV GPU part, T-CONV.gpu-arcs, T-SYNLINE.analytic), the reduced
 #      SYN-P1 set (synth suite --set ci, synth verify, one clip regenerated)
-#      and T-SYNLINE on it (eval synline), T-MATTE, T-PASS (composite), T-LOGO
+#      and T-SYNLINE on it (eval synline), T-MATTE, T-PASS (composite), the reduced
+#      SYN-BB court set (M2-14: synth suite SYN-BB --set ci, verify, T-SYNLINE court,
+#      eval logo --suite), T-LOGO
 #      (testimage + eval logo, M2-12), the notele-ipc stress
 #      tests (T-IPC, M4-01), the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
@@ -228,6 +230,12 @@ fi
 step "6/7 workspace gates (reports under $NOTELE_REPORTS)"
 cargo build -q -p notele-tools --locked
 tools() { cargo run -q -p notele-tools --locked -- "$@"; }
+# The court set (M2-14) renders with the release build: a debug build takes
+# about 11 s per court frame on an M4 Max (hardwood, reflections, image
+# logos), release under 1 s, and the CI set must stay under 5 min on
+# ubuntu-latest. Generation and the byte-for-byte regeneration use the same
+# binary.
+tools_release() { cargo run -q -p notele-tools --release --locked -- "$@"; }
 gates_rc=0
 for g in lint-crates lint-types lint-sport lint-licences conv "render-check --arcs"; do
   echo "--- $g"
@@ -273,6 +281,39 @@ else
 fi
 echo "SYN-P1 reduced set + T-SYNLINE + T-MATTE + T-PASS: $(( $(date +%s) - syn_t0 )) s"
 rm -rf "$syn_dir"
+# SYN-BB (card M2-14, D-046): the reduced court set, generated fresh on this
+# host, verified against its own manifest (checksums and every clip's
+# preset.params), one clip re-rendered byte for byte; then T-SYNLINE on the
+# court lines and arcs (ACCEPTANCE SYN-BB <= 0.1 px) and T-LOGO on the
+# clips' image logos through the clips' own cameras. Reports are one file
+# per test and run, so the court set's T-SYNLINE and T-LOGO are filed under
+# the sub-run "$NOTELE_RUN.bb" (verified in step 7 with --only) instead of
+# overwriting the turf set's. `eval matte` on the court set is run and
+# reported (the reflection-as-occluder number, D-038 d) under
+# "$NOTELE_RUN.bb-matte", which no step verifies: the colour keyer has no
+# hardwood preset until M2-15, so its field_holes line fails by design here.
+echo "--- SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite) (synth suite SYN-BB --set ci, synth verify, eval synline, eval logo --suite; release build; sub-run $NOTELE_RUN.bb)"
+bb_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/synth/SYN-BB-ci-$NOTELE_RUN"
+rm -rf "$bb_dir"
+bb_t0=$(date +%s)
+cargo build -q -p notele-tools --release --locked
+if tools_release synth suite SYN-BB --set ci --out "$bb_dir" \
+  && tools_release synth verify "$bb_dir/MANIFEST.json" \
+  && tools_release synth verify "$bb_dir/MANIFEST.json" --regenerate --clip SYN-BB-STATIC/bb-ncaa-static-s3101; then
+  NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval synline "$bb_dir" || gates_rc=1
+  NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval logo --suite "$bb_dir" || gates_rc=1
+  echo "--- T-MATTE on SYN-BB (reported under $NOTELE_RUN.bb-matte, not a gate until M2-15)"
+  if NOTELE_RUN="$NOTELE_RUN.bb-matte" tools_release eval matte "$bb_dir"; then
+    echo "T-MATTE SYN-BB: passed"
+  else
+    echo "T-MATTE SYN-BB: failed as expected before M2-15 (no hardwood keyer preset); not a gate"
+  fi
+else
+  echo "SYN-BB reduced set: generation or verification failed; T-SYNLINE (court) and T-LOGO (suite) not run" >&2
+  gates_rc=1
+fi
+echo "SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite): $(( $(date +%s) - bb_t0 )) s"
+rm -rf "$bb_dir"
 # T-LOGO (card M2-12): the image floor graphic. The committed test graphics
 # file names images that are never committed (SPEC §9.5, D-036 c); regenerate
 # them from their seeds with testimage (the file's hashes are those of exactly
@@ -368,6 +409,8 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   verify_args+=(--strict)
 fi
 tools report verify "${verify_args[@]}" || gates_rc=1
+# The court set's sub-run (M2-14): exactly T-SYNLINE and T-LOGO, same strictness.
+tools report verify "${verify_args[@]}" --run "$NOTELE_RUN.bb" --only T-SYNLINE,T-LOGO || gates_rc=1
 
 if [ "$gates_rc" -ne 0 ]; then
   echo "ci-local: FAIL (workspace gates or reports; see above)" >&2
