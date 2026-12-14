@@ -31,6 +31,9 @@
 #     equals the manifest's (the container's count, or a decode count when
 #     the container has none);
 #   - the footage directory is flat: a video file in a subfolder fails;
+#     a top-level video file (.mov .mxf .mp4 .mkv .avi .mts .m2ts, any case)
+#     that is not .mov/.mxf/.mp4 fails with "ingest it" (a camera .MTS
+#     copied straight in is never passed over);
 #     names must be generic and safe ([A-Za-z0-9._-], lowercase .mov/.mxf/
 #     .mp4), else the message says to ingest or rename (renaming does not
 #     change the SHA-256: it hashes bytes, not names);
@@ -195,6 +198,12 @@ if [ "$self_test" -eq 1 ]; then
                       expect 1 spaces "renaming does not change the SHA-256"
   setup bad-name;     sed -i.bak 's/cam1-tight-002.mov/cam1 tight.mov/' "$base/bad-name/m/MANIFEST.md"
                       expect 1 bad-name "file name 'cam1 tight.mov'"
+  # Review r1 F2: a camera file copied straight into the footage directory
+  # under its own extension fails, whatever the extension's case.
+  for ext in MTS m2ts mkv AVI; do
+    setup "top-$ext"; head -c 100 /dev/urandom > "$base/top-$ext/f/C0001.$ext"
+                      expect 1 "top-$ext" "C0001.$ext: a camera file the footage directory does not hold (.$ext): ingest it" --require-footage
+  done
 
   # Camera files through the classifier (card M2-13a, D2/D4): ffmpeg writes
   # a few frames of testsrc2 in each format; the check must accept or refuse
@@ -281,6 +290,33 @@ if [ "$self_test" -eq 1 ]; then
     if ! grep -qE 'raw-prores-untagged-001\.mov: REFUSE: colour tags (range untagged, )?primaries untagged, transfer untagged, matrix untagged \(internal files are tagged tv, bt709, bt709, bt709\): not the internal format; run `notele-tools ingest` on it' <<<"$out"; then
       echo "self-test FAIL: probe-raw-camera: the untagged ProRes refusal is not the expected line" >&2; fails=$((fails + 1))
     fi
+
+    # Review r1 F1: a regular 59.94 file at a track timescale that cannot
+    # hold 1001/60000 s (90 kHz, 30 kHz) has an average rate a tick off.
+    # 'ingest check' accepts it for ingest (timestamp rounding, not variable
+    # frame rate); the footage directory refuses it until ingested.
+    d="$base/probe-timescale"; mkdir -p "$d/m" "$d/f"
+    gen "$d" ts90k-prores.mov 15 "$SRC" "${PRORES[@]}" "${TAGS[@]}" -video_track_timescale 90000
+    ts_files=("$d/f/ts90k-prores.mov")
+    if [ "$have_x264" -eq 1 ]; then
+      gen "$d" ts30k-h264.mp4 15 "$SRC" -pix_fmt yuv420p -c:v libx264 -qp 1 "${TAGS[@]}" -video_track_timescale 30000
+      ts_files+=("$d/f/ts30k-h264.mp4")
+    fi
+    for f in "${ts_files[@]}"; do
+      b=$(basename "$f")
+      chk=$("${tools_cmd[@]}" ingest check "$f" 2>&1)
+      foot=$("${tools_cmd[@]}" ingest check --footage "$f" 2>&1)
+      if grep -qF "$b: ACCEPT: 1920x1080p59.94" <<<"$chk" \
+        && grep -qF "timestamp rounding, judged on the frame intervals" <<<"$chk" \
+        && ! grep -qF "variable frame rate" <<<"$chk" \
+        && grep -qF "$b: REFUSE: frame timing r_frame_rate 60000/1001" <<<"$foot"; then
+        echo "self-test ok: $b accepted by 'ingest check' (average a tick off, not variable frame rate), refused in the footage directory"
+      else
+        echo "self-test FAIL: $b at a non-60000 timescale:" >&2
+        sed 's/^/    /' <<<"$chk"$'\n'"$foot" >&2
+        fails=$((fails + 1))
+      fi
+    done
 
     # Camera settings refused outright (the audit's Appendix A matrix in
     # file form; the v210 cases carry only container colour tags, patched in
@@ -460,8 +496,11 @@ fi
 
 present=()
 if [ -d "$footage" ]; then
+  # Every video extension a camera or recorder writes: the same list at the
+  # top level and in subfolders, so no camera file is passed over silently.
+  video_ext=( \( -iname '*.mov' -o -iname '*.mxf' -o -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.avi' -o -iname '*.mts' -o -iname '*.m2ts' \) )
   while IFS= read -r p; do present+=("$(basename "$p")"); done < <(
-    find "$footage" -maxdepth 1 -type f \( -iname '*.mov' -o -iname '*.mxf' -o -iname '*.mp4' \) | sort)
+    find "$footage" -maxdepth 1 -type f "${video_ext[@]}" | sort)
   while IFS= read -r p; do
     note "$(basename "$p"): an interrupted record-ndi left this partial file; delete it"
   done < <(find "$footage" -maxdepth 1 -type f -name '*.recording' | sort)
@@ -472,9 +511,11 @@ if [ -d "$footage" ]; then
   # video): a video file deeper down would escape every check above.
   while IFS= read -r p; do
     bad "${p#"$footage"/}: subfolder files are not checked; the footage dir is flat (move the clip up, or out)"
-  done < <(find "$footage" -mindepth 2 -type f \( -iname '*.mov' -o -iname '*.mxf' -o -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.avi' -o -iname '*.mts' -o -iname '*.m2ts' -o -iname '*.mxf' \) | sort)
+  done < <(find "$footage" -mindepth 2 -type f "${video_ext[@]}" | sort)
   for f in "${present[@]+"${present[@]}"}"; do
-    if [[ ! "$f" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.(mov|mxf|mp4)$ ]]; then
+    if [[ ! "$f" =~ \.([Mm][Oo][Vv]|[Mm][Xx][Ff]|[Mm][Pp]4)$ ]]; then
+      bad "$f: a camera file the footage directory does not hold (.${f##*.}): ingest it (notele-tools ingest <file> --out <camera>-<shot>-<NNN>.mov) and keep the original outside the footage directory; renaming it does not make it usable"
+    elif [[ ! "$f" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.(mov|mxf|mp4)$ ]]; then
       bad "$f: not a safe generic name: ingest it (notele-tools ingest <file> --out <camera>-<shot>-<NNN>.mov) or rename it to letters, digits, '.', '_', '-' with a lowercase .mov/.mxf/.mp4 extension; renaming does not change the SHA-256 (it hashes bytes, not names), never a venue or person in the name"
     fi
   done

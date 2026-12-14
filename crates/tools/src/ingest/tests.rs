@@ -8,7 +8,7 @@ use super::classify::{
     Chroma, MIN_COMPRESSED_BITRATE, RUN_INGEST, UNTAGGED_NOTE, classify, classify_footage,
     pix_info, rational,
 };
-use super::convert::{Plan, UPSAMPLE_FILTER, command_line, ffmpeg_args};
+use super::convert::{Plan, RETIME_BSF, UPSAMPLE_FILTER, command_line, ffmpeg_args};
 use super::probe::{MediaProbe, parse_probe_json};
 use super::timecode::{SmpteTimecode, day_frames, frame_of};
 use super::*;
@@ -666,9 +666,11 @@ fn remux_copies_video_only_with_prores_metadata_and_container_tags() {
     for want in [
         "-map 0:v:0",
         "-c:v copy",
-        "-bsf:v 'prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709'",
+        &format!(
+            "-bsf:v '{RETIME_BSF},prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709'"
+        ),
         "-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv",
-        "-write_tmcd 0 -f mov out.mov.ingesting",
+        "-video_track_timescale 60000 -write_tmcd 0 -f mov out.mov.ingesting",
         "-nostdin",
     ] {
         assert!(line.contains(want), "{want:?} not in {line}");
@@ -692,11 +694,13 @@ fn transcode_uses_prores_ks_hq_passthrough_and_the_upsample_filter() {
         &format!("-vf '{UPSAMPLE_FILTER}'"),
         "-fps_mode passthrough",
         "-c:v prores_ks -profile:v 3 -vendor apl0",
+        &format!("-bsf:v '{RETIME_BSF}'"),
         "-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv",
-        "-f mov out.mov.ingesting",
+        "-video_track_timescale 60000 -write_tmcd 0 -f mov out.mov.ingesting",
     ] {
         assert!(line.contains(want), "{want:?} not in {line}");
     }
+    assert!(RETIME_BSF.starts_with("setts=ts=N*1001:duration=1001:time_base=1/60000"));
     assert!(!line.contains("-c:a") && !line.contains("copy"), "{line}");
     assert!(UPSAMPLE_FILTER.starts_with("scale=flags=neighbor"));
     assert!(UPSAMPLE_FILTER.contains("format=yuv422p10le"));
@@ -1503,6 +1507,119 @@ fn refuses_variable_frame_rate_from_the_packet_timestamps() {
     );
 }
 
+/// A 59.94 file at track timescale `ts` with ffprobe's figures for 120
+/// frames (measured with FFmpeg 9.0.2 on libx264 and prores_ks files
+/// written with `-video_track_timescale`, review r1 F1).
+fn at_timescale(ts: u64, avg: &str, duration: &str, ticks: (u64, u64)) -> MediaProbe {
+    let mut p = canned(|st| {
+        set(
+            st,
+            &[
+                ("avg_frame_rate", json!(avg)),
+                ("time_base", json!(format!("1/{ts}"))),
+                ("duration", json!(duration)),
+                ("nb_frames", json!("120")),
+            ],
+        )
+    });
+    p.pts_intervals = Some((ticks.0 as f64 / ts as f64, ticks.1 as f64 / ts as f64));
+    p
+}
+
+#[test]
+fn a_5994_file_at_a_timescale_that_rounds_its_average_is_not_variable_frame_rate() {
+    // 3a0de28 refused all of these as "variable frame rate" (review r1 F1).
+    for (ts, avg, dur, ticks) in [
+        (90_000, "10800000/180181", "2.002011", (1501, 1502)),
+        (30_000, "3600000/60061", "2.002033", (500, 501)),
+        (600, "72000/1201", "2.001667", (10, 11)),
+        (1_000, "120000/2003", "2.003000", (16, 17)),
+    ] {
+        let p = at_timescale(ts, avg, dur, ticks);
+        let v = accepted(&p);
+        assert!(
+            v.notes.iter().any(|n| n
+                .starts_with(&format!("average frame rate {avg} is 60000/1001 to "))
+                && n.contains(&format!("time base 1/{ts}: timestamp rounding"))),
+            "{ts}: {:?}",
+            v.notes
+        );
+        // The footage directory takes only exact timing: ingest it.
+        let f = classify_footage(&p);
+        assert!(
+            f.refusals.iter().any(|r| r.starts_with(&format!(
+                "frame timing r_frame_rate 60000/1001 avg_frame_rate {avg} (internal files are exactly 60000/1001 on both): not the internal format; {RUN_INGEST}"
+            ))),
+            "{ts}: {:?}",
+            f.refusals
+        );
+    }
+    // 121 frames at 90 kHz with B-frames: half a tick.
+    let mut p = at_timescale(90_000, "5445000/90841", "2.018689", (1501, 1502));
+    p.video.as_mut().unwrap().nb_frames = Some(121);
+    accepted(&p);
+}
+
+#[test]
+fn an_average_further_off_than_rounding_or_irregular_intervals_stay_refused() {
+    let vfr = "variable frame rate (r_frame_rate 60000/1001, avg_frame_rate";
+    // Two ticks over 2 s at 90 kHz: not rounding.
+    refused_with(
+        &at_timescale(90_000, "10800000/180182", "2.002022", (1501, 1502)),
+        vfr,
+    );
+    // No packet intervals to judge regularity on: the rates must agree.
+    let mut p = at_timescale(90_000, "10800000/180181", "2.002011", (1501, 1502));
+    p.pts_intervals = None;
+    refused_with(&p, vfr);
+    // No time base: no tick to judge the average by.
+    let mut p = at_timescale(90_000, "10800000/180181", "2.002011", (1501, 1502));
+    p.video.as_mut().unwrap().time_base.clear();
+    refused_with(&p, vfr);
+    // The average rounds, but the frames do not come regularly.
+    refused_with(
+        &at_timescale(90_000, "10800000/180181", "2.002011", (1001, 2002)),
+        "variable frame rate (frame intervals from 11.122 ms to 22.244 ms in the file)",
+    );
+    // A coarse tick allows one tick of jitter, not two.
+    refused_with(
+        &at_timescale(600, "72000/1201", "2.001667", (9, 11)),
+        "variable frame rate (frame intervals from 15.000 ms to 18.333 ms in the file)",
+    );
+    // 60.00 fps timing under a declared 59.94: the average is 180 ticks
+    // off at 90 kHz, far past rounding (one interval alone is within 0.1 ms
+    // of 16.683 ms, so the average is what catches it).
+    refused_with(
+        &at_timescale(90_000, "60/1", "2.000000", (1500, 1500)),
+        "variable frame rate (r_frame_rate 60000/1001, avg_frame_rate 60/1)",
+    );
+    // 60.00 fps at a coarse tick: r_frame_rate decides.
+    let mut p = at_timescale(600, "60/1", "2.000000", (10, 10));
+    p.video.as_mut().unwrap().r_frame_rate = "60/1".into();
+    refused_with(&p, "60 fps (60/1): set the camera to 59.94 fps");
+    // Unchanged: an exact 60000 timescale file needs no note.
+    let v = accepted(&at_timescale(
+        60_000,
+        "60000/1001",
+        "2.002000",
+        (1001, 1001),
+    ));
+    assert!(
+        !v.notes.iter().any(|n| n.contains("timestamp rounding")),
+        "{:?}",
+        v.notes
+    );
+    assert!(
+        classify_footage(&at_timescale(
+            60_000,
+            "60000/1001",
+            "2.002000",
+            (1001, 1001)
+        ))
+        .accepted()
+    );
+}
+
 #[test]
 fn the_footage_directory_takes_only_the_internal_format() {
     // What ingest and record-ndi write: accepted.
@@ -2229,5 +2346,138 @@ fn rotated_anamorphic_and_variable_rate_files_are_refused_end_to_end() {
             .any(|r| r.starts_with("29.97 fps (30000/1001): set the camera to 59.94 fps")),
         "{reasons:?}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review r1 F1 end to end: FFmpeg-written 59.94 files whose track
+/// timescale cannot hold 1001/60000 s (90 kHz, 30 kHz) pass `ingest
+/// check`, and `ingest` writes them with exactly 60000/1001 on
+/// both rates and every frame 1001 ticks of 1/60000 apart: a ProRes remux
+/// decodes bit-identically, and T-FILEIO passes inside `ingest`. On 3a0de28
+/// every one was refused as "variable frame rate".
+#[test]
+fn files_at_90k_and_30k_timescales_are_accepted_and_ingested_at_exactly_5994() {
+    if !tools_or_not_run() {
+        return;
+    }
+    let x264 = has_encoder("libx264");
+    if !x264 {
+        assert!(
+            std::env::var_os("NOTELE_REQUIRE_FFMPEG").is_none(),
+            "ffmpeg has no libx264 encoder: the H.264 timescale cases need it"
+        );
+        eprintln!("NOT RUN (H.264 cases): ffmpeg has no libx264 encoder");
+    }
+    let d = scratch("timescale");
+    // 15 frames: enough for a rounded track duration (each fixture asserts
+    // its average really is off 60000/1001). QuickTime's 600 is left to the
+    // canned probes: on 15 frames ffprobe guesses its r_frame_rate as 60/1.
+    const FRAMES: u32 = 15;
+    let prores = [
+        "-pix_fmt",
+        "yuv422p10le",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-vendor",
+        "apl0",
+    ];
+    // libx264 defaults: B-frames and an edit list, as a camera MP4 has.
+    let h264 = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "1"];
+    let mut cases: Vec<(String, Vec<&str>, &str)> = Vec::new();
+    for ts in ["90000", "30000"] {
+        cases.push((format!("prores-{ts}.mov"), prores.to_vec(), ts));
+    }
+    if x264 {
+        for ts in ["90000", "30000"] {
+            cases.push((format!("h264-{ts}.mp4"), h264.to_vec(), ts));
+        }
+    }
+    let exact = |path: &Path| {
+        let p = ff::ffprobe(path).unwrap();
+        assert_eq!(
+            (p.r_frame_rate.as_str(), p.avg_frame_rate.as_str()),
+            ("60000/1001", "60000/1001"),
+            "{}",
+            path.display()
+        );
+        let (lo, hi) = probe::pts_intervals(path).unwrap().unwrap();
+        let period = 1001.0 / 60_000.0;
+        assert!(
+            (lo - period).abs() < 2e-6 && (hi - period).abs() < 2e-6,
+            "{}: intervals {lo} {hi}",
+            path.display()
+        );
+    };
+    for (name, codec, ts) in &cases {
+        let input = d.join(name);
+        let mut args = codec.clone();
+        args.extend(["-video_track_timescale", ts]);
+        lavfi(&input, FRAMES, HD5994, &args);
+        // The fixture really is a tick off: ffprobe's average is not
+        // 60000/1001 (what 3a0de28 refused).
+        let src = probe::probe(&input).unwrap();
+        let v = src.video.as_ref().unwrap();
+        assert_eq!(v.r_frame_rate, "60000/1001", "{name}");
+        assert_ne!(
+            v.avg_frame_rate, "60000/1001",
+            "{name}: fixture not off a tick"
+        );
+        assert_eq!(v.time_base, format!("1/{ts}"), "{name}");
+        let verdict = classify(&src);
+        assert!(verdict.accepted(), "{name}: {:?}", verdict.refusals);
+        assert!(
+            verdict
+                .notes
+                .iter()
+                .any(|n| n.contains("timestamp rounding")),
+            "{name}: {:?}",
+            verdict.notes
+        );
+        assert!(
+            main(&s(&["check", input.to_str().unwrap()])).unwrap(),
+            "{name}"
+        );
+        // Not internal timing: the footage directory refuses it.
+        assert!(
+            !main(&s(&["check", "--footage", input.to_str().unwrap()])).unwrap(),
+            "{name}"
+        );
+
+        let out = d.join(format!("ts-{}.mov", name.replace('.', "-")));
+        assert!(
+            main(&s(&[
+                input.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap()
+            ]))
+            .unwrap(),
+            "{name}: ingest refused"
+        );
+        exact(&out);
+        let p = ff::ffprobe(&out).unwrap();
+        let problems = ff::probe_problems_for(&p, "prores", u64::from(FRAMES), 1920, 1080);
+        assert!(problems.is_empty(), "{name}: {problems:?}");
+        let side = read_sidecar(&out);
+        assert_eq!(side["frames"], FRAMES, "{name}");
+        if name.starts_with("prores") {
+            assert_eq!(side["plan"], "remux", "{name}");
+            assert_eq!(side["checks"]["remux_bit_identical"], true, "{name}");
+            assert_eq!(framemd5(&input).unwrap(), framemd5(&out).unwrap(), "{name}");
+        } else {
+            assert_eq!(side["plan"], "transcode", "{name}");
+            assert_eq!(framemd5(&out).unwrap().len(), FRAMES as usize, "{name}");
+        }
+        assert!(
+            side["command"].as_str().unwrap().contains(RETIME_BSF),
+            "{name}"
+        );
+        // The ingested file is what the footage directory takes.
+        assert!(
+            main(&s(&["check", "--footage", out.to_str().unwrap()])).unwrap(),
+            "{name}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

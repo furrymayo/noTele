@@ -24,6 +24,17 @@
 //!   chroma; the unit test re-measures it). `format` then fixes the pixel
 //!   format and `setparams` tags the frames BT.709 limited after the
 //!   conversion, so no colour conversion is ever implied.
+//! - Both: every frame is **retimed** to exactly `N * 1001/60000` s
+//!   ([`RETIME_BSF`], track timescale 60000). A camera track whose
+//!   timescale cannot hold 1001/60000 s (90000, 30000, 600, ...) rounds each
+//!   timestamp to a tick, so a copy keeps an average rate a tick off
+//!   60000/1001 (`10800000/180181` for 120 frames at 90 kHz), which the
+//!   engine refuses. The classifier has already required r_frame_rate
+//!   exactly 60000/1001 and every frame interval within a container tick
+//!   (or 0.1 ms) of 1001/60000 s, so the retime moves no frame by more than
+//!   that rounding, keeps every frame in order, and changes no picture: a
+//!   remux stays bit-identical. ProRes is intra-only, so presentation and
+//!   decode times are both `N * 1001`.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -50,10 +61,10 @@ impl Plan {
     pub fn label(self) -> &'static str {
         match self {
             Plan::Remux => {
-                "remux (no re-encode), BT.709 tags set in the container and frame headers"
+                "remux (no re-encode), BT.709 tags set in the container and frame headers, every frame timed at exactly 1001/60000 s"
             }
             Plan::Transcode => {
-                "transcode to ProRes 422 HQ 10-bit 4:2:2 (8-bit codes c10 = c8 * 4, HQX 16-bit codes c10 = (c16 + 32) >> 6, 4:2:0 chroma lines doubled, no dither), BT.709 tags set"
+                "transcode to ProRes 422 HQ 10-bit 4:2:2 (8-bit codes c10 = c8 * 4, HQX 16-bit codes c10 = (c16 + 32) >> 6, 4:2:0 chroma lines doubled, no dither), BT.709 tags set, every frame timed at exactly 1001/60000 s"
             }
         }
     }
@@ -61,6 +72,17 @@ impl Plan {
 
 /// The video filter of a transcode (see the module notes).
 pub const UPSAMPLE_FILTER: &str = "scale=flags=neighbor+accurate_rnd+bitexact:sws_dither=none,format=yuv422p10le,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
+
+/// The bitstream filter that times frame `N` (0-based, in output order) at
+/// exactly `N * 1001/60000` s (see the module notes). `prescale` makes the
+/// expression count in the output time base (FFmpeg 8.0.1 on CI and 9.0.2
+/// on the Mac have it; without it the rates come out wrong, not refused, so
+/// `ingest`'s output check is what catches an FFmpeg that lacks it).
+pub const RETIME_BSF: &str = "setts=ts=N*1001:duration=1001:time_base=1/60000:prescale=1";
+
+/// The `prores_metadata` filter of a remux: BT.709 in every frame header.
+const PRORES_TAGS_BSF: &str =
+    "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709";
 
 /// The BT.709 limited-range tags for the container, as output options.
 const COLOUR_TAGS: [&str; 8] = [
@@ -85,16 +107,10 @@ pub fn ffmpeg_args(plan: Plan, input: &Path, output: &Path) -> Vec<OsString> {
     a.push(input.as_os_str().to_owned());
     a.extend(["-map", "0:v:0"].iter().map(OsString::from));
     match plan {
-        Plan::Remux => a.extend(
-            [
-                "-c:v",
-                "copy",
-                "-bsf:v",
-                "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
-            ]
-            .iter()
-            .map(OsString::from),
-        ),
+        Plan::Remux => {
+            a.extend(["-c:v", "copy", "-bsf:v"].iter().map(OsString::from));
+            a.push(format!("{RETIME_BSF},{PRORES_TAGS_BSF}").into());
+        }
         Plan::Transcode => a.extend(
             [
                 "-vf",
@@ -107,6 +123,8 @@ pub fn ffmpeg_args(plan: Plan, input: &Path, output: &Path) -> Vec<OsString> {
                 "3",
                 "-vendor",
                 "apl0",
+                "-bsf:v",
+                RETIME_BSF,
             ]
             .iter()
             .map(OsString::from),
@@ -115,7 +133,18 @@ pub fn ffmpeg_args(plan: Plan, input: &Path, output: &Path) -> Vec<OsString> {
     a.extend(COLOUR_TAGS.iter().map(OsString::from));
     // Video only: no timecode track either (the mov muxer would add one for
     // a source `timecode` tag); the source timecode goes in the sidecar.
-    a.extend(["-write_tmcd", "0", "-f", "mov"].iter().map(OsString::from));
+    a.extend(
+        [
+            "-video_track_timescale",
+            "60000",
+            "-write_tmcd",
+            "0",
+            "-f",
+            "mov",
+        ]
+        .iter()
+        .map(OsString::from),
+    );
     a.push(output.as_os_str().to_owned());
     a
 }

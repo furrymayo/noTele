@@ -20,6 +20,8 @@ pub struct VideoStream {
     pub height: u64,
     pub r_frame_rate: String,
     pub avg_frame_rate: String,
+    /// The stream's time base (`1/90000`): one container tick.
+    pub time_base: String,
     pub field_order: String,
     pub color_range: String,
     pub color_space: String,
@@ -162,6 +164,7 @@ pub fn parse_probe_json(v: &Value) -> Result<MediaProbe, String> {
                     height: u64_of(s, "height").unwrap_or(0),
                     r_frame_rate: str_of(s, "r_frame_rate"),
                     avg_frame_rate: str_of(s, "avg_frame_rate"),
+                    time_base: str_of(s, "time_base"),
                     field_order: str_of(s, "field_order"),
                     color_range: str_of(s, "color_range"),
                     color_space: str_of(s, "color_space"),

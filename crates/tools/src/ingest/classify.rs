@@ -3,13 +3,17 @@
 //! at the camera. `scripts/check-testdata.sh` calls it through
 //! `notele-tools ingest check`, so the rules live here only.
 //!
-//! Accepted: 1920x1080, exactly 60000/1001 on both rates, progressive (an
+//! Accepted: 1920x1080, r_frame_rate exactly 60000/1001 and an average
+//! rate that is 60000/1001 to within [`AVG_TOLERANCE_TICKS`] container
+//! ticks over the file (a 90 kHz or 30 kHz track cannot hold 1001/60000 s
+//! exactly, so ffprobe's average comes out a tick off), progressive (an
 //! unrecorded field order is accepted with a note); ProRes 422 HQ, HQX
 //! 4:2:2, or H.264/HEVC 8- or 10-bit 4:2:0 or 4:2:2 at 50 Mb/s or more;
 //! legal (`tv`) or untagged range; BT.709 or untagged colour (untagged is
 //! assumed BT.709 limited range and said so in a note); square pixels; no
 //! display rotation; regular frame intervals (variable frame rate is
-//! refused from the rates and from the packet timestamps). v210 is accepted
+//! refused from the packet timestamps, and from the rates when the average
+//! is further off than a container tick). v210 is accepted
 //! too (a lossless capture; it is transcoded like the others, see
 //! `convert`). Audio and other streams are reported, never refused.
 //! Everything else is refused with the camera setting that fixes it.
@@ -17,16 +21,32 @@
 //! [`classify_footage`] is the stricter judgement for a file already in the
 //! footage directory (`$NOTELE_DATA/real/`, D-029 g): it must be in the
 //! internal format the engine's `FileInput` opens (ProRes 422 HQ or v210,
-//! `yuv422p10le`, 1920x1080, 60000/1001, progressive, tagged BT.709 limited
-//! range); anything else says "run `notele-tools ingest` on it".
+//! `yuv422p10le`, 1920x1080, exactly 60000/1001 on both rates,
+//! progressive, tagged BT.709 limited range); anything else says "run
+//! `notele-tools ingest` on it" (the ingest retimes every frame to exactly
+//! 1001/60000 s, see `convert`).
 
 use super::probe::{MediaProbe, VideoStream};
 
 /// The lowest accepted H.264/HEVC video bit rate, bits per second.
 pub const MIN_COMPRESSED_BITRATE: u64 = 50_000_000;
 /// Frame intervals may differ by this much (one tick of a 90 kHz container
-/// clock is 0.011 ms) before a file is variable frame rate.
+/// clock is 0.011 ms) before a file is variable frame rate. A container
+/// whose tick is coarser (QuickTime 1/600, Matroska 1/1000) cannot place a
+/// 59.94 frame closer than a tick, so there the allowance is one tick; see
+/// [`interval_tolerance_s`].
 pub const PTS_TOLERANCE_S: f64 = 0.0001;
+/// How far, in container ticks summed over the whole file, the average
+/// frame rate may sit from 60000/1001. ffprobe's average is the frame count
+/// over the track duration in ticks; when the timescale cannot hold
+/// 1001/60000 s (90000, 30000, ...) each timestamp is rounded to a tick, so
+/// the duration is up to one tick off at the end and half a tick at the
+/// start (120 frames at 90 kHz: 180181 ticks for 180180, average
+/// 10800000/180181). Anything further off is not timestamp rounding.
+pub const AVG_TOLERANCE_TICKS: f64 = 1.5;
+/// ffprobe prints `pts_time` to the microsecond: interval comparisons allow
+/// two of those roundings.
+const PTS_PRINT_S: f64 = 2e-6;
 /// The note every accepted file with untagged colour or range carries.
 pub const UNTAGGED_NOTE: &str = "colour untagged: assumed BT.709 limited range";
 /// What `classify_footage` says to do with a file that is not internal.
@@ -151,6 +171,33 @@ pub fn rational(s: &str) -> Option<(u64, u64)> {
 /// Exactly 60000/1001 (also as 120000/2002 and the like).
 pub fn is_5994(n: u64, d: u64) -> bool {
     n.checked_mul(1001) == d.checked_mul(60_000)
+}
+
+/// One tick of the stream's time base in seconds (`1/90000`: 11.1 us);
+/// `None` when ffprobe reported none.
+pub fn tick_s(v: &VideoStream) -> Option<f64> {
+    let (n, d) = rational(&v.time_base)?;
+    Some(n as f64 / d as f64)
+}
+
+/// How far frame intervals may differ from each other and from 1001/60000 s:
+/// [`PTS_TOLERANCE_S`], or one container tick where the tick is coarser.
+pub fn interval_tolerance_s(v: &VideoStream) -> f64 {
+    tick_s(v).map_or(PTS_TOLERANCE_S, |t| PTS_TOLERANCE_S.max(t + PTS_PRINT_S))
+}
+
+/// How many container ticks the file's duration at the average rate
+/// `an/ad` differs from the same frames at exactly 60000/1001 s. `None`
+/// without a time base or a duration to judge it over.
+pub fn avg_off_ticks(p: &MediaProbe, v: &VideoStream, an: u64, ad: u64) -> Option<f64> {
+    let tick = tick_s(v)?;
+    let avg = an as f64 / ad as f64;
+    let duration = v
+        .duration_s
+        .or(p.format_duration_s)
+        .or_else(|| Some(v.nb_frames? as f64 / avg))
+        .filter(|&s| s > 0.0)?;
+    Some(duration * (1.0 - avg * 1001.0 / 60_000.0).abs() / tick)
 }
 
 fn rate_name(n: u64, d: u64) -> String {
@@ -280,7 +327,20 @@ pub fn classify(p: &MediaProbe) -> Verdict {
         (Some((rn, rd)), Some((an, ad))) => {
             rate_text = rate_name(rn, rd);
             let same = rn.checked_mul(ad) == an.checked_mul(rd);
-            if !same {
+            // A 59.94 file whose track timescale cannot hold 1001/60000 s
+            // reports an average a tick off: that is timestamp rounding,
+            // and the packet intervals (below) decide whether the file is
+            // regular. Without intervals the rates must agree exactly.
+            let rounding = (!same && is_5994(rn, rd) && p.pts_intervals.is_some())
+                .then(|| avg_off_ticks(p, v, an, ad))
+                .flatten()
+                .filter(|&t| t <= AVG_TOLERANCE_TICKS);
+            if let Some(ticks) = rounding {
+                out.notes.push(format!(
+                    "average frame rate {} is 60000/1001 to {ticks:.2} tick(s) of the track's time base {}: timestamp rounding, judged on the frame intervals; the ingest times every frame at exactly 1001/60000 s",
+                    v.avg_frame_rate, v.time_base
+                ));
+            } else if !same {
                 out.refusals.push(format!(
                     "variable frame rate (r_frame_rate {}, avg_frame_rate {}): set the camera to a fixed 59.94 fps recording, not variable frame rate",
                     v.r_frame_rate, v.avg_frame_rate
@@ -312,16 +372,24 @@ pub fn classify(p: &MediaProbe) -> Verdict {
     // frame 1001/60000 s after the one before (to a container tick).
     if let Some((lo, hi)) = p.pts_intervals {
         let period = 1001.0 / 60_000.0;
-        if hi - lo > PTS_TOLERANCE_S {
+        let tol = interval_tolerance_s(v);
+        if hi - lo > tol {
             out.refusals.push(format!(
                 "variable frame rate (frame intervals from {:.3} ms to {:.3} ms in the file): set the camera to a fixed 59.94 fps recording, not variable frame rate",
                 lo * 1e3,
                 hi * 1e3
             ));
-        } else if r.is_some_and(|(n, d)| is_5994(n, d)) && (lo - period).abs() > PTS_TOLERANCE_S {
+        } else if r.is_some_and(|(n, d)| is_5994(n, d))
+            && ((lo - period).abs() > tol || (hi - period).abs() > tol)
+        {
+            let off = if (lo - period).abs() > (hi - period).abs() {
+                lo
+            } else {
+                hi
+            };
             out.refusals.push(format!(
                 "frame interval {:.3} ms does not match the declared 59.94 fps (16.683 ms): set the camera to a fixed 59.94 fps recording",
-                lo * 1e3
+                off * 1e3
             ));
         }
     }
@@ -555,6 +623,20 @@ pub fn classify_footage(p: &MediaProbe) -> Verdict {
         not_internal(format!(
             "pixel format {} (internal is yuv422p10le)",
             v.pix_fmt
+        ));
+    }
+    // The engine reads the rate GStreamer derives from the track timing:
+    // internal files time every frame at exactly 1001/60000 s, so both
+    // rates are exactly 60000/1001 (the ingest retimes; `classify` lets a
+    // camera file's average be a tick off).
+    let exact = |s: &str| rational(s).is_some_and(|(n, d)| is_5994(n, d));
+    let avg_unknown = matches!(v.avg_frame_rate.as_str(), "" | "0/0");
+    // A wrong r_frame_rate is already refused by `classify` (a camera
+    // setting); here only the timing the ingest fixes.
+    if exact(&v.r_frame_rate) && !(exact(&v.avg_frame_rate) || avg_unknown) {
+        not_internal(format!(
+            "frame timing r_frame_rate {} avg_frame_rate {} (internal files are exactly 60000/1001 on both)",
+            v.r_frame_rate, v.avg_frame_rate
         ));
     }
     if v.field_order != "progressive" {
