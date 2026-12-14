@@ -170,7 +170,10 @@ pub(super) fn fixed(
         let lens = &lenses[frame.lens];
         let f = fit.x[frame.block + 2].exp();
         if lens.profile.distortion_at(f).is_none() {
-            return Err(CalError::FocalOutsideProfile { shot, focal_px: f });
+            return Err(CalError::FocalOutsideProfile {
+                shot: format!("locked shot {shot}"),
+                focal_px: f,
+            });
         }
         let observations: Vec<_> = sources
             .iter()
@@ -207,7 +210,7 @@ pub(super) fn fixed(
         let ptz = ptz(&solved.x);
         let distortion = lens.profile.distortion_at(ptz.focal_px).ok_or_else(|| {
             CalError::FocalOutsideProfile {
-                shot: shot.clone(),
+                shot: format!("locked shot {shot}"),
                 focal_px: ptz.focal_px,
             }
         })?;

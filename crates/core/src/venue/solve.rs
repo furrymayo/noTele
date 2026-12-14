@@ -414,7 +414,7 @@ pub fn solve_frame_pose(
         profile
             .distortion_at(p.focal_px)
             .ok_or_else(|| CalError::FocalOutsideProfile {
-                shot: "frame".into(),
+                shot: "hand-fitted frame".into(),
                 focal_px: p.focal_px,
             })?;
     local.cam.pose = CameraPose { ptz: p, distortion };
@@ -434,7 +434,7 @@ pub fn solve_frame_pose(
         profile
             .distortion_at(p.focal_px)
             .ok_or_else(|| CalError::FocalOutsideProfile {
-                shot: "frame".into(),
+                shot: "hand-fitted frame".into(),
                 focal_px: p.focal_px,
             })?;
     Ok((
