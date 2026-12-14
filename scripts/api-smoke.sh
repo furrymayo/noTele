@@ -440,9 +440,9 @@ EOF
     rec_pid=$!
     wait "$rec_pid"; rec_rc=$?; rec_pid=""
     in_file=$(sed -n 's/.* \([0-9][0-9]*\) in the file (prores-hq).*/\1/p' "$work/rec.out" | head -1)
-    # The file output drops a frame the encoder is not ready for, even
-    # offline, so a busy host records fewer frames than asked; at least 300
-    # (5 s) keeps the clip longer than the button set (the leg checks that).
+    # The file output drops a frame its encoder cannot take yet (D-041 b), so
+    # a busy host may record fewer frames than asked; at least 300 (5 s)
+    # keeps the clip longer than the button set (the leg checks that).
     if [ "$rec_rc" = 0 ] && [ -n "$in_file" ] && [ "$in_file" -ge 300 ] && [ -s "$clip" ]; then
       pass "clip recorded: $in_file of $clip_frames frames in the file (prores-hq), $(( $(wc -c < "$clip") / 1048576 )) MiB, re-opened by the core"
       clip_toml="[input]
