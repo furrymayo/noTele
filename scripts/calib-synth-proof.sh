@@ -43,26 +43,32 @@ render_one() { # dir args...
 
 render_case() { # preset seed lane ft
   local p=$1 s=$2 lane=$3 ft=$4 d="$OUT/$1-s$2"
-  mkdir -p "$d"
+  mkdir -p "$d" || return 1
   # Both sweeps zoom in on the near free-throw circle (dense paint at the
   # tight end; a sweep onto bare floor leaves too few features to fit), and
   # cover every focal the locked shots use (the profile refuses outside it).
+  # Explicit returns matter: all calls this function in a conditional,
+  # where Bash disables errexit inside the function.
   render_one "$d/sweep" --preset "$p" --seed "$s" --motion sweep --steps 5 \
-    --focal-range 1800:6000 --aim "-$ft,0" --frames 102 --occluders 0
+    --focal-range 1800:6000 --aim "-$ft,0" --frames 102 --occluders 0 || return 1
   render_one "$d/sweep-x2" --preset "$p" --seed "$s" --motion sweep --steps 5 \
-    --focal-range 1800:4500 --aim "-$ft,0" --frames 102 --occluders 0 --extender 2
+    --focal-range 1800:4500 --aim "-$ft,0" --frames 102 --occluders 0 --extender 2 || return 1
+  # A locked shot at the mechanical wide stop must calibrate (D-049),
+  # even when fitted sweep and locked focals differ by estimation noise.
+  render_one "$d/stop" --preset "$p" --seed "$s" --motion static --focal 1800 \
+    --aim 0,0 --frames 30 --occluders 4 || return 1
   render_one "$d/wide" --preset "$p" --seed "$s" --motion static --focal 1900 \
-    --aim 0,0 --frames 30 --occluders 4
+    --aim 0,0 --frames 30 --occluders 4 || return 1
   render_one "$d/medium" --preset "$p" --seed "$s" --motion static --focal 2800 \
-    --aim "$lane,0" --frames 30 --occluders 4
+    --aim "$lane,0" --frames 30 --occluders 4 || return 1
   # The tight shot stays inside the sweep's USABLE range: at 3 px click error
   # the 6000 px step snaps too few features to be fitted, so the measured
   # profile ends at the 4443 px step (an operator must sweep past the
   # tightest shot and annotate tight steps densely; RUNBOOK).
   render_one "$d/tight" --preset "$p" --seed "$s" --motion static --focal 4200 \
-    --aim "$ft,0" --frames 30 --occluders 4
+    --aim "$ft,0" --frames 30 --occluders 4 || return 1
   render_one "$d/pan" --preset "$p" --seed "$s" --motion pan --focal 2500 \
-    --frames 60 --occluders 0
+    --frames 60 --occluders 0 || return 1
 }
 
 simulate() { # clip name split shot frames seed
@@ -83,23 +89,25 @@ holds() { # clip [offset]: the sweep's hold-centre frames, comma-separated
 }
 
 annotate_case() { # preset seed
-  local d="$OUT/$1-s$2"
-  mkdir -p "$d/ann"
+  local d="$OUT/$1-s$2" frames
+  mkdir -p "$d/ann" || return 1
   for sw in sweep sweep-x2; do
-    simulate "$d/$sw" "$sw" tuning moving "$(holds "$d/$sw")" 1
-    simulate "$d/$sw" "$sw" held-out moving "$(holds "$d/$sw" -2)" 2
+    frames=$(holds "$d/$sw") || return 1
+    simulate "$d/$sw" "$sw" tuning moving "$frames" 1 || return 1
+    frames=$(holds "$d/$sw" -2) || return 1
+    simulate "$d/$sw" "$sw" held-out moving "$frames" 2 || return 1
   done
-  for sh in wide medium tight; do
-    simulate "$d/$sh" "$sh" tuning locked 0,10,20 1
-    simulate "$d/$sh" "$sh" held-out locked 5,15,25 2
+  for sh in wide medium tight stop; do
+    simulate "$d/$sh" "$sh" tuning locked 0,10,20 1 || return 1
+    simulate "$d/$sh" "$sh" held-out locked 5,15,25 2 || return 1
   done
-  simulate "$d/pan" pan tuning moving 0,20,40,59 1
+  simulate "$d/pan" pan tuning moving 0,20,40,59 1 || return 1
   plan_case "$d"
 }
 
 plan_case() { # case dir: write ann/calibration.toml
   local d=$1 c
-  c=$(jq -r '.mount.rotation_centre | "[\(.x_m + 1.5), \(.y_m - 2.0), \(.z_m + 1.0)]"' "$d/wide/clip.json")
+  c=$(jq -r '.mount.rotation_centre | "[\(.x_m + 1.5), \(.y_m - 2.0), \(.z_m + 1.0)]"' "$d/wide/clip.json") || return 1
   {
     echo 'format = "notele-calibration-plan"'
     echo 'schema_version = 1'
@@ -111,12 +119,12 @@ plan_case() { # case dir: write ann/calibration.toml
     for split in tuning held-out; do
       printf '\n[[file]]\nannotations = "sweep-%s.json"\nrole = "sweep"\noptic = "lens1"\n' "$split"
       printf '\n[[file]]\nannotations = "sweep-x2-%s.json"\nrole = "sweep"\noptic = "lens1-x2"\n' "$split"
-      for sh in wide medium tight; do
+      for sh in wide medium tight stop; do
         printf '\n[[file]]\nannotations = "%s-%s.json"\nrole = "locked"\noptic = "lens1"\nshot = "%s"\n' "$sh" "$split" "$sh"
       done
     done
     printf '\n[[file]]\nannotations = "pan-tuning.json"\nrole = "moving"\noptic = "lens1"\n'
-  } > "$d/ann/calibration.toml"
+  } > "$d/ann/calibration.toml" || return 1
   say "  plan $d/ann/calibration.toml"
 }
 
@@ -148,7 +156,7 @@ expect_refusal() { # label expected-reason output command...
 calibrate_case() { # preset seed
   local p=$1 d="$OUT/$1-s$2" failed=0 file name dest mode expected
   local ann="$OUT/$1-s$2/calibration-ann"
-  mkdir -p "$ann" "$d/venue"
+  mkdir -p "$ann" "$d/venue" || return 1
   [[ -f "$d/ann/calibration.toml" ]] || {
     say "  missing annotations/plan; run annotate first (no render is started here)"
     return 1
@@ -172,10 +180,19 @@ calibrate_case() { # preset seed
   else
     failed=1
   fi
-  for mode in single-step short-zoom three-points; do
+  for mode in single-step short-zoom three-points two-sweep-clips; do
     dest="$d/refusal-$mode"
-    mkdir -p "$dest"
+    mkdir -p "$dest" || return 1
     cp "$ann/calibration.toml" "$dest/calibration.toml" || return 1
+    if [[ $mode == two-sweep-clips ]]; then
+      # The generated plan already lists pan as moving. Remove that table
+      # before appending its sweep role: duplicate file names would refuse
+      # at plan parsing, masking the intended cross-clip refusal.
+      jq -Rrs 'split("\n\n[[file]]\n") | map(select(contains("annotations = \"pan-tuning.json\"") | not)) | join("\n\n[[file]]\n")' \
+        "$ann/calibration.toml" > "$dest/calibration.toml" || return 1
+      printf '\n[[file]]\nannotations = "pan-tuning.json"\nrole = "sweep"\noptic = "lens1"\n' \
+        >> "$dest/calibration.toml" || return 1
+    fi
     for file in "$ann/"*.json; do
       name=${file##*/}
       case "$mode:$name" in
@@ -200,6 +217,7 @@ calibrate_case() { # preset seed
       single-step) expected="1 usable sweep frames" ;;
       short-zoom) expected="spanning ratio" ;;
       three-points) expected="too few observations" ;;
+      two-sweep-clips) expected="come from different clips" ;;
     esac
     expect_refusal "$p $mode" "$expected" "$dest/refusal.log" "$BIN" calibrate venue \
       --sport "$ROOT/data/sports/basketball.toml" --preset "${p#bb-}" \
@@ -217,9 +235,17 @@ for c in "${CASES[@]}"; do
     annotate) annotate_case "$p" "$s" ;;
     calibrate) calibrate_case "$p" "$s" || failed=1 ;;
     all)
-      render_case "$p" "$s" "$lane" "$ft"
-      annotate_case "$p" "$s"
-      calibrate_case "$p" "$s"
+      # Do not let set -e hide the second preset's evidence. A failed
+      # prerequisite skips this case's dependent stages, not the next case.
+      if ! render_case "$p" "$s" "$lane" "$ft"; then
+        failed=1
+        continue
+      fi
+      if ! annotate_case "$p" "$s"; then
+        failed=1
+        continue
+      fi
+      calibrate_case "$p" "$s" || failed=1
       ;;
     *) echo "unknown stage $STAGE" >&2; exit 2 ;;
   esac

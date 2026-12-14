@@ -204,6 +204,197 @@ fn options(f: &TestFiles, command: &str) -> cli::Options {
 }
 
 #[test]
+fn sweep_plan_load_refuses_second_clip_and_command_returns_failure() {
+    let f = fixture();
+    let v = VenueFile::parse(&input::text(&f.venue).unwrap()).unwrap();
+    let mut tuning = f.ann.clone();
+    tuning.split = Some(Split::Tuning);
+    annotate::format::write(&f.root.join("sweep-tuning.json"), &tuning).unwrap();
+    let mut second = tuning.clone();
+    second.clip.sha256 = "cd".repeat(32);
+    annotate::format::write(&f.root.join("pan-tuning.json"), &second).unwrap();
+    let plan_text = "format = \"notele-calibration-plan\"\nschema_version = 1\ncamera = \"cam1\"\napprox_centre = [0.0, -15.0, 7.0]\n[[optic]]\nid = \"lens1\"\nextender_factor = 1.0\n[[file]]\nannotations = \"sweep-tuning.json\"\nrole = \"sweep\"\noptic = \"lens1\"\n[[file]]\nannotations = \"pan-tuning.json\"\nrole = \"sweep\"\noptic = \"lens1\"\n";
+    std::fs::write(f.root.join("calibration.toml"), plan_text).unwrap();
+    let plan = input::plan(&f.root).unwrap();
+    let error = input::load(&f.root, &plan, &tuning.sport).unwrap_err();
+    assert_eq!(
+        error,
+        "optic lens1: sweep files sweep-tuning.json and pan-tuning.json come from different clips (clip.sha256 differs); one optic's sweep is one locked head, and plan schema 1 has no named sweeps"
+    );
+    let args = vec![
+        "venue".into(),
+        "--sport".into(),
+        v.sport.file,
+        "--preset".into(),
+        "ncaa".into(),
+        "--annotations".into(),
+        f.root.to_string_lossy().into_owned(),
+        "--out".into(),
+        f.root.join("refused.toml").to_string_lossy().into_owned(),
+    ];
+    assert!(!super::main(&args).unwrap());
+    assert!(!f.root.join("refused.toml").exists());
+    // The same plan can load a second split of the original clip; paths and
+    // file names do not define clip identity.
+    second.clip.sha256 = tuning.clip.sha256;
+    second.clip.path = "same-bytes-at-another-path".into();
+    second.split = Some(Split::HeldOut);
+    annotate::format::write(&f.root.join("pan-tuning.json"), &second).unwrap();
+    assert_eq!(input::load(&f.root, &plan, &tuning.sport).unwrap().len(), 2);
+}
+
+#[test]
+fn proof_driver_runs_both_presets_after_stage_failures() {
+    let f = fixture();
+    let script = input::text(
+        &crate::workspace::root()
+            .unwrap()
+            .join("scripts/calib-synth-proof.sh"),
+    )
+    .unwrap();
+    let (setup, driver) = script.split_once("[[ -x \"$BIN\" ]]").unwrap();
+    // Exercise the real driver with explicit stage test doubles, not the
+    // render/annotation/solve proof. Fail one stage of the first preset.
+    let harness = format!(
+        "{setup}\nrender_case() {{ printf 'render %s\\n' \"$1\"; [[ $FAIL_AT != render || $1 != bb-ncaa ]]; }}\nannotate_case() {{ printf 'annotate %s\\n' \"$1\"; [[ $FAIL_AT != annotate || $1 != bb-ncaa ]]; }}\ncalibrate_case() {{ printf 'calibrate %s\\n' \"$1\"; [[ $FAIL_AT != calibrate || $1 != bb-ncaa ]]; }}\n[[ -x \"$BIN\" ]]{driver}"
+    );
+    let path = f.root.join("driver-test.sh");
+    std::fs::write(&path, harness).unwrap();
+    for (stage, fail_at) in [
+        ("all", "render"),
+        ("all", "annotate"),
+        ("all", "calibrate"),
+        ("calibrate", "calibrate"),
+    ] {
+        let result = std::process::Command::new("bash")
+            .arg(&path)
+            .arg(&f.root)
+            .arg(stage)
+            .env("NOTELE_TOOLS", "/usr/bin/true")
+            .env("FAIL_AT", fail_at)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains("calibrate bb-nfhs"),
+            "{stage}/{fail_at}: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("done ({stage}), failure flag 1")),
+            "{stdout}"
+        );
+        if fail_at == "render" {
+            assert!(!stdout.contains("annotate bb-ncaa"), "{stdout}");
+        }
+        if fail_at != "calibrate" {
+            assert!(!stdout.contains("calibrate bb-ncaa"), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn proof_recipe_covers_wide_stop_splits_and_four_refusals() {
+    let f = fixture();
+    let script = input::text(
+        &crate::workspace::root()
+            .unwrap()
+            .join("scripts/calib-synth-proof.sh"),
+    )
+    .unwrap();
+    let (setup, _) = script.split_once("[[ -x \"$BIN\" ]]").unwrap();
+    // Record render/simulate calls and refusal contracts without invoking a
+    // renderer, annotator or solver. The plan and relocation remain real.
+    let harness = format!(
+        "{setup}\n{}",
+        r#"
+render_one() { printf 'render %s\n' "$*"; }
+simulate() { printf 'simulate %s\n' "$*"; }
+holds() { printf '3,15,27\n'; }
+calibration_step() { return 0; }
+expect_refusal() { printf 'refusal %s: %s\n' "$1" "$2"; }
+for c in "${CASES[@]}"; do
+  read -r p s lane ft <<< "$c"
+  render_case "$p" "$s" "$lane" "$ft"
+  annotate_case "$p" "$s"
+  calibrate_case "$p" "$s"
+done
+"#
+    );
+    let path = f.root.join("recipe-test.sh");
+    std::fs::write(&path, harness).unwrap();
+    for case in ["bb-ncaa-s7", "bb-nfhs-s11"] {
+        let d = f.root.join(case);
+        std::fs::create_dir_all(d.join("wide")).unwrap();
+        std::fs::write(
+            d.join("wide/clip.json"),
+            r#"{"mount":{"rotation_centre":{"x_m":0.1,"y_m":-15.1,"z_m":7.1}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(d.join("ann")).unwrap();
+        std::fs::write(
+            d.join("ann/pan-tuning.json"),
+            r#"{"clip":{"path":"pan"},"frames":[]}"#,
+        )
+        .unwrap();
+    }
+    let result = std::process::Command::new("bash")
+        .arg(&path)
+        .arg(&f.root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{stdout}\n{stderr}");
+    for (case, preset, seed) in [("bb-ncaa-s7", "bb-ncaa", 7), ("bb-nfhs-s11", "bb-nfhs", 11)] {
+        let d = f.root.join(case);
+        assert!(stdout.contains(&format!("render {}/stop --preset {preset} --seed {seed} --motion static --focal 1800 --aim 0,0 --frames 30 --occluders 4", d.display())), "{stdout}");
+        for (split, frames, seed) in [("tuning", "0,10,20", 1), ("held-out", "5,15,25", 2)] {
+            assert!(
+                stdout.contains(&format!(
+                    "simulate {}/stop stop {split} locked {frames} {seed}",
+                    d.display()
+                )),
+                "{stdout}"
+            );
+        }
+        let plan = input::plan(&d.join("ann")).unwrap();
+        for split in ["tuning", "held-out"] {
+            assert!(
+                plan.files
+                    .iter()
+                    .any(|file| file.annotations == format!("stop-{split}.json")
+                        && file.role == PlanRole::Locked
+                        && file.shot.as_deref() == Some("stop")
+                        && file.optic == "lens1")
+            );
+        }
+        let refused = input::plan(&d.join("refusal-two-sweep-clips")).unwrap();
+        assert!(
+            refused
+                .files
+                .iter()
+                .any(|file| file.annotations == "pan-tuning.json"
+                    && file.role == PlanRole::Sweep
+                    && file.optic == "lens1")
+        );
+        assert!(
+            stdout.contains(&format!(
+                "refusal {preset} two-sweep-clips: come from different clips"
+            )),
+            "{stdout}"
+        );
+    }
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("refusal "))
+            .count(),
+        8
+    );
+}
+
+#[test]
 fn evaluation_opens_only_held_out_and_refuses_split_and_byte_mismatches() {
     let mut f = fixture();
     let set = EvidenceSet::open(&f.venue, &f.root).unwrap();

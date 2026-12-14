@@ -65,6 +65,18 @@ fn cli_requires_plan_inputs_and_rejects_bad_numbers() {
 }
 
 #[test]
+fn plan_hand_evaluation_command_requires_annotations() {
+    let mut args: Vec<String> = ["acc-real", "--hand", "--venue", "venues/court1.toml"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert!(cli::parse(&args).is_err());
+    args.extend(["--annotations".into(), "real/ann".into()]);
+    let options = cli::parse(&args).unwrap();
+    assert_eq!(options.annotations, std::path::Path::new("real/ann"));
+}
+
+#[test]
 fn tuning_conversion_never_interprets_held_out_features() {
     let tune = ann(Split::Tuning);
     let mut held = ann(Split::HeldOut);
@@ -110,6 +122,83 @@ fn tuning_conversion_never_interprets_held_out_features() {
         }
     );
     assert_eq!(reflections, 0);
+}
+
+fn sweep_input(
+    split: Split,
+    same_clip: bool,
+    other_optic: bool,
+) -> (CalibrationPlan, Vec<(PlanFile, Annotations)>) {
+    let tuning = ann(Split::Tuning);
+    let mut second = ann(split);
+    if !same_clip {
+        second.clip.sha256 = "cd".repeat(32);
+    }
+    let file = |name: &str, optic: &str| PlanFile {
+        annotations: name.into(),
+        role: PlanRole::Sweep,
+        optic: optic.into(),
+        shot: None,
+    };
+    let loaded = vec![
+        (file("sweep-tuning.json", "lens1"), tuning),
+        (
+            file(
+                "pan-tuning.json",
+                if other_optic { "lens1-x2" } else { "lens1" },
+            ),
+            second,
+        ),
+    ];
+    let plan = CalibrationPlan {
+        camera: "cam1".into(),
+        approx_centre: notele_core::geometry::FieldPoint::new(0.0, -15.0, 7.0),
+        optics: ["lens1", "lens1-x2"]
+            .into_iter()
+            .map(|id| PlanOptic {
+                id: id.into(),
+                extender_factor: if id == "lens1" { 1.0 } else { 2.0 },
+            })
+            .collect(),
+        files: loaded.iter().map(|(file, _)| file.clone()).collect(),
+    };
+    (plan, loaded)
+}
+
+#[test]
+fn sweep_input_refuses_different_clips_on_one_optic_before_split_filtering() {
+    let (sport, _) = annotate::load_sport_with("bb-ncaa", &[]).unwrap();
+    for split in [Split::Tuning, Split::HeldOut] {
+        let (plan, loaded) = sweep_input(split, false, false);
+        let error = input::build_input(&plan, &loaded, &annotate::field_index(&sport)).unwrap_err();
+        assert_eq!(
+            error,
+            "optic lens1: sweep files sweep-tuning.json and pan-tuning.json come from different clips (clip.sha256 differs); one optic's sweep is one locked head, and plan schema 1 has no named sweeps"
+        );
+    }
+}
+
+#[test]
+fn sweep_input_accepts_same_clip_tuning_and_held_out() {
+    let (sport, _) = annotate::load_sport_with("bb-ncaa", &[]).unwrap();
+    let (plan, mut loaded) = sweep_input(Split::HeldOut, true, false);
+    loaded[1].0.annotations = "sweep-held-out.json".into();
+    let (input, _) = input::build_input(&plan, &loaded, &annotate::field_index(&sport)).unwrap();
+    assert_eq!(input.frames.len(), 1);
+}
+
+#[test]
+fn sweep_input_allows_separate_optics_and_non_sweep_clips() {
+    let (sport, _) = annotate::load_sport_with("bb-ncaa", &[]).unwrap();
+    let idx = annotate::field_index(&sport);
+    let (plan, mut loaded) = sweep_input(Split::Tuning, false, true);
+    assert!(input::build_input(&plan, &loaded, &idx).is_ok());
+    loaded[1].0.optic = "lens1".into();
+    for role in [PlanRole::Moving, PlanRole::Locked] {
+        loaded[1].0.role = role;
+        loaded[1].0.shot = (role == PlanRole::Locked).then(|| "pan".into());
+        assert!(input::build_input(&plan, &loaded, &idx).is_ok());
+    }
 }
 
 #[test]
