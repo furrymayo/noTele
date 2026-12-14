@@ -91,14 +91,38 @@ pub fn load(
     plan: &CalibrationPlan,
     identity: &SportRef,
 ) -> Result<Vec<(PlanFile, Annotations)>, String> {
-    plan.files
+    let loaded = plan
+        .files
         .iter()
         .map(|file| {
             let ann = format::read(&dir.join(&file.annotations))?;
             check_annotation(&file.annotations, &ann, identity)?;
             Ok((file.clone(), ann))
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    check_sweep_clips(&loaded)?;
+    Ok(loaded)
+}
+
+/// Schema 1 names a sweep by optic, so its files must describe one locked
+/// head. Check both splits' metadata without interpreting held-out features.
+fn check_sweep_clips(loaded: &[(PlanFile, Annotations)]) -> Result<(), String> {
+    let mut sweeps = std::collections::BTreeMap::new();
+    for (file, ann) in loaded {
+        if file.role != PlanRole::Sweep {
+            continue;
+        }
+        let (name, hash) = sweeps
+            .entry(&file.optic)
+            .or_insert((&file.annotations, &ann.clip.sha256));
+        if *hash != &ann.clip.sha256 {
+            return Err(format!(
+                "optic {}: sweep files {name} and {} come from different clips (clip.sha256 differs); one optic's sweep is one locked head, and plan schema 1 has no named sweeps",
+                file.optic, file.annotations
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn role(file: &PlanFile) -> Result<FrameRole, String> {
@@ -121,6 +145,7 @@ pub fn build_input(
     loaded: &[(PlanFile, Annotations)],
     idx: &FieldIndex,
 ) -> Result<(CalInput, u64), String> {
+    check_sweep_clips(loaded)?;
     let mut raster = None;
     let mut frames = Vec::new();
     let mut reflections = 0;

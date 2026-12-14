@@ -204,6 +204,46 @@ fn options(f: &TestFiles, command: &str) -> cli::Options {
 }
 
 #[test]
+fn sweep_plan_load_refuses_second_clip_and_command_returns_failure() {
+    let f = fixture();
+    let v = VenueFile::parse(&input::text(&f.venue).unwrap()).unwrap();
+    let mut tuning = f.ann.clone();
+    tuning.split = Some(Split::Tuning);
+    annotate::format::write(&f.root.join("sweep-tuning.json"), &tuning).unwrap();
+    let mut second = tuning.clone();
+    second.clip.sha256 = "cd".repeat(32);
+    annotate::format::write(&f.root.join("pan-tuning.json"), &second).unwrap();
+    let plan_text = "format = \"notele-calibration-plan\"\nschema_version = 1\ncamera = \"cam1\"\napprox_centre = [0.0, -15.0, 7.0]\n[[optic]]\nid = \"lens1\"\nextender_factor = 1.0\n[[file]]\nannotations = \"sweep-tuning.json\"\nrole = \"sweep\"\noptic = \"lens1\"\n[[file]]\nannotations = \"pan-tuning.json\"\nrole = \"sweep\"\noptic = \"lens1\"\n";
+    std::fs::write(f.root.join("calibration.toml"), plan_text).unwrap();
+    let plan = input::plan(&f.root).unwrap();
+    let error = input::load(&f.root, &plan, &tuning.sport).unwrap_err();
+    assert_eq!(
+        error,
+        "optic lens1: sweep files sweep-tuning.json and pan-tuning.json come from different clips (clip.sha256 differs); one optic's sweep is one locked head, and plan schema 1 has no named sweeps"
+    );
+    let args = vec![
+        "venue".into(),
+        "--sport".into(),
+        v.sport.file,
+        "--preset".into(),
+        "ncaa".into(),
+        "--annotations".into(),
+        f.root.to_string_lossy().into_owned(),
+        "--out".into(),
+        f.root.join("refused.toml").to_string_lossy().into_owned(),
+    ];
+    assert!(!super::main(&args).unwrap());
+    assert!(!f.root.join("refused.toml").exists());
+    // The same plan can load a second split of the original clip; paths and
+    // file names do not define clip identity.
+    second.clip.sha256 = tuning.clip.sha256;
+    second.clip.path = "same-bytes-at-another-path".into();
+    second.split = Some(Split::HeldOut);
+    annotate::format::write(&f.root.join("pan-tuning.json"), &second).unwrap();
+    assert_eq!(input::load(&f.root, &plan, &tuning.sport).unwrap().len(), 2);
+}
+
+#[test]
 fn evaluation_opens_only_held_out_and_refuses_split_and_byte_mismatches() {
     let mut f = fixture();
     let set = EvidenceSet::open(&f.venue, &f.root).unwrap();
