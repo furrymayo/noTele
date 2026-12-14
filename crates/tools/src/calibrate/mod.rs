@@ -1,10 +1,44 @@
-#![allow(dead_code)]
-// Removed when calibrate venue is wired (M2-03 integration).
-//! Offline calibration evidence helpers (SPEC §7.6, §8.3).
+//! Offline venue calibration and held-out evidence (M2-03).
 
+#[cfg(test)]
+mod tests;
+
+mod cli;
 pub mod contrast;
+mod input;
 pub mod observe;
+mod output;
 pub mod patches;
+
+pub fn main(args: &[String]) -> Result<bool, String> {
+    let options = cli::parse(args)?;
+    if options.command != "venue" {
+        return Err(cli::USAGE.into());
+    }
+    let mut binding = notele_core::venue::file::SportEntry {
+        file: options.sport.clone().ok_or("missing sport")?,
+        id: String::new(),
+        preset: options.preset.clone().ok_or("missing preset")?,
+        params: options.params.iter().cloned().collect(),
+        field_digest: String::new(),
+    };
+    let (sport, identity) = input::sport(&binding)?;
+    binding.id = identity.id.clone();
+    binding.field_digest = identity.field_digest.clone();
+    let plan = input::plan(&options.annotations)?;
+    let loaded = input::load(&options.annotations, &plan, &identity)?;
+    let (cal, reflections) =
+        input::build_input(&plan, &loaded, &crate::annotate::field_index(&sport))?;
+    let fit = match notele_core::venue::solve::calibrate(&cal) {
+        Ok(fit) => fit,
+        Err(error) => {
+            eprintln!("calibration refused: {error}");
+            return Ok(false);
+        }
+    };
+    output::save(&options, &plan, &loaded, &sport, binding, &fit, reflections)?;
+    Ok(true)
+}
 
 fn raster_valid(luma: &[u16], width: u32, height: u32) -> bool {
     width > 0 && height > 0 && (width as usize).checked_mul(height as usize) == Some(luma.len())

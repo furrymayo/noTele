@@ -1,0 +1,125 @@
+use super::*;
+use crate::annotate::{
+    self,
+    format::{Annotations, ClipRef, FrameAnn, Split},
+};
+use notele_core::geometry::ImageSize;
+use notele_core::venue::file::{CalibrationPlan, PlanFile, PlanOptic, PlanRole};
+use std::collections::BTreeMap;
+
+fn ann(split: Split) -> Annotations {
+    let (sport, name) = annotate::load_sport_with("bb-ncaa", &[]).unwrap();
+    Annotations {
+        schema_version: 2,
+        sport: annotate::sport_ref(&sport, &name, &[]).unwrap(),
+        split: Some(split),
+        clip: ClipRef {
+            path: "../clip".into(),
+            frames: 2,
+            width: 1920,
+            height: 1080,
+            rate_num: 60000,
+            rate_den: 1001,
+            sha256: "ab".repeat(32),
+        },
+        frames: BTreeMap::from([(0, FrameAnn::default())]),
+    }
+}
+
+#[test]
+fn cli_requires_plan_inputs_and_rejects_bad_numbers() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(cli::parse(&args(&["venue"])).is_err());
+    let base = args(&[
+        "venue",
+        "--sport",
+        "data/sports/basketball.toml",
+        "--preset",
+        "ncaa",
+        "--annotations",
+        "ann",
+        "--out",
+        "court.toml",
+    ]);
+    assert!(cli::parse(&base).is_ok());
+    for (flag, value) in [
+        ("--revision", "0"),
+        ("--verify-contrast", "NaN"),
+        ("--verify-contrast", "-1"),
+        ("--unknown", "1"),
+    ] {
+        let mut bad = base.clone();
+        bad.extend([flag.into(), value.into()]);
+        assert!(cli::parse(&bad).is_err());
+    }
+    assert!(
+        cli::parse(&args(&[
+            "compare",
+            "--venue",
+            "v.toml",
+            "--annotations",
+            "ann"
+        ]))
+        .is_ok()
+    );
+}
+
+#[test]
+fn tuning_conversion_never_interprets_held_out_features() {
+    let tune = ann(Split::Tuning);
+    let mut held = ann(Split::HeldOut);
+    held.frames
+        .get_mut(&0)
+        .unwrap()
+        .traces
+        .push(crate::annotate::format::Trace {
+            marking: "does-not-exist".into(),
+            samples: vec![],
+        });
+    let plan = CalibrationPlan {
+        camera: "cam1".into(),
+        approx_centre: notele_core::geometry::FieldPoint::new(0.0, -15.0, 7.0),
+        optics: vec![PlanOptic {
+            id: "optic1".into(),
+            extender_factor: 1.0,
+        }],
+        files: vec![],
+    };
+    let file = |name: &str| PlanFile {
+        annotations: name.into(),
+        role: PlanRole::Sweep,
+        optic: "optic1".into(),
+        shot: None,
+    };
+    let (sport, _) = annotate::load_sport_with("bb-ncaa", &[]).unwrap();
+    let loaded = vec![(file("tuning.json"), tune), (file("held-out.json"), held)];
+    let (input, reflections) =
+        input::build_input(&plan, &loaded, &annotate::field_index(&sport)).unwrap();
+    assert_eq!(input.raster, ImageSize::HD_1080);
+    assert_eq!(input.frames.len(), 1);
+    assert_eq!(input.frames[0].id, "tuning.json#0");
+    assert_eq!(
+        input.frames[0].role,
+        notele_core::venue::FrameRole::Sweep {
+            sweep: "optic1".into()
+        }
+    );
+    assert_eq!(reflections, 0);
+}
+
+#[test]
+fn annotation_identity_errors_name_file_and_field() {
+    let mut a = ann(Split::Tuning);
+    let expected = a.sport.clone();
+    a.sport.field_digest = "cd".repeat(32);
+    let err = input::check_annotation("wrong.json", &a, &expected).unwrap_err();
+    assert!(err.contains("wrong.json") && err.contains("field"), "{err}");
+}
+
+#[test]
+fn optic_ids_cannot_escape_output_directory() {
+    for bad in ["../x", "a/b", "a\\b", "", ".", "a..b"] {
+        assert!(input::safe_optic(bad).is_err(), "{bad}");
+    }
+    assert!(input::safe_optic("lens1-x2").is_ok());
+}

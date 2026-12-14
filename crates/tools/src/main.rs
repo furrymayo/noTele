@@ -233,6 +233,7 @@ fn run(args: &[String]) -> u8 {
         "sport" => sport::main(rest),
         "synth" => synth::main(rest),
         "eval" => eval::main(rest),
+        "calibrate" => calibrate::main(rest),
         "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),
         "record-ndi" => record_ndi::main(rest),
