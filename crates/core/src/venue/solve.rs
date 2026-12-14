@@ -5,6 +5,7 @@ mod init;
 mod joint;
 mod observation;
 mod report;
+mod uncertainty;
 
 use super::lm;
 use super::*;
@@ -518,9 +519,9 @@ pub fn calibrate(input: &CalInput) -> Result<Calibration, CalError> {
     let mut fit = final_fit.ok_or_else(|| CalError::NoConvergence {
         detail: "outer rounds produced no fit".into(),
     })?;
-    let (free_se, _) = report::covariance(&joint, &fit)?;
+    let free_covariance = uncertainty::estimate(&joint, &fit)?;
     let height_m = fit.x[6];
-    let se_m = free_se[6];
+    let se_m = free_covariance.se[6];
     let adopted = height_m > input.settings.crown_significance * se_m
         && height_m > input.settings.crown_min_height_m;
     let surface = if adopted {
@@ -540,9 +541,10 @@ pub fn calibrate(input: &CalInput) -> Result<Calibration, CalError> {
         })?;
         iterations += fit.iterations;
     }
-    let (se, variance) = report::covariance(&joint, &fit)?;
-    let lenses = report::profiles(&joint, &fit, &se)?;
-    let fixed_poses = report::fixed(&joint, &fit, &lenses, variance)?;
+    let covariance = uncertainty::estimate(&joint, &fit)?;
+    let se = &covariance.se;
+    let lenses = report::profiles(&joint, &fit, se)?;
+    let fixed_poses = report::fixed(&joint, &fit, &lenses, &covariance.matrix)?;
     let frames = report::frame_reports(&joint, &fit, &lenses, &fixed_poses, &mut skipped);
     let mut notes = Vec::new();
     if se[5] > 0.05 {
@@ -577,6 +579,7 @@ pub fn calibrate(input: &CalInput) -> Result<Calibration, CalError> {
         skipped,
         dropped,
         residual_px_rms: report::rms(&fit.residuals[..joint.observation_rows]),
+        error_model: covariance.model,
         iterations,
         notes,
     })

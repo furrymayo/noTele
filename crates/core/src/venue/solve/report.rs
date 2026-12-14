@@ -7,33 +7,6 @@ use super::{check_profile_corners, ptz};
 use crate::camera::LensSample;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn covariance(joint: &Joint<'_>, fit: &lm::Fit) -> Result<(Vec<f64>, f64), CalError> {
-    let inverse =
-        lm::information_inverse(&fit.jacobian).ok_or_else(|| CalError::NoConvergence {
-            detail: "joint information is singular; covariance is undefined".into(),
-        })?;
-    let p = inverse.len();
-    let ssr: f64 = fit.residuals[..joint.observation_rows]
-        .iter()
-        .map(|v| v * v)
-        .sum();
-    let variance = ssr / (joint.observation_rows - p) as f64;
-    let mut se = vec![0.0; fit.x.len()];
-    let mut k = 0;
-    for (i, step) in joint.steps.iter().enumerate() {
-        if *step > 0.0 {
-            se[i] = (variance * inverse[k][k]).sqrt();
-            k += 1;
-        }
-    }
-    if se.iter().any(|v| !v.is_finite()) {
-        return Err(CalError::NoConvergence {
-            detail: "non-finite joint covariance".into(),
-        });
-    }
-    Ok((se, variance))
-}
-
 pub(super) fn profiles(
     joint: &Joint<'_>,
     fit: &lm::Fit,
@@ -150,7 +123,7 @@ pub(super) fn fixed(
     joint: &Joint<'_>,
     fit: &lm::Fit,
     lenses: &[LensFit],
-    variance: f64,
+    joint_covariance: &[Vec<f64>],
 ) -> Result<Vec<FixedPoseFit>, CalError> {
     let mut shots: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, f) in joint.frames.iter().enumerate() {
@@ -160,10 +133,7 @@ pub(super) fn fixed(
     }
     // FixedPoseFit carries the marginal stage-A block, not the conditional
     // stage-B inverse: nuisance calibration uncertainty is part of this fit.
-    let inverse =
-        lm::information_inverse(&fit.jacobian).ok_or_else(|| CalError::NoConvergence {
-            detail: "joint information is singular; fixed-pose covariance is undefined".into(),
-        })?;
+    // Use exactly the same joint covariance as every reported standard error.
     let column = |parameter: usize| {
         joint.steps[..parameter]
             .iter()
@@ -223,7 +193,7 @@ pub(super) fn fixed(
         let covariance = PoseCovariance {
             m: std::array::from_fn(|i| {
                 std::array::from_fn(|k| {
-                    variance * inverse[column(frame.block + i)][column(frame.block + k)]
+                    joint_covariance[column(frame.block + i)][column(frame.block + k)]
                 })
             }),
         };

@@ -219,8 +219,9 @@ pub struct FixedPoseFit {
     /// Over `(pan_rad, tilt_rad, ln focal_px)`: the shot's block of the
     /// joint calibration covariance (so it carries the mount's, principal
     /// point's and lens profile's own uncertainty, not only the pose's given
-    /// them), scaled by the fit's residual variance. Conservative when used
-    /// with the recovered mount, which is correlated with it.
+    /// them), using the within/between marking-cluster error model (D-049).
+    /// All frames of a locked shot share image-group marking biases.
+    /// This is marginal uncertainty, not conditioning on the recovered mount.
     pub covariance: PoseCovariance,
     pub quality: SolveQuality,
     /// The tuning frames it was solved from.
@@ -265,6 +266,21 @@ pub struct SkippedFrame {
     pub reason: String,
 }
 
+/// Estimated observation error components used by every reported covariance
+/// and standard error (D-049). Exchangeable rows share a bias within each
+/// (image group, marking label, residual component) cluster; components are
+/// estimated globally by unbalanced random-effects ANOVA, with N/(N-p)
+/// degrees-of-freedom scaling. Radial-prior rows are not observations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ErrorModel {
+    /// Independent within-cluster standard deviation, pixels.
+    pub within_px: f64,
+    /// Shared between-cluster bias standard deviation, pixels.
+    pub between_px: f64,
+    /// Number of nonempty observation-row clusters, not image groups.
+    pub clusters: usize,
+}
+
 /// The whole result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Calibration {
@@ -277,6 +293,9 @@ pub struct Calibration {
     pub dropped: Vec<Dropped>,
     /// Over every kept scalar residual, pixels.
     pub residual_px_rms: f64,
+    /// Observation components used for every reported SE and covariance.
+    /// Printed by calibration; the schema-1 venue format is unchanged.
+    pub error_model: ErrorModel,
     pub iterations: u32,
     /// Plain statements about what the data could not determine (for
     /// example a nodal offset not separable from the rotation centre).
