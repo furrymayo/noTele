@@ -31,6 +31,106 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+#[test]
+fn calibration_cli_validates_flags_and_defaults() {
+    let parse = |s: &str| {
+        super::parse_calibration(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    };
+    let (a, e) = parse("--out unused --preset bb-ncaa --motion sweep --frames 102").unwrap();
+    assert_eq!(a.options.floor, FloorKind::Hardwood);
+    assert_eq!(e.steps, 5);
+    assert_eq!(e.focal_range_px, (1800.0, 7200.0));
+    assert!(
+        parse("--out unused --motion sweep --frames 101")
+            .unwrap_err()
+            .contains("102")
+    );
+    for flags in [
+        "--steps 1",
+        "--steps 4294967295",
+        "--focal-range 7200:1800",
+        "--focal-range NaN:7200",
+        "--focal NaN",
+        "--aim 1,inf",
+        "--aim 1",
+        "--extender 0",
+        "--extender inf",
+        "--focal 1700",
+    ] {
+        assert!(
+            parse(&format!("--out unused --motion sweep {flags}")).is_err(),
+            "{flags}"
+        );
+    }
+    let (_, e) =
+        parse("--out unused --no-blur --motion pan --focal 2800 --aim -1,2 --extender 2").unwrap();
+    assert_eq!(e.aim, Some(Xy::new(-1.0, 2.0)));
+    assert_eq!(e.focal_px, Some(2800.0));
+    assert_eq!(e.extender, Some(2.0));
+    assert!(parse("--out unused --steps 3").is_err());
+}
+
+#[test]
+fn calibration_sweep_writes_metadata_and_per_frame_truth_at_small_raster() {
+    let dir = temp_dir("calibration-sweep");
+    let raw: Vec<String> = [
+        "--out",
+        "unused",
+        "--preset",
+        "bb-nfhs",
+        "--motion",
+        "sweep",
+        "--steps",
+        "2",
+        "--focal-range",
+        "2000:4000",
+        "--frames",
+        "30",
+        "--occluders",
+        "0",
+        "--no-blur",
+        "--threads",
+        "1",
+        "--extender",
+        "2",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let (mut a, edits) = super::parse_calibration(&raw).unwrap();
+    a.out = dir.clone();
+    let sport = preset("bb-nfhs");
+    let (mut spec, field) = prepare(&sport, a.seed, a.frames, &a.options);
+    spec.apply_calibration(&edits).unwrap();
+    spec.raster = notele_core::geometry::ImageSize {
+        width: 48,
+        height: 24,
+    };
+    spec.optics.raster = spec.raster;
+    spec.optics.principal_point = ImagePoint::new(24.0, 12.0);
+    super::run_spec(&a, "bb-nfhs", &sport, &spec, &field, false, &mut Vec::new()).unwrap();
+    let clip: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("clip.json")).unwrap()).unwrap();
+    assert_eq!(
+        clip["sweep"]["hold_centres"],
+        serde_json::json!([3, 15, 27])
+    );
+    assert_eq!(clip["sweep"]["steps"], 2);
+    assert_eq!(clip["sweep"]["hold_frames"], 6);
+    assert_eq!(clip["sweep"]["ramp_frames"], 6);
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("truth.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 30);
+    for (n, line) in lines.iter().enumerate() {
+        let expected = super::truth::ptz_json(&spec.ptz_at(frame_time_s(n as u32)));
+        assert_eq!(line["ptz"], expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Exact coverage of a paint over pixel `(i, j)` by `n x n` ray casts.
 fn brute_force(
     cam: &CameraModel,

@@ -35,6 +35,69 @@ cargo run -p notele-tools --release -- annotate testdata/real/<clip>.mov --sport
 - Backspace undoes the last thing on this frame, `[` `]` change frame, F fits the frame, right-drag or space-drag pans, Ctrl+S saves. The note box takes free text (for example why a segment must gate off).
 - Check a file: `notele-tools annotate check ann/<clip>.json --clip <clip>.mov --require-split` (the clip's identity, the preset, every point's marking and feature, the split).
 
+### Calibrating a venue camera (M2-03)
+
+Keep clips, annotations, venue files and lens files outside git. Fix tuning and held-out splits before fitting; annotate the same resolved sport/preset/parameters on every file. Capture sharp held steps spanning at least 1.5x zoom, with and without the extender, and enough distinct paint visible at each step. A usable frame needs at least eight scalar residuals from three labels (a known field point supplies two residuals; a line/arc sample supplies one). Every optic needs at least three usable sweep frames, not merely three frames listed in a plan. Tight views with too little visible court are not calibration evidence.
+
+Create `DIR/calibration.toml` (complete schema: SPEC §9.2 / D-047). Example for one optic and a locked wide shot; add a second `[[optic]]` and its sweep files for an extender, plus the other locked shots:
+
+```toml
+format = "notele-calibration-plan"
+schema_version = 1
+camera = "cam1"
+approx_centre = [0.0, -15.0, 7.0]
+
+[[optic]]
+id = "lens1"
+extender_factor = 1.0
+
+[[file]]
+annotations = "sweep-tuning.json"
+role = "sweep"
+optic = "lens1"
+
+[[file]]
+annotations = "sweep-held-out.json"
+role = "sweep"
+optic = "lens1"
+
+[[file]]
+annotations = "wide-tuning.json"
+role = "locked"
+optic = "lens1"
+shot = "wide"
+
+[[file]]
+annotations = "wide-held-out.json"
+role = "locked"
+optic = "lens1"
+shot = "wide"
+```
+
+`approx_centre` is the operator's rough rotation centre, metres in SPEC §4's field frame, not a truth camera. The plan names annotation files, roles and optics; each annotation file supplies its pre-fixed split. Schema 1 permits `shot` only on locked files; sweep groups are named by optic id. Every sweep file of one optic must have the same `clip.sha256`: tuning and held-out files from one clip are valid, but a second clip is refused before solving because it could describe a different locked head. Optional named sweeps need a schema decision, not an ignored TOML key. Annotation filenames and optic ids must be safe names. Calibration resolves each annotation's `clip.path` relative to DIR (absolute paths also work). The annotator records paths relative to its dataset root: when those roots differ, use a relocated copy with paths rebased to DIR; never relabel coordinates or change splits. The developer proof script makes that copy automatically, preserving the original `ann` directory.
+
+```sh
+cargo build --release -p notele-tools
+B=target/release/notele-tools
+$B calibrate venue --sport data/sports/basketball.toml --preset ncaa \
+  --annotations "$NOTELE_DATA/real/ann" --out "$NOTELE_DATA/venues/court1.toml"
+$B eval acc-real --hand --venue "$NOTELE_DATA/venues/court1.toml" \
+  --annotations "$NOTELE_DATA/real/ann"
+# Synthetic directories only; never a real-footage acceptance command:
+$B calibrate compare --venue "$NOTELE_DATA/venues/court1.toml" \
+  --annotations "$NOTELE_DATA/real/ann"
+```
+
+Use the same `--param name=value` overrides as annotation. The venue records the sport file exactly as supplied; run consumers where that path resolves. `--revision N` overrides the default revision increment. `--verify-contrast CODES` overrides the provisional 20-code verifier setting; markings below twice it are flagged not verifiable. Lens files go in `lenses/` beside the venue and are bound by SHA-256; keep them with the venue.
+
+Read the whole report, not just its exit status: per-frame RMS/residual counts/drops, per-step distortion and standard errors, principal point and mount errors, crown `h +/- se` and the significance/5 mm decision, fixed poses with covariance, stillness reference counts, contrast and notes. Fewer than eight stillness crops is not a successful stillness configuration: the live gate will cut (SPEC §7.6; M3-07 validates real behaviour). A locked shot uses its calibrated pose on held-out frames with no re-solve. Moving/sweep frames are hand-solved individually with mount/lens/surface fixed; their RMS is grouped by focal position (+/-5%). Synthetic truth additionally gives 0.25 m reprojection and 2D field-inch errors, explicitly labelled `T-ACC-REAL (synthetic)`, never court acceptance.
+
+A refusal exits 1 and explains the missing identity, changed clip/lens bytes, sparse observations, zoom range or numerical failure; usage errors exit 2. Do not loosen a gate or feed held-out points into tuning. Improve the tuning evidence, capture a sweep that actually shows enough court, or correct the named binding. What the synthetic proof taught about capture: zoom the sweep onto paint (a free-throw circle or the lane), not bare floor; take the sweep past the tightest shot you will use, because a sweep step with fewer than eight snapped residuals from three markings is skipped and the lens profile then ends 1 % past the last usable step (a locked or tracked focal outside that is refused; the 1 % lets a shot at the zoom's mechanical stop calibrate, D-049); annotate tight steps densely, with arcs and the lane. STATUS M2-03 has the results. Real-footage acceptance is still pending M2-13b.
+
+### Synthetic calibration proof (developer evidence)
+
+Run `bash scripts/calib-synth-proof.sh "$NOTELE_DATA/synthetic/m2-03-proof" all` after building the release tools. It covers both court presets, sweep/extender inputs, and locked wide, medium, tight and `stop` shots; `stop` is exactly at the sweep's mechanical wide stop (1800 px, D-049). Existing clips and annotations are reused, but plans and relocated working copies are regenerated. Four refusals per preset (eight total) check single-step, short-zoom, three-points and two-sweep-clips input; the last reclassifies the pan tuning file as a sweep on the first optic and requires the different-clips reason. Both `all` and `calibrate` attempt both presets before returning the accumulated failure flag. In `all`, a failed render or annotation stage skips that preset's dependent stages, not the second preset. The final `done (...), failure flag N` line and exit status must both indicate success; this proof never establishes real-footage acceptance.
+
 ### Recording a clip from an NDI source (M2-01, `notele-tools record-ndi`)
 
 NDI® is a registered trademark of Vizrt NDI AB (<https://ndi.video/>). Real clips for testing come from an NDI sender (a camera, converter or NDI Tools) and land in the footage directory, `$NOTELE_DATA/real/`, never in git (D-029).

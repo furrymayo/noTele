@@ -25,6 +25,7 @@
 //! 2 = usage or internal error (nothing was judged).
 
 mod annotate;
+mod calibrate;
 mod composite;
 mod conv;
 mod eval;
@@ -164,6 +165,19 @@ Every lint writes a report when a report directory is configured
 Evidence class: $NOTELE_EVIDENCE (developer|ci|target|hil); default ci on
 GitHub Actions, developer elsewhere.
 
+venue calibration (docs/PLAN.md M2-03; synthetic proof is not court acceptance):
+  calibrate venue --sport <file> --preset <ncaa|nfhs|nba> [--param k=v]...
+                  --annotations <DIR> --out <venue.toml> [--revision N]
+                  [--verify-contrast CODES]
+                   tune only on tuning files listed in DIR/calibration.toml;
+                   write mount, lens profiles, crown decision, fixed poses,
+                   stillness crops and marking contrast with a residual report
+  calibrate compare --venue <venue.toml> --annotations <DIR>
+                   synthetic truth only; print bounds and recovered-vs-true errors
+  eval acc-real --hand --venue <venue.toml> --annotations <DIR>
+                   held-out only, fixed poses for locked shots (no re-solve),
+                   hand-solved moving frames; RMS <= 2.5 px per zoom position
+
 annotation (docs/PLAN.md M2-02, docs/DECISIONS.md D-028; needs ffprobe/ffmpeg):
   annotate <clip> [--sport <preset|file.toml>] [--frames <list>] [--out <file.json>]
            [--port <n>] [--no-browser]
@@ -232,6 +246,7 @@ fn run(args: &[String]) -> u8 {
         "sport" => sport::main(rest),
         "synth" => synth::main(rest),
         "eval" => eval::main(rest),
+        "calibrate" => calibrate::main(rest),
         "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),
         "record-ndi" => record_ndi::main(rest),

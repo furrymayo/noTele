@@ -37,6 +37,7 @@ pub mod scene;
 pub mod sport;
 pub mod time;
 pub mod tracking;
+pub mod venue;
 pub mod video;
 
 /// Identifies one camera channel (one camera feed through one video core,

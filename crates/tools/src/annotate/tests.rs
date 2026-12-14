@@ -33,6 +33,33 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+#[test]
+fn simulate_shot_option_round_trips_on_every_frame() {
+    let (_, idx) = ncaa();
+    let dir = temp_dir("simulate-shot");
+    for name in ["locked", "moving"] {
+        let args = ["--shot", name].map(str::to_owned);
+        let o = super::parse(&args).unwrap();
+        let mut a = sample_annotations(&idx);
+        let expected_frames = a.frames.len() + 1;
+        a.frames.insert(13, FrameAnn::default());
+        simulate::set_shot(&mut a, o.shot);
+        let path = dir.join(format!("{name}.json"));
+        format::write(&path, &a).unwrap();
+        let back = format::read(&path).unwrap();
+        assert_eq!(back, a);
+        assert_eq!(back.frames.len(), expected_frames);
+        assert!(
+            back.frames
+                .values()
+                .all(|f| f.shot == format::Shot::parse(name))
+        );
+    }
+    assert!(super::parse(&["--shot".into(), "unknown".into()]).is_err());
+    assert!(super::parse(&["--shot".into()]).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn ncaa() -> (notele_core::sport::SportDefinition, FieldIndex) {
     let (sport, _) = load_sport("ncaa").unwrap();
     let idx = field_index(&sport);

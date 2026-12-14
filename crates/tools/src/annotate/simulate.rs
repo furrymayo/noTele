@@ -377,6 +377,15 @@ pub fn simulate(
     (a, counts)
 }
 
+/// Tag every annotated frame before writing the simulated file.
+pub fn set_shot(a: &mut Annotations, shot: Option<super::format::Shot>) {
+    if let Some(shot) = shot {
+        for frame in a.frames.values_mut() {
+            frame.shot = Some(shot);
+        }
+    }
+}
+
 /// Decodes the frames and returns their luma planes.
 pub fn load_lumas(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Luma>, String> {
     Ok(clip::decode(clip, frames)?

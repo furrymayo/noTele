@@ -85,6 +85,7 @@ pub enum Motion {
     Zoom,
     Whip,
     Mixed,
+    Sweep,
 }
 
 impl Motion {
@@ -95,6 +96,7 @@ impl Motion {
             "zoom" => Motion::Zoom,
             "whip" => Motion::Whip,
             "mixed" => Motion::Mixed,
+            "sweep" => Motion::Sweep,
             _ => return None,
         })
     }
@@ -106,7 +108,102 @@ impl Motion {
             Motion::Zoom => "zoom",
             Motion::Whip => "whip",
             Motion::Mixed => "mixed",
+            Motion::Sweep => "sweep",
         }
+    }
+}
+
+/// Calibration holds and ramps are six frames each (M2-03): enough to
+/// annotate a middle frame clear of either transition.
+pub const HOLD_FRAMES: u32 = 6;
+pub const RAMP_FRAMES: u32 = 6;
+
+/// Post-draw overrides. Kept apart from `Options` so existing recipes and
+/// their RNG streams are unchanged, including occluder placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotEdits {
+    pub steps: u32,
+    pub focal_range_px: (f64, f64),
+    pub focal_px: Option<f64>,
+    pub aim: Option<Xy>,
+    pub extender: Option<f64>,
+}
+
+impl Default for ShotEdits {
+    fn default() -> Self {
+        Self {
+            steps: 5,
+            focal_range_px: (1800.0, 7200.0),
+            focal_px: None,
+            aim: None,
+            extender: None,
+        }
+    }
+}
+
+impl ShotEdits {
+    pub fn frames_needed(&self) -> Result<u32, String> {
+        if self.steps < 2 {
+            return Err("synth: --steps must be >= 2".into());
+        }
+        self.steps
+            .checked_mul(2)
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|holds| holds.checked_mul(HOLD_FRAMES + RAMP_FRAMES))
+            .and_then(|n| n.checked_sub(RAMP_FRAMES))
+            .ok_or_else(|| "synth: --steps: sweep frame count overflows".into())
+    }
+
+    pub fn hold_centres(&self) -> Result<Vec<u32>, String> {
+        let needed = self.frames_needed()?;
+        Ok((HOLD_FRAMES / 2..needed)
+            .step_by((HOLD_FRAMES + RAMP_FRAMES) as usize)
+            .collect())
+    }
+
+    pub fn validate(&self, motion: Motion, frames: u32) -> Result<(), String> {
+        let (lo, hi) = self.focal_range_px;
+        if !lo.is_finite() || !hi.is_finite() || lo < 1800.0 || hi > 36000.0 || lo >= hi {
+            return Err(
+                "synth: --focal-range needs 1800 <= LO < HI <= 36000 pixels (base optics range)"
+                    .into(),
+            );
+        }
+        if self
+            .focal_px
+            .is_some_and(|f| !f.is_finite() || !(1800.0..=36000.0).contains(&f))
+        {
+            return Err("synth: --focal needs 1800..36000 pixels (base optics range)".into());
+        }
+        if self
+            .aim
+            .is_some_and(|a| !a.x.is_finite() || !a.y.is_finite())
+        {
+            return Err("synth: --aim needs finite X,Y metres".into());
+        }
+        if self
+            .extender
+            .is_some_and(|f| !f.is_finite() || f < 1.0 || !(36000.0 * f).is_finite())
+        {
+            return Err(
+                "synth: --extender needs a finite factor >= 1 with finite extended focal range"
+                    .into(),
+            );
+        }
+        if motion == Motion::Sweep {
+            if self.focal_px.is_some() {
+                return Err(
+                    "synth: --focal is for non-sweep paths; use --focal-range for sweep".into(),
+                );
+            }
+            let needed = self.frames_needed()?;
+            if frames < needed {
+                return Err(format!(
+                    "synth: sweep needs {needed} frames; --frames is {frames}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -207,6 +304,16 @@ impl AimPath {
         let f = ((t_s - first.t_s) / dt).floor();
         let k = (f as usize).min(n - 2);
         let s = ((t_s - first.t_s) / dt - k as f64).clamp(0.0, 1.0);
+        // Per-frame sweep keys reproduce frame truth exactly. Legacy paths
+        // retain their original arithmetic (and output bytes).
+        if self.keys[1].t_s == frame_time_s(1) {
+            if t_s == self.keys[k].t_s {
+                return (self.keys[k].aim, self.keys[k].ln_focal.exp());
+            }
+            if t_s == self.keys[k + 1].t_s {
+                return (self.keys[k + 1].aim, self.keys[k + 1].ln_focal.exp());
+            }
+        }
         let at = |i: isize| self.keys[i.clamp(0, (n - 1) as isize) as usize];
         let (k0, k1, k2, k3) = (
             at(k as isize - 1),
@@ -514,6 +621,9 @@ pub struct ShotSpec {
     /// Lighting flicker (card M2-14); `None` on every generated shot, set
     /// by the suite builder on court rows only.
     pub light_flicker: Option<LightFlicker>,
+    /// Exact requested sweep recipe; ln/exp is not bit-invertible, so the
+    /// metadata must not be reconstructed from rounded path focals.
+    sweep: Option<ShotEdits>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -590,6 +700,74 @@ const FILL_PALETTE: [[f64; 3]; 4] = [
 ];
 
 impl ShotSpec {
+    /// Apply only after generation has consumed all legacy random draws.
+    pub fn apply_calibration(&mut self, edits: &ShotEdits) -> Result<(), String> {
+        edits.validate(self.motion, self.frames)?;
+        let first = self
+            .path
+            .keys
+            .first()
+            .copied()
+            .ok_or("synth: empty aim path")?;
+        if self.motion == Motion::Sweep {
+            let holds = edits.steps * 2 - 1;
+            let (lo, hi) = (edits.focal_range_px.0.ln(), edits.focal_range_px.1.ln());
+            let level = |h: u32| {
+                lo + f64::from(h.min(holds - 1 - h)) / f64::from(edits.steps - 1) * (hi - lo)
+            };
+            let mut keys = Vec::with_capacity(self.frames as usize);
+            for n in 0..self.frames {
+                let h = (n / (HOLD_FRAMES + RAMP_FRAMES)).min(holds - 1);
+                let phase = n % (HOLD_FRAMES + RAMP_FRAMES);
+                let lf = if phase < HOLD_FRAMES || h + 1 == holds {
+                    level(h)
+                } else {
+                    let t = f64::from(phase - HOLD_FRAMES + 1) / f64::from(RAMP_FRAMES + 1);
+                    level(h) + t * t * (3.0 - 2.0 * t) * (level(h + 1) - level(h))
+                };
+                keys.push(AimKey {
+                    t_s: frame_time_s(n),
+                    aim: edits.aim.unwrap_or(first.aim),
+                    ln_focal: lf,
+                });
+            }
+            self.path = AimPath { keys };
+            self.sweep = Some(*edits);
+        } else {
+            for key in &mut self.path.keys {
+                if let Some(aim) = edits.aim {
+                    // Preserve the drawn motion relative to its starting aim.
+                    key.aim = Xy::new(
+                        aim.x + (key.aim.x - first.aim.x),
+                        aim.y + (key.aim.y - first.aim.y),
+                    );
+                }
+                if let Some(focal) = edits.focal_px {
+                    key.ln_focal = focal.ln() + (key.ln_focal - first.ln_focal);
+                }
+            }
+        }
+        if let Some(factor) = edits.extender {
+            self.extender = Some(Extender { t_s: 0.0, factor });
+        }
+        Ok(())
+    }
+
+    /// The validated sweep recipe, preserving requested numbers exactly.
+    pub fn sweep_json(&self) -> Option<serde_json::Value> {
+        if self.motion != Motion::Sweep {
+            return None;
+        }
+        let edits = self.sweep?;
+        Some(serde_json::json!({
+            "steps": edits.steps,
+            "focal_range_px": [edits.focal_range_px.0, edits.focal_range_px.1],
+            "hold_frames": HOLD_FRAMES,
+            "ramp_frames": RAMP_FRAMES,
+            "hold_centres": edits.hold_centres().ok()?,
+        }))
+    }
+
     /// Derives the whole shot from the seed, the field's dimensions and the
     /// command-line options. Every value is a fixed function of
     /// `(seed, frames, dims, opts)`. A hardwood floor takes
@@ -727,6 +905,7 @@ impl ShotSpec {
             mount_drift: None,
             mount_shake: None,
             light_flicker: None,
+            sweep: None,
         }
     }
 
@@ -879,6 +1058,7 @@ impl ShotSpec {
             mount_drift: None,
             mount_shake: None,
             light_flicker: None,
+            sweep: None,
         }
     }
 
@@ -1136,7 +1316,7 @@ fn generate_path(
     let sign = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
     let mut keys = Vec::with_capacity(n_keys);
     match motion {
-        Motion::Static => {
+        Motion::Static | Motion::Sweep => {
             for i in 0..n_keys {
                 keys.push(AimKey {
                     t_s: i as f64 * dt,
@@ -1337,6 +1517,145 @@ fn generate_occluders(
 mod tests {
     use super::*;
     use notele_core::geometry::ImagePoint;
+
+    #[test]
+    fn calibration_overrides_preserve_every_other_draw_on_turf_and_court() {
+        for floor in [FloorKind::Turf, FloorKind::Hardwood] {
+            for motion in [Motion::Static, Motion::Pan, Motion::Mixed] {
+                let plain = ShotSpec::generate(
+                    7,
+                    12,
+                    dims(),
+                    &Options {
+                        floor,
+                        motion,
+                        ..Options::default()
+                    },
+                );
+                for edits in [
+                    ShotEdits {
+                        focal_px: Some(3200.0),
+                        ..ShotEdits::default()
+                    },
+                    ShotEdits {
+                        aim: Some(Xy::new(1.0, 2.0)),
+                        ..ShotEdits::default()
+                    },
+                    ShotEdits {
+                        extender: Some(2.0),
+                        ..ShotEdits::default()
+                    },
+                ] {
+                    let mut changed = plain.clone();
+                    changed.apply_calibration(&edits).unwrap();
+                    assert_eq!(
+                        super::super::truth::mount_json(&plain.mount),
+                        super::super::truth::mount_json(&changed.mount)
+                    );
+                    assert_eq!(
+                        super::super::truth::optics_json(&plain.optics),
+                        super::super::truth::optics_json(&changed.optics)
+                    );
+                    if edits.focal_px.is_some() {
+                        assert!((changed.path.at(0.0).1 - 3200.0).abs() < 1e-9);
+                        assert!(
+                            plain
+                                .path
+                                .keys
+                                .iter()
+                                .zip(&changed.path.keys)
+                                .all(|(a, b)| a.aim == b.aim)
+                        );
+                        changed.path = plain.path.clone();
+                    }
+                    if edits.aim.is_some() {
+                        assert_eq!(changed.path.at(0.0).0, Xy::new(1.0, 2.0));
+                        assert!(
+                            plain
+                                .path
+                                .keys
+                                .iter()
+                                .zip(&changed.path.keys)
+                                .all(|(a, b)| a.ln_focal == b.ln_focal)
+                        );
+                        changed.path = plain.path.clone();
+                    }
+                    if edits.extender.is_some() {
+                        assert_eq!(
+                            changed.extender,
+                            Some(Extender {
+                                t_s: 0.0,
+                                factor: 2.0
+                            })
+                        );
+                        assert_eq!(
+                            changed.ptz_at(0.0).focal_px,
+                            2.0 * plain.ptz_at(0.0).focal_px
+                        );
+                        changed.extender = None;
+                    }
+                    assert_eq!(changed, plain);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_holds_are_locked_and_log_even_with_extender() {
+        let edits = ShotEdits {
+            extender: Some(2.0),
+            ..ShotEdits::default()
+        };
+        assert_eq!(edits.frames_needed().unwrap(), 102);
+        assert_eq!(
+            edits.hold_centres().unwrap(),
+            vec![3, 15, 27, 39, 51, 63, 75, 87, 99]
+        );
+        for floor in [FloorKind::Turf, FloorKind::Hardwood] {
+            let mut spec = ShotSpec::generate(
+                7,
+                104,
+                dims(),
+                &Options {
+                    floor,
+                    motion: Motion::Sweep,
+                    ..Options::default()
+                },
+            );
+            spec.apply_calibration(&edits).unwrap();
+            assert_eq!(spec.path.keys.len(), 104);
+            let metadata = spec.sweep_json().unwrap();
+            assert_eq!(
+                metadata["focal_range_px"],
+                serde_json::json!([1800.0, 7200.0])
+            );
+            assert_eq!(
+                metadata["hold_centres"],
+                serde_json::json!([3, 15, 27, 39, 51, 63, 75, 87, 99])
+            );
+            let mut locked = None;
+            for (h, centre) in edits.hold_centres().unwrap().into_iter().enumerate() {
+                let step = h.min(8 - h) as f64;
+                let expected =
+                    (1800.0_f64.ln() + step / 4.0 * (7200.0_f64 / 1800.0).ln()).exp() * 2.0;
+                let p = spec.ptz_at(frame_time_s(centre));
+                assert!((p.focal_px - expected).abs() < 1e-8);
+                for n in centre - 3..centre + 3 {
+                    let q = spec.ptz_at(frame_time_s(n));
+                    assert!((q.focal_px - p.focal_px).abs() < 1e-8);
+                    assert!((q.pan_rad - p.pan_rad).abs() < 1e-14);
+                    assert!((q.tilt_rad - p.tilt_rad).abs() < 1e-14);
+                }
+                if let Some((pan, tilt)) = locked {
+                    assert_eq!((p.pan_rad, p.tilt_rad), (pan, tilt));
+                }
+                locked = Some((p.pan_rad, p.tilt_rad));
+            }
+            let mut short = spec.clone();
+            short.frames = 101;
+            assert!(short.apply_calibration(&edits).unwrap_err().contains("102"));
+        }
+    }
 
     fn dims() -> FieldDims {
         FieldDims {
