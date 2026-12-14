@@ -244,8 +244,176 @@ fn locked_evaluation_does_not_refit_and_compare_requires_truth() {
 }
 
 #[test]
+fn incomplete_synthetic_directory_is_not_labelled_court() {
+    let f = fixture();
+    let set = EvidenceSet::open(&f.venue, &f.root).unwrap();
+    std::fs::create_dir_all(f.root.join("incomplete-synth")).unwrap();
+    std::fs::write(f.root.join("incomplete-synth/clip.json"), "{}").unwrap();
+    let mut ann = f.ann.clone();
+    ann.clip.path = "incomplete-synth".into();
+    assert!(set.truth(&ann).is_err());
+}
+
+#[test]
+fn venue_writer_decodes_a_bound_movie_and_persists_reference_evidence() {
+    use notele_core::venue::{Calibration, LensFit, MountFit, StepFit};
+    let f = fixture();
+    let v = VenueFile::parse(&input::text(&f.venue).unwrap()).unwrap();
+    let mut lens = LensFile::parse(&input::text(&f.root.join("lens.toml")).unwrap()).unwrap();
+    lens.raster = notele_core::geometry::ImageSize {
+        width: 192,
+        height: 108,
+    };
+    lens.principal_point.u /= 10.0;
+    lens.principal_point.v /= 10.0;
+    lens.focal_range_px.iter_mut().for_each(|x| *x /= 10.0);
+    for sample in &mut lens.samples {
+        sample.focal_px /= 10.0;
+    }
+    let mut fixed = v.fixed_poses[0].fit();
+    fixed.ptz.focal_px /= 10.0;
+    fixed.frames = vec!["tune.json#0".into()];
+    let fit = Calibration {
+        mount: MountFit {
+            mount: v.camera_mount(&v.cameras[0].id).unwrap(),
+            se: [0.001; 6],
+        },
+        lenses: vec![LensFit {
+            lens: lens.id.clone(),
+            profile: lens.profile().unwrap(),
+            principal_point_se_px: [0.01; 2],
+            steps: lens
+                .samples
+                .iter()
+                .enumerate()
+                .map(|(i, s)| StepFit {
+                    frame: format!("sweep.json#{i}"),
+                    focal_px: s.focal_px,
+                    distortion: notele_core::camera::RadialDistortion { k1: s.k1, k2: s.k2 },
+                    se_k: [s.se_k1, s.se_k2],
+                    residual_px_rms: s.residual_px_rms,
+                    residuals: s.residuals as usize,
+                })
+                .collect(),
+        }],
+        crown: v.crown_fit.clone(),
+        fixed_poses: vec![fixed],
+        frames: vec![],
+        skipped: vec![],
+        dropped: vec![],
+        residual_px_rms: 0.01,
+        iterations: 1,
+        notes: vec![],
+    };
+    // A genuine, constant-luma movie. This is a writer/decoder fixture, not
+    // calibration accuracy evidence: its known result is zero useful texture
+    // and zero measured paint contrast, which must fail closed in the file.
+    let clip_dir = f.root.join("flat-raster");
+    std::fs::create_dir_all(&clip_dir).unwrap();
+    std::fs::write(clip_dir.join("clip.json"), "{}").unwrap();
+    let img = crate::synth::colour::Planar {
+        width: 192,
+        height: 108,
+        y: vec![512; 192 * 108],
+        cb: vec![512; 96 * 108],
+        cr: vec![512; 96 * 108],
+    };
+    let mut bytes = Vec::new();
+    crate::synth::colour::pack_v210(&img, &mut bytes);
+    let mut mov =
+        crate::synth::mov::MovWriter::create(&clip_dir.join("clip.mov"), 192, 108).unwrap();
+    mov.write_frame(&bytes).unwrap();
+    mov.finish().unwrap();
+    let mut ann = f.ann.clone();
+    ann.split = Some(Split::Tuning);
+    ann.clip.path = "flat-raster".into();
+    ann.clip.width = 192;
+    ann.clip.height = 108;
+    ann.clip.sha256 = crate::fileio::sha256(&clip_dir.join("clip.mov")).unwrap();
+    let file = PlanFile {
+        annotations: "tune.json".into(),
+        role: PlanRole::Locked,
+        optic: lens.id.clone(),
+        shot: Some("wide".into()),
+    };
+    let plan = CalibrationPlan {
+        camera: v.cameras[0].id.clone(),
+        approx_centre: v.cameras[0].rotation_centre,
+        optics: vec![PlanOptic {
+            id: lens.id.clone(),
+            extender_factor: 1.0,
+        }],
+        files: vec![file.clone()],
+    };
+    let (sport, _) = input::sport(&v.sport).unwrap();
+    let args = [
+        "venue".into(),
+        "--sport".into(),
+        v.sport.file.clone(),
+        "--preset".into(),
+        "ncaa".into(),
+        "--annotations".into(),
+        f.root.to_string_lossy().into_owned(),
+        "--out".into(),
+        f.venue.to_string_lossy().into_owned(),
+    ];
+    let options = cli::parse(&args).unwrap();
+    let loaded = vec![(file, ann.clone())];
+    output::save(&options, &plan, &loaded, &sport, v.sport.clone(), &fit, 0).unwrap();
+    let saved = EvidenceSet::open(&f.venue, &f.root).unwrap();
+    assert_eq!(saved.venue.revision, 5);
+    assert!(saved.venue.fixed_poses[0].patches.is_empty());
+    assert!(
+        saved
+            .venue
+            .calibration
+            .notes
+            .iter()
+            .any(|n| n.contains("fewer than 8"))
+    );
+    assert!(!saved.venue.not_verifiable.is_empty());
+    assert!(
+        saved
+            .venue
+            .not_verifiable
+            .iter()
+            .all(|m| m.contrast_codes == 0.0 && m.required_codes == 40.0)
+    );
+    ann.frames
+        .get_mut(&0)
+        .unwrap()
+        .occluders
+        .push(OccluderMask {
+            label: "entire raster".into(),
+            vertices: vec![(0.0, 0.0), (192.0, 0.0), (192.0, 108.0), (0.0, 108.0)],
+        });
+    let obscured = vec![(plan.files[0].clone(), ann.clone())];
+    output::save(&options, &plan, &obscured, &sport, v.sport.clone(), &fit, 0).unwrap();
+    let obscured = EvidenceSet::open(&f.venue, &f.root).unwrap();
+    assert!(!obscured.venue.not_verifiable.is_empty());
+    assert!(
+        obscured
+            .venue
+            .calibration
+            .notes
+            .iter()
+            .any(|n| n.contains("no valid contrast samples"))
+    );
+    ann.clip.sha256 = "00".repeat(32);
+    assert!(
+        input::bound_clip(&f.root, &ann)
+            .unwrap_err()
+            .contains("clip.sha256")
+    );
+}
+
+#[test]
 fn lens_hash_missing_held_out_and_revision_rules_fail_closed() {
     let f = fixture();
+    let plan_error = input::plan(&f.root).unwrap_err();
+    assert!(plan_error.contains("calibration.toml"));
+    assert!(plan_error.contains("SPEC §9.2 / D-047"));
+    assert!(plan_error.contains("notele-calibration-plan"));
     assert_eq!(output::revision(&f.venue, None).unwrap(), 5);
     assert_eq!(output::revision(&f.venue, Some(9)).unwrap(), 9);
     assert_eq!(output::revision(&f.root.join("new.toml"), None).unwrap(), 1);

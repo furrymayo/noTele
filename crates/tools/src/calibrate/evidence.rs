@@ -175,7 +175,15 @@ impl EvidenceSet {
     }
 
     pub fn truth(&self, ann: &Annotations) -> Result<Option<SynthTruth>, String> {
-        SynthTruth::open(&input::clip_path(&self.dir, ann))
+        let path = input::clip_path(&self.dir, ann);
+        let truth = SynthTruth::open(&path)?;
+        if path.is_dir() && truth.is_none() {
+            return Err(format!(
+                "{}: synthetic directory has missing or invalid clip.json/truth.jsonl; cannot label it court evidence",
+                path.display()
+            ));
+        }
+        Ok(truth)
     }
 }
 

@@ -220,6 +220,26 @@ fn pixel_evidence(
                             .entry(marking.id.clone())
                             .and_modify(|x| *x = x.min(stat.median_codes))
                             .or_insert(stat.median_codes);
+                    } else if (0..count).any(|i| {
+                        let xy = curve.point(i as f64 / (count - 1) as f64);
+                        cam.project(field.point(SurfacePoint::new(xy.0, xy.1)))
+                            .is_some_and(|p| {
+                                p.u >= 0.0
+                                    && p.v >= 0.0
+                                    && p.u < img.width as f64
+                                    && p.v < img.height as f64
+                            })
+                    }) {
+                        // No usable evidence is not a verifiable marking. Zero is
+                        // the fail-closed persisted sentinel, not a measurement.
+                        measured.insert(marking.id.clone(), 0.0);
+                        let note = format!(
+                            "{} {}: no valid contrast samples; not_verifiable (stored contrast 0 is a sentinel, not a measurement)",
+                            fixed.shot, marking.id
+                        );
+                        if !v.calibration.notes.contains(&note) {
+                            v.calibration.notes.push(note);
+                        }
                     }
                 }
             }

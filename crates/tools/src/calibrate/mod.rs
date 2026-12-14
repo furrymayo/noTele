@@ -63,6 +63,28 @@ fn venue(options: &cli::Options) -> Result<bool, String> {
         Ok(fit) => fit,
         Err(error) => {
             eprintln!("calibration refused: {error}");
+            for frame in &cal.frames {
+                let rows: usize = frame
+                    .obs
+                    .iter()
+                    .map(|o| {
+                        if matches!(o.target, notele_core::venue::Target::Point(_)) {
+                            2
+                        } else {
+                            1
+                        }
+                    })
+                    .sum();
+                let labels: std::collections::BTreeSet<_> =
+                    frame.obs.iter().map(|o| &o.label).collect();
+                eprintln!(
+                    "input coverage {} {:?} lens {}: {rows} scalar residuals, {} labels (need >=8 rows, >=3 labels per frame; initialisation/rejection can reduce coverage further)",
+                    frame.id,
+                    frame.role,
+                    frame.lens,
+                    labels.len()
+                );
+            }
             return Ok(false);
         }
     };

@@ -96,6 +96,11 @@ fn tuning_conversion_never_interprets_held_out_features() {
     let (input, reflections) =
         input::build_input(&plan, &loaded, &annotate::field_index(&sport)).unwrap();
     assert_eq!(input.raster, ImageSize::HD_1080);
+    let field = sport.field_model(notele_core::field::SurfaceModel::Flat, 0);
+    assert_eq!(
+        input.crown_half_width_m,
+        (field.extent.y_max_m - field.extent.y_min_m) / 2.0
+    );
     assert_eq!(input.frames.len(), 1);
     assert_eq!(input.frames[0].id, "tuning.json#0");
     assert_eq!(
