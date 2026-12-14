@@ -47,7 +47,8 @@ use std::time::Instant;
 pub const USAGE: &str = "\
 synth --out <dir> [--preset ncaa|nfl|nfhs|toy|bb-ncaa|bb-nfhs|bb-nba|<file.toml>]
       [--param <name>=<value>]... [--seed <n>] [--frames <n>]
-      [--motion static|pan|zoom|whip|mixed] [--occluders <n>] [--surface flat|crown[:<height_m>]]
+      [--motion static|pan|zoom|whip|mixed|sweep] [--occluders <n>] [--surface flat|crown[:<height_m>]]
+      [--steps <n>] [--focal-range <LO:HI>] [--focal <px>] [--aim <X,Y>] [--extender <factor>]
       [--floor turf|hardwood] [--gloss <0..1>]
       [--noise <sigma_y_codes>] [--no-blur] [--no-shadows] [--threads <n>]
       [--contact-sheet <file.ppm>]";
@@ -64,6 +65,66 @@ pub struct Args {
     pub options: Options,
     pub threads: usize,
     pub contact_sheet: Option<PathBuf>,
+}
+
+/// Extract post-draw calibration flags without changing legacy recipe inputs.
+pub fn parse_calibration(args: &[String]) -> Result<(Args, shot::ShotEdits), String> {
+    let mut edits = shot::ShotEdits::default();
+    let mut legacy = Vec::new();
+    let mut it = args.iter();
+    let mut sweep_flags = false;
+    while let Some(flag) = it.next() {
+        if !matches!(
+            flag.as_str(),
+            "--steps" | "--focal-range" | "--focal" | "--aim" | "--extender"
+        ) {
+            legacy.push(flag.clone());
+            // Preserve option values even when they look like a new flag.
+            if !matches!(flag.as_str(), "--no-blur" | "--no-shadows")
+                && let Some(value) = it.next()
+            {
+                legacy.push(value.clone());
+            }
+            continue;
+        }
+        let value = it
+            .next()
+            .ok_or_else(|| format!("synth: {flag} needs a value"))?;
+        let number = |s: &str| {
+            s.parse::<f64>()
+                .map_err(|_| format!("synth: {flag}: '{value}' needs a number"))
+        };
+        match flag.as_str() {
+            "--steps" => {
+                edits.steps = value
+                    .parse()
+                    .map_err(|_| "synth: --steps needs a whole number >= 2")?;
+                sweep_flags = true;
+            }
+            "--focal-range" => {
+                let (a, b) = value
+                    .split_once(':')
+                    .ok_or("synth: --focal-range needs LO:HI pixels")?;
+                edits.focal_range_px = (number(a)?, number(b)?);
+                sweep_flags = true;
+            }
+            "--focal" => edits.focal_px = Some(number(value)?),
+            "--aim" => {
+                let (a, b) = value
+                    .split_once(',')
+                    .ok_or("synth: --aim needs X,Y metres")?;
+                edits.aim = Some(coverage::Xy::new(number(a)?, number(b)?));
+            }
+            "--extender" => edits.extender = Some(number(value)?),
+            _ => return Err(format!("synth: unexpected calibration option {flag}")),
+        }
+    }
+    let a = parse(&legacy)?;
+    if sweep_flags && a.options.motion != Motion::Sweep {
+        return Err("synth: --steps and --focal-range need --motion sweep".into());
+    }
+    edits.validate(a.options.motion, a.frames)?;
+    Ok((a, edits))
 }
 
 pub fn parse(args: &[String]) -> Result<Args, String> {
@@ -483,11 +544,24 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         "verify" => return suite::main_verify(&args[1..]),
         _ => {}
     }
-    let a = parse(args)?;
+    let (a, edits) = parse_calibration(args)?;
     fileio::require_tools()?;
     let (name, path) = resolve_preset_with(&a.preset, &a.params)?;
     let sport = load_sport(&path)?;
-    let result = run(&a, &name, &sport, &mut std::io::stderr())?;
+    if edits == shot::ShotEdits::default() {
+        return Ok(run(&a, &name, &sport, &mut std::io::stderr())?.passes());
+    }
+    let (mut spec, field) = prepare(&sport, a.seed, a.frames, &a.options);
+    spec.apply_calibration(&edits)?;
+    let result = run_spec(
+        &a,
+        &name,
+        &sport,
+        &spec,
+        &field,
+        true,
+        &mut std::io::stderr(),
+    )?;
     Ok(result.passes())
 }
 
@@ -498,7 +572,10 @@ pub fn run(
     sport: &SportDefinition,
     log: &mut dyn Write,
 ) -> Result<RunResult, String> {
-    let (spec, field) = prepare(sport, a.seed, a.frames, &a.options);
+    let (mut spec, field) = prepare(sport, a.seed, a.frames, &a.options);
+    if spec.motion == Motion::Sweep {
+        spec.apply_calibration(&shot::ShotEdits::default())?;
+    }
     run_spec(a, preset_name, sport, &spec, &field, true, log)
 }
 
@@ -538,6 +615,9 @@ pub fn run_spec(
             .map(|(n, v)| json!({ "name": n, "value": v }))
             .collect::<Vec<_>>()
     );
+    if let Some(sweep) = spec.sweep_json() {
+        clip["sweep"] = sweep;
+    }
     let with_reflection = spec.court.is_some();
     if with_reflection {
         std::fs::create_dir_all(a.out.join("reflection")).map_err(|e| io(e, "reflection"))?;

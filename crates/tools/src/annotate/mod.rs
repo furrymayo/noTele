@@ -84,7 +84,7 @@ usage:
   notele-tools annotate check <file.json> [--sport <preset|file.toml>] [--param <name>=<value>]...
                         [--clip <clip file or synth clip dir>] [--require-split]
   notele-tools annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>]
-                        [--seed <n>] [--out <file.json>]
+                        [--seed <n>] [--out <file.json>] [--shot locked|moving] [--split tuning|held-out]
 
 <clip> is a video file or a `synth` clip directory. A video file must be in
 the internal format (ProRes 422 HQ or v210, 10-bit 4:2:2, 1080p59.94, BT.709
@@ -126,6 +126,7 @@ struct Opts {
     clip: Option<PathBuf>,
     click_error: f64,
     seed: u64,
+    shot: Option<format::Shot>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -142,6 +143,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         clip: None,
         click_error: DEFAULT_CLICK_ERROR_PX,
         seed: 1,
+        shot: None,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -160,6 +162,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.split = Some(
                     Split::parse(&v)
                         .ok_or_else(|| format!("--split: `{v}` is not tuning or held-out"))?,
+                );
+            }
+            "--shot" => {
+                let v = value("--shot")?;
+                o.shot = Some(
+                    format::Shot::parse(&v)
+                        .ok_or_else(|| format!("--shot: `{v}` is not locked or moving"))?,
                 );
             }
             "--require-split" => o.require_split = true,
@@ -807,7 +816,7 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
     let frames = clip::choose_frames(o.frames.as_deref(), clip.frames)?;
     let lumas = simulate::load_lumas(&clip, &frames)?;
     let base = empty_annotations(&clip, sref, o.split);
-    let (a, counts) = simulate::simulate(
+    let (mut a, counts) = simulate::simulate(
         &clip,
         &truth,
         &idx,
@@ -817,6 +826,7 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
         o.click_error,
         o.seed,
     );
+    simulate::set_shot(&mut a, o.shot);
     let mut problems = validate(&a, &idx);
     if std::env::var_os(simulate::KEEP_LONE_ENV).is_some() {
         // Debug: lone samples were kept on purpose (see KEEP_LONE_ENV).
