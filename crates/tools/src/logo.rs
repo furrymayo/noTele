@@ -680,7 +680,7 @@ fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
     let mut renderer: Option<FieldGraphicsRenderer> = None;
     let (mut pixels, mut max_px, mut misses, mut drawn, mut skipped, mut poses) =
         (0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize);
-    let mut tally = SuitePoses::default();
+    let mut tally = LogoViewTally::default();
     // The poses wanted come from the recipes (review round 1, F2): one per
     // clip not built as a tight shot, whatever the rendered clips show.
     for clip in m.clips() {
@@ -855,7 +855,7 @@ fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
 /// each measured clip then adds whether it was expected to show the logo
 /// regions and whether it did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SuitePoses {
+struct LogoViewTally {
     wanted: usize,
     out_of_view: usize,
     /// Clips built to show the logo regions that did not: each one fails
@@ -863,7 +863,7 @@ struct SuitePoses {
     expected_out_of_view: usize,
 }
 
-impl SuitePoses {
+impl LogoViewTally {
     fn add(&mut self, expected: bool, in_view: bool) {
         if !in_view {
             self.out_of_view += 1;
@@ -1351,9 +1351,9 @@ mod tests {
         use crate::synth::suite::{Set, Suite, clip_defs};
         for (set, want) in [(Set::Full, 28), (Set::Ci, 5)] {
             let defs = clip_defs(Suite::Court, set);
-            let mut t = SuitePoses {
+            let mut t = LogoViewTally {
                 wanted: defs.iter().filter(|d| d.logo_in_view_expected()).count(),
-                ..SuitePoses::default()
+                ..LogoViewTally::default()
             };
             assert_eq!(t.wanted, want);
             // A regression pushes all but one expected view out of frame.
