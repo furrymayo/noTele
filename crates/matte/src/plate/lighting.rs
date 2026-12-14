@@ -3,8 +3,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Fit {
     pub correction: Option<Correction>,
-    pub patches_seen: u8,
-    pub patches_used: u8,
+    pub patches_seen: usize,
+    pub patches_used: usize,
     /// Per-channel model used by the final successful fit, not live state.
     pub offset_only: [bool; 3],
 }
@@ -66,10 +66,7 @@ impl Moments {
         }
     }
 }
-fn solve(
-    moments: &[Moments; MAX_PATCHES],
-    usable: &[bool; MAX_PATCHES],
-) -> Option<(Correction, [bool; 3])> {
+fn solve(moments: &[Moments], usable: &[bool]) -> Option<(Correction, [bool; 3])> {
     let mut all = Moments::default();
     for (m, u) in moments.iter().zip(usable) {
         if *u {
@@ -87,8 +84,21 @@ pub fn fit_correction(
     view: &PlateView,
     colour_raw: &[f32],
 ) -> Result<Fit, PlateError> {
-    view.check_frame(frame)?;
-    if colour_raw.len() != view.valid.len() {
+    fit_correction_regions(frame, &[view], colour_raw)
+}
+
+/// Pool capture-time sensor patches across graphic regions for one global
+/// per-frame fit. This has no temporal state; callers retain one LightingHold.
+pub fn fit_correction_regions(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+) -> Result<Fit, PlateError> {
+    frame.check().map_err(|e| error("frame", &e.to_string()))?;
+    for view in views {
+        view.check_frame(frame)?;
+    }
+    if colour_raw.len() != frame.width() as usize * frame.height() as usize {
         return Err(error("colour_raw", "length differs from view raster"));
     }
     if colour_raw
@@ -97,47 +107,62 @@ pub fn fit_correction(
     {
         return Err(error("colour_raw", "expected finite keys in [0, 1]"));
     }
+    let count = views
+        .len()
+        .checked_mul(MAX_PATCHES)
+        .ok_or_else(|| error("views", "patch count overflow"))?;
     let mut fit = Fit::default();
-    let mut moments = [Moments::default(); MAX_PATCHES];
-    let mut paintable = [0usize; MAX_PATCHES];
-    for (i, raw) in colour_raw.iter().enumerate() {
-        let id = view.patch[i];
-        if id == 0 || view.valid[i] != 1 {
-            continue;
+    let mut moments = vec![Moments::default(); count];
+    let mut paintable = vec![0usize; count];
+    for (region, view) in views.iter().enumerate() {
+        for (i, raw) in colour_raw.iter().enumerate() {
+            let id = view.patch[i];
+            if id == 0 || view.valid[i] != 1 {
+                continue;
+            }
+            let k = region * MAX_PATCHES + usize::from(id - 1);
+            paintable[k] += usize::from(*raw >= 0.9);
+            moments[k].add(
+                [view.y[i], view.cb[i], view.cr[i]],
+                frame.colour(i % view.width as usize, i / view.width as usize),
+            );
         }
-        let k = usize::from(id - 1);
-        paintable[k] += usize::from(*raw >= 0.9);
-        moments[k].add(
-            [view.y[i], view.cb[i], view.cr[i]],
-            frame.colour(i % view.width as usize, i / view.width as usize),
-        );
     }
-    fit.patches_seen = moments.iter().filter(|m| m.n > 0).count() as u8;
-    let mut usable =
-        std::array::from_fn(|k| moments[k].n >= 16 && paintable[k] as u64 * 10 >= moments[k].n * 9);
-    fit.patches_used = usable.iter().filter(|v| **v).count() as u8;
-    if usize::from(fit.patches_used) < MIN_PATCHES {
+    fit.patches_seen = moments.iter().filter(|m| m.n > 0).count();
+    let mut usable: Vec<bool> = moments
+        .iter()
+        .zip(&paintable)
+        .map(|(m, p)| m.n >= 16 && *p as u64 * 10 >= m.n * 9)
+        .collect();
+    fit.patches_used = usable.iter().filter(|v| **v).count();
+    if fit.patches_used < MIN_PATCHES {
         return Ok(fit);
     }
     let Some((initial, _)) = solve(&moments, &usable) else {
         return Ok(fit);
     };
-    let mut residual = [0.0; MAX_PATCHES];
-    for i in 0..view.valid.len() {
-        let id = view.patch[i];
-        if id == 0 || view.valid[i] != 1 || !usable[usize::from(id - 1)] {
-            continue;
-        }
-        let f = frame.colour(i % view.width as usize, i / view.width as usize);
-        let p = [view.y[i], view.cb[i], view.cr[i]];
-        for k in 0..3 {
-            let d = f64::from(f[k])
-                - (f64::from(initial.gain[k]) * f64::from(p[k]) + f64::from(initial.offset[k]));
-            residual[usize::from(id - 1)] += d * d;
+    let mut residual = vec![0.0; count];
+    for (region, view) in views.iter().enumerate() {
+        for i in 0..view.valid.len() {
+            let id = view.patch[i];
+            if id == 0 || view.valid[i] != 1 {
+                continue;
+            }
+            let patch = region * MAX_PATCHES + usize::from(id - 1);
+            if !usable[patch] {
+                continue;
+            }
+            let f = frame.colour(i % view.width as usize, i / view.width as usize);
+            let p = [view.y[i], view.cb[i], view.cr[i]];
+            for k in 0..3 {
+                let d = f64::from(f[k])
+                    - (f64::from(initial.gain[k]) * f64::from(p[k]) + f64::from(initial.offset[k]));
+                residual[patch] += d * d;
+            }
         }
     }
     let mut rms = Vec::new();
-    for k in 0..MAX_PATCHES {
+    for k in 0..count {
         if usable[k] {
             residual[k] = (residual[k] / moments[k].n as f64).sqrt();
             rms.push(residual[k]);
@@ -150,11 +175,11 @@ pub fn fit_correction(
         rms[rms.len() / 2]
     };
     let limit = (3.0 * median).max(8.0);
-    for k in 0..MAX_PATCHES {
+    for k in 0..count {
         usable[k] &= residual[k] <= limit;
     }
-    fit.patches_used = usable.iter().filter(|u| **u).count() as u8;
-    if usize::from(fit.patches_used) >= MIN_PATCHES
+    fit.patches_used = usable.iter().filter(|u| **u).count();
+    if fit.patches_used >= MIN_PATCHES
         && let Some((correction, offset_only)) = solve(&moments, &usable)
         && correction.check().is_ok()
     {

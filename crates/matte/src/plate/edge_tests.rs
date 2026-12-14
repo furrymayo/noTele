@@ -2,6 +2,44 @@
 use super::*;
 
 #[test]
+fn region_patches_pool_into_one_frame_correction() {
+    let (mut a, pic, raw, expected) = fit_fixture();
+    let mut b = a.clone();
+    a.patch[3 * 32..].fill(0);
+    b.patch[..3 * 32].fill(0);
+    b.patch[5 * 32..].fill(0);
+    let c = CameraModel {
+        raster: ImageSize {
+            width: 32,
+            height: 16,
+        },
+        ..camera()
+    };
+    let frame = fv(&pic, &c);
+    assert!(
+        fit_correction(&frame, &a, &raw)
+            .unwrap()
+            .correction
+            .is_none()
+    );
+    assert!(
+        fit_correction(&frame, &b, &raw)
+            .unwrap()
+            .correction
+            .is_none()
+    );
+    let fit = fit_correction_regions(&frame, &[&a, &b], &raw).unwrap();
+    assert_eq!(fit.patches_used, 5);
+    let correction = fit.correction.unwrap();
+    for ch in 0..3 {
+        assert!((correction.gain[ch] - expected.gain[ch]).abs() < 1e-5);
+        assert!((correction.offset[ch] - expected.offset[ch]).abs() < 1e-3);
+    }
+    b.valid.pop();
+    assert!(fit_correction_regions(&frame, &[&a, &b], &raw).is_err());
+}
+
+#[test]
 fn malformed_plate_key_and_fit_inputs_are_integrity_errors() {
     let (view, pic, raw, _) = fit_fixture();
     let c = CameraModel {
