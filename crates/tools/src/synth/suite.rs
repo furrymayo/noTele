@@ -1324,6 +1324,21 @@ pub(super) fn options_json(o: &Options) -> Value {
     })
 }
 
+pub(super) fn recipe_json(d: &ClipDef, b: &Built) -> Value {
+    json!({
+        "kind": d.kind.as_str(),
+        "options": options_json(&d.options),
+        "mount_shift": b.spec.mount_shift.map(|s| json!({"t_s": s.t_s, "d_roll_rad": s.d_roll_rad, "d_pitch_rad": s.d_pitch_rad})),
+        "extender": b.spec.extender.map(|x| json!({"t_s": x.t_s, "factor": x.factor})),
+        "mount_drift": b.spec.mount_drift.map(|x| json!({"t_s": x.t_s, "roll_rate_rad_s": x.roll_rate_rad_s, "pitch_rate_rad_s": x.pitch_rate_rad_s})),
+        "mount_shake": b.spec.mount_shake.map(|x| json!({"t_s": x.t_s, "amp_rad": x.amp_rad, "hz": x.hz, "roll_share": x.roll_share})),
+        "light_flicker": b.spec.light_flicker.map(|f| json!({"amp": f.amp, "hz": f.hz, "phase_rad": f.phase_rad})),
+        "crowd": b.spec.crowd.is_some(),
+        "gloss_level": b.spec.court.as_ref().map(|c| c.gloss.gloss),
+        "image_logos": b.spec.image_logos().iter().map(|(s, w, h)| json!({"seed": s, "width": w, "height": h})).collect::<Vec<_>>(),
+    })
+}
+
 /// Loads (once) the sport a clip needs: its preset with its `--param`
 /// overrides.
 fn sport_for<'s>(
@@ -1401,18 +1416,7 @@ fn render_clip(
         "sport": sport.id(),
         "seed": d.seed,
         "frames": d.frames,
-        "recipe": {
-            "kind": d.kind.as_str(),
-            "options": options_json(&d.options),
-            "mount_shift": b.spec.mount_shift.map(|s| json!({"t_s": s.t_s, "d_roll_rad": s.d_roll_rad, "d_pitch_rad": s.d_pitch_rad})),
-            "extender": b.spec.extender.map(|x| json!({"t_s": x.t_s, "factor": x.factor})),
-            "mount_drift": b.spec.mount_drift.map(|x| json!({"t_s": x.t_s, "roll_rate_rad_s": x.roll_rate_rad_s, "pitch_rate_rad_s": x.pitch_rate_rad_s})),
-            "mount_shake": b.spec.mount_shake.map(|x| json!({"t_s": x.t_s, "amp_rad": x.amp_rad, "hz": x.hz, "roll_share": x.roll_share})),
-            "light_flicker": b.spec.light_flicker.map(|f| json!({"amp": f.amp, "hz": f.hz, "phase_rad": f.phase_rad})),
-            "crowd": b.spec.crowd.is_some(),
-            "gloss_level": b.spec.court.as_ref().map(|c| c.gloss.gloss),
-            "image_logos": b.spec.image_logos().iter().map(|(s, w, h)| json!({"seed": s, "width": w, "height": h})).collect::<Vec<_>>(),
-        },
+        "recipe": recipe_json(d, &b),
         "expect": {
             "gate_off": b.expect.gate_off.iter().map(|(s, e, why)| json!({"from_frame": s, "to_frame": e, "reason": why})).collect::<Vec<_>>(),
             "gate_off_frames": b.expect.gate_off.iter().map(|(s, e, _)| u64::from(e - s)).sum::<u64>(),

@@ -51,7 +51,7 @@ synth --out <dir> [--preset ncaa|nfl|nfhs|toy|bb-ncaa|bb-nfhs|bb-nba|<file.toml>
       [--param <name>=<value>]... [--seed <n>] [--frames <n>]
       [--motion static|pan|zoom|whip|mixed|sweep] [--occluders <n>] [--surface flat|crown[:<height_m>]]
       [--steps <n>] [--focal-range <LO:HI>] [--focal <px>] [--aim <X,Y>] [--extender <factor>]
-      [--floor turf|hardwood] [--gloss <0..1>]
+      [--floor turf|hardwood] [--gloss <0..1>] [--empty-floor]
       [--noise <sigma_y_codes>] [--no-blur] [--no-shadows] [--threads <n>]
       [--contact-sheet <file.ppm>]";
 
@@ -639,6 +639,11 @@ pub fn run_spec(
             "format": "binary PGM P5, maxval 65535, big-endian u16",
             "definition": "the reflection mask (D-038 d): (1/K) sum over subframes of w * (share of mirrored rays meeting a player + the lights' highlight), times (1 - occluder weight); floor in the matte, quantised once: round(r * 65535)",
         });
+        if spec.empty_floor {
+            clip["reflection"]["definition"] = json!(
+                "empty-floor plate: zero mask; fixed arena and light highlights remain in the picture, with no player reflection"
+            );
+        }
     }
     write_json(&a.out.join("clip.json"), &clip)?;
 

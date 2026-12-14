@@ -6,6 +6,85 @@ mod tests {
     use notele_core::geometry::ImagePoint;
 
     #[test]
+    fn empty_floor_retains_motion_blur_flicker_and_all_recipe_draws() {
+        let sport =
+            synth::load_sport(&synth::resolve_preset_with("bb-ncaa", &[]).unwrap().1).unwrap();
+        let options = shot::Options {
+            floor: synth::court::FloorKind::Hardwood,
+            motion: shot::Motion::Pan,
+            ..shot::Options::default()
+        };
+        let (mut played, _) = synth::prepare(&sport, 2303, 60, &options);
+        played.light_flicker = Some(shot::LightFlicker {
+            amp: 0.05,
+            hz: 7.5,
+            phase_rad: 0.0,
+        });
+        let mut empty = played.clone();
+        empty
+            .apply_calibration(&shot::ShotEdits {
+                empty_floor: true,
+                ..shot::ShotEdits::default()
+            })
+            .unwrap();
+        assert_eq!(
+            synth::truth::shot_json(&played),
+            synth::truth::shot_json(&empty)
+        );
+        let mut blurred = false;
+        for n in 0..60 {
+            let k = played.subframe_count(n);
+            blurred |= k > 1;
+            assert_eq!(empty.subframe_count(n), k);
+            assert_eq!(empty.subframe_times(n, k), played.subframe_times(n, k));
+            assert_eq!(
+                empty.camera_at(shot::frame_time_s(n)),
+                played.camera_at(shot::frame_time_s(n))
+            );
+            assert_eq!(empty.light_gain(n), played.light_gain(n));
+            assert!(empty.occluder_states_at(shot::frame_time_s(n)).is_empty());
+        }
+        assert!(blurred);
+    }
+
+    #[test]
+    fn empty_floor_files_and_truth_are_reproducible() {
+        let dir = std::env::temp_dir().join(format!("notele-empty-files-{}", std::process::id()));
+        let raw: Vec<String> = "--out unused --preset bb-ncaa --frames 1 --no-blur --empty-floor"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let (mut a, edits) = synth::parse_calibration(&raw).unwrap();
+        let sport =
+            synth::load_sport(&synth::resolve_preset_with(&a.preset, &[]).unwrap().1).unwrap();
+        let (mut spec, field) = synth::prepare(&sport, a.seed, a.frames, &a.options);
+        spec.apply_calibration(&edits).unwrap();
+        spec.raster.width = 8;
+        spec.raster.height = 4;
+        spec.optics.raster = spec.raster;
+        spec.optics.principal_point = ImagePoint::new(4.0, 2.0);
+        a.out = dir.clone();
+        synth::run_spec(&a, "bb-ncaa", &sport, &spec, &field, false, &mut Vec::new()).unwrap();
+        let first = synth::suite::clip_sums(&dir).unwrap();
+        let summary = std::fs::read(dir.join("summary.json")).unwrap();
+        let mut clip = crate::matte::clip::SynthClip::open(&dir).unwrap();
+        assert_eq!(clip.clip["empty_floor"], true);
+        assert_eq!(clip.clip["sensor_noise_seed"], spec.sensor_noise_seed());
+        assert!(clip.clip["occluders"].as_array().unwrap().is_empty());
+        let truth = clip.truth(0).unwrap();
+        assert_eq!(truth["ptz"], synth::truth::ptz_json(&spec.ptz_at(0.0)));
+        assert!(truth["occluders"].as_array().unwrap().is_empty());
+        assert!(clip.read_frame(0, &truth).unwrap().1);
+        assert!(clip.matte(0).unwrap().iter().all(|v| *v == 0));
+        assert!(clip.reflection(0).unwrap().iter().all(|v| *v == 0));
+        a.threads = 2;
+        synth::run_spec(&a, "bb-ncaa", &sport, &spec, &field, false, &mut Vec::new()).unwrap();
+        assert_eq!(synth::suite::clip_sums(&dir).unwrap(), first);
+        assert_eq!(std::fs::read(dir.join("summary.json")).unwrap(), summary);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn empty_floor_preserves_recipe_camera_and_unaffected_pixels() {
         let raw: Vec<String> =
             "--out unused --preset bb-nfhs --frames 3 --noise 0 --empty-floor --no-blur"
