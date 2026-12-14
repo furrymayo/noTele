@@ -1505,8 +1505,7 @@ mod tests {
             show("material", rect, n);
         }
         let mut lines = Vec::new();
-        for marking in clip.clip["field"]["markings"].as_array().unwrap() {
-            let geometry = crate::synth::truth::geometry_from_json(&marking["geometry"]).unwrap();
+        for geometry in tuning_stripes(clip.clip["field"]["markings"].as_array().unwrap()) {
             if let MarkingGeometry::Stripe { a, b, .. } = geometry {
                 let surface = SurfacePoint::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
                 if let Some(pixel) = cam.project(clip.surface.point(surface)) {
@@ -1532,6 +1531,33 @@ mod tests {
         for (n, (_, _, _, rect)) in lines.into_iter().take(3).enumerate() {
             show("line", rect, n);
         }
+    }
+
+    fn tuning_stripes(
+        markings: &[Value],
+    ) -> impl Iterator<Item = notele_core::field::MarkingGeometry> + '_ {
+        markings
+            .iter()
+            .filter(|m| m["geometry"]["shape"] == "stripe")
+            .map(|m| {
+                crate::synth::truth::geometry_from_json(&m["geometry"])
+                    .expect("tuning stripe must have valid core geometry")
+            })
+    }
+
+    #[test]
+    fn tuning_stripes_ignore_signed_dressing_without_ignoring_valid_stripes() {
+        let markings = json!([
+            {"geometry": {"shape": "signed_polygons", "parts": []}},
+            {"geometry": {"shape": "stripe", "a": {"x_m": 0.0, "y_m": 0.0},
+                "b": {"x_m": 1.0, "y_m": 0.0}, "width_m": 0.05}}
+        ]);
+        let stripes: Vec<_> = tuning_stripes(markings.as_array().unwrap()).collect();
+        assert_eq!(stripes.len(), 1);
+        assert!(matches!(
+            stripes[0],
+            notele_core::field::MarkingGeometry::Stripe { .. }
+        ));
     }
 
     #[test]
