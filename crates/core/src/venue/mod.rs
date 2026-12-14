@@ -279,7 +279,8 @@ pub enum CalError {
     TooFewObservations { detail: String },
     /// A lens has no sweep, too few steps, or too small a zoom range.
     NoZoomRange { lens: String, detail: String },
-    /// A locked shot's focal length is outside its lens profile's range.
+    /// A frame.s focal length is outside its lens profile.s range: a locked
+    /// shot named by its id, or a hand-fitted frame ([`solve::solve_frame_pose`]).
     FocalOutsideProfile { shot: String, focal_px: f64 },
     /// The solver did not converge.
     NoConvergence { detail: String },
@@ -312,7 +313,7 @@ impl fmt::Display for CalError {
             }
             CalError::FocalOutsideProfile { shot, focal_px } => write!(
                 f,
-                "locked shot {shot}: focal {focal_px:.1} px is outside its lens profile's range"
+                "{shot}: focal {focal_px:.1} px is outside its lens profile's range"
             ),
             CalError::NoConvergence { detail } => write!(f, "the solve did not converge: {detail}"),
             CalError::BadProfile { lens, error } => match error {

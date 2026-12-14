@@ -139,19 +139,147 @@ impl LensFile {
             principal_point_se_px: fit.principal_point_se_px,
             focal_range_px: [fit.profile.focal_range_px.0, fit.profile.focal_range_px.1],
             max_valid_radius: fit.profile.max_valid_radius,
-            samples: fit
-                .steps
-                .iter()
-                .map(|s| LensSampleEntry {
-                    focal_px: s.focal_px,
-                    k1: s.distortion.k1,
-                    k2: s.distortion.k2,
-                    se_k1: s.se_k[0],
-                    se_k2: s.se_k[1],
-                    residual_px_rms: s.residual_px_rms,
-                    residuals: s.residuals as u64,
-                })
-                .collect(),
+            samples: {
+                let mut steps = fit.steps.as_slice();
+                fit.profile
+                    .samples
+                    .iter()
+                    .map(|sample| {
+                        // Match solve::report's ordered returning-hold groups:
+                        // each group is within 1% of its FIRST step, not its mean.
+                        let end = steps.first().map_or(0, |first| {
+                            steps.partition_point(|s| s.focal_px / first.focal_px < 1.01)
+                        });
+                        let (group, rest) = steps.split_at(end);
+                        steps = rest;
+                        let se = |axis: usize| {
+                            if group.len() == 1 {
+                                return group[0].se_k[axis];
+                            }
+                            let information = group
+                                .iter()
+                                .map(|s| 1.0 / s.se_k[axis].powi(2).max(1e-24))
+                                .sum::<f64>();
+                            (1.0 / information).sqrt()
+                        };
+                        let residuals = group.iter().map(|s| s.residuals as u64).sum();
+                        let residual_px_rms = if group.len() == 1 {
+                            group[0].residual_px_rms
+                        } else if residuals == 0 {
+                            0.0
+                        } else {
+                            (group
+                                .iter()
+                                .map(|s| s.residual_px_rms.powi(2) * s.residuals as f64)
+                                .sum::<f64>()
+                                / residuals as f64)
+                                .sqrt()
+                        };
+                        LensSampleEntry {
+                            focal_px: sample.focal_px,
+                            k1: sample.distortion.k1,
+                            k2: sample.distortion.k2,
+                            se_k1: se(0),
+                            se_k2: se(1),
+                            residual_px_rms,
+                            residuals,
+                        }
+                    })
+                    .collect()
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::venue::StepFit;
+
+    #[test]
+    fn returning_steps_round_trip_the_merged_profile_and_evidence() {
+        for returning_focal in [1000.0, 1005.0] {
+            let first = StepFit {
+                frame: "sweep#0".into(),
+                focal_px: 1000.0,
+                distortion: RadialDistortion {
+                    k1: -0.02,
+                    k2: 0.002,
+                },
+                se_k: [0.01, 0.02],
+                residual_px_rms: 0.2,
+                residuals: 20,
+            };
+            let returning = StepFit {
+                frame: "sweep#2".into(),
+                focal_px: returning_focal,
+                distortion: RadialDistortion {
+                    k1: -0.01,
+                    k2: 0.001,
+                },
+                se_k: [0.02, 0.01],
+                residual_px_rms: 0.4,
+                residuals: 60,
+            };
+            let last = StepFit {
+                frame: "sweep#1".into(),
+                focal_px: 2000.0,
+                ..first.clone()
+            };
+            let fit = LensFit {
+                lens: "optic1".into(),
+                profile: LensProfile {
+                    raster: ImageSize::HD_1080,
+                    principal_point: ImagePoint::new(960.0, 540.0),
+                    samples: vec![
+                        LensSample {
+                            focal_px: ((1000.0_f64.ln() + returning_focal.ln()) / 2.0).exp(),
+                            distortion: RadialDistortion {
+                                k1: -0.018,
+                                k2: 0.0012,
+                            },
+                        },
+                        LensSample {
+                            focal_px: last.focal_px,
+                            distortion: last.distortion,
+                        },
+                    ],
+                    focal_range_px: (1000.0, 2000.0),
+                    max_valid_radius: 1.5,
+                },
+                principal_point_se_px: [0.1, 0.2],
+                steps: vec![first, returning, last],
+            };
+            fit.profile.check().unwrap();
+            let file = LensFile::from_fit(&fit, 1.0);
+            assert_eq!(file.samples.len(), fit.profile.samples.len());
+            assert_eq!(file.max_valid_radius, fit.profile.max_valid_radius);
+            let text = file.to_toml().unwrap();
+            let parsed = LensFile::parse(&text).unwrap();
+            let profile = parsed.profile().unwrap();
+            profile.check().unwrap();
+            assert_eq!(profile.samples, fit.profile.samples);
+            let knot = &parsed.samples[0];
+            assert!((knot.se_k1 - (1.0_f64 / 12500.0).sqrt()).abs() < 1e-12);
+            assert!((knot.se_k2 - (1.0_f64 / 12500.0).sqrt()).abs() < 1e-12);
+            assert_eq!(knot.residuals, 80);
+            assert!(
+                (knot.residual_px_rms - ((20.0_f64 * 0.2 * 0.2 + 60.0 * 0.4 * 0.4) / 80.0).sqrt())
+                    .abs()
+                    < 1e-12
+            );
+            for i in 0..64 {
+                let focal = 1000.0 * 2.0_f64.powf(f64::from(i) / 63.0);
+                assert_eq!(
+                    profile.distortion_at(focal),
+                    fit.profile.distortion_at(focal)
+                );
+            }
+            println!(
+                "returning focal {returning_focal}: knots {} steps {} log-spaced focals 64; max coefficient difference 0",
+                profile.samples.len(),
+                fit.steps.len()
+            );
         }
     }
 }
