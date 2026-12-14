@@ -112,7 +112,7 @@ impl<'a> Joint<'a> {
         let groups: Vec<_> = groups.into_values().collect();
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(8);
+            .min(16);
         let mut seeds = Vec::with_capacity(groups.len());
         for batch in groups.chunks(workers) {
             let batch_seeds = std::thread::scope(|scope| {
