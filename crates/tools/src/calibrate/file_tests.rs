@@ -362,6 +362,125 @@ fn hand_evaluation_aborts_on_non_coverage_solver_errors() {
     println!("{error}");
 }
 
+fn outside_range_fixture(role: PlanRole, offset_px: f64) -> TestFiles {
+    let mut f = hand_fixture(role);
+    let set = EvidenceSet::open(&f.venue, &f.root).unwrap();
+    let mut cam = set.fixed_camera(&set.venue.calibration.sources[0]).unwrap();
+    let focal = cam.pose.ptz.focal_px;
+    let mut lens = set.lenses["optic1"].clone();
+    // A measured range ending a quarter pixel short of the held-out solve.
+    lens.focal_range_px = [focal - 0.25, focal + 0.25];
+    let sample = lens.samples[0].clone();
+    lens.samples = lens
+        .focal_range_px
+        .iter()
+        .map(|&focal_px| LensSampleEntry {
+            focal_px,
+            k1: cam.pose.distortion.k1,
+            k2: cam.pose.distortion.k2,
+            ..sample.clone()
+        })
+        .collect();
+    output::atomic(&f.root.join("lens.toml"), &lens.to_toml().unwrap()).unwrap();
+    let mut v = set.venue.clone();
+    v.lenses[0].sha256 = crate::fileio::sha256(&f.root.join("lens.toml")).unwrap();
+    output::atomic(&f.venue, &v.to_toml().unwrap()).unwrap();
+    cam.pose.ptz.focal_px += offset_px;
+    let mut frame = FrameAnn::default();
+    for m in &set.idx.markings {
+        let Some(c) = m.centre_line() else {
+            continue;
+        };
+        let samples: Vec<_> = (1..10)
+            .filter_map(|i| {
+                let (x, y) = c.point(f64::from(i) / 10.0);
+                cam.project(set.venue.surface.point(SurfacePoint::new(x, y)))
+                    .filter(|p| super::evidence::in_view(&cam, *p))
+                    .map(|p| Placed::at(p.u, p.v))
+            })
+            .collect();
+        if samples.len() >= 2 {
+            frame.traces.push(Trace {
+                marking: m.id.clone(),
+                samples,
+            });
+        }
+    }
+    assert!(frame.traces.len() >= 3);
+    f.ann.frames.insert(2, frame);
+    f.ann.clip.frames = 3;
+    annotate::format::write(&f.root.join("held.json"), &f.ann).unwrap();
+    f
+}
+
+#[test]
+fn hand_evaluation_reports_outside_profile_range_and_keeps_good_frames() {
+    for (role, offset) in [(PlanRole::Sweep, 0.5), (PlanRole::Moving, -0.5)] {
+        let expected_group = format!(
+            "zoom {role:?} optic1: evaluated 1 not-evaluable 1 (too few observations 0; outside profile range 1;"
+        );
+        let mut f = outside_range_fixture(role, offset);
+        f.ann.frames.remove(&1);
+        annotate::format::write(&f.root.join("held.json"), &f.ann).unwrap();
+        let lens = LensFile::parse(&input::text(&f.root.join("lens.toml")).unwrap()).unwrap();
+        let [lo, hi] = lens.focal_range_px;
+        let mut lines = Vec::new();
+        assert!(acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+        let report = lines.join("\n");
+        let refusal = lines
+            .iter()
+            .find_map(|s| s.strip_prefix("held-out held.json#2: not evaluable: focal "))
+            .unwrap();
+        let (focal, range) = refusal
+            .split_once(" px outside the measured profile range ")
+            .unwrap();
+        let focal: f64 = focal.parse().unwrap();
+        assert_eq!(range, format!("[{lo}, {hi}] px"));
+        assert!((focal - ((lo + hi) / 2.0 + offset)).abs() < 1e-6);
+        assert!(focal < lo || focal > hi);
+        assert!(report.contains(&expected_group), "{report}");
+        assert!(report.contains("total evaluated 1 not-evaluable 1 (too few observations 0; outside profile range 1)"), "{report}");
+        println!("{report}");
+    }
+}
+
+#[test]
+fn hand_evaluation_reports_sparse_and_outside_range_separately() {
+    let f = outside_range_fixture(PlanRole::Moving, 0.5);
+    let mut lines = Vec::new();
+    assert!(acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+    let report = lines.join("\n");
+    assert!(
+        report.contains(
+            "total evaluated 1 not-evaluable 2 (too few observations 1; outside profile range 1)"
+        ),
+        "{report}"
+    );
+    println!("{report}");
+}
+
+#[test]
+fn hand_evaluation_fails_a_group_with_only_outside_range_frames() {
+    let mut f = outside_range_fixture(PlanRole::Sweep, 0.5);
+    f.ann.frames.remove(&0);
+    f.ann.frames.remove(&1);
+    annotate::format::write(&f.root.join("held.json"), &f.ann).unwrap();
+    let mut lines = Vec::new();
+    assert!(!acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+    let report = lines.join("\n");
+    assert!(
+        report.contains(
+            "total evaluated 0 not-evaluable 1 (too few observations 0; outside profile range 1)"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("FAIL: no evaluable held-out frame"),
+        "{report}"
+    );
+    println!("{report}");
+}
+
 #[test]
 fn incomplete_synthetic_directory_is_not_labelled_court() {
     let f = fixture();

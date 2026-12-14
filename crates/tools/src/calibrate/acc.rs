@@ -19,7 +19,14 @@ struct ZoomBin {
 #[derive(Default)]
 struct Coverage {
     evaluated: usize,
-    not_evaluable: usize,
+    too_few: usize,
+    outside_profile: usize,
+}
+
+impl Coverage {
+    fn not_evaluable(&self) -> usize {
+        self.too_few + self.outside_profile
+    }
 }
 
 pub fn run(o: &Options) -> Result<bool, String> {
@@ -89,7 +96,20 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                             "held-out {}#{n}: not evaluable: {e}",
                             source.annotations
                         ));
-                        group.not_evaluable += 1;
+                        group.too_few += 1;
+                        continue;
+                    }
+                    Err(CalError::FocalOutsideProfile { focal_px, .. })
+                        if focal_px.is_finite()
+                            && (focal_px < profile.focal_range_px.0
+                                || focal_px > profile.focal_range_px.1) =>
+                    {
+                        let (lo, hi) = profile.focal_range_px;
+                        report(format!(
+                            "held-out {}#{n}: not evaluable: focal {focal_px} px outside the measured profile range [{lo}, {hi}] px",
+                            source.annotations
+                        ));
+                        group.outside_profile += 1;
                         continue;
                     }
                     Err(e) => {
@@ -180,15 +200,19 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
     let mut total = Coverage::default();
     for (name, group) in coverage {
         total.evaluated += group.evaluated;
-        total.not_evaluable += group.not_evaluable;
-        // A refused hand fit has no focal. Do not assign it an invented zoom
-        // position, or let another shot/lens conceal a wholly unevaluable group.
+        total.too_few += group.too_few;
+        total.outside_profile += group.outside_profile;
+        // Sparse hand fits have no focal; outside-range fits have no usable
+        // profile. Neither enters a residual bin, nor may another shot/lens
+        // conceal a wholly unevaluable group.
         let good = group.evaluated > 0;
         pass &= good;
         report(format!(
-            "zoom {name}: evaluated {} not-evaluable {} (not-evaluable focal unavailable); {}{}",
+            "zoom {name}: evaluated {} not-evaluable {} (too few observations {}; outside profile range {}; too-few focal unavailable); {}{}",
             group.evaluated,
-            group.not_evaluable,
+            group.not_evaluable(),
+            group.too_few,
+            group.outside_profile,
             verdict(good),
             if good {
                 ""
@@ -198,8 +222,11 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
         ));
     }
     report(format!(
-        "total evaluated {} not-evaluable {}",
-        total.evaluated, total.not_evaluable
+        "total evaluated {} not-evaluable {} (too few observations {}; outside profile range {})",
+        total.evaluated,
+        total.not_evaluable(),
+        total.too_few,
+        total.outside_profile
     ));
     let label = if synthetic_files == total_files {
         "T-ACC-REAL (synthetic)"
