@@ -122,6 +122,7 @@ pub const RAMP_FRAMES: u32 = 6;
 /// their RNG streams are unchanged, including occluder placement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShotEdits {
+    pub empty_floor: bool,
     pub steps: u32,
     pub focal_range_px: (f64, f64),
     pub focal_px: Option<f64>,
@@ -132,6 +133,7 @@ pub struct ShotEdits {
 impl Default for ShotEdits {
     fn default() -> Self {
         Self {
+            empty_floor: false,
             steps: 5,
             focal_range_px: (1800.0, 7200.0),
             focal_px: None,
@@ -595,6 +597,9 @@ pub struct CrowdSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShotSpec {
     pub seed: u64,
+    /// Suppress actors after recipe generation, retaining them solely for
+    /// identical shutter sample scheduling in the played/plate twins.
+    pub empty_floor: bool,
     pub frames: u32,
     pub motion: Motion,
     pub raster: ImageSize,
@@ -625,6 +630,10 @@ pub struct ShotSpec {
     /// metadata must not be reconstructed from rounded path focals.
     sweep: Option<ShotEdits>,
 }
+
+/// Independent sensor draw for an operator's later empty-floor exposure.
+/// Only noise uses this XOR; material and all recipe RNG streams keep seed.
+pub const EMPTY_FLOOR_NOISE_XOR: u64 = 0x504c_4154_455f_4e4f;
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
 
@@ -750,6 +759,7 @@ impl ShotSpec {
         if let Some(factor) = edits.extender {
             self.extender = Some(Extender { t_s: 0.0, factor });
         }
+        self.empty_floor = edits.empty_floor;
         Ok(())
     }
 
@@ -885,6 +895,7 @@ impl ShotSpec {
 
         ShotSpec {
             seed,
+            empty_floor: false,
             frames,
             motion: opts.motion,
             raster: optics.raster,
@@ -1038,6 +1049,7 @@ impl ShotSpec {
 
         ShotSpec {
             seed,
+            empty_floor: false,
             frames,
             motion: opts.motion,
             raster: optics.raster,
@@ -1197,7 +1209,18 @@ impl ShotSpec {
             .collect()
     }
 
+    pub fn sensor_noise_seed(&self) -> u64 {
+        if self.empty_floor {
+            self.seed ^ EMPTY_FLOOR_NOISE_XOR
+        } else {
+            self.seed
+        }
+    }
+
     pub fn occluder_states_at(&self, t_s: f64) -> Vec<OccluderState> {
+        if self.empty_floor {
+            return Vec::new();
+        }
         self.occluders
             .iter()
             .map(|o| o.state_at(t_s, &self.surface))

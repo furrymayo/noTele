@@ -21,10 +21,12 @@
 pub mod colour;
 pub mod court;
 pub mod coverage;
+mod empty;
 pub mod fileio;
 pub mod hash;
 pub mod measure;
 pub mod mov;
+mod plates;
 pub mod raster;
 pub mod sheet;
 pub mod shot;
@@ -74,6 +76,10 @@ pub fn parse_calibration(args: &[String]) -> Result<(Args, shot::ShotEdits), Str
     let mut it = args.iter();
     let mut sweep_flags = false;
     while let Some(flag) = it.next() {
+        if flag == "--empty-floor" {
+            edits.empty_floor = true;
+            continue;
+        }
         if !matches!(
             flag.as_str(),
             "--steps" | "--focal-range" | "--focal" | "--aim" | "--extender"
@@ -541,6 +547,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     }
     match args[0].as_str() {
         "suite" => return suite::main_suite(&args[1..]),
+        "plates" => return plates::main(&args[1..]),
         "verify" => return suite::main_verify(&args[1..]),
         _ => {}
     }
@@ -618,6 +625,12 @@ pub fn run_spec(
     if let Some(sweep) = spec.sweep_json() {
         clip["sweep"] = sweep;
     }
+    if spec.empty_floor {
+        clip["empty_floor"] = json!(true);
+        clip["sensor_noise_seed"] = json!(spec.sensor_noise_seed());
+        clip["occluders"] = json!([]);
+        clip["shot"]["occluders"] = json!([]);
+    }
     let with_reflection = spec.court.is_some();
     if with_reflection {
         std::fs::create_dir_all(a.out.join("reflection")).map_err(|e| io(e, "reflection"))?;
@@ -655,7 +668,7 @@ pub fn run_spec(
             &full.rgb,
             raster.width,
             raster.height,
-            Some((spec.seed, n, &spec.noise)),
+            Some((spec.sensor_noise_seed(), n, &spec.noise)),
         );
         let t1 = Instant::now();
         timing.render_s += (t1 - t0).as_secs_f64();
@@ -813,7 +826,18 @@ pub fn run_spec(
         timing,
         mov_bytes,
     };
-    let summary = summary_json(a, &result, probe.as_ref(), decode.as_ref(), &sizes(&a.out)?);
+    let mut summary = summary_json(a, &result, probe.as_ref(), decode.as_ref(), &sizes(&a.out)?);
+    if spec.empty_floor {
+        // Plate artifacts are byte reproducible, including the summary. Real
+        // wall timings still go to the log, never fabricated as zero timings.
+        if let Some(object) = summary.as_object_mut() {
+            object.remove("timing");
+            object.remove("threads");
+        }
+        if let Some(object) = summary["fileio"]["ffprobe"]["format"].as_object_mut() {
+            object.insert("filename".into(), json!("clip.mov"));
+        }
+    }
     write_json(&a.out.join("summary.json"), &summary)?;
     report(log, &result, probe.as_ref().zip(decode.as_ref()));
     Ok(result)

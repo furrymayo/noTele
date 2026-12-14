@@ -1287,7 +1287,7 @@ fn parse_suite(args: &[String]) -> Result<SuiteArgs, String> {
     })
 }
 
-fn clip_args(d: &ClipDef, out: PathBuf, threads: usize) -> Args {
+pub(super) fn clip_args(d: &ClipDef, out: PathBuf, threads: usize) -> Args {
     Args {
         out,
         preset: d.preset.to_owned(),
@@ -1304,7 +1304,7 @@ fn stats_json(s: &super::measure::Stats) -> Value {
     json!({ "n": s.count, "max_px": s.max, "rms_px": s.rms() })
 }
 
-fn options_json(o: &Options) -> Value {
+pub(super) fn options_json(o: &Options) -> Value {
     json!({
         "motion": o.motion.as_str(),
         "occluders": o.occluders,
