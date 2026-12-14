@@ -2,6 +2,144 @@
 use super::*;
 
 #[test]
+fn malformed_plate_key_and_fit_inputs_are_integrity_errors() {
+    let (view, pic, raw, _) = fit_fixture();
+    let c = CameraModel {
+        raster: ImageSize {
+            width: 32,
+            height: 16,
+        },
+        ..camera()
+    };
+    let frame = fv(&pic, &c);
+    let lut = Lut {
+        nodes: vec![1.0; crate::lut::LUT_LEN],
+    };
+    let params = DifferenceParams::default();
+    let check = |v: &PlateView, correction, p: &DifferenceParams, key: &str| {
+        assert!(
+            raw_key(&frame, &lut, v, correction, p)
+                .unwrap_err()
+                .to_string()
+                .contains(key)
+        );
+        assert!(
+            key_frame(&frame, &lut, v, correction, p)
+                .unwrap_err()
+                .to_string()
+                .contains(key)
+        );
+    };
+    let mut bad = view.clone();
+    bad.width = 16;
+    bad.height = 32; // Same plane lengths, wrong raster.
+    check(&bad, Correction::IDENTITY, &params, "view");
+    assert!(fit_correction(&frame, &bad, &raw).is_err());
+    bad = view.clone();
+    bad.cb.pop();
+    check(&bad, Correction::IDENTITY, &params, "view");
+    assert!(fit_correction(&frame, &bad, &raw).is_err());
+    bad = view.clone();
+    bad.y[0] = f32::NAN;
+    check(&bad, Correction::IDENTITY, &params, "view");
+    assert!(fit_correction(&frame, &bad, &raw).is_err());
+    check(
+        &view,
+        Correction {
+            gain: [f32::NAN; 3],
+            offset: [0.0; 3],
+        },
+        &params,
+        "correction",
+    );
+    check(
+        &view,
+        Correction::IDENTITY,
+        &DifferenceParams {
+            d_hi: 0.0,
+            ..params
+        },
+        "d_hi",
+    );
+    assert!(fit_correction(&frame, &view, &raw[..raw.len() - 1]).is_err());
+    let mut bad_raw = raw;
+    bad_raw[0] = f32::NAN;
+    assert!(fit_correction(&frame, &view, &bad_raw).is_err());
+    let short = FrameView::Planar16(PlanarFrame {
+        width: 32,
+        height: 16,
+        y: &[],
+        cb: &[],
+        cr: &[],
+    });
+    assert!(raw_key(&short, &lut, &view, Correction::IDENTITY, &params).is_err());
+    assert!(key_frame(&short, &lut, &view, Correction::IDENTITY, &params).is_err());
+    assert!(fit_correction(&short, &view, &bad_raw).is_err());
+}
+
+#[test]
+fn uniform_patch_level_change_is_corrected_without_hold() {
+    let (mut view, mut pic, raw, _) = fit_fixture();
+    let c = CameraModel {
+        raster: ImageSize {
+            width: 32,
+            height: 16,
+        },
+        ..camera()
+    };
+    for (plane, value) in [&mut view.y, &mut view.cb, &mut view.cr]
+        .into_iter()
+        .zip([400.0, 480.0, 520.0])
+    {
+        plane.fill(value);
+    }
+    for (plane, value) in pic.iter_mut().zip([420, 473, 531]) {
+        plane.fill(value);
+    }
+    let fit = fit_correction(&fv(&pic, &c), &view, &raw).unwrap();
+    assert_eq!(fit.patches_used, 16);
+    assert_eq!(fit.offset_only, [true; 3]);
+    let correction = fit.correction.unwrap();
+    assert_eq!(correction.gain, [1.0; 3]);
+    assert_eq!(correction.offset, [20.0, -7.0, 11.0]);
+    let state = LightingHold::default().update(Some(correction));
+    assert_eq!(state.held_frames, 0);
+    assert!(!state.alarm);
+}
+
+#[test]
+fn fit_model_is_selected_per_channel_at_six_code_spread() {
+    let (mut view, mut pic, raw, _) = fit_fixture();
+    let c = CameraModel {
+        raster: ImageSize {
+            width: 32,
+            height: 16,
+        },
+        ..camera()
+    };
+    // Each row is one patch. Alternating rows avoid 4:2:2 interpolation.
+    for row in 0..16 {
+        let sign = if row % 2 == 0 { -1.0 } else { 1.0 };
+        for (ch, spread) in [5.0, 6.0, 7.0].into_iter().enumerate() {
+            let value = 400.0 + spread * sign;
+            let plane = match ch {
+                0 => &mut view.y,
+                1 => &mut view.cb,
+                _ => &mut view.cr,
+            };
+            plane[row * 32..(row + 1) * 32].fill(value);
+            let width = if ch == 0 { 32 } else { 16 };
+            pic[ch][row * width..(row + 1) * width].fill((2.0 * value + 10.0) as u16);
+        }
+    }
+    let fit = fit_correction(&fv(&pic, &c), &view, &raw).unwrap();
+    assert_eq!(fit.offset_only, [true, false, false]);
+    let correction = fit.correction.unwrap();
+    assert_eq!(correction.gain, [1.0, 2.0, 2.0]);
+    assert_eq!(correction.offset, [410.0, 10.0, 10.0]);
+}
+
+#[test]
 fn gaussian_is_sigma_one_five_by_five_and_preserves_invalid_centres() {
     let mut planes = [vec![0.0; 81], vec![0.0; 81], vec![0.0; 81]];
     for p in &mut planes {
@@ -54,10 +192,11 @@ fn difference_applies_all_six_correction_scalars_before_distance() {
         w_c: 2.0,
     };
     let f = fv(&pic, &c);
-    let raw = raw_key(&f, &lut, &view, correction, &params);
+    let raw = raw_key(&f, &lut, &view, correction, &params).unwrap();
     assert!(raw.iter().all(|v| *v > 0.9999));
     assert!(
         raw_key(&f, &lut, &view, Correction::IDENTITY, &params)
+            .unwrap()
             .iter()
             .all(|v| *v == 0.0)
     );
@@ -101,6 +240,7 @@ fn capture_ninety_five_percent_boundary_and_sparse_patches() {
     let v = draw(&p, &c, &SurfaceModel::Flat, 1);
     assert!(
         fit_correction(&fv(&picture(&c, 5), &c), &v, &vec![1.0; v.valid.len()])
+            .unwrap()
             .correction
             .is_none()
     );
@@ -181,7 +321,7 @@ fn capture_and_draw_use_surface_height_not_a_flat_shortcut() {
 }
 
 #[test]
-fn fit_degenerate_and_malformed_inputs_fail_without_panics() {
+fn fit_low_spread_and_malformed_inputs_do_not_panic() {
     let (mut v, pic, raw, _) = fit_fixture();
     let c = CameraModel {
         raster: notele_core::geometry::ImageSize {
@@ -191,9 +331,12 @@ fn fit_degenerate_and_malformed_inputs_fail_without_panics() {
         ..camera()
     };
     v.y.fill(100.0);
-    assert!(fit_correction(&fv(&pic, &c), &v, &raw).correction.is_none());
+    let fit = fit_correction(&fv(&pic, &c), &v, &raw).unwrap();
+    assert!(fit.correction.is_some());
+    assert_eq!(fit.offset_only, [true, false, false]);
+    assert_eq!(fit.correction.unwrap().gain[0], 1.0);
     v.patch[0] = 255;
-    assert!(fit_correction(&fv(&pic, &c), &v, &raw).correction.is_none());
+    assert!(fit_correction(&fv(&pic, &c), &v, &raw).is_err());
     assert!(v.check().is_err());
     v.patch[0] = 1;
     v.cb.pop();

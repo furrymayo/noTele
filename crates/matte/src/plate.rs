@@ -277,24 +277,29 @@ impl PlateView {
         }
         Ok(())
     }
-    fn matches(&self, frame: &FrameView<'_>) -> bool {
-        self.width == frame.width() && self.height == frame.height() && self.check().is_ok()
+    fn check_frame(&self, frame: &FrameView<'_>) -> Result<(), PlateError> {
+        frame.check().map_err(|e| error("frame", &e.to_string()))?;
+        self.check()?;
+        if self.width != frame.width() || self.height != frame.height() {
+            return Err(error("view", "raster differs from frame"));
+        }
+        Ok(())
     }
 }
 
-/// Combined pre-median key. Malformed view/parameters conservatively disable
-/// the plate path (the colour reference retains its original contract).
+/// Combined pre-median key. Invalid inputs are integrity errors; only pixels
+/// outside valid plate coverage use the colour-only key.
 pub fn raw_key(
     frame: &FrameView<'_>,
     lut: &Lut,
     view: &PlateView,
     correction: Correction,
     params: &DifferenceParams,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, PlateError> {
+    view.check_frame(frame)?;
+    params.check()?;
+    correction.check()?;
     let mut out = reference::raw_key(frame, lut);
-    if !view.matches(frame) || params.check().is_err() || correction.check().is_err() {
-        return out;
-    }
     for (i, key) in out.iter_mut().enumerate() {
         if view.valid[i] != 1 {
             continue;
@@ -320,7 +325,7 @@ pub fn raw_key(
             Combine::Difference => diff,
         };
     }
-    out
+    Ok(out)
 }
 /// Exactly one existing 3 x 3 median and the existing quantisation.
 pub fn key_frame(
@@ -329,15 +334,15 @@ pub fn key_frame(
     view: &PlateView,
     correction: Correction,
     params: &DifferenceParams,
-) -> Vec<u16> {
-    reference::median3x3(
-        &raw_key(frame, lut, view, correction, params),
+) -> Result<Vec<u16>, PlateError> {
+    Ok(reference::median3x3(
+        &raw_key(frame, lut, view, correction, params)?,
         frame.width() as usize,
         frame.height() as usize,
     )
     .into_iter()
     .map(reference::quantise)
-    .collect()
+    .collect())
 }
 
 /// History is one scalar per frame, never a per-pixel background model.

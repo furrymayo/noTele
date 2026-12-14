@@ -142,7 +142,7 @@ fn run(mode: Combine) {
         unreachable!()
     };
     let packed = pack_v210(&planar);
-    let refs = plate::key_frame(&f, &Lut::bake(&p), &v, corr, &params);
+    let refs = plate::key_frame(&f, &Lut::bake(&p), &v, corr, &params).unwrap();
     let mut results = Vec::new();
     for f in [
         f,

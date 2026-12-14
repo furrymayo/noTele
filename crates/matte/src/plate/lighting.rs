@@ -5,6 +5,8 @@ pub struct Fit {
     pub correction: Option<Correction>,
     pub patches_seen: u8,
     pub patches_used: u8,
+    /// Per-channel model used by the final successful fit, not live state.
+    pub offset_only: [bool; 3],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -35,31 +37,39 @@ impl Moments {
             self.xy[k] += b.xy[k];
         }
     }
-    fn solve(&self) -> Option<Correction> {
+    fn solve(&self) -> Option<(Correction, [bool; 3])> {
         let mut c = Correction::IDENTITY;
+        let mut offset_only = [false; 3];
         if self.n < 2 {
             return None;
         }
         let n = self.n as f64;
-        for k in 0..3 {
-            let den = self.xx[k] - self.x[k] * self.x[k] / n;
-            if den <= 1e-12 * self.xx[k].abs().max(1.0) {
-                return None;
-            }
-            let g = (self.xy[k] - self.x[k] * self.y[k] / n) / den;
+        for (k, model) in offset_only.iter_mut().enumerate() {
+            let den = (self.xx[k] - self.x[k] * self.x[k] / n).max(0.0);
+            // Below six codes of plate spread gain is not identifiable.
+            // Choose independently for each channel, again after rejection.
+            *model = den / n < 6.0_f64.powi(2);
+            let g = if *model {
+                1.0
+            } else {
+                (self.xy[k] - self.x[k] * self.y[k] / n) / den
+            };
             c.gain[k] = g as f32;
             c.offset[k] = ((self.y[k] - g * self.x[k]) / n) as f32;
         }
         // Initial fit may exceed gain bounds due to an outlier; only the
         // once-refitted result is judged against the physical gain limits.
         if c.gain.iter().chain(&c.offset).all(|v| v.is_finite()) {
-            Some(c)
+            Some((c, offset_only))
         } else {
             None
         }
     }
 }
-fn solve(moments: &[Moments; MAX_PATCHES], usable: &[bool; MAX_PATCHES]) -> Option<Correction> {
+fn solve(
+    moments: &[Moments; MAX_PATCHES],
+    usable: &[bool; MAX_PATCHES],
+) -> Option<(Correction, [bool; 3])> {
     let mut all = Moments::default();
     for (m, u) in moments.iter().zip(usable) {
         if *u {
@@ -71,12 +81,23 @@ fn solve(moments: &[Moments; MAX_PATCHES], usable: &[bool; MAX_PATCHES]) -> Opti
 
 /// Independent per-frame fit. Patch membership is fixed at capture/draw;
 /// masking only admits/rejects scalar patches, never partitions the key.
-/// Malformed inputs return an unsuccessful fit, so the caller uses the hold.
-pub fn fit_correction(frame: &FrameView<'_>, view: &PlateView, colour_raw: &[f32]) -> Fit {
-    let mut fit = Fit::default();
-    if frame.check().is_err() || !view.matches(frame) || colour_raw.len() != view.valid.len() {
-        return fit;
+/// Shape/value errors must not masquerade as insufficient usable patch data.
+pub fn fit_correction(
+    frame: &FrameView<'_>,
+    view: &PlateView,
+    colour_raw: &[f32],
+) -> Result<Fit, PlateError> {
+    view.check_frame(frame)?;
+    if colour_raw.len() != view.valid.len() {
+        return Err(error("colour_raw", "length differs from view raster"));
     }
+    if colour_raw
+        .iter()
+        .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+    {
+        return Err(error("colour_raw", "expected finite keys in [0, 1]"));
+    }
+    let mut fit = Fit::default();
     let mut moments = [Moments::default(); MAX_PATCHES];
     let mut paintable = [0usize; MAX_PATCHES];
     for (i, raw) in colour_raw.iter().enumerate() {
@@ -96,10 +117,10 @@ pub fn fit_correction(frame: &FrameView<'_>, view: &PlateView, colour_raw: &[f32
         std::array::from_fn(|k| moments[k].n >= 16 && paintable[k] as u64 * 10 >= moments[k].n * 9);
     fit.patches_used = usable.iter().filter(|v| **v).count() as u8;
     if usize::from(fit.patches_used) < MIN_PATCHES {
-        return fit;
+        return Ok(fit);
     }
-    let Some(initial) = solve(&moments, &usable) else {
-        return fit;
+    let Some((initial, _)) = solve(&moments, &usable) else {
+        return Ok(fit);
     };
     let mut residual = [0.0; MAX_PATCHES];
     for i in 0..view.valid.len() {
@@ -133,10 +154,14 @@ pub fn fit_correction(frame: &FrameView<'_>, view: &PlateView, colour_raw: &[f32
         usable[k] &= residual[k] <= limit;
     }
     fit.patches_used = usable.iter().filter(|u| **u).count() as u8;
-    if usize::from(fit.patches_used) >= MIN_PATCHES {
-        fit.correction = solve(&moments, &usable).filter(|c| c.check().is_ok());
+    if usize::from(fit.patches_used) >= MIN_PATCHES
+        && let Some((correction, offset_only)) = solve(&moments, &usable)
+        && correction.check().is_ok()
+    {
+        fit.correction = Some(correction);
+        fit.offset_only = offset_only;
     }
-    fit
+    Ok(fit)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

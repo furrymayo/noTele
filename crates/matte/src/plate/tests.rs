@@ -338,18 +338,23 @@ fn correction_recovers_channels_and_rejects_covered_and_residual_patches() {
             assert!((got.offset[ch] - expected.offset[ch]).abs() < 1e-3);
         }
     };
-    check(fit_correction(&fv(&pic, &c), &v, &raw));
+    check(fit_correction(&fv(&pic, &c), &v, &raw).unwrap());
     raw[..32].fill(0.0);
-    let fit = fit_correction(&fv(&pic, &c), &v, &raw);
+    let fit = fit_correction(&fv(&pic, &c), &v, &raw).unwrap();
     assert_eq!(fit.patches_seen, 16);
     assert_eq!(fit.patches_used, 15);
     check(fit);
     pic[0][32..64].fill(900);
-    let fit = fit_correction(&fv(&pic, &c), &v, &raw);
+    let fit = fit_correction(&fv(&pic, &c), &v, &raw).unwrap();
     assert_eq!(fit.patches_used, 14);
     check(fit);
     raw[3 * 32..].fill(0.0);
-    assert!(fit_correction(&fv(&pic, &c), &v, &raw).correction.is_none());
+    assert!(
+        fit_correction(&fv(&pic, &c), &v, &raw)
+            .unwrap()
+            .correction
+            .is_none()
+    );
 }
 
 #[test]
@@ -363,18 +368,35 @@ fn correction_requires_ninety_percent_sixteen_pixels_and_gain_bounds() {
         ..camera()
     };
     raw[..3].fill(0.0);
-    assert_eq!(fit_correction(&fv(&pic, &c), &v, &raw).patches_used, 16);
+    assert_eq!(
+        fit_correction(&fv(&pic, &c), &v, &raw)
+            .unwrap()
+            .patches_used,
+        16
+    );
     raw[3] = 0.0;
-    assert_eq!(fit_correction(&fv(&pic, &c), &v, &raw).patches_used, 15);
+    assert_eq!(
+        fit_correction(&fv(&pic, &c), &v, &raw)
+            .unwrap()
+            .patches_used,
+        15
+    );
     v.patch[..17].fill(0);
     assert_eq!(
-        fit_correction(&fv(&pic, &c), &v, &vec![1.0; 512]).patches_used,
+        fit_correction(&fv(&pic, &c), &v, &vec![1.0; 512])
+            .unwrap()
+            .patches_used,
         15
     );
     for x in &mut v.y {
         *x /= 4.0;
     }
-    assert!(fit_correction(&fv(&pic, &c), &v, &raw).correction.is_none());
+    assert!(
+        fit_correction(&fv(&pic, &c), &v, &raw)
+            .unwrap()
+            .correction
+            .is_none()
+    );
 }
 
 #[test]
@@ -427,13 +449,13 @@ fn difference_raw_thresholds_modes_chroma_and_outside_fallback() {
     v.y[1] -= 44.0;
     v.cb[2] -= 22.0;
     v.valid[3] = 0;
-    let r = raw_key(&f, &lut, &v, Correction::IDENTITY, &params);
+    let r = raw_key(&f, &lut, &v, Correction::IDENTITY, &params).unwrap();
     assert_eq!(&r[..5], &[0.0, 0.5, 0.5, 0.25, 1.0]);
     params.mode = Combine::Min;
-    let r = raw_key(&f, &lut, &v, Correction::IDENTITY, &params);
+    let r = raw_key(&f, &lut, &v, Correction::IDENTITY, &params).unwrap();
     assert_eq!(&r[..5], &[0.0, 0.25, 0.25, 0.25, 0.25]);
     assert_eq!(
-        key_frame(&f, &lut, &v, Correction::IDENTITY, &params),
+        key_frame(&f, &lut, &v, Correction::IDENTITY, &params).unwrap(),
         crate::reference::median3x3(&r, 32, 16)
             .into_iter()
             .map(crate::reference::quantise)
@@ -460,20 +482,22 @@ fn no_per_pixel_state_and_plate_never_changes_without_capture() {
         &v,
         Correction::IDENTITY,
         &DifferenceParams::default(),
-    );
+    )
+    .unwrap();
     for i in 0..50 {
         let pic = picture(&c, i);
         let corr = hold.update(Some(Correction {
             gain: [1.0 + i as f32 * 0.001, 0.95, 1.05],
             offset: [i as f32, -4.0, 3.0],
         }));
-        let _ = key_frame(
+        key_frame(
             &fv(&pic, &c),
             &lut,
             &v,
             corr.correction,
             &DifferenceParams::default(),
-        );
+        )
+        .unwrap();
         health.update(0.99);
     }
     assert_eq!(
@@ -485,6 +509,7 @@ fn no_per_pixel_state_and_plate_never_changes_without_capture() {
             Correction::IDENTITY,
             &DifferenceParams::default()
         )
+        .unwrap()
     );
     assert_eq!(before, p.data_bytes());
     assert_eq!(header, p.header_toml("floor.bin", &"b".repeat(64)).unwrap());
