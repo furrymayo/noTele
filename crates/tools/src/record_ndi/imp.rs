@@ -189,7 +189,7 @@ fn capture_loop(input: &mut NdiInput, out: &mut FileOutput, r: &Record) -> Outco
         reserved_codes: 0,
     };
     let mut buf = vec![0u8; FRAME_BYTES];
-    let (mut audio, mut anc) = (Vec::new(), Vec::new());
+    let (mut audio, mut anc) = (Vec::new(), notele_io::AncBuf::default());
     let t0 = Instant::now();
     let mut next_seq = 0u64;
     let progress_every = (RATE_NUM / RATE_DEN) * 10;
