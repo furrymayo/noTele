@@ -111,6 +111,15 @@ pub struct CalSettings {
     pub min_sweep_steps: usize,
     /// ... spanning at least this ratio of largest to smallest focal length.
     pub min_zoom_ratio: f64,
+    /// Focals chaining within this ratio merge into one sweep knot; the
+    /// written range is `(fmin / ratio, fmax * ratio)`, holding end distortion.
+    /// Default 1.01: one mechanical zoom position scatters under fitting noise
+    /// (1799.6/1799.7 versus 1800 px, about 0.02% in the synthetic proof).
+    /// The existing 1% knot resolution is also the end tolerance, at least
+    /// 50 times that scatter, not an assumption that held-end error is small:
+    /// corner checks and truth comparisons cover the entire written range.
+    /// Must be finite, greater than 1.0 and at most 1.05 (D-049).
+    pub focal_end_ratio: f64,
     /// A curve sample whose surface position lies beyond its marking's
     /// painted extent by more than this, after a fit, is dropped and
     /// counted (M2-13a A2 follow-up).
@@ -130,6 +139,7 @@ impl CalSettings {
         min_residuals_per_frame: 8,
         min_sweep_steps: 3,
         min_zoom_ratio: 1.5,
+        focal_end_ratio: 1.01,
         extent_tolerance_m: 0.10,
         outlier_sigmas: 5.0,
         crown_significance: 2.0,
@@ -176,8 +186,9 @@ pub struct StepFit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LensFit {
     pub lens: String,
-    /// Passes [`LensProfile::check`]; its focal range is the range the
-    /// sweep covered, never extrapolated.
+    /// Passes [`LensProfile::check`]; its fitted swept range is widened by
+    /// [`CalSettings::focal_end_ratio`], with distortion held at the end
+    /// samples there. Corner validation covers the whole written range.
     pub profile: LensProfile,
     /// Standard errors of the principal point, pixels.
     pub principal_point_se_px: [f64; 2],

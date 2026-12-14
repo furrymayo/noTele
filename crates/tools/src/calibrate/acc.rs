@@ -106,7 +106,7 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                     {
                         let (lo, hi) = profile.focal_range_px;
                         report(format!(
-                            "held-out {}#{n}: not evaluable: focal {focal_px} px outside the measured profile range [{lo}, {hi}] px",
+                            "held-out {}#{n}: not evaluable: focal {focal_px} px outside the written profile range [{lo}, {hi}] px",
                             source.annotations
                         ));
                         group.outside_profile += 1;

@@ -113,6 +113,7 @@ fn validate(input: &CalInput) -> Result<(), CalError> {
     }
     if [
         s.min_zoom_ratio,
+        s.focal_end_ratio,
         s.extent_tolerance_m,
         s.outlier_sigmas,
         s.crown_significance,
@@ -123,6 +124,8 @@ fn validate(input: &CalInput) -> Result<(), CalError> {
         || s.min_sweep_steps == 0
         || s.min_residuals_per_frame == 0
         || s.min_zoom_ratio <= 1.0
+        || s.focal_end_ratio <= 1.0
+        || s.focal_end_ratio > 1.05
         || s.extent_tolerance_m < 0.0
         || s.outlier_sigmas <= 0.0
         || s.crown_significance <= 0.0

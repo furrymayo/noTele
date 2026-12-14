@@ -369,7 +369,8 @@ impl<'a> Joint<'a> {
                 k2: x[k + 1],
             })
         };
-        // The published profile merges returning holds within 1% in focal.
+        // The published profile merges returning holds chaining within
+        // focal_end_ratio (1% by default) in focal.
         // Apply the same knot resolution while evaluating its consumers:
         // otherwise independently fitted k values can form an arbitrarily
         // steep, near-zero-width interval as two holds exchange order. Central
@@ -381,7 +382,8 @@ impl<'a> Joint<'a> {
         while begin < samples.len() {
             let mut end = begin + 1;
             while end < samples.len()
-                && (x[samples[end].focal] - x[samples[begin].focal]).exp() < 1.01
+                && (x[samples[end].focal] - x[samples[end - 1].focal]).exp()
+                    < self.input.settings.focal_end_ratio
             {
                 end += 1;
             }

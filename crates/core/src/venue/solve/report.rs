@@ -83,7 +83,10 @@ pub(super) fn profiles(
         let mut begin = 0;
         while begin < steps.len() {
             let mut end = begin + 1;
-            while end < steps.len() && steps[end].focal_px / steps[begin].focal_px < 1.01 {
+            while end < steps.len()
+                && steps[end].focal_px / steps[end - 1].focal_px
+                    < joint.input.settings.focal_end_ratio
+            {
                 end += 1;
             }
             let group = &steps[begin..end];
@@ -123,7 +126,10 @@ pub(super) fn profiles(
             raster: joint.input.raster,
             principal_point: crate::geometry::ImagePoint::new(x[lens.pp], x[lens.pp + 1]),
             samples,
-            focal_range_px: (fmin, fmax),
+            focal_range_px: (
+                fmin / joint.input.settings.focal_end_ratio,
+                fmax * joint.input.settings.focal_end_ratio,
+            ),
             max_valid_radius,
         };
         check_profile_corners(&profile).map_err(|error| CalError::BadProfile {
@@ -260,7 +266,7 @@ pub(super) fn frame_reports(
             } else {
                 skipped.push(SkippedFrame {
                     frame: source.id.clone(),
-                    reason: "focal length outside swept profile range".into(),
+                    reason: "focal length outside written profile range".into(),
                 });
                 continue;
             }

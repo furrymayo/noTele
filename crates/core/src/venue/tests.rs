@@ -779,6 +779,143 @@ fn fixed_pose_covariance_is_honest() {
     assert!((0.5..=6.0).contains(&mean));
 }
 
+fn zoom_stop_case(ratio: f64) -> Fixture {
+    let mut f = fixture(42, 0.0);
+    let mut rng = SplitMix64::new(142);
+    for (frame, cam) in f.input.frames.iter_mut().zip(&mut f.truth) {
+        if matches!(&frame.role, FrameRole::Locked { shot } if shot == "wide") {
+            // The physical stop holds the end distortion, including just
+            // outside the measured span. Never extrapolate its polynomial.
+            cam.pose.ptz.focal_px = 1800.0 * ratio;
+            cam.pose.distortion = f.profiles[0].samples[0].distortion;
+            frame.obs = observations(cam, &f.surface, &f.curves, &mut rng);
+        }
+    }
+    let retained = [0, 2, 4, 5, 7, 9, 10, 13, 16];
+    (f.input.frames, f.truth) = f
+        .input
+        .frames
+        .into_iter()
+        .zip(f.truth)
+        .enumerate()
+        .filter(|(i, _)| retained.contains(i))
+        .map(|(_, pair)| pair)
+        .unzip();
+    f
+}
+
+#[test]
+fn locked_zoom_stop_inside_end_tolerance_has_a_fixed_pose() {
+    let f = zoom_stop_case(0.997);
+    let start = Instant::now();
+    let fit = calibrate(&f.input).unwrap();
+    let lens = &fit.lenses[0];
+    let fmin = lens.steps.first().unwrap().focal_px;
+    println!(
+        "zoom stop: minimum step {fmin:.6}, written range {:?}, wall {:.6} s",
+        lens.profile.focal_range_px,
+        start.elapsed().as_secs_f64()
+    );
+    assert!(fit.fixed_poses.iter().any(|p| p.shot == "wide"));
+    assert!(lens.profile.focal_range_px.0 <= fmin / 1.01 * (1.0 + 1e-12));
+    // The file must retain the one written range, not reconstruct the span.
+    let text = file::LensFile::from_fit(lens, 1.0).to_toml().unwrap();
+    let written = file::LensFile::parse(&text).unwrap().profile().unwrap();
+    assert_eq!(written.focal_range_px, lens.profile.focal_range_px);
+    check_profile_corners(&written).unwrap();
+}
+
+#[test]
+fn locked_zoom_stop_outside_end_tolerance_is_refused() {
+    let f = zoom_stop_case(0.97);
+    let error = calibrate(&f.input).unwrap_err();
+    println!("bounded zoom-stop refusal: {error}");
+    assert!(matches!(error, CalError::FocalOutsideProfile { .. }));
+}
+
+#[test]
+fn hand_frames_use_both_written_end_tolerances() {
+    let (_, fit) = solved_flat();
+    let lens = &fit.lenses[0];
+    let profile = &lens.profile;
+    let swept_min = lens.steps.first().unwrap().focal_px;
+    let swept_max = lens.steps.last().unwrap().focal_px;
+    for (focal, accepted) in [
+        (swept_min * 0.995, true),
+        (swept_min * 0.97, false),
+        (swept_max * 1.005, true),
+        (swept_max * 1.03, false),
+    ] {
+        let aim = if focal < swept_min {
+            [0.0, 0.0]
+        } else {
+            [-8.54, 0.0]
+        };
+        let mut cam = CameraModel::from_profile(
+            fit.mount.mount.clone(),
+            profile,
+            aimed(
+                &fit.mount.mount,
+                aim,
+                focal.clamp(profile.focal_range_px.0, profile.focal_range_px.1),
+                &fit.crown.surface,
+            ),
+        )
+        .unwrap();
+        cam.pose.ptz.focal_px = focal;
+        let obs = observations(
+            &cam,
+            &fit.crown.surface,
+            &curves(),
+            &mut SplitMix64::new(171),
+        );
+        let result = solve::solve_frame_pose(
+            &fit.mount.mount,
+            profile,
+            &fit.crown.surface,
+            profile.raster,
+            &obs,
+            Some(cam.pose.ptz),
+        );
+        println!("hand zoom-stop focal {focal:.6}, accepted {accepted}: {result:?}");
+        if accepted {
+            let (p, k, _, _) = result.unwrap();
+            assert_eq!(profile.distortion_at(p.focal_px), Some(k));
+        } else {
+            assert!(matches!(result, Err(CalError::FocalOutsideProfile { .. })));
+        }
+    }
+}
+
+#[test]
+fn focal_end_ratio_is_finite_and_bounded() {
+    let mut f = fixture(1, 0.0);
+    for ratio in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.99,
+        1.0,
+        1.050001,
+    ] {
+        f.input.settings.focal_end_ratio = ratio;
+        assert!(
+            matches!(calibrate(&f.input), Err(CalError::BadInput { .. })),
+            "{ratio}"
+        );
+    }
+    // Valid endpoints get past settings validation (the empty dataset is
+    // deliberately refused later, without paying for another fit).
+    f.input.frames.clear();
+    for ratio in [1.000001, 1.05] {
+        f.input.settings.focal_end_ratio = ratio;
+        assert!(matches!(
+            calibrate(&f.input),
+            Err(CalError::TooFewObservations { .. })
+        ));
+    }
+}
+
 #[test]
 fn crown_stays_flat_on_a_flat_court() {
     let (_, fit) = solved_flat();
