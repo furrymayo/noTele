@@ -566,7 +566,7 @@ pub fn eval_main(args: &[String]) -> Result<bool, String> {
         };
         let m = measure_pose(&gpu, r, &cam, &surface, graphics, &store)?;
         skipped = skipped.max(m.skipped);
-        if m.drawn == 0 || m.pixels < 500 {
+        if m.drawn == 0 || m.pixels < MIN_POSE_PIXELS {
             continue;
         }
         poses += 1;
@@ -598,6 +598,7 @@ pub fn eval_main(args: &[String]) -> Result<bool, String> {
         misses,
         poses,
         poses_wanted: a.poses,
+        expected_out_of_view: None,
         pixels,
         drawn,
         skipped,
@@ -679,7 +680,14 @@ fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
     let mut renderer: Option<FieldGraphicsRenderer> = None;
     let (mut pixels, mut max_px, mut misses, mut drawn, mut skipped, mut poses) =
         (0usize, 0.0f64, 0usize, 0usize, 0usize, 0usize);
-    let mut out_of_view = 0usize;
+    let mut tally = SuitePoses::default();
+    // The poses wanted come from the recipes (review round 1, F2): one per
+    // clip not built as a tight shot, whatever the rendered clips show.
+    for clip in m.clips() {
+        if m.def_of(clip)?.logo_in_view_expected() {
+            tally.wanted += 1;
+        }
+    }
     let mut sheet_frames: Vec<(CameraModel, Layer)> = Vec::new();
     let mut sheet_field: Option<FieldModel> = None;
     for clip in &court {
@@ -738,12 +746,21 @@ fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
         let graphics = l.file.graphics();
         let mm = measure_pose(&gpu, r, &cam, &surface, graphics, &store)?;
         skipped = skipped.max(mm.skipped);
-        if mm.drawn == 0 || mm.pixels < 500 {
-            out_of_view += 1;
-            println!(
-                "eval logo: {id}: logo regions out of view ({} pixels), not a pose",
-                mm.pixels
-            );
+        let expected = d.logo_in_view_expected();
+        let in_view = mm.drawn > 0 && mm.pixels >= MIN_POSE_PIXELS;
+        tally.add(expected, in_view);
+        if !in_view {
+            if expected {
+                println!(
+                    "eval logo: ALARM {id}: built to show the logo regions, but they are out of view ({} pixels)",
+                    mm.pixels
+                );
+            } else {
+                println!(
+                    "eval logo: {id}: logo regions out of view ({} pixels), a tight shot by design, not a pose",
+                    mm.pixels
+                );
+            }
             continue;
         }
         poses += 1;
@@ -777,7 +794,8 @@ fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
         max_px,
         misses,
         poses,
-        poses_wanted: poses.max(1),
+        poses_wanted: tally.wanted,
+        expected_out_of_view: Some(tally.expected_out_of_view),
         pixels,
         drawn,
         skipped,
@@ -797,7 +815,7 @@ fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
     ));
     metrics.push(Metric::info(
         "clips_logo_out_of_view",
-        out_of_view as f64,
+        tally.out_of_view as f64,
         "count",
     ));
     let mut notes = vec![
@@ -832,6 +850,33 @@ fn eval_suite(a: &EvalArgs) -> Result<bool, String> {
     Ok(ok && violations.is_empty())
 }
 
+/// The per-clip pose accounting of `eval logo --suite` (review round 1,
+/// F2): `wanted` is set from the recipes before the clips are measured;
+/// each measured clip then adds whether it was expected to show the logo
+/// regions and whether it did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SuitePoses {
+    wanted: usize,
+    out_of_view: usize,
+    /// Clips built to show the logo regions that did not: each one fails
+    /// the run.
+    expected_out_of_view: usize,
+}
+
+impl SuitePoses {
+    fn add(&mut self, expected: bool, in_view: bool) {
+        if !in_view {
+            self.out_of_view += 1;
+            if expected {
+                self.expected_out_of_view += 1;
+            }
+        }
+    }
+}
+
+/// A view in which the graphics cover fewer pixels than this is not a pose.
+const MIN_POSE_PIXELS: usize = 500;
+
 /// What one `eval logo` run counted, judged against T-LOGO's pass lines.
 ///
 /// Every image the graphics file names must load and every image-filled
@@ -845,6 +890,9 @@ struct RunCounts {
     misses: usize,
     poses: usize,
     poses_wanted: usize,
+    /// Suite clips built to show the logo regions that showed none
+    /// (`--suite` only; judged there).
+    expected_out_of_view: Option<usize>,
     pixels: usize,
     drawn: usize,
     skipped: usize,
@@ -858,7 +906,7 @@ struct RunCounts {
 impl RunCounts {
     /// The report's metrics; a failed pass line is appended to `violations`.
     fn judge(&self, violations: &mut Vec<String>) -> Vec<Metric> {
-        let judged = [
+        let mut judged = vec![
             (
                 "texel_placement_max",
                 self.max_px,
@@ -874,6 +922,11 @@ impl RunCounts {
                 Op::Ge,
                 self.poses_wanted as f64,
             ),
+        ];
+        if let Some(n) = self.expected_out_of_view {
+            judged.push(("poses_expected_out_of_view", n as f64, "count", Op::Eq, 0.0));
+        }
+        judged.extend([
             ("pixels", self.pixels as f64, "count", Op::Ge, 10_000.0),
             ("graphics_drawn", self.drawn as f64, "count", Op::Ge, 1.0),
             (
@@ -897,7 +950,7 @@ impl RunCounts {
                 Op::Eq,
                 0.0,
             ),
-        ];
+        ]);
         let mut metrics = Vec::new();
         for (name, value, unit, op, limit) in judged {
             if !op.holds(value, limit) {
@@ -1243,6 +1296,7 @@ mod tests {
             misses: 0,
             poses: 12,
             poses_wanted: 12,
+            expected_out_of_view: None,
             pixels: 1_000_000,
             drawn: 12,
             skipped: 0,
@@ -1286,5 +1340,91 @@ mod tests {
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].starts_with("graphics_skipped = 1e0"), "{v:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 1, F2: `--suite`'s poses wanted come from the recipes
+    /// (28 full, 5 CI), not from the poses found; a clip built to show the
+    /// logo regions that falls out of view fails the run even when the
+    /// remaining poses would satisfy a count taken from what was found.
+    #[test]
+    fn suite_poses_come_from_the_recipes_and_a_lost_view_fails() {
+        use crate::synth::suite::{Set, Suite, clip_defs};
+        for (set, want) in [(Set::Full, 28), (Set::Ci, 5)] {
+            let defs = clip_defs(Suite::Court, set);
+            let mut t = SuitePoses {
+                wanted: defs.iter().filter(|d| d.logo_in_view_expected()).count(),
+                ..SuitePoses::default()
+            };
+            assert_eq!(t.wanted, want);
+            // A regression pushes all but one expected view out of frame.
+            let mut kept = false;
+            let mut poses = 0;
+            for d in &defs {
+                let expected = d.logo_in_view_expected();
+                let in_view = expected && !kept;
+                kept |= in_view;
+                poses += usize::from(in_view);
+                t.add(expected, in_view);
+            }
+            assert_eq!(t.expected_out_of_view, want - 1);
+            let healthy = RunCounts {
+                max_px: 0.001,
+                misses: 0,
+                poses: want,
+                poses_wanted: t.wanted,
+                expected_out_of_view: Some(0),
+                pixels: 1_000_000,
+                drawn: want,
+                skipped: 0,
+                images_named: 8,
+                images_loaded: 8,
+                images_refused: 0,
+                wrong_limit_m: 0.05,
+            };
+            let mut v = Vec::new();
+            let metrics = healthy.judge(&mut v);
+            assert!(v.is_empty(), "{v:?}");
+            let m = metrics
+                .iter()
+                .find(|m| m.name == "poses_expected_out_of_view")
+                .unwrap();
+            assert!(m.threshold.is_some(), "must be judged, not reported");
+            let lost = RunCounts {
+                poses,
+                expected_out_of_view: Some(t.expected_out_of_view),
+                ..healthy
+            };
+            let mut v = Vec::new();
+            lost.judge(&mut v);
+            assert!(v.iter().any(|x| x.starts_with("poses = 1e0")), "{v:?}");
+            assert!(
+                v.iter()
+                    .any(|x| x.starts_with("poses_expected_out_of_view")),
+                "{v:?}"
+            );
+        }
+        // Without --suite the row is not there (single-file eval unchanged).
+        let single = RunCounts {
+            max_px: 0.001,
+            misses: 0,
+            poses: 12,
+            poses_wanted: 12,
+            expected_out_of_view: None,
+            pixels: 1_000_000,
+            drawn: 12,
+            skipped: 0,
+            images_named: 2,
+            images_loaded: 2,
+            images_refused: 0,
+            wrong_limit_m: 0.05,
+        };
+        let mut v = Vec::new();
+        let metrics = single.judge(&mut v);
+        assert!(v.is_empty());
+        assert!(
+            !metrics
+                .iter()
+                .any(|m| m.name == "poses_expected_out_of_view")
+        );
     }
 }

@@ -451,6 +451,29 @@ pub struct MountShake {
     pub roll_share: f64,
 }
 
+/// Lighting flicker on a court (card M2-14, ACCEPTANCE §10.1
+/// `SYN-BB-STATIC` "lighting flicker"): the court lights' output in frame
+/// `n` is `1 + amp * sin(2 pi hz t_n + phase_rad)` times the steady level,
+/// `t_n` the frame time. One gain per frame: it stands for the light the
+/// shutter integrated in that frame, so the residual beat of the lamps'
+/// ripple against the frame rate is what shows. The gain scales the
+/// floor's illumination and the lights' highlights in the gloss; the
+/// players, the surround and the mirrored arena are not lit by the model
+/// and stay as they are. The ground truth records the gain per frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightFlicker {
+    pub amp: f64,
+    pub hz: f64,
+    pub phase_rad: f64,
+}
+
+impl LightFlicker {
+    /// The light gain at time `t_s`.
+    pub fn gain_at(&self, t_s: f64) -> f64 {
+        1.0 + self.amp * (std::f64::consts::TAU * self.hz * t_s + self.phase_rad).sin()
+    }
+}
+
 /// A generic crowd texture on the surround (card M1-05, `SYN-GATEOFF`
 /// "crowd"): beyond `margin_m` outside the field extent the surround is
 /// cells of `cell_m` with colours drawn from a fixed palette by the counter
@@ -488,6 +511,9 @@ pub struct ShotSpec {
     /// shot, set by the suite builder.
     pub mount_drift: Option<MountDrift>,
     pub mount_shake: Option<MountShake>,
+    /// Lighting flicker (card M2-14); `None` on every generated shot, set
+    /// by the suite builder on court rows only.
+    pub light_flicker: Option<LightFlicker>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -700,6 +726,7 @@ impl ShotSpec {
             court: None,
             mount_drift: None,
             mount_shake: None,
+            light_flicker: None,
         }
     }
 
@@ -851,6 +878,7 @@ impl ShotSpec {
             court: Some(court),
             mount_drift: None,
             mount_shake: None,
+            light_flicker: None,
         }
     }
 
@@ -878,6 +906,13 @@ impl ShotSpec {
             m.attitude.roll_rad += s.amp_rad * s.roll_share * phase.cos();
         }
         m
+    }
+
+    /// The court lights' gain in frame `n` ([`LightFlicker`]); 1 without
+    /// flicker.
+    pub fn light_gain(&self, n: u32) -> f64 {
+        self.light_flicker
+            .map_or(1.0, |f| f.gain_at(frame_time_s(n)))
     }
 
     /// The optics in use at `t_s`: the base optics, or the extended ones

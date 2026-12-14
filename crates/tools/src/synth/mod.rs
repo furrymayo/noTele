@@ -643,6 +643,11 @@ pub fn run_spec(
                     None => Value::Null,
                 };
         }
+        // Lighting flicker truth (card M2-14): the frame's light gain,
+        // written only when the shot flickers.
+        if spec.light_flicker.is_some() {
+            line["light_gain"] = json!(spec.light_gain(n));
+        }
         serde_json::to_writer(&mut truth_file, &line).map_err(|e| format!("truth.jsonl: {e}"))?;
         truth_file
             .write_all(b"\n")

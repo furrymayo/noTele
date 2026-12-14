@@ -39,8 +39,8 @@ use super::raster::Scene;
 #[cfg(test)]
 use super::resolve_preset;
 use super::shot::{
-    self, CrowdSpec, Extender, Motion, MountDrift, MountShake, MountShift, Options, ShotSpec,
-    SurfaceChoice, frame_time_s,
+    self, CrowdSpec, Extender, LightFlicker, Motion, MountDrift, MountShake, MountShift, Options,
+    ShotSpec, SurfaceChoice, frame_time_s,
 };
 use super::{Args, RunResult, fileio, load_sport, prepare, resolve_preset_with, run_spec};
 use notele_core::camera::Projection;
@@ -210,11 +210,39 @@ pub struct ClipDef {
     pub frames: u32,
     pub options: Options,
     pub kind: Kind,
+    /// Lighting flicker on the court lights (card M2-14, `SYN-BB-STATIC`);
+    /// `None` on every other row.
+    pub flicker: Option<LightFlicker>,
 }
 
 impl ClipDef {
     pub fn id(&self) -> String {
         format!("{}/{}", self.sub_suite, self.name)
+    }
+
+    /// This row with lighting flicker (`amp` of the steady level at `hz`);
+    /// the name gains `-flicker`.
+    fn with_flicker(mut self, amp: f64, hz: f64) -> ClipDef {
+        self.flicker = Some(LightFlicker {
+            amp,
+            hz,
+            phase_rad: 0.0,
+        });
+        let seed = format!("-s{}", self.seed);
+        if let Some(stem) = self.name.strip_suffix(&seed) {
+            self.name = format!("{stem}-flicker{seed}");
+        }
+        self
+    }
+
+    /// Whether the clip is built to show the court's logo regions, i.e. is
+    /// not a tight shot (crowd, no marking, repeated-only, mirror trap):
+    /// `eval logo --suite` wants a pose from each such clip (card M2-14).
+    pub fn logo_in_view_expected(&self) -> bool {
+        !matches!(
+            self.kind,
+            Kind::Crowd | Kind::NoMarking | Kind::Ambig | Kind::MirrorAmbig
+        )
     }
 
     /// The sport this clip loads: preset plus overrides (the key of the
@@ -281,6 +309,7 @@ fn def(
         frames,
         options: opts(motion, occluders, surface),
         kind,
+        flicker: None,
     }
 }
 
@@ -323,6 +352,7 @@ fn court(
         frames,
         options,
         kind,
+        flicker: None,
     }
 }
 
@@ -349,8 +379,13 @@ fn court_clip_defs(set: Set) -> Vec<ClipDef> {
     let [st, mo, oc, gl, go, am] = COURT_SUB_SUITES;
     match set {
         Set::Full => vec![
-            court(st, "bb-ncaa", &[], 2101, 60, Static, 0, None, Plain),
-            court(st, "bb-nfhs", &[], 2102, 60, Static, 0, None, Plain),
+            // Lighting flicker (ACCEPTANCE §10.1): the 120 Hz lamp
+            // ripple's slow beat against 2 x 59.94 frames, and a faster
+            // driver ripple aliased by the frame rate (D-040 i).
+            court(st, "bb-ncaa", &[], 2101, 60, Static, 0, None, Plain)
+                .with_flicker(FLICKER_BEAT.0, FLICKER_BEAT.1),
+            court(st, "bb-nfhs", &[], 2102, 60, Static, 0, None, Plain)
+                .with_flicker(FLICKER_FAST.0, FLICKER_FAST.1),
             court(st, "bb-nfhs", L94, 2103, 60, Static, 0, None, Plain),
             court(st, "bb-nfhs", L90, 2104, 45, Static, 0, None, Plain),
             court(st, "bb-nba", &[], 2105, 45, Static, 0, None, Plain),
@@ -423,6 +458,17 @@ fn court_clip_defs(set: Set) -> Vec<ClipDef> {
         ],
     }
 }
+
+/// Flicker of the `SYN-BB-STATIC` rows, `(amp, hz)` (D-040 i): the beat
+/// of 120 Hz lamp ripple against twice the frame rate (`120 - 2 * 60000 /
+/// 1001` Hz, 0.12 Hz) at 3 %, and a 5 % ripple at 7.5 Hz (a driver's
+/// ripple aliased by the frame rate: eight frames a period).
+pub const FLICKER_BEAT: (f64, f64) = (0.03, 120.0 - 2.0 * 60_000.0 / 1001.0);
+pub const FLICKER_FAST: (f64, f64) = (0.05, 7.5);
+
+/// The shake clip's peak view displacement, pixels: the median over the
+/// picture, largest over the clip's frames (T-STILL "shake 0.1 to 2 px").
+pub const SHAKE_PX: f64 = 1.5;
 
 /// Seeds whose generated court camera is the low end position (1.8 to
 /// 3.5 m up beyond the end line, D-038 g), found by `diag_court_cameras`
@@ -636,6 +682,20 @@ fn outside_by(field: &FieldModel, p: Xy) -> f64 {
     dx.max(dy)
 }
 
+/// The largest per-frame median view displacement against frame 0 over
+/// frames `0..frames` (the truth's `view_displacement_px.median`); `None`
+/// when a frame's view cannot be measured.
+fn peak_view_displacement_px(spec: &ShotSpec, frames: u32) -> Option<f64> {
+    let cam0 = spec.camera_at(frame_time_s(0))?;
+    let mut peak = 0.0_f64;
+    for n in 0..frames {
+        let cam = spec.camera_at(frame_time_s(n))?;
+        let (median, _) = shot::view_displacement_px(&cam0, &cam, &spec.surface)?;
+        peak = peak.max(median);
+    }
+    Some(peak)
+}
+
 const VIEW_COLS: u32 = 64;
 const VIEW_ROWS: u32 = 36;
 
@@ -829,15 +889,37 @@ pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
             });
         }
         Kind::Shake => {
+            // Sized by its truth (review round 1, F1): a mount shake's
+            // picture motion depends on where the head points (at a wide
+            // pan the mount's pitch turns mostly into roll), so the
+            // amplitude is scaled until the largest per-frame median view
+            // displacement is SHAKE_PX. The view moves linearly with a
+            // small amplitude; two passes settle it.
             let k = d.frames / 5;
             let focal_px = spec.ptz_at(frame_time_s(0)).focal_px;
-            spec.mount_shake = Some(MountShake {
+            let mut shake = MountShake {
                 t_s: between_frames(k),
-                amp_rad: 1.5 / focal_px,
+                amp_rad: SHAKE_PX / focal_px,
                 hz: 4.0,
                 roll_share: 0.3,
-            });
-            gate_off.push((k, d.frames, "shake 1.5 px at 4 Hz".into()));
+            };
+            for _ in 0..2 {
+                spec.mount_shake = Some(shake);
+                let peak = peak_view_displacement_px(&spec, d.frames).ok_or_else(|| {
+                    format!(
+                        "synth suite: {}: shake view displacement unavailable",
+                        d.id()
+                    )
+                })?;
+                if !peak.is_finite() || peak <= 0.0 {
+                    return Err(format!(
+                        "synth suite: {}: the shake does not move the view",
+                        d.id()
+                    ));
+                }
+                shake.amp_rad *= SHAKE_PX / peak;
+            }
+            spec.mount_shake = Some(shake);
         }
         Kind::ZoomMoved => {
             let k = d.frames / 2;
@@ -878,21 +960,27 @@ pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
     }
     // Locked-camera disturbances (card M2-14): gate off wherever the view
     // has moved by more than LOCKED_MOVED_PX against frame 0 (the
-    // calibrated view). Court clips only; a turf clip's manifest is
-    // unchanged.
+    // calibrated view), every disturbance kind alike (review round 1,
+    // F1). Court clips only; a turf clip's manifest is unchanged.
     if spec.court.is_some()
         && matches!(
             d.kind,
-            Kind::SmallBump | Kind::Drift | Kind::ZoomMoved | Kind::MountShift | Kind::Extender
+            Kind::SmallBump
+                | Kind::Drift
+                | Kind::Shake
+                | Kind::ZoomMoved
+                | Kind::MountShift
+                | Kind::Extender
         )
         && let Some(cam0) = spec.camera_at(frame_time_s(0))
     {
         let why = match d.kind {
-            Kind::SmallBump => "bump 0.05 deg in pitch",
-            Kind::Drift => "drift 0.03 deg/s in pitch",
-            Kind::ZoomMoved => "zoom moved 3 %",
-            Kind::MountShift => "mount shifted 0.5 deg in pitch",
-            _ => "2x range extender switched in",
+            Kind::SmallBump => "bump 0.05 deg in pitch".to_owned(),
+            Kind::Drift => "drift 0.03 deg/s in pitch".to_owned(),
+            Kind::Shake => format!("shake {SHAKE_PX} px peak at 4 Hz"),
+            Kind::ZoomMoved => "zoom moved 3 %".to_owned(),
+            Kind::MountShift => "mount shifted 0.5 deg in pitch".to_owned(),
+            _ => "2x range extender switched in".to_owned(),
         };
         gate_off.clear();
         let mut start: Option<u32> = None;
@@ -929,6 +1017,13 @@ pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
             }
             _ => {}
         }
+    }
+    // Lighting flicker (card M2-14): court rows only.
+    if let Some(f) = d.flicker {
+        if spec.court.is_none() {
+            return Err(format!("synth suite: {}: flicker needs a court", d.id()));
+        }
+        spec.light_flicker = Some(f);
     }
     Ok(Built {
         spec,
@@ -1313,6 +1408,7 @@ fn render_clip(
             "extender": b.spec.extender.map(|x| json!({"t_s": x.t_s, "factor": x.factor})),
             "mount_drift": b.spec.mount_drift.map(|x| json!({"t_s": x.t_s, "roll_rate_rad_s": x.roll_rate_rad_s, "pitch_rate_rad_s": x.pitch_rate_rad_s})),
             "mount_shake": b.spec.mount_shake.map(|x| json!({"t_s": x.t_s, "amp_rad": x.amp_rad, "hz": x.hz, "roll_share": x.roll_share})),
+            "light_flicker": b.spec.light_flicker.map(|f| json!({"amp": f.amp, "hz": f.hz, "phase_rad": f.phase_rad})),
             "crowd": b.spec.crowd.is_some(),
             "gloss_level": b.spec.court.as_ref().map(|c| c.gloss.gloss),
             "image_logos": b.spec.image_logos().iter().map(|(s, w, h)| json!({"seed": s, "width": w, "height": h})).collect::<Vec<_>>(),
@@ -1927,12 +2023,14 @@ mod tests {
                         }
                         Kind::Shake => {
                             let k = b.spec.mount_shake.unwrap();
-                            assert!(b.expect.gate_off[0].1 == d.frames);
                             // Quarter period after onset: full amplitude.
                             let t = k.t_s + 0.25 / k.hz;
                             let m = b.spec.mount_at(t);
                             let pitch = m.attitude.pitch_rad - b.spec.mount.attitude.pitch_rad;
                             assert!((pitch - k.amp_rad).abs() < 1e-12);
+                            // Sized by its truth: the label is the peak.
+                            let peak = peak_view_displacement_px(&b.spec, d.frames).unwrap();
+                            assert!((peak - SHAKE_PX).abs() < 0.01, "{}: peak {peak}", d.id());
                         }
                         _ => {}
                     }
@@ -1951,6 +2049,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Review round 1, F1: on every locked court clip (static camera) of
+    /// both sets, the expected gate-off frames are exactly the frames whose
+    /// ground-truth view displacement (median against frame 0, as written
+    /// to `truth.jsonl`) exceeds LOCKED_MOVED_PX, apart from frames gated
+    /// for a whip, a crowd or a tight shot. Recomputed from the camera
+    /// here, independently of the builder's derivation.
+    #[test]
+    fn locked_court_gate_off_matches_the_truth() {
+        let mut moved_clips = 0;
+        for set in [Set::Full, Set::Ci] {
+            for d in clip_defs(Suite::Court, set) {
+                if d.options.motion != Motion::Static {
+                    continue;
+                }
+                let b = build(&d, &sport_of(&d)).unwrap();
+                let cam0 = b.spec.camera_at(frame_time_s(0)).unwrap();
+                let in_range = |n: u32, f: &dyn Fn(&str) -> bool| {
+                    b.expect
+                        .gate_off
+                        .iter()
+                        .any(|(s, e, why)| n >= *s && n < *e && f(why))
+                };
+                let other = |why: &str| {
+                    why.starts_with("whip") || why.starts_with("crowd") || why.starts_with("tight")
+                };
+                let mut any = false;
+                for n in 0..d.frames {
+                    if in_range(n, &other) {
+                        continue;
+                    }
+                    let truth = b
+                        .spec
+                        .camera_at(frame_time_s(n))
+                        .and_then(|c| shot::view_displacement_px(&cam0, &c, &b.spec.surface))
+                        .map(|(median, _)| median);
+                    let moved = truth.is_none_or(|m| m > LOCKED_MOVED_PX);
+                    any |= moved;
+                    let gated = in_range(n, &|why| !other(why));
+                    assert_eq!(
+                        gated,
+                        moved,
+                        "{} frame {n}: gate-off {gated}, truth median {truth:?} px (limit {LOCKED_MOVED_PX})",
+                        d.id()
+                    );
+                }
+                moved_clips += usize::from(any);
+            }
+        }
+        // Not vacuous: the GATEOFF disturbances move the view.
+        assert!(moved_clips >= 5, "{moved_clips}");
+    }
+
+    /// The lighting flicker (review round 1, F3): on the ncaa and nfhs
+    /// STATIC rows of the full set only, recorded in the spec, and the
+    /// gain is the model's.
+    #[test]
+    fn static_court_rows_flicker() {
+        let defs = clip_defs(Suite::Court, Set::Full);
+        let flick: Vec<&ClipDef> = defs.iter().filter(|d| d.flicker.is_some()).collect();
+        let presets: BTreeSet<&str> = flick.iter().map(|d| d.preset).collect();
+        assert_eq!(presets, ["bb-ncaa", "bb-nfhs"].into_iter().collect());
+        for d in &flick {
+            assert_eq!(d.sub_suite, "SYN-BB-STATIC", "{}", d.id());
+            assert!(d.name.contains("-flicker-"), "{}", d.id());
+            let b = build(d, &sport_of(d)).unwrap();
+            let f = b.spec.light_flicker.unwrap();
+            assert_eq!(Some(f), d.flicker);
+            let gains: Vec<f64> = (0..d.frames).map(|n| b.spec.light_gain(n)).collect();
+            let (lo, hi) = gains
+                .iter()
+                .fold((f64::MAX, f64::MIN), |(l, h), g| (l.min(*g), h.max(*g)));
+            assert!(lo >= 1.0 - f.amp - 1e-12 && hi <= 1.0 + f.amp + 1e-12);
+            // Visible within the clip: at least 1.5 % of swing.
+            assert!(hi - lo > 0.015, "{}: {lo}..{hi}", d.id());
+        }
+        // The CI set and the turf suite stay without it.
+        for set in [Set::Full, Set::Ci] {
+            for d in clip_defs(Suite::P1, set) {
+                assert!(d.flicker.is_none());
+            }
+        }
+        assert!(
+            clip_defs(Suite::Court, Set::Ci)
+                .iter()
+                .all(|d| d.flicker.is_none())
+        );
+        // A shot without flicker has unit gain everywhere.
+        let plain = &defs[2];
+        let b = build(plain, &sport_of(plain)).unwrap();
+        assert!(b.spec.light_flicker.is_none() && b.spec.light_gain(7) == 1.0);
+    }
+
+    /// Review round 1, F2: `eval logo --suite` wants one pose per clip not
+    /// built as a tight shot (28 full, 5 CI).
+    #[test]
+    fn logo_poses_wanted_come_from_the_recipes() {
+        let wanted = |set| {
+            clip_defs(Suite::Court, set)
+                .iter()
+                .filter(|d| d.logo_in_view_expected())
+                .count()
+        };
+        assert_eq!((wanted(Set::Full), wanted(Set::Ci)), (28, 5));
     }
 
     #[test]

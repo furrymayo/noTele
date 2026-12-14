@@ -419,6 +419,14 @@ pub fn shot_json(s: &ShotSpec) -> Value {
             "roll_share": k.roll_share,
         });
     }
+    if let Some(f) = s.light_flicker {
+        v["light_flicker"] = json!({
+            "model": "per-frame light gain = 1 + amp * sin(2 pi hz t + phase_rad), t the frame time; scales the floor illumination and the lights' highlights",
+            "amp": f.amp,
+            "hz": f.hz,
+            "phase_rad": f.phase_rad,
+        });
+    }
     v
 }
 

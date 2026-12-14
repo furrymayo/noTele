@@ -838,8 +838,12 @@ fn shade_pixel(
             if let (Some(ct), Some(c)) = (court, centre)
                 && on_floor
             {
-                // Indoor lighting (D-038 e): gentle falloff, no hard shadow.
-                let f = ct.lighting.factor(c);
+                // Indoor lighting (D-038 e): gentle falloff, no hard shadow;
+                // times the lights' flicker gain where set (M2-14).
+                let mut f = ct.lighting.factor(c);
+                if spec.light_flicker.is_some() {
+                    f *= spec.light_gain(frame);
+                }
                 rgb = [rgb[0] * f, rgb[1] * f, rgb[2] * f];
             }
             if spec.shadow.enabled
@@ -977,7 +981,10 @@ fn gloss_reflection(
     let d = centre_ray.direction;
     let w = court.gloss.weight(-d.z);
     let m = court::mirror(d);
-    let (light, light_rgb) = court::light_highlight(court, p, m);
+    let (mut light, light_rgb) = court::light_highlight(court, p, m);
+    if spec.light_flicker.is_some() {
+        light *= spec.light_gain(frame);
+    }
     let arena = spec.turf.sky_high_rgb;
 
     // Players: supersample where a mirrored box contains the pixel.

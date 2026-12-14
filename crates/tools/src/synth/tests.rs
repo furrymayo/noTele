@@ -395,6 +395,53 @@ fn court_gloss_is_deterministic_and_never_in_the_matte() {
     assert!(clean.matte.iter().all(|m| *m == 0.0));
 }
 
+/// Card M2-14 (review round 1, F3): lighting flicker scales the lit floor
+/// by the frame's light gain and nothing else: with no gloss and no
+/// players every floor pixel is the steady one times the gain, the matte
+/// is unchanged, and pixels off the floor keep their value.
+#[test]
+fn court_flicker_scales_the_lit_floor_by_the_frame_gain() {
+    let sport = preset("bb-nfhs");
+    let opts = Options {
+        floor: FloorKind::Hardwood,
+        gloss: Some(0.0),
+        motion: Motion::Static,
+        occluders: 0,
+        ..Options::default()
+    };
+    let (spec, field) = scene_for(&sport, 5, &opts);
+    let mut flick = spec.clone();
+    flick.light_flicker = Some(super::shot::LightFlicker {
+        amp: 0.05,
+        hz: 7.5,
+        phase_rad: 0.0,
+    });
+    let frame = 5;
+    let g = flick.light_gain(frame);
+    assert!((g - 1.0).abs() > 0.02, "gain {g}");
+    let w = Window {
+        x0: 0,
+        y0: 500,
+        width: 1920,
+        height: 40,
+    };
+    let a = render_frame(&Scene::new(&spec, &field), frame, Shading::Full, w, 4).unwrap();
+    let b = render_frame(&Scene::new(&flick, &field), frame, Shading::Full, w, 4).unwrap();
+    assert_eq!(a.matte, b.matte);
+    let (mut scaled, mut same) = (0usize, 0usize);
+    for (p, q) in a.rgb.iter().zip(&b.rgb) {
+        if p == q {
+            same += 1;
+            continue;
+        }
+        for c in 0..3 {
+            assert!((q[c] - p[c] * g).abs() < 1e-9, "{p:?} -> {q:?}, gain {g}");
+        }
+        scaled += 1;
+    }
+    assert!(scaled > a.rgb.len() / 2, "{scaled} scaled, {same} same");
+}
+
 /// Card M2-11: the turf path is untouched: a turf shot has no court and
 /// no reflection mask.
 #[test]
