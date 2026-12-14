@@ -89,6 +89,13 @@ pub struct CalFrame {
     pub obs: Vec<Observation>,
 }
 
+/// The verifier's configured contrast, in 10-bit luma codes (SPEC §8.3):
+/// a sample hits when its centre differs from both outside samples in the
+/// same direction by at least this. Provisional; card M3-07 tunes it with
+/// evidence. At calibration a marking whose contrast is below twice this is
+/// flagged not verifiable in the venue file.
+pub const DEFAULT_VERIFY_CONTRAST_CODES: f64 = 20.0;
+
 /// Limits and tolerances of a calibration. [`CalSettings::DEFAULT`] holds
 /// the values the card states and justifies (docs/STATUS.md, M2-03).
 #[derive(Clone, Copy, Debug, PartialEq)]
