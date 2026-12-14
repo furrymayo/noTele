@@ -66,9 +66,12 @@ pub struct Observation {
 /// How a frame takes part in the calibration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameRole {
-    /// One step of a zoom sweep with the head locked: the frame's own
-    /// distortion is fitted and becomes a sample of its lens profile.
-    Sweep,
+    /// One step of a zoom sweep with the head locked: every frame of the
+    /// named sweep shares one pan and tilt (the head did not move), so the
+    /// zoom centre fixes the principal point; each frame's own focal length
+    /// and distortion are fitted, and the distortion becomes a sample of its
+    /// lens profile.
+    Sweep { sweep: String },
     /// A frame of the locked shot named here: its distortion comes from the
     /// lens profile, and all frames of the shot share one fixed pose.
     Locked { shot: String },
@@ -202,8 +205,11 @@ pub struct FixedPoseFit {
     pub ptz: Ptz,
     /// The profile's distortion at `ptz.focal_px`.
     pub distortion: RadialDistortion,
-    /// Over `(pan_rad, tilt_rad, ln focal_px)`, given the solved mount and
-    /// lens.
+    /// Over `(pan_rad, tilt_rad, ln focal_px)`: the shot's block of the
+    /// joint calibration covariance (so it carries the mount's, principal
+    /// point's and lens profile's own uncertainty, not only the pose's given
+    /// them), scaled by the fit's residual variance. Conservative when used
+    /// with the recovered mount, which is correlated with it.
     pub covariance: PoseCovariance,
     pub quality: SolveQuality,
     /// The tuning frames it was solved from.
