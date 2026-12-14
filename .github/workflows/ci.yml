@@ -2,7 +2,8 @@
 # software rasterizer (Mesa lavapipe), then the workspace gates and the
 # test-report check (docs/SPEC.md §16, docs/ACCEPTANCE.md §1; card M1-01). The
 # steps live in scripts/ci-local.sh so the identical gate runs on any Linux host
-# without Actions. System packages come from scripts/bootstrap.sh (the --ci
+# without Actions; here it runs as three parallel parts (job gate, D-048).
+# System packages come from scripts/bootstrap.sh (the --ci
 # set: tier 1 plus the FFmpeg CLI and the file backend's GStreamer, D-025,
 # D-026), the one dependency list.
 #
@@ -32,10 +33,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The gate runs as three parallel jobs, one ci-local.sh part each (D-048):
+  # together they run every step and test of `ci-local.sh` (--part all, what
+  # a Linux host runs off Actions). One job holding the whole gate took 20 to
+  # 29 min against its 30 min timeout after M2-14 and was cancelled on slow
+  # runners. No build cache: compiling is about half a minute of the longest
+  # part (D-048). Each part's timeout is about 1.5 times the slowest duration
+  # measured for it (the p95 proxy, D-048), and ci-local.sh warns
+  # (NOTELE_CI_WARN_S) when a part runs past its slowest measured run,
+  # so growth shows as an annotation long before a cancel.
   gate:
-    name: fmt + clippy + test (lavapipe) + gates
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: unit
+            name: "gate unit: fmt + clippy + test (lavapipe) + file/NDI backends"
+            timeout: 15
+            warn_s: 600 # slowest ci-local wall 556 s; job 603 s
+          - part: tools-tests
+            name: "gate tools-tests: notele-tools unit tests"
+            timeout: 20
+            warn_s: 810 # slowest ci-local wall 774 s; job 821 s
+          - part: gates
+            name: "gate gates: workspace gates + T-REPORT (lavapipe)"
+            timeout: 21
+            warn_s: 830 # slowest ci-local wall 792 s; job 831 s
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,10 +79,11 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustc --version
 
-      - name: Gate (scripts/ci-local.sh)
+      - name: Gate (scripts/ci-local.sh --part ${{ matrix.part }})
         env:
           NOTELE_REPORTS: ${{ runner.temp }}/notele-reports
-        run: bash scripts/ci-local.sh --require-swrast --require-ffmpeg --require-gstreamer
+          NOTELE_CI_WARN_S: ${{ matrix.warn_s }}
+        run: bash scripts/ci-local.sh --part ${{ matrix.part }} --require-swrast --require-ffmpeg --require-gstreamer
 
   gst124:
     name: file backend + T-FILEIO on GStreamer 1.24 (ubuntu-24.04, D-012)
