@@ -543,6 +543,7 @@ fn venue_writer_decodes_a_bound_movie_and_persists_reference_evidence() {
         error_model: notele_core::venue::ErrorModel {
             within_px: 0.01,
             between_px: 0.0,
+            between_estimated_px: 0.0,
             clusters: 3,
         },
         iterations: 1,

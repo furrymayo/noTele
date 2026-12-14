@@ -462,8 +462,11 @@ fn report(fit: &Calibration, v: &VenueFile) {
         v.calibration.reflection_points_used
     );
     println!(
-        "calibration error model: within sigma {:.6} px; between sigma {:.6} px; clusters {} (D-049)",
-        fit.error_model.within_px, fit.error_model.between_px, fit.error_model.clusters
+        "calibration error model: within sigma {:.6} px; between sigma used {:.6} px (estimated {:.6} px); clusters {} (D-049)",
+        fit.error_model.within_px,
+        fit.error_model.between_px,
+        fit.error_model.between_estimated_px,
+        fit.error_model.clusters
     );
     for d in &fit.dropped {
         println!("dropped {} {}: {:?}", d.frame, d.label, d.reason);

@@ -1,4 +1,6 @@
 //! Exchangeable marking errors and the joint estimate covariance (D-049).
+//! Fit-absorption-aware moment derivation and implementation: `moments`.
+mod moments;
 use super::super::{CalError, CalInput, ErrorModel, FrameRole, Target, lm};
 use super::joint::{Frame, Joint};
 use std::collections::BTreeMap;
@@ -70,7 +72,8 @@ fn observation_clusters(input: &CalInput, frames: &[Frame], x: &[f64]) -> Vec<Ve
     clusters.into_values().collect()
 }
 
-/// Unbalanced one-way random-effects method of moments, on observation rows.
+/// Reference one-way estimator retained only to measure its absorption bias.
+#[cfg(test)]
 fn components(r: &[f64], clusters: &[Vec<usize>], p: usize) -> Result<ErrorModel, CalError> {
     let n = r.len();
     let g = clusters.len();
@@ -107,6 +110,7 @@ fn components(r: &[f64], clusters: &[Vec<usize>], p: usize) -> Result<ErrorModel
     Ok(ErrorModel {
         within_px: within.sqrt(),
         between_px: between.sqrt(),
+        between_estimated_px: between.sqrt(),
         clusters: g,
     })
 }
@@ -163,10 +167,12 @@ pub(super) fn estimate(joint: &Joint<'_>, fit: &lm::Fit) -> Result<Covariance, C
             detail: "joint information is singular; covariance is undefined".into(),
         })?;
     let clusters = observation_clusters(joint.input, &joint.frames, &fit.x);
-    let model = components(
+    let model = moments::components(
         &fit.residuals[..joint.observation_rows],
         &clusters,
-        inverse.len(),
+        &fit.jacobian[..joint.observation_rows],
+        &inverse,
+        joint.input.settings.bias_floor_px,
     )?;
     let matrix = propagate(
         &inverse,
@@ -194,6 +200,9 @@ pub(super) fn estimate(joint: &Joint<'_>, fit: &lm::Fit) -> Result<Covariance, C
     }
     Ok(Covariance { se, matrix, model })
 }
+
+#[cfg(test)]
+mod moment_tests;
 
 #[cfg(test)]
 mod tests {
