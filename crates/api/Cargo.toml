@@ -5,8 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
+description = "noTele control process: HTTP + WebSocket control API (docs/SPEC.md §14)"
 
 [dependencies]
+notele-core = { path = "../core" }
+notele-ipc = { path = "../ipc" }
+# JSON bodies and the OpenAPI document (already pinned for notele-tools).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# Show files (`format = "notele-show"`), parse-only, as notele-core uses it
+# for sport files (D-021).
+toml.workspace = true
+
+[[bin]]
+name = "notele-control"
+path = "src/bin/notele-control.rs"
 
 [lints]
 workspace = true

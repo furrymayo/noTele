@@ -47,6 +47,9 @@ pub struct GraphicsFile {
     sport_id: String,
     images: Vec<GraphicsImage>,
     graphics: Vec<Graphic>,
+    /// The `name` of each entry of `graphics`, same order (card M5-10: the
+    /// control API shows operators names, not ids).
+    names: Vec<String>,
 }
 
 impl GraphicsFile {
@@ -84,6 +87,11 @@ impl GraphicsFile {
     /// file order, with `taken = false`.
     pub fn graphics(&self) -> &[Graphic] {
         &self.graphics
+    }
+
+    /// The `name` of each graphic in [`GraphicsFile::graphics`], same order.
+    pub fn graphic_names(&self) -> &[String] {
+        &self.names
     }
 }
 
@@ -283,9 +291,13 @@ fn load(sink: &mut Sink<'_>, sport: &SportDefinition) -> Option<GraphicsFile> {
         ..Env::EMPTY
     };
     let mut graphics = Vec::with_capacity(templates.len());
+    let mut names = Vec::with_capacity(templates.len());
     for (i, t) in templates.iter().enumerate() {
         match super::rules::evaluate_template(t, &env) {
-            Ok(Some(g)) => graphics.push(g),
+            Ok(Some(g)) => {
+                graphics.push(g);
+                names.push(t.name.clone());
+            }
             Ok(None) => {}
             Err(message) => {
                 sink.span(t.visible.span, &reader::indexed("graphic", i), message);
@@ -296,6 +308,7 @@ fn load(sink: &mut Sink<'_>, sport: &SportDefinition) -> Option<GraphicsFile> {
         sport_id: sport_id?,
         images,
         graphics,
+        names,
     })
 }
 

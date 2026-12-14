@@ -1,0 +1,731 @@
+//! The TCP server: accepts connections, one thread each, parses requests
+//! (`crate::http`), checks the bearer token, routes through [`Hub::handle`],
+//! upgrades `GET /api/v1/events` to the event socket (`crate::ws`). A
+//! background thread polls the video core (status at 10 Hz) and the render
+//! link (100 Hz), pushes changes to subscribers and writes the control
+//! status block. Blocking I/O with timeouts throughout; no async runtime.
+
+use std::io::{BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use notele_core::time::RunId;
+use notele_ipc::status::STATUS_COUNTERS;
+use notele_ipc::{ProcessRole, StatusWriter};
+
+use crate::api::{Hub, Step, Turn, api_path, run_core};
+use crate::http::{Request, Response, read_request, write_response};
+use crate::ws::{
+    Incoming, MessageReader, WsError, handshake_response, write_close, write_pong, write_text,
+};
+
+/// Most HTTP connections served at once (Companion, the app, a browser).
+pub const MAX_CONNECTIONS: usize = 32;
+/// Idle keep-alive timeout per connection.
+pub const KEEP_ALIVE: Duration = Duration::from_secs(60);
+/// Read timeout while a request is in flight.
+pub const REQUEST_READ: Duration = Duration::from_secs(10);
+/// How often the background thread asks the video core for status.
+pub const VCORE_PERIOD: Duration = Duration::from_millis(100);
+/// How often the render link is polled.
+pub const RENDER_PERIOD: Duration = Duration::from_millis(10);
+/// Event socket `metrics` period.
+pub const METRICS_PERIOD: Duration = Duration::from_secs(1);
+
+/// What the server needs to run.
+pub struct ServerConfig {
+    pub bind: SocketAddr,
+    /// The bearer token; `None` = no authentication (loopback only, by the
+    /// config check).
+    pub token: Option<String>,
+    /// Web origins (`scheme://host[:port]`, lower case) whose pages may use
+    /// the API from a browser. A request or WebSocket upgrade carrying an
+    /// `Origin` header not in this list is refused (403) before anything
+    /// else; one carrying none (Companion, curl) is unaffected. Empty =
+    /// no browser page may call the API.
+    pub cors_origins: Vec<String>,
+    pub shm_prefix: Option<String>,
+}
+
+/// A running server.
+pub struct Server {
+    pub local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+    poll_thread: Option<JoinHandle<()>>,
+    pub hub: Arc<Mutex<Hub>>,
+}
+
+struct Shared {
+    hub: Arc<Mutex<Hub>>,
+    token: Option<String>,
+    cors_origins: Vec<String>,
+    stop: Arc<AtomicBool>,
+    connections: AtomicUsize,
+}
+
+impl Server {
+    /// Binds and starts the threads. Fails if the port or the status block
+    /// cannot be had.
+    pub fn start(cfg: ServerConfig, hub: Hub) -> Result<Server, String> {
+        let listener =
+            TcpListener::bind(cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
+        let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        // Blocking accept: a connection is served the moment it arrives (a
+        // polled accept costs a sleep quantum per request, 5 to 15 ms on
+        // macOS). `stop()` wakes the thread by connecting to the port.
+        let status = match &cfg.shm_prefix {
+            Some(prefix) => {
+                let names = notele_ipc::names::ShmNames::new(prefix).map_err(|e| e.to_string())?;
+                let (w, _attach) = StatusWriter::open_or_create(
+                    &names.status(ProcessRole::Control, None),
+                    ProcessRole::Control,
+                    None,
+                )
+                .map_err(|e| format!("status block: {e}"))?;
+                Some(w)
+            }
+            None => None,
+        };
+        let hub = Arc::new(Mutex::new(hub));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            hub: hub.clone(),
+            token: cfg.token,
+            cors_origins: cfg.cors_origins,
+            stop: stop.clone(),
+            connections: AtomicUsize::new(0),
+        });
+        let accept_shared = shared.clone();
+        let accept_thread = std::thread::Builder::new()
+            .name("notele-http".into())
+            .spawn(move || accept_loop(listener, accept_shared))
+            .map_err(|e| e.to_string())?;
+        let poll_hub = hub.clone();
+        let poll_stop = stop.clone();
+        let poll_thread = std::thread::Builder::new()
+            .name("notele-poll".into())
+            .spawn(move || poll_loop(poll_hub, poll_stop, status))
+            .map_err(|e| e.to_string())?;
+        Ok(Server {
+            local_addr,
+            stop,
+            accept_thread: Some(accept_thread),
+            poll_thread: Some(poll_thread),
+            hub,
+        })
+    }
+
+    /// Asks the threads to stop and waits for them (open connections end at
+    /// their next read timeout or request).
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.accept_thread.take() {
+            // Wake the blocking accept; the loop sees the flag and ends.
+            if let Ok(s) = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(200))
+            {
+                drop(s);
+            }
+            let _ = t.join();
+        }
+        if let Some(t) = self.poll_thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// Blocks until `stop` is set (by a signal handler) and the threads end.
+    pub fn wait(&mut self) {
+        while !self.stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.stop();
+    }
+
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+    while !shared.stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if shared.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    let mut s = stream;
+                    let _ = write_response(
+                        &mut s,
+                        &Response::json_error(503, "busy", "too many connections", None),
+                        true,
+                    );
+                    continue;
+                }
+                shared.connections.fetch_add(1, Ordering::SeqCst);
+                let conn_shared = shared.clone();
+                let spawned = std::thread::Builder::new()
+                    .name(format!("notele-conn-{}", peer.port()))
+                    .spawn(move || {
+                        serve_connection(stream, &conn_shared);
+                        conn_shared.connections.fetch_sub(1, Ordering::SeqCst);
+                    });
+                if spawned.is_err() {
+                    shared.connections.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Constant-time comparison of the presented token with the configured one.
+fn token_ok(presented: &str, expected: &str) -> bool {
+    let a = presented.as_bytes();
+    let b = expected.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i % b.len().max(1)).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn authorised(req: &Request, token: Option<&str>) -> bool {
+    let Some(expected) = token else {
+        return true;
+    };
+    match req.header("authorization") {
+        Some(v) => match v.split_once(' ') {
+            Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") => {
+                token_ok(t.trim(), expected)
+            }
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// What the request's `Origin` header says about where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OriginCheck {
+    /// No `Origin` header: not a browser page (Companion, curl, the app).
+    Absent,
+    /// A browser page on a listed origin; echo it in
+    /// `Access-Control-Allow-Origin`.
+    Allowed(String),
+    /// A browser page on any other origin (a web page open on the control
+    /// host is the attacker here: the default loopback bind has no token).
+    Forbidden(String),
+}
+
+/// Browsers send `Origin` on every cross-origin request, on every POST and
+/// on every WebSocket upgrade; the comparison is ASCII case-insensitive on
+/// the whole serialised origin (`scheme://host[:port]`). A request with
+/// more than one `Origin` header is refused outright: no browser sends
+/// that, and the gate must not depend on which copy a reader picks.
+fn origin_check(req: &Request, allowed: &[String]) -> OriginCheck {
+    let mut origins = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        .map(|(_, v)| v.as_str());
+    let first = origins.next();
+    if origins.next().is_some() {
+        return OriginCheck::Forbidden("(more than one Origin header)".to_owned());
+    }
+    match first {
+        None => OriginCheck::Absent,
+        Some(o) => {
+            let o = o.trim();
+            if allowed.iter().any(|a| a.eq_ignore_ascii_case(o)) {
+                OriginCheck::Allowed(o.to_owned())
+            } else {
+                OriginCheck::Forbidden(o.to_owned())
+            }
+        }
+    }
+}
+
+/// Adds the CORS headers for an allowed origin; a request without one gets
+/// none (there is no `*`).
+fn with_cors(resp: Response, origin: Option<&str>, preflight: bool) -> Response {
+    let Some(o) = origin else {
+        return resp;
+    };
+    let resp = resp
+        .with_header("Access-Control-Allow-Origin", o)
+        .with_header("Vary", "Origin");
+    if preflight {
+        resp.with_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+            .with_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type",
+            )
+    } else {
+        resp
+    }
+}
+
+fn serve_connection(stream: TcpStream, shared: &Shared) {
+    let t_accept = Instant::now();
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(KEEP_ALIVE));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Ok(read_side) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_side);
+    let mut writer = stream;
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let req = match read_request(&mut reader) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(resp) = e.response() {
+                    let _ = write_response(&mut writer, &resp, true);
+                }
+                return;
+            }
+        };
+        let t_read = Instant::now();
+        let _ = writer.set_read_timeout(Some(REQUEST_READ));
+        let close = req.wants_close();
+        // Origin first: a browser page on an unlisted origin gets nothing,
+        // not a preflight, not a 401 to probe, not an event socket.
+        let origin = match origin_check(&req, &shared.cors_origins) {
+            OriginCheck::Absent => None,
+            OriginCheck::Allowed(o) => Some(o),
+            OriginCheck::Forbidden(o) => {
+                log(&format!(
+                    "refused {} {} from origin {:?}: not in [api] cors_origins",
+                    req.method,
+                    req.path,
+                    o.chars().take(128).collect::<String>()
+                ));
+                let resp = Response::json_error(
+                    403,
+                    "forbidden_origin",
+                    "this web origin may not use the API; list it in [api] cors_origins",
+                    None,
+                );
+                let _ = write_response(&mut writer, &resp, true);
+                return;
+            }
+        };
+        if req.method == "OPTIONS" {
+            let resp = with_cors(
+                Response::new(204, "text/plain", Vec::new())
+                    .with_header("Allow", "GET, POST, PUT, OPTIONS"),
+                origin.as_deref(),
+                true,
+            );
+            if write_response(&mut writer, &resp, close).is_err() || close {
+                return;
+            }
+            continue;
+        }
+        if !authorised(&req, shared.token.as_deref()) {
+            let resp = with_cors(
+                Response::json_error(401, "unauthorized", "a bearer token is required", None)
+                    .with_header("WWW-Authenticate", "Bearer"),
+                origin.as_deref(),
+                false,
+            );
+            let _ = write_response(&mut writer, &resp, true);
+            return;
+        }
+        let Some(path) = api_path(&req.path) else {
+            let resp = with_cors(
+                Response::json_error(
+                    404,
+                    "not_found",
+                    "paths are under /api/v1 (see /api/v1/openapi.json)",
+                    None,
+                ),
+                origin.as_deref(),
+                false,
+            );
+            if write_response(&mut writer, &resp, close).is_err() || close {
+                return;
+            }
+            continue;
+        };
+        if path == "/events" && req.method == "GET" && req.is_websocket_upgrade() {
+            let resp = handshake_response(&req);
+            if resp.status != 101 {
+                let _ = write_response(&mut writer, &resp, true);
+                return;
+            }
+            if write_response(&mut writer, &resp, false).is_err() {
+                return;
+            }
+            serve_events(reader, writer, shared);
+            return;
+        }
+        // The state step, under the hub lock; then any core command outside
+        // it (a stalled core must not hold up /health or the next CLEAN's
+        // render publish), in request order; then the reply step.
+        let now = crate::now_ms();
+        let step = {
+            let Some(mut hub) = lock_hub(shared, &mut writer) else {
+                return;
+            };
+            let step = hub.begin(&req, path, now);
+            hub.push_events(now);
+            match step {
+                Step::Done(r, o) => Ok((r, o)),
+                Step::Core { pending, ticket } => Err((pending, ticket, hub.vcore.clone())),
+            }
+        };
+        let mut t_core = None;
+        let (resp, outcome) = match step {
+            Ok(done) => done,
+            Err((pending, ticket, vcore)) => {
+                let t0 = Instant::now();
+                let result = {
+                    let _turn = Turn::take(ticket);
+                    run_core(vcore.as_ref(), &pending)
+                };
+                t_core = Some(t0.elapsed());
+                let now = crate::now_ms();
+                let Some(mut hub) = lock_hub(shared, &mut writer) else {
+                    return;
+                };
+                let out = hub.finish(pending, result, now);
+                hub.push_events(now);
+                out
+            }
+        };
+        let t_handled = Instant::now();
+        let resp = with_cors(resp, origin.as_deref(), false);
+        let written = write_response(&mut writer, &resp, close);
+        if trace_enabled() {
+            log(&format!(
+                "{} {} -> {} in {:.2} ms (accept->request {:.2}, handle {:.2}{}, write {:.2}){}",
+                req.method,
+                req.path,
+                resp.status,
+                t_accept.elapsed().as_secs_f64() * 1e3,
+                (t_read - t_accept).as_secs_f64() * 1e3,
+                (t_handled - t_read).as_secs_f64() * 1e3,
+                t_core.map_or(String::new(), |d| format!(
+                    " of which core {:.2}",
+                    d.as_secs_f64() * 1e3
+                )),
+                t_handled.elapsed().as_secs_f64() * 1e3,
+                if outcome.scene_changed {
+                    " scene changed"
+                } else {
+                    ""
+                },
+            ));
+        }
+        if written.is_err() || close {
+            return;
+        }
+        let _ = writer.set_read_timeout(Some(KEEP_ALIVE));
+    }
+}
+
+/// Locks the hub; on a poisoned lock answers 500 and gives up the
+/// connection.
+fn lock_hub<'a>(
+    shared: &'a Shared,
+    writer: &mut TcpStream,
+) -> Option<std::sync::MutexGuard<'a, Hub>> {
+    match shared.hub.lock() {
+        Ok(h) => Some(h),
+        Err(_) => {
+            let _ = write_response(
+                writer,
+                &Response::json_error(500, "internal", "state lock poisoned", None),
+                true,
+            );
+            None
+        }
+    }
+}
+
+/// `NOTELE_CONTROL_TRACE=1` logs one line per request with its timings.
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NOTELE_CONTROL_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// The event socket: pushes subscriber messages, answers pings, ends on
+/// close or error.
+fn serve_events(mut reader: BufReader<TcpStream>, mut writer: TcpStream, shared: &Shared) {
+    let rx: mpsc::Receiver<String> = match shared.hub.lock() {
+        Ok(mut h) => h.subscribe(crate::now_ms()),
+        Err(_) => return,
+    };
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(20)));
+    let mut frames = MessageReader::new();
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            let _ = write_close(&mut writer, 1001, "server stopping");
+            return;
+        }
+        // Outgoing first.
+        loop {
+            match rx.try_recv() {
+                Ok(m) => {
+                    if write_text(&mut writer, &m).is_err() {
+                        return;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = write_close(&mut writer, 1001, "server stopping");
+                    return;
+                }
+            }
+        }
+        // Incoming (20 ms timeout).
+        match frames.read(&mut reader) {
+            Ok(Incoming::Ping(p)) => {
+                if write_pong(&mut writer, &p).is_err() {
+                    return;
+                }
+            }
+            Ok(Incoming::Close(code, _)) => {
+                let _ = write_close(&mut writer, code.unwrap_or(1000), "");
+                return;
+            }
+            Ok(Incoming::Text(t)) if t.trim() == "ping" => {
+                if write_text(&mut writer, "{\"type\":\"pong\"}").is_err() {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(WsError::Timeout) => {}
+            Err(WsError::TooLarge) => {
+                let _ = write_close(&mut writer, 1009, "message too large");
+                return;
+            }
+            Err(WsError::Protocol(m)) => {
+                let _ = write_close(&mut writer, 1002, m);
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<StatusWriter>) {
+    let mut last_vcore = Instant::now() - VCORE_PERIOD;
+    let mut last_metrics = Instant::now();
+    let mut last_status = Instant::now() - Duration::from_millis(100);
+    let run = RunId(u64::from(std::process::id()));
+    // The video-core client, shared with the request handlers (api::Hub).
+    let vcore = match hub.lock() {
+        Ok(h) => h.vcore.clone(),
+        Err(_) => return,
+    };
+    while !stop.load(Ordering::SeqCst) {
+        let now = crate::now_ms();
+        // Video core: status at 10 Hz, pushes drained in between. The round
+        // trip happens outside the hub lock so a request (CLEAN above all)
+        // never queues behind it.
+        let mut vcore_result: Option<Result<notele_ipc::vcore::Reply, crate::vcore::VcoreError>> =
+            None;
+        if let Some(vc) = &vcore
+            && let Ok(mut vc) = vc.lock()
+        {
+            if last_vcore.elapsed() >= VCORE_PERIOD {
+                last_vcore = Instant::now();
+                vcore_result = Some(vc.status());
+            } else {
+                // Counters pushes refresh nothing yet; a full status comes
+                // at the next tick.
+                let _ = vc.poll();
+            }
+        }
+        {
+            let Ok(mut h) = hub.lock() else {
+                return;
+            };
+            match vcore_result {
+                Some(Ok(r)) => h.control.note_vcore(now, r.status),
+                Some(Err(e)) => h.control.note_vcore_error(now, e.to_string()),
+                None => {}
+            }
+            // Render link: accept, read reports, publish on connect.
+            let snapshot = h.control.snapshot();
+            let thresholds = h.control.thresholds();
+            let mut gate_changed = false;
+            if let Some(link) = &mut h.render
+                && let Ok(p) = link.poll(&snapshot, &thresholds)
+            {
+                let connected = link.client_count() > 0;
+                if p.connected > 0 || p.dropped > 0 {
+                    h.control.note_render_connected(now, connected);
+                }
+                if let Some(r) = p.report {
+                    gate_changed = h.control.note_gate_report(now, r);
+                }
+            }
+            if gate_changed {
+                h.push_gate();
+            }
+            h.push_events(now);
+            if last_metrics.elapsed() >= METRICS_PERIOD {
+                last_metrics = Instant::now();
+                h.push_metrics(now);
+            }
+            if last_status.elapsed() >= Duration::from_millis(100)
+                && let Some(w) = &mut status
+            {
+                last_status = Instant::now();
+                let mut counters = [0u64; STATUS_COUNTERS];
+                counters[0] = h.control.revision();
+                counters[1] = h.control.taken().len() as u64;
+                counters[2] = u64::from(h.control.output() == crate::state::OutputMode::Clean);
+                counters[3] = h.control.alarms(now).len() as u64;
+                counters[4] = u64::from(h.control.vcore().connected);
+                counters[5] = u64::from(h.control.render().connected);
+                let _ = w.beat(run, 1, None, &counters);
+            }
+        }
+        std::thread::sleep(RENDER_PERIOD);
+    }
+}
+
+/// Writes one line to stderr with the process name, as the other processes
+/// do.
+pub fn log(line: &str) {
+    let _ = writeln!(std::io::stderr(), "notele-control: {line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_comparison() {
+        assert!(token_ok("abcdefgh", "abcdefgh"));
+        assert!(!token_ok("abcdefgi", "abcdefgh"));
+        assert!(!token_ok("abcdefg", "abcdefgh"));
+        assert!(!token_ok("", "abcdefgh"));
+        assert!(!token_ok("abcdefghabcdefgh", "abcdefgh"));
+        let r = |h: Option<&str>| Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: vec![],
+            headers: h
+                .map(|v| vec![("authorization".to_owned(), v.to_owned())])
+                .unwrap_or_default(),
+            body: vec![],
+        };
+        assert!(authorised(&r(None), None));
+        assert!(!authorised(&r(None), Some("secret12")));
+        assert!(authorised(&r(Some("Bearer secret12")), Some("secret12")));
+        assert!(authorised(&r(Some("bearer secret12")), Some("secret12")));
+        assert!(!authorised(&r(Some("Basic secret12")), Some("secret12")));
+        assert!(!authorised(&r(Some("Bearer wrong123")), Some("secret12")));
+    }
+
+    #[test]
+    fn origin_gate_and_cors_headers() {
+        let r = |origin: Option<&str>| Request {
+            method: "POST".into(),
+            path: "/api/v1/take".into(),
+            query: vec![],
+            headers: origin
+                .map(|v| vec![("origin".to_owned(), v.to_owned())])
+                .unwrap_or_default(),
+            body: vec![],
+        };
+        let allowed = vec!["http://localhost:8000".to_owned()];
+        // Companion and curl send no Origin: unaffected, whatever the list.
+        assert_eq!(origin_check(&r(None), &[]), OriginCheck::Absent);
+        assert_eq!(origin_check(&r(None), &allowed), OriginCheck::Absent);
+        // A browser page: refused unless listed; the match ignores ASCII case.
+        assert_eq!(
+            origin_check(&r(Some("http://evil.example")), &[]),
+            OriginCheck::Forbidden("http://evil.example".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("http://evil.example")), &allowed),
+            OriginCheck::Forbidden("http://evil.example".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("null")), &allowed),
+            OriginCheck::Forbidden("null".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("http://localhost:8000")), &allowed),
+            OriginCheck::Allowed("http://localhost:8000".into())
+        );
+        assert_eq!(
+            origin_check(&r(Some("HTTP://LocalHost:8000")), &allowed),
+            OriginCheck::Allowed("HTTP://LocalHost:8000".into())
+        );
+        // A different port is a different origin.
+        assert!(matches!(
+            origin_check(&r(Some("http://localhost:8001")), &allowed),
+            OriginCheck::Forbidden(_)
+        ));
+        // Two Origin headers (no browser sends that) are refused whichever
+        // comes first, even when one is listed.
+        let mut two = r(Some("http://localhost:8000"));
+        two.headers
+            .push(("Origin".to_owned(), "http://evil.example".to_owned()));
+        assert!(matches!(
+            origin_check(&two, &allowed),
+            OriginCheck::Forbidden(_)
+        ));
+        two.headers.reverse();
+        assert!(matches!(
+            origin_check(&two, &allowed),
+            OriginCheck::Forbidden(_)
+        ));
+        // Headers: none without an origin, never `*`; echoed for an allowed
+        // one; the preflight extras only on OPTIONS.
+        let plain = with_cors(Response::json(200, &serde_json::json!({})), None, false);
+        assert!(
+            plain
+                .headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("access-control-allow-origin"))
+        );
+        let cors = with_cors(
+            Response::json(200, &serde_json::json!({})),
+            Some("http://localhost:8000"),
+            false,
+        );
+        let find = |resp: &Response, name: &str| {
+            resp.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(
+            find(&cors, "access-control-allow-origin").as_deref(),
+            Some("http://localhost:8000")
+        );
+        assert_eq!(find(&cors, "vary").as_deref(), Some("Origin"));
+        assert!(find(&cors, "access-control-allow-methods").is_none());
+        let pre = with_cors(
+            Response::new(204, "text/plain", Vec::new()),
+            Some("http://localhost:8000"),
+            true,
+        );
+        assert_eq!(
+            find(&pre, "access-control-allow-headers").as_deref(),
+            Some("Authorization, Content-Type")
+        );
+    }
+}

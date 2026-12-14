@@ -381,7 +381,7 @@ fn court_clip_defs(set: Set) -> Vec<ClipDef> {
         Set::Full => vec![
             // Lighting flicker (ACCEPTANCE §10.1): the 120 Hz lamp
             // ripple's slow beat against 2 x 59.94 frames, and a faster
-            // driver ripple aliased by the frame rate (D-040 i).
+            // driver ripple aliased by the frame rate (D-046 i).
             court(st, "bb-ncaa", &[], 2101, 60, Static, 0, None, Plain)
                 .with_flicker(FLICKER_BEAT.0, FLICKER_BEAT.1),
             court(st, "bb-nfhs", &[], 2102, 60, Static, 0, None, Plain)
@@ -459,7 +459,7 @@ fn court_clip_defs(set: Set) -> Vec<ClipDef> {
     }
 }
 
-/// Flicker of the `SYN-BB-STATIC` rows, `(amp, hz)` (D-040 i): the beat
+/// Flicker of the `SYN-BB-STATIC` rows, `(amp, hz)` (D-046 i): the beat
 /// of 120 Hz lamp ripple against twice the frame rate (`120 - 2 * 60000 /
 /// 1001` Hz, 0.12 Hz) at 3 %, and a 5 % ripple at 7.5 Hz (a driver's
 /// ripple aliased by the frame rate: eight frames a period).

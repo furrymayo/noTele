@@ -673,6 +673,12 @@ dependencies = [
 [[package]]
 name = "notele-api"
 version = "0.0.0"
+dependencies = [
+ "notele-core",
+ "notele-ipc",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "notele-app"
