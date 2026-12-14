@@ -44,15 +44,18 @@ render_one() { # dir args...
 render_case() { # preset seed lane ft
   local p=$1 s=$2 lane=$3 ft=$4 d="$OUT/$1-s$2"
   mkdir -p "$d"
+  # Both sweeps zoom in on the near free-throw circle (dense paint at the
+  # tight end; a sweep onto bare floor leaves too few features to fit), and
+  # cover every focal the locked shots use (the profile refuses outside it).
   render_one "$d/sweep" --preset "$p" --seed "$s" --motion sweep --steps 5 \
-    --focal-range 1800:7200 --frames 102 --occluders 0
+    --focal-range 1800:6000 --aim "-$ft,0" --frames 102 --occluders 0
   render_one "$d/sweep-x2" --preset "$p" --seed "$s" --motion sweep --steps 5 \
-    --focal-range 1800:7200 --frames 102 --occluders 0 --extender 2
+    --focal-range 1800:4500 --aim "-$ft,0" --frames 102 --occluders 0 --extender 2
   render_one "$d/wide" --preset "$p" --seed "$s" --motion static --focal 1900 \
     --aim 0,0 --frames 30 --occluders 4
   render_one "$d/medium" --preset "$p" --seed "$s" --motion static --focal 3200 \
     --aim "$lane,0" --frames 30 --occluders 4
-  render_one "$d/tight" --preset "$p" --seed "$s" --motion static --focal 6000 \
+  render_one "$d/tight" --preset "$p" --seed "$s" --motion static --focal 5000 \
     --aim "$ft,0" --frames 30 --occluders 4
   render_one "$d/pan" --preset "$p" --seed "$s" --motion pan --focal 2500 \
     --frames 60 --occluders 0
