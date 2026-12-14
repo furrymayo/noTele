@@ -1240,3 +1240,87 @@ The average may sit within 1.5 ticks of 60000/1001 over the file, and only when 
 - At a coarse timescale (1/600) a short clip cannot tell 59.94 from 60.00 by its average (the difference is about a tick per 2 s); such a file is judged on its declared `r_frame_rate`, and from about 2.5 s on the average refuses it. Conversely ffprobe guesses `r_frame_rate` 60/1 for a 15-frame 59.94 clip at 1/600, so a very short coarse-timescale clip is refused as 60 fps (120 frames read correctly).
 - A click just past a tangent junction is not refused by the snap; `simulate` avoids it and the RUNBOOK tells the annotator.
 - Measured on this Mac only: the Linux CI run is the gate of record.
+
+## M2-03 venue calibration integration (2026-12-14; synthetic proof BLOCKED)
+
+The integration commands are implemented; the prescribed rendered proof is NOT passed. No acceptance tolerance, seed, annotation coordinate, solver rejection rule or existing test was changed to get past a refusal. **real-footage acceptance (T-ACC-REAL, court) PENDING M2-13b**.
+
+### Delivered tooling
+
+- `calibrate venue --sport <file> --preset ncaa|nfhs|nba --annotations <DIR> --out <venue.toml>` resolves the sport/overrides and annotation identity, requires the strict `calibration.toml` plan, converts tuning observations only, and calls the core joint solver. Held-out coordinates are never converted for the solve. It reports per-frame fits, per-step distortion/errors/residuals, principal point, mount, crown decision, fixed-pose covariance, drops/skips/reflections and notes. A refusal also prints the input's scalar-row and distinct-label coverage.
+- Fixed shots decode their hash-bound tuning video, select at most 64 size-32 crops inside the projected field and outside tuning occluders/reflections and sport default logo boxes, and self-check their NCC references. Fewer than eight patches is a gate-cut note, not a calibration refusal. The sport's `logo_box_*` constants are exposed through the existing `synth::logo_boxes` helper and are excluded; a sport without them gets a note. Every measured in-view `Line` contrast uses polarity-free luma sampling at no more than 0.25 m spacing and the configured verifier contrast (default 20 codes; required calibration contrast 40 codes). This is not evidence that the provisional verifier setting is right on real paint.
+- The writer creates one deterministic, separate lens TOML per optic, relative `lenses/<id>.toml` references with exact-byte SHA-256, and the venue TOML. Individual files are replaced atomically; the multi-file set is not a filesystem transaction (an interrupted replacement fails the reader's hash check). Revision is explicit, otherwise previous parsable revision plus one, otherwise one.
+- `calibrate compare --venue <file> --annotations <DIR>` is synthetic-only. It compares mount, principal point and profile displacement, checks every fixed shot on held-out truth, reports 2D floor error and covariance honesty, and fails on any bound. Distortion is checked at 64 log-spaced recovered focals with the exact radial maximum, including an interior stationary radius, through the greater of the two profiles' corner radii. Extender truth uses `ShotSpec::optics_at`. Estimated focal endpoints just outside truth's table use the truth endpoint value, explicitly stated in the report; recovered optics never extrapolate.
+- `eval acc-real --hand --venue <file> --annotations <DIR>` opens only provenance-listed held-out files (tuning files need not exist), verifies sport, split, clip bytes and lens bytes, keeps locked poses fixed, and uses core `solve_frame_pose` for moving/sweep frames. All held-out observations are evaluated with the core residual definition, with no evaluation-side rejection. Results are grouped by shot or optic/focal bin (+/-5%). Synthetic directories with incomplete truth are refused, never labelled court evidence.
+- Core addition: `solve::frame_residuals` exposes the existing residual evaluator for held-out scoring; no second solver/projection and no public type or existing solve behaviour changed. `fixed_in_integration`: no defect fix to packages A/B/C was necessary to explain the observed sparse-input refusals.
+
+Schema limitation requiring a decision: SPEC §9.2 / D-047 and the existing `plan_refuses_non_locked_shot` test forbid `shot` on sweep files. The integration's sweep role uses `shot` when present in a `PlanFile`, otherwise the optic id, but schema-1 TOML cannot express the optional named-sweep case requested in package D. That case is NOT delivered; the existing schema/test was not weakened. The proof plan uses one unnamed sweep per optic and does not hit this conflict.
+
+### Prescribed rendered proof: measured result, not a success table
+
+Command (developer evidence, after `cargo build --release -p notele-tools`):
+
+```sh
+bash scripts/calib-synth-proof.sh "$NOTELE_DATA/calibration-proof" calibrate
+```
+
+The calibration replay invoked neither render nor annotation. However, the shared proof directory was being changed by a separate live process: the 01:55 replay saw updated NCAA annotations (nine extender frames rather than the earlier five), and inspection then found the NFHS annotations removed while another `notele-tools synth` process was re-rendering its extender sweep with `--focal-range 1800:4500 --aim -7.01,0`. Those are not the script's prescribed original render settings. No immutable replay or accepted replacement fixture is claimed. Earlier log entries refused NCAA at two usable extender frames; the table below records the latest observed replay, not that older snapshot. The last run exited **1**, with both positive cases refused before any venue was written. Therefore compare and acc-real were not run on these cases, and no recovered values, residual RMS, crown fit, patch counts, fixed-pose accuracy or covariance-honesty numbers are available for this rendered proof. The script preserves `ann` and makes `calibration-ann`, changing only clip paths from dataset-root-relative to annotation-directory-relative.
+
+| Case | Base sweep frames meeting input row/label minimum | Extender sweep frames meeting input minimum | Positive calibration result |
+|---|---|---|---|
+| bb-ncaa, seed 7 | 8 of 9 annotated frames | 6 of 9 annotated frames | REFUSED: `locked shot tight: focal 5999.2 px is outside its lens profile's range` |
+| bb-nfhs, seed 11 | 5 of 9 annotated frames | 3 of 6 annotated frames | REFUSED: `lens lens1: no usable zoom range: 2 usable sweep frames after initialisation or rejection` |
+
+The unchanged minimum is eight scalar residuals from at least three labels per usable frame, and at least three usable sweep frames per lens. In the latest NCAA replay, base frames 3/15/27/39/51/63/75/87/99 have 18/20/19/15/6/15/22/20/19 scalar residuals, and extender frames have 18/13/6/11/5/8/6/13/19. The fitted profile still cannot support the locked tight shot. NFHS base frames 3/15/27/39/51/63/75/87/99 have 16/9/7/6/3/7/8/12/14 rows before initialisation/rejection. Sparse annotations, especially at tight zooms, prevent this fixture from proving lens recovery; input coverage alone also does not guarantee usable post-initialisation evidence. The log retains all coverage and refusal details. No claim is made that all lost coverage is a solver defect, that a different seed fixes it, or that concurrent replacement of the fixtures constitutes the prescribed proof.
+
+Truth reference from the supplied clips' `clip.json` (not fitted results):
+
+| Quantity | bb-ncaa seed 7 truth | bb-nfhs seed 11 truth | Recovered, either case |
+|---|---|---|---|
+| Rotation centre x/y/z, m | (-3.921407953, -18.976124764, 7.706116612) | (-1.524071099, -17.086296394, 7.275377172) | unavailable: calibration refused |
+| Roll/pitch, rad | (-0.000498027311, -0.002623946963) | (-0.003506095411, 0.000543890241) | unavailable |
+| Nodal offset, m | 0.15 | 0.15 | unavailable |
+| Principal point u/v, px (base optic) | (959.743624034, 538.624613913) | (956.804115832, 542.239856365) | unavailable |
+| Surface | Flat | Flat | crown h +/- se and decision unavailable |
+
+The intended recovered-vs-true bounds remain unchanged:
+
+| Quantity | Bound, applied per preset/optic/shot as appropriate | Reason |
+|---|---|---|
+| Rotation centre | each axis <= 0.05 m | A 5 cm projection-centre error moves a court point by about 2 in before pose re-solve; reprojection below is binding. |
+| Roll, pitch | each <= 0.5 mrad | Constrains the shared mount attitude, rather than letting per-shot poses hide an incorrect mount. |
+| Nodal offset | <= 0.05 m | Same 5 cm projection-centre budget; locked-head-only separability remains unproven on real data. |
+| Principal point | each axis <= 0.5 px per lens | SPEC §4.6: constant over zoom. |
+| Distortion over focal | maximum radial pixel displacement <= 1.0 px at 64 log-spaced focals | Controls image error across zoom, not just agreement of coefficients at steps. |
+| Crown | Flat decision on these flat courts; report h +/- se | D-031 h: adopt only above twice its standard error and 5 mm. |
+| Fixed-pose held-out truth | RMS <= 0.5 px; max <= 1.5 px, every shot | Far inside T-ACC-REAL's 2.5 px; visible line/arc and logo-outline stations at 0.25 m; 2D field inches also reported. |
+| Covariance honesty | print e^T C^-1 e, 3 dof; informational | Exposes uncertainty behaviour without inventing a single-run pass threshold. |
+
+Fixed-pose T-ACC (synthetic), per zoom position:
+
+| Preset | Wide | Medium | Tight |
+|---|---|---|---|
+| bb-ncaa, seed 7 | NOT MEASURED | NOT MEASURED | NOT MEASURED |
+| bb-nfhs, seed 11 | NOT MEASURED | NOT MEASURED | NOT MEASURED |
+
+Refusals demonstrated independently of a successful positive calibration:
+
+- Single-step plan: exit 1 with `1 usable sweep frames`, both presets.
+- At most three retained annotated positions per frame (original spot/trace types retained): exit 1 with `too few observations: no usable frames`, both presets. Where the source has fewer than three positions, no evidence is invented to make three.
+- Short-zoom replay: NCAA exits 1 for the intended range reason, `4 sweep frames spanning ratio 1.351099450053505`. NFHS exits 1 for only `2 usable sweep frames after initialisation or rejection`: **NOT PROVEN as its range-specific refusal**. The script requires `spanning ratio` and marks that unexpected reason FAIL instead of counting any exit 1 as success. The prescribed five-step 4x sweep's adjacent holds span sqrt(2) = 1.414213562373095, not the requested 1.2x (`printf 'sqrt(2)\n' | bc -l`); the replay keeps the adjacent wide pair on both directions, giving four frames. No claim is made that an exact 1.2x rendered demo ran. Package A's unchanged short-range unit test still passes.
+
+### Integration checks and remaining work
+
+`cargo test -p notele-tools calibrate::`: 25 passed, 0 failed, 0 ignored in 0.24 s on the developer host. The integration adds 14 tests to the 11 existing calibration-helper tests, plus one core residual test. Tests cover identity, held-out isolation, byte hashes, revisions, unchanged locked poses, missing truth, 0.25 m sampling, radial interior extrema, masks/logo exclusion, and a real 192x108 v210 movie decoded through FFmpeg. That movie is deliberately constant-luma: its writer/decoder test measures zero useful stillness patches and zero line contrast and checks that gate-cut notes/not-verifiable flags persist. Its supplied fit is a unit-test fixture, NOT recovered calibration evidence and NOT a substitute for the rendered proof.
+
+`cargo test -p notele-core`: 238 passed, 0 failed, 2 pre-existing ignored; `cargo test -p notele-tools eval::`: 7 passed, 0 failed. fmt and workspace clippy pass. `lint-types` reports `foreign_geometry_types = 0` (developer evidence, not CI-class T-CONV.static); hygiene passes. Final-head results are in the integration handoff.
+
+NOT proven / NOT done:
+
+- The prescribed positive synthetic proof and its per-preset recovered accuracy, crown fits, residuals and fixed-shot T-ACC numbers: blocked as above. Need sufficient tuning annotation coverage across a genuine zoom range, without using held-out annotations or relaxing gates.
+- Exact 1.2x rendered refusal and range-specific refusal on this sparse set.
+- Optional named sweep in schema-1 TOML: conflicts with D-047 and its unchanged refusal test; needs a schema decision.
+- Real clips; real lens/extender calibration; **real-footage acceptance (T-ACC-REAL, court) PENDING M2-13b**.
+- Real stillness-patch behaviour (M3-07), the verifier's contrast value (M3-07), and nodal-offset separability on a locked-head-only real set.
+- `composite --venue` (package D6): not started because D1-D5's positive proof is not green. Existing compositor behaviour is untouched.
+- Linux CI, GPU/hardware, survey fitting, floor-plate/keyer integration and real-footage acceptance are not claimed by this integration.
