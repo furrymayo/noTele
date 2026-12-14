@@ -145,10 +145,9 @@ impl LensFile {
                     .samples
                     .iter()
                     .map(|sample| {
-                        // Report knots are geometric means of contiguous
-                        // sorted steps. Recover that membership from the actual
-                        // knot, not a second hard-coded merge tolerance (which
-                        // disagrees with chains and custom focal_end_ratio).
+                        // Report knots are geometric means of contiguous,
+                        // span-bounded steps. Preserve their actual membership
+                        // here instead of regrouping with an independent ratio.
                         let target = sample.focal_px.ln();
                         let tolerance = 8.0 * f64::EPSILON * target.abs().max(1.0);
                         let mut sum = 0.0;
@@ -210,7 +209,7 @@ mod tests {
     use crate::venue::StepFit;
 
     #[test]
-    fn chained_and_custom_ratio_knots_keep_all_step_evidence() {
+    fn span_bounded_and_custom_ratio_knots_keep_all_step_evidence() {
         for focals in [vec![1000.0_f64, 1008.0, 1016.0], vec![1000.0, 1030.0]] {
             let mean = (focals.iter().map(|f| f.ln()).sum::<f64>() / focals.len() as f64).exp();
             let distortion = RadialDistortion::NONE;

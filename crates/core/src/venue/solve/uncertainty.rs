@@ -37,14 +37,15 @@ fn observation_clusters(input: &CalInput, frames: &[Frame], x: &[f64]) -> Vec<Ve
     for (sweep, mut indices) in sweeps {
         indices.sort_by(|&a, &b| x[frames[a].focal].total_cmp(&x[frames[b].focal]));
         let mut knot = 0;
+        let mut knot_start = 0;
         for (i, &frame) in indices.iter().enumerate() {
-            // Sorted adjacent focals chain, exactly as the profile's knots
-            // and the joint fit; a returning hold is the same image group.
-            if i > 0
-                && (x[frames[frame].focal] - x[frames[indices[i - 1]].focal]).exp()
-                    >= input.settings.focal_end_ratio
+            // Bound the complete span from this knot's smallest focal,
+            // exactly as the profile and joint fit (never chain neighbours).
+            if (x[frames[frame].focal] - x[frames[indices[knot_start]].focal]).exp()
+                >= input.settings.focal_end_ratio
             {
                 knot += 1;
+                knot_start = i;
             }
             images[frame] = ImageGroup::Sweep(sweep, knot);
         }
@@ -269,18 +270,21 @@ mod tests {
                 end: 3 * i + 3,
             })
             .collect();
-        // A returning hold arrives out of focal order. All three adjacent
-        // ratios are inside 1%, but the extremes are not: this is a chain.
+        // A returning hold arrives out of focal order. The third focal is
+        // outside the span from the smallest, despite adjacent ratios < 1%.
         let x = [
-            1016.0_f64, 1000.0, 1008.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0,
+            1012.0_f64, 1000.0, 1006.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0,
         ]
         .map(f64::ln);
         let mut actual = observation_clusters(&input, &frames, &x);
         actual.sort();
         let mut expected = vec![
-            vec![0, 3, 6],
-            vec![1, 4, 7],
-            vec![2, 5, 8],
+            vec![0],
+            vec![1],
+            vec![2],
+            vec![3, 6],
+            vec![4, 7],
+            vec![5, 8],
             vec![9],
             vec![10],
             vec![11],

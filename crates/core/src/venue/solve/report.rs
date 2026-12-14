@@ -57,7 +57,7 @@ pub(super) fn profiles(
         while begin < steps.len() {
             let mut end = begin + 1;
             while end < steps.len()
-                && steps[end].focal_px / steps[end - 1].focal_px
+                && steps[end].focal_px / steps[begin].focal_px
                     < joint.input.settings.focal_end_ratio
             {
                 end += 1;

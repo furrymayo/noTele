@@ -111,7 +111,8 @@ pub struct CalSettings {
     pub min_sweep_steps: usize,
     /// ... spanning at least this ratio of largest to smallest focal length.
     pub min_zoom_ratio: f64,
-    /// Focals chaining within this ratio merge into one sweep knot; the
+    /// Sorted focals within this ratio of the knot's smallest focal merge
+    /// into one sweep knot (bounded span, not chained adjacent ratios); the
     /// written range is `(fmin / ratio, fmax * ratio)`, holding end distortion.
     /// Default 1.01: one mechanical zoom position scatters under fitting noise
     /// (1799.6/1799.7 versus 1800 px, about 0.02% in the synthetic proof).
