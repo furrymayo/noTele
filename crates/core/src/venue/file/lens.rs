@@ -145,11 +145,24 @@ impl LensFile {
                     .samples
                     .iter()
                     .map(|sample| {
-                        // Match solve::report's ordered returning-hold groups:
-                        // each group is within 1% of its FIRST step, not its mean.
-                        let end = steps.first().map_or(0, |first| {
-                            steps.partition_point(|s| s.focal_px / first.focal_px < 1.01)
-                        });
+                        // Report knots are geometric means of contiguous
+                        // sorted steps. Recover that membership from the actual
+                        // knot, not a second hard-coded merge tolerance (which
+                        // disagrees with chains and custom focal_end_ratio).
+                        let target = sample.focal_px.ln();
+                        let tolerance = 8.0 * f64::EPSILON * target.abs().max(1.0);
+                        let mut sum = 0.0;
+                        let mut end = 0;
+                        for (i, step) in steps.iter().enumerate() {
+                            sum += step.focal_px.ln();
+                            let mean = sum / (i + 1) as f64;
+                            if mean > target + tolerance {
+                                break;
+                            }
+                            if (mean - target).abs() <= tolerance {
+                                end = i + 1;
+                            }
+                        }
                         let (group, rest) = steps.split_at(end);
                         steps = rest;
                         let se = |axis: usize| {
@@ -195,6 +208,56 @@ impl LensFile {
 mod tests {
     use super::*;
     use crate::venue::StepFit;
+
+    #[test]
+    fn chained_and_custom_ratio_knots_keep_all_step_evidence() {
+        for focals in [vec![1000.0_f64, 1008.0, 1016.0], vec![1000.0, 1030.0]] {
+            let mean = (focals.iter().map(|f| f.ln()).sum::<f64>() / focals.len() as f64).exp();
+            let distortion = RadialDistortion::NONE;
+            let steps = focals
+                .iter()
+                .chain([2000.0].iter())
+                .enumerate()
+                .map(|(i, &focal_px)| StepFit {
+                    frame: format!("sweep#{i}"),
+                    focal_px,
+                    distortion,
+                    se_k: [0.01; 2],
+                    residual_px_rms: 0.2,
+                    residuals: 20,
+                })
+                .collect();
+            let fit = LensFit {
+                lens: "optic".into(),
+                principal_point_se_px: [0.1; 2],
+                steps,
+                profile: LensProfile {
+                    raster: ImageSize::HD_1080,
+                    principal_point: ImagePoint::new(960.0, 540.0),
+                    focal_range_px: (1000.0 / 1.04, 2000.0 * 1.04),
+                    samples: vec![
+                        LensSample {
+                            focal_px: mean,
+                            distortion,
+                        },
+                        LensSample {
+                            focal_px: 2000.0,
+                            distortion,
+                        },
+                    ],
+                    max_valid_radius: 2.0,
+                },
+            };
+            let file = LensFile::from_fit(&fit, 1.0);
+            assert_eq!(file.samples[0].residuals, 20 * focals.len() as u64);
+            assert_eq!(file.samples[1].residuals, 20);
+            assert_eq!(
+                file.profile().unwrap().focal_range_px,
+                fit.profile.focal_range_px
+            );
+            file.to_toml().unwrap();
+        }
+    }
 
     #[test]
     fn returning_steps_round_trip_the_merged_profile_and_evidence() {
