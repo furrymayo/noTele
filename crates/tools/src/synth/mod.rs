@@ -80,10 +80,10 @@ pub fn parse_calibration(args: &[String]) -> Result<(Args, shot::ShotEdits), Str
         ) {
             legacy.push(flag.clone());
             // Preserve option values even when they look like a new flag.
-            if !matches!(flag.as_str(), "--no-blur" | "--no-shadows") {
-                if let Some(value) = it.next() {
-                    legacy.push(value.clone());
-                }
+            if !matches!(flag.as_str(), "--no-blur" | "--no-shadows")
+                && let Some(value) = it.next()
+            {
+                legacy.push(value.clone());
             }
             continue;
         }
@@ -548,6 +548,9 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     fileio::require_tools()?;
     let (name, path) = resolve_preset_with(&a.preset, &a.params)?;
     let sport = load_sport(&path)?;
+    if edits == shot::ShotEdits::default() {
+        return Ok(run(&a, &name, &sport, &mut std::io::stderr())?.passes());
+    }
     let (mut spec, field) = prepare(&sport, a.seed, a.frames, &a.options);
     spec.apply_calibration(&edits)?;
     let result = run_spec(

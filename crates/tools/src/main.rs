@@ -25,6 +25,7 @@
 //! 2 = usage or internal error (nothing was judged).
 
 mod annotate;
+mod calibrate;
 mod composite;
 mod conv;
 mod eval;
