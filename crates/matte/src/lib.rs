@@ -30,6 +30,7 @@
 pub mod frame;
 pub mod lut;
 pub mod palette;
+pub mod plate;
 pub mod preset;
 pub mod reference;
 pub mod sampler;
