@@ -89,9 +89,10 @@ pub fn choose_patches(
     picks
 }
 
-/// Search ±4 pixels with zero-mean normalised cross-correlation; a 3-point
-/// parabola on each axis refines an interior peak. A boundary peak cannot
-/// be bracketed and is refused, not reported as a trustworthy displacement.
+/// Search ±4 pixels with zero-mean normalised cross-correlation; a local
+/// paraboloid on the 3×3 peak neighbourhood refines an interior peak.
+/// A boundary peak cannot be bracketed and is refused, not reported as a
+/// trustworthy displacement (except an exact integer match).
 /// Positive displacement means the reference texture moved right/down.
 pub fn measure_shift(
     reference: &PatchPick,

@@ -621,6 +621,9 @@ pub struct ShotSpec {
     /// Lighting flicker (card M2-14); `None` on every generated shot, set
     /// by the suite builder on court rows only.
     pub light_flicker: Option<LightFlicker>,
+    /// Exact requested sweep recipe; ln/exp is not bit-invertible, so the
+    /// metadata must not be reconstructed from rounded path focals.
+    sweep: Option<ShotEdits>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -729,6 +732,7 @@ impl ShotSpec {
                 });
             }
             self.path = AimPath { keys };
+            self.sweep = Some(*edits);
         } else {
             for key in &mut self.path.keys {
                 if let Some(aim) = edits.aim {
@@ -749,25 +753,19 @@ impl ShotSpec {
         Ok(())
     }
 
-    /// Sweep metadata from the completed per-frame path, not a second recipe.
+    /// The validated sweep recipe, preserving requested numbers exactly.
     pub fn sweep_json(&self) -> Option<serde_json::Value> {
         if self.motion != Motion::Sweep {
             return None;
         }
-        let lo = self.path.keys.first()?.ln_focal;
-        let peak = self.path.keys.iter().enumerate().max_by(|a, b| {
-            a.1.ln_focal
-                .total_cmp(&b.1.ln_focal)
-                .then_with(|| b.0.cmp(&a.0))
-        })?;
-        let steps = peak.0 as u32 / (HOLD_FRAMES + RAMP_FRAMES) + 1;
-        let edits = ShotEdits {
-            steps,
-            ..ShotEdits::default()
-        };
-        Some(
-            serde_json::json!({ "steps": steps, "focal_range_px": [lo.exp(), peak.1.ln_focal.exp()], "hold_frames": HOLD_FRAMES, "ramp_frames": RAMP_FRAMES, "hold_centres": edits.hold_centres().ok()? }),
-        )
+        let edits = self.sweep?;
+        Some(serde_json::json!({
+            "steps": edits.steps,
+            "focal_range_px": [edits.focal_range_px.0, edits.focal_range_px.1],
+            "hold_frames": HOLD_FRAMES,
+            "ramp_frames": RAMP_FRAMES,
+            "hold_centres": edits.hold_centres().ok()?,
+        }))
     }
 
     /// Derives the whole shot from the seed, the field's dimensions and the
@@ -907,6 +905,7 @@ impl ShotSpec {
             mount_drift: None,
             mount_shake: None,
             light_flicker: None,
+            sweep: None,
         }
     }
 
@@ -1059,6 +1058,7 @@ impl ShotSpec {
             mount_drift: None,
             mount_shake: None,
             light_flicker: None,
+            sweep: None,
         }
     }
 
@@ -1624,6 +1624,15 @@ mod tests {
             );
             spec.apply_calibration(&edits).unwrap();
             assert_eq!(spec.path.keys.len(), 104);
+            let metadata = spec.sweep_json().unwrap();
+            assert_eq!(
+                metadata["focal_range_px"],
+                serde_json::json!([1800.0, 7200.0])
+            );
+            assert_eq!(
+                metadata["hold_centres"],
+                serde_json::json!([3, 15, 27, 39, 51, 63, 75, 87, 99])
+            );
             let mut locked = None;
             for (h, centre) in edits.hold_centres().unwrap().into_iter().enumerate() {
                 let step = h.min(8 - h) as f64;
