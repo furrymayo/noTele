@@ -1,4 +1,6 @@
 use super::*;
+#[path = "edge_tests.rs"]
+mod edge_tests;
 use crate::frame::PlanarFrame;
 use notele_core::camera::{CameraMount, CameraPose, MountAttitude, Ptz, RadialDistortion};
 use notele_core::conformance::SplitMix64;
@@ -461,7 +463,10 @@ fn no_per_pixel_state_and_plate_never_changes_without_capture() {
     );
     for i in 0..50 {
         let pic = picture(&c, i);
-        let corr = hold.update(Some(Correction::IDENTITY));
+        let corr = hold.update(Some(Correction {
+            gain: [1.0 + i as f32 * 0.001, 0.95, 1.05],
+            offset: [i as f32, -4.0, 3.0],
+        }));
         let _ = key_frame(
             &fv(&pic, &c),
             &lut,
