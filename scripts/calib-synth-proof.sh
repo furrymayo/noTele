@@ -53,9 +53,13 @@ render_case() { # preset seed lane ft
     --focal-range 1800:4500 --aim "-$ft,0" --frames 102 --occluders 0 --extender 2
   render_one "$d/wide" --preset "$p" --seed "$s" --motion static --focal 1900 \
     --aim 0,0 --frames 30 --occluders 4
-  render_one "$d/medium" --preset "$p" --seed "$s" --motion static --focal 3200 \
+  render_one "$d/medium" --preset "$p" --seed "$s" --motion static --focal 2800 \
     --aim "$lane,0" --frames 30 --occluders 4
-  render_one "$d/tight" --preset "$p" --seed "$s" --motion static --focal 5000 \
+  # The tight shot stays inside the sweep's USABLE range: at 3 px click error
+  # the 6000 px step snaps too few features to be fitted, so the measured
+  # profile ends at the 4443 px step (an operator must sweep past the
+  # tightest shot and annotate tight steps densely; RUNBOOK).
+  render_one "$d/tight" --preset "$p" --seed "$s" --motion static --focal 4200 \
     --aim "$ft,0" --frames 30 --occluders 4
   render_one "$d/pan" --preset "$p" --seed "$s" --motion pan --focal 2500 \
     --frames 60 --occluders 0
