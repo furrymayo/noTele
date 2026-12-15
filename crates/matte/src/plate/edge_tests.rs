@@ -241,12 +241,11 @@ fn difference_applies_all_six_correction_scalars_before_distance() {
 }
 
 #[test]
-fn capture_ninety_five_percent_boundary_and_sparse_patches() {
+fn capture_partial_graphic_and_sparse_patches_are_valid() {
     let mut c = camera();
     let pic = picture(&c, 5);
-    // Move the picture boundary through the graphic's left edge. The two
-    // offsets straddle the 95% texel visibility boundary, not an image mask.
-    for (u, accepted) in [(29.5, true), (28.5, false)] {
+    // A shot that sees only part of a graphic captures what it sees.
+    for u in [29.5, 28.5, 0.5] {
         c.principal_point.u = u;
         let mut cap = PlateCapture::new(region(), &SurfaceModel::Flat).unwrap();
         cap.add_frame(&fv(&pic, &c), &c).unwrap();
@@ -257,7 +256,29 @@ fn capture_ninety_five_percent_boundary_and_sparse_patches() {
                 ..source()
             },
         );
-        assert_eq!(result.is_ok(), accepted, "u={u}: {result:?}");
+        let p = result.unwrap();
+        assert!(p.valid.contains(&1));
+        assert!(p.valid.contains(&0));
+        let view = draw(&p, &c, &SurfaceModel::Flat, 1);
+        assert!(view.valid.contains(&1));
+        let lut = Lut {
+            nodes: vec![0.25; crate::lut::LUT_LEN],
+        };
+        let params = DifferenceParams {
+            mode: Combine::Difference,
+            ..DifferenceParams::default()
+        };
+        let key = raw_key(&fv(&pic, &c), &lut, &view, Correction::IDENTITY, &params).unwrap();
+        assert!(
+            key.iter()
+                .zip(&view.valid)
+                .any(|(k, v)| *v == 1 && *k > 0.9)
+        );
+        assert!(
+            key.iter()
+                .zip(&view.valid)
+                .all(|(k, v)| *v == 1 || *k == 0.25)
+        );
     }
     let mut p = captured();
     // A capture can retain an almost fully seen graphic but no visible

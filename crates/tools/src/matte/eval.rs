@@ -241,6 +241,7 @@ pub fn resolve_clips(path: &Path) -> Result<(Vec<PathBuf>, String, Option<PathBu
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sums {
     pub footprint: u64,
+    pub unplated_footprint_px: u64,
     /// Σ m k.
     pub painted: f64,
     /// Σ (1 - m)(1 - k).
@@ -270,6 +271,7 @@ pub struct Sums {
 impl Sums {
     pub fn merge(&mut self, o: &Sums) {
         self.footprint += o.footprint;
+        self.unplated_footprint_px += o.unplated_footprint_px;
         self.painted += o.painted;
         self.holes += o.holes;
         self.holes_incl_reflections += o.holes_incl_reflections;
@@ -324,6 +326,7 @@ pub struct Integrity {
     pub stats_mismatches: u64,
     pub preset_invalid: u64,
     pub plate_invalid: u64,
+    pub plate_missing_in_view: u64,
     pub frames_unreadable: u64,
 }
 
@@ -335,6 +338,7 @@ impl Integrity {
             + self.stats_mismatches
             + self.preset_invalid
             + self.plate_invalid
+            + self.plate_missing_in_view
             + self.frames_unreadable
     }
 }
@@ -656,7 +660,7 @@ fn prepare_plates(
         prepared.surface = Some(evidence.venue.surface.clone());
         let session = crate::plate::live::Session::from_venue(path, &evidence, shot, preset)?;
         if !session.matches_regions(regions) {
-            return Err("venue plates do not match all resolved graphic regions".into());
+            return Err("venue plates differ from resolved graphic regions".into());
         }
         prepared.session = Some(session);
     } else {
@@ -676,6 +680,26 @@ fn prepare_plates(
         )?);
     }
     Ok(prepared)
+}
+
+fn check_plate_coverage(
+    fp: &Footprint,
+    regions: &[RegionRect],
+    captured: &[RegionRect],
+    integrity: &mut Integrity,
+) {
+    for region in regions {
+        if captured.iter().any(|r| r.graphic_id == region.graphic_id) {
+            continue;
+        }
+        if fp.mask.iter().zip(&fp.field_xy).any(|(m, xy)| {
+            *m != 0
+                && (region.region[0]..=region.region[1]).contains(&f64::from(xy[0]))
+                && (region.region[2]..=region.region[3]).contains(&f64::from(xy[1]))
+        }) {
+            integrity.plate_missing_in_view += 1;
+        }
+    }
 }
 
 fn eval_clip(
@@ -771,16 +795,30 @@ fn eval_clip(
             threads,
         );
         let keyed = if let Some(session) = &mut prepared.session {
+            check_plate_coverage(
+                &fp,
+                regions.as_deref().unwrap_or(&[]),
+                &session.regions(),
+                integrity,
+            );
             let mut draw_view = prepared.fixed.as_ref().unwrap_or(&cam).clone();
             draw_view.pose.ptz.pan_rad += args.draw_offset_px / draw_view.pose.ptz.focal_px;
-            session.key(
+            let keyed = session.key(
                 keyer,
                 &planar,
                 Some(&fp.mask),
                 u64::from(n),
                 &draw_view,
                 prepared.surface.as_ref().unwrap_or(&clip.surface),
-            )?
+            )?;
+            let valid = session.drawn_validity();
+            sums.unplated_footprint_px += fp
+                .mask
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| **m != 0 && valid.get(*i).copied().unwrap_or(0) == 0)
+                .count() as u64;
+            keyed
         } else {
             keyer.key(&planar, Some(&fp.mask), u64::from(n))?
         };
@@ -908,6 +946,8 @@ fn sums_json(
     let mut result = json!({
         "frames": s.frames,
         "footprint_px": s.footprint,
+        "unplated_footprint_px": s.unplated_footprint_px,
+        "unplated_footprint_fraction": ratio(s.unplated_footprint_px as f64, s.footprint as f64),
         "occluder_px": s.occluder,
         "occluder_painted": s.occluder_painted(),
         "field_holes": s.field_holes(),
@@ -1118,6 +1158,13 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             0.0,
         ),
         (
+            "plate_missing_in_view",
+            integrity.plate_missing_in_view as f64,
+            "count",
+            Op::Eq,
+            0.0,
+        ),
+        (
             "preset_invalid",
             integrity.preset_invalid as f64,
             "count",
@@ -1145,6 +1192,16 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         metrics.push(Metric::judged(name, value, unit, op, limit));
     }
     let mut info: Vec<(String, f64, &str)> = vec![
+        (
+            "unplated_footprint_px".into(),
+            total.unplated_footprint_px as f64,
+            "count",
+        ),
+        (
+            "unplated_footprint_fraction".into(),
+            ratio(total.unplated_footprint_px as f64, total.footprint as f64),
+            "ratio",
+        ),
         (
             "occluder_painted_of_occluder".into(),
             total.occluder_painted_of_occluder(),
@@ -1381,6 +1438,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "frames_unreadable": integrity.frames_unreadable,
             "preset_invalid": integrity.preset_invalid,
             "plate_invalid": integrity.plate_invalid,
+            "plate_missing_in_view": integrity.plate_missing_in_view,
         },
         "total": sums_json(&total, None, None, has_court),
         "whole_field_court_only": if has_court { sums_json(&field_total, None, None, true) } else { Value::Null },
@@ -1427,6 +1485,40 @@ pub fn main(args: &[String]) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_in_view_plate_is_judged_and_unplated_pixels_are_information() {
+        let regions = vec![RegionRect {
+            graphic_id: 1,
+            graphic: [-1.0, 1.0, -1.0, 1.0],
+            region: [-1.5, 1.5, -1.5, 1.5],
+        }];
+        let mut fp = Footprint {
+            width: 3,
+            height: 1,
+            mask: vec![1, 1, 0],
+            field_xy: vec![[0.0, 0.0], [1.2, 0.0], [9.0, 9.0]],
+            count: 2,
+        };
+        let mut integrity = Integrity::default();
+        check_plate_coverage(&fp, &regions, &[], &mut integrity);
+        assert_eq!(integrity.plate_missing_in_view, 1);
+        assert_eq!(integrity.total(), 1);
+        fp.mask.fill(0);
+        check_plate_coverage(&fp, &regions, &[], &mut integrity);
+        assert_eq!(integrity.plate_missing_in_view, 1);
+        let mut sums = Sums {
+            footprint: 2,
+            unplated_footprint_px: 1,
+            ..Sums::default()
+        };
+        let report = sums_json(&sums, None, None, true);
+        assert_eq!(report["unplated_footprint_px"], 1);
+        assert_eq!(report["unplated_footprint_fraction"], 0.5);
+        let other = sums.clone();
+        sums.merge(&other);
+        assert_eq!(sums.unplated_footprint_px, 2);
+    }
 
     #[test]
     #[ignore = "explicit fresh tuning empty-floor clip via NOTELE_TUNING_CLIP; not acceptance evidence"]

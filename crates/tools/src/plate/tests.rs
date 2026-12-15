@@ -6,6 +6,97 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).into()).collect()
 }
 
+#[test]
+fn capture_publishes_partial_skips_unseen_and_refuses_an_empty_shot() {
+    let dir = std::env::temp_dir().join(format!("notele-plate-shot-{}", std::process::id()));
+    let mut partly = fixture_with_id(1001);
+    let mut cam = notele_core::conformance::random_camera(
+        &mut notele_core::conformance::SplitMix64::new(4201),
+    );
+    cam.mount.rotation_centre = FieldPoint::new(0.0, 0.0, 2.0);
+    cam.mount.attitude = MountAttitude::default();
+    cam.mount.nodal_offset_m = 0.0;
+    cam.pose.ptz = Ptz {
+        pan_rad: 0.0,
+        tilt_rad: std::f64::consts::FRAC_PI_2,
+        focal_px: 24.0,
+    };
+    cam.pose.distortion = RadialDistortion::NONE;
+    cam.raster = ImageSize {
+        width: 48,
+        height: 24,
+    };
+    cam.principal_point = ImagePoint::new(0.5, 12.0);
+    let (y, cb, cr) = (vec![400; 48 * 24], vec![480; 24 * 24], vec![520; 24 * 24]);
+    let frame = FrameView::Planar16(PlanarFrame {
+        width: 48,
+        height: 24,
+        y: &y,
+        cb: &cb,
+        cr: &cr,
+    });
+    let mut cap = PlateCapture::new(*partly.region(), &SurfaceModel::Flat).unwrap();
+    cap.add_frame(&frame, &cam).unwrap();
+    partly = cap.finish(1, partly.source().clone()).unwrap();
+    assert!(valid_fractions(&partly).0 > 0.0 && valid_fractions(&partly).0 < 1.0);
+    let mut cap = PlateCapture::new(
+        PlateRegion::around(1002, [100.0, 100.2, -0.1, 0.1]).unwrap(),
+        &SurfaceModel::Flat,
+    )
+    .unwrap();
+    cap.add_frame(&frame, &cam).unwrap();
+    let unseen = cap.finish(1, partly.source().clone()).unwrap();
+    assert!(
+        publish(&dir, vec![unseen.clone()])
+            .unwrap_err()
+            .contains("no graphic")
+    );
+    assert!(!dir.exists());
+    let paths = publish(&dir, vec![partly.clone(), unseen]).unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(load(&paths[0]).unwrap(), partly);
+    assert!(!dir.join("plate-1002.toml").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn venue_binding_preserves_not_in_shot_graphics_and_other_shots() {
+    let entry = |graphic_id, shot: &str, revision| PlateReference {
+        graphic_id,
+        shot: shot.into(),
+        file: format!("plate-{graphic_id}.toml"),
+        sha256: "a".repeat(64),
+        revision,
+    };
+    let mut bound = vec![
+        entry(1001, "wide", 1),
+        entry(1002, "wide", 1),
+        entry(1001, "medium", 1),
+    ];
+    bind_written(&mut bound, vec![entry(1001, "wide", 2)]);
+    assert_eq!(bound.len(), 3);
+    assert_eq!(
+        bound
+            .iter()
+            .find(|p| p.graphic_id == 1002)
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(
+        bound
+            .iter()
+            .find(|p| p.graphic_id == 1001 && p.shot == "wide")
+            .unwrap()
+            .revision,
+        2
+    );
+    assert_eq!(
+        bound.iter().find(|p| p.shot == "medium").unwrap().revision,
+        1
+    );
+}
+
 pub(super) fn fixture() -> Plate {
     fixture_with_id(1001)
 }

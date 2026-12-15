@@ -74,31 +74,16 @@ impl PlateCapture {
         let n = self.counts.len();
         let mut planes = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
         let mut valid = vec![0; n];
-        let mut graphic_total = 0usize;
-        let mut graphic_valid = 0usize;
         for (i, count) in self.counts.iter().copied().enumerate() {
-            valid[i] = u8::from(count >= self.frames.div_ceil(2));
+            // Every sampleable projection is sampled by add_frame. Thus the
+            // in-picture denominator equals count, not the whole clip length.
+            // Unseen centres stay invalid; a pan cannot erase a briefly seen texel.
+            valid[i] = u8::from(count > 0);
             if count > 0 {
                 for (ch, plane) in planes.iter_mut().enumerate() {
                     plane[i] = (self.sums[i][ch] / f64::from(count)) as f32;
                 }
             }
-            if inside(
-                self.region.graphic,
-                self.region.centre(
-                    (i % self.width as usize) as u32,
-                    (i / self.width as usize) as u32,
-                ),
-            ) {
-                graphic_total += 1;
-                graphic_valid += usize::from(valid[i]);
-            }
-        }
-        if graphic_total == 0 || graphic_valid as u64 * 100 < graphic_total as u64 * 95 {
-            return Err(error(
-                "graphic",
-                "region not seen: fewer than 95% valid texels",
-            ));
         }
         low_pass(
             &mut planes,

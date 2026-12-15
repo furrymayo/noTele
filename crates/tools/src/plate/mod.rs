@@ -67,17 +67,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                     revision: plate.revision(),
                 });
             }
-            for entry in refs {
-                evidence
-                    .venue
-                    .plates
-                    .retain(|p| p.graphic_id != entry.graphic_id || p.shot != entry.shot);
-                evidence.venue.plates.push(entry);
-            }
-            evidence
-                .venue
-                .plates
-                .sort_by(|a, b| (&a.shot, a.graphic_id).cmp(&(&b.shot, b.graphic_id)));
+            bind_written(&mut evidence.venue.plates, refs);
             evidence.venue.revision = evidence
                 .venue
                 .revision
@@ -88,6 +78,14 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         }
     }
     Ok(true)
+}
+
+fn bind_written(bound: &mut Vec<PlateReference>, written: Vec<PlateReference>) {
+    for entry in written {
+        bound.retain(|p| p.graphic_id != entry.graphic_id || p.shot != entry.shot);
+        bound.push(entry);
+    }
+    bound.sort_by(|a, b| (&a.shot, a.graphic_id).cmp(&(&b.shot, b.graphic_id)));
 }
 
 pub fn open_source(path: &Path) -> Result<ClipSource, String> {
@@ -235,7 +233,8 @@ fn capture(
                 .map_err(|e| format!("plate capture frame {n}: {e}"))?;
         }
     }
-    // Finish every plate before publishing any: an unseen graphic is a refusal.
+    // Finish every plate before publishing any, including unseen graphics:
+    // provenance/integrity errors must not be hidden by a not-in-shot skip.
     let plates = captures
         .into_iter()
         .map(|(a, revision)| {
@@ -251,10 +250,28 @@ fn capture(
             .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut paths = Vec::new();
+    publish(opts.out, plates)
+}
+
+fn publish(out: &Path, plates: Vec<Plate>) -> Result<Vec<PathBuf>, String> {
+    let mut seen = Vec::new();
     for plate in plates {
+        if plate.valid().contains(&1) {
+            seen.push(plate);
+        } else {
+            println!(
+                "plate capture: graphic {} not in shot",
+                plate.region().graphic_id
+            );
+        }
+    }
+    if seen.is_empty() {
+        return Err("plate capture: no graphic in shot".into());
+    }
+    let mut paths = Vec::new();
+    for plate in seen {
         let (graphic, region) = valid_fractions(&plate);
-        let path = save(opts.out, &plate)?;
+        let path = save(out, &plate)?;
         println!(
             "plate capture: {} revision {}: graphic_valid={graphic:.6} region_valid={region:.6} patches={}",
             path.display(),

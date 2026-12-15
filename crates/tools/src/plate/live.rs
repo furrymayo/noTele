@@ -59,7 +59,13 @@ impl Session {
     ) -> Result<Self, String> {
         let mut plates = Vec::new();
         for r in regions {
-            let plate = load(&dir.join(format!("plate-{}.toml", r.graphic_id)))?;
+            let header = dir.join(format!("plate-{}.toml", r.graphic_id));
+            match std::fs::symlink_metadata(&header) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", header.display())),
+                Ok(_) => {}
+            }
+            let plate = load(&header)?;
             if plate.region().graphic != r.graphic || plate.region().region != r.region {
                 return Err(format!(
                     "graphic {}: plate region differs from resolved graphics",
@@ -102,9 +108,6 @@ impl Session {
     }
 
     fn new(mut plates: Vec<Plate>, preset: &notele_matte::KeyerPreset) -> Result<Self, String> {
-        if plates.is_empty() {
-            return Err("difference preset requires captured plates for every graphic".into());
-        }
         preset.check().map_err(|e| e.to_string())?;
         plates.sort_by_key(|p| p.region().graphic_id);
         if plates
@@ -140,9 +143,24 @@ impl Session {
     }
 
     pub fn matches_regions(&self, regions: &[RegionRect]) -> bool {
-        let mut expected = regions.to_vec();
-        expected.sort_by_key(|r| r.graphic_id);
-        self.regions() == expected
+        self.regions().iter().all(|r| regions.contains(r))
+    }
+
+    /// Union of the immutable draws, before any lighting correction. Used by
+    /// eval only to count colour-only fallback, never as a new keying mask.
+    pub fn drawn_validity(&self) -> Vec<u8> {
+        let mut valid = Vec::new();
+        for region in &self.regions {
+            if let Some((_, view)) = &region.cached {
+                if valid.is_empty() {
+                    valid.resize(view.valid.len(), 0);
+                }
+                for (target, source) in valid.iter_mut().zip(&view.valid) {
+                    *target |= source;
+                }
+            }
+        }
+        valid
     }
 
     pub fn key(
@@ -308,6 +326,25 @@ pub fn venue_preset(path: &Path, evidence: &EvidenceSet) -> Result<PathBuf, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_files_are_deferred_until_view_but_corrupt_plates_are_not() {
+        let dir = std::env::temp_dir().join(format!("notele-plate-partial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preset =
+            crate::matte::load_preset(&crate::matte::default_preset_path().unwrap()).unwrap();
+        let regions = vec![RegionRect {
+            graphic_id: 1001,
+            graphic: [-0.1, 0.1, -0.1, 0.1],
+            region: [-0.6, 0.6, -0.6, 0.6],
+        }];
+        let session = Session::from_dir(&dir, &regions, &preset).unwrap();
+        assert!(session.regions().is_empty());
+        assert!(session.matches_regions(&regions));
+        std::fs::write(dir.join("plate-1001.toml"), "corrupt").unwrap();
+        assert!(Session::from_dir(&dir, &regions, &preset).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn view() -> PlateView {
         PlateView {

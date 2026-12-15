@@ -144,7 +144,7 @@ fn region_and_difference_parameters_reject_bad_inputs() {
 }
 
 #[test]
-fn capture_half_frames_validity_refusal_and_raster_check() {
+fn capture_visibility_is_relative_to_sampleable_frames_and_checks_raster() {
     let c = camera();
     let pic = picture(&c, 3);
     let mut missing = c.clone();
@@ -164,12 +164,9 @@ fn capture_half_frames_validity_refusal_and_raster_check() {
         )
     };
     assert!(make(1, 2).is_ok());
-    assert!(
-        make(1, 3)
-            .unwrap_err()
-            .to_string()
-            .contains("region not seen")
-    );
+    let brief = make(1, 3).unwrap();
+    assert_eq!(brief.valid, make(3, 3).unwrap().valid);
+    assert!(make(0, 3).unwrap().valid.iter().all(|v| *v == 0));
     assert!(make(2, 3).is_ok());
     let mut cap = PlateCapture::new(region(), &SurfaceModel::Flat).unwrap();
     assert!(
