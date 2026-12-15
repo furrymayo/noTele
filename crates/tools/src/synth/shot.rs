@@ -123,6 +123,8 @@ pub const RAMP_FRAMES: u32 = 6;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShotEdits {
     pub empty_floor: bool,
+    /// Explicit tools-only tuning override, applied after seeded recipe draws.
+    pub light_flicker: Option<LightFlicker>,
     pub steps: u32,
     pub focal_range_px: (f64, f64),
     pub focal_px: Option<f64>,
@@ -135,6 +137,7 @@ impl Default for ShotEdits {
         Self {
             empty_floor: false,
             steps: 5,
+            light_flicker: None,
             focal_range_px: (1800.0, 7200.0),
             focal_px: None,
             aim: None,
@@ -760,6 +763,12 @@ impl ShotSpec {
             self.extender = Some(Extender { t_s: 0.0, factor });
         }
         self.empty_floor = edits.empty_floor;
+        if let Some(flicker) = edits.light_flicker {
+            if self.court.is_none() || edits.empty_floor {
+                return Err("synth: flicker needs a played court clip".into());
+            }
+            self.light_flicker = Some(flicker);
+        }
         Ok(())
     }
 

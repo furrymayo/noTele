@@ -71,6 +71,46 @@ fn calibration_cli_validates_flags_and_defaults() {
 }
 
 #[test]
+fn robust_flicker_cli_uses_existing_model_without_changing_recipe() {
+    let parse = |s: &str| {
+        super::parse_calibration(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    };
+    let (_, edits) =
+        parse("--out unused --preset bb-ncaa --seed 4301 --light-flicker fast").unwrap();
+    let sport = preset("bb-ncaa");
+    let (mut spec, _) = scene_for(
+        &sport,
+        4301,
+        &Options {
+            floor: FloorKind::Hardwood,
+            ..Options::default()
+        },
+    );
+    let before = spec.clone();
+    spec.apply_calibration(&edits).unwrap();
+    let (amp, hz) = super::suite::FLICKER_FAST;
+    assert_eq!(
+        spec.light_flicker,
+        Some(super::shot::LightFlicker {
+            amp,
+            hz,
+            phase_rad: 0.0
+        })
+    );
+    assert_eq!(spec.occluders, before.occluders);
+    assert_eq!(spec.mount, before.mount);
+    assert_eq!(spec.path, before.path);
+    for flags in [
+        "--light-flicker",
+        "--light-flicker slow",
+        "--empty-floor --light-flicker fast",
+    ] {
+        assert!(parse(&format!("--out unused --preset bb-ncaa {flags}")).is_err());
+    }
+    assert!(parse("--out unused --preset ncaa --light-flicker fast").is_err());
+}
+
+#[test]
 fn calibration_sweep_writes_metadata_and_per_frame_truth_at_small_raster() {
     let dir = temp_dir("calibration-sweep");
     let raw: Vec<String> = [
