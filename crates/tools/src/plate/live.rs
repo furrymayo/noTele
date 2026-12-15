@@ -6,6 +6,10 @@ use notele_matte::lut::Lut;
 use notele_matte::plate::{self, Correction, LightingHold, PlateHealth, PlateView};
 use serde_json::{Value, json};
 
+#[cfg(test)]
+#[path = "tuning_tests.rs"]
+mod tuning_tests;
+
 struct Region {
     plate: Plate,
     health: PlateHealth,

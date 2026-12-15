@@ -2238,9 +2238,13 @@ mod tests {
         };
         // Fresh candidates, outside the full/CI ranges. Recipe metadata only:
         // mount class is not rendered evidence or a substitute for T-MATTE.
+        let start = std::env::var("NOTELE_TUNING_SEED_START")
+            .map(|s| s.parse::<u64>().unwrap())
+            .unwrap_or(4101);
+        assert!(start >= 4101);
         for preset in ["bb-ncaa", "bb-nfhs", "bb-nba"] {
             let tuning = sport(preset);
-            for seed in 4101..4121u64 {
+            for seed in start..start + 60 {
                 let (spec, field) = prepare(&tuning, seed, 8, &options);
                 let dims = coverage::field_dims(&field);
                 let c = spec.mount.rotation_centre;

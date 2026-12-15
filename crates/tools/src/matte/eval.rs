@@ -888,6 +888,37 @@ fn eval_clip(
         }
         if sheet_at.contains(&n) {
             rows.push(sheet_row(&planar, &keyed, &truth, &fp));
+            let reflection_weight: f64 = fp
+                .mask
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| **m != 0 && truth[*i] == 0)
+                .map(|(i, _)| {
+                    reflection
+                        .as_ref()
+                        .map_or(0.0, |r| f64::from(r[i]) / 65535.0)
+                })
+                .sum();
+            let player_logo_px = fp
+                .mask
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| {
+                    let [x, y] = fp.field_xy[*i].map(f64::from);
+                    **m != 0
+                        && truth[*i] > 0
+                        && regions.as_ref().is_some_and(|rs| {
+                            rs.iter().any(|r| {
+                                (r.graphic[0]..=r.graphic[1]).contains(&x)
+                                    && (r.graphic[2]..=r.graphic[3]).contains(&y)
+                            })
+                        })
+                })
+                .count();
+            eprintln!(
+                "CONTACT_ROW {}",
+                json!({"clip":id,"frame":n,"reflection_weight":reflection_weight,"player_logo_px":player_logo_px})
+            );
         }
         if n % 30 == 29 || n + 1 == clip.frames {
             eprintln!(

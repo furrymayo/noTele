@@ -1315,7 +1315,33 @@ Refusals on degenerate input (each exits 1 with the intended reason, both preset
 - Unsnapped 3 px normal noise: a solver experiment converged but its roll error was 0.72 mrad (> 0.5); the committed tests use snapped clicks like the tool.
 - Named sweeps in the plan file (schema 1 names a sweep by its optic id; sweep files of one optic from different clips are refused until named sweeps exist).
 
-## M2-15 package-B checkpoint (incomplete; 2026-12-14)
+## M2-15 current — second tuning freeze, not accepted (2026-12-15)
+
+Franky's D1 review replaces the original whole-graphic 95% refusal with sampleable-picture-relative texel validity, not a relaxed quality threshold. D1 is pushed in `d0eae60`: matte 51 passed/1 ignored, tools plate 13 passed, eval 12 passed/2 ignored after red regressions. A real partial-shot test writes `graphic_valid=0.500000`, skips an unseen graphic with the specified message, refuses an empty shot and preserves skipped venue bindings. Eval judges `plate_missing_in_view == 0` and reports unplated footprint pixels/fraction informationally. SPEC §10.4 and RUNBOOK describe the rule.
+
+D2 is a **second tuning round**, authorized because the first round never exercised in-footprint reflections: a protocol defect discovered at first acceptance. No acceptance frames, masks or metrics select these candidates. Fifteen fresh 12-frame/eight-player played/empty pairs are qualified and captured, with positive in-footprint reflection weight and player/logo crossings on every retained row. Actual recorded mounts confirm high-side/low-end classes selected through the existing suite camera diagnostic; every court includes floor-colour jerseys. NCAA seeds: 4204/4205/4206/4208/4213; NFHS: 4214/4216/4218/4219/4223; NBA: 4227/4231/4239/4240/4241. Nineteen rows were attempted; deficient rows were dropped before use. Per-row weights and all rejected rows remain in private `scratch/B/tuning-r2/{row-audit,attempts}.json`. NBA gloss 0.6 has only 0.010620279 reflection-weight pixels: nonzero but weak support, not broad reflection proof.
+
+The pre-sweep colour-only/Difference/Min diagnosis is in `scratch/B/tuning-r2/<court>-diagnose-table.md`; every frame is checked against the GPU, maximum difference one 16-bit code. All measured Min reflection-hole weight is attributed to a lower raw difference key or a tie, **zero** to a lower raw colour key. Attribution compares the raw centre keys and weights the resulting filtered reflection holes; ties are separate, not silently assigned. The difference half cuts the reflections on these rows. Colour-only avoids those holes but paints players. The offline sweep preserves the exact footprint, clamped nine-neighbour median, quantisation, capture and lighting fit; it adds no live state.
+
+Each court measures 208 distinct Min/Difference configurations: d_lo 0/16/24/32/64/128, d_hi 64/96/128/256/384 (hi > lo), w_c 0.5/1/2/3. Whole-set P/H feasibility precedes minimum R. Full nondominated tables (71/30/68 rows for NCAA/NFHS/NBA) and per-gloss feasible minimum R remain in `scratch/B/tuning-r2/<court>-sweep-table.md` and exact `<court>-report.json`; every measured configuration/clip is retained. **No court has a jointly passing P/H/R point in this grid.** NCAA's best P/H-feasible R is 66.049245%; NFHS and NBA have no whole-set P/H-feasible point. Their frozen diagnostic fallbacks minimize P violation, then H violation, then R; a failing H is not relabelled feasible.
+
+The chosen files were written natively through a seeded preset store at revision 2, then independently verified by native GPU `eval matte --plates` on every fresh row. Exact native-save bytes/SHA-256 are recorded **before** the one permitted second acceptance run:
+
+| Preset | Frozen mode / d_lo / d_hi / w_c | Native tuning P % | H % | R % | Why this mode / actual quality |
+|---|---|---|---|---|---|
+| NCAA | Min / 128 / 256 / 3 | 0.334222352 | 0.190460882 | 66.049245142 | Minimum R among P/H-feasible points; retains colour veto on the R tie; **FAIL R** |
+| NFHS | Difference / 128 / 256 / 3 | 0.484892793 | 15.053094003 | 35.530525150 | No P/H-feasible point; Difference has the lowest H under the P cap; **FAIL H,R** |
+| NBA | Difference / 64 / 128 / 1 | 0.429112072 | 6.293727899 | 71.767446692 | No P/H-feasible point; same best H-under-P-cap tie as Min, deterministic Difference fallback; **FAIL H,R** |
+
+| Revision-2 preset | SHA-256 |
+|---|---|
+| `syn-bb-ncaa.toml` | `a411546daec3af20a97393c3c013d7e8e21add348a9cb1ade4198246fc738b04` |
+| `syn-bb-nfhs.toml` | `145edf82299b87e6cec8190bea5641767aec700765b3433c511c7b3bb891f2a6` |
+| `syn-bb-nba.toml` | `d957ca42770fa42f2d1341c7b7865f78199f0569750191d6e1aea76ec159f128` |
+
+The freeze verifier confirms exact equality to the native saved files. Acceptance r2, fixed-pose rerun, conditional CI and final-head gates are **not yet executed** at this checkpoint. CI wiring/regression stay staged and uncommitted. No tuning follows the second acceptance, whatever its result. Limits remain P <= 0.5%, H <= 2%, R <= 5%, with H+R informational; real footage, REAL-ANN-BB thresholds, target performance and Caleb's visual sign-off remain unproven.
+
+### History — first-round package-B checkpoints (superseded; consolidation pending)
 
 The two required package-A review fixes are committed: malformed plate-key and lighting-fit inputs are errors, not silent colour fallback; a channel below six codes of plate standard deviation fits offset-only, otherwise gain and offset. Venue schema 2 references are committed with strict parsing and a schema-1 byte-compatible writer. The existing court footprint and reflection gates from package C are retained; no threshold has been relaxed.
 
