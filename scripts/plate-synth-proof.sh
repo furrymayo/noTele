@@ -61,10 +61,12 @@ calibration() {
     "$CAL" "${NOTELE_CALIB_STAGE:-all}"
 }
 bind_case() {
-  local shot=$1 graphic=$5 id=$6 venue=$7 file
+  local shot=$1 graphic=$5 id=$6 venue=$7
   [[ -f "$SOURCE/venue/court.toml" ]] || { printf 'run calibration stages first\n' >&2; return 2; }
   mkdir -p "$OUT/venues/$id"
-  for file in "$SOURCE/venue/"*.toml; do cp "$file" "$OUT/venues/$id/"; done
+  # Lens references are relative paths into nested directories. Preserve
+  # the whole calibrated bundle, not only the top-level venue header.
+  cp -R "$SOURCE/venue/." "$OUT/venues/$id/"
   python3 "$HELPER" bind "$venue" "$ROOT/data/keyer/syn-bb-ncaa.toml"
   # The medium shot shows the -x logo, not the opposite end of court.
   # Keep original expressions and image bindings; do not invent geometry.

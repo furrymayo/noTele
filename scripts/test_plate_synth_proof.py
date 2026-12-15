@@ -90,6 +90,30 @@ class ProofFiles(unittest.TestCase):
         self.assertEqual(venue.read_text(encoding="utf-8"), first)
         self.assertEqual(sorted(p.name for p in venue.parent.iterdir()), ["court.toml"])
 
+    def test_binding_case_preserves_nested_calibration_lens_files(self):
+        # File-copy fixture only, not a calibrated lens or image result.
+        output = self.root / "proof"
+        source = output / "calibration/bb-ncaa-s7/venue"
+        lens = source / "lenses/lens1.toml"
+        lens.parent.mkdir(parents=True)
+        lens.write_bytes(b"synthetic lens file-copy fixture\n")
+        digest = hashlib.sha256(lens.read_bytes()).hexdigest()
+        original = ('format = "notele-venue"\nschema_version = 1\nrevision = 1\n'
+                    '\n[[lens]]\nid = "lens1"\nfile = "lenses/lens1.toml"\n'
+                    'sha256 = "' + digest + '"\n')
+        (source / "court.toml").write_text(original, encoding="utf-8")
+        script = Path(__file__).with_name("plate-synth-proof.sh")
+        result = subprocess.run(["bash", str(script), str(output), "bind"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for case in ("wide-g60", "wide-g100", "medium-g60", "medium-g100"):
+            copied = output / "venues" / case
+            self.assertEqual((copied / "lenses/lens1.toml").read_bytes(), lens.read_bytes())
+            text = (copied / "court.toml").read_text(encoding="utf-8")
+            self.assertIn('file = "lenses/lens1.toml"', text)
+            self.assertIn(digest, text)
+        self.assertEqual((source / "court.toml").read_text(encoding="utf-8"), original)
+
     def test_graphics_selection_keeps_original_expressions_and_image_headers(self):
         source = Path(__file__).resolve().parent.parent / "data/graphics/bb-test.toml"
         target = self.root / "medium.toml"

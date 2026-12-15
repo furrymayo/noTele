@@ -1530,3 +1530,20 @@ After's empty-twin command itself passed in 10.30849629198201 s; capture refused
 `plate-synth-proof.sh <proof dir> all` is now running with its per-command quiet guard and the existing M2-03 `calib-synth-proof.sh` builder, `NOTELE_CALIB_PRESET=bb-ncaa`, seed 7. Calibration renders/annotations completed; native `calibrate venue` and `calibrate compare` both exited 0. The comparison's synthetic fixed-pose results are wide RMS/max 0.062970/0.171255 px and medium 0.030131/0.065942 px; covariance honesty mean 2.199144, max 2.764916, both within the builder's unchanged limits. These validate the reused calibration fixture, **not the plate keyer or real footage**.
 
 A new quiet hold began at the builder's next guarded `eval acc-real --hand` invocation. The runner remains alive and waiting under the three-hour rule; no early kill or exemption. Plate-proof empty/played renders, calibrated capture/write-venue, keyer metrics and real-file decoder contact-sheet exercise have not yet executed at this checkpoint. The native command name does not make this synthetic calibration harness real-frame acceptance.
+
+### M2-15 fixed-pose execution and proof-file fix
+
+After release, the existing calibration builder finished and all four wide/medium x gloss 0.6/1.0 empty/played pairs rendered with native self-checks and matching recorded calibration views. The first operator capture exposed a proof-script bug: copying only top-level TOML omitted the venue's `lenses/` directory. A new file-helper regression reproduced the missing nested lens before implementation (1 test errored); copying the complete calibrated bundle fixes it. All **8 helper tests pass in 0.588 s**, including the unchanged guard-refusal tests. No lens, pose, preset or hash check is bypassed.
+
+Actual resumed `plate capture --venue ... --shot wide --write-venue` succeeds for both gloss levels: both graphic regions have validity 1.0 and 16 patches; both venue files read back as schema 2/revision 2, bound preset unchanged, two revision-1 plate references. Native fixed-pose evaluation and contact-sheet loading validate those bindings. The two medium captures correctly refuse the unchanged 95% graphic-validity requirement; their evaluations have `plate_invalid = 1` and no measured clips, and contact commands refuse missing references. They have **no keyer metrics**, not zero error.
+
+| Calibrated case | Frames / footprint px | P % | H % | H+R % | R % | Outcome |
+|---|---|---|---|---|---|---|
+| wide, gloss 0.6 | 12 / 700992 | 0.014983 | 1.926264 | 3.049922 | 79.228437 | **FAIL R**, integrity clean |
+| wide, gloss 1.0 | 12 / 700992 | 0.014759 | 0.751442 | 2.099037 | 90.775361 | **FAIL R**, integrity clean |
+| medium, gloss 0.6 | unmeasured | unavailable | unavailable | unavailable | unavailable | **capture refusal**, missing plate |
+| medium, gloss 1.0 | unmeasured | unavailable | unavailable | unavailable | unavailable | **capture refusal**, missing plate |
+
+Both measured wide cases have positive player and reflection weights, use `plate_draw_view = "venue-fixed"`, and retain the unchanged 0.5% / 2% / 5% limits. Each reports gain+offset counts [12,0,0], offset-only [0,12,12], minimum 22 patches, no lighting hold/alarm/stale alarm; mean patches are 23.083333333333332 and 22.833333333333332 respectively.
+
+Both wide `contact-sheet matte --venue --shot wide --frames 3` commands exit 0 through the **real-file FFmpeg decoder with no truth geometry/masks**, producing actual three-row `wide-g60.ppm` and `wide-g100.ppm` private artifacts. They are synthetic movies, not real footage, and no visual review is claimed. The fixed-pose wide path is exercised; the required medium proof remains blocked, and reflective quality still fails. No scene geometry, validity threshold, footprint or frozen preset is changed to conceal these failures.
