@@ -1513,3 +1513,14 @@ Per-gloss reporting (P/H/H+R/R %, same order):
 The weighted colour totals/per-gloss values are derived from actual native per-clip JSONs by footprint and reflection weights, not by averaging percentages. Native plate subtotals retain the six missing-reference integrity failures described above. No complete plate total can be asserted. The unchanged synthetic acceptance fails, and neither a broader palette nor a difference key is advertised as solving the measured player/reflection trade-off. No acceptance-driven retuning is performed.
 
 `docs/img/m2-15-gloss-contact-sheet.png` is the actual native **three-row measured subset** (1920 x 810): pan gloss 1.0, static gloss 0 and NFHS gloss 0.8; picture | matte | magenta stripe | error map. It contains no fabricated rows for refused captures and is not a claimed visual review. Fixed-pose/real-decoder proof, B8 timing and final-head gates remain pending; the CI draft remains staged.
+
+### M2-15 CI-stage timing attempt — after stage blocked
+
+The real reduced SYN-BB stage was exercised sequentially, release build, with the frozen presets: generate/verify/regenerate the CI suite, evaluate court lines/logos, then sampled-colour baselines (before) or empty twins/capture/keyed matte/report verification (after). Before uses one explicit sampled-palette process per matte clip; after is intended to use per-clip automatic presets in one aggregate evaluation. This process-count difference is not hidden. Developer Metal measurements, not Linux CI equivalence:
+
+| Stage | Native command wall sum excluding guard overhead, seconds | End-to-end including guards, seconds | Actual outcome |
+|---|---|---|---|
+| Before, sampled colour | 19.52343783294782 | 65.18862379109487 | all planned before commands executed; OCCL matte command exits 1, so not a passing gate |
+| After, **partial only** | 29.04714083392173 | 69.73834774992429 | stopped at capture exit 2: fewer than 95% valid graphic texels |
+
+After's empty-twin command itself passed in 10.30849629198201 s; capture refused in 0.19604683411307633 s. The after keyed evaluation and `report verify --only T-MATTE` therefore **did not run**. This is not a complete before/after timing comparison or a measured passing court CI stage. The runner preserves the failed command and partial timings rather than fabricating a full-stage result. The CI wiring/contract test remain staged and uncommitted; no unproven gate is enabled. D-048 per-part measured numbers, warning lines and timeouts are unchanged: no new complete per-part measurement is asserted.
