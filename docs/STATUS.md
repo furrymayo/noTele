@@ -1547,3 +1547,25 @@ Actual resumed `plate capture --venue ... --shot wide --write-venue` succeeds fo
 Both measured wide cases have positive player and reflection weights, use `plate_draw_view = "venue-fixed"`, and retain the unchanged 0.5% / 2% / 5% limits. Each reports gain+offset counts [12,0,0], offset-only [0,12,12], minimum 22 patches, no lighting hold/alarm/stale alarm; mean patches are 23.083333333333332 and 22.833333333333332 respectively.
 
 Both wide `contact-sheet matte --venue --shot wide --frames 3` commands exit 0 through the **real-file FFmpeg decoder with no truth geometry/masks**, producing actual three-row `wide-g60.ppm` and `wide-g100.ppm` private artifacts. They are synthetic movies, not real footage, and no visual review is claimed. The fixed-pose wide path is exercised; the required medium proof remains blocked, and reflective quality still fails. No scene geometry, validity threshold, footprint or frozen preset is changed to conceal these failures.
+
+### M2-15 secondary diagnostics (fixed presets, not tuning)
+
+Fresh reduced SYN-P1 generation and native `eval matte --preset data/keyer/syn-p1.toml` passed: 3 frames, footprint 3819204 px, P 0.215155355%, H 0.495853107%, integrity zero. Native ratios round to **0.00215 / 0.00496**, matching the previously published turf result at its published precision; no bit-exact historical JSON comparison is claimed.
+
+On the actual calibrated wide/gloss-0.6 case, `--draw-offset-px` gives the following diagnostic values. This is registration sensitivity, not a new acceptance gate or a parameter-selection sweep; presets remain unchanged.
+
+| Offset px | P % | H % | H+R % | R % |
+|---|---|---|---|---|
+| 0 | 0.014983492 | 1.926263789 | 3.049922097 | 79.228437143 |
+| 0.25 | 0.014987975 | 2.348022900 | 3.473294489 | 79.234609078 |
+| 0.5 | 0.014965243 | 3.486830161 | 4.617242393 | 79.164332126 |
+
+All three have 12 frames, footprint 700992 px and zero integrity errors. Existing reflective quality fails even at zero offset; the displaced rows are not used to change a threshold or retune.
+
+STATIC empty twins were rendered separately from the read-only input suite. On `bb-ncaa-static-flicker-s2101`, capture/evaluation passed: 60 frames, P 0%, H/H+R 0.522252863%, zero integrity failures; gain+offset fits [60,0,0], offset-only [0,60,60], minimum/mean 19 patches, zero hold/lighting/stale alarms, region paintable minimum/mean 0.9811568647788957/0.9868495149502099. This exercises the global lighting correction, not a per-pixel temporal model. Reflection support inside its footprint is empty, so it is not reflection acceptance proof.
+
+`bb-nba-static-s2105` captured and measured 45 frames with P 0%, H/H+R **2.205624067% (FAIL H)**, empty reflection support and zero integrity errors; gain+offset [45,0,0], offset-only [0,45,45], 32 patches, zero hold/alarms. STATIC `bb-nfhs-static-flicker-s2102`, `bb-nfhs-94ft-static-s2103`, `bb-nfhs-90ft-static-s2104` and `bb-ncaa-16ft-static-s2106` refuse capture at the unchanged validity requirement; each evaluation records `plate_invalid = 1` and no measured clip. No full STATIC pass is asserted. Native command/exit/JSON records remain in private secondary artifacts; these diagnostics do not alter the frozen presets or the failed acceptance result.
+
+### M2-15 final verification in progress
+
+The first local `ci-local.sh --part unit` attempt reached the API socket tests and failed because two generated socket addresses beneath the long scratch path exceeded macOS `SUN_LEN`. No API code or assertion was changed: a shorter alias to the same active scratch directory gives 93/98-byte addresses, and both exact failed tests then pass. The complete unit part was rerun and **passed, exit 0, 678 s wall**, including its workspace all-target locked clippy, non-tools workspace tests, GPU and available backend/feature checks. Tests were serialized and internal commands individually guarded; this wall time includes guard overhead and is **not a D-048 CI timing baseline**. The Mac run explicitly says it is not equivalent to Linux CI. Tools-tests and workspace-gates parts are still in progress/pending at this checkpoint; synthetic acceptance failures above are not waived by unit success.
