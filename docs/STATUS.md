@@ -1524,3 +1524,9 @@ The real reduced SYN-BB stage was exercised sequentially, release build, with th
 | After, **partial only** | 29.04714083392173 | 69.73834774992429 | stopped at capture exit 2: fewer than 95% valid graphic texels |
 
 After's empty-twin command itself passed in 10.30849629198201 s; capture refused in 0.19604683411307633 s. The after keyed evaluation and `report verify --only T-MATTE` therefore **did not run**. This is not a complete before/after timing comparison or a measured passing court CI stage. The runner preserves the failed command and partial timings rather than fabricating a full-stage result. The CI wiring/contract test remain staged and uncommitted; no unproven gate is enabled. D-048 per-part measured numbers, warning lines and timeouts are unchanged: no new complete per-part measurement is asserted.
+
+### M2-15 calibrated proof preparation (keyer proof still pending)
+
+`plate-synth-proof.sh <proof dir> all` is now running with its per-command quiet guard and the existing M2-03 `calib-synth-proof.sh` builder, `NOTELE_CALIB_PRESET=bb-ncaa`, seed 7. Calibration renders/annotations completed; native `calibrate venue` and `calibrate compare` both exited 0. The comparison's synthetic fixed-pose results are wide RMS/max 0.062970/0.171255 px and medium 0.030131/0.065942 px; covariance honesty mean 2.199144, max 2.764916, both within the builder's unchanged limits. These validate the reused calibration fixture, **not the plate keyer or real footage**.
+
+A new quiet hold began at the builder's next guarded `eval acc-real --hand` invocation. The runner remains alive and waiting under the three-hour rule; no early kill or exemption. Plate-proof empty/played renders, calibrated capture/write-venue, keyer metrics and real-file decoder contact-sheet exercise have not yet executed at this checkpoint. The native command name does not make this synthetic calibration harness real-frame acceptance.
