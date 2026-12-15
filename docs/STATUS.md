@@ -1465,3 +1465,51 @@ Native `eval matte <sub-suite> --plates <sibling plates> --out <keyed.json>` ran
 Limits remain P <= 0.5%, H <= 2%, R <= 5%; H+R is informational. **Full-suite plate totals are unavailable**, and neither partial subtotal is a full-suite pass. These are developer Metal measurements; native reports also correctly say developer class is below the registered CI requirement. No CI, real-frame or visual sign-off is claimed.
 
 Both old-turf colour-only baseline commands have executed. The sampled-palette colour-only baseline collection and PNG conversion are waiting at a new quiet-window hold, after the last completed command at 01:32:58 UTC. The three-hour rule applies to this new continuous hold; the earlier hold ended. Preset bytes remain frozen: these acceptance failures are reported, not used for retuning. CI wiring stays staged, and B8/fixed-pose/final gates remain pending.
+
+### M2-15 completed acceptance collection — FAIL, not accepted
+
+The second hold released. The collector completed all ten sampled-palette colour-only baseline commands with zero baseline integrity errors, converted the native gloss contact sheet and verified that the frozen preset bytes did not change. Collector exit 0 means collection completed, **not that acceptance passed**. Each colour baseline uses the chosen preset's exact sampled palette with only `[difference]` removed; it is not the old turf preset. Full per-clip comparison below uses percentages and the same P/H/H+R/R definitions as above. `refused` means no plate metric; `n/a` means zero reflection support.
+
+| Clip | Mode | P % | H % | H+R % | R % | Quality result |
+|---|---|---|---|---|---|---|
+| OCCL `bb-ncaa-static-s2301` | plate | 0.137185685 | 1.641187286 | 3.115739623 | 33.913444483 | **FAIL R** |
+| same | sampled colour | 13.251898423 | 0.000001331 | 0.000001331 | 0.000000000 | **FAIL P** |
+| OCCL `bb-nfhs-mixed-s2302` | plate | refused | refused | refused | refused | **capture failure** |
+| same | sampled colour | 21.942205107 | 0.133407660 | 0.133407660 | 0.000000000 | **FAIL P** |
+| OCCL `bb-ncaa-pan-s2303` | plate | refused | refused | refused | refused | **capture failure** |
+| same | sampled colour | 14.431885393 | 0.000000000 | 0.000000000 | 0.000000000 | **FAIL P** |
+| OCCL `bb-nba-static-s2304` | plate | refused | refused | refused | refused | **capture failure** |
+| same | sampled colour | 27.356545548 | 0.000010492 | 0.000010810 | 0.000000000 | **FAIL P** |
+| GLOSS `bb-ncaa-static-g0-s2401` | plate | 0.000000000 | 1.678579010 | 1.678579010 | n/a | P/H pass; R empty |
+| same | sampled colour | 0.000000000 | 0.095162607 | 0.095162607 | n/a | P/H pass; R empty |
+| GLOSS `bb-ncaa-static-g30-s2402` | plate | refused | refused | refused | refused | **capture failure** |
+| same | sampled colour | 20.586869042 | 0.000002201 | 0.000002201 | 0.000000000 | **FAIL P** |
+| GLOSS `bb-ncaa-static-g60-s2403` | plate | refused | refused | refused | refused | **capture failure** |
+| same | sampled colour | 9.093622105 | 0.000000000 | 0.000000000 | 0.000000000 | **FAIL P** |
+| GLOSS `bb-ncaa-static-g100-s2404` | plate | refused | refused | refused | refused | **capture failure** |
+| same | sampled colour | 30.687108333 | 0.000000000 | 0.000000000 | 0.000000000 | **FAIL P** |
+| GLOSS `bb-nfhs-static-g80-s2406` | plate | 0.006025773 | 1.650506332 | 13.723298254 | 91.448603865 | **FAIL R** |
+| same | sampled colour | 5.396170181 | 0.000000000 | 0.000000000 | 0.000000000 | **FAIL P** |
+| GLOSS `bb-ncaa-pan-g100-s2410` | plate | 0.005413282 | 8.383842222 | 20.514328454 | 96.902724958 | **FAIL H, R** |
+| same | sampled colour | 3.662800302 | 0.000000000 | 0.000109844 | 0.001313909 | **FAIL P** |
+
+| Aggregate scope | Mode | Measured/expected clips | P % | H % | H+R % | R % |
+|---|---|---|---|---|---|---|
+| OCCL **partial subtotal only** | plate | 1/4 | 0.137185685 | 1.641187286 | 3.115739623 | 33.913444483 |
+| OCCL full baseline | sampled colour | 4/4 | 18.317705466 | 0.052314487 | 0.052314517 | 0.000000000 |
+| GLOSS **partial subtotal only** | plate | 3/6 | 0.004085016 | 3.898718410 | 12.510606468 | 94.377073425 |
+| GLOSS full baseline | sampled colour | 6/6 | 13.165532661 | 0.012923342 | 0.012940558 | 0.000683080 |
+
+Per-gloss reporting (P/H/H+R/R %, same order):
+
+| Gloss | Plate coverage and values | Sampled-colour coverage and values |
+|---|---|---|
+| 0 | 1/1: 0.000000000 / 1.678579010 / 1.678579010 / n/a | 1/1: 0.000000000 / 0.095162607 / 0.095162607 / n/a |
+| 0.3 | 0/1: no plate metric | 1/1: 20.586869042 / 0.000002201 / 0.000002201 / 0.000000000 |
+| 0.6 | 0/1: no plate metric | 1/1: 9.093622105 / 0.000000000 / 0.000000000 / 0.000000000 |
+| 0.8 | 1/1: 0.006025773 / 1.650506332 / 13.723298254 / 91.448603865 | 1/1: 5.396170181 / 0.000000000 / 0.000000000 / 0.000000000 |
+| 1.0 | 1/2, partial: 0.005413282 / 8.383842222 / 20.514328454 / 96.902724958 | 2/2: 20.683853357 / 0.000000000 / 0.000040660 / 0.001313675 |
+
+The weighted colour totals/per-gloss values are derived from actual native per-clip JSONs by footprint and reflection weights, not by averaging percentages. Native plate subtotals retain the six missing-reference integrity failures described above. No complete plate total can be asserted. The unchanged synthetic acceptance fails, and neither a broader palette nor a difference key is advertised as solving the measured player/reflection trade-off. No acceptance-driven retuning is performed.
+
+`docs/img/m2-15-gloss-contact-sheet.png` is the actual native **three-row measured subset** (1920 x 810): pan gloss 1.0, static gloss 0 and NFHS gloss 0.8; picture | matte | magenta stripe | error map. It contains no fabricated rows for refused captures and is not a claimed visual review. Fixed-pose/real-decoder proof, B8 timing and final-head gates remain pending; the CI draft remains staged.
