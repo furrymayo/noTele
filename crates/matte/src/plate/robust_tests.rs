@@ -224,3 +224,6 @@ fn robust_h_conditioned_affine_consensus_tolerates_six_occupied_patches() {
         assert!((c.offset[ch] - expected.offset[ch]).abs() < 1e-3, "{c:?}");
     }
 }
+
+#[path = "robust_effects_tests.rs"]
+mod effects_tests;
