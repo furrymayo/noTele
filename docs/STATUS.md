@@ -1569,3 +1569,33 @@ STATIC empty twins were rendered separately from the read-only input suite. On `
 ### M2-15 final verification in progress
 
 The first local `ci-local.sh --part unit` attempt reached the API socket tests and failed because two generated socket addresses beneath the long scratch path exceeded macOS `SUN_LEN`. No API code or assertion was changed: a shorter alias to the same active scratch directory gives 93/98-byte addresses, and both exact failed tests then pass. The complete unit part was rerun and **passed, exit 0, 678 s wall**, including its workspace all-target locked clippy, non-tools workspace tests, GPU and available backend/feature checks. Tests were serialized and internal commands individually guarded; this wall time includes guard overhead and is **not a D-048 CI timing baseline**. The Mac run explicitly says it is not equivalent to Linux CI. Tools-tests and workspace-gates parts are still in progress/pending at this checkpoint; synthetic acceptance failures above are not waived by unit success.
+
+### M2-15 final implementation-worktree verification — card remains incomplete
+
+All local parts were actually exercised, with the deferred CI wiring/contract test still staged in the worktree:
+
+| Command / scope | Actual result |
+|---|---|
+| `bash scripts/ci-local.sh --part unit` (rerun after scratch-address fix) | **PASS**, exit 0, 678 s including guards/serialized fixtures |
+| `bash scripts/ci-local.sh --part tools-tests` | **PASS**, exit 0; 331 passed, 7 ignored, 476.77 s test time; 643 s including guards |
+| `bash scripts/ci-local.sh --part gates` | **FAIL**, exit 1, 764 s including guards |
+| Core / matte / render default tests within unit | 261/51/42 passed, 2/1/27 ignored respectively; zero failures |
+| Render ignored GPU tests within unit | 27 passed, zero failures |
+| `cargo test -p notele-render keyer_plate -- --ignored --nocapture --test-threads=1` | 4 passed, zero failures, 21.31 s; CPU/reference tolerance unchanged |
+| `python3 -B -m unittest discover -s scripts -p test_plate_synth_proof.py` final rerun | 8 passed, 0.592 s |
+| `lint-types` exact report readback | `foreign_geometry_types = 0`, numeric check satisfied; developer-class report remains `not-run` for required CI class |
+
+The gates part reproduced the real court capture refusal (`fewer than 95% valid texels`) and then correctly failed `report verify --only T-MATTE` because the court matte sub-run had **no report**. Base-run report verification had 15 reports/0 problems; court line/logo verification had 2/0; court matte had 0/1. This is **not green CI**. No test, threshold or missing-report requirement was weakened, and the unproven CI draft remains uncommitted rather than enabled. These Mac/Metal parts are not Linux CI or target evidence, and their guarded/serialized wall times do not replace D-048 measurements or budgets.
+
+Final paired 1080p means (five submissions after one warm-up; same frame, preset and adapter), ms:
+
+| Layout | Colour-only | Min | Difference |
+|---|---|---|---|
+| Planar16 | 0.536058 | 0.551866 | 0.712367 |
+| V210 | 0.658792 | 0.628259 | 0.680742 |
+
+These are submission wall costs excluding upload/readback, not GPU timestamps, target throughput or real-time pipeline latency. Every mode/layout reports maximum CPU error 0.000015259 full scale against the unchanged 1e-3 tolerance and exact counter recounts. Final readback confirms all three preset files remain byte-for-byte equal to their pre-acceptance freeze and only the two deferred CI files are staged.
+
+After the documentation updates, standalone `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo fmt --all --check`, proof/calibration `bash -n`, worktree/cached diff checks and hygiene (320 tracked files) also pass. No production source changed after the implementation-worktree tests above.
+
+**Review blocker, not a completion claim:** reflective T-MATTE fails, six acceptance references and both medium proof references cannot be captured at the required visibility, and the court CI pipeline cannot complete. Current presets, thresholds, canonical footprints and input suites remain unchanged. Further capture-coverage/reflective-quality work needs a reviewed path; it is not silently performed by retuning acceptance or adding per-pixel temporal state. Real footage, REAL-ANN-BB thresholds, Caleb's visual sign-off and target performance remain reserved/unproven. No PR is opened.
