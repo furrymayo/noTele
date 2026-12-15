@@ -1447,3 +1447,21 @@ NBA choice: **Min / 24 / 64 / 2**, from 168 observations and eight sampled entri
 After freezing the sampled preset bytes, the guarded release build passed. `synth plates <SYN-BB>/<sub-suite> --only <sub-suite> --threads 8 --out <SYN-BB-PLATES>/clips` completed with exit 0 for both requested sub-suites: OCCL has four PASS rows and GLOSS has six PASS rows. The two concurrent commands recorded wall seconds 926.3997489579488 and 740.3300182921812 respectively. These are offline generator/self-check costs, not matte or CI-stage timings. Existing source suites are read-only; generated empty twins are in the new sibling tree.
 
 A renewed quiet-window hold blocks the next guarded truth-view validation, capture and evaluation steps. No acceptance quality metric or gloss contact image has been produced at this checkpoint. The worker continues bounded guard retries under the three-hour continuous-hold rule, leaving the waiting runner alive. The staged CI gate/regression remain uncommitted until the measured CI step. RUNBOOK now requires sampling every in-footprint floor material with observed-spread axes and comparison of colour-only/Difference/Min after capture using separately hash-bound inspection copies.
+
+### M2-15 observed acceptance failures (partial collection)
+
+The hold released and all ten empty/played truth-view validations passed. Batch `plate capture --truth --clips ...` then exited 2 on the unchanged requirement that at least 95% of graphic texels be valid. Individual capture attempts confirmed six refusals: OCCL `bb-nfhs-mixed-s2302`, `bb-ncaa-pan-s2303`, `bb-nba-static-s2304`; GLOSS `bb-ncaa-static-g30-s2402`, `bb-ncaa-static-g60-s2403`, `bb-ncaa-static-g100-s2404`. No reference was fabricated, borrowed or made valid by lowering the threshold.
+
+Native `eval matte <sub-suite> --plates <sibling plates> --out <keyed.json>` ran on both sub-suites and exited 1. Each report has `plate_invalid = 3`; all other integrity counters are zero. Missing clips have **no plate metrics**, not zero error. The measurable clips and native subtotals are below, in percent. P/H/H+R use footprint denominators; R uses reflection weight. Empty R support is `n/a`, not reflection acceptance evidence.
+
+| Measured scope | P % | H % | H+R % | R % | Unchanged quality limits |
+|---|---|---|---|---|---|
+| OCCL `bb-ncaa-static-s2301` (also the 1/4-clip subtotal) | 0.137185685 | 1.641187286 | 3.115739623 | 33.913444483 | **FAIL R** |
+| GLOSS `bb-ncaa-static-g0-s2401` | 0.000000000 | 1.678579010 | 1.678579010 | n/a | P/H pass; R not exercised |
+| GLOSS `bb-nfhs-static-g80-s2406` | 0.006025773 | 1.650506332 | 13.723298254 | 91.448603865 | **FAIL R** |
+| GLOSS `bb-ncaa-pan-g100-s2410` | 0.005413282 | 8.383842222 | 20.514328454 | 96.902724958 | **FAIL H, R** |
+| GLOSS measured subtotal (3/6 clips) | 0.004085016 | 3.898718410 | 12.510606468 | 94.377073425 | **FAIL H, R** |
+
+Limits remain P <= 0.5%, H <= 2%, R <= 5%; H+R is informational. **Full-suite plate totals are unavailable**, and neither partial subtotal is a full-suite pass. These are developer Metal measurements; native reports also correctly say developer class is below the registered CI requirement. No CI, real-frame or visual sign-off is claimed.
+
+Both old-turf colour-only baseline commands have executed. The sampled-palette colour-only baseline collection and PNG conversion are waiting at a new quiet-window hold, after the last completed command at 01:32:58 UTC. The three-hour rule applies to this new continuous hold; the earlier hold ended. Preset bytes remain frozen: these acceptance failures are reported, not used for retuning. CI wiring stays staged, and B8/fixed-pose/final gates remain pending.
