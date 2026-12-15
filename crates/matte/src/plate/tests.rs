@@ -1,4 +1,6 @@
 use super::*;
+#[path = "diagnostic_tests.rs"]
+mod diagnostic_tests;
 #[path = "edge_tests.rs"]
 mod edge_tests;
 use crate::frame::PlanarFrame;

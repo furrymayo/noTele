@@ -7,6 +7,12 @@ use notele_matte::plate::{self, Correction, LightingHold, PlateHealth, PlateView
 use serde_json::{Value, json};
 
 #[cfg(test)]
+#[path = "diagnostic_run.rs"]
+mod diagnostic_run;
+#[cfg(test)]
+#[path = "diagnostic_tests.rs"]
+mod diagnostic_tests;
+#[cfg(test)]
 #[path = "tuning_tests.rs"]
 mod tuning_tests;
 

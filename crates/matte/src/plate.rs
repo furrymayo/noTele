@@ -20,7 +20,10 @@ pub use capture::{PlateCapture, draw};
 #[cfg(test)]
 use capture::{choose_patches, low_pass, sample_frame};
 pub use file::PlateHeaderInfo;
-pub use lighting::{Fit, LightingHold, LightingState, fit_correction, fit_correction_regions};
+pub use lighting::{
+    Fit, FitDiagnostics, LightingHold, LightingState, PatchFitDiagnostic, fit_correction,
+    fit_correction_regions, fit_correction_regions_diagnostic,
+};
 
 pub const TEXEL_M: f64 = 0.005;
 pub const MARGIN_M: f64 = 0.5;

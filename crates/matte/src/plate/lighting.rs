@@ -9,6 +9,31 @@ pub struct Fit {
     pub offset_only: [bool; 3],
 }
 
+/// Optional, transient observation of the same fit used by the live caller.
+/// No diagnostic history or per-pixel state is retained by the keyer.
+#[derive(Clone, Debug)]
+pub struct PatchFitDiagnostic {
+    pub region: usize,
+    pub patch: usize,
+    pub pixels: u64,
+    pub paintable_pixels: usize,
+    pub reason: &'static str,
+    /// Three-channel vector RMS against the initial fit (rejection statistic).
+    pub residual_codes: Option<f64>,
+    pub plate_mean: [f64; 3],
+    pub plate_std: [f64; 3],
+    pub frame_mean: [f64; 3],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FitDiagnostics {
+    pub patches: Vec<PatchFitDiagnostic>,
+    pub initial: Option<Correction>,
+    pub rejection_limit_codes: Option<f64>,
+    pub final_rms_codes: Option<f64>,
+    pub failure_reason: &'static str,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Moments {
     n: u64,
@@ -94,6 +119,26 @@ pub fn fit_correction_regions(
     views: &[&PlateView],
     colour_raw: &[f32],
 ) -> Result<Fit, PlateError> {
+    fit_regions(frame, views, colour_raw, None)
+}
+
+/// Offline inspection only; observes the identical fit/rejection decisions.
+pub fn fit_correction_regions_diagnostic(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+) -> Result<(Fit, FitDiagnostics), PlateError> {
+    let mut detail = FitDiagnostics::default();
+    let fit = fit_regions(frame, views, colour_raw, Some(&mut detail))?;
+    Ok((fit, detail))
+}
+
+fn fit_regions(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+    mut detail: Option<&mut FitDiagnostics>,
+) -> Result<Fit, PlateError> {
     frame.check().map_err(|e| error("frame", &e.to_string()))?;
     for view in views {
         view.check_frame(frame)?;
@@ -135,10 +180,46 @@ pub fn fit_correction_regions(
         .map(|(m, p)| m.n >= 16 && *p as u64 * 10 >= m.n * 9)
         .collect();
     fit.patches_used = usable.iter().filter(|v| **v).count();
+    if let Some(d) = detail.as_deref_mut() {
+        d.patches = moments
+            .iter()
+            .enumerate()
+            .map(|(k, m)| {
+                let n = m.n.max(1) as f64;
+                PatchFitDiagnostic {
+                    region: k / MAX_PATCHES,
+                    patch: k % MAX_PATCHES + 1,
+                    pixels: m.n,
+                    paintable_pixels: paintable[k],
+                    reason: if m.n == 0 {
+                        "no_samples"
+                    } else if m.n < 16 {
+                        "too_few_pixels"
+                    } else if !usable[k] {
+                        "colour_gate"
+                    } else {
+                        "used"
+                    },
+                    residual_codes: None,
+                    plate_mean: m.x.map(|x| x / n),
+                    plate_std: std::array::from_fn(|ch| {
+                        (m.xx[ch] / n - (m.x[ch] / n).powi(2)).max(0.0).sqrt()
+                    }),
+                    frame_mean: m.y.map(|y| y / n),
+                }
+            })
+            .collect();
+    }
     if fit.patches_used < MIN_PATCHES {
+        if let Some(d) = detail {
+            d.failure_reason = "fewer_than_four_usable_patches";
+        }
         return Ok(fit);
     }
     let Some((initial, _)) = solve(&moments, &usable) else {
+        if let Some(d) = detail {
+            d.failure_reason = "initial_solve_failed";
+        }
         return Ok(fit);
     };
     let mut residual = vec![0.0; count];
@@ -175,6 +256,18 @@ pub fn fit_correction_regions(
         rms[rms.len() / 2]
     };
     let limit = (3.0 * median).max(8.0);
+    if let Some(d) = detail.as_deref_mut() {
+        d.initial = Some(initial);
+        d.rejection_limit_codes = Some(limit);
+        for k in 0..count {
+            if usable[k] {
+                d.patches[k].residual_codes = Some(residual[k]);
+                if residual[k] > limit {
+                    d.patches[k].reason = "residual_outlier";
+                }
+            }
+        }
+    }
     for k in 0..count {
         usable[k] &= residual[k] <= limit;
     }
@@ -185,6 +278,39 @@ pub fn fit_correction_regions(
     {
         fit.correction = Some(correction);
         fit.offset_only = offset_only;
+    }
+    if let Some(d) = detail {
+        d.failure_reason = if fit.patches_used < MIN_PATCHES {
+            "fewer_than_four_after_rejection"
+        } else if fit.correction.is_none() {
+            "refit_failed_or_gain_out_of_bounds"
+        } else {
+            ""
+        };
+        if let Some(c) = fit.correction {
+            let mut sum = 0.0;
+            let mut n = 0u64;
+            for (region, view) in views.iter().enumerate() {
+                for i in 0..view.valid.len() {
+                    let id = view.patch[i];
+                    if id == 0
+                        || view.valid[i] != 1
+                        || !usable[region * MAX_PATCHES + usize::from(id - 1)]
+                    {
+                        continue;
+                    }
+                    let p = [view.y[i], view.cb[i], view.cr[i]];
+                    let f = frame.colour(i % view.width as usize, i / view.width as usize);
+                    for ch in 0..3 {
+                        sum += (f64::from(f[ch])
+                            - (f64::from(c.gain[ch]) * f64::from(p[ch]) + f64::from(c.offset[ch])))
+                        .powi(2);
+                    }
+                    n += 1;
+                }
+            }
+            d.final_rms_codes = Some((sum / n.max(1) as f64).sqrt());
+        }
     }
     Ok(fit)
 }
