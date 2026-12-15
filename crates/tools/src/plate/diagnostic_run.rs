@@ -84,6 +84,16 @@ fn summarize(mut values: Vec<f32>) -> Value {
 #[test]
 #[ignore = "explicit frozen 15-row tuning manifest only; offline oracle, never acceptance/runtime"]
 fn diagnostic_frozen_tuning_rows() {
+    diagnostic_rows(false);
+}
+
+#[test]
+#[ignore = "explicit three fresh flicker tuning rows, never acceptance/runtime"]
+fn diagnostic_flicker_tuning_rows() {
+    diagnostic_rows(true);
+}
+
+fn diagnostic_rows(flicker: bool) {
     let input: Value = serde_json::from_str(
         &std::fs::read_to_string(std::env::var("NOTELE_DIAG_INPUT").unwrap()).unwrap(),
     )
@@ -93,11 +103,16 @@ fn diagnostic_frozen_tuning_rows() {
         .unwrap();
     let out = PathBuf::from(std::env::var("NOTELE_DIAG_OUTPUT").unwrap());
     std::fs::create_dir_all(&out).unwrap();
-    let expected = [
-        4204, 4205, 4206, 4208, 4213, 4214, 4216, 4218, 4219, 4223, 4227, 4231, 4239, 4240, 4241,
-    ];
+    let expected = if flicker {
+        vec![4301, 4302, 4303]
+    } else {
+        vec![
+            4204, 4205, 4206, 4208, 4213, 4214, 4216, 4218, 4219, 4223, 4227, 4231, 4239, 4240,
+            4241,
+        ]
+    };
     let rows = input["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 15);
+    assert_eq!(rows.len(), expected.len());
     let mut seeds = Vec::new();
     for row in rows {
         let seed = row["seed"].as_u64().unwrap();
@@ -159,7 +174,16 @@ fn diagnostic_frozen_tuning_rows() {
         for n in 0..clip.frames {
             let truth = clip.truth(n).unwrap();
             let twin_truth = twin.truth(n).unwrap();
-            identity_truth(&clip.clip, &truth).unwrap();
+            if flicker {
+                assert!(clip.clip["shot"]["light_flicker"].is_object());
+                assert!(
+                    truth["light_gain"]
+                        .as_f64()
+                        .is_some_and(|g| g.is_finite() && g > 0.0)
+                );
+            } else {
+                identity_truth(&clip.clip, &truth).unwrap();
+            }
             identity_truth(&twin.clip, &twin_truth).unwrap();
             let cam = clip.camera(&truth).unwrap();
             assert_eq!(Some(cam.clone()), twin.camera(&twin_truth));
@@ -221,7 +245,10 @@ fn diagnostic_frozen_tuning_rows() {
                     .map(|(a, b)| a.abs_diff(b))
                     .max()
                     .unwrap();
-                assert!(max_gpu_error <= 65, "unchanged CPU/GPU tolerance");
+                assert!(
+                    max_gpu_error <= 1,
+                    "D4 first-frame CPU/GPU parity exceeds one code"
+                );
             }
             let feet: Vec<[f64; 2]> = truth["occluders"]
                 .as_array()
@@ -336,7 +363,7 @@ fn diagnostic_frozen_tuning_rows() {
             let patch_report:Vec<_>=detail.patches.iter().map(|p|{
                 let view=views[p.region];let mut players=0u64;let mut reflections=0u64;
                 for (i,id) in view.patch.iter().enumerate(){if usize::from(*id)==p.patch&&view.valid[i]==1{players+=u64::from(m[i]>0);reflections+=u64::from(r[i]>0);}}
-                json!({"graphic_id":session.regions[p.region].plate.region().graphic_id,"patch":p.patch,"pixels":p.pixels,"colour_paintable_pixels":p.paintable_pixels,"reason":p.reason,"initial_fit_vector_rms_codes":p.residual_codes,"plate_mean":p.plate_mean,"plate_std":p.plate_std,"frame_mean":p.frame_mean,"truth_player_pixels":players,"truth_reflection_pixels":reflections})
+                json!({"graphic_id":session.regions[p.region].plate.region().graphic_id,"patch":p.patch,"pixels":p.pixels,"colour_paintable_pixels":p.paintable_pixels,"reason":p.reason,"initial_patch_median_residual_codes":p.residual_codes,"plate_median":p.plate_median,"plate_mad":p.plate_mad,"frame_median":p.frame_median,"difference_mad":p.difference_mad,"spread_limit_codes":p.spread_limit_codes,"truth_player_pixels":players,"truth_reflection_pixels":reflections})
             }).collect();
             let health:Vec<_>=session.regions.iter().zip(&views).map(|(reg,view)|{let count=view.valid.iter().filter(|v|**v==1).count();let paint=view.valid.iter().zip(&kf).filter(|(v,k)|**v==1&&**k>=58982).count();json!({"graphic_id":reg.plate.region().graphic_id,"valid_px":count,"region_paintable":paint as f64/count.max(1) as f64})}).collect();
             let state = if lighting.alarm {
@@ -346,7 +373,7 @@ fn diagnostic_frozen_tuning_rows() {
             } else {
                 "fit"
             };
-            frames.push(json!({"frame":n,"fitted":metrics[0].json(),"identity":metrics[1].json(),"lighting":{"state":state,"offset_only_y_cb_cr":fit.offset_only,"candidate":fit.correction.map(correction),"applied":correction(lighting.correction),"held_frames":lighting.held_frames,"patches_seen":fit.patches_seen,"patches_used":fit.patches_used,"failure_reason":detail.failure_reason,"initial":detail.initial.map(correction),"rejection_limit_codes":detail.rejection_limit_codes,"final_vector_rms_codes":detail.final_rms_codes,"patches":patch_report},"regions":health}));
+            frames.push(json!({"frame":n,"truth_light_gain":truth["light_gain"],"fitted":metrics[0].json(),"identity":metrics[1].json(),"lighting":{"state":state,"offset_only_y_cb_cr":fit.offset_only,"models":detail.models,"conditioned_span_codes":detail.conditioned_span_codes,"backstop_triggered":detail.backstop_triggered,"candidate":fit.correction.map(correction),"applied":correction(lighting.correction),"held_frames":lighting.held_frames,"patches_seen":fit.patches_seen,"patches_used":fit.patches_used,"failure_reason":detail.failure_reason,"initial":detail.initial.map(correction),"consensus_floor_codes":detail.rejection_limit_codes,"final_patch_median_vector_rms_codes":detail.final_rms_codes,"patches":patch_report},"regions":health}));
         }
         let name = dir.file_name().unwrap().to_str().unwrap();
         let mut ppm = format!("P6\n{} {}\n255\n", clip.width(), clip.height()).into_bytes();
@@ -354,7 +381,7 @@ fn diagnostic_frozen_tuning_rows() {
         std::fs::write(out.join(format!("{name}-worst-H.ppm")), ppm).unwrap();
         let errors: Vec<_> = deltas.into_iter().map(summarize).collect();
         let twin_errors: Vec<_> = played_twin_deltas.into_iter().map(summarize).collect();
-        let report = json!({"seed":seed,"court":row["court"],"camera":row["camera"],"gloss":row["gloss"],"preset_sha256":row["preset_sha256"],"no_flicker_verified_frames":clip.frames,"max_cpu_gpu_error_codes_first_frame":max_gpu_error,"fitted":totals[0].json(),"identity":totals[1].json(),"empty_identity":empty_key_total.json(),"empty_plate_abs_codes_y_cb_cr":errors,"played_empty_unshadowed_nonreflection_floor_abs_codes_y_cb_cr":twin_errors,"frames":frames,"worst_H_frame":worst_frame,"worst_H":worst_h,"H_breakdown_labels":["all","inside_graphic","margin","within_half_m_foot","truth_contact_shadow_support","outside_shadow_support"],"H_breakdown_mass":breakdown,"H_breakdown_hard_px_k_below_0_9":hard,"histogram_k_bin_edges":[0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0],"histogram_r_bin_edges":[0.0,0.1,0.25,0.5,0.75,1.0],"histogram_counts_fitted_identity":hist,"histogram_sum_r_fitted_identity":hist_r,"reflection_shape_labels":["count","sum_k","sum_1_minus_r","sum_abs_k_minus_1_minus_r","extreme_count_k_le_0_01_or_ge_0_99"],"reflection_shape_fitted_identity":shape});
+        let report = json!({"seed":seed,"court":row["court"],"camera":row["camera"],"gloss":row["gloss"],"preset_sha256":row["preset_sha256"],"flicker":flicker,"no_flicker_verified_frames":if flicker {0}else{clip.frames},"no_flicker_empty_verified_frames":clip.frames,"max_cpu_gpu_error_codes_first_frame":max_gpu_error,"fitted":totals[0].json(),"identity":totals[1].json(),"empty_identity":empty_key_total.json(),"empty_plate_abs_codes_y_cb_cr":errors,"played_empty_unshadowed_nonreflection_floor_abs_codes_y_cb_cr":twin_errors,"frames":frames,"worst_H_frame":worst_frame,"worst_H":worst_h,"H_breakdown_labels":["all","inside_graphic","margin","within_half_m_foot","truth_contact_shadow_support","outside_shadow_support"],"H_breakdown_mass":breakdown,"H_breakdown_hard_px_k_below_0_9":hard,"histogram_k_bin_edges":[0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0],"histogram_r_bin_edges":[0.0,0.1,0.25,0.5,0.75,1.0],"histogram_counts_fitted_identity":hist,"histogram_sum_r_fitted_identity":hist_r,"reflection_shape_labels":["count","sum_k","sum_1_minus_r","sum_abs_k_minus_1_minus_r","extreme_count_k_le_0_01_or_ge_0_99"],"reflection_shape_fitted_identity":shape});
         std::fs::write(
             out.join(format!("{name}.json")),
             serde_json::to_string_pretty(&report).unwrap(),

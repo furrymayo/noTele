@@ -136,17 +136,20 @@ fn uniform_patch_level_change_is_corrected_without_hold() {
     }
     let fit = fit_correction(&fv(&pic, &c), &view, &raw).unwrap();
     assert_eq!(fit.patches_used, 16);
-    assert_eq!(fit.offset_only, [true; 3]);
+    assert_eq!(fit.offset_only, [false, true, true]);
     let correction = fit.correction.unwrap();
-    assert_eq!(correction.gain, [1.0; 3]);
-    assert_eq!(correction.offset, [20.0, -7.0, 11.0]);
+    let y_gain = (420.0_f32 - 64.0) / (400.0 - 64.0);
+    assert!((correction.gain[0] - y_gain).abs() < 1e-6);
+    assert!((correction.gain[0] * 400.0 + correction.offset[0] - 420.0).abs() < 1e-4);
+    assert_eq!(&correction.gain[1..], &[1.0; 2]);
+    assert_eq!(&correction.offset[1..], &[-7.0, 11.0]);
     let state = LightingHold::default().update(Some(correction));
     assert_eq!(state.held_frames, 0);
     assert!(!state.alarm);
 }
 
 #[test]
-fn fit_model_is_selected_per_channel_at_six_code_spread() {
+fn fit_model_is_selected_per_channel_at_conditioned_patch_span() {
     let (mut view, mut pic, raw, _) = fit_fixture();
     let c = CameraModel {
         raster: ImageSize {
@@ -155,11 +158,17 @@ fn fit_model_is_selected_per_channel_at_six_code_spread() {
         },
         ..camera()
     };
-    // Each row is one patch. Alternating rows avoid 4:2:2 interpolation.
+    // Intra-patch scatter cannot identify affine parameters. Only the
+    // strict-majority span of patch medians may select a joint model.
     for row in 0..16 {
-        let sign = if row % 2 == 0 { -1.0 } else { 1.0 };
-        for (ch, spread) in [5.0, 6.0, 7.0].into_iter().enumerate() {
-            let value = 400.0 + spread * sign;
+        for (ch, value) in [
+            400.0,
+            200.0 + 16.0 * row as f32,
+            520.0 + 2.0 * (row % 2) as f32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let plane = match ch {
                 0 => &mut view.y,
                 1 => &mut view.cb,
@@ -167,14 +176,20 @@ fn fit_model_is_selected_per_channel_at_six_code_spread() {
             };
             plane[row * 32..(row + 1) * 32].fill(value);
             let width = if ch == 0 { 32 } else { 16 };
-            pic[ch][row * width..(row + 1) * width].fill((2.0 * value + 10.0) as u16);
+            let frame = match ch {
+                0 => 434.0,
+                1 => 0.75 * value + 12.0,
+                _ => value - 8.0,
+            };
+            pic[ch][row * width..(row + 1) * width].fill(frame as u16);
         }
     }
     let fit = fit_correction(&fv(&pic, &c), &view, &raw).unwrap();
-    assert_eq!(fit.offset_only, [true, false, false]);
+    assert_eq!(fit.offset_only, [false, false, true]);
     let correction = fit.correction.unwrap();
-    assert_eq!(correction.gain, [1.0, 2.0, 2.0]);
-    assert_eq!(correction.offset, [410.0, 10.0, 10.0]);
+    assert!((correction.gain[0] - (434.0 - 64.0) / (400.0 - 64.0)).abs() < 1e-6);
+    assert_eq!(&correction.gain[1..], &[0.75, 1.0]);
+    assert_eq!(&correction.offset[1..], &[12.0, -8.0]);
 }
 
 #[test]
@@ -381,7 +396,7 @@ fn capture_and_draw_use_surface_height_not_a_flat_shortcut() {
 
 #[test]
 fn fit_low_spread_and_malformed_inputs_do_not_panic() {
-    let (mut v, pic, raw, _) = fit_fixture();
+    let (mut v, mut pic, raw, _) = fit_fixture();
     let c = CameraModel {
         raster: notele_core::geometry::ImageSize {
             width: 32,
@@ -390,10 +405,11 @@ fn fit_low_spread_and_malformed_inputs_do_not_panic() {
         ..camera()
     };
     v.y.fill(100.0);
+    pic[0].fill(104);
     let fit = fit_correction(&fv(&pic, &c), &v, &raw).unwrap();
     assert!(fit.correction.is_some());
-    assert_eq!(fit.offset_only, [true, false, false]);
-    assert_eq!(fit.correction.unwrap().gain[0], 1.0);
+    assert_eq!(fit.offset_only, [false, false, false]);
+    assert!((fit.correction.unwrap().gain[0] - (104.0 - 64.0) / (100.0 - 64.0)).abs() < 1e-6);
     v.patch[0] = 255;
     assert!(fit_correction(&fv(&pic, &c), &v, &raw).is_err());
     assert!(v.check().is_err());

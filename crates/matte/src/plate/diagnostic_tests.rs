@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn diagnostic_fit_is_identical_and_reports_patch_eligibility() {
-    let y: Vec<u16> = (0..64).map(|i| 300 + i).collect();
+    let y: Vec<u16> = (0..64).map(|i| 300 + 4 * i).collect();
     let cb = vec![512; 32];
     let frame = FrameView::Planar16(PlanarFrame {
         width: 64,

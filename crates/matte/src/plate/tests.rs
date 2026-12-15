@@ -3,6 +3,8 @@ use super::*;
 mod diagnostic_tests;
 #[path = "edge_tests.rs"]
 mod edge_tests;
+#[path = "robust_tests.rs"]
+mod robust_tests;
 use crate::frame::PlanarFrame;
 use notele_core::camera::{CameraMount, CameraPose, MountAttitude, Ptz, RadialDistortion};
 use notele_core::conformance::SplitMix64;
@@ -292,7 +294,8 @@ fn fit_fixture() -> (PlateView, [Vec<u16>; 3], Vec<f32>, Correction) {
     };
     let mut pic = [vec![0; n], vec![0; n / 2], vec![0; n / 2]];
     for i in 0..n {
-        let value = 200.0 + 8.0 * (i % 16) as f32;
+        // Distinct PATCH medians identify a joint model under D4.
+        let value = 160.0 + 32.0 * (i / 32) as f32 + 8.0 * (i % 2) as f32;
         v.y[i] = value;
         v.cb[i] = value;
         v.cr[i] = value;

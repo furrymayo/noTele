@@ -1,0 +1,226 @@
+use super::*;
+
+fn scene(
+    gain: f32,
+    shift: f32,
+    occupied: usize,
+    fraction: f32,
+    uniform: bool,
+) -> (PlateView, [Vec<u16>; 3], Vec<f32>) {
+    let mut view = PlateView {
+        width: 64,
+        height: 16,
+        y: vec![0.0; 1024],
+        cb: vec![0.0; 1024],
+        cr: vec![0.0; 1024],
+        valid: vec![1; 1024],
+        patch: vec![0; 1024],
+    };
+    let mut pic = [vec![0; 1024], vec![0; 512], vec![0; 512]];
+    for row in 0..16 {
+        let base = [
+            400.0 + if uniform { 0.0 } else { 2.0 * row as f32 },
+            480.0,
+            520.0,
+        ];
+        for x in 0..64 {
+            let i = row * 64 + x;
+            view.y[i] = base[0];
+            view.cb[i] = base[1];
+            view.cr[i] = base[2];
+            view.patch[i] = (row + 1) as u8;
+            let noise = if (x / 2) % 2 == 0 { -1.0 } else { 1.0 };
+            let mut f = [
+                64.0 + gain * (base[0] - 64.0) + noise,
+                base[1] + shift + noise,
+                base[2] - shift + noise,
+            ];
+            if row < occupied && (x as f32) < 64.0 * fraction {
+                f = match row % 4 {
+                    0 => [560.0, 480.0, 540.0], // wood-like tan, deliberately colour-paintable
+                    1 => [940.0, 512.0, 512.0], // white jersey
+                    2 => [f[0] + 120.0, f[1] + 20.0, f[2] - 15.0], // reflection-like highlight
+                    _ => {
+                        let d = (x as f32 - 32.0) / 24.0;
+                        let factor = 1.0 - 0.35 * (-d * d).exp();
+                        [64.0 + (f[0] - 64.0) * factor, f[1], f[2]]
+                    }
+                };
+            }
+            pic[0][i] = f[0].round().clamp(4.0, 1019.0) as u16;
+            if x % 2 == 0 {
+                pic[1][row * 32 + x / 2] = f[1].round() as u16;
+                pic[2][row * 32 + x / 2] = f[2].round() as u16;
+            }
+        }
+    }
+    (view, pic, vec![1.0; 1024]) // strongest case: the colour gate admits every contaminant
+}
+fn observe(view: &PlateView, pic: &[Vec<u16>; 3], raw: &[f32]) -> (Fit, FitDiagnostics) {
+    fit_correction_regions_diagnostic(
+        &FrameView::Planar16(PlanarFrame {
+            width: view.width,
+            height: view.height,
+            y: &pic[0],
+            cb: &pic[1],
+            cr: &pic[2],
+        }),
+        &[view],
+        raw,
+    )
+    .unwrap()
+}
+fn check(g: f32, s: f32, bad: usize, fraction: f32, uniform: bool) {
+    let (v, p, r) = scene(g, s, bad, fraction, uniform);
+    let (fit, d) = observe(&v, &p, &r);
+    let c = fit.correction.unwrap_or_else(|| {
+        panic!(
+            "fit refused g={g} shift={s} bad={bad} fraction={fraction}: {}",
+            d.failure_reason
+        )
+    });
+    // No contamination case is rescued by a final physical/backstop rejection.
+    assert_eq!(d.failure_reason, "");
+    assert!(!d.backstop_triggered);
+    let gain_tolerance = if g == 1.0 { 0.01 } else { 0.005 };
+    let offset_tolerance = if g == 1.0 && s == 0.0 { 2.0 } else { 1.0 };
+    assert!(
+        (c.gain[0] - g).abs() <= gain_tolerance,
+        "g={g} bad={bad} fraction={fraction} {c:?}"
+    );
+    assert!(
+        (c.offset[0] - 64.0 * (1.0 - g)).abs() <= offset_tolerance,
+        "{c:?}"
+    );
+    for (ch, expected) in [(1, s), (2, -s)] {
+        assert!((c.gain[ch] - 1.0).abs() <= 0.01, "{c:?}");
+        assert!((c.offset[ch] - expected).abs() <= offset_tolerance, "{c:?}");
+    }
+}
+#[test]
+fn robust_a_identity_with_one_to_six_partially_or_fully_occupied_patches() {
+    for bad in 1..=6 {
+        for fraction in [0.3, 0.5, 0.7, 1.0] {
+            check(1.0, 0.0, bad, fraction, false);
+        }
+    }
+}
+#[test]
+fn robust_b_clean_physical_lighting_changes_track() {
+    for g in [0.90, 0.95, 1.05, 1.10] {
+        for s in [-8.0, 8.0] {
+            check(g, s, 0, 0.0, false);
+        }
+    }
+}
+#[test]
+fn robust_c_lighting_changes_and_occupancy_track_together() {
+    for g in [0.90, 0.95, 1.05, 1.10] {
+        for s in [-8.0, 8.0] {
+            for bad in 1..=6 {
+                for f in [0.3, 0.5, 0.7, 1.0] {
+                    check(g, s, bad, f, false);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn robust_d_insufficient_unoccupied_support_uses_existing_hold() {
+    let (mut v, mut p, r) = scene(1.0, 0.0, 0, 0.0, true);
+    for row in 0..13 {
+        for x in 0..64 {
+            if x < 32 {
+                p[0][row * 64 + x] = 940;
+            }
+        }
+    }
+    let (fit, _) = observe(&v, &p, &r);
+    assert!(fit.correction.is_none());
+    v.patch[3 * 64..].fill(0);
+    assert!(observe(&v, &p, &r).0.correction.is_none());
+}
+#[test]
+fn robust_e_uniform_wood_selects_physical_one_parameter_models() {
+    for bad in 0..=6 {
+        check(1.0, 0.0, bad, 1.0, true);
+        let (v, p, r) = scene(1.05, 8.0, bad, 1.0, true);
+        let (fit, _) = observe(&v, &p, &r);
+        assert_eq!(fit.offset_only, [false, true, true]);
+    }
+}
+#[test]
+fn robust_f_recorded_narrow_range_patch_pairs_do_not_replay_ols_blowup() {
+    // D3 NFHS 4214 frame0 retained patch means, rounded to 0.1 code.
+    // The legacy observer recorded MEANS, not medians/MAD: this is explicitly
+    // a consensus-pair replay, not fabricated robust/raw-frame statistics.
+    // No picture data is included. Six contaminated pairs, seven clean pairs.
+    let pairs: [[f32; 6]; 13] = [
+        [571.8, 433.5, 569.7, 571.5, 433.5, 569.8],
+        [584.1, 431.4, 571.2, 584.5, 430.8, 571.3],
+        [550.6, 436.6, 567.4, 550.6, 436.5, 567.7],
+        [575.9, 432.7, 568.8, 193.0, 643.7, 473.6],
+        [598.8, 429.1, 572.9, 598.8, 429.0, 573.0],
+        [586.8, 430.8, 571.6, 586.3, 430.7, 571.9],
+        [603.1, 428.4, 573.5, 603.1, 428.5, 573.3],
+        [623.6, 425.2, 575.9, 562.7, 458.3, 584.9],
+        [589.4, 430.6, 571.9, 245.3, 629.0, 632.2],
+        [566.7, 434.2, 569.2, 246.3, 629.3, 632.8],
+        [561.0, 435.0, 568.5, 245.9, 629.6, 633.3],
+        [571.9, 433.3, 569.8, 571.2, 433.4, 569.6],
+        [579.5, 432.1, 570.8, 523.1, 441.3, 564.1],
+    ];
+    let (mut v, mut p, mut raw) = scene(1.0, 0.0, 0, 0.0, true);
+    for (row, pair) in pairs.iter().enumerate() {
+        for x in 0..64 {
+            let i = row * 64 + x;
+            v.y[i] = pair[0];
+            v.cb[i] = pair[1];
+            v.cr[i] = pair[2];
+            p[0][i] = pair[3].round() as u16;
+            if x % 2 == 0 {
+                p[1][row * 32 + x / 2] = pair[4].round() as u16;
+                p[2][row * 32 + x / 2] = pair[5].round() as u16;
+            }
+        }
+    }
+    v.patch[13 * 64..].fill(0);
+    raw[13 * 64..].fill(0.0);
+    let (fit, d) = observe(&v, &p, &raw);
+    let c = fit.correction.unwrap();
+    assert_eq!(d.failure_reason, "");
+    assert!(!d.backstop_triggered);
+    assert!(c.gain.iter().all(|g| (*g - 1.0).abs() <= 0.01), "{c:?}");
+    assert!(c.offset.iter().all(|o| o.abs() <= 2.0), "{c:?}");
+}
+
+#[test]
+fn robust_g_six_fully_occupied_patches_with_one_adversarial_colour() {
+    for colour in [[560, 480, 540], [940, 512, 512], [180, 600, 632]] {
+        let (v, mut p, raw) = scene(1.0, 0.0, 0, 0.0, false);
+        p[0][..6 * 64].fill(colour[0]);
+        p[1][..6 * 32].fill(colour[1]);
+        p[2][..6 * 32].fill(colour[2]);
+        let (fit, d) = observe(&v, &p, &raw);
+        let c = fit.correction.unwrap();
+        assert!(!d.backstop_triggered);
+        assert!(c.gain.iter().all(|g| (*g - 1.0).abs() <= 0.01), "{c:?}");
+        assert!(c.offset.iter().all(|o| o.abs() <= 2.0), "{c:?}");
+    }
+}
+
+#[test]
+fn robust_h_conditioned_affine_consensus_tolerates_six_occupied_patches() {
+    let (v, mut p, raw, expected) = fit_fixture();
+    p[0][..6 * 32].fill(940);
+    p[1][..6 * 16].fill(512);
+    p[2][..6 * 16].fill(512);
+    let (fit, d) = observe(&v, &p, &raw);
+    let c = fit.correction.unwrap();
+    assert!(!d.backstop_triggered);
+    assert_eq!(d.models, ["affine_repeated_median"; 3]);
+    for ch in 0..3 {
+        assert!((c.gain[ch] - expected.gain[ch]).abs() < 1e-5, "{c:?}");
+        assert!((c.offset[ch] - expected.offset[ch]).abs() < 1e-3, "{c:?}");
+    }
+}

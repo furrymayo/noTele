@@ -1,0 +1,264 @@
+//! Patch-balanced robust scalar fitting, with no temporal or per-pixel state.
+use super::*;
+
+const NOISE_FLOOR_CODES: f64 = 6.0;
+const NORMAL_MAD: f64 = 1.4826;
+const AFFINE_SPAN_CODES: f64 = 64.0;
+const PAIR_SPAN_CODES: f64 = 16.0;
+
+#[derive(Default)]
+struct Samples {
+    plate: [Vec<f64>; 3],
+    frame: [Vec<f64>; 3],
+    delta: [Vec<f64>; 3],
+    paintable: usize,
+}
+#[derive(Clone, Copy, Default)]
+struct Summary {
+    p: [f64; 3],
+    f: [f64; 3],
+    mad: [f64; 3],
+}
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_unstable_by(f64::total_cmp);
+    let n = values.len();
+    if n.is_multiple_of(2) {
+        (values[n / 2 - 1] + values[n / 2]) * 0.5
+    } else {
+        values[n / 2]
+    }
+}
+fn location_spread(values: &mut [f64]) -> (f64, f64) {
+    let m = median(values);
+    let mut deviations: Vec<_> = values.iter().map(|x| (x - m).abs()).collect();
+    (m, median(&mut deviations))
+}
+// A strict majority must span 64 codes, not just two leverage endpoints.
+fn conditioned_span(mut xs: Vec<f64>) -> f64 {
+    xs.sort_unstable_by(f64::total_cmp);
+    xs.windows(xs.len() / 2 + 1)
+        .map(|w| w[w.len() - 1] - w[0])
+        .fold(f64::INFINITY, f64::min)
+}
+type Solution = (Correction, [bool; 3], [&'static str; 3], [f64; 3]);
+fn solve(summaries: &[Summary], usable: &[bool]) -> Option<Solution> {
+    let selected: Vec<_> = summaries
+        .iter()
+        .zip(usable)
+        .filter_map(|(s, u)| u.then_some(s))
+        .collect();
+    if selected.len() < MIN_PATCHES {
+        return None;
+    }
+    let mut c = Correction::IDENTITY;
+    let mut offset_only = [false; 3];
+    let mut models = [""; 3];
+    let mut spans = [0.0; 3];
+    for ch in 0..3 {
+        spans[ch] = conditioned_span(selected.iter().map(|s| s.p[ch]).collect());
+        let (gain, offset) = if spans[ch] >= AFFINE_SPAN_CODES {
+            // Siegel repeated median: unlike all-pairs Theil-Sen, its replacement
+            // breakdown approaches 50%, supporting 6/16 occupied sensor patches.
+            let mut slopes = Vec::new();
+            for a in &selected {
+                let mut inner: Vec<_> = selected
+                    .iter()
+                    .filter_map(|b| {
+                        let dx = b.p[ch] - a.p[ch];
+                        (dx.abs() >= PAIR_SPAN_CODES).then(|| (b.f[ch] - a.f[ch]) / dx)
+                    })
+                    .collect();
+                if !inner.is_empty() {
+                    slopes.push(median(&mut inner));
+                }
+            }
+            if slopes.len() < MIN_PATCHES {
+                return None;
+            }
+            let g = median(&mut slopes);
+            let mut intercepts: Vec<_> = selected.iter().map(|s| s.f[ch] - g * s.p[ch]).collect();
+            models[ch] = "affine_repeated_median";
+            (g, median(&mut intercepts))
+        } else if ch == 0 {
+            let mut ratios: Vec<_> = selected
+                .iter()
+                .filter_map(|s| {
+                    let x = s.p[ch] - 64.0;
+                    (x.abs() >= PAIR_SPAN_CODES).then(|| (s.f[ch] - 64.0) / x)
+                })
+                .collect();
+            if ratios.len() < MIN_PATCHES || ratios.len() * 2 <= selected.len() {
+                return None;
+            }
+            let g = median(&mut ratios);
+            models[ch] = "gain_about_black_64";
+            (g, 64.0 * (1.0 - g))
+        } else {
+            let mut offsets: Vec<_> = selected.iter().map(|s| s.f[ch] - s.p[ch]).collect();
+            offset_only[ch] = true;
+            models[ch] = "offset";
+            (1.0, median(&mut offsets))
+        };
+        c.gain[ch] = gain as f32;
+        c.offset[ch] = offset as f32;
+    }
+    Some((c, offset_only, models, spans))
+}
+
+pub(super) fn fit(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+    mut detail: Option<&mut FitDiagnostics>,
+) -> Result<Fit, PlateError> {
+    let count = views
+        .len()
+        .checked_mul(MAX_PATCHES)
+        .ok_or_else(|| error("views", "patch count overflow"))?;
+    let mut samples: Vec<Samples> = (0..count).map(|_| Samples::default()).collect();
+    for (region, view) in views.iter().enumerate() {
+        for (i, raw) in colour_raw.iter().enumerate() {
+            if view.valid[i] != 1 || view.patch[i] == 0 {
+                continue;
+            }
+            let sample = &mut samples[region * MAX_PATCHES + usize::from(view.patch[i] - 1)];
+            sample.paintable += usize::from(*raw >= 0.9);
+            let p = [view.y[i], view.cb[i], view.cr[i]];
+            let f = frame.colour(i % view.width as usize, i / view.width as usize);
+            for ch in 0..3 {
+                sample.plate[ch].push(f64::from(p[ch]));
+                sample.frame[ch].push(f64::from(f[ch]));
+                sample.delta[ch].push(f64::from(f[ch]) - f64::from(p[ch]));
+            }
+        }
+    }
+    let mut fit = Fit::default();
+    let mut summaries = vec![Summary::default(); count];
+    let mut usable = vec![false; count];
+    let mut diagnostics = Vec::new();
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let n = sample.plate[0].len();
+        let mut plate_mad = [0.0; 3];
+        let mut limits = [0.0; 3];
+        if n > 0 {
+            fit.patches_seen += 1;
+            for ch in 0..3 {
+                let (p, spread) = location_spread(&mut sample.plate[ch]);
+                summaries[i].p[ch] = p;
+                plate_mad[ch] = spread;
+                summaries[i].f[ch] = median(&mut sample.frame[ch]);
+                summaries[i].mad[ch] = location_spread(&mut sample.delta[ch]).1;
+                // |g-1| <= 1 for the existing [0.5,2] physical gain limits.
+                // Texture scaling allowance + conservative captured-MAD noise
+                // allowance. Six-code floor covers quantisation/frame noise.
+                // No fitted value appears in this occupancy test.
+                limits[ch] = NOISE_FLOOR_CODES + (1.0 + 3.0 * NORMAL_MAD) * spread;
+            }
+        }
+        let reason = if n == 0 {
+            "no_samples"
+        } else if n < 16 {
+            "too_few_pixels"
+        } else if sample.paintable * 10 < n * 9 {
+            "colour_gate"
+        } else if (0..3).any(|ch| summaries[i].mad[ch] > limits[ch]) {
+            "difference_spread"
+        } else {
+            usable[i] = true;
+            "used"
+        };
+        if detail.is_some() {
+            diagnostics.push(PatchFitDiagnostic {
+                region: i / MAX_PATCHES,
+                patch: i % MAX_PATCHES + 1,
+                pixels: n as u64,
+                paintable_pixels: sample.paintable,
+                reason,
+                residual_codes: None,
+                plate_median: summaries[i].p,
+                plate_mad,
+                frame_median: summaries[i].f,
+                difference_mad: summaries[i].mad,
+                spread_limit_codes: limits,
+            });
+        }
+    }
+    fit.patches_used = usable.iter().filter(|u| **u).count();
+    if let Some(d) = detail.as_deref_mut() {
+        d.patches = diagnostics;
+    }
+    if fit.patches_used < MIN_PATCHES {
+        if let Some(d) = detail {
+            d.failure_reason = "fewer_than_four_usable_patches";
+        }
+        return Ok(fit);
+    }
+    let Some((initial, _, _, _)) = solve(&summaries, &usable) else {
+        if let Some(d) = detail {
+            d.failure_reason = "unidentifiable_patch_consensus";
+        }
+        return Ok(fit);
+    };
+    if let Some(d) = detail.as_deref_mut() {
+        d.initial = Some(initial);
+        d.rejection_limit_codes = Some(NOISE_FLOOR_CODES);
+    }
+    for i in 0..count {
+        if !usable[i] {
+            continue;
+        }
+        let s = &summaries[i];
+        let mut sq = 0.0;
+        let mut consistent = true;
+        for ch in 0..3 {
+            let r =
+                s.f[ch] - (f64::from(initial.gain[ch]) * s.p[ch] + f64::from(initial.offset[ch]));
+            sq += r * r;
+            consistent &= r.abs() <= NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch];
+        }
+        usable[i] = consistent;
+        if let Some(d) = detail.as_deref_mut() {
+            d.patches[i].residual_codes = Some(sq.sqrt());
+            if !consistent {
+                d.patches[i].reason = "consensus_outlier";
+            }
+        }
+    }
+    fit.patches_used = usable.iter().filter(|u| **u).count();
+    if fit.patches_used < MIN_PATCHES {
+        if let Some(d) = detail {
+            d.failure_reason = "fewer_than_four_consensus_patches";
+        }
+        return Ok(fit);
+    }
+    let Some((c, offset_only, models, spans)) = solve(&summaries, &usable) else {
+        if let Some(d) = detail {
+            d.failure_reason = "unidentifiable_consensus_refit";
+        }
+        return Ok(fit);
+    };
+    if c.check().is_err() {
+        if let Some(d) = detail {
+            d.backstop_triggered = true;
+            d.failure_reason = "gain_bounds_or_nonfinite";
+        }
+        return Ok(fit);
+    }
+    fit.correction = Some(c);
+    fit.offset_only = offset_only;
+    if let Some(d) = detail {
+        d.models = models;
+        d.conditioned_span_codes = spans;
+        let mut sum = 0.0;
+        for (s, u) in summaries.iter().zip(&usable) {
+            if *u {
+                for ch in 0..3 {
+                    sum += (s.f[ch] - (f64::from(c.gain[ch]) * s.p[ch] + f64::from(c.offset[ch])))
+                        .powi(2);
+                }
+            }
+        }
+        d.final_rms_codes = Some((sum / fit.patches_used as f64).sqrt());
+    }
+    Ok(fit)
+}
