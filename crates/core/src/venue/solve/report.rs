@@ -15,20 +15,28 @@ pub(super) fn profiles(
     let x = &fit.x;
     let mut lenses = Vec::new();
     for lens in &joint.lenses {
+        let fixed = joint.input.is_fixed_focal(&lens.name);
         let mut steps = Vec::new();
         for &i in &lens.sweeps {
             let f = &joint.frames[i];
             let Some(k) = f.k else {
                 continue;
             };
-            let n = f.end - f.start;
+            // A fixed-focal shot's frames share this block (D-052): report
+            // the residuals of all of them; a sweep frame has its own block.
+            let rows: Vec<f64> = joint
+                .frames
+                .iter()
+                .filter(|g| g.k == Some(k))
+                .flat_map(|g| fit.residuals[g.start..g.end].iter().copied())
+                .collect();
             steps.push(StepFit {
                 frame: joint.input.frames[f.source].id.clone(),
                 focal_px: x[f.focal].exp(),
                 distortion: joint.distortion(x, f),
                 se_k: [se[k], se[k + 1]],
-                residual_px_rms: rms(&fit.residuals[f.start..f.end]),
-                residuals: n,
+                residual_px_rms: rms(&rows),
+                residuals: rows.len(),
             });
         }
         steps.sort_by(|a, b| a.focal_px.total_cmp(&b.focal_px));
@@ -40,9 +48,15 @@ pub(super) fn profiles(
         };
         let fmin = first.focal_px;
         let fmax = steps.last().map_or(fmin, |s| s.focal_px);
-        if steps.len() < joint.input.settings.min_sweep_steps
-            || fmax / fmin < joint.input.settings.min_zoom_ratio
-        {
+        // D-052: a fixed-focal lens has exactly one sample and no zoom range;
+        // its written range is the same 1% end tolerance around that focal.
+        let range_ok = if fixed {
+            steps.len() == 1
+        } else {
+            steps.len() >= joint.input.settings.min_sweep_steps
+                && fmax / fmin >= joint.input.settings.min_zoom_ratio
+        };
+        if !range_ok {
             return Err(CalError::NoZoomRange {
                 lens: lens.name.clone(),
                 detail: format!(

@@ -163,6 +163,12 @@ fn validate(input: &CalInput) -> Result<(), CalError> {
                 return Err(bad("a sweep uses two lenses"));
             }
         }
+        if input.is_fixed_focal(&frame.lens) && matches!(frame.role, FrameRole::Sweep { .. }) {
+            return Err(bad(&format!(
+                "frame {}: lens {} is fixed-focal and takes no sweep",
+                frame.id, frame.lens
+            )));
+        }
         for obs in &frame.obs {
             let finite = |v: &[f64]| v.iter().all(|v| v.is_finite());
             let target_ok = match obs.target {
@@ -189,6 +195,17 @@ fn validate(input: &CalInput) -> Result<(), CalError> {
                     frame.id
                 )));
             }
+        }
+    }
+    for lens in &input.fixed_focal {
+        let n = shots
+            .values()
+            .filter(|l| l.as_str() == lens.as_str())
+            .count();
+        if n > 1 {
+            return Err(bad(&format!(
+                "fixed-focal lens {lens} carries {n} locked shots (one per fixed-focal lens)"
+            )));
         }
     }
     Ok(())
@@ -310,6 +327,26 @@ pub fn frame_residuals(
     Ok(rows)
 }
 
+/// Floor distance in metres between where `obs`'s pixel ray meets the surface
+/// and the marking position the camera model assigns it: for a crossing, the
+/// distance to the crossing point; for a trace, the signed distance to the
+/// marking's centre curve (positive left of the curve's direction). A court
+/// residual expressed on the floor (no truth needed), for held-out reports.
+pub fn field_error_m(cam: &CameraModel, surface: &SurfaceModel, obs: &Observation) -> Option<f64> {
+    use crate::field::Surface;
+    let hit = surface.intersect(&cam.pixel_ray(obs.px)?)?;
+    match obs.target {
+        Target::Point(xy) => Some((hit.x - xy[0]).hypot(hit.y - xy[1])),
+        Target::Curve(c) => {
+            let (foot, tangent) = observation::supporting(c, hit)?;
+            // Positive on the left of the centre line's direction, so a
+            // per-marking mean is meaningful (an RMS ignores the sign).
+            let d = (hit.x - foot[0]) * -tangent[1] + (hit.y - foot[1]) * tangent[0];
+            d.is_finite().then_some(d)
+        }
+    }
+}
+
 /// Hand-calibrate a frame with the mount, surface and lens held fixed.
 /// Without an approximate pose, use the same robust coarse search as the
 /// joint calibration. Only pan, tilt and log focal are fitted; distortion is
@@ -362,6 +399,7 @@ pub fn solve_frame_pose(
             obs: obs.to_vec(),
         }],
         settings: CalSettings::DEFAULT,
+        fixed_focal: Vec::new(),
     })?;
     let enough = |observations: &[&Observation]| {
         observations
@@ -563,6 +601,15 @@ pub fn calibrate(input: &CalInput) -> Result<Calibration, CalError> {
     }
     if se_m > 0.01 {
         notes.push("crown standard error exceeds 0.01 m".into());
+    }
+    for lens in &lenses {
+        if input.is_fixed_focal(&lens.lens) {
+            let (lo, hi) = lens.profile.focal_range_px;
+            notes.push(format!(
+                "lens {} is fixed-focal (D-052): one-sample profile, focal {lo:.1}..{hi:.1} px; the zoom must stay at this shot's position",
+                lens.lens
+            ));
+        }
     }
     Ok(Calibration {
         mount: MountFit {

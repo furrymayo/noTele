@@ -189,6 +189,9 @@ pub struct CalibrationPlan {
 pub struct PlanOptic {
     pub id: String,
     pub extender_factor: f64,
+    /// Fixed-focal mode (D-052): no sweep, exactly one locked shot; written
+    /// as `fixed_focal = true` only when set.
+    pub fixed_focal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,10 +278,12 @@ mod tests {
                 PlanOptic {
                     id: "lens1".into(),
                     extender_factor: 1.0,
+                    fixed_focal: false,
                 },
                 PlanOptic {
                     id: "lens2".into(),
                     extender_factor: 2.0,
+                    fixed_focal: false,
                 },
             ],
             files: vec![
@@ -567,6 +572,52 @@ mod tests {
             p.optics[0].extender_factor = factor;
             plan_refuses(p, "extender_factor");
         }
+    }
+
+    /// D-052: lens2 fixed-focal with its own locked shot; lens1 keeps its sweep.
+    fn fixed_plan() -> CalibrationPlan {
+        let mut p = plan();
+        p.optics[1].fixed_focal = true;
+        p.optics[1].extender_factor = 1.0;
+        p.files[3] = PlanFile {
+            annotations: "medium.json".into(),
+            role: PlanRole::Locked,
+            optic: "lens2".into(),
+            shot: Some("medium".into()),
+        };
+        p
+    }
+
+    #[test]
+    fn fixed_focal_plan_round_trips_and_defaults_off() {
+        let p = fixed_plan();
+        let text = p.to_toml().unwrap();
+        assert_eq!(text.matches("fixed_focal = true").count(), 1, "{text}");
+        assert_eq!(CalibrationPlan::parse(&text).unwrap(), p);
+        // Plans written before D-052 carry no key and read as not fixed.
+        assert!(!plan().to_toml().unwrap().contains("fixed_focal"));
+    }
+    #[test]
+    fn fixed_focal_plan_refuses_a_sweep_and_a_second_shot() {
+        let mut p = fixed_plan();
+        p.files[0].optic = "lens2".into();
+        plan_refuses(p, "file[0].role");
+        let mut p = fixed_plan();
+        p.files.push(PlanFile {
+            annotations: "tight.json".into(),
+            role: PlanRole::Locked,
+            optic: "lens2".into(),
+            shot: Some("tight".into()),
+        });
+        plan_refuses(p, "file[4].shot");
+    }
+    #[test]
+    fn fixed_focal_optics_share_one_extender_factor() {
+        let mut p = fixed_plan();
+        p.optics[0].fixed_focal = true;
+        p.files.remove(0);
+        p.optics[0].extender_factor = 2.0;
+        plan_refuses(p, "extender_factor");
     }
 
     #[test]

@@ -347,6 +347,7 @@ fn fixture(seed: u64, height: f64) -> Fixture {
             crown_half_width_m: 7.62,
             frames,
             settings: CalSettings::DEFAULT,
+            fixed_focal: Vec::new(),
         },
         mount,
         profiles,
@@ -992,6 +993,41 @@ fn crown_adopted_when_the_surface_is_crowned() {
 }
 
 #[test]
+fn field_error_is_the_floor_distance_to_the_marking() {
+    let f = fixture(9, 0.0);
+    let cam = &f.truth[10];
+    // A crossing and a straight line seen exactly: no floor error.
+    let point = [0.0, 0.0];
+    let px = visible(cam, &f.surface, point).unwrap();
+    let exact = Observation {
+        px,
+        target: Target::Point(point),
+        label: "p".into(),
+    };
+    assert!(solve::field_error_m(cam, &f.surface, &exact).unwrap() < 1e-6);
+    // The same pixel read as a crossing 0.1 m away along x.
+    let off = Observation {
+        target: Target::Point([0.1, 0.0]),
+        ..exact.clone()
+    };
+    let d = solve::field_error_m(cam, &f.surface, &off).unwrap();
+    assert!((d - 0.1).abs() < 1e-6, "{d}");
+    // A point 0.05 m off a straight marking: the signed distance has that size.
+    let line = CentreCurve::Segment {
+        a: [-5.0, 0.0],
+        b: [5.0, 0.0],
+    };
+    let px = visible(cam, &f.surface, [1.0, 0.05]).unwrap();
+    let on_line = Observation {
+        px,
+        target: Target::Curve(line),
+        label: "l".into(),
+    };
+    let d = solve::field_error_m(cam, &f.surface, &on_line).unwrap();
+    assert!((d.abs() - 0.05).abs() < 1e-6, "{d}");
+}
+
+#[test]
 fn refuses_too_few_points() {
     let mut f = fixture(1, 0.0);
     for frame in &mut f.input.frames {
@@ -1032,6 +1068,102 @@ fn refuses_a_short_zoom_range() {
     println!("short-zoom refusal: {error}");
     assert!(
         matches!(error, CalError::NoZoomRange { detail, .. } if detail.contains("spanning ratio"))
+    );
+}
+
+/// D-052: the fixture without its sweeps, each locked shot its own
+/// fixed-focal lens; the moving frames ride the wide lens.
+fn fixed_focal_fixture(seed: u64) -> Fixture {
+    let mut f = fixture(seed, 0.0);
+    let keep: Vec<bool> = f
+        .input
+        .frames
+        .iter()
+        .map(|fr| !matches!(fr.role, FrameRole::Sweep { .. }))
+        .collect();
+    let mut i = 0;
+    f.truth.retain(|_| {
+        i += 1;
+        keep[i - 1]
+    });
+    f.input
+        .frames
+        .retain(|fr| !matches!(fr.role, FrameRole::Sweep { .. }));
+    for frame in &mut f.input.frames {
+        frame.lens = match &frame.role {
+            FrameRole::Locked { shot } => shot.clone(),
+            _ => "wide".into(),
+        };
+    }
+    f.input.fixed_focal = vec!["wide".into(), "medium".into(), "tight".into()];
+    f
+}
+
+#[test]
+fn fixed_focal_lenses_calibrate_without_a_sweep() {
+    let f = fixed_focal_fixture(42);
+    let fit = calibrate(&f.input).unwrap();
+    assert_mount(&f, &fit);
+    assert_eq!(fit.lenses.len(), 3);
+    assert_eq!(fit.fixed_poses.len(), 3);
+    // The moving frames are not part of the joint fit on a fixed-focal lens.
+    assert_eq!(fit.skipped.len(), 2, "{:?}", fit.skipped);
+    assert!(fit.skipped.iter().all(|s| s.reason.contains("fixed-focal")));
+    let ratio = f.input.settings.focal_end_ratio;
+    for lens in &fit.lenses {
+        assert_eq!(lens.profile.samples.len(), 1, "{}", lens.lens);
+        let focal = lens.profile.samples[0].focal_px;
+        let truth = match lens.lens.as_str() {
+            "wide" => 1900.0,
+            "medium" => 3200.0,
+            _ => 6000.0,
+        };
+        println!("{} focal true {truth}, recovered {focal:.3}", lens.lens);
+        assert!((focal / truth - 1.0).abs() < 0.005);
+        let (lo, hi) = lens.profile.focal_range_px;
+        assert!((lo * ratio / focal - 1.0).abs() < 1e-9);
+        assert!((hi / ratio / focal - 1.0).abs() < 1e-9);
+        // One head and lens: every fixed-focal lens reports one shared point.
+        assert_eq!(
+            lens.profile.principal_point,
+            fit.lenses[0].profile.principal_point
+        );
+    }
+    assert!(fit.notes.iter().any(|n| n.contains("fixed-focal")));
+    assert_fixed_grid(&f, &fit);
+}
+
+#[test]
+fn fixed_focal_refuses_a_sweep_and_a_second_shot() {
+    let mut f = fixed_focal_fixture(5);
+    f.input.frames[0].role = FrameRole::Sweep {
+        sweep: "sweep-0".into(),
+    };
+    let error = calibrate(&f.input).unwrap_err();
+    assert!(error.to_string().contains("fixed-focal"), "{error}");
+    let mut f = fixed_focal_fixture(5);
+    for frame in &mut f.input.frames {
+        if matches!(&frame.role, FrameRole::Locked { shot } if shot == "medium") {
+            frame.lens = "wide".into();
+        }
+    }
+    let error = calibrate(&f.input).unwrap_err();
+    assert!(error.to_string().contains("fixed-focal"), "{error}");
+}
+
+#[test]
+fn fixed_focal_lens_without_a_usable_frame_is_refused() {
+    let mut f = fixed_focal_fixture(6);
+    for frame in &mut f.input.frames {
+        if frame.lens == "tight" {
+            frame.obs.truncate(2);
+        }
+    }
+    let error = calibrate(&f.input).unwrap_err();
+    println!("fixed-focal refusal: {error}");
+    assert!(
+        matches!(&error, CalError::TooFewObservations { detail } if detail.contains("tight")),
+        "{error}"
     );
 }
 

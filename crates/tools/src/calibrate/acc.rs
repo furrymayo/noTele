@@ -2,9 +2,80 @@
 use super::cli::Options;
 use super::evidence::{self, EvidenceSet, SampleTally, verdict};
 use super::observe;
-use notele_core::camera::CameraModel;
-use notele_core::venue::{CalError, file::PlanRole, solve};
+use notele_core::camera::{CameraModel, Projection};
+use notele_core::venue::{CalError, Target, file::PlanRole, solve};
 use std::collections::BTreeMap;
+
+/// SPEC §8.2 core for a fixed pose, at one floor point: the pose covariance
+/// over (pan, tilt, ln focal) propagated to the image and mapped back to the
+/// floor; `2.448 * sqrt(larger eigenvalue)`, metres. No published safety
+/// factor and no model-error floor (those are M3-05's), so this is the raw
+/// covariance claim that a held-out floor error can be checked against.
+pub(super) fn propagated_e95_m(
+    cam: &CameraModel,
+    surface: &notele_core::field::SurfaceModel,
+    covariance: &[[f64; 3]; 3],
+    at: [f64; 2],
+) -> Option<f64> {
+    use notele_core::field::Surface;
+    use notele_core::geometry::SurfacePoint;
+    let floor = |x: f64, y: f64| surface.point(SurfacePoint::new(x, y));
+    let base = cam.project(floor(at[0], at[1]))?;
+    // Image Jacobian with respect to pan, tilt, ln focal (central differences).
+    let mut j = [[0.0; 3]; 2];
+    for (k, h) in [1e-6, 1e-6, 1e-6].into_iter().enumerate() {
+        let shifted = |s: f64| {
+            let mut c = cam.clone();
+            match k {
+                0 => c.pose.ptz.pan_rad += s,
+                1 => c.pose.ptz.tilt_rad += s,
+                _ => c.pose.ptz.focal_px *= s.exp(),
+            }
+            c.project(floor(at[0], at[1]))
+        };
+        let (p, m) = (shifted(h)?, shifted(-h)?);
+        j[0][k] = (p.u - m.u) / (2.0 * h);
+        j[1][k] = (p.v - m.v) / (2.0 * h);
+    }
+    // Floor-to-image Jacobian at the point.
+    let d = 1e-3;
+    let mut g = [[0.0; 2]; 2];
+    for k in 0..2 {
+        let (dx, dy) = if k == 0 { (d, 0.0) } else { (0.0, d) };
+        let p = cam.project(floor(at[0] + dx, at[1] + dy))?;
+        let m = cam.project(floor(at[0] - dx, at[1] - dy))?;
+        g[0][k] = (p.u - m.u) / (2.0 * d);
+        g[1][k] = (p.v - m.v) / (2.0 * d);
+    }
+    let det = g[0][0] * g[1][1] - g[0][1] * g[1][0];
+    if det.abs() < 1e-12 || !base.u.is_finite() {
+        return None;
+    }
+    let inv = [
+        [g[1][1] / det, -g[0][1] / det],
+        [-g[1][0] / det, g[0][0] / det],
+    ];
+    // A = G^-1 J maps pose error to floor error; floor covariance = A C A^T.
+    let mut a = [[0.0; 3]; 2];
+    for r in 0..2 {
+        for c in 0..3 {
+            a[r][c] = inv[r][0] * j[0][c] + inv[r][1] * j[1][c];
+        }
+    }
+    let mut s = [[0.0; 2]; 2];
+    for r in 0..2 {
+        for t in 0..2 {
+            for p in 0..3 {
+                for q in 0..3 {
+                    s[r][t] += a[r][p] * covariance[p][q] * a[t][q];
+                }
+            }
+        }
+    }
+    let mean = 0.5 * (s[0][0] + s[1][1]);
+    let spread = (0.25 * (s[0][0] - s[1][1]).powi(2) + s[0][1] * s[1][0]).sqrt();
+    Some(5.991_f64.sqrt() * (mean + spread).max(0.0).sqrt())
+}
 
 #[derive(Default)]
 struct ZoomBin {
@@ -13,6 +84,16 @@ struct ZoomBin {
     residual: SampleTally,
     truth: SampleTally,
     inches: SampleTally,
+    /// Court evidence on the floor (no truth): each held-out annotation's
+    /// field-equivalent error, inches (D-052).
+    floor_inches: SampleTally,
+    /// Fixed poses only: the propagated pose-covariance e95 (SPEC §8.2 core,
+    /// inches) at each held-out annotation's floor position, and how many
+    /// floor-equivalent errors exceed it (an honest claim keeps that <= 5 %).
+    e95_inches: Vec<f64>,
+    e95_exceeded: usize,
+    /// Per marking: count, sum and sum of squares of signed pixel rows.
+    marks: BTreeMap<String, (usize, f64, f64)>,
     frames: usize,
 }
 
@@ -75,6 +156,11 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
             )
         };
         let group = coverage.entry(name.clone()).or_default();
+        let fixed_covariance = if source.role == PlanRole::Locked {
+            Some(set.fixed(&source)?.covariance)
+        } else {
+            None
+        };
         for (&n, frame) in &ann.frames {
             let observed = observe::observations(frame, &set.idx)
                 .map_err(|e| format!("{}#{n}: {e}", source.annotations))?;
@@ -126,8 +212,8 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
             let rows = solve::frame_residuals(&cam, &set.venue.surface, &observed.obs)
                 .map_err(|e| format!("{}#{n}: {e}", source.annotations))?;
             let mut residual = SampleTally::default();
-            for row in rows {
-                residual.add(row);
+            for row in &rows {
+                residual.add(*row);
             }
             report(format!(
                 "held-out {}#{n} {:?} focal {:.6}: residual RMS {:.6} px residuals {}; {}",
@@ -157,6 +243,41 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
             };
             bin.frames += 1;
             bin.residual.merge(&residual);
+            let mut at = 0;
+            for o in &observed.obs {
+                let k = if matches!(o.target, Target::Point(_)) {
+                    2
+                } else {
+                    1
+                };
+                let entry = bin.marks.entry(o.label.clone()).or_default();
+                for r in &rows[at..at + k] {
+                    entry.0 += 1;
+                    entry.1 += r;
+                    entry.2 += r * r;
+                }
+                at += k;
+                let metres =
+                    solve::field_error_m(&cam, &set.venue.surface, o).ok_or_else(|| {
+                        format!(
+                            "{}#{n}: held-out observation {} has no floor position",
+                            source.annotations, o.label
+                        )
+                    })?;
+                bin.floor_inches.add(metres / 0.0254);
+                if let Some(covariance) = &fixed_covariance
+                    && let Some(hit) = cam.pixel_ray(o.px).and_then(|ray| {
+                        notele_core::field::Surface::intersect(&set.venue.surface, &ray)
+                    })
+                    && let Some(e95) =
+                        propagated_e95_m(&cam, &set.venue.surface, covariance, [hit.x, hit.y])
+                {
+                    bin.e95_inches.push(e95 / 0.0254);
+                    if metres.abs() > e95 {
+                        bin.e95_exceeded += 1;
+                    }
+                }
+            }
             if let Some(truth) = &truth {
                 let (px, inches) =
                     evidence::true_errors(&cam, &set.venue.surface, truth, n, &samples, frame)?;
@@ -194,6 +315,32 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                 bin.inches.rms(),
                 bin.inches.max,
                 bin.truth.n
+            ));
+        }
+        report(format!(
+            "  floor-equivalent (each annotated position's ray hit to its marking; not truth): RMS {:.6} max {:.6} in, n {}",
+            bin.floor_inches.rms(),
+            bin.floor_inches.max,
+            bin.floor_inches.n
+        ));
+        if !bin.e95_inches.is_empty() {
+            let mut e = bin.e95_inches.clone();
+            e.sort_by(f64::total_cmp);
+            report(format!(
+                "  fixed-pose covariance (SPEC §8.2 core, no safety factor or model floor): propagated e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above it {} of {} ({:.1} %; an honest claim keeps this <= 5 %)",
+                e[e.len() / 2],
+                e[0],
+                e[e.len() - 1],
+                bin.e95_exceeded,
+                e.len(),
+                100.0 * bin.e95_exceeded as f64 / e.len() as f64
+            ));
+        }
+        for (label, (n, sum, squares)) in &bin.marks {
+            report(format!(
+                "  marking {label}: rows {n} mean signed {:+.3} px RMS {:.3} px",
+                sum / *n as f64,
+                (squares / *n as f64).sqrt()
             ));
         }
     }

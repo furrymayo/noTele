@@ -777,6 +777,7 @@ fn venue_writer_decodes_a_bound_movie_and_persists_reference_evidence() {
         optics: vec![PlanOptic {
             id: lens.id.clone(),
             extender_factor: 1.0,
+            fixed_focal: false,
         }],
         files: vec![file.clone()],
     };
