@@ -107,7 +107,11 @@ cargo build --release -p notele-tools
 <disk guard> -- target/release/notele-tools synth suite SYN-BB --out "$NOTELE_DATA/synth/SYN-BB"
 ```
 
-When the guard refuses to start or stops the render (on the shared Mac, exit 75 and 74), that is an infrastructure result, never a suite FAIL. A stopped suite has no `MANIFEST.json` (the manifest is written last). Free the space, then render again into the same folder, or delete that folder by its exact name. Keep one copy of each full suite, under `$NOTELE_DATA`. A suite is rendered from the seeds and recipes in its manifest, and `synth verify --regenerate` checks that a clip renders again byte-identical, so a suite that no open card cites can be deleted and rendered again when it is needed.
+When the guard refuses to start or stops the render (on the shared Mac, exit 75 and 74), that is an infrastructure result, never a suite FAIL.
+
+How the latest attempt ended is told by the guard's exit status (and its status file, if you gave it one), not by what is in the folder. A `MANIFEST.json` there is not proof that the latest render finished. The generator writes the manifest last, but it does not remove an earlier one when it starts. A render stopped in a fresh folder leaves no manifest. A render stopped while rendering again into a folder that already holds a finished suite leaves the earlier `MANIFEST.json` in place, unchanged, beside a mix of earlier and partly rewritten files. Count a suite as complete only when the latest attempt exited 0 and `notele-tools synth verify <folder>/MANIFEST.json` then passes. A fresh output folder for each attempt (for example with the date in its name) keeps this unambiguous.
+
+The guard never deletes anything: a stopped attempt's partial files stay where they are, and an earlier manifest stays too. Freeing space is a separate, deliberate step under the host's disk rules; this runbook sets no deletion policy. Keep one copy of each full suite, under `$NOTELE_DATA`. A suite is rendered from the seeds and recipes in its manifest, and `synth verify --regenerate` checks that a clip renders again byte-identical.
 
 ### Recording a clip from an NDI source (M2-01, `notele-tools record-ndi`)
 
