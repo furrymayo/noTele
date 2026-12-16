@@ -42,6 +42,42 @@ fn forced_corrections() -> Vec<(String, Correction)> {
 fn r3_hold_tolerance_rows() {
     let manifest = input();
     assert_eq!(manifest["rows"].as_array().unwrap().len(), 15);
+    measure_tolerance_rows(manifest);
+}
+
+#[test]
+#[ignore = "one explicit row of the same frozen-15 manifest per foreground batch"]
+fn r3_hold_tolerance_single_row() {
+    let manifest = input();
+    let index = std::env::var("NOTELE_TOLERANCE_ROW")
+        .unwrap()
+        .parse()
+        .unwrap();
+    measure_tolerance_rows(select_tolerance_row(&manifest, index));
+}
+
+#[test]
+fn r3_tolerance_batch_selects_exact_frozen_row_without_changing_input() {
+    // Manifest-selection fixture only, not measured image evidence.
+    let rows: Vec<_> = (0..15).map(|seed| json!({"seed": seed})).collect();
+    let manifest = json!({"scope": "frozen15", "rows": rows});
+    let selected = select_tolerance_row(&manifest, 7);
+    assert_eq!(selected["scope"], "frozen15");
+    assert_eq!(selected["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["rows"][0]["seed"], 7);
+    assert_eq!(manifest["rows"].as_array().unwrap().len(), 15);
+}
+
+fn select_tolerance_row(manifest: &serde_json::Value, index: usize) -> serde_json::Value {
+    let rows = manifest["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 15);
+    assert!(index < 15, "tolerance batch must name a frozen row");
+    let mut selected = manifest.clone();
+    selected["rows"] = json!([rows[index].clone()]);
+    selected
+}
+
+fn measure_tolerance_rows(manifest: serde_json::Value) {
     let cases = forced_corrections();
     let mut reports = Vec::new();
     for row in manifest["rows"].as_array().unwrap() {
