@@ -4,6 +4,15 @@ use crate::matte::{clip::SynthClip, eval, footprint};
 use notele_matte::plate::{Combine, DifferenceParams};
 use serde_json::json;
 
+#[path = "r3_contact_tests.rs"]
+mod r3_contact_tests;
+#[path = "r3_hold_tests.rs"]
+mod r3_hold_tests;
+#[path = "r3_observe_tests.rs"]
+mod r3_observe_tests;
+#[path = "r3_tests.rs"]
+mod r3_tests;
+
 fn input() -> serde_json::Value {
     serde_json::from_str(
         &std::fs::read_to_string(std::env::var("NOTELE_TUNING_INPUT").unwrap()).unwrap(),
