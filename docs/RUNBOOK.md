@@ -104,8 +104,11 @@ The full court suite writes about 29 GB (`synth suite SYN-BB`, STATUS M2-14) and
 
 ```sh
 cargo build --release -p notele-tools
+<disk guard> 30   # need check first, where the guard has one: exit 75 means don't start
 <disk guard> -- target/release/notele-tools synth suite SYN-BB --out "$NOTELE_DATA/synth/SYN-BB"
 ```
+
+The guarded run only checks a fixed free-space level at the start, so a 29 GB render can start with too little room and be stopped part-way. Where the host's guard also takes a single size (a need check), run that first with what the step will write, rounded up: 30 for the court suite, 8 for its plate set. It exits 75 when that much more would leave the host below its floor; don't start the render then. Any other exit, including a usage error from a guard without the need check, means go on to the guarded run, which still refuses on its own.
 
 When the guard refuses to start or stops the render (on the shared Mac, exit 75 and 74), that is an infrastructure result, never a suite FAIL.
 
