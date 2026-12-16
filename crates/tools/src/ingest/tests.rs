@@ -5,7 +5,7 @@
 //! `NOTELE_REQUIRE_FFMPEG=1` (CI) a missing tool fails instead of NOT RUN.
 
 use super::classify::{
-    Chroma, MIN_COMPRESSED_BITRATE, RUN_INGEST, UNTAGGED_NOTE, classify, classify_footage,
+    Chroma, LOW_BITRATE_NOTE_BELOW, RUN_INGEST, UNTAGGED_NOTE, classify, classify_footage,
     pix_info, rational,
 };
 use super::convert::{Plan, RETIME_BSF, UPSAMPLE_FILTER, command_line, ffmpeg_args};
@@ -234,16 +234,36 @@ fn accepts_hevc_420_8_bit_and_422_10_bit() {
     assert_eq!(v.format, "1920x1080p59.94 HEVC 4:2:2 10-bit 100 Mb/s");
 }
 
+/// D-051: no bit-rate floor. A rate under 20 Mb/s is accepted with a note;
+/// at 20 Mb/s and over there is no note. The rate is in the format either way.
 #[test]
-fn accepts_exactly_50_mbps_and_refuses_just_under() {
-    let v = accepted(&canned(|st| h264(st, "yuv420p", "High", 50)));
-    assert_eq!(v.bitrate, Some(MIN_COMPRESSED_BITRATE));
-    refused_with(
-        &canned(|st| {
-            h264(st, "yuv420p", "High", 50);
-            set(st, &[("bit_rate", json!("49999999"))]);
-        }),
-        "H.264 at 50.0 Mb/s: too compressed",
+fn low_bit_rates_are_accepted_with_a_note_under_20_mbps() {
+    let low_note = |v: &classify::Verdict| {
+        v.notes
+            .iter()
+            .any(|n| n.contains("a low bit rate (under 20 Mb/s): accepted"))
+    };
+    let v = accepted(&canned(|st| h264(st, "yuv420p", "High", 20)));
+    assert_eq!(v.bitrate, Some(LOW_BITRATE_NOTE_BELOW));
+    assert!(!low_note(&v), "{:?}", v.notes);
+    for rate in ["19999999", "8000000", "1000000"] {
+        let v = accepted(&canned(|st| {
+            h264(st, "yuv420p", "High", 20);
+            set(st, &[("bit_rate", json!(rate))]);
+        }));
+        assert!(low_note(&v), "{rate}: {:?}", v.notes);
+        assert!(v.format.ends_with(" Mb/s"), "{}", v.format);
+    }
+    let v = accepted(&canned(|st| {
+        h264(st, "yuv420p10le", "Main 10", 8);
+        set(st, &[("codec_name", json!("hevc"))]);
+    }));
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.starts_with("HEVC at 8.0 Mb/s: a low bit rate")),
+        "{:?}",
+        v.notes
     );
 }
 
@@ -308,11 +328,15 @@ fn bitrate_is_computed_from_stream_bytes_and_duration_when_the_header_has_none()
         v.notes
     );
     assert!(v.format.ends_with("59.9 Mb/s"), "{}", v.format);
-    // Under the bar by the computed figure.
-    p.video_bytes = Some(250_000);
-    refused_with(
-        &p,
-        "H.264 at 20.0 Mb/s: too compressed for keying and annotation: record at 50 Mb/s or more, or ProRes 422 HQ",
+    // Low by the computed figure (12.5 Mb over 0.1001 s): a note, no refusal.
+    p.video_bytes = Some(156_250);
+    let v = accepted(&p);
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.starts_with("H.264 at 12.5 Mb/s: a low bit rate (under 20 Mb/s)")),
+        "{:?}",
+        v.notes
     );
     // No duration anywhere but a frame count and rate: still computable.
     let mut p2 = canned(|st| {
@@ -322,9 +346,19 @@ fn bitrate_is_computed_from_stream_bytes_and_duration_when_the_header_has_none()
     p2.format_duration_s = None;
     p2.video_bytes = Some(750_000);
     assert_eq!(accepted(&p2).bitrate, Some(59_940_060));
-    // Nothing to compute from: refused, never guessed.
+    // Nothing to compute from: accepted, never guessed, said in the format.
     p2.video_bytes = None;
-    refused_with(&p2, "H.264 bit rate unknown");
+    let v = accepted(&p2);
+    assert_eq!(v.bitrate, None);
+    assert!(
+        v.notes
+            .iter()
+            .any(|n| n.starts_with("H.264 bit rate unknown"))
+    );
+    assert_eq!(
+        v.format,
+        "1920x1080p59.94 H.264 4:2:0 8-bit bit rate unknown"
+    );
 }
 
 // ---- refuse rows -----------------------------------------------------------
@@ -442,19 +476,23 @@ fn refuses_other_prores_profiles() {
     );
 }
 
+/// D-051: a typical school recording (H.264 High 8-bit 4:2:0 at about
+/// 30 Mb/s, the first court delivery) is supported input, labelled with its
+/// measured rate and no low-rate note.
 #[test]
-fn refuses_compressed_codecs_under_50_mbps() {
-    refused_with(
-        &canned(|st| h264(st, "yuv420p", "High", 20)),
-        "H.264 at 20.0 Mb/s: too compressed for keying and annotation: record at 50 Mb/s or more, or ProRes 422 HQ",
+fn accepts_school_rate_h264_and_hevc_without_a_note() {
+    let v = accepted(&canned(|st| h264(st, "yuv420p", "High", 30)));
+    assert_eq!(v.format, "1920x1080p59.94 H.264 4:2:0 8-bit 30.0 Mb/s");
+    assert!(
+        !v.notes.iter().any(|n| n.contains("low bit rate")),
+        "{:?}",
+        v.notes
     );
-    refused_with(
-        &canned(|st| {
-            h264(st, "yuv420p10le", "Main 10", 35);
-            set(st, &[("codec_name", json!("hevc"))]);
-        }),
-        "HEVC at 35.0 Mb/s: too compressed for keying and annotation",
-    );
+    let v = accepted(&canned(|st| {
+        h264(st, "yuv420p10le", "Main 10", 35);
+        set(st, &[("codec_name", json!("hevc"))]);
+    }));
+    assert_eq!(v.format, "1920x1080p59.94 HEVC 4:2:0 10-bit 35.0 Mb/s");
 }
 
 #[test]
@@ -583,9 +621,7 @@ fn refuses_other_codecs_and_missing_video() {
                     &[("codec_name", json!(codec)), ("profile", Value::Null)],
                 )
             }),
-            &format!(
-                "codec {codec}: set the camera to record ProRes 422 HQ, or H.264/HEVC at 50 Mb/s or more"
-            ),
+            &format!("codec {codec}: set the camera to record ProRes 422 HQ, H.264 or HEVC"),
         );
     }
     refused_with(
@@ -1007,7 +1043,8 @@ fn transcodes_8_bit_h264_to_prores_hq_and_checks_it() {
     );
     assert_eq!(side["checks"]["remux_bit_identical"], Value::Null);
 
-    // Refusals write nothing: an interlaced-flagged ProRes and a 20 Mb/s H.264.
+    // Refusals write nothing: an interlaced-flagged ProRes and a full-range
+    // H.264 (`yuvj420p`).
     let inter = d.join("interlaced.mov");
     lavfi(
         &inter,
@@ -1026,17 +1063,14 @@ fn transcodes_8_bit_h264_to_prores_hq_and_checks_it() {
             "+ildct",
         ],
     );
-    let low = d.join("low.mp4");
+    let full = d.join("full.mp4");
     lavfi(
-        &low,
+        &full,
         4,
         HD5994,
-        &[
-            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-b:v", "20M", "-maxrate", "20M", "-bufsize",
-            "2M",
-        ],
+        &["-pix_fmt", "yuvj420p", "-c:v", "libx264", "-qp", "1"],
     );
-    for refused in [&inter, &low] {
+    for refused in [&inter, &full] {
         let o = d.join("refused.mov");
         assert!(
             !main(&s(&[
@@ -1049,13 +1083,54 @@ fn transcodes_8_bit_h264_to_prores_hq_and_checks_it() {
         assert!(!o.exists() && !ingesting_path(&o).exists());
         assert!(!main(&s(&["check", refused.to_str().unwrap()])).unwrap());
     }
-    // Both accepted files plus a refused one: exit 1 for the batch.
+    // D-051: a low-rate H.264 (about 4 Mb/s) is accepted with the low-rate
+    // note and ingested like any other; its rate is in the manifest format.
+    let low = d.join("low.mp4");
+    lavfi(
+        &low,
+        30,
+        HD5994,
+        &[
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-b:v", "4M", "-maxrate", "4M", "-bufsize",
+            "1M",
+        ],
+    );
+    let c = classify_path(&low).unwrap();
+    assert!(c.accepted(), "{c:?}");
+    assert!(
+        c.notes()
+            .iter()
+            .any(|n| n.contains("a low bit rate (under 20 Mb/s): accepted")),
+        "{:?}",
+        c.notes()
+    );
+    assert!(main(&s(&["check", low.to_str().unwrap()])).unwrap());
+    let low_out = d.join("cam2-low-003.mov");
+    assert!(
+        main(&s(&[
+            low.to_str().unwrap(),
+            "--out",
+            low_out.to_str().unwrap()
+        ]))
+        .unwrap()
+    );
+    assert_eq!(framemd5(&low_out).unwrap().len(), 30);
+    let fmt = read_sidecar(&low_out)["manifest_format"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        fmt.starts_with("ProRes 422 HQ 10-bit 4:2:2 (from 1920x1080p59.94 H.264 4:2:0 8-bit ")
+            && fmt.contains(" Mb/s, transcoded"),
+        "{fmt}"
+    );
+    // Two accepted files plus a refused one: exit 1 for the batch.
     assert!(
         !main(&s(&[
             "check",
             input.to_str().unwrap(),
-            out.to_str().unwrap(),
-            low.to_str().unwrap()
+            low.to_str().unwrap(),
+            full.to_str().unwrap()
         ]))
         .unwrap()
     );
@@ -1422,7 +1497,7 @@ fn the_audit_matrix_on_canned_probes() {
         "{:?}",
         v.refusals
     );
-    // prores-hq.mov tagged, h264-420 and hevc-420 at >= 50 Mb/s: accepted for ingest.
+    // prores-hq.mov tagged, h264-420 and hevc-420 (any bit rate, D-051): accepted for ingest.
     accepted(&canned(|_| {}));
     accepted(&canned(|st| h264(st, "yuv420p", "High", 56)));
     accepted(&canned(|st| {

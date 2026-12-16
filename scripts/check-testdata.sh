@@ -268,16 +268,28 @@ if [ "$self_test" -eq 1 ]; then
       "raw-v210-untagged-002.mov: REFUSE: colour tags range untagged"
     )
     if [ "$have_x264" -eq 1 ]; then
-      # qp 1: about 60 Mb/s on testsrc2, over the 50 Mb/s bar: accepted for
-      # ingest, refused as footage.
+      # qp 1: about 60 Mb/s on testsrc2: accepted for ingest, refused as
+      # footage.
       gen "$d" raw-h264-003.mp4 4 "$SRC" -pix_fmt yuv420p -c:v libx264 -qp 1 "${TAGS[@]}"
+      # About 4 Mb/s: no bit-rate floor (D-051), so accepted for ingest with
+      # the low-rate note; refused as footage like any camera file.
+      gen "$d" raw-h264-low-004.mp4 30 "$SRC" -pix_fmt yuv420p -c:v libx264 -b:v 4M -maxrate 4M -bufsize 1M "${TAGS[@]}"
       needles+=("raw-h264-003.mp4: REFUSE: codec h264: not the internal format; run \`notele-tools ingest\` on it"
-                "raw-h264-003.mp4: REFUSE: pixel format yuv420p (internal is yuv422p10le)")
+                "raw-h264-003.mp4: REFUSE: pixel format yuv420p (internal is yuv422p10le)"
+                "raw-h264-low-004.mp4: REFUSE: codec h264: not the internal format; run \`notele-tools ingest\` on it")
       ingest_ok=$("${tools_cmd[@]}" ingest check "$d/f/raw-h264-003.mp4" 2>&1 | grep -c "raw-h264-003.mp4: ACCEPT: 1920x1080p59.94 H.264 4:2:0 8-bit")
       if [ "$ingest_ok" -ne 1 ]; then
         echo "self-test FAIL: raw-h264-003.mp4 should be accepted by 'ingest check' (for ingest) while refused as footage" >&2; fails=$((fails + 1))
       else
         echo "self-test ok: raw-h264-003.mp4 accepted by 'ingest check' for ingest, refused in the footage directory"
+      fi
+      low_out=$("${tools_cmd[@]}" ingest check "$d/f/raw-h264-low-004.mp4" 2>&1); low_rc=$?
+      if [ "$low_rc" -eq 0 ] && grep -qE "raw-h264-low-004\.mp4: ACCEPT: 1920x1080p59\.94 H\.264 4:2:0 8-bit [0-9.]+ Mb/s" <<<"$low_out" \
+         && grep -qF "raw-h264-low-004.mp4: note: H.264 at" <<<"$low_out" && grep -qF "a low bit rate (under 20 Mb/s): accepted" <<<"$low_out"; then
+        echo "self-test ok: raw-h264-low-004.mp4 (about 4 Mb/s) accepted by 'ingest check' with the low-rate note (D-051)"
+      else
+        echo "self-test FAIL: raw-h264-low-004.mp4 should be accepted by 'ingest check' with the low-rate note: rc $low_rc:" >&2
+        sed 's/^/    /' <<<"$low_out" >&2; fails=$((fails + 1))
       fi
     else
       echo "self-test note: ffmpeg has no libx264: the H.264 fixtures were skipped"
@@ -358,10 +370,8 @@ if [ "$self_test" -eq 1 ]; then
       "bad-count.mov: the file holds 4 frames, MANIFEST.md says 5"
     )
     if [ "$have_x264" -eq 1 ]; then
-      gen "$d" bad-20M.mp4 4 "$SRC" -pix_fmt yuv420p -c:v libx264 -b:v 20M -maxrate 20M -bufsize 2M "${TAGS[@]}"
       gen "$d" bad-pc.mp4 4 "$SRC" -pix_fmt yuvj420p -c:v libx264 -qp 1
-      needles+=("bad-20M.mp4: REFUSE: H.264 at" "too compressed for keying and annotation: record at 50 Mb/s or more, or ProRes 422 HQ"
-                "bad-pc.mp4: REFUSE: full range (yuvj420p): set the camera's recording range to legal/video (64 to 940), not full/data")
+      needles+=("bad-pc.mp4: REFUSE: full range (yuvj420p): set the camera's recording range to legal/video (64 to 940), not full/data")
     fi
     manifest_for "$d"
     sed -i.bak 's/^| bad-count.mov \(.*\) | 4 | 0.1 s |/| bad-count.mov \1 | 5 | 0.1 s |/' "$d/m/MANIFEST.md"

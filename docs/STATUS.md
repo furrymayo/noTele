@@ -741,8 +741,8 @@ For Caleb's session tonight (2026-12-01) and any later court session. How to sho
 |---|---|---|---|---|
 | 1 | Empty court, locked wide (whole court or as wide as the lens goes), lights at game level | 60 s | locked | floor plates, stillness reference, calibration, keyer preset (M2-03, M2-15, M3-07) |
 | 2 | Empty court, locked medium (half court) and locked tight (one lane or the centre circle) | 30 s each | locked | as 1, per zoom position |
-| 3 | Zoom sweep wide to tight to wide, about 6 steps each way, 2 s hold per step, **without extender** | 2 x 30 s | locked head, zoom moves | lens profile across the zoom range (M2-03) |
-| 4 | Same sweep **with extender** | 2 x 30 s | locked head, zoom moves | lens profile with extender (M2-03) |
+| 3 | Zoom sweep wide to tight to wide, about 6 steps each way, 2 s hold per step, **without extender**; head locked, only the zoom moves; both passes in one file (calibration takes one sweep file per optic, D-047) | 2 passes, about 60 s | locked head, zoom moves | lens profile across the zoom range (M2-03) |
+| 4 | Same sweep **with extender** | 2 passes, about 60 s | locked head, zoom moves | lens profile with extender (M2-03) |
 | 5 | Locked wide, medium and tight with play or people walking across lines, the centre circle, the lanes and the logo regions (the NCAA commercial-logo boxes: about 8.5 ft from the division line and 4.5 ft from the sideline, one per half) | 2 to 5 min each | locked | matte on hardwood, occlusion over painted areas, reflections, jerseys against paint (M2-13b, M2-15) |
 | 6 | Slow pans end to end at wide and medium | 2 x 60 s | moving | annotation variety, tracking later (M3) |
 | 7 | Whip pans away and back | 30 s | moving | gate-off and re-acquire (`REAL-GATEOFF-BB`, M3) |
@@ -1234,7 +1234,7 @@ The average may sit within 1.5 ticks of 60000/1001 over the file, and only when 
 
 ### Not proven (M2-13a)
 
-- Any real camera file or real court picture (M2-13b): the snap thresholds, the dark-paint rule and the 50 Mb/s bar on real paint and real encoders.
+- Any real camera file or real court picture (M2-13b): the snap thresholds, the dark-paint rule and the 50 Mb/s bar (removed by D-051) on real paint and real encoders.
 - HQX end to end: FFmpeg has no HQX encoder, so only canned probe data and the 16-to-10-bit mapping are measured.
 - Real-camera container quirks (edit lists, `tmcd` tracks with a non-zero start, vendor atoms) beyond what ffprobe reports for FFmpeg-written files.
 - At a coarse timescale (1/600) a short clip cannot tell 59.94 from 60.00 by its average (the difference is about a tick per 2 s); such a file is judged on its declared `r_frame_rate`, and from about 2.5 s on the average refuses it. Conversely ffprobe guesses `r_frame_rate` 60/1 for a 15-frame 59.94 clip at 1/600, so a very short coarse-timescale clip is refused as 60 fps (120 frames read correctly).
@@ -1314,3 +1314,115 @@ Refusals on degenerate input (each exits 1 with the intended reason, both preset
 - `composite --venue` (the A4 seam from the readiness audit): not built on this card; the M2-07 rehearsal needs it.
 - Unsnapped 3 px normal noise: a solver experiment converged but its roll error was 0.72 mrad (> 0.5); the committed tests use snapped clicks like the tool.
 - Named sweeps in the plan file (schema 1 names a sweep by its optic id; sweep files of one optic from different clips are refused until named sweeps exist).
+
+## Court clips, first delivery: intake and annotation (card M2-13b, 2026-12-16)
+
+**Intake: 11 of 11 files ingested** after D-051 removed the 50 Mb/s bar. The delivery is 11 files, 1080p59.94 (`60000/1001`, progressive), H.264 High 8-bit 4:2:0, untagged colour, 30.1 to 30.8 Mb/s, written by `libx264` with a timecode track and four stereo audio pairs: an export from the record server, not camera masters. Each is ingested to ProRes 422 HQ in `$NOTELE_DATA/real/` as `cam1-<shot>-<nnn>.mov`; the MANIFEST format column keeps the source codec, sampling and measured bit rate, and every `.ingest.json` records the untagged-to-BT.709-limited assumption (D-045, audit A8). The clips were ingested a second time at 193da31 so the provenance names a clean commit; the output is byte-identical to the first run. `check-testdata.sh --require-footage` passes. Per D-051 (d): one camera position, `LEFT` = aim A and `Right` = aim B (the two ends of the same court); preset `bb-ncaa` with the NCAA default length (calibration reports the fit); camera, lens and extender models unknown by design.
+
+What the delivery holds (measured on the clips; developer evidence, Mac worker host; shot-list numbers as in "Court footage: shot list" above):
+
+| Clip | Shot list | Length | Measured |
+|---|---|---|---|
+| `cam1-wide-001` | 1 (people on the floor, so partly 5) | 60.8 s | right half occupied the whole clip; left half, centre graphic and the four approximate logo-box zones free of people 21.9 to 49.9 s; apparent 1 to 3 px wander while people cross (not separated from measurement bias) |
+| `cam1-medium-left-002` | 2, aim A | 35.3 s | floor empty 4.7 to 24.9 s; picture settles about 7 px vertically in the first 6 s, then a 2.7 px step at about 25 s; stable within 0.5 px 7.5 to 23 s |
+| `cam1-medium-right-003` | 2, aim B (with people) | 30.7 s | people in or beside the lane throughout (no empty frame); stable within 0.3 px |
+| `cam1-tight-left-004` | 2, aim A | 30.5 s | floor empty 0.6 to 23.0 s and 25.1 to 30.5 s; stable within 0.5 px 1 to 18 s |
+| `cam1-tight-right-005` | 2, aim B (with people) | 31.0 s | mostly painted area and graphics; a person at the frame edge throughout; settles about 4 px in the first 2 s |
+| `cam1-sweep-left-006` | 3, aim A | 45.4 s | two passes, 3 zoom positions (2 steps each way), roughly 4x by eye; the head held still (wide holds return to 0 px) |
+| `cam1-sweep-right-007` | 3, aim B | 30.4 s | about 4 zoom positions; the head moved between holds (wide holds 18 to 40 px apart, uniform over the frame): not a calibration sweep (one head per sweep, D-047), annotated as moving frames only |
+| `cam1-bump-008` | 9 | 16.2 s | locked wide; taps at about 6 and 7.4 s leave a lasting shift of about 1 px; a zoom nudge at 12.4 to 13.4 s returns; 5.9 s still before the first tap |
+| `cam1-pan-wide-009`, `cam1-pan-medium-010` | 6 | 23.9 s, 25.3 s | end to end and back once; no motion blur in sampled frames; never off the court |
+| `cam1-whip-011` | 7 | 10.1 s | two whips (camera moving about 4.4 to 6.4 s and 7.0 to 8.7 s), motion-blurred; the camera stays on the court |
+
+Not in the delivery: the extender sweep (4), long locked takes with people (5, 2 to 5 min each), crowd, bench and no-lines shots (8). Mean luma moved by about 1 code over each empty locked stretch (no visible flicker).
+
+### Court footage: split
+
+Fixed in the commit that added the manifest rows (f08c4b6), before anything was tuned (RUNBOOK "Footage day" step 7). Within each clip: locked shots interleave frames over the clip's stable, people-free stretch where it has one; sweep aim A puts its first pass in tuning and its second in held-out; pans and the whip by segment. The same lists are the MANIFEST "Annotated frames" column and the `split` of `ann/<clip>-tuning.json` and `ann/<clip>-held-out.json`.
+
+| Clip | Tuning frames | Held-out frames | Notes |
+|---|---|---|---|
+| `cam1-wide-001` | 300 1200 2100 3000 | 750 1650 2550 3450 | locked |
+| `cam1-medium-left-002` | 480 720 960 1200 | 600 840 1080 1320 | locked, inside the 7.5 to 23 s stable stretch |
+| `cam1-medium-right-003` | 120 560 1000 1440 | 340 780 1220 1660 | locked, people throughout (occluder masks) |
+| `cam1-tight-left-004` | 120 360 600 840 | 240 480 720 960 | locked, inside the 1 to 18 s stable stretch |
+| `cam1-tight-right-005` | 240 640 1040 1440 | 440 840 1240 1640 | locked |
+| `cam1-sweep-left-006` | 120 324 497 1079 | 1540 1828 2176 2517 | one frame per hold; pass 1 tuning, pass 2 held-out |
+| `cam1-sweep-right-007` | 240 444 671 869 | 1061 1277 1475 1672 | moving frames only (head re-aimed) |
+| `cam1-bump-008` | 60 180 300 350 | 440 540 660 775 870 940 | locked; 350 and 440 (the taps) and 775 (zoom nudge) are marked moving and must gate off (M3-07); 540 and 870 are after them |
+| `cam1-pan-wide-009` | 60 360 660 | 840 1080 1320 | moving, outbound pass tuning, return held-out |
+| `cam1-pan-medium-010` | 120 400 680 | 900 1150 1400 | moving, as the wide pan |
+| `cam1-whip-011` | 60 324 | 474 570 | moving; 324 and 474 are mid-whip and must gate off (`REAL-GATEOFF-BB`) |
+
+### Annotation (REAL-ANN-BB, first set)
+
+All 22 files (one per clip and half, `--out`) pass `annotate check --sport bb-ncaa --clip <clip> --require-split` (RUNBOOK step 10). Totals: 82 frames, 63 with positions, 15 crossings, 793 points along lines and arcs, 89 person (occluder) outlines, 158 floor-reflection outlines.
+
+How the clicks were made: a driver script (outside git, `~/OrgWork/engineering/t_b7a78b78/r2/` on the Studio) ran `annotate`'s own page server for each clip and half. Per frame it fitted a camera to the paint (a homography plus one radial term, k1, from sub-pixel ridge offsets along every long marking; fit RMS 0.36 to 0.60 px where it fits, 90 % under 0.54 px), clicked crossings and points along the markings where that camera put them, through the page's snap endpoint, and saved through the page's save endpoint. Every saved position is the tool's snap; where the snap refused (no stripe, glare, blur, a neighbouring stripe), the position was dropped, never placed by hand. Person outlines come from the difference against the clip's background (median of sampled frames, level-matched and aligned); reflection outlines are soft bright streaks on the court off the paint. Both are automatic, so Caleb's spot-check (step 11) is what makes the set `REAL-ANN-BB`. The annotation contact sheet for it is on the Studio, outside git (it shows the venue).
+
+**Filters beyond the snap (declared per RUNBOOK step 9).** The driver applied two acceptance rules of its own on top of the tool's snap:
+- **Model agreement, 1.5 px:** a snap the tool accepted was kept only if it lay within 1.5 px of the camera fitted to the same frame (for a crossing, of the predicted crossing; for a line, of the projected centre line). **It dropped 450 of the 1 333 snaps the tool accepted (34 %).** Per clip in the table below.
+- **Two per line:** a line or arc with only one agreeing snap on a frame was not saved (a trace needs two samples): 75 snaps.
+
+So 808 positions were saved = 1 333 accepted − 450 dropped − 75 alone. Frames without a camera fit (fit RMS over 0.8 px or under 40 stations) got no clicks at all. The saved set is therefore filtered toward where the per-frame camera agrees with the snap; what that filter removed is characterised in "The 1.5 px agreement filter: what it dropped" below.
+
+The same driver on synthetic fixtures with known truth, at the same 0.5 px limit (`annotate check --clip`), rerun at review round 1 with the driver revision used on the real clips (the first figures for three fixtures came from an earlier revision): `SYN-BB` `bb-ncaa-16ft-static-s2106` 131 positions, rms 0.036 px, max 0.134 px; `bb-ncaa-static-g30-s2402` (gloss 0.3) 228, rms 0.064, max 0.435 (arc samples; line samples max 0.112); `bb-nba-static-s2304` (occluders) 142, rms 0.024, max 0.120; `bb-ncaa-static-g60-s2403` (gloss 0.6, frames 0, 20, 40) 28, rms 0.022, max 0.036: all PASS. **This PASS is for the saved (filtered) set.** The 66 snaps the filter dropped on the same fixtures were also scored: see below; they pass too. `cargo test -p notele-tools --features fileio annotate::`: 49 passed.
+
+| Clip | Frames with positions (tuning + held-out) | Snap accepted | Dropped: disagree (> 1.5 px) | Agreed, alone on the line | Positions saved | Person / reflection outlines | Notes |
+|---|---|---|---|---|---|---|---|
+| `cam1-wide-001` | 8 of 8 | 188 | 84 (45 %) | 13 | 91 | 11 / 25 | |
+| `cam1-medium-left-002` | 8 of 8 | 146 | 51 (35 %) | 6 | 89 | 0 / 17 | |
+| `cam1-medium-right-003` | 8 of 8 | 171 | 35 (20 %) | 5 | 131 | 28 / 12 | |
+| `cam1-tight-left-004` | 4 of 8 | 36 | 24 (67 %) | 3 | 9 | 0 / 8 | end line only: the snap refuses the lane lines (white stripe edging blue paint) and glare covers much of the rest; the filter took 24 of the 36 it accepted |
+| `cam1-tight-right-005` | 0 of 8 | 0 | 0 | 0 | 0 | 25 / 0 | too few court lines in frame for a camera fit; occluder outlines only |
+| `cam1-sweep-left-006` | 6 of 8 | 133 | 48 (36 %) | 12 | 73 | 0 / 9 | the tight hold (497, 1828) gives no position in either pass (no camera fit, so no clicks) |
+| `cam1-sweep-right-007` | 6 of 8 | 153 | 36 (24 %) | 8 | 109 | 0 / 15 | |
+| `cam1-bump-008` | 9 of 10 | 220 | 94 (43 %) | 10 | 116 | 25 / 27 | 775 (zoom nudge, blurred) has none, as expected |
+| `cam1-pan-wide-009` | 6 of 6 | 170 | 51 (30 %) | 11 | 108 | 0 / 18 | |
+| `cam1-pan-medium-010` | 6 of 6 | 85 | 18 (21 %) | 5 | 62 | 0 / 23 | |
+| `cam1-whip-011` | 2 of 4 | 31 | 9 (29 %) | 2 | 20 | 0 / 4 | 324 and 474 (mid-whip) have none, as expected |
+| **Total** | 63 of 82 | **1 333** | **450 (34 %)** | **75** | **808** | 89 / 158 | |
+
+Snap yield on this floor is low: 1 333 of 7 343 clicks were accepted (18 %); on sampled frames most refused clicks were "no stripe found under the click" (glare over the paint, and white stripes that edge blue paint rather than sit on wood). How much of that is the floor and how much the 30 Mb/s encode is the compression-robustness card's question, not this one.
+
+### The 1.5 px agreement filter: what it dropped (review round 1, C1 to C3)
+
+Developer evidence, Mac worker host, 2026-12-16. Scripts and outputs outside git: `~/OrgWork/engineering/t_b7a78b78/r3/`.
+
+**Replay.** `place()` was rerun log-only for every clip and half with each frame's fitted camera read back from the final run (checked against the logged fit RMS and station count), the same snap calls, and a record of every dropped snap. All 22 replayed files came out **byte-identical** to the saved ones, and the per-frame counts match the run's log. The dropped snaps are kept in `$NOTELE_DATA/real/ann-dropped/<clip>-<half>.dropped.json` (outside git; a sibling of `ann/`, not inside it, because `calibrate venue --annotations "$NOTELE_DATA/real/ann"` reads the whole directory). Each record has the click (the model's prediction), the snap, its distance from the model, and its signed normal distance (positive along the marking's field normal: +90° from the stripe's a→b direction, outward for an arc); the signed distance of every kept snap is there too, for M2-03's snap-bias measurement.
+
+**How far off they were.** Distance from the fitted camera, per clip, median / 90th percentile / max: wide 2.48 / 3.49 / 3.81 px; medium A 2.49 / 3.79 / 4.14; medium B 2.46 / 3.47 / 3.89; tight A 1.87 / 2.64 / 3.70; sweep A 2.56 / 3.39 / 3.93; sweep B 2.77 / 3.92 / 4.23; bump 2.28 / 3.65 / 3.94; wide pan 2.75 / 3.61 / 3.93; medium pan 2.11 / 3.57 / 3.88; whip 2.40 / 3.90 / 3.98. All are within the snap's own 4 px reach (3 over 4 px, at most 4.23). The sign is systematic per marking: the centre circle (52 of 63 negative, median −1.96 px) and the three-point arcs (86 of 121 negative) drop inside the model's curve; `three_point_straight#0.0` / `#0.1` drop to one side (71 of 75 positive) and `#1.0` / `#1.1` to the other (40 of 41 negative); `sideline#1` 20 of 23 positive. A one-sided offset per marking, not scatter: either the per-frame model (homography + k1) cannot follow these markings, or the court is not painted to the `bb-ncaa` book (its length was taken as the default, D-051 d). M2-03's calibration is the place to tell which.
+
+**What the dropped snaps sit on (34 classified, 10 clips).** 4x crops of a random 34 (up to three line drops and one crossing drop per clip), with a luma profile across each line drop: **32 on the stripe centre with the model 1.5 to 4 px off** (every one of the 30 line drops lies within 0.35 px of the centre of a paint ridge, and that ridge is the strongest within 4 px of the model's prediction; the prediction itself is on the stripe's edge or the wood beside it; the 4 crossing drops sit on the crossing by eye); **0 on a wrong edge or wrong stripe**; **2 borderline** (a weak, thin line where the lane's blue paint meets the wood, contrast 14 and 27 grey levels against 34 to 60 for the other sampled stripes: the profile puts the snap within 0.35 px of the ridge centre, by eye it sits at the band's edge); **0 on glare.** Table: `r3/crops/classification.md`.
+
+**Synthetic fixtures: the dropped snaps' true error.** The same replay on the four `SYN-BB` fixtures above (the g60 run reproduced byte-identical; the other three are the rerun above), every dropped snap scored against the fixture's ground truth with `annotate check --clip`, and the fitted camera's prediction at the same spot scored the same way:
+
+| Fixture | Dropped snaps | Their true error, median / max | The fitted camera's true error there, median / max |
+|---|---|---|---|
+| `bb-ncaa-16ft-static-s2106` | 16 | 0.015 / 0.066 px | 2.13 / 3.44 px |
+| `bb-ncaa-static-g60-s2403` (gloss 0.6) | 19 | 0.005 / 0.032 px | 3.25 / 5.51 px |
+| `bb-ncaa-static-g30-s2402` (gloss 0.3) | 9 | 0.010 / 0.024 px | 2.18 / 2.87 px |
+| `bb-nba-static-s2304` (occluders) | 22 | 0.011 / 0.449 px | 2.36 / 3.74 px |
+
+**Every one of the 66 dropped snaps is within 0.5 px of the truth; the camera they were compared with was 1.6 to 5.5 px off at those spots.** On synthetic paint, gloss included, the filter threw away correct snaps; it did not catch wrong ones. (Review round 1 read the g60 drops as wrong snaps because the kept points are within 0.036 px of truth; the kept points are snaps, not the camera's predictions, and the per-frame camera fits the stripes on average, RMS 0.3 to 0.5 px, while missing by several pixels on single markings.) So no `annotate` snap defect is shown here; the open item is the driver's per-frame camera.
+
+Open, for M2-03 (not this card): the saved set is missing the 34 % of accepted snaps where the per-frame camera disagreed, and those cluster on particular markings with a one-sided sign, so the kept set under-represents exactly the markings where the model and the paint differ. The sidecars hold them; whether they rejoin the set (after Caleb's spot-check) is M2-03's call. The two borderline blue-paint cases mean thin lines edging painted areas still deserve a zoomed look (RUNBOOK step 9).
+
+### Empty-floor check (for floor plates, M2-15)
+
+- `cam1-wide-001`: the left half, centre graphic and the four logo-box zones are clear 21.9 to 49.9 s (about 28 s); the right half never is.
+- `cam1-medium-left-002`: clear 4.7 to 24.9 s (20 s); the 2.7 px head step at about 25 s comes as people walk on, so plate frames and people frames are not the same framing.
+- `cam1-tight-left-004`: clear 0.6 to 23.0 s and 25.1 to 30.5 s.
+- `cam1-medium-right-003`, `cam1-tight-right-005`: no empty frames.
+
+The logo-box zones were placed by eye before calibration; treat them as approximate.
+
+### Checklist fixes from this run
+
+RUNBOOK "Footage day" and "Shooting court footage"; STATUS shot-list items 3 and 4:
+- the split is within each clip, not one clip per half (calibration needs tuning and held-out frames of the same locked shot and sweep);
+- `annotate` needs `--out` per half (the default path holds one file per clip);
+- what to do when a whole delivery is refused, and that a low bit rate is not a refusal (D-051);
+- deliver what the recorder wrote, and prefer the original over an export;
+- the sweep head stays locked and both passes go in one file (one sweep file per optic);
+- step 9: clicks may be driven through the page's own snap and save, as here; a scripted run declares every acceptance rule it adds beyond the snap (threshold and per-clip drop counts) and keeps its drops in `ann-dropped/`, outside `ann/`; zoom in on thin lines edging painted areas; `annotate simulate` still never makes `REAL-ANN-BB`, and the step 11 spot-check is required either way.
