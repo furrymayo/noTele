@@ -741,8 +741,8 @@ For Caleb's session tonight (2026-12-01) and any later court session. How to sho
 |---|---|---|---|---|
 | 1 | Empty court, locked wide (whole court or as wide as the lens goes), lights at game level | 60 s | locked | floor plates, stillness reference, calibration, keyer preset (M2-03, M2-15, M3-07) |
 | 2 | Empty court, locked medium (half court) and locked tight (one lane or the centre circle) | 30 s each | locked | as 1, per zoom position |
-| 3 | Zoom sweep wide to tight to wide, about 6 steps each way, 2 s hold per step, **without extender** | 2 x 30 s | locked head, zoom moves | lens profile across the zoom range (M2-03) |
-| 4 | Same sweep **with extender** | 2 x 30 s | locked head, zoom moves | lens profile with extender (M2-03) |
+| 3 | Zoom sweep wide to tight to wide, about 6 steps each way, 2 s hold per step, **without extender**; head locked, only the zoom moves; both passes in one file (calibration takes one sweep file per optic, D-047) | 2 passes, about 60 s | locked head, zoom moves | lens profile across the zoom range (M2-03) |
+| 4 | Same sweep **with extender** | 2 passes, about 60 s | locked head, zoom moves | lens profile with extender (M2-03) |
 | 5 | Locked wide, medium and tight with play or people walking across lines, the centre circle, the lanes and the logo regions (the NCAA commercial-logo boxes: about 8.5 ft from the division line and 4.5 ft from the sideline, one per half) | 2 to 5 min each | locked | matte on hardwood, occlusion over painted areas, reflections, jerseys against paint (M2-13b, M2-15) |
 | 6 | Slow pans end to end at wide and medium | 2 x 60 s | moving | annotation variety, tracking later (M3) |
 | 7 | Whip pans away and back | 30 s | moving | gate-off and re-acquire (`REAL-GATEOFF-BB`, M3) |
@@ -1314,3 +1314,28 @@ Refusals on degenerate input (each exits 1 with the intended reason, both preset
 - `composite --venue` (the A4 seam from the readiness audit): not built on this card; the M2-07 rehearsal needs it.
 - Unsnapped 3 px normal noise: a solver experiment converged but its roll error was 0.72 mrad (> 0.5); the committed tests use snapped clicks like the tool.
 - Named sweeps in the plan file (schema 1 names a sweep by its optic id; sweep files of one optic from different clips are refused until named sweeps exist).
+
+## Court clips, first delivery: intake (card M2-13b, 2026-12-16)
+
+**Intake: 0 of 11 files accepted, so nothing is ingested, in the manifest or annotated yet.** The delivery is 11 files, 1080p59.94 (`60000/1001`, progressive), H.264 High 8-bit 4:2:0, untagged colour, 30.1 to 30.8 Mb/s, written by `libx264` with a timecode track and four stereo audio pairs: an export, not camera masters. `ingest check` refuses every file on the 50 Mb/s bar alone (D-045: "too compressed for keying and annotation: record at 50 Mb/s or more, or ProRes 422 HQ"); raster, rate, scan and the untagged-to-BT.709-limited assumption (D-045, audit A8) pass. Per RUNBOOK "Footage day" step 3 the run stops there: whether to fetch masters, reshoot, or make an exception to the bar is Caleb's decision. Until then `check-testdata.sh --require-footage` cannot pass, the split below is a plan rather than a record, and the real-footage acceptance of M2-03, M2-15 and M3-07 stays pending. The originals stay outside `$NOTELE_DATA/real/`, unmodified.
+
+What the delivery holds, measured on the originals without ingest (read-only decode; developer evidence, Mac worker host; shot-list numbers as in "Court footage: shot list" above):
+
+| Clip (generic) | Shot list | Length | Measured |
+|---|---|---|---|
+| locked wide | 1 (people on the floor, so partly 5) | 60.8 s | right half occupied the whole clip; left half, centre graphic and the four approximate logo-box zones free of people 21.9 to 49.9 s; apparent 1 to 3 px wander while people cross (not separated from measurement bias) |
+| locked medium, aim A | 2 | 35.3 s | floor empty 4.7 to 24.9 s; picture settles about 7 px vertically in the first 6 s, then a 2.7 px step at about 25 s; stable within 0.5 px 7.5 to 23 s |
+| locked medium, aim B | 2 (with people) | 30.7 s | people in or beside the lane throughout (no empty frame); stable within 0.3 px |
+| locked tight, aim A | 2 | 30.5 s | floor empty 0.6 to 23.0 s and 25.1 to 30.5 s; stable within 0.5 px 1 to 18 s |
+| locked tight, aim B | 2 (with people) | 31.0 s | a person at the frame edge throughout; settles about 4 px in the first 2 s |
+| zoom sweep, aim A | 3 | 45.4 s | two passes, 3 zoom positions (2 steps each way), roughly 4x by eye; the head held still (wide holds return to 0 px) |
+| zoom sweep, aim B | 3 | 30.4 s | about 4 zoom positions; the head moved between holds (wide holds 18 to 40 px apart, uniform over the frame): not usable as a sweep (one head per sweep, D-047) |
+| bump test | 9 | 16.2 s | locked wide; taps at about 6 and 7.4 s leave a lasting shift of about 1 px; a zoom nudge at 12.4 to 13.4 s returns; 5.9 s still before the first tap |
+| wide pan, medium pan | 6 | 23.9 s, 25.3 s | end to end and back once; no motion blur in sampled frames |
+| whip pan | 7 | 10.1 s | two whips (camera moving about 4.4 to 6.4 s and 7.0 to 8.7 s), motion-blurred; the camera stays on the court |
+
+Not in the delivery: the extender sweep (4), long locked takes with people (5, 2 to 5 min each), crowd, bench and no-lines shots (8). The court preset (`bb-ncaa` or `bb-nfhs`, Q4) and the camera, lens and extender models (Q3) are still open. Mean luma moved by about 1 code over each empty locked stretch (no visible flicker).
+
+Planned split (to be fixed in the commit that adds the manifest rows, RUNBOOK "Footage day" step 7): within each clip. Locked shots: frames interleaved over the clip's stable stretches, tuning and held-out alternating. Sweep aim A: first pass tuning, second pass held-out. Pans and the whip: by segment. Sweep aim B is not a calibration sweep.
+
+Checklist fixes from this run (RUNBOOK "Footage day" and "Shooting court footage"; STATUS shot list items 3 and 4): the split is within each clip, not one clip per half (calibration needs tuning and held-out frames of the same locked shot and sweep); `annotate` needs `--out` per half; what to do when a whole delivery is refused (ask for masters, never up-convert a refused file); the delivery rule for recorder or server exports; the sweep head stays locked and both passes go in one file (one sweep file per optic).
