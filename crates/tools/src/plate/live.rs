@@ -32,6 +32,9 @@ pub struct PlateStats {
     paintable_sum: f64,
     pub lighting_hold_frames: u64,
     pub lighting_alarms: u64,
+    pub implausible_chroma: u64,
+    pub ambiguous_majority_frames: u64,
+    pub longest_lighting_hold: u32,
     pub stale_alarms: u64,
     pub offset_only: [u64; 3],
     pub gain_offset: [u64; 3],
@@ -47,6 +50,9 @@ impl PlateStats {
             "region_paintable_mean": self.paintable_sum / self.samples.max(1) as f64,
             "lighting_hold_frames": self.lighting_hold_frames,
             "lighting_alarms": self.lighting_alarms,
+            "implausible_chroma": self.implausible_chroma,
+            "ambiguous_majority_frames": self.ambiguous_majority_frames,
+            "longest_lighting_hold": self.longest_lighting_hold,
             "stale_alarms": self.stale_alarms,
             "offset_only_fits_y_cb_cr": self.offset_only,
             "gain_offset_fits_y_cb_cr": self.gain_offset,
@@ -259,6 +265,13 @@ impl Session {
             }
         }
         let lighting = self.hold.update(fit.correction);
+        self.stats.implausible_chroma += u64::from(fit.unsupported_reason == "implausible_chroma");
+        self.stats.ambiguous_majority_frames +=
+            u64::from(fit.unsupported_reason == "ambiguous_majority");
+        self.stats.longest_lighting_hold = self
+            .stats
+            .longest_lighting_hold
+            .max(lighting.held_frames.min(plate::HOLD_FRAMES));
         for view in views {
             correct_into(&mut combined, view, lighting.correction)?;
         }

@@ -360,11 +360,33 @@ fn diagnostic_rows(flicker: bool) {
                 worst_frame = n;
                 worst_rgb = rgb;
             }
-            let patch_report:Vec<_>=detail.patches.iter().map(|p|{
+            let mut patch_report:Vec<_>=detail.patches.iter().map(|p|{
                 let view=views[p.region];let mut players=0u64;let mut reflections=0u64;
                 for (i,id) in view.patch.iter().enumerate(){if usize::from(*id)==p.patch&&view.valid[i]==1{players+=u64::from(m[i]>0);reflections+=u64::from(r[i]>0);}}
                 json!({"graphic_id":session.regions[p.region].plate.region().graphic_id,"patch":p.patch,"pixels":p.pixels,"colour_paintable_pixels":p.paintable_pixels,"reason":p.reason,"initial_patch_median_residual_codes":p.residual_codes,"plate_median":p.plate_median,"plate_mad":p.plate_mad,"frame_median":p.frame_median,"difference_mad":p.difference_mad,"spread_limit_codes":p.spread_limit_codes,"truth_player_pixels":players,"truth_reflection_pixels":reflections})
             }).collect();
+            for (value, patch) in patch_report.iter_mut().zip(&detail.patches) {
+                value["consensus_budget_codes"] = json!(patch.consensus_budget_codes);
+            }
+            let brightest_logo_y = (0..oracle.y.len())
+                .filter(|i| {
+                    oracle.valid[*i] == 1
+                        && regions.iter().any(|reg| {
+                            let [x, y] = fp.field_xy[*i].map(f64::from);
+                            (reg.graphic[0]..=reg.graphic[1]).contains(&x)
+                                && (reg.graphic[2]..=reg.graphic[3]).contains(&y)
+                        })
+                })
+                .map(|i| oracle.y[i])
+                .fold(64.0_f32, f32::max);
+            let gain_bias = detail
+                .patches
+                .iter()
+                .filter(|p| {
+                    matches!(p.reason, "used" | "consensus_outlier") && p.plate_median[0] > 64.0
+                })
+                .map(|p| p.consensus_budget_codes[0] / (p.plate_median[0] - 64.0))
+                .fold(0.0_f64, f64::max);
             let health:Vec<_>=session.regions.iter().zip(&views).map(|(reg,view)|{let count=view.valid.iter().filter(|v|**v==1).count();let paint=view.valid.iter().zip(&kf).filter(|(v,k)|**v==1&&**k>=58982).count();json!({"graphic_id":reg.plate.region().graphic_id,"valid_px":count,"region_paintable":paint as f64/count.max(1) as f64})}).collect();
             let state = if lighting.alarm {
                 "alarm"
@@ -373,7 +395,23 @@ fn diagnostic_rows(flicker: bool) {
             } else {
                 "fit"
             };
+            let support_reason = if fit.unsupported_reason.is_empty() {
+                lighting.unsupported_reason
+            } else {
+                fit.unsupported_reason
+            };
             frames.push(json!({"frame":n,"truth_light_gain":truth["light_gain"],"fitted":metrics[0].json(),"identity":metrics[1].json(),"lighting":{"state":state,"offset_only_y_cb_cr":fit.offset_only,"models":detail.models,"conditioned_span_codes":detail.conditioned_span_codes,"backstop_triggered":detail.backstop_triggered,"candidate":fit.correction.map(correction),"applied":correction(lighting.correction),"held_frames":lighting.held_frames,"patches_seen":fit.patches_seen,"patches_used":fit.patches_used,"failure_reason":detail.failure_reason,"initial":detail.initial.map(correction),"consensus_floor_codes":detail.rejection_limit_codes,"final_patch_median_vector_rms_codes":detail.final_rms_codes,"patches":patch_report},"regions":health}));
+            if let Some(last) = frames.last_mut() {
+                last["lighting"]["unsupported_reason"] = json!(support_reason);
+                last["lighting"]["alternative"] = json!(detail.alternative.map(correction));
+                last["lighting"]["alternative_inliers"] = json!(detail.alternative_inliers);
+                last["lighting"]["consensus_rejected"] = json!(detail.consensus_rejected);
+                last["lighting"]["residual_budget_codes"] = json!(detail.residual_budget_codes);
+                last["lighting"]["brightest_logo_plate_y_code"] = json!(brightest_logo_y);
+                last["lighting"]["budget_gain_error_equivalent"] = json!(gain_bias);
+                last["lighting"]["budget_logo_bias_codes"] =
+                    json!(gain_bias * f64::from(brightest_logo_y - 64.0));
+            }
         }
         let name = dir.file_name().unwrap().to_str().unwrap();
         let mut ppm = format!("P6\n{} {}\n255\n", clip.width(), clip.height()).into_bytes();
