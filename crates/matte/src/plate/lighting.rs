@@ -9,6 +9,8 @@ pub struct Fit {
     pub patches_used: usize,
     /// Per-channel model used by the final successful fit, not live state.
     pub offset_only: [bool; 3],
+    /// Unsupported physical evidence, distinct from an integrity/backstop error.
+    pub unsupported_reason: &'static str,
 }
 
 /// Optional, transient observation of the same fit used by the live caller.
@@ -27,6 +29,7 @@ pub struct PatchFitDiagnostic {
     pub frame_median: [f64; 3],
     pub difference_mad: [f64; 3],
     pub spread_limit_codes: [f64; 3],
+    pub consensus_budget_codes: [f64; 3],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,6 +42,11 @@ pub struct FitDiagnostics {
     pub models: [&'static str; 3],
     pub conditioned_span_codes: [f64; 3],
     pub backstop_triggered: bool,
+    pub alternative: Option<Correction>,
+    pub alternative_inliers: usize,
+    pub consensus_rejected: usize,
+    /// Componentwise maximum over admitted patches; per-patch budgets remain available.
+    pub residual_budget_codes: [f64; 3],
 }
 
 /// Independent per-frame fit. Patch membership is fixed at capture/draw;
@@ -100,6 +108,7 @@ pub struct LightingState {
     pub correction: Correction,
     pub held_frames: u32,
     pub alarm: bool,
+    pub unsupported_reason: &'static str,
 }
 /// Exactly six correction scalars and one hold counter, independent of raster.
 pub struct LightingHold {
@@ -116,7 +125,16 @@ impl Default for LightingHold {
 }
 impl LightingHold {
     pub fn update(&mut self, fit: Option<Correction>) -> LightingState {
-        if let Some(c) = fit.filter(|c| c.check().is_ok()) {
+        let unsupported_reason = fit.map_or("no_fit", |c| {
+            if c.check().is_err() {
+                "invalid_correction"
+            } else if c.offset[1..].iter().any(|o| o.abs() > 24.0) {
+                "implausible_chroma"
+            } else {
+                ""
+            }
+        });
+        if let Some(c) = fit.filter(|_| unsupported_reason.is_empty()) {
             self.correction = c;
             self.held_frames = 0;
         } else {
@@ -129,6 +147,7 @@ impl LightingHold {
             correction: self.correction,
             held_frames: self.held_frames,
             alarm: self.held_frames > HOLD_FRAMES,
+            unsupported_reason,
         }
     }
 }

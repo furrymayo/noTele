@@ -180,12 +180,23 @@ pub(super) fn fit(
                 frame_median: summaries[i].f,
                 difference_mad: summaries[i].mad,
                 spread_limit_codes: limits,
+                consensus_budget_codes: summaries[i]
+                    .mad
+                    .map(|m| NOISE_FLOOR_CODES + NORMAL_MAD * m),
             });
         }
     }
     fit.patches_used = usable.iter().filter(|u| **u).count();
     if let Some(d) = detail.as_deref_mut() {
         d.patches = diagnostics;
+        for (summary, admitted) in summaries.iter().zip(&usable) {
+            if *admitted {
+                for ch in 0..3 {
+                    d.residual_budget_codes[ch] = d.residual_budget_codes[ch]
+                        .max(NOISE_FLOOR_CODES + NORMAL_MAD * summary.mad[ch]);
+                }
+            }
+        }
     }
     if fit.patches_used < MIN_PATCHES {
         if let Some(d) = detail {
@@ -203,6 +214,7 @@ pub(super) fn fit(
         d.initial = Some(initial);
         d.rejection_limit_codes = Some(NOISE_FLOOR_CODES);
     }
+    let admitted = usable.clone();
     for i in 0..count {
         if !usable[i] {
             continue;
@@ -225,6 +237,39 @@ pub(super) fn fit(
         }
     }
     fit.patches_used = usable.iter().filter(|u| **u).count();
+    let rejected: Vec<_> = admitted
+        .iter()
+        .zip(&usable)
+        .map(|(a, u)| *a && !*u)
+        .collect();
+    if let Some(d) = detail.as_deref_mut() {
+        d.consensus_rejected = rejected.iter().filter(|r| **r).count();
+    }
+    if let Some((alternative, _, _, _)) = solve(&summaries, &rejected) {
+        let alternative_inliers = summaries
+            .iter()
+            .zip(&rejected)
+            .filter(|(s, r)| {
+                **r && (0..3).all(|ch| {
+                    let error = s.f[ch]
+                        - (f64::from(alternative.gain[ch]) * s.p[ch]
+                            + f64::from(alternative.offset[ch]));
+                    error.abs() <= NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch]
+                })
+            })
+            .count();
+        if let Some(d) = detail.as_deref_mut() {
+            d.alternative = Some(alternative);
+            d.alternative_inliers = alternative_inliers;
+        }
+        if alternative_inliers >= MIN_PATCHES {
+            fit.unsupported_reason = "ambiguous_majority";
+            if let Some(d) = detail {
+                d.failure_reason = "ambiguous_majority";
+            }
+            return Ok(fit);
+        }
+    }
     if fit.patches_used < MIN_PATCHES {
         if let Some(d) = detail {
             d.failure_reason = "fewer_than_four_consensus_patches";
@@ -237,6 +282,13 @@ pub(super) fn fit(
         }
         return Ok(fit);
     };
+    if c.offset[1..].iter().any(|o| o.abs() > 24.0) {
+        fit.unsupported_reason = "implausible_chroma";
+        if let Some(d) = detail {
+            d.failure_reason = "implausible_chroma";
+        }
+        return Ok(fit);
+    }
     if c.check().is_err() {
         if let Some(d) = detail {
             d.backstop_triggered = true;

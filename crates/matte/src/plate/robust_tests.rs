@@ -202,10 +202,19 @@ fn robust_g_six_fully_occupied_patches_with_one_adversarial_colour() {
         p[1][..6 * 32].fill(colour[1]);
         p[2][..6 * 32].fill(colour[2]);
         let (fit, d) = observe(&v, &p, &raw);
-        let c = fit.correction.unwrap();
         assert!(!d.backstop_triggered);
-        assert!(c.gain.iter().all(|g| (*g - 1.0).abs() <= 0.01), "{c:?}");
-        assert!(c.offset.iter().all(|o| o.abs() <= 2.0), "{c:?}");
+        if let Some(c) = fit.correction {
+            assert!(c.gain.iter().all(|g| (*g - 1.0).abs() <= 0.01), "{c:?}");
+            assert!(c.offset.iter().all(|o| o.abs() <= 2.0), "{c:?}");
+        } else {
+            // D-050 revised availability cost: six identical jerseys may hold.
+            assert_eq!(d.failure_reason, "ambiguous_majority");
+            assert!(d.alternative_inliers >= MIN_PATCHES);
+            assert_eq!(
+                LightingHold::default().update(None).correction,
+                Correction::IDENTITY
+            );
+        }
     }
 }
 
@@ -216,14 +225,22 @@ fn robust_h_conditioned_affine_consensus_tolerates_six_occupied_patches() {
     p[1][..6 * 16].fill(512);
     p[2][..6 * 16].fill(512);
     let (fit, d) = observe(&v, &p, &raw);
-    let c = fit.correction.unwrap();
     assert!(!d.backstop_triggered);
-    assert_eq!(d.models, ["affine_repeated_median"; 3]);
-    for ch in 0..3 {
-        assert!((c.gain[ch] - expected.gain[ch]).abs() < 1e-5, "{c:?}");
-        assert!((c.offset[ch] - expected.offset[ch]).abs() < 1e-3, "{c:?}");
+    if let Some(c) = fit.correction {
+        assert_eq!(d.models, ["affine_repeated_median"; 3]);
+        for ch in 0..3 {
+            assert!((c.gain[ch] - expected.gain[ch]).abs() < 1e-5, "{c:?}");
+            assert!((c.offset[ch] - expected.offset[ch]).abs() < 1e-3, "{c:?}");
+        }
+    } else {
+        // D-050: coherent dissent from six identical white jerseys costs tracking.
+        assert_eq!(d.failure_reason, "ambiguous_majority");
+        assert!(d.alternative_inliers >= MIN_PATCHES);
     }
 }
 
 #[path = "robust_effects_tests.rs"]
 mod effects_tests;
+
+#[path = "majority_tests.rs"]
+mod majority_tests;
