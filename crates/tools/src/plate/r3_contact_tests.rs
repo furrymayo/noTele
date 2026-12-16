@@ -2,6 +2,23 @@
 use super::*;
 use crate::synth::colour::display_rgb;
 
+pub(super) fn contact_error_weights(m: u16, k: u16, inside: bool) -> (f64, f64) {
+    if !inside {
+        return (0.0, 0.0);
+    }
+    let p = f64::from(m) / 65535.0;
+    let k = f64::from(k) / 65535.0;
+    (p * k, (1.0 - p) * (1.0 - k))
+}
+
+#[test]
+fn contact_overlay_never_labels_outside_footprint_as_error() {
+    assert_eq!(contact_error_weights(0, 0, false), (0.0, 0.0));
+    assert_eq!(contact_error_weights(65535, 65535, false), (0.0, 0.0));
+    assert_eq!(contact_error_weights(0, 0, true), (0.0, 1.0));
+    assert_eq!(contact_error_weights(65535, 65535, true), (1.0, 0.0));
+}
+
 #[test]
 #[ignore = "explicit rev3 GLOSS contact inputs, only after pushed freeze and acceptance"]
 fn r3_gloss_contact_frames() {
@@ -99,10 +116,8 @@ fn r3_gloss_contact_frames() {
                                 [v; 3]
                             }
                             _ => {
-                                let k = f64::from(keyed.matte[i]) / 65535.0;
-                                let p = f64::from(m[i]) / 65535.0;
-                                let painted = p * k;
-                                let hole = (1.0 - p) * (1.0 - k);
+                                let (painted, hole) =
+                                    contact_error_weights(m[i], keyed.matte[i], fp.mask[i] != 0);
                                 [
                                     (f64::from(base[0]) * 0.45 + 255.0 * painted * 0.55).round()
                                         as u8,

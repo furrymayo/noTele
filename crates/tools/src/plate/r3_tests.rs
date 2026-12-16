@@ -160,7 +160,11 @@ fn r3_painted_player_hotspots() {
                                     [q; 3]
                                 }
                                 _ => {
-                                    let a = f64::from(m[i]) * f64::from(k[i]) / (65535.0 * 65535.0);
+                                    let (a, _) = super::r3_contact_tests::contact_error_weights(
+                                        m[i],
+                                        k[i],
+                                        fp.mask[i] != 0,
+                                    );
                                     let mut c = rgb_frame(&frame, x, y);
                                     if a > 0.0 {
                                         c = [255, (255.0 * (1.0 - a)).round() as u8, 0];

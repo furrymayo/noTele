@@ -36,9 +36,8 @@ fn r3_observe_holds_and_budgets() {
         let mut previous = false;
         for n in 0..clip.frames {
             let truth = clip.truth(n).unwrap();
-            let cam = fixed
-                .clone()
-                .unwrap_or_else(|| clip.camera(&truth).unwrap());
+            let truth_cam = clip.camera(&truth).unwrap();
+            let cam = fixed.clone().unwrap_or_else(|| truth_cam.clone());
             let (pic, ok) = clip.read_frame(n, &truth).unwrap();
             assert!(ok);
             let fitted = session.prepare(&pic, &cam, &clip.surface).unwrap();
@@ -73,7 +72,8 @@ fn r3_observe_holds_and_budgets() {
                 correct_into(&mut oracle, view, Correction::IDENTITY).unwrap();
             }
             assert_eq!(reproduced, fitted);
-            let fp = footprint::footprint_regions(&cam, &clip.surface, &clip.extent, Some(&rs), 0);
+            let fp =
+                footprint::footprint_regions(&truth_cam, &clip.surface, &clip.extent, Some(&rs), 0);
             let brightest = fp
                 .mask
                 .iter()
@@ -91,8 +91,8 @@ fn r3_observe_holds_and_budgets() {
             let mut gain_equiv = 0.0_f64;
             for p in &detail.patches {
                 if matches!(p.reason, "used" | "consensus_outlier") && p.plate_median[0] > 64.0 {
-                    gain_equiv = gain_equiv
-                        .max(detail.residual_budget_codes[0] / (p.plate_median[0] - 64.0));
+                    gain_equiv =
+                        gain_equiv.max(p.consensus_budget_codes[0] / (p.plate_median[0] - 64.0));
                 }
             }
             let truth_gain = truth["light_gain"].as_f64().unwrap_or(1.0);
