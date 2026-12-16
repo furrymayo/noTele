@@ -98,6 +98,17 @@ A refusal exits 1 and explains the missing identity, changed clip/lens bytes, sp
 
 Run `bash scripts/calib-synth-proof.sh "$NOTELE_DATA/synthetic/m2-03-proof" all` after building the release tools. It covers both court presets, sweep/extender inputs, and locked wide, medium, tight and `stop` shots; `stop` is exactly at the sweep's mechanical wide stop (1800 px, D-049). Existing clips and annotations are reused, but plans and relocated working copies are regenerated. Four refusals per preset (eight total) check single-step, short-zoom, three-points and two-sweep-clips input; the last reclassifies the pan tuning file as a sweep on the first optic and requires the different-clips reason. Both `all` and `calibrate` attempt both presets before returning the accumulated failure flag. In `all`, a failed render or annotation stage skips that preset's dependent stages, not the second preset. The final `done (...), failure flag N` line and exit status must both indicate success; this proof never establishes real-footage acceptance.
 
+### Large synthetic suites and disk space (developer evidence)
+
+The full court suite writes about 29 GB (`synth suite SYN-BB`, STATUS M2-14) and its plate set about 8 GB. On a shared host that has a disk-space guard, build the release tools first, then run the generator under the guard rather than under `cargo run`, so the guard watches the render and not the compile:
+
+```sh
+cargo build --release -p notele-tools
+<disk guard> -- target/release/notele-tools synth suite SYN-BB --out "$NOTELE_DATA/synth/SYN-BB"
+```
+
+When the guard refuses to start or stops the render (on the shared Mac, exit 75 and 74), that is an infrastructure result, never a suite FAIL. A stopped suite has no `MANIFEST.json` (the manifest is written last). Free the space, then render again into the same folder, or delete that folder by its exact name. Keep one copy of each full suite, under `$NOTELE_DATA`. A suite is rendered from the seeds and recipes in its manifest, and `synth verify --regenerate` checks that a clip renders again byte-identical, so a suite that no open card cites can be deleted and rendered again when it is needed.
+
 ### Recording a clip from an NDI source (M2-01, `notele-tools record-ndi`)
 
 NDI® is a registered trademark of Vizrt NDI AB (<https://ndi.video/>). Real clips for testing come from an NDI sender (a camera, converter or NDI Tools) and land in the footage directory, `$NOTELE_DATA/real/`, never in git (D-029).
