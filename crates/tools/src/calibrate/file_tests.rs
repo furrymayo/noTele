@@ -535,6 +535,13 @@ fn locked_evaluation_counts_sparse_annotations_as_evaluated_without_refitting() 
         "{report}"
     );
     assert!(!report.contains("not evaluable:"), "{report}");
+    // Review r1 F1: where the evidence sits and whether the framing sees
+    // the default logo boxes are reported with the per-marking inches.
+    assert!(
+        report.contains("floor region of the held-out evidence"),
+        "{report}"
+    );
+    assert!(report.contains("floor-equivalent RMS"), "{report}");
 }
 
 #[test]

@@ -94,6 +94,13 @@ struct ZoomBin {
     e95_exceeded: usize,
     /// Per marking: count, sum and sum of squares of signed pixel rows.
     marks: BTreeMap<String, (usize, f64, f64)>,
+    /// Per marking: floor-equivalent error, inches.
+    mark_inches: BTreeMap<String, SampleTally>,
+    /// Floor extent of the held-out evidence (ray hits): x min, x max,
+    /// y min, y max, metres. Accuracy is evidenced inside it only.
+    extent: Option<[f64; 4]>,
+    /// Per default logo box: perimeter stations in frame, stations tried.
+    logo: Vec<(usize, usize)>,
     frames: usize,
 }
 
@@ -117,7 +124,8 @@ pub fn run(o: &Options) -> Result<bool, String> {
 pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bool, String> {
     let set = EvidenceSet::open(o.venue.as_deref().ok_or("missing venue")?, &o.annotations)?;
     let files = set.held_out()?;
-    let samples = evidence::sample_xy(&set.idx, &crate::synth::logo_boxes(&set.sport));
+    let boxes = crate::synth::logo_boxes(&set.sport);
+    let samples = evidence::sample_xy(&set.idx, &boxes);
     let mount = set
         .venue
         .camera_mount(&set.venue.cameras[0].id)
@@ -265,10 +273,24 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                         )
                     })?;
                 bin.floor_inches.add(metres / 0.0254);
+                bin.mark_inches
+                    .entry(o.label.clone())
+                    .or_default()
+                    .add(metres / 0.0254);
+                let hit = cam.pixel_ray(o.px).and_then(|ray| {
+                    notele_core::field::Surface::intersect(&set.venue.surface, &ray)
+                });
+                if let Some(hit) = hit {
+                    let e = bin.extent.get_or_insert([hit.x, hit.x, hit.y, hit.y]);
+                    *e = [
+                        e[0].min(hit.x),
+                        e[1].max(hit.x),
+                        e[2].min(hit.y),
+                        e[3].max(hit.y),
+                    ];
+                }
                 if let Some(covariance) = &fixed_covariance
-                    && let Some(hit) = cam.pixel_ray(o.px).and_then(|ray| {
-                        notele_core::field::Surface::intersect(&set.venue.surface, &ray)
-                    })
+                    && let Some(hit) = hit
                     && let Some(e95) =
                         propagated_e95_m(&cam, &set.venue.surface, covariance, [hit.x, hit.y])
                 {
@@ -276,6 +298,17 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                     if metres.abs() > e95 {
                         bin.e95_exceeded += 1;
                     }
+                }
+            }
+            // Can this framing see the preset's default logo boxes at all?
+            bin.logo.resize(boxes.len(), (0, 0));
+            for (k, b) in boxes.iter().enumerate() {
+                for xy in evidence::box_xy(std::slice::from_ref(b)) {
+                    bin.logo[k].1 += 1;
+                    let seen = cam
+                        .project(notele_core::field::Surface::point(&set.venue.surface, xy))
+                        .is_some_and(|p| evidence::in_view(&cam, p));
+                    bin.logo[k].0 += usize::from(seen);
                 }
             }
             if let Some(truth) = &truth {
@@ -323,6 +356,19 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
             bin.floor_inches.max,
             bin.floor_inches.n
         ));
+        if let Some([x0, x1, y0, y1]) = bin.extent {
+            report(format!(
+                "  floor region of the held-out evidence (annotated positions' ray hits, court frame, m): x {x0:+.2}..{x1:+.2} y {y0:+.2}..{y1:+.2}; accuracy is evidenced inside it only"
+            ));
+        }
+        for (k, (seen, tried)) in bin.logo.iter().enumerate() {
+            let (x0, y0, x1, y1) = boxes[k];
+            report(format!(
+                "  default logo box {} (x {x0:+.2}..{x1:+.2} y {y0:+.2}..{y1:+.2} m): perimeter stations in frame {seen} of {tried} over {} frames",
+                k + 1,
+                bin.frames
+            ));
+        }
         if !bin.e95_inches.is_empty() {
             let mut e = bin.e95_inches.clone();
             e.sort_by(f64::total_cmp);
@@ -337,10 +383,14 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
             ));
         }
         for (label, (n, sum, squares)) in &bin.marks {
+            let (f_rms, f_max, f_n) = bin
+                .mark_inches
+                .get(label)
+                .map_or((f64::NAN, f64::NAN, 0), |t| (t.rms(), t.max, t.n));
             report(format!(
-                "  marking {label}: rows {n} mean signed {:+.3} px RMS {:.3} px",
+                "  marking {label}: rows {n} mean signed {:+.3} px RMS {:.3} px; floor-equivalent RMS {f_rms:.2} max {f_max:.2} in, n {f_n}",
                 sum / *n as f64,
-                (squares / *n as f64).sqrt()
+                (squares / *n as f64).sqrt(),
             ));
         }
     }
