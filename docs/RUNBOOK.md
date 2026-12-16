@@ -98,6 +98,21 @@ A refusal exits 1 and explains the missing identity, changed clip/lens bytes, sp
 
 Run `bash scripts/calib-synth-proof.sh "$NOTELE_DATA/synthetic/m2-03-proof" all` after building the release tools. It covers both court presets, sweep/extender inputs, and locked wide, medium, tight and `stop` shots; `stop` is exactly at the sweep's mechanical wide stop (1800 px, D-049). Existing clips and annotations are reused, but plans and relocated working copies are regenerated. Four refusals per preset (eight total) check single-step, short-zoom, three-points and two-sweep-clips input; the last reclassifies the pan tuning file as a sweep on the first optic and requires the different-clips reason. Both `all` and `calibrate` attempt both presets before returning the accumulated failure flag. In `all`, a failed render or annotation stage skips that preset's dependent stages, not the second preset. The final `done (...), failure flag N` line and exit status must both indicate success; this proof never establishes real-footage acceptance.
 
+### Large synthetic suites and disk space (developer evidence)
+
+The full court suite writes about 29 GB (`synth suite SYN-BB`, STATUS M2-14) and its plate set about 8 GB. On a shared host that has a disk-space guard, build the release tools first, then run the generator under the guard rather than under `cargo run`, so the guard watches the render and not the compile:
+
+```sh
+cargo build --release -p notele-tools
+<disk guard> -- target/release/notele-tools synth suite SYN-BB --out "$NOTELE_DATA/synth/SYN-BB"
+```
+
+When the guard refuses to start or stops the render (on the shared Mac, exit 75 and 74), that is an infrastructure result, never a suite FAIL.
+
+How the latest attempt ended is told by the guard's exit status (and its status file, if you gave it one), not by what is in the folder. A `MANIFEST.json` there is not proof that the latest render finished. The generator writes the manifest last, but it does not remove an earlier one when it starts. A render stopped in a fresh folder leaves no manifest. A render stopped while rendering again into a folder that already holds a finished suite leaves the earlier `MANIFEST.json` in place, unchanged, beside a mix of earlier and partly rewritten files. Count a suite as complete only when the latest attempt exited 0 and `notele-tools synth verify <folder>/MANIFEST.json` then passes. A fresh output folder for each attempt (for example with the date in its name) keeps this unambiguous.
+
+The guard never deletes anything: a stopped attempt's partial files stay where they are, and an earlier manifest stays too. Freeing space is a separate, deliberate step under the host's disk rules; this runbook sets no deletion policy. Keep one copy of each full suite, under `$NOTELE_DATA`. A suite is rendered from the seeds and recipes in its manifest, and `synth verify --regenerate` checks that a clip renders again byte-identical.
+
 ### Recording a clip from an NDI source (M2-01, `notele-tools record-ndi`)
 
 NDI® is a registered trademark of Vizrt NDI AB (<https://ndi.video/>). Real clips for testing come from an NDI sender (a camera, converter or NDI Tools) and land in the footage directory, `$NOTELE_DATA/real/`, never in git (D-029).
