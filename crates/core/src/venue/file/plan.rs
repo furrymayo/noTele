@@ -1,5 +1,5 @@
 use super::codec::{Table, Writer, filename, require, shot};
-use super::{CalibrationPlan, FileError, PlanFile, PlanOptic};
+use super::{CalibrationPlan, FileError, PlanFile, PlanOptic, PlanRole};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl CalibrationPlan {
@@ -14,6 +14,7 @@ impl CalibrationPlan {
                 let o = PlanOptic {
                     id: t.get("id")?,
                     extender_factor: t.get("extender_factor")?,
+                    fixed_focal: t.optional("fixed_focal")?.unwrap_or(false),
                 };
                 t.finish()?;
                 Ok(o)
@@ -57,9 +58,22 @@ impl CalibrationPlan {
                 &format!("optic[{i}].extender_factor"),
                 "expected finite extender factor >= 1",
             )?;
+            // D-052: fixed-focal optics share one principal point (one head
+            // and lens), so they must describe the same optical path.
+            require(
+                !optic.fixed_focal
+                    || self
+                        .optics
+                        .iter()
+                        .filter(|o| o.fixed_focal)
+                        .all(|o| o.extender_factor == optic.extender_factor),
+                &format!("optic[{i}].extender_factor"),
+                "fixed-focal optics share one principal point and must have the same extender factor (D-052)",
+            )?;
         }
         let mut files = BTreeSet::new();
         let mut shots = BTreeMap::new();
+        let mut fixed_shots = BTreeMap::new();
         for (i, file) in self.files.iter().enumerate() {
             filename(&file.annotations, &format!("file[{i}].annotations"))?;
             require(
@@ -73,6 +87,25 @@ impl CalibrationPlan {
                 "unknown optic",
             )?;
             shot(file.role, file.shot.as_deref(), &format!("file[{i}].shot"))?;
+            let fixed = self
+                .optics
+                .iter()
+                .any(|o| o.id == file.optic && o.fixed_focal);
+            require(
+                !(fixed && file.role == PlanRole::Sweep),
+                &format!("file[{i}].role"),
+                "a fixed-focal optic takes no sweep (D-052)",
+            )?;
+            if fixed
+                && let Some(shot) = &file.shot
+                && let Some(previous) = fixed_shots.insert(&file.optic, shot)
+            {
+                require(
+                    previous == shot,
+                    &format!("file[{i}].shot"),
+                    "a fixed-focal optic carries exactly one locked shot (D-052)",
+                )?;
+            }
             if let Some(shot) = &file.shot
                 && let Some(previous) = shots.insert(shot, &file.optic)
             {
@@ -98,6 +131,9 @@ impl CalibrationPlan {
             w.entry("optic");
             w.string("id", &optic.id);
             w.float("extender_factor", optic.extender_factor);
+            if optic.fixed_focal {
+                w.raw("fixed_focal", "true");
+            }
         }
         for file in &self.files {
             w.entry("file");

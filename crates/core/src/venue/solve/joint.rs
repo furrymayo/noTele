@@ -50,7 +50,18 @@ impl<'a> Joint<'a> {
         for (i, f) in input.frames.iter().enumerate() {
             let count: usize = f.obs.iter().map(rows).sum();
             let labels: BTreeSet<_> = f.obs.iter().map(|o| &o.label).collect();
-            if count < input.settings.min_residuals_per_frame || labels.len() < 3 {
+            if f.role == FrameRole::Moving && input.is_fixed_focal(&f.lens) {
+                // D-052: a fixed-focal profile is valid at one zoom position
+                // only, so a moving frame cannot share its distortion during
+                // the joint fit; evaluation hand-solves it against the file.
+                skipped.push(SkippedFrame {
+                    frame: f.id.clone(),
+                    reason: format!(
+                        "moving frame on fixed-focal lens {}: hand-solved at evaluation only",
+                        f.lens
+                    ),
+                });
+            } else if count < input.settings.min_residuals_per_frame || labels.len() < 3 {
                 skipped.push(SkippedFrame {
                     frame: f.id.clone(),
                     reason: format!(
@@ -69,6 +80,18 @@ impl<'a> Joint<'a> {
         }
         let names: BTreeSet<_> = input.frames.iter().map(|f| f.lens.clone()).collect();
         for name in &names {
+            if input.is_fixed_focal(name) {
+                // One usable locked shot makes the lens's only profile sample.
+                if !usable.iter().any(|&i| {
+                    input.frames[i].lens == *name
+                        && matches!(input.frames[i].role, FrameRole::Locked { .. })
+                }) {
+                    return Err(CalError::TooFewObservations {
+                        detail: format!("fixed-focal lens {name}: no usable locked-shot frame"),
+                    });
+                }
+                continue;
+            }
             let n = usable
                 .iter()
                 .filter(|&&i| {
@@ -96,17 +119,32 @@ impl<'a> Joint<'a> {
         ];
         let mut steps = vec![1e-6, 1e-6, 1e-6, 1e-7, 1e-7, 1e-6, 1e-6];
         let mut lenses = Vec::new();
+        // D-052: fixed-focal lenses are zoom positions of one head and lens,
+        // so they share ONE principal point (SPEC §4.6: constant over zoom);
+        // a single locked shot cannot separate its own from pan and tilt.
+        let mut fixed_pp = None;
         for name in names {
+            let pp = if input.is_fixed_focal(&name)
+                && let Some(pp) = fixed_pp
+            {
+                pp
+            } else {
+                let pp = x.len();
+                x.extend([
+                    f64::from(input.raster.width) / 2.0,
+                    f64::from(input.raster.height) / 2.0,
+                ]);
+                steps.extend([1e-4; 2]);
+                if input.is_fixed_focal(&name) {
+                    fixed_pp = Some(pp);
+                }
+                pp
+            };
             lenses.push(Lens {
                 name,
-                pp: x.len(),
+                pp,
                 sweeps: Vec::new(),
             });
-            x.extend([
-                f64::from(input.raster.width) / 2.0,
-                f64::from(input.raster.height) / 2.0,
-            ]);
-            steps.extend([1e-4; 2]);
         }
         // An enum-shaped key avoids a frame id colliding with a shot id.
         let mut groups: BTreeMap<(bool, String), Vec<usize>> = BTreeMap::new();
@@ -274,6 +312,20 @@ impl<'a> Joint<'a> {
             let focal = x.len();
             x.push(seed[2]);
             steps.push(1e-7);
+            // D-052: a fixed-focal lens's locked shot owns ONE distortion
+            // block shared by all its frames, with the sweep-step prior; the
+            // shot is the lens's single profile sample.
+            let first = &input.frames[sources[0]];
+            let shot_k = if input.is_fixed_focal(&first.lens)
+                && matches!(first.role, FrameRole::Locked { .. })
+            {
+                let k = x.len();
+                x.extend([0.0; 2]);
+                steps.extend([1e-6; 2]);
+                Some(k)
+            } else {
+                None
+            };
             for &source in sources {
                 let f = &input.frames[source];
                 let lens = lenses
@@ -282,7 +334,12 @@ impl<'a> Joint<'a> {
                     .ok_or_else(|| CalError::BadInput {
                         detail: "missing lens layout".into(),
                     })?;
-                let k = if matches!(f.role, FrameRole::Sweep { .. }) {
+                let k = if shot_k.is_some() {
+                    if source == sources[0] {
+                        lenses[lens].sweeps.push(frames.len());
+                    }
+                    shot_k
+                } else if matches!(f.role, FrameRole::Sweep { .. }) {
                     let k = x.len();
                     x.extend([0.0; 2]);
                     steps.extend([1e-6; 2]);
@@ -450,7 +507,7 @@ impl<'a> Joint<'a> {
             f.end = row;
         }
         self.observation_rows = row;
-        self.total_rows = row + 2 * self.frames.iter().filter(|f| f.k.is_some()).count();
+        self.total_rows = row + 2 * self.priors().len();
         let parameters = self.steps.iter().filter(|s| **s > 0.0).count();
         if row < 2 * parameters {
             return Err(CalError::TooFewObservations {
@@ -460,6 +517,25 @@ impl<'a> Joint<'a> {
             });
         }
         for lens in &self.lenses {
+            if self.input.is_fixed_focal(&lens.name) {
+                // D-052: the shot's frames share one block; count all of them.
+                let k = lens.sweeps.first().and_then(|&i| self.frames[i].k);
+                let n: usize = self
+                    .frames
+                    .iter()
+                    .filter(|f| k.is_some() && f.k == k)
+                    .map(|f| f.end - f.start)
+                    .sum();
+                if n < self.input.settings.min_residuals_per_frame {
+                    return Err(CalError::TooFewObservations {
+                        detail: format!(
+                            "fixed-focal lens {}: {n} scalar residuals after initialisation or rejection",
+                            lens.name
+                        ),
+                    });
+                }
+                continue;
+            }
             let n = lens
                 .sweeps
                 .iter()
@@ -476,6 +552,17 @@ impl<'a> Joint<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Distinct distortion blocks, each with one k/0.5 prior pair: a sweep
+    /// frame's own, or a fixed-focal shot's shared block (D-052).
+    pub fn priors(&self) -> Vec<usize> {
+        self.frames
+            .iter()
+            .filter_map(|f| f.k)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 }
 
@@ -522,12 +609,10 @@ impl Problem for Joint<'_> {
             }
         }
         let mut row = self.observation_rows;
-        for f in &self.frames {
-            if let Some(k) = f.k {
-                r[row] = x[k] / 0.5;
-                r[row + 1] = x[k + 1] / 0.5;
-                row += 2;
-            }
+        for k in self.priors() {
+            r[row] = x[k] / 0.5;
+            r[row + 1] = x[k + 1] / 0.5;
+            row += 2;
         }
         r
     }
@@ -559,6 +644,7 @@ mod tests {
                 min_zoom_ratio: 1.001,
                 ..CalSettings::DEFAULT
             },
+            fixed_focal: Vec::new(),
         };
         let mut x = Vec::new();
         for (i, f) in focals.into_iter().enumerate() {
@@ -635,6 +721,7 @@ mod tests {
             crown_half_width_m: 7.62,
             frames: Vec::new(),
             settings: CalSettings::DEFAULT,
+            fixed_focal: Vec::new(),
         };
         let frame = |focal, k| Frame {
             source: 0,

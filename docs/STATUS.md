@@ -1426,3 +1426,70 @@ RUNBOOK "Footage day" and "Shooting court footage"; STATUS shot-list items 3 and
 - deliver what the recorder wrote, and prefer the original over an export;
 - the sweep head stays locked and both passes go in one file (one sweep file per optic);
 - step 9: clicks may be driven through the page's own snap and save, as here; a scripted run declares every acceptance rule it adds beyond the snap (threshold and per-clip drop counts) and keeps its drops in `ann-dropped/`, outside `ann/`; zoom in on thin lines edging painted areas; `annotate simulate` still never makes `REAL-ANN-BB`, and the step 11 spot-check is required either way.
+
+## M2-03 on the first court delivery: fixed-focal calibration, the dropped snaps, snap bias (card M2-03 real, 2026-12-16; D-052)
+
+Developer evidence, Mac worker host, release build of this branch. Plans, logs and scripts outside git: `~/OrgWork/engineering/t_7055b1cd/` (`plans/`, `runs/`); venues and the restored annotation set under `$NOTELE_DATA` (`real/ann-restored/`, `venues/`), never in git. Preset `bb-ncaa` (94 ft), no `--param`.
+
+**The RUNBOOK path as written refuses.** A plan with the aim-A sweep and all locked shots on one optic: `calibration refused: lens lens1: no usable zoom range: 1 usable sweep frames` (the sweep's holds give one frame with 8 rows from 3 markings). The aim-B sweep is not head-locked (M2-13b). So no lens profile can be fitted from this delivery, and schema 1 had no other way in. D-052 adds fixed-focal optics: one per locked shot, no sweep, one shared principal point, sweep gates not relaxed (they do not apply). Every run below uses it.
+
+**Per shot (venue: wide plus both mediums, calibrated on the restored set; held-out = the split's held-out frames, `eval acc-real --hand`):**
+
+| Shot | Tuning RMS (rows) | Held-out RMS (rows) | T-ACC-REAL (2.5 px) | Floor-equivalent held-out error, RMS / max | Propagated e95 (SPEC §8.2 core) median / range | Notes |
+|---|---|---|---|---|---|---|
+| wide (both ends) | 1.95 px (65) | 2.05 px (110) | PASS | 3.03 / 7.78 in | 104 in / 69 to 227 in | focal 1 873 px; structured per-marking residuals, see below |
+| medium A (end A) | 0.80 px (67) | 0.87 px (70) | PASS | 0.41 / 0.90 in | 38 in / 34 to 83 in | focal 4 335 px |
+| medium B (end B) | 1.18 px (79) | 1.19 px (84) | PASS | 0.56 / 1.34 in | 38 in / 33 to 85 in | focal 4 378 px |
+| tight A (end A) | — | — | refused | — | — | every frame has one marking (the end line): 0 to 2 rows kept, 3 to 4 with the dropped snaps; refused either way (`fixed-focal lens tight-a: no usable locked-shot frame`) |
+| tight B (end B) | — | — | refused | — | — | no annotated positions (M2-13b): `fixed-focal lens tight-b: no usable locked-shot frame` |
+| wide pan (moving, on the wide optic) | — | 1 of 3 frames evaluable, 5.86 px | FAIL | 4.24 / 11.08 in | — | 2 frames hand-solve at 1 894 / 1 901 px, outside the wide's written 1 855 to 1 892 px |
+| medium pan (moving, on medium A) | — | 0 of 3 evaluable | FAIL | — | — | 2 frames under 8 rows from 3 labels; 1 at 3 789 px, outside medium A's range (a different zoom) |
+
+Floor-equivalent error: where each held-out annotation's pixel ray meets the floor, distance to its marking (2D for crossings, normal distance for traces). It is a held-out residual in inches, not truth: there is no truth on real footage. Mount (restored): rotation centre (-0.19, -19.99, 7.65) m, SE (0.03, 0.20, 0.08) m; nodal offset -5.07 m, SE 0.52 m (not physical: free without a sweep); principal point (952.9, 480.4) px, SE (5.3, 42.9) px; crown -76 +/- 18 mm, not adopted (Flat). Mediums-only venue (restored): held-out 0.72 / 0.72 px, floor RMS 0.35 / 0.34 in, max 0.95 / 0.81 in, focal 4 013 / 3 975 px, crown +67 +/- 24 mm adopted.
+
+**Where each shot's evidence sits** (`eval acc-real` "floor region" and "default logo box" lines; court frame SPEC §4.1: origin at the court centre, x along the length, end A at -x, the camera on the -y side, metres). The region is the bounding box of the held-out annotations' floor hits; the preset's two default logo boxes (`logo_box_1/2`, x +/-2.59 to +/-5.64, y +3.20 to +6.25: 8.5 to 18.5 ft either side of the division line, near the far sideline) are counted as 0.25 m perimeter stations that project into the 1920x1080 raster.
+
+| Shot | Held-out floor region | Markings that bound it | Logo box 1 / 2 in frame |
+|---|---|---|---|
+| medium A | x -14.36 to -6.56, y -7.67 to +4.77 | end line A, near sideline, three-point arc A and its near straight | 0 / 0 of 224 stations |
+| medium B | x +6.65 to +14.37, y -7.66 to +6.13 | end line B, near sideline, three-point arc B and its near straight | 0 / 0 of 224 stations |
+| wide | x -12.36 to +12.47, y -7.67 to +6.75 | both three-point arcs and straights, centre circle, division line, near sideline | 224 / 224 of 224 stations |
+
+Neither medium framing reaches the division line: the nearest held-out evidence ends 6.56 m (A) and 6.65 m (B) from it, and the preset logo boxes are not in either frame. Only the wide sees the boxes, and the wide's held-out markings nearest them fail the 3 in limit (floor-equivalent RMS / max, inches): centre circle 2.63 / 4.18, its two division-line crossings 3.39 / 3.55 and 2.19 / 3.01, division line 0.21 / 0.50 (normal distance only, so along the length only), near sideline 1.00 / 2.25; three-point arcs 3.13 / 4.51 and 4.50 / 7.78, straights 4.48 / 6.88 and 4.70 / 5.61. The far sideline next to the boxes has no held-out annotation.
+
+**What first use can take from this.** Accuracy: the two medium locked framings (end A, end B) at the zoom they were shot, sub-inch RMS and at most 1.34 in held-out against the 3 in limit (D-036 a), **inside each framing's floor region above only** (the end area: end line to the top of the arc, from the near sideline across the lane). A first-use graphic in a medium framing has to sit in that end-area region; the preset logo boxes are outside both medium frames, so the default test logos cannot be placed accurately in any supported framing. The claim is not extrapolated past the annotated markings: the per-shot `k1`/`k2` are not physical (medium A +0.44 / +0.63, about 3 % radial at the frame corners; medium B +0.46 / +0.99), so the distortion fit is validated only where annotations constrain it. The wide is not supported (inches exceed the limit at places, including the centre circle next to the logo boxes, though the pixel test passes: one pixel covers about 1.5 in there). Tight shots and pans are not supported. Half-court graphics need a head-locked sweep (see the pattern section below). **The gate would show nothing:** without a sweep the principal point and nodal offset are free (SE 43 to 135 px, 0.5 to 3.4 m across the runs), each fixed pose's covariance carries them, and the propagated e95 is 34 to 85 in at the mediums' held-out positions against the 1 in show threshold. That is honest (0 of 258 held-out floor errors exceed it) and unusable. How a fixed pose's covariance should treat what the shot cannot see is open (D-052); the capture fix is a head-locked sweep onto paint at each end.
+
+### The 1.5–4 px pattern and the 450 dropped snaps
+
+`ann-restored/` = `ann/` plus every dropped snap, unchanged and in its own split (a restored line with one sample stays out: 22 files pass `annotate check --require-split`). Cross-evaluation, fixed-focal venue for wide + mediums (held-out RMS, medium A / medium B / wide):
+
+| Calibrated on | Held-out: kept set | Held-out: restored set |
+|---|---|---|
+| kept (M2-13b `ann/`) | 0.40 / 0.44 / **9.66** px | 0.77 / **6.90** / **11.57** px |
+| restored | 0.71 / 1.26 / 1.75 px | 0.87 / 1.19 / 2.05 px |
+
+Mediums only: kept-fit on restored held-out 0.49 / **7.68** px; restored-fit on kept held-out 0.70 / 0.76 px. Medium B held-out frame 1660, whose restored snaps include three-point arc samples at the far left of the picture (on the arc by eye), fails the kept-only fit at 14.98 px RMS. The kept-only fits put focal at 3 556 / 3 508 / 1 546 px; with the dropped snaps back, 4 335 / 4 378 / 1 873 px (21 to 25 % more). **Decision: the dropped snaps come back (D-052 c).** The filter removed the far snaps that fix focal against distance, so the kept set fits itself and nothing else.
+
+Hypotheses for the 1.5–4 px pattern, tested with held-out residuals:
+- **The per-frame model plus the filter (selection).** Supported, and it is most of it. With the drops restored and one fixed pose per shot, the medium shots' held-out per-marking mean signed residuals are -0.66 to +0.65 px, and the 1.5 to 4 px one-sided offsets M2-13b saw are gone there.
+- **Lens distortion not modelled at fixed focal.** Each shot fits its own `k1`, `k2` here, so distortion at the shot's focal is modelled. A second coefficient changes little (diagnostic fit, outside the product solver: tuning RMS 1.573 to 1.545 px kept, 5.394 to 5.388 px restored), and the wide's structured residual survives `k1`/`k2`. Not the cause. The per-shot `k1` is not physical (+0.44 to +0.98 at the medium focal): without a sweep it trades with focal and distance.
+- **Court not painted to the book.** Not shown. The diagnostic layout fit (outside the product solver, the drops restored, ten offsets): end-line positions -13 +/- 363 mm and -127 +/- 360 mm, so the data do not support fitting the court length (94 ft stays); three-point radius +823 +/- 501 mm, corner +534 +/- 387 mm, sideline +460 +/- 446 mm, none significant. The free-throw (+586 +/- 73 mm radius, +1 344 +/- 33 mm position) and basket (-1 093 +/- 345 mm) terms are formally significant but rest on one or two annotated rows each, and on held-out frames those markings get worse, not better (one lane-line sample misses by 3 887 px): overfit, not paint. On the wide alone the sideline offset reaches +551 +/- 92 mm, which is not a credible paint error and more likely absorbs the same focal-distance trade-off. No layout parameter is adopted.
+- **Crown.** Not shown. The product solver's crown is -17 +/- 12 mm (kept, flat), -76 +/- 18 mm (restored wide + mediums, not adopted), +67 +/- 24 mm (restored mediums only, adopted); the diagnostic fit says -135 +/- 12 mm. The sign and size move with the subset and the model: confounded with the unidentified principal point and nodal offset, not a floor shape.
+- **What remains (NOT proven).** In the wide, held-out residuals are still one-sided per marking with the drops restored: both three-point arcs -2.60 / -3.40 px, the centre circle -1.72 px, the far three-point straights +1.87 and -1.67 px (opposite at the two ends). The wide is the only shot that sees both ends. Candidates: (1) the arcs or three-point lines painted off the book; (2) **the principal point shared across zoom positions (D-052 a) / boresight shift with zoom**: the wide cannot be calibrated alone (a wide-only fixed-focal venue refuses: `joint information is singular; covariance is undefined`), so its principal point, (952.9, 480.4) px with v SE 42.9 px, is set by the mediums across a 2.3x focal change (4 335 / 4 378 px to 1 873 px), and zoom lenses commonly shift their optical axis with zoom; a principal point that is right for the mediums and wrong for the wide would give the wide one-sided residuals that move with image position; the nodal offset, -5.07 +/- 0.52 m (not physical), is free for the same reason and trades with it; (3) what a single fixed-focal pose cannot otherwise absorb in a wide view. A head-locked sweep (principal point per zoom, distortion and nodal offset pinned) is what separates them.
+
+### Real snap bias and the covariance check
+
+- **Shared per-marking bias (D-049 estimator, tuning frames):** 0.52 px (kept, wide + mediums), 0.97 px (kept, mediums), 1.27 px (restored, wide + mediums), 1.26 px (restored, mediums); within-image click noise 0.40 / 0.27 / 1.30 / 0.65 px. Every estimate is 10 to 25x the 0.05 px floor, so **the floor never binds on real footage**: the M2-03 review caveat (the check relies on the floor) does not apply here. The estimate is an upper bound on snap bias: it also holds whatever the model cannot fit (paint, the wide's pattern above).
+- **Held-out:** per-marking mean signed residuals in the medium shots (restored venue): -0.66 to +0.65 px; mediums-only restored venue -0.27 to +0.22 px. On held-out pixels the model's per-row sigma (sqrt(within² + between²)) is 1.81 px against held-out RMS 0.87 / 1.19 / 2.05 px (restored), so the error model is conservative to about right. The kept-only venue claims 0.65 px and misses by 9.66 px in the wide on its own held-out frames: covariance from a selection-filtered set is not honest.
+- **The gate's covariance on real held-out frames:** propagated e95 against floor-equivalent error, 0 of 258 above (restored, wide + mediums) and 0 of 258 above even for the kept-only venue that fails T-ACC-REAL, because the e95 is 34 to 390 in. Honest by a margin that makes it unusable; T-CONFCAL needs truth and is not measured here. **NOT proven:** pose-level covariance honesty at gate-relevant sizes, real snap bias separated from paint and model error.
+
+### Commands (release build, this branch)
+
+```sh
+B=target/release/notele-tools
+# DIR holds calibration.toml (one fixed_focal optic per locked shot) and links to the annotation files and clips
+$B calibrate venue --sport data/sports/basketball.toml --preset ncaa --annotations "$DIR" --out "$NOTELE_DATA/venues/<name>/venue.toml"
+$B eval acc-real --hand --venue "$NOTELE_DATA/venues/<name>/venue.toml" --annotations "$DIR"
+```
+
+`cargo test --release -p notele-core venue` covers the mode (`fixed_focal_lenses_calibrate_without_a_sweep`: focal 1 900.9 / 3 200.7 / 6 001.7 px against 1 900 / 3 200 / 6 000, one shared principal point, the moving frames skipped; the sweep, second-shot and no-usable-frame refusals; `field_error_is_the_floor_distance_to_the_marking`), the plan tests cover `fixed_focal` parsing and its refusals, and `cargo test -p notele-tools calibrate` covers `propagated_e95_scales_with_range_and_pose_error` (pan, tilt and focal against closed forms). `scripts/ci-local.sh` passes on this branch (PR).
