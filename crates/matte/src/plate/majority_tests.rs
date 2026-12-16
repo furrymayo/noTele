@@ -1,3 +1,5 @@
+//! Requested qualified contract; the four-clean boundary regression below
+//! remains failing as an open finding, not an established universal guarantee.
 //! with at least MIN_PATCHES (4) unoccluded sensor patches, every frame either
 //! holds (`ambiguous_majority` / no fit → hold path) or applies a correction
 //! whose residual on every unoccluded patch is within that frame's consensus
@@ -139,6 +141,63 @@ fn e0_thirteen_lighting_like_patches_pin_the_three_clean_patch_limit() {
     assert!(s.correction.offset[1..].iter().all(|o| o.abs() <= 24.0));
     assert!(!identity_or_hold(s.correction));
     println!("E0 KNOWN LIMIT {s:?}");
+}
+
+/// D-050 qualified bound also covers four clean patches at the noise budget.
+/// Identity is a feasible correction for all four; the alternative solver's
+/// point estimate must not hide their support and admit a wrong majority fit.
+#[test]
+fn e0_four_clean_budget_boundary_patches_must_hold_or_stay_bounded() {
+    let (mut view, mut pic, raw) = scene(1.0, 0.0, 0, 0.0, true);
+    cover(&mut pic, 12, [434, 488, 512]);
+    for (index, (plate_y, noise)) in [(400_i32, 6), (401, 6), (402, -6), (403, -6)]
+        .into_iter()
+        .enumerate()
+    {
+        let row = 12 + index;
+        view.y[row * 64..(row + 1) * 64].fill(plate_y as f32);
+        pic[0][row * 64..(row + 1) * 64].fill((plate_y + noise) as u16);
+        pic[1][row * 32..(row + 1) * 32].fill(480);
+        pic[2][row * 32..(row + 1) * 32].fill(520);
+    }
+    let (fit, detail) = observe(&view, &pic, &raw);
+    let state = LightingHold::default().update(fit.correction);
+    println!(
+        "E0 FOUR CLEAN BOUNDARY candidate={:?} alternative={:?} alternative_inliers={} rejected={} budget={:?} reason={} state={state:?}",
+        fit.correction,
+        detail.alternative,
+        detail.alternative_inliers,
+        detail.consensus_rejected,
+        detail.residual_budget_codes,
+        detail.failure_reason
+    );
+    for patch in &detail.patches[12..16] {
+        for ch in 0..3 {
+            assert!(
+                (patch.plate_median[ch] - patch.frame_median[ch]).abs()
+                    <= patch.consensus_budget_codes[ch],
+                "identity must support all four clean patches"
+            );
+        }
+    }
+    if let Some(correction) = fit.correction {
+        for patch in &detail.patches[12..16] {
+            for ch in 0..3 {
+                let residual = (f64::from(correction.gain[ch]) * patch.plate_median[ch]
+                    + f64::from(correction.offset[ch])
+                    - patch.frame_median[ch])
+                    .abs();
+                assert!(
+                    residual <= detail.residual_budget_codes[ch],
+                    "clean patch {} channel {ch}: applied residual {residual} exceeds frame budget {}",
+                    patch.patch,
+                    detail.residual_budget_codes[ch]
+                );
+            }
+        }
+    } else {
+        assert_eq!(state.held_frames, 1);
+    }
 }
 
 /// D-050 qualified bound: inlier-only coherent shifts are bounded, not identity.
