@@ -2,6 +2,20 @@
 use super::*;
 
 #[test]
+fn r3_fixed_hold_observations_use_the_operator_bundle_surface() {
+    // Pin the same fixed-view/surface wiring as eval::prepare_plates. Actual
+    // post-freeze observations additionally reproduce the live fit and hold.
+    let source = include_str!("r3_observe_tests.rs");
+    let body = source
+        .rsplit_once("\nfn r3_observe_holds_and_budgets() {")
+        .unwrap()
+        .1;
+    assert!(body.contains("evidence.venue.surface.clone()"));
+    assert!(body.contains("fixed_surface.as_ref().unwrap_or(&clip.surface)"));
+    assert!(body.contains(".prepare(&pic, &cam, draw_surface)"));
+}
+
+#[test]
 #[ignore = "explicit post-freeze rev3 hold observations; acceptance inputs only after pushed freeze"]
 fn r3_observe_holds_and_budgets() {
     let manifest = input();
@@ -21,11 +35,13 @@ fn r3_observe_holds_and_budgets() {
         .unwrap()
         .unwrap();
         let mut fixed = None;
+        let mut fixed_surface = None;
         let mut session = if let Some(path) = row["venue"].as_str() {
             let path = Path::new(path);
             let evidence = EvidenceSet::open(path, Path::new(".")).unwrap();
             let shot = row["shot"].as_str().unwrap();
             fixed = Some(evidence.fixed_camera_for_shot(shot).unwrap());
+            fixed_surface = Some(evidence.venue.surface.clone());
             Session::from_venue(path, &evidence, shot, &preset).unwrap()
         } else {
             Session::from_dir(Path::new(row["plates"].as_str().unwrap()), &rs, &preset).unwrap()
@@ -40,7 +56,8 @@ fn r3_observe_holds_and_budgets() {
             let cam = fixed.clone().unwrap_or_else(|| truth_cam.clone());
             let (pic, ok) = clip.read_frame(n, &truth).unwrap();
             assert!(ok);
-            let fitted = session.prepare(&pic, &cam, &clip.surface).unwrap();
+            let draw_surface = fixed_surface.as_ref().unwrap_or(&clip.surface);
+            let fitted = session.prepare(&pic, &cam, draw_surface).unwrap();
             let frame = FrameView::Planar16(PlanarFrame {
                 width: pic.width,
                 height: pic.height,
