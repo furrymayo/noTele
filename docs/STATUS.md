@@ -729,13 +729,13 @@ Caleb's decision (2026-11-30): basketball is the real-footage sport and the firs
 - docs/RESEARCH.md: new §7, the court research restated in our own words (dimensions per rule book, floor-logo rules, keying prior art and patents, datasets).
 - docs/RUNBOOK.md: "Shooting court footage".
 
-Moved by this re-plan: M2-04's pending real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off (above) now happen on court clips in M2-15. The M2-02 snap thresholds are retuned on real court paint in M2-13b (D-042).
+Moved by this re-plan: M2-04's pending real-frame contact sheet, real-frame T-MATTE and Caleb's sign-off (above) now happen on court clips in M2-15. The M2-02 snap thresholds are retuned on real court paint in M2-13b (D-042). *(Re-pointed 2026-12-16, D-053: M2-13b did not retune them; see "The first court delivery is final for first use".)*
 
 Needs Caleb: Q13 (court limit, proposal 3 in), Q14 (first-use court, camera and NDI path), Q15 (the logo and his clearance to air it), Q16 (approve the re-plan and open M2-05 and M2-08), Q17 (counsel on US 11,979,620 before a logo airs outside a test).
 
 ### Court footage: shot list
 
-For Caleb's session tonight (2026-12-01) and any later court session. How to shoot (exposure, LED flicker, locks, extender, stepped zoom, empty court first, labels) is in docs/RUNBOOK.md, "Shooting court footage". One locked camera on the high side is the first-use camera (Q14); a second position is a bonus. Every item 1080p59.94, clean, one file each.
+For Caleb's session tonight (2026-12-01) and any later court session. **For the first venue the list is closed:** its first delivery (2026-12-16) is final for first use and nothing is asked for again (D-053); the list stays as general guidance for other venues. How to shoot (exposure, LED flicker, locks, extender, stepped zoom, empty court first, labels) is in docs/RUNBOOK.md, "Shooting court footage". One locked camera on the high side is the first-use camera (Q14); a second position is a bonus. Every item 1080p59.94, clean, one file each.
 
 | # | Item | Length | Camera | What it feeds |
 |---|---|---|---|---|
@@ -1175,7 +1175,7 @@ Each guard fails when its fix is undone (mutation run; the probe, its configs an
 
 ## Court intake and annotation tooling (card M2-13a; D-042, D-043, D-044, D-045)
 
-Footage-free half of M2-13 (D-042): everything Caleb's court clips need except the clips. Real-footage items stay required and pending (M2-13b). Developer evidence, Mac worker host (FFmpeg 9.0.2 as a child process, GStreamer 1.28.8), 2026-12-13; generated media under `$NOTELE_DATA/m2-13a/`, outside git.
+Footage-free half of M2-13 (D-042): everything Caleb's court clips need except the clips. Real-footage items stay required and pending (M2-13b; re-pointed to the first delivery by D-053, see "The first court delivery is final for first use"). Developer evidence, Mac worker host (FFmpeg 9.0.2 as a child process, GStreamer 1.28.8), 2026-12-13; generated media under `$NOTELE_DATA/m2-13a/`, outside git.
 
 ### Readiness-audit findings closed here (audit of `main` at aeaaa2b)
 
@@ -1234,7 +1234,7 @@ The average may sit within 1.5 ticks of 60000/1001 over the file, and only when 
 
 ### Not proven (M2-13a)
 
-- Any real camera file or real court picture (M2-13b): the snap thresholds, the dark-paint rule and the 50 Mb/s bar (removed by D-051) on real paint and real encoders.
+- Any real camera file or real court picture (M2-13b): the snap thresholds, the dark-paint rule and the 50 Mb/s bar (removed by D-051) on real paint and real encoders. *(The first delivery arrived 2026-12-16 and is final, D-053; the thresholds were not retuned on it, see "The first court delivery is final for first use".)*
 - HQX end to end: FFmpeg has no HQX encoder, so only canned probe data and the 16-to-10-bit mapping are measured.
 - Real-camera container quirks (edit lists, `tmcd` tracks with a non-zero start, vendor atoms) beyond what ffprobe reports for FFmpeg-written files.
 - At a coarse timescale (1/600) a short clip cannot tell 59.94 from 60.00 by its average (the difference is about a tick per 2 s); such a file is judged on its declared `r_frame_rate`, and from about 2.5 s on the average refuses it. Conversely ffprobe guesses `r_frame_rate` 60/1 for a 15-frame 59.94 clip at 1/600, so a very short coarse-timescale clip is refused as 60 fps (120 frames read correctly).
@@ -1243,7 +1243,7 @@ The average may sit within 1.5 ticks of 60000/1001 over the file, and only when 
 
 ## M2-03 venue, mount and lens calibration: synthetic proof (2026-12-14)
 
-**Synthetic proof: PASS on both presets. Real-footage acceptance (T-ACC-REAL, court): PENDING M2-13b** (Caleb's annotated clips, D-042). Nothing below is a real-footage result.
+**Synthetic proof: PASS on both presets. Real-footage acceptance (T-ACC-REAL, court): PENDING M2-13b** (Caleb's annotated clips, D-042). Nothing below is a real-footage result. *(Re-pointed by D-053: measured on the first delivery in "M2-03 on the first court delivery" below; what that set cannot show is listed in "The first court delivery is final for first use".)*
 
 ### What landed
 
@@ -1308,7 +1308,7 @@ Refusals on degenerate input (each exits 1 with the intended reason, both preset
 
 ### NOT proven
 
-- Real footage: T-ACC-REAL (court) **PENDING M2-13b**; a real lens and extender; whether the court is painted to the book; nodal-offset separability on a real locked-head set.
+- Real footage: T-ACC-REAL (court) **PENDING M2-13b** *(measured on the first delivery since, D-052; re-pointed by D-053)*; a real lens and extender *(not available: no reshoot (Caleb, 2026-12-16))*; whether the court is painted to the book; nodal-offset separability on a real locked-head set *(not available: no reshoot)*.
 - Stillness crops' live behaviour and the verifier's contrast value (provisional 20 codes): M3-07.
 - The error model on real clicks: real snap bias and its correlation structure (a whole-image shift seen on an arc is not the shared-normal model, D-049), M2-13b. The lens file's merged-knot standard errors combine steps without their cross-covariance.
 - `composite --venue` (the A4 seam from the readiness audit): not built on this card; the M2-07 rehearsal needs it.
@@ -1457,7 +1457,7 @@ Floor-equivalent error: where each held-out annotation's pixel ray meets the flo
 
 Neither medium framing reaches the division line: the nearest held-out evidence ends 6.56 m (A) and 6.65 m (B) from it, and the preset logo boxes are not in either frame. Only the wide sees the boxes, and the wide's held-out markings nearest them fail the 3 in limit (floor-equivalent RMS / max, inches): centre circle 2.63 / 4.18, its two division-line crossings 3.39 / 3.55 and 2.19 / 3.01, division line 0.21 / 0.50 (normal distance only, so along the length only), near sideline 1.00 / 2.25; three-point arcs 3.13 / 4.51 and 4.50 / 7.78, straights 4.48 / 6.88 and 4.70 / 5.61. The far sideline next to the boxes has no held-out annotation.
 
-**What first use can take from this.** Accuracy: the two medium locked framings (end A, end B) at the zoom they were shot, sub-inch RMS and at most 1.34 in held-out against the 3 in limit (D-036 a), **inside each framing's floor region above only** (the end area: end line to the top of the arc, from the near sideline across the lane). A first-use graphic in a medium framing has to sit in that end-area region; the preset logo boxes are outside both medium frames, so the default test logos cannot be placed accurately in any supported framing. The claim is not extrapolated past the annotated markings: the per-shot `k1`/`k2` are not physical (medium A +0.44 / +0.63, about 3 % radial at the frame corners; medium B +0.46 / +0.99), so the distortion fit is validated only where annotations constrain it. The wide is not supported (inches exceed the limit at places, including the centre circle next to the logo boxes, though the pixel test passes: one pixel covers about 1.5 in there). Tight shots and pans are not supported. Half-court graphics need a head-locked sweep (see the pattern section below). **The gate would show nothing:** without a sweep the principal point and nodal offset are free (SE 43 to 135 px, 0.5 to 3.4 m across the runs), each fixed pose's covariance carries them, and the propagated e95 is 34 to 85 in at the mediums' held-out positions against the 1 in show threshold. That is honest (0 of 258 held-out floor errors exceed it) and unusable. How a fixed pose's covariance should treat what the shot cannot see is open (D-052); the capture fix is a head-locked sweep onto paint at each end.
+**What first use can take from this.** Accuracy: the two medium locked framings (end A, end B) at the zoom they were shot, sub-inch RMS and at most 1.34 in held-out against the 3 in limit (D-036 a), **inside each framing's floor region above only** (the end area: end line to the top of the arc, from the near sideline across the lane). A first-use graphic in a medium framing has to sit in that end-area region; the preset logo boxes are outside both medium frames, so the default test logos cannot be placed accurately in any supported framing. The claim is not extrapolated past the annotated markings: the per-shot `k1`/`k2` are not physical (medium A +0.44 / +0.63, about 3 % radial at the frame corners; medium B +0.46 / +0.99), so the distortion fit is validated only where annotations constrain it. The wide is not supported (inches exceed the limit at places, including the centre circle next to the logo boxes, though the pixel test passes: one pixel covers about 1.5 in there). Tight shots and pans are not supported. Half-court graphics need a head-locked sweep, which this venue will not have (not available: no reshoot, D-053; see the pattern section below). **The gate would show nothing:** without a sweep the principal point and nodal offset are free (SE 43 to 135 px, 0.5 to 3.4 m across the runs), each fixed pose's covariance carries them, and the propagated e95 is 34 to 85 in at the mediums' held-out positions against the 1 in show threshold. That is honest (0 of 258 held-out floor errors exceed it) and unusable. How a fixed pose's covariance should treat what the shot cannot see is open (D-052) and is M3-07's to settle on this set (D-053 d). At another venue, a head-locked sweep onto paint at each end avoids the problem (RUNBOOK "Shooting court footage").
 
 ### The 1.5–4 px pattern and the 450 dropped snaps
 
@@ -1475,7 +1475,7 @@ Hypotheses for the 1.5–4 px pattern, tested with held-out residuals:
 - **Lens distortion not modelled at fixed focal.** Each shot fits its own `k1`, `k2` here, so distortion at the shot's focal is modelled. A second coefficient changes little (diagnostic fit, outside the product solver: tuning RMS 1.573 to 1.545 px kept, 5.394 to 5.388 px restored), and the wide's structured residual survives `k1`/`k2`. Not the cause. The per-shot `k1` is not physical (+0.44 to +0.98 at the medium focal): without a sweep it trades with focal and distance.
 - **Court not painted to the book.** Not shown. The diagnostic layout fit (outside the product solver, the drops restored, ten offsets): end-line positions -13 +/- 363 mm and -127 +/- 360 mm, so the data do not support fitting the court length (94 ft stays); three-point radius +823 +/- 501 mm, corner +534 +/- 387 mm, sideline +460 +/- 446 mm, none significant. The free-throw (+586 +/- 73 mm radius, +1 344 +/- 33 mm position) and basket (-1 093 +/- 345 mm) terms are formally significant but rest on one or two annotated rows each, and on held-out frames those markings get worse, not better (one lane-line sample misses by 3 887 px): overfit, not paint. On the wide alone the sideline offset reaches +551 +/- 92 mm, which is not a credible paint error and more likely absorbs the same focal-distance trade-off. No layout parameter is adopted.
 - **Crown.** Not shown. The product solver's crown is -17 +/- 12 mm (kept, flat), -76 +/- 18 mm (restored wide + mediums, not adopted), +67 +/- 24 mm (restored mediums only, adopted); the diagnostic fit says -135 +/- 12 mm. The sign and size move with the subset and the model: confounded with the unidentified principal point and nodal offset, not a floor shape.
-- **What remains (NOT proven).** In the wide, held-out residuals are still one-sided per marking with the drops restored: both three-point arcs -2.60 / -3.40 px, the centre circle -1.72 px, the far three-point straights +1.87 and -1.67 px (opposite at the two ends). The wide is the only shot that sees both ends. Candidates: (1) the arcs or three-point lines painted off the book; (2) **the principal point shared across zoom positions (D-052 a) / boresight shift with zoom**: the wide cannot be calibrated alone (a wide-only fixed-focal venue refuses: `joint information is singular; covariance is undefined`), so its principal point, (952.9, 480.4) px with v SE 42.9 px, is set by the mediums across a 2.3x focal change (4 335 / 4 378 px to 1 873 px), and zoom lenses commonly shift their optical axis with zoom; a principal point that is right for the mediums and wrong for the wide would give the wide one-sided residuals that move with image position; the nodal offset, -5.07 +/- 0.52 m (not physical), is free for the same reason and trades with it; (3) what a single fixed-focal pose cannot otherwise absorb in a wide view. A head-locked sweep (principal point per zoom, distortion and nodal offset pinned) is what separates them.
+- **What remains (NOT proven).** In the wide, held-out residuals are still one-sided per marking with the drops restored: both three-point arcs -2.60 / -3.40 px, the centre circle -1.72 px, the far three-point straights +1.87 and -1.67 px (opposite at the two ends). The wide is the only shot that sees both ends. Candidates: (1) the arcs or three-point lines painted off the book; (2) **the principal point shared across zoom positions (D-052 a) / boresight shift with zoom**: the wide cannot be calibrated alone (a wide-only fixed-focal venue refuses: `joint information is singular; covariance is undefined`), so its principal point, (952.9, 480.4) px with v SE 42.9 px, is set by the mediums across a 2.3x focal change (4 335 / 4 378 px to 1 873 px), and zoom lenses commonly shift their optical axis with zoom; a principal point that is right for the mediums and wrong for the wide would give the wide one-sided residuals that move with image position; the nodal offset, -5.07 +/- 0.52 m (not physical), is free for the same reason and trades with it; (3) what a single fixed-focal pose cannot otherwise absorb in a wide view. A head-locked sweep (principal point per zoom, distortion and nodal offset pinned) is what would separate them; this venue will not get one (no reshoot, D-053), so for first use the cause stays open and the wide stays out.
 
 ### Real snap bias and the covariance check
 
@@ -1493,3 +1493,52 @@ $B eval acc-real --hand --venue "$NOTELE_DATA/venues/<name>/venue.toml" --annota
 ```
 
 `cargo test --release -p notele-core venue` covers the mode (`fixed_focal_lenses_calibrate_without_a_sweep`: focal 1 900.9 / 3 200.7 / 6 001.7 px against 1 900 / 3 200 / 6 000, one shared principal point, the moving frames skipped; the sweep, second-shot and no-usable-frame refusals; `field_error_is_the_floor_distance_to_the_marking`), the plan tests cover `fixed_focal` parsing and its refusals, and `cargo test -p notele-tools calibrate` covers `propagated_e95_scales_with_range_and_pose_error` (pan, tilt and focal against closed forms). `scripts/ci-local.sh` passes on this branch (PR).
+
+## The first court delivery is final for first use (D-053, 2026-12-16)
+
+Caleb, 2026-12-16: "I am not re-shooting. What was supplied is enough to move forward on." The 11 clips of M2-13b are **the** real-footage set for first use and `v0.2.0`. Nothing waits on a reshoot, and nothing below is an ask for more footage of this venue. Where an item cannot be met by this set it says **not available: no reshoot (Caleb, 2026-12-16)**, with what that means; such an item is reported `not-run` with that reason, never as met (D-053 f). No threshold changed.
+
+**First-use framings:** medium A (`cam1-medium-left-002`, end A) and medium B (`cam1-medium-right-003`, end B), locked, at their calibrated zoom (fixed-focal, D-052; a focal more than 1 % away is refused, so neither zoom nor extender moves between calibration and air). Not the wide, the tights, the pans or the whip.
+
+**First-use graphic position:** `data/graphics/bb-first-use.toml`, one test image per end in an 8 x 8 ft area on the camera's side of the lane, 3 to 11 ft from the end line and 4 to 12 ft outside the lane (on `ncaa`: end A x -13.41 to -10.97 m, end B x +10.97 to +13.41 m, both y -5.49 to -3.05 m), inside each medium framing's validated end-area region, not the preset logo boxes (which neither medium frame sees). Developer evidence, M2-03 real release binary, the restored venues of M2-03 real:
+
+| Check | End A box | End B box |
+|---|---|---|
+| Perimeter stations in frame, medium A (4 held-out frames; wide + mediums venue and mediums-only venue alike) | **176 of 176** | 0 of 176 |
+| Perimeter stations in frame, medium B (same) | 0 of 176 | **176 of 176** |
+| Perimeter stations in frame, wide (not a first-use framing) | 88 of 176 | 88 of 176 |
+| Inside the framing's held-out floor region (D-052) | yes (region x -14.36 to -6.56, y -7.67 to +4.77) | yes (region x +6.65 to +14.37, y -7.66 to +6.13) |
+| Markings bounding it, held-out floor-equivalent max (wide + mediums venue) | 0.90 in | 1.34 in |
+
+`eval logo` loads the file on `ncaa`, `nfhs` and `nba` (2 images loaded, 0 refused, texel placement max 0.0012 px on 12 synthetic poses). The station counts came from `eval acc-real` run against a scratch copy of the sport file with the two boxes added as logo-box constants (not committed). There is no annotation inside the boxes (bare floor), so their accuracy is that of a region bounded by evidenced markings, not a measurement at the box. **The gate would still show nothing** (e95 34 to 85 in against the 1 in show threshold, D-052); how a fixed pose gets an honest, usable confidence is M3-07's, and rule 1 is unchanged (D-053 d).
+
+### What each item now uses
+
+| Item (card) | Before | Now, on this set |
+|---|---|---|
+| T-ACC-REAL court, hand (M2-03, M2-07) | pending M2-13b | **Wide, medium A, medium B: PASS** 2.05 / 0.87 / 1.19 px held-out (STATUS M2-03 real); only the mediums are first-use framings |
+| Real T-MATTE (M2-15, M2-07) | pending M2-13b | the people frames that exist: medium B (people in or beside the lane throughout; 28 person outlines over 8 frames), the wide's people (11 outlines), and the pans where people are in frame (the first annotation set has no person outlines on pan frames; any added keep the clips' split). The bump clip (25 outlines, a locked wide that moves at the taps) and tight B (25 outlines, no pose of its own) count only where M2-15 can give them a pose. **Reported as a small-sample result** with its frame and pixel counts, against ACCEPTANCE's provisional 2 % and 5 % |
+| Floor plates (M2-15) | pending M2-13b | end A: medium A empty 4.7 to 24.9 s, tight A empty 0.6 to 23.0 s and 25.1 to 30.5 s (tight A has no fixed pose of its own, D-052; M2-15 states how it uses it); the wide's left half, empty 21.9 to 49.9 s |
+| Stillness thresholds checked on real locked clips, T-JIT on locked real clips (M3-07) | pending M2-13b | `cam1-bump-008` (16 s: 5.9 s still, taps at about 6 and 7.4 s leaving about 1 px, a zoom nudge at 12.4 to 13.4 s; frames 350, 440, 775 marked moving), the settling in medium A (about 7 px over the first 6 s, still within 0.5 px from 7.5 to 23 s, a 2.7 px step at about 25 s) and tight B (about 4 px over the first 2 s); medium B (still within 0.3 px with people crossing) for "a still camera with players crossing never cuts" |
+| `REAL-GATEOFF-BB` (M3-07; T-WRONG court) | pending M2-13b | the whip (frames 324 and 474 mid-whip), the pans, and the bump clip's marked frames |
+| T-CONFCAL fixed pose on `REAL-ANN-BB` held-out locked shots (M3-07) | pending M2-13b | medium A and medium B held-out frames (8 frames, 154 held-out residuals): a small sample with no truth (floor-equivalent error is a held-out residual, D-052); M3-07 states what it can claim from it |
+| Contact sheet and Caleb's sign-off "keeps players in front of the logo" (M2-15, M2-07) | pending M2-13b | medium A and medium B with `bb-first-use.toml`: medium B has people beside the lane through the whole clip; medium A's people come after its 2.7 px head step at about 25 s (a different framing from the calibrated one; M2-15 says how it shows them) |
+| Snap thresholds on real court paint (M2-13b, D-044) | "retuned in M2-13b" | M2-13b did not retune them; any retune uses this set's 7 343 clicks and their refusals; until then the M2-02 and D-044 thresholds stand |
+| `REAL-ANN-BB` itself (M2-13b) | pending footage | `ann-restored/` (D-052 c) after Caleb's step-11 spot-check, which is still required |
+| Marking detector on `REAL-ANN-BB` (M3-01, not first use) | waits for M2-13b | this set's 63 annotated frames |
+
+### Not available: no reshoot (Caleb, 2026-12-16)
+
+| Item | Why this set cannot meet it | What it means |
+|---|---|---|
+| Lens profile as a function of focal, per zoom step (M2-03 Accept) | the aim-A sweep gives one usable frame; the aim-B sweep's head moved between holds | no lens model: each first-use framing works only at its calibrated focal (±1 %); no zooming while a graphic is up; principal point and nodal offset stay unidentified, which is why today's e95 is huge (M3-07's problem, D-053 d) |
+| Extender range (M2-03 Accept) | no extender sweep was shot | the extender stays as it was for the medium shots; engaging it is a focal change the 1 % lock refuses |
+| T-ACC-REAL at tight A and tight B (per zoom position) | tight A frames show one marking (the end line); tight B has too few lines for any annotated position | no accuracy result at a tight zoom; tight framings cannot carry a graphic |
+| T-ACC-REAL on the pans (moving frames) | no lens profile, so moving frames fall outside the 1 % focal range or have too few rows (1 of 3 wide-pan frames evaluable, 5.86 px FAIL; 0 of 3 medium-pan) | no moving-camera accuracy on real footage; first use is locked, so it is not needed for it |
+| An offline floor plate for end B (medium B, tight B) | medium B and tight B have no empty frame; the wide's right half is occupied the whole clip | the end-B plate key is evidenced on synthetic only; real end-B T-MATTE is the colour keyer (or what M2-15 can justify), labelled so; at first use the operator captures the plate live on an empty floor (M6-06 pre-show) |
+| Real T-MATTE thresholds fixed from a representative sample (ACCEPTANCE §10.3: "fixed with M2-15 evidence") | no long locked takes with play over the logo regions (shot-list item 5) | the provisional 2 % and 5 % stay in force; the real result is a small-sample report |
+| Keyer presets per light state (shot-list item 10) | one light state recorded | one preset at the recorded lighting; a light change at the show is a new preset by operator action |
+| Contact-sheet rows for locked wide and tight shots with players crossing the logo (M2-07 Outcome) | the wide and the tights are not first-use framings; the tights are not calibrated | the sheet and Caleb's sign-off cover medium A and medium B only |
+| Gate-off on crowd, bench and tight no-marking shots (`REAL-GATEOFF-BB`, shot-list item 8) | not shot | those classes are evidenced on `SYN-BB-GATEOFF` only; on a locked medium they occur only if the camera is moved, which the stillness check cuts on. Tight B (too few court lines for a camera fit) is the nearest real case; M3-07 may use it, labelled |
+
+The shot list and RUNBOOK "Shooting court footage" stay as general guidance for other venues.

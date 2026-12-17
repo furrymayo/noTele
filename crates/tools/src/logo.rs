@@ -1161,6 +1161,9 @@ mod tests {
             ("bb-ad-test.toml", "ncaa"),
             ("bb-ad-test.toml", "nfhs"),
             ("bb-ad-test.toml", "nba"),
+            ("bb-first-use.toml", "ncaa"),
+            ("bb-first-use.toml", "nfhs"),
+            ("bb-first-use.toml", "nba"),
         ] {
             let g = root.join("data/graphics").join(file);
             let options = LoadOptions {

@@ -24,7 +24,7 @@ M2  done: M2-01 M2-02 M2-04 M2-06            (court re-plan, D-030; * = first-us
     M2-08* arcs ─ M2-09* params, limit ─ M2-10* court presets ─┬─ M2-13a* intake, annotation tools ─ M2-03* calibration ──┐
                                                                └─ M2-11* court synth ─┬─ M2-14* SYN-BB ───────────────────┴─ M2-15* hardwood keyer ─ M2-07* (v0.2.0)
     M2-04 ─ M2-05* compositor ─ M2-12* image floor graphic ───────────────────────────┘
-    M2-13a ─ M2-13b* Caleb's court clips (pending footage) ─ real-footage acceptance of M2-03, M2-15, M3-07 (D-042)
+    M2-13a ─ M2-13b* Caleb's court clips (first delivery 2026-12-16, final: no reshoot, D-053) ─ real-footage acceptance of M2-03, M2-15, M3-07 (D-042)
     (edges not drawn: M2-11, M2-13a after M2-08; M2-12 after M2-09; M2-15 after M2-05, M2-12; M2-07 after M2-03, M2-05, M2-12, M2-13b, M2-14)
                                   M2-16 football real footage (next season, after M2-07; not in v0.2.0)
 M3  M1-05, M2-13b, M2-14 ─ M3-01 ─ M3-02 ─ M3-03 ──┐
@@ -165,6 +165,7 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - Accept: every listed test passes on its dataset at the reviewed commit; the README commands run on a clean clone with the footage directory present.
 - Prove: `cargo run -p notele-tools --release -- eval m2 --sport data/sports/basketball.toml --venue "$NOTELE_DATA/venues/court1.toml" --out reports/m2`.
 - After: M2-03, M2-05, M2-12, M2-13b, M2-14, M2-15. Lane: eng + review. Caleb: approve tag.
+- Re-pointed (D-053): the court clips are the first delivery, final. First-use framings are medium A and medium B, locked at their calibrated zoom, with the graphic in each end area (`data/graphics/bb-first-use.toml`), not the preset logo boxes; the contact sheet covers those two framings. Items this set cannot meet (lens profile and extender, tight and moving accuracy, the wide and tight contact-sheet rows, end-B offline plate, gate-off crowd and bench shots) are reported `not-run` with "not available: no reshoot (Caleb, 2026-12-16)", never as passes; whether the tag goes ahead with them is Caleb's call here (STATUS "The first court delivery is final for first use").
 
 **M2-08 Curved markings: arcs in the sport format, the generator and the GPU** (new, D-031 a)
 - Outcome: core first: `MarkingGeometry::Arc` and `Shape::Arc` in `notele-core` (SPEC §9.1), with the arc's point, edge and inside tests in `f64`; the sport format's `shape = "arc"` for families and rule graphics and the new expression functions (`sqrt`, `sin`, `cos`, `asin`, `acos`, `atan2`, `leg`, `pi`; SPEC §9.3.1, §9.3.2); the toy sport gains one arc family and one arc graphic (T-ONE-ENGINE); the generator renders arcs by the same area accounting as stripes; the GPU path tessellates arcs in `f64` before upload to the 0.02 px chord bound against the centre line and both edges, reporting the worst chord error per frame (SPEC §4.8).
@@ -208,12 +209,13 @@ Parallel lanes once M2-08 is merged: **(a)** M2-09 -> M2-10 -> M2-11 -> M2-14; *
 - Crates / SPEC: tools (annotate, ingest), scripts, testdata / §4.4, §6.1, §9.2, §12.3.
 - After: M2-08, M2-10. Lane: eng. Caleb: —
 
-**M2-13b Caleb's court clips: intake and annotation** (split from M2-13 by D-042; pending footage)
+**M2-13b Caleb's court clips: intake and annotation** (split from M2-13 by D-042; first delivery 2026-12-16, final for first use: no reshoot, D-053)
 - Outcome: Caleb's court clips from the shot list (docs/STATUS.md, "Court footage") ingested with M2-13a's tools and in the manifest with checksums; annotated frames for `REAL-ANN-BB` (tuning and held-out split fixed before tuning) and `REAL-GATEOFF-BB`, including occluder masks for players over painted areas and, separately, outlines of strong floor reflections (ACCEPTANCE §10.1); the M2-02 snap thresholds retuned on real court paint (dark and coloured lines on wood) and the values recorded in STATUS and DECISIONS.
 - Accept: `check-testdata.sh --require-footage` passes with the clips present; the split is recorded in the annotation directory before M2-03 tunes anything; annotation of a synthetic court frame still reproduces ground truth within 0.5 px with the retuned thresholds; Caleb's spot-check of the annotations. This is where M2-03, M2-15 and M3-07 get their real-footage acceptance (D-042); none of their real-footage criteria is relaxed, and `v0.2.0` still needs them.
 - Prove: `bash scripts/check-testdata.sh --require-footage`; `cargo test -p notele-tools annotate::`; `cargo run -p notele-tools --release -- annotate --sport bb-ncaa "$NOTELE_DATA/real/<clip>.mov"`; the RUNBOOK "Footage day" checklist, verbatim.
 - Crates / SPEC: tools (annotate thresholds), testdata / §4.4, §9.2.
 - After: M2-13a. Lane: eng. **Caleb: the court footage (shot list); spot-checks the annotations.**
+- Delivered (2026-12-16): 11 clips, one camera position, ingested and annotated (STATUS "Court clips, first delivery"); the snap thresholds were not retuned. **Final (D-053):** this delivery is the real-footage set for first use and `v0.2.0`; nothing waits on a reshoot. What each real-footage item of M2-03, M2-15, M3-07 and M2-07 now uses, and which items are "not available: no reshoot (Caleb, 2026-12-16)", is in STATUS "The first court delivery is final for first use". Still open on this card: Caleb's spot-check of the annotations.
 
 **M2-14 Synthetic court suite `SYN-BB`** (new, D-046; status in `docs/STATUS.md` "SYN-BB court suite")
 - Outcome: one command produces the court sub-suites of ACCEPTANCE §10.1 (`SYN-BB-STATIC`, `SYN-BB-MOTION`, `SYN-BB-OCCL`, `SYN-BB-GATEOFF`, `SYN-BB-GLOSS`, `SYN-BB-AMBIG`) across the three presets and the NFHS length range, with test logos in the default logo regions, a manifest, checksums and a reduced CI set; `eval synline`, `eval matte` and `eval logo` accept the suite.
