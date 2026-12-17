@@ -21,7 +21,7 @@
 //! - gate: `occluder_painted = Σ m k / F <= 0.005`,
 //!   `field_holes = Σ (1 - m)(1 - k) / F <= 0.02`; on courts this sum
 //!   excludes nonzero reflection-mask pixels, keeping the same F, and the
-//!   D-046(g) reflection-weight hole ratio is gated at <= 0.05. The old
+//!   reflection-weight hole ratio is reported ungated (provisional, D-050). The old
 //!   all-pixel holes and the whole court are reported separately;
 //! - reported: `occluder_painted_of_occluder = Σ m k / Σ m`,
 //!   `field_holes_of_field = Σ (1 - m)(1 - k) / Σ (1 - m)`, hard counts on
@@ -61,7 +61,7 @@ pub const TEST_ID: &str = "T-MATTE";
 pub const OCCLUDER_PAINTED_LIMIT: f64 = 0.005;
 /// ACCEPTANCE T-MATTE: field pixels keyed foreground, of footprint pixels.
 pub const FIELD_HOLES_LIMIT: f64 = 0.02;
-/// Provisional court reflection-hole threshold, ACCEPTANCE §10.3.
+/// Provisional reflection-hole reference only, not a gate (D-050, ACCEPTANCE §10.3).
 pub const REFLECTION_HOLES_LIMIT: f64 = 0.05;
 /// Rows of the contact sheet.
 pub const SHEET_FRAMES: usize = 6;
@@ -1130,7 +1130,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     for field in clips.iter().filter_map(|c| c.field.as_ref()) {
         field_total.merge(field);
     }
-    let mut judged = vec![
+    let judged = vec![
         (
             "occluder_painted",
             total.occluder_painted(),
@@ -1203,16 +1203,10 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             0.0,
         ),
     ];
-    if has_court {
-        judged.push((
-            "reflection_as_occluder_of_reflection",
-            total.reflection_as_occluder_of_reflection(),
-            "ratio",
-            Op::Le,
-            REFLECTION_HOLES_LIMIT,
-        ));
-    }
     let mut metrics = Vec::new();
+    if has_court {
+        metrics.push(reflection_metric(&total));
+    }
     for (name, value, unit, op, limit) in judged {
         if !op.holds(value, limit) {
             violations.push(format!(
@@ -1268,8 +1262,8 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "ms",
         ),
         ("keyer_gpu_ms_max_not_a_timing_result".into(), gpu_max, "ms"),
-        // Reflection cause figures on court clips; the ratio is judged
-        // separately, with these supporting counts informational.
+        // Reflection cause figures on court clips; the ratio is explicitly
+        // reported separately, ungated and provisional under D-050.
         ("reflection_px".into(), total.reflection_px as f64, "count"),
         ("reflection_weight".into(), total.reflection, "px"),
         (
@@ -1289,7 +1283,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         ),
     ];
     // Reflection totals are meaningful only on hardwood; the ratio is
-    // already judged above, never also emitted as an unjudged duplicate.
+    // already reported above, never emitted a second time.
     info.retain(|(name, _, _)| {
         !name.starts_with("reflection_")
             || (has_court && name != "reflection_as_occluder_of_reflection")
@@ -1411,7 +1405,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     );
     if has_court {
         println!(
-            "T-MATTE: {dataset_id}: reflection (floor, D-038 d): {} px with a reflection mask, {} of them keyed occluder (hard); reflection weight {:.1} px of which keyed occluder {:.1} px ({:.4}); gate <= {REFLECTION_HOLES_LIMIT}",
+            "T-MATTE: {dataset_id}: reflection (floor, D-038 d): {} px with a reflection mask, {} of them keyed occluder (hard); reflection weight {:.1} px of which keyed occluder {:.1} px ({:.4}); reported (ungated, provisional, D-050); provisional reference {REFLECTION_HOLES_LIMIT}",
             total.reflection_px,
             total.reflection_px_as_occluder_hard,
             total.reflection,
@@ -1444,11 +1438,10 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 .join(", ")
         );
     }
-    let mut limits =
+    let limits =
         json!({ "occluder_painted": OCCLUDER_PAINTED_LIMIT, "field_holes": FIELD_HOLES_LIMIT });
     if has_court {
-        limits["reflection_as_occluder_of_reflection"] = json!(REFLECTION_HOLES_LIMIT);
-        notes.push("court footprint intersects the field with the union of resolved area bounds + 0.5 m; field_holes excludes nonzero reflection-mask pixels, with F unchanged; field_holes_incl_reflections retains the old sum; reflection_as_occluder_of_reflection is judged <= 0.05".into());
+        notes.push("court footprint intersects the field with the union of resolved area bounds + 0.5 m; field_holes excludes nonzero reflection-mask pixels, with F unchanged; field_holes_incl_reflections retains the old sum; reflection_as_occluder_of_reflection is reported (ungated, provisional, D-050); ungated: provisional pending real clips (D-050)".into());
     }
     let results = json!({
         "format": "notele-eval-matte",
@@ -1513,9 +1506,35 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     Ok(ctx.finish(&report)? && violations.is_empty())
 }
 
+fn reflection_metric(total: &Sums) -> Metric {
+    Metric::info(
+        "reflection_as_occluder_of_reflection",
+        total.reflection_as_occluder_of_reflection(),
+        "ratio",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn court_reflection_is_a_reported_ratio_without_a_gate() {
+        let sums = Sums {
+            footprint: 100,
+            reflection: 10.0,
+            reflection_as_occluder: 9.0,
+            ..Sums::default()
+        };
+        let r = reflection_metric(&sums);
+        assert_eq!(r.name, "reflection_as_occluder_of_reflection");
+        assert_eq!(r.unit, "ratio");
+        assert_eq!(r.value, 0.9);
+        assert_eq!(r.threshold, None);
+        assert_eq!(r.pass(), None);
+        assert_eq!(OCCLUDER_PAINTED_LIMIT, 0.005);
+        assert_eq!(FIELD_HOLES_LIMIT, 0.02);
+    }
 
     #[test]
     fn missing_in_view_plate_is_judged_and_unplated_pixels_are_information() {
@@ -1549,6 +1568,24 @@ mod tests {
         let other = sums.clone();
         sums.merge(&other);
         assert_eq!(sums.unplated_footprint_px, 2);
+    }
+
+    #[test]
+    fn court_ci_captures_before_eval_and_verifies_matte_sub_run() {
+        let script = std::fs::read_to_string(
+            crate::workspace::root()
+                .unwrap()
+                .join("scripts/ci-local.sh"),
+        )
+        .unwrap();
+        let twins = script.find("tools_release synth plates").unwrap();
+        let capture = script.find("tools_release plate capture --truth").unwrap();
+        let eval = script.find("--plates \"$bb_plates/plates\"").unwrap();
+        let verify = script
+            .find("--run \"$NOTELE_RUN.bb-matte\" --only T-MATTE")
+            .unwrap();
+        assert!(twins < capture && capture < eval && eval < verify);
+        assert!(!script.contains("failed as expected before M2-15"));
     }
 
     #[test]

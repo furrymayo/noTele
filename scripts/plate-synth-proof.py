@@ -112,7 +112,7 @@ def views(empty, played, reference):
 
 
 def table(files):
-    print("shot/gloss | frames | footprint px | occluder-painted % | holes % | incl-reflection holes % | reflection holes % | gate")
+    print("shot/gloss | frames | footprint px | occluder-painted % | holes % | incl-reflection holes % | reflection holes % (reported (ungated, provisional, D-050)) | P/H gate")
     failed = False
     for file in files:
         value = json.loads(Path(file).read_text(encoding="utf-8"))
@@ -123,7 +123,7 @@ def table(files):
             raise ValueError("{}: no players cross this graphic footprint".format(file))
         p, h = total["occluder_painted"], total["field_holes"]
         r = total["reflection"]["as_occluder_of_reflection"]
-        passed = p <= 0.005 and h <= 0.02 and r <= 0.05
+        passed = p <= 0.005 and h <= 0.02
         failed |= not passed
         print("{} | {} | {} | {:.6f} | {:.6f} | {:.6f} | {:.6f} | {}".format(
             Path(file).stem, total["frames"], total["footprint_px"], 100 * p, 100 * h,

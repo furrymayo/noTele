@@ -382,13 +382,13 @@ rm -rf "$syn_dir"
 # clips' image logos through the clips' own cameras. Reports are one file
 # per test and run, so the court set's T-SYNLINE and T-LOGO are filed under
 # the sub-run "$NOTELE_RUN.bb" (verified in step 7 with --only) instead of
-# overwriting the turf set's. `eval matte` on the court set is run and
-# reported (the reflection-as-occluder number, D-038 d) under
-# "$NOTELE_RUN.bb-matte", which no step verifies: the colour keyer has no
-# hardwood preset until M2-15, so its field_holes line fails by design here.
+# overwriting the turf set's. M2-15 captures immutable empty-floor twins,
+# then gates T-MATTE P/H and integrity (R reported ungated, D-050) with the sampled
+# hardwood presets under "$NOTELE_RUN.bb-matte", verified in step 7.
 echo "--- SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite) (synth suite SYN-BB --set ci, synth verify, eval synline, eval logo --suite; release build; sub-run $NOTELE_RUN.bb)"
 bb_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/synth/SYN-BB-ci-$NOTELE_RUN"
-rm -rf "$bb_dir"
+bb_plates="${bb_dir}-plates"
+rm -rf "$bb_dir" "$bb_plates"
 bb_t0=$(date +%s)
 cargo build -q -p notele-tools --release --locked
 if tools_release synth suite SYN-BB --set ci --out "$bb_dir" \
@@ -396,18 +396,20 @@ if tools_release synth suite SYN-BB --set ci --out "$bb_dir" \
   && tools_release synth verify "$bb_dir/MANIFEST.json" --regenerate --clip SYN-BB-STATIC/bb-ncaa-static-s3101; then
   NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval synline "$bb_dir" || gates_rc=1
   NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval logo --suite "$bb_dir" || gates_rc=1
-  echo "--- T-MATTE on SYN-BB (reported under $NOTELE_RUN.bb-matte, not a gate until M2-15)"
-  if NOTELE_RUN="$NOTELE_RUN.bb-matte" tools_release eval matte "$bb_dir"; then
-    echo "T-MATTE SYN-BB: passed"
-  else
-    echo "T-MATTE SYN-BB: failed as expected before M2-15 (no hardwood keyer preset); not a gate"
-  fi
+  echo "--- T-MATTE on SYN-BB (empty twins + explicit capture + keyed eval; verified sub-run $NOTELE_RUN.bb-matte)"
+  bb_matte_t0=$(date +%s)
+  tools_release synth plates "$bb_dir" --out "$bb_plates/clips" \
+    && tools_release plate capture --truth --clips "$bb_plates/clips" \
+      --graphics data/graphics/bb-test.toml --out "$bb_plates/plates" \
+    && NOTELE_RUN="$NOTELE_RUN.bb-matte" tools_release eval matte "$bb_dir" \
+      --plates "$bb_plates/plates" --out "$bb_plates/eval-matte.json" || gates_rc=1
+  echo "SYN-BB plate generation + capture + T-MATTE: $(( $(date +%s) - bb_matte_t0 )) s"
 else
   echo "SYN-BB reduced set: generation or verification failed; T-SYNLINE (court) and T-LOGO (suite) not run" >&2
   gates_rc=1
 fi
-echo "SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite): $(( $(date +%s) - bb_t0 )) s"
-rm -rf "$bb_dir"
+echo "SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite) + plate T-MATTE: $(( $(date +%s) - bb_t0 )) s"
+rm -rf "$bb_dir" "$bb_plates"
 # T-LOGO (card M2-12): the image floor graphic. The committed test graphics
 # file names images that are never committed (SPEC §9.5, D-036 c); regenerate
 # them from their seeds with testimage (the file's hashes are those of exactly
@@ -505,6 +507,7 @@ fi
 tools report verify "${verify_args[@]}" || gates_rc=1
 # The court set's sub-run (M2-14): exactly T-SYNLINE and T-LOGO, same strictness.
 tools report verify "${verify_args[@]}" --run "$NOTELE_RUN.bb" --only T-SYNLINE,T-LOGO || gates_rc=1
+tools report verify "${verify_args[@]}" --run "$NOTELE_RUN.bb-matte" --only T-MATTE || gates_rc=1
 
 if [ "$gates_rc" -ne 0 ]; then
   echo "ci-local: FAIL (workspace gates or reports; see above)" >&2

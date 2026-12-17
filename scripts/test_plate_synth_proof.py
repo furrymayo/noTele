@@ -146,6 +146,21 @@ class ProofFiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             PROOF.views(*directories)
 
+    def test_table_judges_ph_but_reports_reflection_ungated(self):
+        # Policy-only JSON fixtures, NOT measured synthetic image evidence.
+        target = self.root / "policy-result.json"
+        for p, h, expected in ((0.004, 0.01, 0), (0.006, 0.01, 1), (0.004, 0.03, 1)):
+            data = {"plate_draw_view": "venue-fixed", "integrity": {}, "clips": [],
+                    "total": {"occluder_px": 1, "frames": 1, "footprint_px": 100,
+                              "occluder_painted": p, "field_holes": h,
+                              "field_holes_incl_reflections": 0.4,
+                              "reflection": {"as_occluder_of_reflection": 0.99}}}
+            target.write_text(json.dumps(data))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(PROOF.table([target]), expected)
+            self.assertIn("reported (ungated, provisional, D-050)", output.getvalue())
+
     def test_table_refuses_truth_draws_integrity_failures_and_no_crossing(self):
         target = self.root / "result.json"
         for data in (
