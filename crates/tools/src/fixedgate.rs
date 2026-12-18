@@ -37,7 +37,7 @@ use notele_core::venue::DEFAULT_VERIFY_CONTRAST_CODES;
 use notele_render::gate::{FixedGraphicGate, GateFrame, GateStep, item_gain};
 use notele_render::stillness::{MatteView, StillnessCheck, choose_patches};
 use notele_render::verifier::{
-    MIN_VALID_SAMPLES, SampleTriple, marking_contrast, sample_groups, verify,
+    MIN_VALID_SAMPLES, SampleTriple, calibration_verifiable, sample_groups, verify_groups,
 };
 use serde_json::Value;
 
@@ -138,6 +138,7 @@ struct Args {
     only: Option<String>,
     max_clips: Option<usize>,
     verifier_sweep: bool,
+    claim_sigma_px: f64,
 }
 
 fn parse(args: &[String], allow_inject: bool) -> Result<Args, String> {
@@ -147,6 +148,7 @@ fn parse(args: &[String], allow_inject: bool) -> Result<Args, String> {
         only: None,
         max_clips: None,
         verifier_sweep: false,
+        claim_sigma_px: CLAIM_SIGMA_PX,
     };
     let mut it = args.iter();
     while let Some(x) = it.next() {
@@ -171,6 +173,13 @@ fn parse(args: &[String], allow_inject: bool) -> Result<Args, String> {
                 a.max_clips = Some(val("count")?.parse().map_err(|_| "--max-clips: a count")?)
             }
             "--verifier-sweep" => a.verifier_sweep = true,
+            "--claim-sigma-px" => {
+                a.claim_sigma_px = val("pixels")?
+                    .parse()
+                    .ok()
+                    .filter(|s: &f64| *s > 0.0 && s.is_finite())
+                    .ok_or("--claim-sigma-px: a positive number of pixels")?
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -211,6 +220,9 @@ struct Arm {
 #[derive(Clone, Debug, Default)]
 struct Still {
     f_fade: Option<u32>,
+    /// Frames from the first frame truly displaced above the fade threshold
+    /// to the first frame with the graphic fully off.
+    fade_latency: Option<u32>,
     f_cut: Option<u32>,
     fade_ok: Option<bool>,
     cut_ok: Option<bool>,
@@ -228,6 +240,7 @@ struct Still {
 
 struct ClipOut {
     id: String,
+    limit_m: f64,
     sub_suite: String,
     focal_px: f64,
     metres_per_px: f64,
@@ -288,18 +301,20 @@ fn graphic_error_m(
 }
 
 /// The stated claim's covariance over (pan, tilt, ln focal).
-fn claim_covariance(cam: &CameraModel) -> [[f64; 3]; 3] {
+fn claim_covariance(cam: &CameraModel, sigma_px: f64) -> [[f64; 3]; 3] {
     let f = cam.pose.ptz.focal_px;
     let half_diag = 0.5 * f64::from(cam.raster.width).hypot(f64::from(cam.raster.height));
-    let (a, z) = (
-        (CLAIM_SIGMA_PX / f).powi(2),
-        (CLAIM_SIGMA_PX / half_diag).powi(2),
-    );
+    let (a, z) = ((sigma_px / f).powi(2), (sigma_px / half_diag).powi(2));
     [[a, 0.0, 0.0], [0.0, a, 0.0], [0.0, 0.0, z]]
 }
 
-fn graphic_e95(cam: &CameraModel, surface: &SurfaceModel, samples: &[[f64; 2]]) -> f64 {
-    let cov = claim_covariance(cam);
+fn graphic_e95(
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    samples: &[[f64; 2]],
+    sigma_px: f64,
+) -> f64 {
+    let cov = claim_covariance(cam, sigma_px);
     let mut worst: f64 = 0.0;
     for p in samples {
         match crate::calibrate::acc::propagated_e95_m(cam, surface, &cov, *p) {
@@ -314,25 +329,39 @@ fn graphic_e95(cam: &CameraModel, surface: &SurfaceModel, samples: &[[f64; 2]]) 
     }
 }
 
-/// The calibration's verifier positions for a pose: markings whose
-/// polarity-free contrast on the calibration frame is below twice the
-/// configured contrast are not verifiable (SPEC §8.3).
-fn verifier_samples(
+/// The verifier positions per marking of the pose a gate uses (`used`):
+/// which markings are verifiable is the floor's property, decided on the
+/// calibration frame through the true calibrated view (`cal`) by
+/// `calibration_verifiable` (contrast and own hit rate, SPEC §8.3, D-054);
+/// the positions are those markings projected through `used`. With an
+/// injected calibration error, `used` is the wrong pose the gate airs.
+fn verifier_groups(
     field: &FieldModel,
-    cam: &CameraModel,
+    cal: &CameraModel,
+    used: &CameraModel,
     luma: &[u16],
     w: u32,
     h: u32,
     matte: &MatteView<'_>,
-) -> Vec<SampleTriple> {
-    sample_groups(field, cam, &BTreeSet::new())
-        .into_iter()
-        .filter(|(_, s)| {
-            marking_contrast(s, luma, w, h, matte)
-                .is_some_and(|c| c >= 2.0 * DEFAULT_VERIFY_CONTRAST_CODES)
-        })
-        .flat_map(|(_, s)| s)
-        .collect()
+) -> Vec<(String, Vec<SampleTriple>)> {
+    let kept: BTreeSet<String> = calibration_verifiable(
+        sample_groups(field, cal, &BTreeSet::new()),
+        luma,
+        w,
+        h,
+        matte,
+        DEFAULT_VERIFY_CONTRAST_CODES,
+    )
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect();
+    let not: BTreeSet<String> = field
+        .markings
+        .iter()
+        .map(|m| m.id.clone())
+        .filter(|id| !kept.contains(id))
+        .collect();
+    sample_groups(field, used, &not)
 }
 
 fn decision_word(d: &GateDecision) -> String {
@@ -356,6 +385,19 @@ fn gate_off_frames(entry: &Value) -> BTreeSet<u32> {
     s
 }
 
+/// The gate's matte from the suite's truth: the truth matte is the
+/// occluder weight (65535 = player), the gate wants paintable (65535 =
+/// floor), and nothing outside the frame's field footprint (stands, walls)
+/// is floor. This is what a perfect keyer would return.
+fn truth_paintable(occluder: &[u16], cam: &CameraModel, clip: &SynthClip) -> Vec<u16> {
+    let fp = crate::matte::footprint::footprint(cam, &clip.surface, &clip.extent, 0);
+    occluder
+        .iter()
+        .zip(&fp.mask)
+        .map(|(&o, &m)| if m == 1 { 65535 - o } else { 0 })
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
     let mut clip = SynthClip::open(&job.dir)?;
@@ -367,7 +409,7 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
     let cam0 = cam_at(0).ok_or("frame 0 camera unavailable")?;
     let line0 = clip.truth(0)?;
     let (pic0, _) = clip.read_frame(0, &line0)?;
-    let matte0 = clip.matte(0)?;
+    let matte0 = truth_paintable(&clip.matte(0)?, &cam0, &clip);
     let mv0 = MatteView {
         data: &matte0,
         width: w,
@@ -406,10 +448,10 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
     let mut e95_none = f64::INFINITY;
     for inj in &a.injects {
         let cam = inj.apply(&cam0);
-        let vs = verifier_samples(&job.field, &cam, &pic0.y, w, h, &mv0);
-        let e95 = graphic_e95(&cam, &surface, &samples);
+        let vs = verifier_groups(&job.field, &cam0, &cam, &pic0.y, w, h, &mv0);
+        let e95 = graphic_e95(&cam, &surface, &samples, a.claim_sigma_px);
         if *inj == Inject::NONE {
-            verify_samples = vs.len();
+            verify_samples = vs.iter().map(|(_, s)| s.len()).sum();
             e95_none = e95;
         }
         let gate = FixedGraphicGate::new(
@@ -445,7 +487,8 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
         if !hash_ok {
             return Err(format!("{}: frame {n} hash mismatch", job.id));
         }
-        let matte = clip.matte(n)?;
+        let truth_cam = cam_at(n).ok_or("frame camera unavailable")?;
+        let matte = truth_paintable(&clip.matte(n)?, &truth_cam, &clip);
         let mv = MatteView {
             data: &matte,
             width: w,
@@ -526,11 +569,19 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
                 still.f_fade = Some(n);
                 still.fade_ok = Some(stepping_down);
             }
+            if let Some(f0) = still.f_fade
+                && still.fade_latency.is_none()
+                && s.output.alpha == 0.0
+            {
+                still.fade_latency = Some(n - f0);
+            }
             if true_disp > STILL_CUT_BY_PX && still.f_cut.is_none() {
                 still.f_cut = Some(n);
                 still.cut_ok = Some(s.output.alpha == 0.0);
             }
-            if true_disp < STILL_TRUE_STILL_PX {
+            // Truly still and not an expected gate-off frame (a crowd over
+            // every patch is one: the gate is right to cut there).
+            if true_disp < STILL_TRUE_STILL_PX && !off.contains(&n) {
                 still.still_frames += 1;
                 if s.output.decision == GateDecision::Cut(CutReason::CameraMoved) {
                     still.still_cuts += 1;
@@ -542,14 +593,11 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
         }
     }
     // Verifier sensitivity (SPEC §8.3): shift the calibrated pose in pan and
-    // in tilt on frame 0's picture; the shift at which the score drops below
-    // min_verifier, and the floor error at the graphic it causes.
+    // in tilt on frame 0's picture; the shift at which the fixed-pose score
+    // drops below min_verifier, and the floor error at the graphic it causes.
     let mut sweep = Vec::new();
     if a.verifier_sweep {
         let f = cam0.pose.ptz.focal_px;
-        let base = verifier_samples(&job.field, &cam0, &pic0.y, w, h, &mv0);
-        let keep: BTreeSet<String> = BTreeSet::new();
-        let _ = keep;
         for axis in ["pan", "tilt"] {
             let mut found = None;
             let mut floor_in = f64::NAN;
@@ -561,23 +609,10 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
                 } else {
                     cam.pose.ptz.tilt_rad -= px / f;
                 }
-                // The calibration's verifiable set, projected with the
-                // shifted pose.
-                let vs: Vec<SampleTriple> = if base.is_empty() {
-                    vec![]
-                } else {
-                    verifier_shifted(&job.field, &cam0, &cam, &pic0.y, w, h, &mv0)
-                };
-                let score = verify(
-                    &vs,
-                    &pic0.y,
-                    w,
-                    h,
-                    &mv0,
-                    DEFAULT_VERIFY_CONTRAST_CODES,
-                    (0.0, 0.0),
-                )
-                .score(MIN_VALID_SAMPLES);
+                let groups = verifier_groups(&job.field, &cam0, &cam, &pic0.y, w, h, &mv0);
+                let score =
+                    verify_groups(&groups, &pic0.y, w, h, &mv0, DEFAULT_VERIFY_CONTRAST_CODES)
+                        .fixed_score(MIN_VALID_SAMPLES);
                 if score.is_none_or(|s| s < thresholds.min_verifier) {
                     found = Some(px);
                     floor_in = graphic_error_m(&cam, &cam0, &surface, &samples) / 0.0254;
@@ -589,6 +624,7 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
     }
     Ok(ClipOut {
         id: job.id.clone(),
+        limit_m: limit,
         sub_suite: job.group.clone(),
         focal_px: cam0.pose.ptz.focal_px,
         metres_per_px,
@@ -599,31 +635,6 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
         still,
         sweep,
     })
-}
-
-/// The verifier positions of the markings verifiable at calibration
-/// (`cal`), projected through `shifted`.
-fn verifier_shifted(
-    field: &FieldModel,
-    cal: &CameraModel,
-    shifted: &CameraModel,
-    luma: &[u16],
-    w: u32,
-    h: u32,
-    matte: &MatteView<'_>,
-) -> Vec<SampleTriple> {
-    let not: BTreeSet<String> = sample_groups(field, cal, &BTreeSet::new())
-        .into_iter()
-        .filter(|(_, s)| {
-            !marking_contrast(s, luma, w, h, matte)
-                .is_some_and(|c| c >= 2.0 * DEFAULT_VERIFY_CONTRAST_CODES)
-        })
-        .map(|(id, _)| id)
-        .collect();
-    sample_groups(field, shifted, &not)
-        .into_iter()
-        .flat_map(|(_, s)| s)
-        .collect()
 }
 
 fn run(args: &[String], mode: &str) -> Result<bool, String> {
@@ -670,9 +681,10 @@ fn run(args: &[String], mode: &str) -> Result<bool, String> {
             }
             let st = &out.still;
             println!(
-                "  still: true>{STILL_FADE_BY_PX}px at {:?} fade {:?}; true>{STILL_CUT_BY_PX}px at {:?} cut {:?}; still frames {} cuts {} fades {}; patches usable {:.1} %; low-patch frames {}",
+                "  still: true>{STILL_FADE_BY_PX}px at {:?} fade {:?}, off after {:?} frames; true>{STILL_CUT_BY_PX}px at {:?} cut {:?}; still frames {} cuts {} fades {}; patches usable {:.1} %; low-patch frames {}",
                 st.f_fade,
                 st.fade_ok,
+                st.fade_latency,
                 st.f_cut,
                 st.cut_ok,
                 st.still_frames,
@@ -694,7 +706,10 @@ fn run(args: &[String], mode: &str) -> Result<bool, String> {
 }
 
 fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
-    let label = "matte: suite matte truth (M2-15 keyer not merged); e95: stated calibration claim, not a solve";
+    let label = format!(
+        "matte: suite matte truth (M2-15 keyer not merged); e95: stated calibration claim {} px, not a solve",
+        a.claim_sigma_px
+    );
     let mut pass = true;
     if mode == "wrong" {
         println!("T-WRONG (court, fixed pose; {label})");
@@ -749,8 +764,12 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
     let (mut still_frames, mut still_cuts, mut still_fades) = (0, 0, 0);
     let mut pairs = Vec::new();
     let mut jit = Vec::new();
+    let mut latency: BTreeMap<u32, u32> = BTreeMap::new();
     for o in outs {
         let s = &o.still;
+        if let Some(l) = s.fade_latency {
+            *latency.entry(l).or_default() += 1;
+        }
         if let Some(ok) = s.fade_ok {
             events += 1;
             late_fade += u32::from(!ok);
@@ -779,17 +798,26 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
         if still_pass { "PASS" } else { "FAIL" }
     );
     println!(
+        "T-FADE (fixed pose): frames from the first frame truly displaced above {STILL_FADE_BY_PX} px to the graphic fully off, clips per latency {latency:?} (gate fade-out {} frames)",
+        GateThresholds::for_limit(outs.first().map_or(0.0762, |o| o.limit_m)).fade_out_frames
+    );
+    println!(
         "T-JIT (fixed pose, SYN-BB-STATIC visible frames): stillness displacement RMS {jit_rms:.3} px (n {}); limit 0.25 px; {}",
         jit.len(),
-        if jit_rms < 0.25 { "PASS" } else { "FAIL" }
+        if jit.is_empty() {
+            "not measured"
+        } else if jit_rms < 0.25 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
     );
     let sweep: Vec<_> = outs
         .iter()
         .flat_map(|o| o.sweep.iter().map(move |s| (o, s)))
         .collect();
     if !sweep.is_empty() {
-        let cut_in =
-            GateThresholds::for_limit(outs[0].e95_m.max(0.0) * 0.0 + 0.0762).cut_e95_m / 0.0254;
+        let cut_in = GateThresholds::for_limit(outs[0].limit_m).cut_e95_m / 0.0254;
         println!(
             "verifier sensitivity (SPEC §8.3): shift at which the score drops below min_verifier, per shot width; cut threshold {cut_in:.2} in"
         );

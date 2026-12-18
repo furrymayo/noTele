@@ -8,7 +8,9 @@
 //! at least the configured contrast (dark lines on light wood and light
 //! lines on dark paint alike). Markings flagged not verifiable at
 //! calibration are never sampled. The score is hits over valid samples,
-//! `None` with fewer than the configured minimum valid samples.
+//! `None` with fewer than the configured minimum valid samples; a fixed
+//! pose takes the lower of that and the worst marking's own hit rate
+//! ([`VerifierScore::fixed_score`], D-054).
 //!
 //! The outside lines sit one full stripe width from the centre line (half a
 //! width outside each painted edge), the same geometry calibration measured
@@ -33,6 +35,16 @@ pub const SAMPLE_STEP_M: f64 = 0.25;
 /// 16 hits.
 pub const MIN_VALID_SAMPLES: u32 = 20;
 
+/// A marking needs this many valid samples on a frame to enter the
+/// fixed-pose worst-marking score (D-054). Provisional: 2 m of line.
+pub const MIN_MARKING_VALID: u32 = 8;
+
+/// At calibration a marking stays verifiable for a fixed pose only if this
+/// share of its valid samples hit on the calibration frame (D-054); a
+/// marking that does not match its own calibration picture would read as a
+/// moved camera on every frame.
+pub const CAL_MIN_HIT_RATE: f64 = 0.95;
+
 /// One frame's verifier result.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VerifierScore {
@@ -40,6 +52,9 @@ pub struct VerifierScore {
     pub valid: u32,
     /// Samples whose three positions project into the raster.
     pub in_view: u32,
+    /// Fixed pose: the lowest hit rate of any marking with at least
+    /// [`MIN_MARKING_VALID`] valid samples ([`verify_groups`]).
+    pub worst_marking: Option<f64>,
 }
 
 impl VerifierScore {
@@ -47,6 +62,72 @@ impl VerifierScore {
     pub fn score(&self, min_valid: u32) -> Option<f64> {
         (self.valid >= min_valid.max(1)).then(|| f64::from(self.hits) / f64::from(self.valid))
     }
+
+    /// The fixed-pose score (D-054): the lower of [`Self::score`] and the
+    /// worst marking's hit rate. A fixed pose samples every line in view,
+    /// and a pose error moves the lines across its direction and not the
+    /// lines along it: pooled, the lines along it keep the score up while
+    /// the others all miss. Every line has to match.
+    pub fn fixed_score(&self, min_valid: u32) -> Option<f64> {
+        self.score(min_valid)
+            .map(|g| self.worst_marking.map_or(g, |w| w.min(g)))
+    }
+}
+
+/// [`verify`] per marking, with the worst marking's hit rate.
+pub fn verify_groups(
+    groups: &[(String, Vec<SampleTriple>)],
+    luma: &[u16],
+    width: u32,
+    height: u32,
+    matte: &MatteView<'_>,
+    contrast_codes: f64,
+) -> VerifierScore {
+    let mut total = VerifierScore::default();
+    for (_, samples) in groups {
+        let s = verify(
+            samples,
+            luma,
+            width,
+            height,
+            matte,
+            contrast_codes,
+            (0.0, 0.0),
+        );
+        total.hits += s.hits;
+        total.valid += s.valid;
+        total.in_view += s.in_view;
+        if s.valid >= MIN_MARKING_VALID {
+            let r = f64::from(s.hits) / f64::from(s.valid);
+            total.worst_marking = Some(total.worst_marking.map_or(r, |w: f64| w.min(r)));
+        }
+    }
+    total
+}
+
+/// The markings a fixed pose verifies with (SPEC §8.3, D-054): median
+/// polarity-free contrast on the calibration frame at least twice the
+/// configured contrast, and at least [`CAL_MIN_HIT_RATE`] of valid samples
+/// hitting there. A marking without a valid sample on the calibration
+/// frame is not verifiable: nothing showed that it matches.
+pub fn calibration_verifiable(
+    groups: Vec<(String, Vec<SampleTriple>)>,
+    luma: &[u16],
+    width: u32,
+    height: u32,
+    matte: &MatteView<'_>,
+    contrast_codes: f64,
+) -> Vec<(String, Vec<SampleTriple>)> {
+    groups
+        .into_iter()
+        .filter(|(_, s)| {
+            let Some(c) = marking_contrast(s, luma, width, height, matte) else {
+                return false;
+            };
+            let v = verify(s, luma, width, height, matte, contrast_codes, (0.0, 0.0));
+            c >= 2.0 * contrast_codes && f64::from(v.hits) >= CAL_MIN_HIT_RATE * f64::from(v.valid)
+        })
+        .collect()
 }
 
 /// The three image positions of one sample: centre, left, right (pixels).

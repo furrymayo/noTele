@@ -20,7 +20,7 @@ use notele_core::time::FrameId;
 use notele_core::tracking::PoseSource;
 
 use crate::stillness::{MatteView, StillnessCheck};
-use crate::verifier::{MIN_VALID_SAMPLES, SampleTriple, VerifierScore, verify};
+use crate::verifier::{MIN_VALID_SAMPLES, SampleTriple, VerifierScore, verify_groups};
 
 /// One frame as the gate sees it.
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +48,7 @@ pub struct GateStep {
 #[derive(Clone, Debug)]
 pub struct FixedGraphicGate {
     check: StillnessCheck,
-    samples: Vec<SampleTriple>,
+    groups: Vec<(String, Vec<SampleTriple>)>,
     contrast_codes: f64,
     min_valid: u32,
     e95_m: f64,
@@ -57,22 +57,22 @@ pub struct FixedGraphicGate {
 }
 
 impl FixedGraphicGate {
-    /// `samples`: the verifier positions of the calibrated pose (every
-    /// verifiable line in view, `verifier::sample_positions`); `e95_m`: the
+    /// `groups`: the verifier positions of the calibrated pose per marking
+    /// (every verifiable line in view, `verifier::calibration_verifiable`); `e95_m`: the
     /// graphic's fixed-pose value (`notele_core::gate::fixed::graphic_e95_m`,
     /// infinite outside the evidenced region); `revision`: the calibration
     /// it all came from.
     pub fn new(
         thresholds: GateThresholds,
         check: StillnessCheck,
-        samples: Vec<SampleTriple>,
+        groups: Vec<(String, Vec<SampleTriple>)>,
         contrast_codes: f64,
         e95_m: f64,
         revision: u64,
     ) -> FixedGraphicGate {
         FixedGraphicGate {
             check,
-            samples,
+            groups,
             contrast_codes,
             min_valid: MIN_VALID_SAMPLES,
             e95_m,
@@ -83,14 +83,13 @@ impl FixedGraphicGate {
 
     pub fn step(&mut self, f: &GateFrame<'_>) -> GateStep {
         let stillness = self.check.measure(f.luma, f.width, f.height, &f.matte);
-        let verifier = verify(
-            &self.samples,
+        let verifier = verify_groups(
+            &self.groups,
             f.luma,
             f.width,
             f.height,
             &f.matte,
             self.contrast_codes,
-            (0.0, 0.0),
         );
         let input = GateInput {
             emergency: f.emergency,
@@ -102,7 +101,7 @@ impl FixedGraphicGate {
                 frame: f.frame,
                 e95_m: self.e95_m,
                 identity_p: 1.0,
-                verifier: verifier.score(self.min_valid),
+                verifier: verifier.fixed_score(self.min_valid),
             },
             identity_epoch: self.revision,
             stillness: Some(stillness),
@@ -160,7 +159,11 @@ mod tests {
             .collect()
     }
 
-    fn samples() -> Vec<SampleTriple> {
+    fn samples() -> Vec<(String, Vec<SampleTriple>)> {
+        vec![("line".to_owned(), samples_flat())]
+    }
+
+    fn samples_flat() -> Vec<SampleTriple> {
         (0..40)
             .map(|i| {
                 let v = 4.5 + 3.0 * f64::from(i);

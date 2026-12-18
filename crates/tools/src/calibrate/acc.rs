@@ -419,10 +419,12 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                     .unwrap_or(f64::NAN)
             };
             let safety = notele_core::gate::fixed::FIXED_E95_SAFETY;
-            let show_in = 1.0;
+            let show_in = notele_core::gate::GateThresholds::for_limit(set.sport.wrong_limit_m())
+                .show_e95_m
+                / 0.0254;
             let showable = e.iter().filter(|v| safety * **v <= show_in).count();
             report(format!(
-                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above 1x {} ({:.1} %), above 1.5x {}, above 2x {}; with the {safety} safety factor at or below the {show_in} in show threshold: {showable} of {n}",
+                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above 1x {} ({:.1} %), above 1.5x {}, above 2x {}; with the {safety} safety factor at or below the {show_in:.2} in show threshold: {showable} of {n}",
                 bin.map_outside,
                 q(0.5),
                 q(0.0),

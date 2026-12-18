@@ -2147,7 +2147,7 @@ mod tests {
     }
 
     /// Review round 1, F2: `eval logo --suite` wants one pose per clip not
-    /// built as a tight shot (28 full, 5 CI).
+    /// built as a tight shot (29 full, 5 CI).
     #[test]
     fn logo_poses_wanted_come_from_the_recipes() {
         let wanted = |set| {
@@ -2156,7 +2156,7 @@ mod tests {
                 .filter(|d| d.logo_in_view_expected())
                 .count()
         };
-        assert_eq!((wanted(Set::Full), wanted(Set::Ci)), (28, 5));
+        assert_eq!((wanted(Set::Full), wanted(Set::Ci)), (29, 5));
     }
 
     #[test]
