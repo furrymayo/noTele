@@ -567,7 +567,7 @@ fn is_clip_dir(dir: &Path) -> bool {
 /// `synth` built it (preset, seed, frames, options). A recorded shot that
 /// differs from the rebuilt one (a suite clip edited by its recipe, or a
 /// file from another generator version) is an integrity problem.
-fn clip_job(dir: &Path, contact_sheet: bool) -> Result<Job, String> {
+pub(crate) fn clip_job(dir: &Path, contact_sheet: bool) -> Result<Job, String> {
     let clip_path = dir.join("clip.json");
     let text =
         std::fs::read_to_string(&clip_path).map_err(|e| format!("{}: {e}", clip_path.display()))?;
