@@ -39,6 +39,19 @@ pub const MIN_VALID_SAMPLES: u32 = 20;
 /// fixed-pose worst-marking score (D-054). Provisional: 2 m of line.
 pub const MIN_MARKING_VALID: u32 = 8;
 
+/// Image directions the fixed-pose score checks (D-054): this many, evenly
+/// spaced over 180 degrees (15 degrees apart).
+pub const DIRECTION_BINS: usize = 12;
+
+/// A sample sees an image shift along a direction when its line's normal is
+/// within 60 degrees of it (|cos| at least this): a shift `d` then moves the
+/// line across itself by at least `d / 2`.
+pub const DIRECTION_MIN_COS: f64 = 0.5;
+
+/// Every direction needs this many valid samples that see it, or the fixed
+/// pose is not verifiable on that frame (D-054). Provisional: 2 m of line.
+pub const MIN_DIRECTION_VALID: u32 = 8;
+
 /// At calibration a marking stays verifiable for a fixed pose only if this
 /// share of its valid samples hit on the calibration frame (D-054); a
 /// marking that does not match its own calibration picture would read as a
@@ -55,6 +68,11 @@ pub struct VerifierScore {
     /// Fixed pose: the lowest hit rate of any marking with at least
     /// [`MIN_MARKING_VALID`] valid samples ([`verify_groups`]).
     pub worst_marking: Option<f64>,
+    /// Fixed pose: the lowest hit rate over the [`DIRECTION_BINS`] image
+    /// directions, each over the valid samples that see it; `None` when a
+    /// direction has fewer than [`MIN_DIRECTION_VALID`] such samples, or
+    /// when not computed ([`verify`]).
+    pub worst_direction: Option<f64>,
 }
 
 impl VerifierScore {
@@ -63,18 +81,49 @@ impl VerifierScore {
         (self.valid >= min_valid.max(1)).then(|| f64::from(self.hits) / f64::from(self.valid))
     }
 
-    /// The fixed-pose score (D-054): the lower of [`Self::score`] and the
-    /// worst marking's hit rate. A fixed pose samples every line in view,
-    /// and a pose error moves the lines across its direction and not the
-    /// lines along it: pooled, the lines along it keep the score up while
-    /// the others all miss. Every line has to match.
+    /// The fixed-pose score (D-054): the lowest of [`Self::score`], the worst
+    /// marking's and the worst image direction's hit rate, and `None` when
+    /// some image direction is not seen by enough valid samples. A pose
+    /// error moves the lines across its direction and not the lines along
+    /// it: pooled, the lines along it keep the score up while the others
+    /// all miss, and with no line across it nothing can see it at all. A
+    /// fixed pose is verified only when every direction is seen and
+    /// matches.
     pub fn fixed_score(&self, min_valid: u32) -> Option<f64> {
-        self.score(min_valid)
-            .map(|g| self.worst_marking.map_or(g, |w| w.min(g)))
+        let g = self.score(min_valid)?;
+        let d = self.worst_direction?;
+        Some(self.worst_marking.map_or(g, |w| w.min(g)).min(d))
     }
 }
 
-/// [`verify`] per marking, with the worst marking's hit rate.
+/// One sample: `None` outside the raster, `Some(None)` not valid (an
+/// outside sample not paintable), `Some(Some(hit))` valid.
+fn check(
+    t: &SampleTriple,
+    luma: &[u16],
+    width: u32,
+    height: u32,
+    matte: &MatteView<'_>,
+    contrast_codes: f64,
+    offset: (f64, f64),
+) -> Option<Option<bool>> {
+    let at = |p: (f64, f64)| (p.0 + offset.0, p.1 + offset.1);
+    let (c, l, r) = (at(t.0), at(t.1), at(t.2));
+    let vc = bilinear(luma, width, height, c.0, c.1)?;
+    let vl = bilinear(luma, width, height, l.0, l.1)?;
+    let vr = bilinear(luma, width, height, r.0, r.1)?;
+    if !(matte.paintable(l.0, l.1) && matte.paintable(r.0, r.1)) {
+        return Some(None);
+    }
+    let (a, b) = (vc - vl, vc - vr);
+    Some(Some(
+        (a >= contrast_codes && b >= contrast_codes)
+            || (a <= -contrast_codes && b <= -contrast_codes),
+    ))
+}
+
+/// [`verify`] per marking, with the worst marking's and the worst image
+/// direction's hit rate (D-054).
 pub fn verify_groups(
     groups: &[(String, Vec<SampleTriple>)],
     luma: &[u16],
@@ -84,24 +133,51 @@ pub fn verify_groups(
     contrast_codes: f64,
 ) -> VerifierScore {
     let mut total = VerifierScore::default();
+    if !(contrast_codes.is_finite() && contrast_codes > 0.0) {
+        return total;
+    }
+    let dirs: Vec<(f64, f64)> = (0..DIRECTION_BINS)
+        .map(|k| {
+            let a = std::f64::consts::PI * k as f64 / DIRECTION_BINS as f64;
+            (a.cos(), a.sin())
+        })
+        .collect();
+    let mut bins = [(0u32, 0u32); DIRECTION_BINS];
     for (_, samples) in groups {
-        let s = verify(
-            samples,
-            luma,
-            width,
-            height,
-            matte,
-            contrast_codes,
-            (0.0, 0.0),
-        );
-        total.hits += s.hits;
-        total.valid += s.valid;
-        total.in_view += s.in_view;
-        if s.valid >= MIN_MARKING_VALID {
-            let r = f64::from(s.hits) / f64::from(s.valid);
+        let (mut hits, mut valid) = (0u32, 0u32);
+        for t in samples {
+            let Some(c) = check(t, luma, width, height, matte, contrast_codes, (0.0, 0.0)) else {
+                continue;
+            };
+            total.in_view += 1;
+            let Some(hit) = c else {
+                continue;
+            };
+            valid += 1;
+            hits += u32::from(hit);
+            // The line's normal in the image: centre to an outside sample.
+            let (nx, ny) = (t.1.0 - t.0.0, t.1.1 - t.0.1);
+            let len = nx.hypot(ny);
+            if len.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                continue;
+            }
+            for (bin, (ux, uy)) in bins.iter_mut().zip(&dirs) {
+                if ((ux * nx + uy * ny) / len).abs() >= DIRECTION_MIN_COS {
+                    bin.0 += u32::from(hit);
+                    bin.1 += 1;
+                }
+            }
+        }
+        total.hits += hits;
+        total.valid += valid;
+        if valid >= MIN_MARKING_VALID {
+            let r = f64::from(hits) / f64::from(valid);
             total.worst_marking = Some(total.worst_marking.map_or(r, |w: f64| w.min(r)));
         }
     }
+    total.worst_direction = bins.iter().try_fold(1.0f64, |w, &(h, v)| {
+        (v >= MIN_DIRECTION_VALID).then(|| w.min(f64::from(h) / f64::from(v)))
+    });
     total
 }
 
@@ -276,27 +352,16 @@ pub fn verify(
     if !(contrast_codes.is_finite() && contrast_codes > 0.0) {
         return s;
     }
-    let at = |p: (f64, f64)| (p.0 + offset.0, p.1 + offset.1);
-    for &(c, l, r) in samples {
-        let (c, l, r) = (at(c), at(l), at(r));
-        let (Some(vc), Some(vl), Some(vr)) = (
-            bilinear(luma, width, height, c.0, c.1),
-            bilinear(luma, width, height, l.0, l.1),
-            bilinear(luma, width, height, r.0, r.1),
-        ) else {
+    for t in samples {
+        let Some(c) = check(t, luma, width, height, matte, contrast_codes, offset) else {
             continue;
         };
         s.in_view += 1;
-        if !(matte.paintable(l.0, l.1) && matte.paintable(r.0, r.1)) {
+        let Some(hit) = c else {
             continue;
-        }
+        };
         s.valid += 1;
-        let (a, b) = (vc - vl, vc - vr);
-        if (a >= contrast_codes && b >= contrast_codes)
-            || (a <= -contrast_codes && b <= -contrast_codes)
-        {
-            s.hits += 1;
-        }
+        s.hits += u32::from(hit);
     }
     s
 }
@@ -365,6 +430,125 @@ mod tests {
             (0.0, 0.0),
         );
         assert_eq!((s.hits, s.valid), (0, 30));
+    }
+
+    #[test]
+    fn a_fixed_pose_needs_every_marking_to_match() {
+        let m = matte(64, 40);
+        let mv = MatteView {
+            data: &m,
+            width: 64,
+            height: 40,
+        };
+        let img = line_image(200, 800);
+        // 30 samples on the line and "across" samples placed 4 px off it in
+        // x (a marking the pose error moved). Six of them: below
+        // MIN_MARKING_VALID, so only the pooled score sees them.
+        let off: Vec<SampleTriple> = (0..8)
+            .map(|i| {
+                let v = 5.0 + 3.0 * f64::from(i);
+                ((36.0, v), (32.0, v), (40.0, v))
+            })
+            .collect();
+        let groups = vec![
+            ("along".to_owned(), triples()),
+            ("across".to_owned(), off[..6].to_vec()),
+        ];
+        let s = verify_groups(&groups, &img, 64, 40, &mv, 20.0);
+        assert_eq!((s.hits, s.valid), (30, 36));
+        assert!(s.score(20).is_some_and(|x| x > 0.8));
+        assert_eq!(s.worst_marking, Some(1.0));
+        // Eight across, 60 along: pooled 60 / 68 = 0.88 passes, the worst
+        // marking is 0 and the fixed-pose score fails.
+        let along = [triples(), triples()].concat();
+        let groups = vec![("along".to_owned(), along), ("across".to_owned(), off)];
+        let s = verify_groups(&groups, &img, 64, 40, &mv, 20.0);
+        assert!(s.score(20).is_some_and(|x| x > 0.8));
+        assert_eq!(s.worst_marking, Some(0.0));
+        // Every sample's normal is horizontal: vertical shifts are unseen.
+        assert_eq!(s.worst_direction, None);
+        assert_eq!(s.fixed_score(20), None);
+        // Calibration keeps the matching marking and drops the other.
+        let kept = calibration_verifiable(groups, &img, 64, 40, &mv, 20.0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "along");
+    }
+
+    /// A cross: the vertical line of [`line_image`] and a horizontal one at
+    /// y = 18..22, and samples along both (away from the crossing).
+    fn cross() -> (Vec<u16>, Vec<(String, Vec<SampleTriple>)>) {
+        let img: Vec<u16> = (0..40)
+            .flat_map(|y| {
+                (0..64).map(move |x| {
+                    if (30..34).contains(&x) || (18..22).contains(&y) {
+                        800
+                    } else {
+                        200
+                    }
+                })
+            })
+            .collect();
+        let vertical: Vec<SampleTriple> = (0..14)
+            .map(|i| {
+                let v = 2.5 + f64::from(i) + if i >= 7 { 22.0 } else { 0.0 };
+                ((32.0, v), (28.0, v), (36.0, v))
+            })
+            .collect();
+        let horizontal: Vec<SampleTriple> = (0..40)
+            .map(|i| {
+                let u = 3.5 + f64::from(i) + if i >= 20 { 18.0 } else { 0.0 };
+                ((u, 20.0), (u, 16.0), (u, 24.0))
+            })
+            .collect();
+        (
+            img,
+            vec![("v".to_owned(), vertical), ("h".to_owned(), horizontal)],
+        )
+    }
+
+    #[test]
+    fn a_fixed_pose_is_verified_only_when_every_direction_is_seen_and_matches() {
+        let m = matte(64, 40);
+        let mv = MatteView {
+            data: &m,
+            width: 64,
+            height: 40,
+        };
+        let (img, groups) = cross();
+        let s = verify_groups(&groups, &img, 64, 40, &mv, 20.0);
+        assert_eq!((s.hits, s.valid), (54, 54));
+        assert_eq!(s.worst_direction, Some(1.0));
+        assert_eq!(s.fixed_score(20), Some(1.0));
+        // Shift the pose 3 px in y: the horizontal line's samples (normal
+        // along y) all miss, the vertical line's all hit. Pooled 14 / 54.
+        let shifted: Vec<(String, Vec<SampleTriple>)> = groups
+            .iter()
+            .map(|(id, s)| {
+                let s = s
+                    .iter()
+                    .map(|&(c, l, r)| {
+                        let d = |p: (f64, f64)| (p.0, p.1 + 3.0);
+                        (d(c), d(l), d(r))
+                    })
+                    .collect();
+                (id.clone(), s)
+            })
+            .collect();
+        let s = verify_groups(&shifted, &img, 64, 40, &mv, 20.0);
+        assert_eq!(s.worst_direction, Some(0.0));
+        assert_eq!(s.fixed_score(20), Some(0.0));
+        // Players over the horizontal line: its direction is unseen.
+        let covered: Vec<u16> = (0..40)
+            .flat_map(|y| (0..64).map(move |_| if (14..26).contains(&y) { 0 } else { 65535 }))
+            .collect();
+        let cv = MatteView {
+            data: &covered,
+            width: 64,
+            height: 40,
+        };
+        let s = verify_groups(&groups, &img, 64, 40, &cv, 20.0);
+        assert_eq!(s.worst_direction, None);
+        assert_eq!(s.fixed_score(5), None);
     }
 
     #[test]

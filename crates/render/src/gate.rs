@@ -137,7 +137,9 @@ mod tests {
     const W: u32 = 192;
     const H: u32 = 128;
 
-    /// Textured "floor" with a vertical 4 px painted line at x 94..98.
+    /// Textured "floor" with a vertical 4 px painted line at x 94..98 and a
+    /// horizontal one at y 60..64 (the verifier needs lines across both
+    /// image directions, D-054).
     fn picture(shift: f64) -> Vec<u16> {
         let mut rng = SplitMix64::new(9);
         let raw: Vec<f64> = (0..(W + 40) * H).map(|_| rng.range(300.0, 700.0)).collect();
@@ -152,7 +154,7 @@ mod tests {
             .flat_map(|y| {
                 (0..W).map(move |x| {
                     let u = f64::from(x) + 20.0 - shift;
-                    let line = (114.0..118.0).contains(&u);
+                    let line = (114.0..118.0).contains(&u) || (60..64).contains(&y);
                     if line { 950 } else { base(u, y).round() as u16 }
                 })
             })
@@ -160,13 +162,22 @@ mod tests {
     }
 
     fn samples() -> Vec<(String, Vec<SampleTriple>)> {
-        vec![("line".to_owned(), samples_flat())]
+        let across: Vec<SampleTriple> = (0..56)
+            .map(|i| f64::from(i) * 3.0 + 4.5)
+            .filter(|u| !(80.0..112.0).contains(u))
+            .map(|u| ((u, 62.0), (u, 58.0), (u, 66.0)))
+            .collect();
+        vec![
+            ("line".to_owned(), samples_flat()),
+            ("across".to_owned(), across),
+        ]
     }
 
     fn samples_flat() -> Vec<SampleTriple> {
-        (0..40)
+        (0..34)
             .map(|i| {
                 let v = 4.5 + 3.0 * f64::from(i);
+                let v = if v > 52.0 { v + 20.0 } else { v };
                 ((96.0, v), (92.0, v), (100.0, v))
             })
             .collect()
@@ -178,7 +189,7 @@ mod tests {
             &p,
             W,
             H,
-            &|u, _| !(86.0..106.0).contains(&u),
+            &|u, v| !(86.0..106.0).contains(&u) && !(52.0..72.0).contains(&v),
             64,
             16,
         ));
@@ -216,7 +227,9 @@ mod tests {
         let mut on = None;
         for n in 0..40 {
             let s = g.step(&frame(&still, &clear, n));
-            assert_eq!(s.verifier.hits, 40);
+            assert_eq!(s.verifier.hits, s.verifier.valid);
+            assert!(s.verifier.valid >= 70, "{}", s.verifier.valid);
+            assert_eq!(s.verifier.worst_direction, Some(1.0));
             assert_eq!(s.stillness.displacement_px, Some(0.0));
             if on.is_none() && s.output.state == GateState::On {
                 on = Some(n);
@@ -249,7 +262,15 @@ mod tests {
         // Players over every stillness patch, the line itself clear: no
         // patch usable, the verifier still sees the line.
         let covered: Vec<u16> = (0..H)
-            .flat_map(|_| (0..W).map(|x| if (88..104).contains(&x) { 65535 } else { 0 }))
+            .flat_map(|y| {
+                (0..W).map(move |x| {
+                    if (88..104).contains(&x) || (54..70).contains(&y) {
+                        65535
+                    } else {
+                        0
+                    }
+                })
+            })
             .collect();
         for n in 0..STILL_LOW_PATCH_FRAMES {
             let s = g.step(&frame(&still, &covered, 30 + u64::from(n)));
