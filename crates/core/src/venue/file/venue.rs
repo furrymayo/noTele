@@ -292,6 +292,10 @@ impl Decode for FixedPoseEntry {
             frames: t.get("frames")?,
             held_out_rms_px: t.optional("held_out_rms_px")?,
             patches: t.get("patch")?,
+            floor_e95: t
+                .optional::<Table>("floor_e95")?
+                .map(parse_floor_e95)
+                .transpose()?,
         };
         check_covariance(&p.covariance, &t.key("covariance"))?;
         require(
@@ -312,6 +316,35 @@ impl Decode for FixedPoseEntry {
         t.finish()?;
         Ok(p)
     }
+}
+
+/// A fixed pose's propagated floor e95 grid (D-054): node values in whole
+/// micrometres rounded up, 0 for a node outside the evidenced region.
+fn parse_floor_e95(mut t: Table) -> Result<FloorE95Map, FileError> {
+    let x0_m: f64 = t.get("x0_m")?;
+    let y0_m: f64 = t.get("y0_m")?;
+    let step_m: f64 = t.get("step_m")?;
+    let nx: u32 = t.get("nx")?;
+    let ny: u32 = t.get("ny")?;
+    let um: Vec<u64> = t.get("e95_um")?;
+    require(step_m > 0.0, &t.key("step_m"), "expected positive step")?;
+    require(
+        u64::from(nx) * u64::from(ny) == um.len() as u64 && !um.is_empty(),
+        &t.key("e95_um"),
+        "expected nx * ny values",
+    )?;
+    t.finish()?;
+    Ok(FloorE95Map {
+        x0_m,
+        y0_m,
+        step_m,
+        nx,
+        ny,
+        e95_m: um
+            .into_iter()
+            .map(|v| if v == 0 { f64::INFINITY } else { v as f64 / 1e6 })
+            .collect(),
+    })
 }
 
 fn check_covariance(m: &[[f64; 3]; 3], key: &str) -> Result<(), FileError> {
@@ -463,6 +496,31 @@ fn write_pose(w: &mut Writer, p: &FixedPoseEntry) {
         w.float("held_out_rms_px", r);
     }
     w.empty("patch", p.patches.is_empty());
+    if let Some(m) = &p.floor_e95 {
+        w.table("fixed_pose.floor_e95");
+        w.float("x0_m", m.x0_m);
+        w.float("y0_m", m.y0_m);
+        w.float("step_m", m.step_m);
+        w.raw("nx", m.nx);
+        w.raw("ny", m.ny);
+        let um: Vec<u64> = m
+            .e95_m
+            .iter()
+            .map(|v| {
+                if v.is_finite() && *v >= 0.0 {
+                    // Round up (a value already whole in micrometres up to
+                    // float noise stays), never to the "not evidenced" 0.
+                    let x = v * 1e6;
+                    let r = x.round();
+                    let up = if (x - r).abs() <= 1e-6 * r.max(1.0) { r } else { x.ceil() };
+                    (up as u64).max(1)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        w.array("e95_um", &um);
+    }
     for patch in &p.patches {
         w.entry("fixed_pose.patch");
         w.float("u", patch.u);

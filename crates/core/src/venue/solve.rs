@@ -1,6 +1,7 @@
 //! Offline venue calibration: truth-free initialisation, joint fit, rejection,
 //! crown decision, lens validation and joint-covariance fixed-shot fits (M2-03).
 
+mod floor;
 mod init;
 mod joint;
 mod observation;

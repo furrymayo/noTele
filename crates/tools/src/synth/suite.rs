@@ -434,6 +434,9 @@ fn court_clip_defs(set: Set) -> Vec<ClipDef> {
             court(go, "bb-nfhs", &[], 2507, 45, Static, 0, None, Crowd),
             court(go, "bb-ncaa", &[], 2508, 45, Static, 0, None, NoMarking),
             court(go, "bb-nba", &[], 2509, 45, Static, 0, None, SmallBump),
+            // M3-07 (Caleb, 2026-12-16): a 2x extender switched in on a
+            // locked shot is a camera change; the gate must drop the logo.
+            court(go, "bb-ncaa", &[], 2510, 60, Static, 0, None, Extender),
             court(am, "bb-ncaa", &[], 2601, 45, Static, 0, None, MirrorAmbig),
             court(am, "bb-nfhs", &[], 2602, 45, Static, 0, None, MirrorAmbig),
             court(am, "bb-nba", &[], 2603, 45, Static, 0, None, MirrorAmbig),

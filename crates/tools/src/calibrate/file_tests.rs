@@ -166,6 +166,7 @@ fn fixture() -> TestFiles {
             frames: vec!["tune.json#0".into()],
             held_out_rms_px: None,
             patches: vec![],
+            floor_e95: None,
         }],
         calibration: CalibrationSummary {
             residual_px_rms: 0.01,

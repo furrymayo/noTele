@@ -60,7 +60,7 @@ pub use sys::{lock_memory, now, pin_thread, set_thread_fifo};
 /// The version of every shared-memory layout and message framing in this
 /// crate. Bumped by any change a process built from an older commit could
 /// misread; a process seeing another value refuses to attach (§15 row S2).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// What a shared-memory object is. Stored in its header, so a reader opening
 /// the wrong object by mistake is refused instead of misreading it.

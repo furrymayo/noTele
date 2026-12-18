@@ -7,6 +7,7 @@ use super::{CrownFit, FixedPoseFit, LensFit};
 use crate::CameraId;
 use crate::camera::{CameraMount, LensProfile, MountAttitude, Ptz, RadialDistortion};
 use crate::field::SurfaceModel;
+pub use crate::gate::fixed::FloorE95Map;
 use crate::geometry::{FieldPoint, ImagePoint, ImageSize};
 use crate::tracking::{PoseCovariance, SolveQuality};
 use std::collections::BTreeMap;
@@ -120,6 +121,9 @@ pub struct FixedPoseEntry {
     pub frames: Vec<String>,
     pub held_out_rms_px: Option<f64>,
     pub patches: Vec<StillnessPatch>,
+    /// The propagated floor e95 of this shot (D-054, SPEC §8.2); absent in
+    /// files written before M3-07, which then never show a fixed-pose graphic.
+    pub floor_e95: Option<FloorE95Map>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,6 +261,7 @@ impl FixedPoseEntry {
                 iterations: self.iterations,
             },
             frames: self.frames.clone(),
+            floor_e95: self.floor_e95.clone(),
         }
     }
 }
@@ -424,6 +429,14 @@ mod tests {
                     texture: 23.5,
                     luma: "00003f2003ff".into(),
                 }],
+                floor_e95: Some(FloorE95Map {
+                    x0_m: -1.0,
+                    y0_m: 2.5,
+                    step_m: 0.25,
+                    nx: 2,
+                    ny: 2,
+                    e95_m: vec![0.0123, 0.000_002, f64::INFINITY, 0.5],
+                }),
             }],
             calibration: CalibrationSummary {
                 residual_px_rms: 0.25,
