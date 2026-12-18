@@ -342,7 +342,13 @@ fn parse_floor_e95(mut t: Table) -> Result<FloorE95Map, FileError> {
         ny,
         e95_m: um
             .into_iter()
-            .map(|v| if v == 0 { f64::INFINITY } else { v as f64 / 1e6 })
+            .map(|v| {
+                if v == 0 {
+                    f64::INFINITY
+                } else {
+                    v as f64 / 1e6
+                }
+            })
             .collect(),
     })
 }
@@ -512,7 +518,11 @@ fn write_pose(w: &mut Writer, p: &FixedPoseEntry) {
                     // float noise stays), never to the "not evidenced" 0.
                     let x = v * 1e6;
                     let r = x.round();
-                    let up = if (x - r).abs() <= 1e-6 * r.max(1.0) { r } else { x.ceil() };
+                    let up = if (x - r).abs() <= 1e-6 * r.max(1.0) {
+                        r
+                    } else {
+                        x.ceil()
+                    };
                     (up as u64).max(1)
                 } else {
                     0

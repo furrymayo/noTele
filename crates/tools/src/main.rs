@@ -30,6 +30,7 @@ mod composite;
 mod conv;
 mod eval;
 mod fileio;
+mod fixedgate;
 mod ingest;
 mod lint;
 mod logo;

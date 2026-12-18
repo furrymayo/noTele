@@ -130,10 +130,13 @@ fn node_e95(
         g[1][k] = (p.v - m.v) / (2.0 * d);
     }
     let det = g[0][0] * g[1][1] - g[0][1] * g[1][0];
-    if !(det.abs() > 1e-12) {
+    if det.abs().partial_cmp(&1e-12) != Some(std::cmp::Ordering::Greater) {
         return None;
     }
-    let inv = [[g[1][1] / det, -g[0][1] / det], [-g[1][0] / det, g[0][0] / det]];
+    let inv = [
+        [g[1][1] / det, -g[0][1] / det],
+        [-g[1][0] / det, g[0][0] / det],
+    ];
     // A = G^-1 J (2 x P); floor covariance S = A C A^T.
     let a: Vec<[f64; 2]> = j
         .iter()
@@ -158,7 +161,9 @@ fn node_e95(
         }
     }
     let mean = 0.5 * (s[0][0] + s[1][1]);
-    let spread = (0.25 * (s[0][0] - s[1][1]).powi(2) + s[0][1] * s[1][0]).max(0.0).sqrt();
+    let spread = (0.25 * (s[0][0] - s[1][1]).powi(2) + s[0][1] * s[1][0])
+        .max(0.0)
+        .sqrt();
     let v = R95 * (mean + spread).max(0.0).sqrt();
     v.is_finite().then_some(v)
 }
@@ -222,7 +227,13 @@ mod tests {
         assert!(in_hull(&h, [1.0, 1.0]));
         assert!(!in_hull(&h, [1.01, 0.5]));
         // An L of points: the hull is the triangle, not the bounding box.
-        let l = convex_hull(vec![[0.0, 0.0], [2.0, 0.0], [0.0, 2.0], [1.0, 0.0], [0.0, 1.0]]);
+        let l = convex_hull(vec![
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 2.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+        ]);
         assert_eq!(l.len(), 3);
         assert!(!in_hull(&l, [1.5, 1.5]));
     }

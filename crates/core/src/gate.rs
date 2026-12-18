@@ -344,29 +344,32 @@ impl Gate {
         }
         // NaN is never "small enough": every comparison below is written so
         // that a NaN fails the safe way.
-        let displaced = |limit: f64| reading.is_some_and(|d| !(d <= limit));
+        let displaced = |limit: f64| reading.is_some_and(|d| !at_most(d, limit));
         if fixed && (displaced(STILL_CUT_PX) || self.no_reading_frames > STILL_LOW_PATCH_FRAMES) {
             return GateDecision::Cut(CutReason::CameraMoved);
         }
         let c = &input.confidence;
         let visible = !matches!(self.state, GateState::Off { .. } | GateState::Cut { .. });
-        if !(c.identity_p >= t.min_identity_p)
-            || (visible && self.visible_epoch.is_some_and(|e| e != input.identity_epoch))
+        if !at_least(c.identity_p, t.min_identity_p)
+            || (visible
+                && self
+                    .visible_epoch
+                    .is_some_and(|e| e != input.identity_epoch))
         {
             return GateDecision::Cut(CutReason::IdentityUncertain);
         }
         if let Some(score) = c.verifier
-            && !(score >= t.min_verifier)
+            && !at_least(score, t.min_verifier)
         {
             return GateDecision::Cut(CutReason::VerifierFailed);
         }
-        if !(c.e95_m <= t.cut_e95_m) {
+        if !at_most(c.e95_m, t.cut_e95_m) {
             return GateDecision::Cut(CutReason::ErrorTooLarge);
         }
-        if !(c.e95_m <= t.fade_e95_m) {
+        if !at_most(c.e95_m, t.fade_e95_m) {
             return GateDecision::Fade(FadeReason::ErrorAboveFade);
         }
-        if c.verifier.is_none() && !(c.e95_m <= t.unverified_e95_m) {
+        if c.verifier.is_none() && !at_most(c.e95_m, t.unverified_e95_m) {
             return GateDecision::Fade(FadeReason::UnverifiedError);
         }
         if fixed && displaced(STILL_FADE_PX) {
@@ -458,6 +461,16 @@ fn fade_out(step: u32, previous: f64, t: GateThresholds) -> (GateState, f64) {
         let ramp = 1.0 - f64::from(step) / f64::from(n);
         (GateState::FadingOut { step }, ramp.min(previous))
     }
+}
+
+/// `x <= limit`, false for NaN: a NaN is never small enough.
+fn at_most(x: f64, limit: f64) -> bool {
+    x <= limit
+}
+
+/// `x >= floor`, false for NaN: a NaN is never good enough.
+fn at_least(x: f64, floor: f64) -> bool {
+    x >= floor
 }
 
 #[cfg(test)]
@@ -582,7 +595,12 @@ mod tests {
 
     const COURT_LIMIT_M: f64 = 0.0762;
 
-    fn fixed_input(e95_m: f64, verifier: Option<f64>, still_px: Option<f64>, patches: u32) -> GateInput {
+    fn fixed_input(
+        e95_m: f64,
+        verifier: Option<f64>,
+        still_px: Option<f64>,
+        patches: u32,
+    ) -> GateInput {
         GateInput {
             emergency: false,
             input_lost: false,
@@ -648,7 +666,11 @@ mod tests {
         // NaN is never "small enough".
         let mut g = Gate::new(GateThresholds::for_limit(COURT_LIMIT_M));
         bring_on(&mut g);
-        assert_eq!(g.step(&fixed_input(0.01, Some(1.0), Some(f64::NAN), 40)).alpha, 0.0);
+        assert_eq!(
+            g.step(&fixed_input(0.01, Some(1.0), Some(f64::NAN), 40))
+                .alpha,
+            0.0
+        );
     }
 
     #[test]
@@ -658,7 +680,10 @@ mod tests {
         bring_on(&mut g);
         let moved = fixed_input(0.01, Some(1.0), Some(STILL_FADE_PX + 0.1), 40);
         let first = g.step(&moved);
-        assert_eq!(first.decision, GateDecision::Fade(FadeReason::CameraDisplaced));
+        assert_eq!(
+            first.decision,
+            GateDecision::Fade(FadeReason::CameraDisplaced)
+        );
         assert!(first.alpha < 1.0 && first.alpha > 0.0);
         // The fade always finishes, even if the floor settles again.
         let mut last = first;
@@ -676,7 +701,10 @@ mod tests {
         let blind = fixed_input(0.01, Some(1.0), None, STILL_MIN_PATCHES - 1);
         for n in 1..=STILL_LOW_PATCH_FRAMES {
             let out = g.step(&blind);
-            assert_eq!(out.alpha, 1.0, "frame {n} without a reading keeps the graphic");
+            assert_eq!(
+                out.alpha, 1.0,
+                "frame {n} without a reading keeps the graphic"
+            );
         }
         let out = g.step(&blind);
         assert_eq!(out.decision, GateDecision::Cut(CutReason::CameraMoved));
@@ -686,7 +714,10 @@ mod tests {
         bring_on(&mut g);
         let mut none = good();
         none.stillness = None;
-        let cut = (0..=STILL_LOW_PATCH_FRAMES).map(|_| g.step(&none)).last().unwrap();
+        let cut = (0..=STILL_LOW_PATCH_FRAMES)
+            .map(|_| g.step(&none))
+            .last()
+            .unwrap();
         assert_eq!(cut.decision, GateDecision::Cut(CutReason::CameraMoved));
     }
 
@@ -723,7 +754,12 @@ mod tests {
         );
         let mut g = Gate::new(t);
         bring_on(&mut g);
-        let out = g.step(&fixed_input(0.01, Some(t.min_verifier - 0.01), Some(0.05), 40));
+        let out = g.step(&fixed_input(
+            0.01,
+            Some(t.min_verifier - 0.01),
+            Some(0.05),
+            40,
+        ));
         assert_eq!(out.decision, GateDecision::Cut(CutReason::VerifierFailed));
         assert_eq!(out.alpha, 0.0);
     }
@@ -735,13 +771,23 @@ mod tests {
         bring_on(&mut g);
         // Between show and fade: stays on (no reshow needed while on).
         assert_eq!(
-            g.step(&fixed_input(0.5 * (t.show_e95_m + t.fade_e95_m), Some(1.0), Some(0.0), 40))
-                .alpha,
+            g.step(&fixed_input(
+                0.5 * (t.show_e95_m + t.fade_e95_m),
+                Some(1.0),
+                Some(0.0),
+                40
+            ))
+            .alpha,
             1.0
         );
         assert_eq!(
-            g.step(&fixed_input(0.5 * (t.fade_e95_m + t.cut_e95_m), Some(1.0), Some(0.0), 40))
-                .decision,
+            g.step(&fixed_input(
+                0.5 * (t.fade_e95_m + t.cut_e95_m),
+                Some(1.0),
+                Some(0.0),
+                40
+            ))
+            .decision,
             GateDecision::Fade(FadeReason::ErrorAboveFade)
         );
         let mut g = Gate::new(t);
@@ -752,7 +798,8 @@ mod tests {
         let mut g = Gate::new(t);
         for _ in 0..100 {
             assert_eq!(
-                g.step(&fixed_input(t.show_e95_m * 1.01, Some(1.0), Some(0.0), 40)).alpha,
+                g.step(&fixed_input(t.show_e95_m * 1.01, Some(1.0), Some(0.0), 40))
+                    .alpha,
                 0.0
             );
         }
@@ -769,10 +816,16 @@ mod tests {
         assert_eq!(g.step(&e).decision, GateDecision::Cut(CutReason::Emergency));
         let mut lost = good();
         lost.input_lost = true;
-        assert_eq!(g.step(&lost).decision, GateDecision::Cut(CutReason::InputLost));
+        assert_eq!(
+            g.step(&lost).decision,
+            GateDecision::Cut(CutReason::InputLost)
+        );
         let mut nopose = good();
         nopose.source = None;
-        assert_eq!(g.step(&nopose).decision, GateDecision::Cut(CutReason::NoPose));
+        assert_eq!(
+            g.step(&nopose).decision,
+            GateDecision::Cut(CutReason::NoPose)
+        );
         let mut ident = good();
         ident.confidence.identity_p = 0.99;
         assert_eq!(
@@ -800,7 +853,9 @@ mod tests {
         m.stillness = None;
         m.confidence.verifier = None;
         m.confidence.e95_m = t.unverified_e95_m * 0.5;
-        let n = (1..=100).find(|_| g.step(&m).state == GateState::On).unwrap();
+        let n = (1..=100)
+            .find(|_| g.step(&m).state == GateState::On)
+            .unwrap();
         assert_eq!(n, t.reshow_frames + t.fade_in_frames);
         m.source = Some(PoseSource::Predicted {
             horizon_frames: t.max_prediction_frames + 1,

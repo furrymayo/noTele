@@ -107,6 +107,9 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         Some("fileio") => crate::fileio::main(&args[1..]),
         Some("matte") => crate::matte::eval::main(&args[1..]),
         Some("logo") => crate::logo::eval_main(&args[1..]),
+        Some("wrong") => crate::fixedgate::wrong_main(&args[1..]),
+        Some("still") => crate::fixedgate::still_main(&args[1..]),
+        Some("confcal") => crate::fixedgate::confcal_main(&args[1..]),
         Some(other) => Err(format!(
             "eval: unknown evaluation '{other}'\n{USAGE}\n{}",
             crate::matte::eval::USAGE
@@ -436,26 +439,28 @@ fn truth_camera(line: &Value, spec: &ShotSpec, t_s: f64) -> Option<CameraModel> 
 
 /// One clip to evaluate: a suite clip from its manifest entry, or a lone
 /// `synth` clip directory rebuilt from its `clip.json`.
-struct Job {
+pub(crate) struct Job {
     /// The manifest id (`<sub-suite>/<name>`) or the clip directory's name.
-    id: String,
+    pub(crate) id: String,
     /// The sub-suite, or the clip id for a lone clip.
-    group: String,
-    dir: PathBuf,
-    spec: ShotSpec,
-    field: FieldModel,
-    frames: u32,
+    pub(crate) group: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) spec: ShotSpec,
+    pub(crate) field: FieldModel,
+    pub(crate) frames: u32,
+    /// The sport's wrong-graphic limit (SPEC §8.1), metres.
+    pub(crate) wrong_limit_m: f64,
     unusable_px: u64,
     fallback_px: u64,
     /// Problems found before any frame is rendered: files against the
     /// manifest, or the recorded shot against the rebuilt one.
-    problems: Vec<String>,
+    pub(crate) problems: Vec<String>,
     /// Frames to put on the contact sheet, each with its tile slot.
     sheet: Vec<(u32, usize)>,
 }
 
 /// A suite clip from its manifest entry.
-fn suite_job(
+pub(crate) fn suite_job(
     m: &Manifest,
     clip: &Value,
     sports: &mut BTreeMap<String, SportDefinition>,
@@ -481,6 +486,7 @@ fn suite_job(
         spec: built.spec,
         field: built.field,
         frames: d.frames,
+        wrong_limit_m: sports[&key].wrong_limit_m(),
         unusable_px: clip["measured"]["unusable_px"].as_u64().unwrap_or(0),
         fallback_px: clip["measured"]["fallback_px"].as_u64().unwrap_or(0),
         problems,
@@ -645,6 +651,7 @@ fn clip_job(dir: &Path, contact_sheet: bool) -> Result<Job, String> {
         spec,
         field,
         frames,
+        wrong_limit_m: sport.wrong_limit_m(),
         unusable_px: summary["unusable_px"].as_u64().unwrap_or(0),
         fallback_px: summary["fallback_px"].as_u64().unwrap_or(0),
         problems,

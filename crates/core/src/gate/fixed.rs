@@ -61,7 +61,10 @@ impl FloorE95Map {
     /// evidenced region or for a malformed map.
     pub fn at(&self, x_m: f64, y_m: f64) -> f64 {
         let n = u64::from(self.nx) * u64::from(self.ny);
-        if !(self.step_m > 0.0) || self.e95_m.len() as u64 != n || n == 0 {
+        if self.step_m.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+            || self.e95_m.len() as u64 != n
+            || n == 0
+        {
             return f64::INFINITY;
         }
         let fx = (x_m - self.x0_m) / self.step_m;
@@ -214,7 +217,10 @@ mod tests {
         let m = map();
         let e = graphic_e95_m(Some(&m), &[[-1.0, 2.0], [-0.75, 2.0]]);
         assert!((e - FIXED_E95_SAFETY * 0.02).abs() < 1e-15);
-        assert_eq!(graphic_e95_m(Some(&m), &[[-1.0, 2.0], [5.0, 5.0]]), f64::INFINITY);
+        assert_eq!(
+            graphic_e95_m(Some(&m), &[[-1.0, 2.0], [5.0, 5.0]]),
+            f64::INFINITY
+        );
         assert_eq!(graphic_e95_m(None, &[[-1.0, 2.0]]), f64::INFINITY);
         assert_eq!(graphic_e95_m(Some(&m), &[]), f64::INFINITY);
     }
@@ -226,6 +232,9 @@ mod tests {
         // 4 edges x 10 outline steps + 3 x 3 interior.
         assert_eq!(s.len(), 40 + 9);
         assert!(s.contains(&[0.0, 0.0]) && s.contains(&[1.0, 1.0]));
-        assert!(s.iter().all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1])));
+        assert!(
+            s.iter()
+                .all(|p| (0.0..=1.0).contains(&p[0]) && (0.0..=1.0).contains(&p[1]))
+        );
     }
 }

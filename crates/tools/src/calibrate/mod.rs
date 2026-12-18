@@ -8,7 +8,7 @@ mod file_tests;
 #[cfg(test)]
 mod tests;
 
-mod acc;
+pub(crate) mod acc;
 mod cli;
 mod compare;
 pub mod contrast;

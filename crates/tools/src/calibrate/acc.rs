@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 /// floor; `2.448 * sqrt(larger eigenvalue)`, metres. No published safety
 /// factor and no model-error floor (those are M3-05's), so this is the raw
 /// covariance claim that a held-out floor error can be checked against.
-pub(super) fn propagated_e95_m(
+pub(crate) fn propagated_e95_m(
     cam: &CameraModel,
     surface: &notele_core::field::SurfaceModel,
     covariance: &[[f64; 3]; 3],
@@ -92,6 +92,13 @@ struct ZoomBin {
     /// floor-equivalent errors exceed it (an honest claim keeps that <= 5 %).
     e95_inches: Vec<f64>,
     e95_exceeded: usize,
+    /// Fixed poses with a written floor e95 map (D-054, full joint
+    /// covariance, no safety factor): the map's value at each held-out
+    /// floor position inside the evidenced region (inches), the floor
+    /// errors above 1x, 1.5x and 2x it, and positions outside the region.
+    map_e95_inches: Vec<f64>,
+    map_exceeded: [usize; 3],
+    map_outside: usize,
     /// Per marking: count, sum and sum of squares of signed pixel rows.
     marks: BTreeMap<String, (usize, f64, f64)>,
     /// Per marking: floor-equivalent error, inches.
@@ -166,6 +173,11 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
         let group = coverage.entry(name.clone()).or_default();
         let fixed_covariance = if source.role == PlanRole::Locked {
             Some(set.fixed(&source)?.covariance)
+        } else {
+            None
+        };
+        let floor_map = if source.role == PlanRole::Locked {
+            set.fixed(&source)?.floor_e95.clone()
         } else {
             None
         };
@@ -299,6 +311,21 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                         bin.e95_exceeded += 1;
                     }
                 }
+                if let Some(map) = &floor_map
+                    && let Some(hit) = hit
+                {
+                    let e95 = map.at(hit.x, hit.y);
+                    if e95.is_finite() {
+                        bin.map_e95_inches.push(e95 / 0.0254);
+                        for (k, f) in [1.0, 1.5, 2.0].into_iter().enumerate() {
+                            if metres.abs() > f * e95 {
+                                bin.map_exceeded[k] += 1;
+                            }
+                        }
+                    } else {
+                        bin.map_outside += 1;
+                    }
+                }
             }
             // Can this framing see the preset's default logo boxes at all?
             bin.logo.resize(boxes.len(), (0, 0));
@@ -380,6 +407,34 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                 bin.e95_exceeded,
                 e.len(),
                 100.0 * bin.e95_exceeded as f64 / e.len() as f64
+            ));
+        }
+        if !bin.map_e95_inches.is_empty() || bin.map_outside > 0 {
+            let mut e = bin.map_e95_inches.clone();
+            e.sort_by(f64::total_cmp);
+            let n = e.len();
+            let q = |f: f64| {
+                e.get(((n as f64 - 1.0) * f).round() as usize)
+                    .copied()
+                    .unwrap_or(f64::NAN)
+            };
+            let safety = notele_core::gate::fixed::FIXED_E95_SAFETY;
+            let show_in = 1.0;
+            let showable = e.iter().filter(|v| safety * **v <= show_in).count();
+            report(format!(
+                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above 1x {} ({:.1} %), above 1.5x {}, above 2x {}; with the {safety} safety factor at or below the {show_in} in show threshold: {showable} of {n}",
+                bin.map_outside,
+                q(0.5),
+                q(0.0),
+                q(1.0),
+                bin.map_exceeded[0],
+                if n > 0 {
+                    100.0 * bin.map_exceeded[0] as f64 / n as f64
+                } else {
+                    f64::NAN
+                },
+                bin.map_exceeded[1],
+                bin.map_exceeded[2],
             ));
         }
         for (label, (n, sum, squares)) in &bin.marks {

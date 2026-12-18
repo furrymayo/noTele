@@ -34,11 +34,14 @@ pub mod agreement;
 pub mod compositor;
 pub mod drape;
 pub mod draw;
+pub mod gate;
 pub mod gpu;
 pub mod image;
 pub mod keyer;
+pub mod stillness;
 pub mod synline;
 pub mod testimage;
+pub mod verifier;
 
 pub use draw::{DrawError, DrawItem, FieldGraphicsRenderer, ItemStats, Layer};
 pub use gpu::{GpuContext, GpuError};
