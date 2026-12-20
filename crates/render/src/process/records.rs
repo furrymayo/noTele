@@ -81,6 +81,9 @@ pub struct FrameRecord {
     pub matte_ns: u64,
     pub gate_ns: u64,
     pub draw_ns: u64,
+    /// When the render took the frame from the ring (every outcome): the
+    /// gap to the previous frame's end is the render's stall.
+    pub taken_at: u64,
 }
 
 /// A record's value of one sub-stage.
@@ -162,11 +165,11 @@ impl FrameRecord {
         (s != 0 && s >= self.captured_at).then(|| (s - self.captured_at) as f64 / 1e3)
     }
 
-    pub const CSV_HEADER: &'static str = "frame,captured_at,render_upload,pose_wait,render_layer,layer_publish,injected_delay_ns,outcome,tiles,drawn,image_waits,read_ns,upload_ns,matte_ns,gate_ns,draw_ns";
+    pub const CSV_HEADER: &'static str = "frame,captured_at,render_upload,pose_wait,render_layer,layer_publish,injected_delay_ns,outcome,tiles,drawn,image_waits,read_ns,upload_ns,matte_ns,gate_ns,draw_ns,taken_at";
 
     pub fn csv(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.frame,
             self.captured_at,
             self.upload_done,
@@ -182,7 +185,8 @@ impl FrameRecord {
             self.upload_ns,
             self.matte_ns,
             self.gate_ns,
-            self.draw_ns
+            self.draw_ns,
+            self.taken_at
         )
     }
 }

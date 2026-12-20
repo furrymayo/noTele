@@ -516,6 +516,7 @@ pub fn run(
         summary.frames_taken += 1;
         let mut rec = FrameRecord {
             frame: f.0,
+            taken_at: now().0,
             ..FrameRecord::default()
         };
         let t_read = Instant::now();

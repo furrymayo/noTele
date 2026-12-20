@@ -1031,27 +1031,7 @@ fn layer(args: &[String]) -> Result<bool, String> {
         .iter()
         .filter(|r| r.frame >= first_image_frame && r.drawn >= 2)
         .count();
-    // The longest the render went without taking a frame, from the end of
-    // one frame's work (publish, or the layer if not published, plus any
-    // injected delay) to the read of the next: a load on the render thread
-    // shows here as a stall of the load's length.
-    let stall_ms = o
-        .render
-        .records
-        .windows(2)
-        .filter(|w| w[0].layer_done > 0 && w[1].upload_done > 0)
-        .map(|w| {
-            let end = w[0]
-                .publish_done
-                .max(w[0].layer_done + w[0].injected_delay_ns);
-            // The next frame's read started its read, upload and matte
-            // before `upload_done`.
-            let start = w[1]
-                .upload_done
-                .saturating_sub(w[1].read_ns + w[1].upload_ns + w[1].matte_ns);
-            start.saturating_sub(end) as f64 / 1e6
-        })
-        .fold(0.0f64, f64::max);
+    let stall_ms = render_stall_ms(&o.render.records);
     let used = core.layer_results[layer_result::USED as usize];
     let latency_ok = core.latency_min == Some(d) && core.latency_max == Some(d);
     let deadline_ms = f64::from(budget_us(Stage::LayerDeadline).unwrap_or(0)) / 1e3;
@@ -1317,6 +1297,27 @@ fn layer(args: &[String]) -> Result<bool, String> {
     ctx.finish(&report)
 }
 
+/// The longest the render went without taking a frame (ms), from the end
+/// of one frame's work (publish, or the layer if not published, plus any
+/// injected delay; a frame with no work - degraded, read miss - ends when it
+/// was taken) to the next frame being taken: a load on the render thread
+/// shows here as a stall of the load's length, whatever the next frame's
+/// outcome (review r2 F6: a stall now ends in a degraded frame, which has no
+/// upload stamp).
+fn render_stall_ms(records: &[FrameRecord]) -> f64 {
+    records
+        .windows(2)
+        .filter(|w| w[0].taken_at > 0 && w[1].taken_at > 0)
+        .map(|w| {
+            let end = w[0]
+                .publish_done
+                .max(w[0].layer_done + w[0].injected_delay_ns)
+                .max(w[0].taken_at);
+            w[1].taken_at.saturating_sub(end) as f64 / 1e6
+        })
+        .fold(0.0f64, f64::max)
+}
+
 /// Render stalls (at least `degraded::MISSES` frames never taken, with a
 /// graphic drawn just before) after which the next frame the render took
 /// carried a graphic again at once: neither held degraded nor back in the
@@ -1348,6 +1349,45 @@ fn stalls_back_at_once(records: &[FrameRecord]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stall_ending_in_a_degraded_frame_is_measured() {
+        const MS: u64 = 1_000_000;
+        let worked = FrameRecord {
+            frame: 124,
+            taken_at: 1_000 * MS,
+            layer_done: 1_012 * MS,
+            publish_done: 1_013 * MS,
+            outcome: outcome::COMMITTED,
+            ..FrameRecord::default()
+        };
+        let held = FrameRecord {
+            frame: 304,
+            taken_at: 4_016 * MS,
+            outcome: outcome::DEGRADED,
+            ..FrameRecord::default()
+        };
+        let next = FrameRecord {
+            frame: 305,
+            taken_at: 4_030 * MS,
+            outcome: outcome::DEGRADED,
+            ..FrameRecord::default()
+        };
+        let ms = render_stall_ms(&[worked, held, next]);
+        assert!((ms - 3_003.0).abs() < 1e-6, "{ms}");
+        // A late frame's injected delay is work, not a stall.
+        let late = FrameRecord {
+            injected_delay_ns: 30 * MS,
+            publish_done: 0,
+            ..worked
+        };
+        let after = FrameRecord {
+            frame: 126,
+            taken_at: 1_045 * MS,
+            ..worked
+        };
+        assert!((render_stall_ms(&[late, after]) - 3.0).abs() < 1e-6);
+    }
 
     #[test]
     fn a_stall_that_brings_the_graphic_straight_back_is_counted() {
