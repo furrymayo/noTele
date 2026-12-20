@@ -661,7 +661,7 @@ One per channel, 8 slots, keyed by `FrameId`. Each slot: sequence lock, `RunId` 
 |---|---|---|
 | analysis -> render | `PoseEstimate` | newest wins |
 | control -> render | `SceneSnapshot`, `GateThresholds`, `KeyerPreset` | newest revision wins; resent on reconnect |
-| render -> control | gate states and `GraphicConfidence`, on change and at 10 Hz | newest wins |
+| render -> control | gate states, `GraphicConfidence` and each graphic's image load state (§9.4), on change and at 10 Hz | newest wins |
 | video core -> control | counters (dropped, repeated, late, layer misses), signal and reference status | at 10 Hz |
 | every process -> supervisor | status block in shared memory: heartbeat, last `FrameId`, state | written every frame or 100 ms |
 

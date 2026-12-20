@@ -480,7 +480,12 @@ fn load(m: &Manifest, only: Option<&str>) -> Vec<Value> {
 }
 
 /// The floor point under a pixel through `cam`.
-fn floor_under(cam: &CameraModel, surface: &SurfaceModel, u: f64, v: f64) -> Option<[f64; 2]> {
+pub(crate) fn floor_under(
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    u: f64,
+    v: f64,
+) -> Option<[f64; 2]> {
     let p = cam.pixel_ray(ImagePoint::new(u, v))?;
     let q = surface.intersect(&p)?;
     Some([q.x, q.y])
@@ -515,7 +520,7 @@ fn graphic_error_m(
 }
 
 /// The stated claim's covariance over (pan, tilt, ln focal).
-fn claim_covariance(cam: &CameraModel, sigma_px: f64) -> [[f64; 3]; 3] {
+pub(crate) fn claim_covariance(cam: &CameraModel, sigma_px: f64) -> [[f64; 3]; 3] {
     let f = cam.pose.ptz.focal_px;
     let half_diag = 0.5 * f64::from(cam.raster.width).hypot(f64::from(cam.raster.height));
     let (a, z) = ((sigma_px / f).powi(2), (sigma_px / half_diag).powi(2));
@@ -549,7 +554,7 @@ fn graphic_e95(
 /// `calibration_verifiable` (contrast and own hit rate, SPEC §8.3, D-054);
 /// the positions are those markings projected through `used`. With an
 /// injected calibration error, `used` is the wrong pose the gate airs.
-fn verifier_groups(
+pub(crate) fn verifier_groups(
     field: &FieldModel,
     cal: &CameraModel,
     used: &CameraModel,
@@ -603,7 +608,7 @@ fn gate_off_frames(entry: &Value) -> BTreeSet<u32> {
 /// occluder weight (65535 = player), the gate wants paintable (65535 =
 /// floor), and nothing outside the frame's field footprint (stands, walls)
 /// is floor. This is what a perfect keyer would return.
-fn truth_paintable(
+pub(crate) fn truth_paintable(
     occluder: &[u16],
     cam: &CameraModel,
     surface: &SurfaceModel,

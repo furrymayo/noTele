@@ -42,6 +42,16 @@ pub struct GateStep {
     pub stillness: StillnessReading,
     pub verifier: VerifierScore,
     pub e95_m: f64,
+    /// The confidence the gate was fed (reported to control, SPEC §13.3).
+    pub confidence: GraphicConfidence,
+}
+
+/// One frame's readings for the fixed-pose gate (see
+/// [`FixedGraphicGate::measure`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameMeasure {
+    pub stillness: StillnessReading,
+    pub verifier: VerifierScore,
 }
 
 /// The gate of one graphic on one fixed pose.
@@ -82,27 +92,60 @@ impl FixedGraphicGate {
     }
 
     pub fn step(&mut self, f: &GateFrame<'_>) -> GateStep {
-        let stillness = self.check.measure(f.luma, f.width, f.height, &f.matte);
-        let verifier = verify_groups(
-            &self.groups,
-            f.luma,
-            f.width,
-            f.height,
-            &f.matte,
-            self.contrast_codes,
-        );
+        let m = self.measure(f);
+        self.step_measured(f, m)
+    }
+
+    /// The frame-level readings of [`FixedGraphicGate::step`]: stillness
+    /// and verifier depend only on the frame and the pose, not on the
+    /// graphic, so a render with several graphics on one pose measures once
+    /// per frame and steps every graphic's gate with the same readings.
+    pub fn measure(&self, f: &GateFrame<'_>) -> FrameMeasure {
+        FrameMeasure {
+            stillness: self.check.measure(f.luma, f.width, f.height, &f.matte),
+            verifier: verify_groups(
+                &self.groups,
+                f.luma,
+                f.width,
+                f.height,
+                &f.matte,
+                self.contrast_codes,
+            ),
+        }
+    }
+
+    /// Whether `other` measures exactly as this gate does (same stillness
+    /// crops, verifier samples and contrast), so its [`FrameMeasure`] may
+    /// step this gate.
+    pub fn measures_like(&self, other: &FixedGraphicGate) -> bool {
+        self.check == other.check
+            && self.groups == other.groups
+            && self.contrast_codes == other.contrast_codes
+            && self.min_valid == other.min_valid
+    }
+
+    /// [`FixedGraphicGate::step`] with readings from [`FixedGraphicGate::measure`]
+    /// of this frame (of this gate or one that [`measures_like`] it).
+    ///
+    /// [`measures_like`]: FixedGraphicGate::measures_like
+    pub fn step_measured(&mut self, f: &GateFrame<'_>, m: FrameMeasure) -> GateStep {
+        let FrameMeasure {
+            stillness,
+            verifier,
+        } = m;
+        let confidence = GraphicConfidence {
+            frame: f.frame,
+            e95_m: self.e95_m,
+            identity_p: 1.0,
+            verifier: verifier.fixed_score(self.min_valid),
+        };
         let input = GateInput {
             emergency: f.emergency,
             input_lost: f.input_lost,
             source: Some(PoseSource::Fixed {
                 calibration_revision: self.revision,
             }),
-            confidence: GraphicConfidence {
-                frame: f.frame,
-                e95_m: self.e95_m,
-                identity_p: 1.0,
-                verifier: verifier.fixed_score(self.min_valid),
-            },
+            confidence,
             identity_epoch: self.revision,
             stillness: Some(stillness),
         };
@@ -111,6 +154,7 @@ impl FixedGraphicGate {
             stillness,
             verifier,
             e95_m: self.e95_m,
+            confidence,
         }
     }
 }
@@ -217,6 +261,35 @@ mod tests {
             emergency: false,
             input_lost: false,
         }
+    }
+
+    #[test]
+    fn measuring_once_and_stepping_matches_step_frame_for_frame() {
+        // Two graphics on one pose: one measured per frame, the other
+        // stepped with those readings, against independent full steps.
+        let (mut a, mut b) = (gate(0.005), gate(0.005));
+        let (mut c, mut d) = (gate(0.02), gate(0.02));
+        assert!(a.measures_like(&c));
+        let still = picture(0.0);
+        let bumped = picture(3.0);
+        let clear = vec![65535; (W * H) as usize];
+        for n in 0..60u64 {
+            let p = if n == 45 { &bumped } else { &still };
+            let f = frame(p, &clear, n);
+            let m = a.measure(&f);
+            assert_eq!(a.step_measured(&f, m), b.step(&f), "frame {n}");
+            assert_eq!(c.step_measured(&f, m), d.step(&f), "frame {n}");
+        }
+        // Different crops never measure alike.
+        let other = FixedGraphicGate::new(
+            GateThresholds::for_limit(0.0762),
+            StillnessCheck::new(Vec::new()),
+            samples(),
+            20.0,
+            0.005,
+            5,
+        );
+        assert!(!a.measures_like(&other));
     }
 
     #[test]

@@ -147,6 +147,17 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo test -p notele-ipc --release -- --ignored --test-threads=1 stress (reported by scripts/ci-local.sh)",
     },
+    // T-LAYER (card M4-04): layer deadline behaviour, the render process
+    // against the real video core in RealTime. Target evidence; a developer
+    // run records its values and reports not-run. Not in CI (it needs the
+    // SYN-BB suite on disk and a GPU, and the CI runner's timing is not the
+    // evidence).
+    Registered {
+        id: "T-LAYER",
+        required: EvidenceClass::Target,
+        in_ci: false,
+        command: "cargo run -p notele-tools --release -- bench layer --inject-delays --pose fixed",
+    },
 ];
 
 pub fn lookup(id: &str) -> Result<&'static Registered, String> {

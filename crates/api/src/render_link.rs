@@ -167,6 +167,7 @@ mod tests {
                 id: GraphicId(1),
                 state: notele_core::gate::GateState::On,
                 confidence: None,
+                image: notele_ipc::scene::ImageLoad::NoImage,
             }],
         };
         render.send(MsgKind::GATE_STATUS, &to_vec(&report)).unwrap();
