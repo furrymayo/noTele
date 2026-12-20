@@ -18,6 +18,7 @@ use notele_core::gate::{GateState, GateThresholds};
 use notele_core::geometry::ImageSize;
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, SceneSnapshot};
 use notele_core::time::FrameId;
+use notele_ipc::scene::{GraphicGate, ImageLoad};
 use notele_matte::KeyerPreset;
 use notele_matte::frame::FrameView;
 use notele_matte::{MatteContext, MatteStage};
@@ -302,26 +303,30 @@ impl Pipeline {
         })
     }
 
-    /// The gate of every graphic after the last frame, for the control
-    /// report (SPEC §13.3).
-    pub fn gates(
-        &self,
-    ) -> Vec<(
-        GraphicId,
-        GateState,
-        Option<notele_core::gate::GraphicConfidence>,
-    )> {
+    /// The gate and image state of every graphic after the last frame, for
+    /// the control report (SPEC §13.3, §9.4).
+    pub fn gates(&self) -> Vec<GraphicGate> {
         self.graphics
             .iter()
-            .map(|s| {
-                (
-                    s.graphic.id,
-                    s.last
-                        .map_or(GateState::Off { good_frames: 0 }, |l| l.output.state),
-                    s.last.map(|l| l.confidence),
-                )
+            .map(|s| GraphicGate {
+                id: s.graphic.id,
+                state: s
+                    .last
+                    .map_or(GateState::Off { good_frames: 0 }, |l| l.output.state),
+                confidence: s.last.map(|l| l.confidence),
+                image: self.image_load(&s.graphic),
             })
             .collect()
+    }
+
+    /// The load state of `graphic`'s image fill.
+    pub fn image_load(&self, graphic: &Graphic) -> ImageLoad {
+        match graphic.shape.image() {
+            None => ImageLoad::NoImage,
+            Some(img) if self.refused.contains_key(&img.image) => ImageLoad::Refused,
+            Some(img) if self.images.get(img.image).is_some() => ImageLoad::Loaded,
+            Some(_) => ImageLoad::Loading,
+        }
     }
 
     /// The last gate step of graphic `id`.

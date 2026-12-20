@@ -42,7 +42,7 @@ use notele_core::scene::SceneSnapshot;
 use notele_core::time::{FrameId, MonoNs, Stage};
 use notele_core::video::PixelLayout;
 use notele_ipc::frame_ring::InputSignal;
-use notele_ipc::scene::{GateReport, GraphicGate};
+use notele_ipc::scene::GateReport;
 use notele_ipc::status::STATUS_COUNTERS;
 use notele_ipc::{
     FrameRingReader, LayerRingSpec, LayerRingWriter, ProcessRole, ShmNames, StatusWriter, now,
@@ -390,15 +390,7 @@ pub fn run(
                 l.report(&GateReport {
                     scene_revision: pipeline.scene_revision(),
                     frame: last_committed.unwrap_or(FrameId(0)),
-                    graphics: pipeline
-                        .gates()
-                        .into_iter()
-                        .map(|(id, state, confidence)| GraphicGate {
-                            id,
-                            state,
-                            confidence,
-                        })
-                        .collect(),
+                    graphics: pipeline.gates(),
                 });
             }
         }

@@ -538,6 +538,7 @@ mod e2e {
                 id: GraphicId(1001),
                 state: GateState::On,
                 confidence: None,
+                image: notele_ipc::scene::ImageLoad::NoImage,
             }],
         };
         render.send(MsgKind::GATE_STATUS, &to_vec(&report)).unwrap();

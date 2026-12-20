@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use notele_core::gate::{CutReason, GateState, GateThresholds};
 use notele_core::scene::{Graphic, GraphicId, SceneSnapshot};
-use notele_ipc::scene::{GateReport, GraphicGate};
+use notele_ipc::scene::{GateReport, GraphicGate, ImageLoad};
 use notele_ipc::vcore::VcoreStatus;
 use serde_json::{Value, json};
 
@@ -644,6 +644,34 @@ impl Control {
                     });
                 }
             }
+            // SPEC §9.4: an image that fails to load, fails its hash or
+            // exceeds the limits leaves its graphic undrawn and raises an
+            // alarm (red when the graphic is taken: the operator asked for
+            // it and it is not on air).
+            let refused: Vec<GraphicId> = r
+                .graphics
+                .iter()
+                .filter(|g| g.image == ImageLoad::Refused)
+                .map(|g| g.id)
+                .collect();
+            if !refused.is_empty() {
+                out.push(Alarm {
+                    code: "image_refused",
+                    severity: if refused.iter().any(|id| self.taken.contains(id)) {
+                        "red"
+                    } else {
+                        "amber"
+                    },
+                    message: format!(
+                        "image refused by the render, not drawn: {}",
+                        refused
+                            .iter()
+                            .map(|id| format!("graphic {} ({})", id.0, self.graphic_name(*id)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
         }
         out
     }
@@ -943,6 +971,12 @@ fn gate_json(g: Option<&GraphicGate>, output: OutputMode) -> Value {
         "state": state,
         "detail": detail,
         "word": gate_word(&g.state),
+        "image": match g.image {
+            ImageLoad::NoImage => Value::Null,
+            ImageLoad::Loading => json!("loading"),
+            ImageLoad::Loaded => json!("loaded"),
+            ImageLoad::Refused => json!("refused"),
+        },
         "confidence": g.confidence.as_ref().map(|c| json!({
             "frame": c.frame.0,
             "e95_m": c.e95_m,
@@ -1072,6 +1106,7 @@ pub(crate) mod tests {
                     id: GraphicId(*id),
                     state: *s,
                     confidence: None,
+                    image: ImageLoad::NoImage,
                 })
                 .collect(),
         }
@@ -1226,6 +1261,46 @@ pub(crate) mod tests {
             c.metrics_text(14)
                 .contains("notele_control_graphics_taken 2\n")
         );
+    }
+
+    #[test]
+    fn a_refused_image_raises_an_alarm_red_when_taken() {
+        // SPEC §9.4: the render reports a refused image; control alarms,
+        // amber while the graphic is out, red once it is taken, and shows
+        // the image state per graphic.
+        let mut c = Control::new(0);
+        c.note_vcore(1, Some(vstatus(true, 0)));
+        c.load_show(2, show(), None).unwrap();
+        c.note_render_connected(3, true);
+        let with_image = |rev: u64, image: ImageLoad| {
+            let mut r = report(rev, &[(1001, GateState::Off { good_frames: 0 })]);
+            r.graphics[0].image = image;
+            r
+        };
+        c.note_gate_report(3, with_image(c.revision(), ImageLoad::Loading));
+        assert!(c.alarms(3).is_empty());
+        assert_eq!(
+            c.graphic_json(GraphicId(1001)).unwrap()["gate"]["image"],
+            "loading"
+        );
+        c.note_gate_report(4, with_image(c.revision(), ImageLoad::Refused));
+        let a = c.alarms(4);
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].code, a[0].severity), ("image_refused", "amber"));
+        assert!(a[0].message.contains("graphic 1001"));
+        assert_eq!(
+            c.graphic_json(GraphicId(1001)).unwrap()["gate"]["image"],
+            "refused"
+        );
+        c.take(5, Some(GraphicId(1001)), None).unwrap();
+        c.note_gate_report(5, with_image(c.revision(), ImageLoad::Refused));
+        assert!(
+            c.alarms(5)
+                .iter()
+                .any(|a| a.code == "image_refused" && a.severity == "red")
+        );
+        c.note_gate_report(6, with_image(c.revision(), ImageLoad::Loaded));
+        assert!(!c.alarms(6).iter().any(|a| a.code == "image_refused"));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use notele_core::gate::{GateState, GateThresholds};
 use notele_core::geometry::{ImagePoint, ImageSize, SurfacePoint};
 use notele_core::scene::{AreaImage, Graphic, ImageId, SceneImage, SceneSnapshot, Shape};
 use notele_core::time::FrameId;
+use notele_ipc::scene::ImageLoad;
 use notele_matte::frame::{FrameView, PlanarFrame};
 
 use super::fixed::FixedPose;
@@ -269,8 +270,13 @@ fn gpu_a_still_calibrated_view_draws_after_the_gate_and_not_before() {
         "drawn at frame {first}, before the gate's windows"
     );
     let gates = p.gates();
-    assert!(matches!(gates[0].1, GateState::On), "{:?}", gates[0].1);
-    let c = gates[0].2.expect("confidence reported");
+    assert!(
+        matches!(gates[0].state, GateState::On),
+        "{:?}",
+        gates[0].state
+    );
+    assert_eq!(gates[0].image, ImageLoad::NoImage);
+    let c = gates[0].confidence.expect("confidence reported");
     assert!((c.e95_m - p.graphic_e95(&colour_area())).abs() < 1e-12);
 }
 
@@ -296,7 +302,7 @@ fn gpu_no_established_confidence_never_draws() {
             );
             assert_eq!(r.layer.active_tiles(), 0);
         }
-        assert!(!matches!(p.gates()[0].1, GateState::On));
+        assert!(!matches!(p.gates()[0].state, GateState::On));
     }
 }
 
@@ -310,7 +316,7 @@ fn gpu_a_frame_without_a_matte_draws_nothing_and_restarts_the_gate() {
         p.render(FrameId(n), &f.view(), &f.y, false, Some(&f.matte))
             .unwrap();
     }
-    assert!(matches!(p.gates()[0].1, GateState::On));
+    assert!(matches!(p.gates()[0].state, GateState::On));
     let r = p.render(FrameId(50), &f.view(), &f.y, false, None).unwrap();
     assert_eq!((r.drawn, r.layer.active_tiles()), (0, 0));
     assert_eq!(p.counters().frames_without_matte, 1);
@@ -377,6 +383,7 @@ fn gpu_a_slow_image_load_leaves_the_graphic_undrawn_and_never_blocks_a_frame() {
         if r.image_waits > 0 {
             waited += 1;
             assert_eq!(r.drawn, 1, "the colour graphic keeps drawing");
+            assert_eq!(p.image_load(&image_area(img.id)), ImageLoad::Loading);
         }
         if r.drawn == 2 {
             drawn_both = Some(start.elapsed());
@@ -391,6 +398,9 @@ fn gpu_a_slow_image_load_leaves_the_graphic_undrawn_and_never_blocks_a_frame() {
         "drawn after {at:?}, before the scripted load ended"
     );
     assert_eq!(p.counters().images_loaded, 1);
+    let gates = p.gates();
+    assert_eq!(gates[0].image, ImageLoad::NoImage);
+    assert_eq!(gates[1].image, ImageLoad::Loaded);
 }
 
 /// Negative control of the test above: loading on the render thread (the
@@ -435,4 +445,5 @@ fn gpu_a_refused_image_never_draws() {
     }
     assert_eq!(p.counters().images_refused, 1);
     assert!(p.take_alarms().iter().any(|a| a.contains("refused")));
+    assert_eq!(p.gates()[0].image, ImageLoad::Refused);
 }
