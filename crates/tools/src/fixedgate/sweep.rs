@@ -82,12 +82,12 @@ pub(super) enum Disturb {
 
 /// One sweep point: its range and disturbance.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Point {
+pub(super) struct Sample {
     pub(super) range: &'static str,
     pub(super) d: Disturb,
 }
 
-impl Point {
+impl Sample {
     fn label(&self) -> String {
         match self.d {
             Disturb::Bump { deg } => format!("bump-{deg}deg"),
@@ -110,22 +110,22 @@ pub(super) const RANGES: [&str; 5] = [
 /// ACCEPTANCE range (bump 0.02 to 1 degree, drift 0.002 to 0.05 degree per
 /// second, shake 0.1 to 2 px at 1 to 10 Hz, zoom 0.5 % to 10 %), plus the
 /// 2x extender step (`SYN-BB-GATEOFF/bb-ncaa-extender-s2510`'s event).
-pub(super) fn points() -> Vec<Point> {
+pub(super) fn points() -> Vec<Sample> {
     let mut v = Vec::new();
     for deg in [0.02, 0.05, 0.1, 0.2, 0.5, 1.0] {
-        v.push(Point {
+        v.push(Sample {
             range: "bump",
             d: Disturb::Bump { deg },
         });
     }
     for deg_s in [0.002, 0.005, 0.01, 0.02, 0.05] {
-        v.push(Point {
+        v.push(Sample {
             range: "drift",
             d: Disturb::Drift { deg_s },
         });
     }
     for px in [0.1, 0.25, 0.5, 1.0, 1.5, 2.0] {
-        v.push(Point {
+        v.push(Sample {
             range: "shake amplitude",
             d: Disturb::Shake { px, hz: 4.0 },
         });
@@ -139,13 +139,13 @@ pub(super) fn points() -> Vec<Point> {
         (0.1, 1.0),
         (0.1, 10.0),
     ] {
-        v.push(Point {
+        v.push(Sample {
             range: "shake frequency",
             d: Disturb::Shake { px, hz },
         });
     }
     for factor in [1.005, 1.01, 1.02, 1.05, 1.10, 2.0] {
-        v.push(Point {
+        v.push(Sample {
             range: "zoom",
             d: Disturb::Zoom { factor },
         });
@@ -500,7 +500,7 @@ fn parity(
 
 /// One judged point.
 struct Judged {
-    point: Point,
+    point: Sample,
     seed: u64,
     width: String,
     frames: u32,
@@ -543,7 +543,7 @@ pub(super) fn main(args: &[String]) -> Result<bool, String> {
         )),
         None => None,
     };
-    let pts: Vec<Point> = points()
+    let pts: Vec<Sample> = points()
         .into_iter()
         .filter(|p| a.ranges.is_empty() || a.ranges.iter().any(|r| r == p.range))
         .collect();
