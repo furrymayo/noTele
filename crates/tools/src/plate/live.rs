@@ -34,6 +34,8 @@ pub struct PlateStats {
     pub lighting_alarms: u64,
     pub implausible_chroma: u64,
     pub ambiguous_majority_frames: u64,
+    pub unbounded_plate_prediction_frames: u64,
+    pub feasibility_budget_exhausted_frames: u64,
     pub longest_lighting_hold: u32,
     pub stale_alarms: u64,
     pub offset_only: [u64; 3],
@@ -52,6 +54,8 @@ impl PlateStats {
             "lighting_alarms": self.lighting_alarms,
             "implausible_chroma": self.implausible_chroma,
             "ambiguous_majority_frames": self.ambiguous_majority_frames,
+            "unbounded_plate_prediction_frames": self.unbounded_plate_prediction_frames,
+            "feasibility_budget_exhausted_frames": self.feasibility_budget_exhausted_frames,
             "longest_lighting_hold": self.longest_lighting_hold,
             "stale_alarms": self.stale_alarms,
             "offset_only_fits_y_cb_cr": self.offset_only,
@@ -192,18 +196,32 @@ impl Session {
             .preset
             .difference
             .ok_or("plate key requires preset [difference]")?;
-        let combined = self.prepare(planar, cam, surface)?;
-        let keyed = keyer.key_with_plate(planar, mask, frame, &combined, &params)?;
+        let (combined, confidence) = self.prepare_impl(planar, cam, surface, Some(&params))?;
+        let mut keyed = keyer.key_with_plate(planar, mask, frame, &combined, &params)?;
+        keyed.lighting_confidence = confidence;
         self.health(&keyed.matte);
         Ok(keyed)
     }
 
+    /// Legacy observation-only diagnostic seam. Never display authorization.
+    #[cfg(test)]
     fn prepare(
         &mut self,
         planar: &Planar,
         cam: &CameraModel,
         surface: &SurfaceModel,
     ) -> Result<PlateView, String> {
+        self.prepare_impl(planar, cam, surface, None)
+            .map(|(view, _)| view)
+    }
+
+    fn prepare_impl(
+        &mut self,
+        planar: &Planar,
+        cam: &CameraModel,
+        surface: &SurfaceModel,
+        params: Option<&plate::DifferenceParams>,
+    ) -> Result<(PlateView, f32), String> {
         let frame = FrameView::Planar16(PlanarFrame {
             width: planar.width,
             height: planar.height,
@@ -246,8 +264,11 @@ impl Session {
                     .ok_or("plate draw cache unavailable")
             })
             .collect::<Result<_, _>>()?;
-        let fit = plate::fit_correction_regions(&frame, &views, &raw)
-            .map_err(|e| format!("plate integrity: {e}"))?;
+        let fit = match params {
+            Some(params) => plate::fit_correction_regions_checked(&frame, &views, &raw, params),
+            None => plate::fit_correction_regions(&frame, &views, &raw),
+        }
+        .map_err(|e| format!("plate integrity: {e}"))?;
         self.stats.fit_samples += 1;
         self.stats.patches_min = Some(
             self.stats
@@ -268,16 +289,18 @@ impl Session {
         self.stats.implausible_chroma += u64::from(fit.unsupported_reason == "implausible_chroma");
         self.stats.ambiguous_majority_frames +=
             u64::from(fit.unsupported_reason == "ambiguous_majority");
-        self.stats.longest_lighting_hold = self
-            .stats
-            .longest_lighting_hold
-            .max(lighting.held_frames.min(plate::HOLD_FRAMES));
+        self.stats.unbounded_plate_prediction_frames +=
+            u64::from(fit.unsupported_reason == "unbounded_plate_prediction");
+        self.stats.feasibility_budget_exhausted_frames +=
+            u64::from(fit.unsupported_reason == "feasibility_budget_exhausted");
+        self.stats.longest_lighting_hold =
+            self.stats.longest_lighting_hold.max(lighting.held_frames);
         for view in views {
             correct_into(&mut combined, view, lighting.correction)?;
         }
         self.stats.lighting_hold_frames += u64::from(lighting.held_frames > 0);
         self.stats.lighting_alarms += u64::from(lighting.alarm);
-        Ok(combined)
+        Ok((combined, lighting.confidence))
     }
 
     fn health(&mut self, matte: &[u16]) {
@@ -506,12 +529,12 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(session.stats.lighting_hold_frames, 30);
-        assert_eq!(session.stats.lighting_alarms, 0);
+        assert_eq!(session.stats.lighting_alarms, 30);
         assert_eq!(session.stats.draws, 2);
         session
             .prepare(&picture, &cam, &SurfaceModel::Flat)
             .unwrap();
-        assert_eq!(session.stats.lighting_alarms, 1);
+        assert_eq!(session.stats.lighting_alarms, 31);
         assert_eq!(session.stats.fit_samples, 31);
     }
 
@@ -521,5 +544,121 @@ mod tests {
         assert_eq!(stats["region_frame_samples"], 0);
         assert!(stats["region_paintable_min"].is_null());
         assert!(stats["patches_used_min"].is_null());
+    }
+
+    #[test]
+    fn verified_gpu_output_recovers_after_ambiguity_without_a_rate_bypass() {
+        let mut preset =
+            crate::matte::load_preset(&crate::matte::default_preset_path().unwrap()).unwrap();
+        preset.include.truncate(1);
+        preset.include[0].centre = notele_matte::YCbCr10 {
+            y: 400,
+            cb: 480,
+            cr: 520,
+        };
+        preset.include[0].inner = [64.0; 3];
+        preset.include[0].outer = [128.0; 3];
+        preset.exclude.clear();
+        preset.blend.clear();
+        preset.difference = Some(plate::DifferenceParams {
+            d_lo: 64.0,
+            d_hi: 128.0,
+            w_c: 0.5,
+            ..plate::DifferenceParams::default()
+        });
+        let mut cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(4101),
+        );
+        cam.raster = notele_core::geometry::ImageSize {
+            width: 64,
+            height: 16,
+        };
+        let view = PlateView {
+            width: 64,
+            height: 16,
+            y: vec![400.0; 1024],
+            cb: vec![480.0; 1024],
+            cr: vec![520.0; 1024],
+            valid: vec![1; 1024],
+            patch: (0..1024).map(|i| (i / 64 + 1) as u8).collect(),
+        };
+        let mut session = Session::new(vec![crate::plate::tests::fixture()], &preset).unwrap();
+        session.regions[0].cached = Some((cam.clone(), view));
+        let mut keyer = GpuKeyer::new(notele_render::GpuContext::new().unwrap(), preset);
+        let clean = Planar {
+            width: 64,
+            height: 16,
+            y: vec![400; 1024],
+            cb: vec![480; 512],
+            cr: vec![520; 512],
+        };
+        let mut ambiguous = clean.clone();
+        ambiguous.y[..576].fill(434);
+        ambiguous.cb[..288].fill(488);
+        ambiguous.cr[..288].fill(512);
+        for (n, picture, verified) in [(0, &clean, true), (1, &ambiguous, false), (2, &clean, true)]
+        {
+            let keyed = session
+                .key(&mut keyer, picture, None, n, &cam, &SurfaceModel::Flat)
+                .unwrap();
+            assert_eq!(keyed.lighting_confidence == 1.0, verified);
+            if verified {
+                assert!(keyed.output_matte().iter().all(|k| *k > 60000));
+            } else {
+                assert!(keyed.output_matte().iter().all(|k| *k == 0));
+            }
+        }
+        assert_eq!(session.stats.lighting_alarms, 1);
+        assert_eq!(session.stats.ambiguous_majority_frames, 1);
+        assert_eq!(session.stats.longest_lighting_hold, 1);
+    }
+
+    #[test]
+    fn unsupported_first_frame_suppresses_the_real_key_composite_seam() {
+        let mut preset =
+            crate::matte::load_preset(&crate::matte::default_preset_path().unwrap()).unwrap();
+        preset.include.truncate(1);
+        preset.include[0].centre = notele_matte::YCbCr10 {
+            y: 400,
+            cb: 480,
+            cr: 520,
+        };
+        preset.include[0].inner = [64.0; 3];
+        preset.include[0].outer = [128.0; 3];
+        preset.exclude.clear();
+        preset.blend.clear();
+        preset.difference = Some(plate::DifferenceParams::default());
+        let mut session = Session::new(vec![], &preset).unwrap();
+        let mut keyer = GpuKeyer::new(notele_render::GpuContext::new().unwrap(), preset);
+        let mut cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(4101),
+        );
+        cam.raster = notele_core::geometry::ImageSize {
+            width: 16,
+            height: 8,
+        };
+        let picture = Planar {
+            width: 16,
+            height: 8,
+            y: vec![400; 128],
+            cb: vec![480; 64],
+            cr: vec![520; 64],
+        };
+        let keyed = session
+            .key(&mut keyer, &picture, None, 0, &cam, &SurfaceModel::Flat)
+            .unwrap();
+        assert!(
+            keyed.matte.iter().all(|k| *k > 60000),
+            "fixture must expose visible raw paint"
+        );
+        let stripe = vec![1.0; 128];
+        let composed = crate::matte::sheet::stripe_tile(&picture, &keyed.output_matte(), &stripe);
+        let clean = crate::matte::sheet::picture_tile(&picture);
+        assert!(
+            composed.rgb == clean.rgb,
+            "unverified first-frame output must be clean video"
+        );
+        assert_eq!(keyed.lighting_confidence, 0.0);
+        assert_eq!(session.stats.lighting_alarms, 1);
     }
 }

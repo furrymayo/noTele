@@ -154,12 +154,34 @@ class ProofFiles(unittest.TestCase):
                     "total": {"occluder_px": 1, "frames": 1, "footprint_px": 100,
                               "occluder_painted": p, "field_holes": h,
                               "field_holes_incl_reflections": 0.4,
+                              "output": {"occluder_painted": p, "field_holes": h,
+                                         "ordinary_floor_fraction": 0.5, "suppressed_frames": 0,
+                                         "available_footprint_fraction": 1.0},
                               "reflection": {"as_occluder_of_reflection": 0.99}}}
             target.write_text(json.dumps(data))
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 self.assertEqual(PROOF.table([target]), expected)
             self.assertIn("reported (ungated, provisional, D-050)", output.getvalue())
+
+    def test_table_cannot_promote_suppressed_output_from_raw_key_pass(self):
+        target = self.root / "suppressed-policy-result.json"
+        data = {"plate_draw_view": "venue-fixed", "integrity": {}, "clips": [],
+                "total": {"occluder_px": 1, "frames": 2, "footprint_px": 100,
+                          "occluder_painted": 0.0, "field_holes": 0.0,
+                          "field_holes_incl_reflections": 0.4,
+                          "reflection": {"as_occluder_of_reflection": 0.99},
+                          "output": {"occluder_painted": 0.0, "field_holes": 0.25,
+                                     "ordinary_floor_fraction": 0.5,
+                                     "suppressed_frames": 1, "available_footprint_fraction": 0.5}}}
+        target.write_text(json.dumps(data))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(PROOF.table([target]), 1)
+        data["total"]["output"]["field_holes"] = 0.0
+        data["total"]["output"]["ordinary_floor_fraction"] = 0.01
+        target.write_text(json.dumps(data))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(PROOF.table([target]), 1)
 
     def test_table_refuses_truth_draws_integrity_failures_and_no_crossing(self):
         target = self.root / "result.json"

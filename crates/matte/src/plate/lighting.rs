@@ -51,6 +51,7 @@ pub struct FitDiagnostics {
 
 /// Independent per-frame fit. Patch membership is fixed at capture/draw;
 /// masking only admits/rejects scalar patches, never partitions the key.
+/// Observation-only: use `fit_correction_regions_checked` for display authorization.
 /// Shape/value errors must not masquerade as insufficient usable patch data.
 pub fn fit_correction(
     frame: &FrameView<'_>,
@@ -67,7 +68,19 @@ pub fn fit_correction_regions(
     views: &[&PlateView],
     colour_raw: &[f32],
 ) -> Result<Fit, PlateError> {
-    fit_regions(frame, views, colour_raw, None)
+    fit_regions(frame, views, colour_raw, None, None)
+}
+
+/// Display authorization also needs the preset's materiality budget over the
+/// drawn plate's full colour range, not only agreement at sensor colours.
+pub fn fit_correction_regions_checked(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+    params: &DifferenceParams,
+) -> Result<Fit, PlateError> {
+    params.check()?;
+    fit_regions(frame, views, colour_raw, None, Some(params))
 }
 
 /// Offline inspection only; observes the identical fit/rejection decisions.
@@ -77,7 +90,21 @@ pub fn fit_correction_regions_diagnostic(
     colour_raw: &[f32],
 ) -> Result<(Fit, FitDiagnostics), PlateError> {
     let mut detail = FitDiagnostics::default();
-    let fit = fit_regions(frame, views, colour_raw, Some(&mut detail))?;
+    let fit = fit_regions(frame, views, colour_raw, Some(&mut detail), None)?;
+    Ok((fit, detail))
+}
+
+/// Diagnostic observation of the same checked fit used for display. The caller
+/// supplies the actual selected preset, never an implicit error allowance.
+pub fn fit_correction_regions_checked_diagnostic(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+    params: &DifferenceParams,
+) -> Result<(Fit, FitDiagnostics), PlateError> {
+    params.check()?;
+    let mut detail = FitDiagnostics::default();
+    let fit = fit_regions(frame, views, colour_raw, Some(&mut detail), Some(params))?;
     Ok((fit, detail))
 }
 
@@ -86,6 +113,7 @@ fn fit_regions(
     views: &[&PlateView],
     colour_raw: &[f32],
     detail: Option<&mut FitDiagnostics>,
+    params: Option<&DifferenceParams>,
 ) -> Result<Fit, PlateError> {
     frame.check().map_err(|e| error("frame", &e.to_string()))?;
     for view in views {
@@ -100,7 +128,7 @@ fn fit_regions(
     {
         return Err(error("colour_raw", "expected finite keys in [0, 1]"));
     }
-    robust::fit(frame, views, colour_raw, detail)
+    robust::fit(frame, views, colour_raw, detail, params)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,6 +136,8 @@ pub struct LightingState {
     pub correction: Correction,
     pub held_frames: u32,
     pub alarm: bool,
+    /// Zero on every unsupported frame; stored scalars are diagnostic only.
+    pub confidence: f32,
     pub unsupported_reason: &'static str,
 }
 /// Exactly six correction scalars and one hold counter, independent of raster.
@@ -139,14 +169,12 @@ impl LightingHold {
             self.held_frames = 0;
         } else {
             self.held_frames = self.held_frames.saturating_add(1);
-            if self.held_frames > HOLD_FRAMES {
-                self.correction = Correction::IDENTITY;
-            }
         }
         LightingState {
             correction: self.correction,
             held_frames: self.held_frames,
             alarm: self.held_frames > HOLD_FRAMES,
+            confidence: if self.held_frames == 0 { 1.0 } else { 0.0 },
             unsupported_reason,
         }
     }

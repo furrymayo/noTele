@@ -417,7 +417,7 @@ fn fit_low_spread_and_malformed_inputs_do_not_panic() {
     v.cb.pop();
     assert!(v.check().is_err());
     let mut hold = LightingHold::default();
-    assert!(!hold.update(None).alarm);
+    assert!(hold.update(None).alarm);
     let s = hold.update(Some(Correction {
         gain: [f32::NAN; 3],
         offset: [0.0; 3],

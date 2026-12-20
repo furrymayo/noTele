@@ -22,7 +22,8 @@ use capture::{choose_patches, low_pass, sample_frame};
 pub use file::PlateHeaderInfo;
 pub use lighting::{
     Fit, FitDiagnostics, LightingHold, LightingState, PatchFitDiagnostic, fit_correction,
-    fit_correction_regions, fit_correction_regions_diagnostic,
+    fit_correction_regions, fit_correction_regions_checked,
+    fit_correction_regions_checked_diagnostic, fit_correction_regions_diagnostic,
 };
 
 pub const TEXEL_M: f64 = 0.005;
@@ -30,7 +31,9 @@ pub const MARGIN_M: f64 = 0.5;
 pub const PATCH_M: f64 = 0.10;
 pub const MAX_PATCHES: usize = 16;
 pub const MIN_PATCHES: usize = 4;
-pub const HOLD_FRAMES: u32 = 30;
+/// No positive display-safe hold is established. Keep the last correction
+/// diagnostically, but alarm and suppress output on the first unsupported frame.
+pub const HOLD_FRAMES: u32 = 0;
 // Bound allocation and malformed headers, not a second texel convention.
 const MAX_TEXELS: usize = 64 * 1024 * 1024;
 

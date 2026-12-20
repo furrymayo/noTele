@@ -244,3 +244,66 @@ mod effects_tests;
 
 #[path = "majority_tests.rs"]
 mod majority_tests;
+
+#[test]
+fn checked_fit_accepts_bounded_sensor_colours_and_matches_diagnostics() {
+    let (view, pic, raw) = scene(1.05, 8.0, 0, 0.0, true);
+    let frame = FrameView::Planar16(PlanarFrame {
+        width: view.width,
+        height: view.height,
+        y: &pic[0],
+        cb: &pic[1],
+        cr: &pic[2],
+    });
+    let params = DifferenceParams {
+        d_lo: 64.0,
+        d_hi: 128.0,
+        w_c: 0.5,
+        ..DifferenceParams::default()
+    };
+    let fit = fit_correction_regions_checked(&frame, &[&view], &raw, &params).unwrap();
+    let (observed, detail) =
+        fit_correction_regions_checked_diagnostic(&frame, &[&view], &raw, &params).unwrap();
+    assert_eq!(fit, observed);
+    assert!(
+        fit.correction.is_some(),
+        "bounded predictions must remain available: {}",
+        detail.failure_reason
+    );
+    let state = LightingHold::default().update(fit.correction);
+    assert_eq!(state.confidence, 1.0);
+    assert!(!state.alarm);
+    let mut invalid = params;
+    invalid.w_c = f32::NAN;
+    assert!(fit_correction_regions_checked(&frame, &[&view], &raw, &invalid).is_err());
+}
+
+#[test]
+fn checked_fit_rejects_white_marking_extrapolation_even_if_every_sensor_is_an_inlier() {
+    let (mut view, pic, raw) = scene(1.0, 0.0, 0, 0.0, true);
+    // Remove one pixel from sensor membership, not plate coverage. A full affine
+    // family at the narrow sensor colour leaves the white paint unidentified.
+    view.patch[0] = 0;
+    view.y[0] = 940.0;
+    let frame = FrameView::Planar16(PlanarFrame {
+        width: view.width,
+        height: view.height,
+        y: &pic[0],
+        cb: &pic[1],
+        cr: &pic[2],
+    });
+    assert!(
+        fit_correction_regions(&frame, &[&view], &raw)
+            .unwrap()
+            .correction
+            .is_some()
+    );
+    let checked =
+        fit_correction_regions_checked(&frame, &[&view], &raw, &DifferenceParams::default())
+            .unwrap();
+    assert!(
+        checked.correction.is_none(),
+        "white marking has feasible materially different predictions: {checked:?}"
+    );
+    assert_eq!(checked.unsupported_reason, "unbounded_plate_prediction");
+}

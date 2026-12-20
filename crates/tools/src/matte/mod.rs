@@ -60,11 +60,24 @@ pub fn load_preset(path: &Path) -> Result<KeyerPreset, String> {
 
 /// One keyed frame.
 pub struct Keyed {
+    /// Raw spatial key, retained for quality and GPU recount diagnostics.
     pub matte: Vec<u16>,
+    pub lighting_confidence: f32,
     pub stats: MatteStats,
     pub counts: Counts,
     /// Wall time of the keyer submission, ms (rough cost).
     pub gpu_ms: f64,
+}
+
+impl Keyed {
+    /// Key used by actual compositing, distinct from raw-key diagnostics.
+    pub fn output_matte(&self) -> std::borrow::Cow<'_, [u16]> {
+        if self.lighting_confidence == 1.0 {
+            std::borrow::Cow::Borrowed(&self.matte)
+        } else {
+            std::borrow::Cow::Owned(vec![0; self.matte.len()])
+        }
+    }
 }
 
 /// The GPU keyer with one preset, re-created when the raster changes.
@@ -111,6 +124,7 @@ impl GpuKeyer {
         let matte = m.read_back(&self.gpu).map_err(|e| e.to_string())?;
         Ok(Keyed {
             matte,
+            lighting_confidence: 1.0,
             stats,
             counts,
             gpu_ms,
@@ -137,6 +151,7 @@ impl GpuKeyer {
         let (m, stats, counts, gpu_ms) = self.compute(&f, frame, Some((plate, params)))?;
         Ok(Keyed {
             matte: m.read_back(&self.gpu).map_err(|e| e.to_string())?,
+            lighting_confidence: 1.0,
             stats,
             counts,
             gpu_ms,

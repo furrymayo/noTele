@@ -402,22 +402,38 @@ fn correction_requires_ninety_percent_sixteen_pixels_and_gain_bounds() {
 }
 
 #[test]
-fn lighting_hold_exactly_thirty_then_identity_alarm_and_recovery() {
+fn lighting_hold_alarms_immediately_retains_verified_scalars_and_recovers() {
     let mut h = LightingHold::default();
+    // Stored identity at cold start has not been verified.
+    assert!(h.update(None).alarm);
     let corr = Correction {
         gain: [1.1; 3],
         offset: [4.0; 3],
     };
     assert_eq!(h.update(Some(corr)).held_frames, 0);
-    for n in 1..=HOLD_FRAMES {
+    for n in 1..=40 {
         let s = h.update(None);
         assert_eq!(s.held_frames, n);
         assert_eq!(s.correction, corr);
-        assert!(!s.alarm);
+        assert!(s.alarm, "even the first unsupported frame is unsafe");
     }
-    let s = h.update(None);
-    assert!(s.alarm);
-    assert_eq!(s.correction, Correction::IDENTITY);
+    for invalid in [
+        Correction {
+            gain: [f32::NAN; 3],
+            offset: [0.0; 3],
+        },
+        Correction {
+            gain: [1.0; 3],
+            offset: [0.0, 25.0, 0.0],
+        },
+    ] {
+        let s = h.update(Some(invalid));
+        assert!(s.alarm);
+        assert_eq!(
+            s.correction, corr,
+            "invalid input cannot erase verified scalars"
+        );
+    }
     let s = h.update(Some(corr));
     assert!(!s.alarm);
     assert_eq!(s.held_frames, 0);

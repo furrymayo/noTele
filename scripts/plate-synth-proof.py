@@ -112,7 +112,7 @@ def views(empty, played, reference):
 
 
 def table(files):
-    print("shot/gloss | frames | footprint px | occluder-painted % | holes % | incl-reflection holes % | reflection holes % (reported (ungated, provisional, D-050)) | P/H gate")
+    print("shot/gloss | frames | footprint px | raw P % | raw H % | incl-reflection holes % | reflection holes % (reported (ungated, provisional, D-050)) | output P % | output H % | suppressed frames | available footprint | raw/output P/H and support gate")
     failed = False
     for file in files:
         value = json.loads(Path(file).read_text(encoding="utf-8"))
@@ -122,12 +122,19 @@ def table(files):
         if total["occluder_px"] <= 0:
             raise ValueError("{}: no players cross this graphic footprint".format(file))
         p, h = total["occluder_painted"], total["field_holes"]
+        output = total.get("output")
+        if not isinstance(output, dict):
+            raise ValueError("{}: missing effective-output accounting; historical raw-only result is not reset proof".format(file))
+        op, oh = output["occluder_painted"], output["field_holes"]
         r = total["reflection"]["as_occluder_of_reflection"]
-        passed = p <= 0.005 and h <= 0.02
+        passed = (p <= 0.005 and h <= 0.02 and op <= 0.005 and oh <= 0.02
+                  and output["ordinary_floor_fraction"] >= 0.10)
         failed |= not passed
-        print("{} | {} | {} | {:.6f} | {:.6f} | {:.6f} | {:.6f} | {}".format(
+        print("{} | {} | {} | {:.6f} | {:.6f} | {:.6f} | {:.6f} | {:.6f} | {:.6f} | {} | {:.6f} | {}".format(
             Path(file).stem, total["frames"], total["footprint_px"], 100 * p, 100 * h,
-            100 * total["field_holes_incl_reflections"], 100 * r, "PASS" if passed else "FAIL"))
+            100 * total["field_holes_incl_reflections"], 100 * r,
+            100 * op, 100 * oh, output["suppressed_frames"], output["available_footprint_fraction"],
+            "PASS" if passed else "FAIL"))
         for clip in value["clips"]:
             print("  PlateStats {}: {}".format(clip["id"], json.dumps(clip["plate_stats"], sort_keys=True)))
     return int(failed)

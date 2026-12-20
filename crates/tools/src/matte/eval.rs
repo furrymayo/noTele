@@ -241,6 +241,11 @@ pub fn resolve_clips(path: &Path) -> Result<(Vec<PathBuf>, String, Option<PathBu
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sums {
     pub footprint: u64,
+    pub output_painted: f64,
+    pub output_holes: f64,
+    pub ordinary_floor: f64,
+    pub suppressed_frames: u64,
+    pub suppressed_footprint: u64,
     pub unplated_footprint_px: u64,
     /// Σ m k.
     pub painted: f64,
@@ -271,6 +276,11 @@ pub struct Sums {
 impl Sums {
     pub fn merge(&mut self, o: &Sums) {
         self.footprint += o.footprint;
+        self.output_painted += o.output_painted;
+        self.output_holes += o.output_holes;
+        self.ordinary_floor += o.ordinary_floor;
+        self.suppressed_frames += o.suppressed_frames;
+        self.suppressed_footprint += o.suppressed_footprint;
         self.unplated_footprint_px += o.unplated_footprint_px;
         self.painted += o.painted;
         self.holes += o.holes;
@@ -531,6 +541,37 @@ fn accumulate(
     (ratio(painted, f as f64), ratio(holes, f as f64))
 }
 
+fn accumulate_output(
+    sums: &mut Sums,
+    fp: &Footprint,
+    truth: &[u16],
+    matte: &[u16],
+    reflection: Option<&[u16]>,
+    confidence: f32,
+) {
+    let verified = confidence == 1.0;
+    if !verified {
+        sums.suppressed_frames += 1;
+        sums.suppressed_footprint += fp.mask.iter().filter(|m| **m != 0).count() as u64;
+    }
+    for (i, inside) in fp.mask.iter().enumerate() {
+        if *inside == 0 {
+            continue;
+        }
+        let m = f64::from(truth[i]) / 65535.0;
+        let k = if verified {
+            f64::from(matte[i]) / 65535.0
+        } else {
+            0.0
+        };
+        sums.output_painted += m * k;
+        if reflection.is_none_or(|r| r[i] == 0) {
+            sums.ordinary_floor += 1.0 - m;
+            sums.output_holes += (1.0 - m) * (1.0 - k);
+        }
+    }
+}
+
 /// One clip's results.
 pub struct ClipResult {
     pub id: String,
@@ -564,7 +605,7 @@ fn sheet_row(planar: &Planar, keyed: &Keyed, truth: &[u16], fp: &Footprint) -> V
     vec![
         sheet::picture_tile(planar),
         sheet::matte_tile(&keyed.matte, w, h),
-        sheet::stripe_tile(planar, &keyed.matte, &stripe),
+        sheet::stripe_tile(planar, &keyed.output_matte(), &stripe),
         sheet::error_tile(planar, &keyed.matte, truth, &fp.mask),
     ]
 }
@@ -859,6 +900,14 @@ fn eval_clip(
             &occs,
             reflection.as_deref(),
         );
+        accumulate_output(
+            &mut sums,
+            &fp,
+            &truth,
+            &keyed.matte,
+            reflection.as_deref(),
+            keyed.lighting_confidence,
+        );
         if let Some(field) = &mut field {
             let full = footprint::footprint(&cam, &clip.surface, &clip.extent, threads);
             accumulate(
@@ -869,6 +918,14 @@ fn eval_clip(
                 &cam,
                 &occs,
                 reflection.as_deref(),
+            );
+            accumulate_output(
+                field,
+                &full,
+                &truth,
+                &keyed.matte,
+                reflection.as_deref(),
+                keyed.lighting_confidence,
             );
         }
         if fp_painted > worst_painted.value || n == 0 {
@@ -977,6 +1034,16 @@ fn sums_json(
     let mut result = json!({
         "frames": s.frames,
         "footprint_px": s.footprint,
+        "output": {
+            "occluder_painted": ratio(s.output_painted, s.footprint as f64),
+            "field_holes": ratio(s.output_holes, s.footprint as f64),
+            "suppressed_frames": s.suppressed_frames,
+            "suppressed_footprint_px": s.suppressed_footprint,
+            "available_footprint_fraction": ratio((s.footprint - s.suppressed_footprint) as f64, s.footprint as f64),
+            "ordinary_floor_weight": s.ordinary_floor,
+            "ordinary_floor_fraction": ratio(s.ordinary_floor, s.footprint as f64),
+            "denominator": "same complete footprint as raw; suppressed frames are not dropped",
+        },
         "unplated_footprint_px": s.unplated_footprint_px,
         "unplated_footprint_fraction": ratio(s.unplated_footprint_px as f64, s.footprint as f64),
         "occluder_px": s.occluder,
@@ -1130,7 +1197,21 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     for field in clips.iter().filter_map(|c| c.field.as_ref()) {
         field_total.merge(field);
     }
-    let judged = vec![
+    let mut judged = vec![
+        (
+            "output_occluder_painted",
+            ratio(total.output_painted, total.footprint as f64),
+            "ratio",
+            Op::Le,
+            OCCLUDER_PAINTED_LIMIT,
+        ),
+        (
+            "output_field_holes",
+            ratio(total.output_holes, total.footprint as f64),
+            "ratio",
+            Op::Le,
+            FIELD_HOLES_LIMIT,
+        ),
         (
             "occluder_painted",
             total.occluder_painted(),
@@ -1205,6 +1286,18 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     ];
     let mut metrics = Vec::new();
     if has_court {
+        let support_min = clips
+            .iter()
+            .filter(|c| c.regions.is_some())
+            .map(|c| ratio(c.sums.ordinary_floor, c.sums.footprint as f64))
+            .fold(f64::INFINITY, f64::min);
+        judged.push((
+            "ordinary_floor_fraction_min",
+            support_min,
+            "ratio",
+            Op::Ge,
+            0.10,
+        ));
         metrics.push(reflection_metric(&total));
     }
     for (name, value, unit, op, limit) in judged {
@@ -1217,6 +1310,16 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         metrics.push(Metric::judged(name, value, unit, op, limit));
     }
     let mut info: Vec<(String, f64, &str)> = vec![
+        (
+            "suppressed_frames".into(),
+            total.suppressed_frames as f64,
+            "count",
+        ),
+        (
+            "suppressed_footprint_px".into(),
+            total.suppressed_footprint as f64,
+            "count",
+        ),
         (
             "unplated_footprint_px".into(),
             total.unplated_footprint_px as f64,
@@ -1311,6 +1414,21 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         ));
         info.push((format!("{s}.field_holes"), c.sums.field_holes(), "ratio"));
         info.push((
+            format!("{s}.output_occluder_painted"),
+            ratio(c.sums.output_painted, c.sums.footprint as f64),
+            "ratio",
+        ));
+        info.push((
+            format!("{s}.output_field_holes"),
+            ratio(c.sums.output_holes, c.sums.footprint as f64),
+            "ratio",
+        ));
+        info.push((
+            format!("{s}.suppressed_frames"),
+            c.sums.suppressed_frames as f64,
+            "count",
+        ));
+        info.push((
             format!("{s}.occluder_painted_of_occluder"),
             c.sums.occluder_painted_of_occluder(),
             "ratio",
@@ -1378,6 +1496,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         format!("preset: {} fnv1a64 {preset_sum}", preset_path.display()),
         "footprint = pixels whose centre ray through the truth camera meets the surface inside the field extent; m = truth occluder weight, k = GPU filtered key; occluder_painted = sum(m k) / F, field_holes = sum((1-m)(1-k)) / F (D-027)".into(),
         "keyer_gpu_ms is the wall time of the keyer submission (lookup + median + stats), upload and readback excluded: a rough cost, not a timing result".into(),
+        "Raw and effective-output P/H both gate at unchanged limits; unverified lighting suppresses output immediately, retains the complete footprint denominator, and counts ordinary suppressed floor as holes. Every court row needs ordinary floor support >=0.10.".into(),
     ];
     if ctx.git.dirty {
         notes.push("working tree differs from the commit".into());
@@ -1517,6 +1636,46 @@ fn reflection_metric(total: &Sums) -> Metric {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suppressed_frames_keep_full_denominators_and_cannot_become_a_matte_pass() {
+        let fp = Footprint {
+            width: 4,
+            height: 1,
+            mask: vec![1; 4],
+            field_xy: vec![[0.0; 2]; 4],
+            count: 4,
+        };
+        let cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(1),
+        );
+        let truth = [65535, 0, 0, 0];
+        let reflection = [0, 0, 0, 65535];
+        let matte = [0, 65535, 65535, 0];
+        let mut sums = Sums::default();
+        for confidence in [1.0, 0.0] {
+            accumulate(&mut sums, &fp, &truth, &matte, &cam, &[], Some(&reflection));
+            accumulate_output(
+                &mut sums,
+                &fp,
+                &truth,
+                &matte,
+                Some(&reflection),
+                confidence,
+            );
+        }
+        assert_eq!(sums.frames, 2);
+        assert_eq!(sums.footprint, 8);
+        assert_eq!(sums.field_holes(), 0.0, "raw key alone would pass");
+        assert_eq!(sums.output_holes / sums.footprint as f64, 0.25);
+        assert!(sums.output_holes / sums.footprint as f64 > FIELD_HOLES_LIMIT);
+        assert_eq!(sums.suppressed_frames, 1);
+        assert_eq!(sums.suppressed_footprint, 4);
+        assert_eq!(sums.ordinary_floor, 4.0);
+        let mut merged = Sums::default();
+        merged.merge(&sums);
+        assert_eq!(merged, sums);
+    }
 
     #[test]
     fn court_reflection_is_a_reported_ratio_without_a_gate() {

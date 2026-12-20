@@ -75,7 +75,7 @@ fn e0_sustained_original_tan_majority_cannot_become_a_supported_light_step() {
     let (view, mut pic, raw) = scene(1.0, 0.0, 0, 0.0, true);
     cover(&mut pic, 9, [560, 480, 540]);
     let mut hold = LightingHold::default();
-    for n in 1..=HOLD_FRAMES + 2 {
+    for n in 1..=40 {
         let (fit, _) = observe(&view, &pic, &raw);
         let state = hold.update(fit.correction);
         assert!(identity_or_hold(state.correction), "frame{n}: {state:?}");
@@ -198,6 +198,46 @@ fn e0_four_clean_budget_boundary_patches_must_hold_or_stay_bounded() {
     } else {
         assert_eq!(state.held_frames, 1);
     }
+}
+
+/// Reset contract: two physical explanations require an immediate alarm, not
+/// thirty frames of silently treating the stored identity as verified.
+#[test]
+fn e0_two_feasible_explanations_alarm_on_the_first_frame() {
+    let (view, mut pic, raw) = scene(1.0, 0.0, 0, 0.0, true);
+    cover(&mut pic, 8, [434, 488, 512]);
+    let (fit, detail) = observe(&view, &pic, &raw);
+    // Both groups really support a different physical correction. This checks
+    // the fixture itself rather than assuming a jersey colour proves it.
+    let alternatives = [
+        Correction {
+            gain: [370.0 / 336.0, 1.0, 1.0],
+            offset: [64.0 * (1.0 - 370.0 / 336.0), 8.0, -8.0],
+        },
+        Correction::IDENTITY,
+    ];
+    for (group, correction) in alternatives.iter().enumerate() {
+        assert!(correction.check().is_ok());
+        for patch in &detail.patches[group * 8..(group + 1) * 8] {
+            for ch in 0..3 {
+                let residual = (f64::from(correction.gain[ch]) * patch.plate_median[ch]
+                    + f64::from(correction.offset[ch])
+                    - patch.frame_median[ch])
+                    .abs();
+                assert!(residual <= patch.consensus_budget_codes[ch]);
+            }
+        }
+    }
+    assert!(
+        fit.correction.is_none(),
+        "competing feasible explanations: {fit:?}"
+    );
+    let state = LightingHold::default().update(fit.correction);
+    assert_eq!(state.held_frames, 1);
+    assert!(
+        state.alarm,
+        "ambiguity must alarm on its first frame: {state:?}"
+    );
 }
 
 /// D-050 qualified bound: inlier-only coherent shifts are bounded, not identity.

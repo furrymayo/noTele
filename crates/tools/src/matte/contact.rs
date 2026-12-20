@@ -198,7 +198,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             rows.push(vec![
                 sheet::picture_tile(&planar),
                 sheet::matte_tile(&keyed.matte, w as usize, h as usize),
-                sheet::stripe_tile(&planar, &keyed.matte, &stripe),
+                sheet::stripe_tile(&planar, &keyed.output_matte(), &stripe),
             ]);
         }
     }
@@ -290,7 +290,7 @@ fn venue_sheet(args: &Args, clips: &[PathBuf], venue: &Path) -> Result<bool, Str
             rows.push(vec![
                 sheet::picture_tile(&planar),
                 sheet::matte_tile(&keyed.matte, planar.width as usize, planar.height as usize),
-                sheet::stripe_tile(&planar, &keyed.matte, &stripe),
+                sheet::stripe_tile(&planar, &keyed.output_matte(), &stripe),
             ]);
         }
         if let Some(s) = session {

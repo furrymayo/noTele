@@ -1,5 +1,7 @@
 //! Patch-balanced robust scalar fitting, with no temporal or per-pixel state.
 use super::*;
+#[path = "feasibility.rs"]
+mod feasibility;
 
 const NOISE_FLOOR_CODES: f64 = 6.0;
 const NORMAL_MAD: f64 = 1.4826;
@@ -110,6 +112,7 @@ pub(super) fn fit(
     views: &[&PlateView],
     colour_raw: &[f32],
     mut detail: Option<&mut FitDiagnostics>,
+    params: Option<&DifferenceParams>,
 ) -> Result<Fit, PlateError> {
     let count = views
         .len()
@@ -245,31 +248,6 @@ pub(super) fn fit(
     if let Some(d) = detail.as_deref_mut() {
         d.consensus_rejected = rejected.iter().filter(|r| **r).count();
     }
-    if let Some((alternative, _, _, _)) = solve(&summaries, &rejected) {
-        let alternative_inliers = summaries
-            .iter()
-            .zip(&rejected)
-            .filter(|(s, r)| {
-                **r && (0..3).all(|ch| {
-                    let error = s.f[ch]
-                        - (f64::from(alternative.gain[ch]) * s.p[ch]
-                            + f64::from(alternative.offset[ch]));
-                    error.abs() <= NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch]
-                })
-            })
-            .count();
-        if let Some(d) = detail.as_deref_mut() {
-            d.alternative = Some(alternative);
-            d.alternative_inliers = alternative_inliers;
-        }
-        if alternative_inliers >= MIN_PATCHES {
-            fit.unsupported_reason = "ambiguous_majority";
-            if let Some(d) = detail {
-                d.failure_reason = "ambiguous_majority";
-            }
-            return Ok(fit);
-        }
-    }
     if fit.patches_used < MIN_PATCHES {
         if let Some(d) = detail {
             d.failure_reason = "fewer_than_four_consensus_patches";
@@ -295,6 +273,63 @@ pub(super) fn fit(
             d.failure_reason = "gain_bounds_or_nonfinite";
         }
         return Ok(fit);
+    }
+    // A refit can change which observations it supports. Never certify the
+    // final proposal with the initial point estimate's inlier mask.
+    for (s, u) in summaries.iter().zip(&mut usable) {
+        *u &= (0..3).all(|ch| {
+            (s.f[ch] - (f64::from(c.gain[ch]) * s.p[ch] + f64::from(c.offset[ch]))).abs()
+                <= NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch]
+        });
+    }
+    fit.patches_used = usable.iter().filter(|u| **u).count();
+    if fit.patches_used < MIN_PATCHES {
+        if let Some(d) = detail {
+            d.failure_reason = "fewer_than_four_final_inliers";
+        }
+        return Ok(fit);
+    }
+    match feasibility::competing(&summaries, &admitted, c) {
+        feasibility::Decision::Conflict(alternative) => {
+            fit.unsupported_reason = "ambiguous_majority";
+            if let Some(d) = detail {
+                d.failure_reason = "ambiguous_majority";
+                d.alternative = Some(alternative);
+                // The witness is a feasibility result on exactly four joint
+                // observations, not a second point fit's estimated support.
+                d.alternative_inliers = MIN_PATCHES;
+            }
+            return Ok(fit);
+        }
+        feasibility::Decision::Exhausted => {
+            fit.unsupported_reason = "feasibility_budget_exhausted";
+            if let Some(d) = detail {
+                d.failure_reason = "feasibility_budget_exhausted";
+            }
+            return Ok(fit);
+        }
+        feasibility::Decision::Clear => {}
+    }
+    if let Some(params) = params {
+        let mut ranges = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+        for view in views {
+            for (i, valid) in view.valid.iter().enumerate() {
+                if *valid != 0 {
+                    for (ch, value) in [view.y[i], view.cb[i], view.cr[i]].into_iter().enumerate() {
+                        ranges[ch][0] = ranges[ch][0].min(f64::from(value));
+                        ranges[ch][1] = ranges[ch][1].max(f64::from(value));
+                    }
+                }
+            }
+        }
+        let reason = feasibility::prediction_reason(&summaries, &admitted, c, ranges, params);
+        if !reason.is_empty() {
+            fit.unsupported_reason = reason;
+            if let Some(d) = detail {
+                d.failure_reason = reason;
+            }
+            return Ok(fit);
+        }
     }
     fit.correction = Some(c);
     fit.offset_only = offset_only;
