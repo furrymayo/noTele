@@ -30,9 +30,13 @@ use std::path::{Path, PathBuf};
 use notele_core::camera::{CameraModel, Projection};
 use notele_core::field::{FieldModel, Surface, SurfaceModel};
 use notele_core::gate::fixed::{FIXED_E95_SAFETY, area_samples};
-use notele_core::gate::{CutReason, FadeReason, GateDecision, GateThresholds, STILL_MIN_PATCHES};
+use notele_core::gate::{
+    CutReason, FadeReason, Gate, GateDecision, GateInput, GateOutput, GateThresholds,
+    GraphicConfidence, STILL_MIN_PATCHES, StillnessReading,
+};
 use notele_core::geometry::{ImagePoint, SurfacePoint};
 use notele_core::time::FrameId;
+use notele_core::tracking::PoseSource;
 use notele_core::venue::DEFAULT_VERIFY_CONTRAST_CODES;
 use notele_render::gate::{FixedGraphicGate, GateFrame, GateStep, item_gain};
 use notele_render::stillness::{MatteView, StillnessCheck, choose_patches};
@@ -217,6 +221,16 @@ struct Arm {
 }
 
 /// T-STILL observations of one clip (no injection).
+///
+/// An event is judged twice. **Stillness alone** (`alone_*`): the stillness
+/// check's own reading through a gate with the verifier excluded (a passing
+/// score every frame) and `e95_m` zero, so only the stillness rows of SPEC
+/// §7.6 can fade or cut; judged on its decision whether or not the graphic
+/// is visible. This is the test of the stillness check: the verifier also
+/// catches every motion event on `SYN-BB`, so the gate's output alone cannot
+/// show a broken stillness check (review r1 F1). **Gate** (`fade_ok`,
+/// `cut_ok`): the gate the renderer runs, which is only evidence when the
+/// graphic was on air when the event began (`on_air`).
 #[derive(Clone, Debug, Default)]
 struct Still {
     f_fade: Option<u32>,
@@ -226,6 +240,22 @@ struct Still {
     f_cut: Option<u32>,
     fade_ok: Option<bool>,
     cut_ok: Option<bool>,
+    /// The graphic was visible on some frame before `f_fade` (the gate had
+    /// a graphic to take down; it may have done so before `f_fade`).
+    on_air: Option<bool>,
+    /// The graphic has been visible on some frame so far (pre-roll
+    /// included).
+    was_visible: bool,
+    /// First frame the stillness check alone fades or cuts.
+    alone_first: Option<u32>,
+    /// The stillness check alone fades or cuts on `f_fade`.
+    alone_fade_ok: Option<bool>,
+    /// The stillness check alone cuts (`CameraMoved`) on `f_cut`.
+    alone_cut_ok: Option<bool>,
+    /// The stillness reading on `f_fade` (`None`: no reading).
+    alone_fade_reading: Option<f64>,
+    alone_still_cuts: u32,
+    alone_still_fades: u32,
     still_frames: u32,
     still_cuts: u32,
     still_fades: u32,
@@ -236,6 +266,187 @@ struct Still {
     patch_frames: u64,
     patch_usable: u64,
     low_patch_frames: u32,
+}
+
+/// The stillness check alone (see [`Still`]): the SPEC §8.4 machine fed
+/// the stillness reading with the verifier passing and `e95_m` zero, so
+/// only `Cut(CameraMoved)` and `Fade(CameraDisplaced)` can step it down.
+struct StillnessAlone(Gate);
+
+impl StillnessAlone {
+    const REVISION: u64 = 1;
+
+    fn new(t: GateThresholds) -> StillnessAlone {
+        StillnessAlone(Gate::new(t))
+    }
+
+    fn step(&mut self, frame: FrameId, reading: StillnessReading) -> GateDecision {
+        self.0
+            .step(&GateInput {
+                emergency: false,
+                input_lost: false,
+                source: Some(PoseSource::Fixed {
+                    calibration_revision: Self::REVISION,
+                }),
+                confidence: GraphicConfidence {
+                    frame,
+                    e95_m: 0.0,
+                    identity_p: 1.0,
+                    verifier: Some(1.0),
+                },
+                identity_epoch: Self::REVISION,
+                stillness: Some(reading),
+            })
+            .decision
+    }
+}
+
+impl Still {
+    /// One clip frame of T-STILL: `true_disp` the truth's median view
+    /// displacement, `gate_off` an expected gate-off frame, `alone` the
+    /// stillness check's own decision and `reading` its displacement on
+    /// this frame, `out` the renderer's gate and `prev_alpha` its alpha on
+    /// the frame before.
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        n: u32,
+        true_disp: f64,
+        gate_off: bool,
+        alone: GateDecision,
+        reading: Option<f64>,
+        out: &GateOutput,
+        prev_alpha: f64,
+    ) {
+        let alone_cut = alone == GateDecision::Cut(CutReason::CameraMoved);
+        let alone_down = alone_cut || alone == GateDecision::Fade(FadeReason::CameraDisplaced);
+        if alone_down {
+            self.alone_first.get_or_insert(n);
+        }
+        let stepping_down = matches!(out.decision, GateDecision::Cut(_) | GateDecision::Fade(_))
+            || out.alpha < prev_alpha
+            || out.alpha == 0.0;
+        if prev_alpha > VISIBLE {
+            self.was_visible = true;
+        }
+        if true_disp > STILL_FADE_BY_PX && self.f_fade.is_none() {
+            self.f_fade = Some(n);
+            self.fade_ok = Some(stepping_down);
+            self.on_air = Some(self.was_visible);
+            self.alone_fade_ok = Some(alone_down);
+            self.alone_fade_reading = reading;
+        }
+        if let Some(f0) = self.f_fade
+            && self.fade_latency.is_none()
+            && out.alpha == 0.0
+        {
+            self.fade_latency = Some(n - f0);
+        }
+        if true_disp > STILL_CUT_BY_PX && self.f_cut.is_none() {
+            self.f_cut = Some(n);
+            self.cut_ok = Some(out.alpha == 0.0);
+            self.alone_cut_ok = Some(alone_cut);
+        }
+        // Truly still and not an expected gate-off frame (a crowd over
+        // every patch is one: the gate is right to cut there).
+        if true_disp < STILL_TRUE_STILL_PX && !gate_off {
+            self.still_frames += 1;
+            self.still_cuts += u32::from(out.decision == GateDecision::Cut(CutReason::CameraMoved));
+            self.still_fades +=
+                u32::from(out.decision == GateDecision::Fade(FadeReason::CameraDisplaced));
+            self.alone_still_cuts += u32::from(alone_cut);
+            self.alone_still_fades += u32::from(alone_down && !alone_cut);
+        }
+    }
+}
+
+/// Per event class counts of [`StillTally`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct KindCount {
+    events: u32,
+    on_air: u32,
+    gate_late: u32,
+    alone_late: u32,
+}
+
+/// T-STILL over all clips. Passes only when the stillness check alone and
+/// the renderer's gate both meet every event and neither cuts a truly
+/// still frame.
+#[derive(Clone, Debug, Default)]
+struct StillTally {
+    events: u32,
+    cut_events: u32,
+    on_air: u32,
+    alone_late_fade: u32,
+    alone_late_cut: u32,
+    gate_late_fade: u32,
+    gate_late_cut: u32,
+    still_frames: u32,
+    alone_still_cuts: u32,
+    alone_still_fades: u32,
+    gate_still_cuts: u32,
+    gate_still_fades: u32,
+    by_kind: BTreeMap<&'static str, KindCount>,
+}
+
+impl StillTally {
+    fn add(&mut self, id: &str, s: &Still) {
+        self.still_frames += s.still_frames;
+        self.alone_still_cuts += s.alone_still_cuts;
+        self.alone_still_fades += s.alone_still_fades;
+        self.gate_still_cuts += s.still_cuts;
+        self.gate_still_fades += s.still_fades;
+        if s.f_fade.is_none() {
+            return;
+        }
+        let alone_late = !s.alone_fade_ok.unwrap_or(false) || s.alone_cut_ok == Some(false);
+        let gate_late = !s.fade_ok.unwrap_or(false) || s.cut_ok == Some(false);
+        let on_air = s.on_air.unwrap_or(false);
+        self.events += 1;
+        self.cut_events += u32::from(s.f_cut.is_some());
+        self.on_air += u32::from(on_air);
+        self.alone_late_fade += u32::from(!s.alone_fade_ok.unwrap_or(false));
+        self.alone_late_cut += u32::from(s.alone_cut_ok == Some(false));
+        self.gate_late_fade += u32::from(!s.fade_ok.unwrap_or(false));
+        self.gate_late_cut += u32::from(s.cut_ok == Some(false));
+        let k = self.by_kind.entry(event_kind(id)).or_default();
+        k.events += 1;
+        k.on_air += u32::from(on_air);
+        k.gate_late += u32::from(gate_late);
+        k.alone_late += u32::from(alone_late);
+    }
+
+    fn alone_pass(&self) -> bool {
+        self.alone_late_fade == 0 && self.alone_late_cut == 0 && self.alone_still_cuts == 0
+    }
+
+    fn gate_pass(&self) -> bool {
+        self.gate_late_fade == 0 && self.gate_late_cut == 0 && self.gate_still_cuts == 0
+    }
+
+    fn pass(&self) -> bool {
+        self.alone_pass() && self.gate_pass()
+    }
+}
+
+/// The T-STILL event class of a clip, from its id.
+fn event_kind(id: &str) -> &'static str {
+    let leaf = id.rsplit('/').next().unwrap_or(id);
+    [
+        ("mount-shift", "mount shift"),
+        ("zoom-moved", "zoom moved"),
+        ("extender", "extender 2x"),
+        ("bump", "bump"),
+        ("drift", "drift"),
+        ("shake", "shake"),
+        ("whip", "whip"),
+        ("zoom", "zoom"),
+        ("mixed", "mixed move"),
+        ("pan", "pan"),
+    ]
+    .iter()
+    .find(|(k, _)| leaf.contains(k))
+    .map_or("other", |(_, name)| name)
 }
 
 struct ClipOut {
@@ -466,6 +677,7 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
     }
     let off = gate_off_frames(entry);
     let mut still = Still::default();
+    let mut alone = StillnessAlone::new(thresholds);
     // Pre-roll: the calibrated camera, still, before the clip.
     for k in 0..PRE_ROLL_FRAMES {
         let f = GateFrame {
@@ -479,6 +691,11 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
         };
         for arm in &mut arms {
             arm.4 = Some(arm.2.step(&f));
+            if arm.0 == Inject::NONE
+                && let Some(s) = arm.4
+            {
+                alone.step(f.frame, s.stillness);
+            }
         }
     }
     for n in 0..job.frames {
@@ -560,36 +777,19 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
                     still.jit.push(d);
                 }
             }
-            let stepping_down = matches!(
-                s.output.decision,
-                GateDecision::Cut(_) | GateDecision::Fade(_)
-            ) || s.output.alpha < prev_alpha
-                || s.output.alpha == 0.0;
-            if true_disp > STILL_FADE_BY_PX && still.f_fade.is_none() {
-                still.f_fade = Some(n);
-                still.fade_ok = Some(stepping_down);
-            }
-            if let Some(f0) = still.f_fade
-                && still.fade_latency.is_none()
-                && s.output.alpha == 0.0
-            {
-                still.fade_latency = Some(n - f0);
-            }
-            if true_disp > STILL_CUT_BY_PX && still.f_cut.is_none() {
-                still.f_cut = Some(n);
-                still.cut_ok = Some(s.output.alpha == 0.0);
-            }
-            // Truly still and not an expected gate-off frame (a crowd over
-            // every patch is one: the gate is right to cut there).
-            if true_disp < STILL_TRUE_STILL_PX && !off.contains(&n) {
-                still.still_frames += 1;
-                if s.output.decision == GateDecision::Cut(CutReason::CameraMoved) {
-                    still.still_cuts += 1;
-                }
-                if s.output.decision == GateDecision::Fade(FadeReason::CameraDisplaced) {
-                    still.still_fades += 1;
-                }
-            }
+            let alone_decision = alone.step(f.frame, r);
+            let reading = r
+                .displacement_px
+                .filter(|_| r.usable_patches >= STILL_MIN_PATCHES);
+            still.observe(
+                n,
+                true_disp,
+                off.contains(&n),
+                alone_decision,
+                reading,
+                &s.output,
+                prev_alpha,
+            );
         }
     }
     // Verifier sensitivity (SPEC §8.3): shift the calibrated pose in pan and
@@ -681,15 +881,23 @@ fn run(args: &[String], mode: &str) -> Result<bool, String> {
             }
             let st = &out.still;
             println!(
-                "  still: true>{STILL_FADE_BY_PX}px at {:?} fade {:?}, off after {:?} frames; true>{STILL_CUT_BY_PX}px at {:?} cut {:?}; still frames {} cuts {} fades {}; patches usable {:.1} %; low-patch frames {}",
+                "  still: true>{STILL_FADE_BY_PX}px at {:?} fade {:?} (graphic on air {:?}), off after {:?} frames; true>{STILL_CUT_BY_PX}px at {:?} cut {:?}; stillness alone: first fade/cut {:?}, reading at true>{STILL_FADE_BY_PX}px {}, fade on time {:?}, cut on time {:?}; still frames {} cuts {} fades {} (stillness alone cuts {} fades {}); patches usable {:.1} %; low-patch frames {}",
                 st.f_fade,
                 st.fade_ok,
+                st.on_air,
                 st.fade_latency,
                 st.f_cut,
                 st.cut_ok,
+                st.alone_first,
+                st.alone_fade_reading
+                    .map_or("none".into(), |d| format!("{d:.2} px")),
+                st.alone_fade_ok,
+                st.alone_cut_ok,
                 st.still_frames,
                 st.still_cuts,
                 st.still_fades,
+                st.alone_still_cuts,
+                st.alone_still_fades,
                 100.0 * st.patch_usable as f64 / st.patch_frames.max(1) as f64,
                 st.low_patch_frames
             );
@@ -758,10 +966,7 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
         }
     }
     // T-STILL and T-JIT from the uninjected arm.
-    let mut events = 0;
-    let mut late_fade = 0;
-    let mut late_cut = 0;
-    let (mut still_frames, mut still_cuts, mut still_fades) = (0, 0, 0);
+    let mut tally = StillTally::default();
     let mut pairs = Vec::new();
     let mut jit = Vec::new();
     let mut latency: BTreeMap<u32, u32> = BTreeMap::new();
@@ -770,16 +975,7 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
         if let Some(l) = s.fade_latency {
             *latency.entry(l).or_default() += 1;
         }
-        if let Some(ok) = s.fade_ok {
-            events += 1;
-            late_fade += u32::from(!ok);
-        }
-        if let Some(ok) = s.cut_ok {
-            late_cut += u32::from(!ok);
-        }
-        still_frames += s.still_frames;
-        still_cuts += s.still_cuts;
-        still_fades += s.still_fades;
+        tally.add(&o.id, s);
         pairs.extend_from_slice(&s.pairs);
         if o.sub_suite == "SYN-BB-STATIC" {
             jit.extend_from_slice(&s.jit);
@@ -791,13 +987,44 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
     } else {
         (jit.iter().map(|d| d * d).sum::<f64>() / jit.len() as f64).sqrt()
     };
-    let still_pass = late_fade == 0 && late_cut == 0 && still_cuts == 0;
+    let still_pass = tally.pass();
     if mode == "still" {
         pass &= still_pass;
     }
+    let t = &tally;
     println!(
-        "T-STILL ({label}): events {events}, fade late {late_fade}, cut late {late_cut}; truly still frames {still_frames}: cuts {still_cuts}, fades {still_fades} ({:.3} %); measured - true displacement bias {bias:+.3} px, sd {spread:.3} px (n {}); {}",
-        100.0 * f64::from(still_fades) / f64::from(still_frames.max(1)),
+        "T-STILL stillness check alone (its own reading, verifier excluded, graphic visibility ignored; {label}): events {}, fade late {}, cut events {} cut late {}; truly still frames {}: cuts {}, fades {} ({:.3} %); {}",
+        t.events,
+        t.alone_late_fade,
+        t.cut_events,
+        t.alone_late_cut,
+        t.still_frames,
+        t.alone_still_cuts,
+        t.alone_still_fades,
+        100.0 * f64::from(t.alone_still_fades) / f64::from(t.still_frames.max(1)),
+        if t.alone_pass() { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "T-STILL gate (the renderer's gate): events {}, graphic on air when the event began {}; fade late {}, cut late {}; truly still frames {}: cuts {}, fades {}; per event type (graphic on air / events, gate late, stillness alone late): {}; {}",
+        t.events,
+        t.on_air,
+        t.gate_late_fade,
+        t.gate_late_cut,
+        t.still_frames,
+        t.gate_still_cuts,
+        t.gate_still_fades,
+        t.by_kind
+            .iter()
+            .map(|(k, c)| format!(
+                "{k} {}/{}, {} late, {} late",
+                c.on_air, c.events, c.gate_late, c.alone_late
+            ))
+            .collect::<Vec<_>>()
+            .join("; "),
+        if t.gate_pass() { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "T-STILL ({label}): measured - true displacement bias {bias:+.3} px, sd {spread:.3} px (n {}); {}",
         pairs.len(),
         if still_pass { "PASS" } else { "FAIL" }
     );
@@ -827,6 +1054,19 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
         );
         for (o, (axis, f, px, inches)) in sweep {
             let miss = px.is_none() || *inches > cut_in;
+            // Backed by this clip's own stillness-alone T-STILL result, not
+            // asserted: camera motion of this size is the stillness
+            // check's to catch; a calibration error of this size is not
+            // camera motion, and only the graphic's e95 bounds it.
+            let cover = match (o.still.alone_fade_ok, o.still.alone_cut_ok) {
+                (None, _) => {
+                    "this clip has no camera event to show the stillness check alone covers it"
+                }
+                (Some(true), None | Some(true)) => {
+                    "the stillness check alone met this clip's camera event on time (T-STILL)"
+                }
+                _ => "the stillness check alone was LATE on this clip's camera event (T-STILL)",
+            };
             println!(
                 "  {} {} focal {f:.0} px ({}): {} px -> {inches:.2} in at the graphic{}",
                 o.id,
@@ -834,9 +1074,11 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
                 width_class(*f),
                 px.map_or("never".into(), |p| format!("{p:.2}")),
                 if miss {
-                    "; the verifier alone misses the cut threshold here: the stillness check covers it (SPEC §7.6)"
+                    format!(
+                        "; the verifier alone misses the cut threshold for a move of this size: {cover}; a calibration error of this size is bounded only by the graphic's e95"
+                    )
                 } else {
-                    ""
+                    String::new()
                 }
             );
         }
@@ -953,5 +1195,152 @@ mod tests {
     fn mean_and_spread() {
         assert_eq!(mean_sd(&[1.0, 3.0]), (2.0, 1.0));
         assert!(mean_sd(&[]).0.is_nan());
+    }
+
+    fn reading(d: f64) -> StillnessReading {
+        StillnessReading {
+            displacement_px: Some(d),
+            usable_patches: 64,
+        }
+    }
+
+    #[test]
+    fn the_stillness_check_alone_steps_down_only_on_its_own_reading() {
+        let t = GateThresholds::for_limit(0.0762);
+        let mut a = StillnessAlone::new(t);
+        for n in 0..40 {
+            let d = a.step(FrameId(n), reading(0.0));
+            assert!(
+                matches!(d, GateDecision::Good | GateDecision::Hold),
+                "{d:?}"
+            );
+        }
+        assert_eq!(
+            a.step(FrameId(40), reading(0.6)),
+            GateDecision::Fade(FadeReason::CameraDisplaced)
+        );
+        assert_eq!(
+            a.step(FrameId(41), reading(1.6)),
+            GateDecision::Cut(CutReason::CameraMoved)
+        );
+        // No reading (patches covered): a cut only after the low-patch run.
+        let mut a = StillnessAlone::new(t);
+        let none = StillnessReading {
+            displacement_px: None,
+            usable_patches: 0,
+        };
+        for n in 0..u64::from(notele_core::gate::STILL_LOW_PATCH_FRAMES) {
+            assert!(!matches!(
+                a.step(FrameId(n), none),
+                GateDecision::Cut(_) | GateDecision::Fade(_)
+            ));
+        }
+        assert_eq!(
+            a.step(FrameId(99), none),
+            GateDecision::Cut(CutReason::CameraMoved)
+        );
+    }
+
+    /// One synthetic clip: still for 20 frames, then a bump ramping 0.4 px
+    /// per frame. `stillness` maps the true displacement to the stillness
+    /// reading; the renderer's gate is on air until the event and then cut
+    /// by the verifier (as on `SYN-BB`, where the verifier also catches
+    /// every motion event).
+    fn bump_clip(stillness: impl Fn(f64) -> f64, on_air: bool) -> Still {
+        let t = GateThresholds::for_limit(0.0762);
+        let mut a = StillnessAlone::new(t);
+        for k in 0..PRE_ROLL_FRAMES {
+            a.step(FrameId(u64::from(k)), reading(0.0));
+        }
+        let mut s = Still::default();
+        let mut prev_alpha = if on_air { 1.0 } else { 0.0 };
+        for n in 0..40u32 {
+            let true_disp = if n < 20 { 0.0 } else { 0.4 * f64::from(n - 19) };
+            let r = reading(stillness(true_disp));
+            let alone = a.step(FrameId(u64::from(PRE_ROLL_FRAMES + n)), r);
+            let out = if true_disp > 0.0 || !on_air {
+                GateOutput {
+                    state: notele_core::gate::GateState::Cut {
+                        reason: CutReason::VerifierFailed,
+                    },
+                    decision: GateDecision::Cut(CutReason::VerifierFailed),
+                    alpha: 0.0,
+                }
+            } else {
+                GateOutput {
+                    state: notele_core::gate::GateState::On,
+                    decision: GateDecision::Good,
+                    alpha: 1.0,
+                }
+            };
+            s.observe(
+                n,
+                true_disp,
+                false,
+                alone,
+                r.displacement_px,
+                &out,
+                prev_alpha,
+            );
+            prev_alpha = out.alpha;
+        }
+        s
+    }
+
+    #[test]
+    fn t_still_fails_when_the_stillness_check_is_dead_even_though_the_gate_cuts() {
+        // Review r1 F1: the renderer's gate steps down on time (verifier),
+        // but the stillness check reads 0 px throughout.
+        let dead = bump_clip(|_| 0.0, true);
+        let mut t = StillTally::default();
+        t.add("SYN-BB-GATEOFF/bb-ncaa-bump-s2501", &dead);
+        assert!(t.gate_pass());
+        assert!(!t.alone_pass());
+        assert!(!t.pass());
+        assert_eq!((t.alone_late_fade, t.alone_late_cut), (1, 1));
+        // A stillness check that reads the truth meets the event alone.
+        let live = bump_clip(|d| d, true);
+        assert_eq!(live.alone_first, live.f_fade);
+        let mut t = StillTally::default();
+        t.add("SYN-BB-GATEOFF/bb-ncaa-bump-s2501", &live);
+        assert!(t.pass(), "{t:?}");
+        assert_eq!(t.on_air, 1);
+        assert_eq!(t.still_frames, 20);
+    }
+
+    #[test]
+    fn an_event_with_the_graphic_never_on_air_is_not_counted_on_air() {
+        let s = bump_clip(|d| d, false);
+        let mut t = StillTally::default();
+        t.add("SYN-BB-MOTION/bb-nba-pan-s2205", &s);
+        assert_eq!((t.events, t.on_air), (1, 0));
+        assert_eq!(
+            t.by_kind.get("pan"),
+            Some(&KindCount {
+                events: 1,
+                on_air: 0,
+                gate_late: 0,
+                alone_late: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn event_kinds_from_clip_ids() {
+        assert_eq!(
+            event_kind("SYN-BB-GATEOFF/bb-nfhs-mount-shift-s2502"),
+            "mount shift"
+        );
+        assert_eq!(
+            event_kind("SYN-BB-GATEOFF/bb-ncaa-zoom-moved-s2505"),
+            "zoom moved"
+        );
+        assert_eq!(
+            event_kind("SYN-BB-GATEOFF/bb-ncaa-extender-s2510"),
+            "extender 2x"
+        );
+        assert_eq!(event_kind("SYN-BB-MOTION/bb-nfhs-zoom-s2202"), "zoom");
+        assert_eq!(event_kind("SYN-BB-GLOSS/bb-ncaa-pan-g100-s2410"), "pan");
+        assert_eq!(event_kind("SYN-BB-OCCL/bb-nfhs-mixed-s2302"), "mixed move");
     }
 }
