@@ -206,6 +206,38 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
 }
 
 #[test]
+fn marking_bias_is_one_offset_per_marking_shared_by_every_frame() {
+    let (_, idx) = ncaa();
+    let base = sample_annotations(&idx);
+    let mut a = base.clone();
+    simulate::add_marking_bias(&mut a, 1.0, 7);
+    let mut b = base.clone();
+    simulate::add_marking_bias(&mut b, 1.0, 7);
+    assert_eq!(a, b, "same bias seed, same file");
+    let mut c = base.clone();
+    simulate::add_marking_bias(&mut c, 1.0, 8);
+    assert_ne!(a, c, "another bias seed, another bias");
+    // Every sample of one trace moves by the same vector.
+    let mut moved = Vec::new();
+    for (n, fa) in &a.frames {
+        for (t, t0) in fa.traces.iter().zip(&base.frames[n].traces) {
+            for (p, p0) in t.samples.iter().zip(&t0.samples) {
+                moved.push((t.marking.clone(), p.u - p0.u, p.v - p0.v));
+            }
+        }
+    }
+    assert!(!moved.is_empty());
+    for (m, du, dv) in &moved {
+        let first = moved.iter().find(|x| &x.0 == m).unwrap();
+        assert!((du - first.1).abs() < 1e-9 && (dv - first.2).abs() < 1e-9);
+        assert!(du.abs() + dv.abs() > 0.0);
+    }
+    let mut z = base.clone();
+    simulate::add_marking_bias(&mut z, 0.0, 7);
+    assert_eq!(z, base, "zero bias changes nothing");
+}
+
+#[test]
 fn format_round_trips_bit_exact_and_deterministic() {
     let (_, idx) = ncaa();
     let a = sample_annotations(&idx);

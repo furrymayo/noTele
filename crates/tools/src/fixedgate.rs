@@ -786,7 +786,11 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
         }
     }
     let (bias, spread) = mean_sd(&pairs.iter().map(|(m, t)| m - t).collect::<Vec<_>>());
-    let jit_rms = (jit.iter().map(|d| d * d).sum::<f64>() / jit.len().max(1) as f64).sqrt();
+    let jit_rms = if jit.is_empty() {
+        f64::NAN
+    } else {
+        (jit.iter().map(|d| d * d).sum::<f64>() / jit.len() as f64).sqrt()
+    };
     let still_pass = late_fade == 0 && late_cut == 0 && still_cuts == 0;
     if mode == "still" {
         pass &= still_pass;
@@ -876,6 +880,9 @@ pub fn still_main(args: &[String]) -> Result<bool, String> {
 /// (the `fixed-pose floor e95 map` lines of the held-out evaluation).
 pub fn confcal_main(args: &[String]) -> Result<bool, String> {
     let mut rest = Vec::new();
+    let mut graphics: Option<PathBuf> = None;
+    let mut venue: Option<PathBuf> = None;
+    let mut annotations: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(x) = it.next() {
         if x == "--pose" {
@@ -887,21 +894,44 @@ pub fn confcal_main(args: &[String]) -> Result<bool, String> {
                     ));
                 }
             }
+        } else if x == "--graphics" {
+            graphics = Some(PathBuf::from(it.next().ok_or("--graphics: missing file")?));
         } else {
+            if x == "--venue" || x == "--annotations" {
+                let v = it.next().ok_or(format!("{x}: missing path"))?;
+                if x == "--venue" {
+                    venue = Some(PathBuf::from(v));
+                } else {
+                    annotations = Some(PathBuf::from(v));
+                }
+                rest.push(x.clone());
+                rest.push(v.clone());
+                continue;
+            }
             rest.push(x.clone());
         }
     }
-    if !rest.iter().any(|a| a == "--venue") {
+    let (Some(venue), Some(annotations)) = (venue, annotations) else {
         return Err(
-            "eval confcal --pose fixed needs --venue <venue.toml> --annotations <dir>".into(),
+            "eval confcal --pose fixed needs --venue <venue.toml> --annotations <dir> [--graphics <file>]"
+                .into(),
         );
-    }
+    };
     println!(
-        "T-CONFCAL (fixed pose, court): held-out floor-equivalent error against the venue's floor e95 map (full joint covariance, 2D rule), counted at 1x, 1.5x and 2x; the floor-equivalent error includes annotation noise, so it is an upper bound on the true error"
+        "T-CONFCAL (fixed pose, court): held-out floor-equivalent error against the venue's floor e95 map (full joint covariance, 2D rule), judged on the published value (map x safety factor); the floor-equivalent error adds annotation noise but cannot see a snap bias the held-out frames share with the tuning frames, so the synthetic truth check below is the honesty test"
     );
     let mut all = vec!["--hand".to_owned()];
     all.extend(rest);
-    crate::calibrate::acc_real_main(&all)
+    let held_out = crate::calibrate::confcal_held_out_main(&all)?;
+    let maps = crate::calibrate::confcal::fixed_maps(&venue, &annotations, graphics.as_deref())
+        .inspect_err(|e| eprintln!("eval confcal refused: {e}"))
+        .unwrap_or(false);
+    println!(
+        "eval confcal: held-out {}, maps {}",
+        if held_out { "PASS" } else { "FAIL" },
+        if maps { "PASS" } else { "FAIL" }
+    );
+    Ok(held_out && maps)
 }
 
 #[cfg(test)]

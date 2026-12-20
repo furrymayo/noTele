@@ -377,6 +377,43 @@ pub fn simulate(
     (a, counts)
 }
 
+/// Evidence switch (card M3-07): adds a shared bias to every placed
+/// position, one 2D offset per marking (traces) or per feature (crossings,
+/// centres), the same in every frame and in every file made with the same
+/// `bias_seed`, normal with `sigma_px` per axis. This is how a snap bias
+/// that does not average out over a locked shot (D-049's between-cluster
+/// term) is put into synthetic evidence; real annotations never use it.
+pub fn add_marking_bias(a: &mut Annotations, sigma_px: f64, bias_seed: u64) {
+    if sigma_px <= 0.0 {
+        return;
+    }
+    let offset = |key: &str| {
+        let d = notele_core::hash::sha256(key.as_bytes());
+        let mut rng =
+            Rng(bias_seed ^ u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]));
+        let gauss = |rng: &mut Rng| {
+            let u1 = rng.unit().max(f64::MIN_POSITIVE);
+            let u2 = rng.unit();
+            (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        };
+        (sigma_px * gauss(&mut rng), sigma_px * gauss(&mut rng))
+    };
+    for fa in a.frames.values_mut() {
+        for s in &mut fa.spots {
+            let (du, dv) = offset(&s.feature.describe());
+            s.at.u += du;
+            s.at.v += dv;
+        }
+        for t in &mut fa.traces {
+            let (du, dv) = offset(&t.marking);
+            for p in &mut t.samples {
+                p.u += du;
+                p.v += dv;
+            }
+        }
+    }
+}
+
 /// Tag every annotated frame before writing the simulated file.
 pub fn set_shot(a: &mut Annotations, shot: Option<super::format::Shot>) {
     if let Some(shot) = shot {

@@ -317,7 +317,9 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                     let e95 = map.at(hit.x, hit.y);
                     if e95.is_finite() {
                         bin.map_e95_inches.push(e95 / 0.0254);
-                        for (k, f) in [1.0, 1.5, 2.0].into_iter().enumerate() {
+                        // The map value, the published value and twice it.
+                        let s = notele_core::gate::fixed::FIXED_E95_SAFETY;
+                        for (k, f) in [1.0, s, 2.0 * s].into_iter().enumerate() {
                             if metres.abs() > f * e95 {
                                 bin.map_exceeded[k] += 1;
                             }
@@ -423,8 +425,13 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                 .show_e95_m
                 / 0.0254;
             let showable = e.iter().filter(|v| safety * **v <= show_in).count();
+            // T-CONFCAL on held-out (ACCEPTANCE): the published value covers
+            // at least 95 %, none above twice it. The floor-equivalent error
+            // carries annotation noise, so this is judged on an upper bound.
+            let covered = n - bin.map_exceeded[1];
+            let map_ok = n == 0 || (covered as f64 >= 0.95 * n as f64 && bin.map_exceeded[2] == 0);
             report(format!(
-                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above 1x {} ({:.1} %), above 1.5x {}, above 2x {}; with the {safety} safety factor at or below the {show_in:.2} in show threshold: {showable} of {n}",
+                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above the map value {} ({:.1} %), above the published value (x{safety}) {}, above 2x published {}; with the {safety} safety factor at or below the {show_in:.2} in show threshold: {showable} of {n}{}",
                 bin.map_outside,
                 q(0.5),
                 q(0.0),
@@ -437,6 +444,41 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                 },
                 bin.map_exceeded[1],
                 bin.map_exceeded[2],
+                if o.judge_map {
+                    format!(
+                        "; T-CONFCAL held-out: published covers {covered} of {n} (>= 95 %), none above 2x: {}",
+                        verdict(map_ok)
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+            if o.judge_map {
+                pass &= map_ok;
+            }
+        }
+        if bin.floor_inches.n > 0 {
+            // D-054 option b: a confidence from the held-out residuals in
+            // the region the shot covers. Isotropic 2D Gaussian with the 1D
+            // floor-equivalent RMS per axis; 2.448 sigma is its 95 % radius
+            // (SPEC §8.2). Printed for comparison only: held-out frames of a
+            // locked shot share its snap bias, so on a shared bias this
+            // understates the true error (D-054 b, synthetic evidence).
+            let safety = notele_core::gate::fixed::FIXED_E95_SAFETY;
+            let show_in = notele_core::gate::GateThresholds::for_limit(set.sport.wrong_limit_m())
+                .show_e95_m
+                / 0.0254;
+            let e95 = 2.448 * bin.floor_inches.rms();
+            report(format!(
+                "  fixed-pose held-out-residual alternative (D-054 option b, rejected: not a confidence; 2.448 x the floor-equivalent RMS, isotropic 2D): e95 {e95:.3} in (held-out max {:.3} in, n {}); with the {safety} safety factor {:.3} in against the {show_in:.2} in show threshold: {}",
+                bin.floor_inches.max,
+                bin.floor_inches.n,
+                safety * e95,
+                if safety * e95 <= show_in {
+                    "would show"
+                } else {
+                    "would not show"
+                }
             ));
         }
         for (label, (n, sum, squares)) in &bin.marks {
