@@ -85,6 +85,9 @@ pub struct Pipeline {
     keyer: ColourKeyer,
     source: MatteSource,
     matte: Matte,
+    /// The picture's GPU buffer, rewritten in place each frame.
+    frame: Option<Frame>,
+    upload_scratch: Vec<u8>,
     images: ImageStore,
     loader: ImageLoader,
     /// Image ids and hashes in the store.
@@ -127,6 +130,8 @@ impl Pipeline {
             keyer,
             source,
             matte,
+            frame: None,
+            upload_scratch: Vec::new(),
             images: ImageStore::new(),
             loader,
             loaded: BTreeMap::new(),
@@ -346,7 +351,18 @@ impl Pipeline {
                 view.height()
             ));
         }
-        let gpu_frame = Frame::upload(&self.gpu, view, None).map_err(|e| e.to_string())?;
+        let reused = match self.frame.as_mut() {
+            Some(f) => f
+                .rewrite(&self.gpu, view, &mut self.upload_scratch)
+                .map_err(|e| e.to_string())?,
+            None => false,
+        };
+        if !reused {
+            self.frame = Some(Frame::upload(&self.gpu, view, None).map_err(|e| e.to_string())?);
+        }
+        let Some(gpu_frame) = self.frame.as_ref() else {
+            return Err("no frame uploaded".into());
+        };
         let key: std::borrow::Cow<'_, [u16]> = match (&self.source, supplied) {
             (MatteSource::Keyer(preset), _) => {
                 let ctx = MatteContext {
@@ -355,7 +371,7 @@ impl Pipeline {
                     preset_revision: preset.revision,
                 };
                 self.keyer
-                    .compute(&gpu_frame, &ctx, &mut self.matte)
+                    .compute(gpu_frame, &ctx, &mut self.matte)
                     .map_err(|e| format!("keyer: {e}"))?;
                 self.matte
                     .read_back(&self.gpu)
@@ -458,7 +474,7 @@ impl Pipeline {
                 &self.pose.surface,
                 &items,
                 &self.images,
-                &gpu_frame,
+                gpu_frame,
                 under.then_some(&self.matte),
                 1.0,
             )

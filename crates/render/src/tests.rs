@@ -897,6 +897,60 @@ mod keyer_tests {
 
     #[test]
     #[ignore = "needs a GPU adapter (lavapipe in CI)"]
+    fn a_rewritten_frame_keys_exactly_as_a_fresh_upload() {
+        // The render process rewrites one frame buffer per frame (M4-04):
+        // after a rewrite the keyer must see exactly the new picture.
+        let g = gpu();
+        let raster = ImageSize {
+            width: 192,
+            height: 144,
+        };
+        let p = synthetic_preset();
+        let mut k = ColourKeyer::new(&g, raster).unwrap();
+        k.set_preset(&p).unwrap();
+        let pic = |seed| test_picture(&p, raster.width, raster.height, seed);
+        let ((y1, cb1, cr1), (y2, cb2, cr2)) = (pic(3), pic(4));
+        let view = |y, cb, cr| {
+            FrameView::Planar16(PlanarFrame {
+                width: raster.width,
+                height: raster.height,
+                y,
+                cb,
+                cr,
+            })
+        };
+        let (a, b) = (view(&y1, &cb1, &cr1), view(&y2, &cb2, &cr2));
+        let key = |f: &Frame, k: &mut ColourKeyer| {
+            let mut m = Matte::new(&g, raster).unwrap();
+            k.compute(f, &ctx(p.revision), &mut m).unwrap();
+            m.read_back(&g).unwrap()
+        };
+        let fresh_b = key(&Frame::upload(&g, &b, None).unwrap(), &mut k);
+        let mut f = Frame::upload(&g, &a, None).unwrap();
+        let first_a = key(&f, &mut k);
+        assert_ne!(first_a, fresh_b, "the two pictures must key differently");
+        let mut scratch = Vec::new();
+        assert!(f.rewrite(&g, &b, &mut scratch).unwrap());
+        assert_eq!(key(&f, &mut k), fresh_b);
+        // A frame of another raster does not fit and is left alone.
+        let small = ImageSize {
+            width: 96,
+            height: 72,
+        };
+        let (ys, cbs, crs) = test_picture(&p, small.width, small.height, 5);
+        let other = FrameView::Planar16(PlanarFrame {
+            width: small.width,
+            height: small.height,
+            y: &ys,
+            cb: &cbs,
+            cr: &crs,
+        });
+        assert!(!f.rewrite(&g, &other, &mut scratch).unwrap());
+        assert_eq!(key(&f, &mut k), fresh_b);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter (lavapipe in CI)"]
     fn keyer_layouts_agree_and_match_cpu_reference() {
         let g = gpu();
         let raster = ImageSize::HD_1080;

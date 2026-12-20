@@ -87,7 +87,7 @@ impl Frame {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("keyer frame"),
                 contents: &bytes,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             });
         let footprint = match footprint {
             None => None,
@@ -121,6 +121,52 @@ impl Frame {
             buf,
             footprint,
         })
+    }
+
+    /// Writes `view` into this frame's existing buffer: the per-frame path
+    /// of a long-running render, with no GPU allocation (`scratch` is the
+    /// caller's reused byte buffer). Returns `false`, changing nothing,
+    /// when `view` does not fit this frame (raster, layout, or a frame
+    /// uploaded with a footprint); the caller then uploads afresh.
+    pub fn rewrite(
+        &mut self,
+        gpu: &GpuContext,
+        view: &FrameView<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<bool, GpuError> {
+        view.check()
+            .map_err(|e| GpuError::TooLarge(format!("frame: {e}")))?;
+        let layout = match view {
+            FrameView::Planar16(_) => PixelLayout::Planar16,
+            FrameView::V210(_) => PixelLayout::V210,
+        };
+        if view.width() != self.width
+            || view.height() != self.height
+            || layout != self.layout
+            || self.footprint.is_some()
+        {
+            return Ok(false);
+        }
+        scratch.clear();
+        match view {
+            FrameView::Planar16(p) => {
+                for plane in [p.y, p.cb, p.cr] {
+                    for s in plane {
+                        scratch.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
+            FrameView::V210(v) => {
+                scratch.extend_from_slice(
+                    &v.bytes[..v210_row_bytes(self.width) * self.height as usize],
+                );
+            }
+        }
+        if scratch.len() as u64 != self.buf.size() {
+            return Ok(false);
+        }
+        gpu.queue.write_buffer(&self.buf, 0, scratch);
+        Ok(true)
     }
 
     pub fn has_footprint(&self) -> bool {
