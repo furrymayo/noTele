@@ -73,6 +73,23 @@ fn drive(
     scene_graphics: Option<Vec<Graphic>>,
     faults: Faults,
 ) -> Outcome {
+    drive_with_stalls(clock, frames, scene_graphics, faults, &[])
+}
+
+/// The record a frame the render never took gets here (not a render code).
+const NOT_TAKEN: u8 = u8::MAX;
+
+/// [`drive`] with render stalls: each `(p, g)` holds the render inside its
+/// record of frame `p` while the core publishes `g` more frames, so the
+/// render never takes them (review r2 F6); it is released once frame
+/// `p + g + 1` is published and takes that one next.
+fn drive_with_stalls(
+    clock: Clock,
+    frames: u64,
+    scene_graphics: Option<Vec<Graphic>>,
+    faults: Faults,
+    stalls: &[(u64, u64)],
+) -> Outcome {
     let ch = ChannelId(0);
     let raster = ImageSize {
         width: W,
@@ -112,6 +129,8 @@ fn drive(
     }
     let matte: Arc<[u16]> = fx.matte.clone().into();
     let (tx, rx) = mpsc::channel::<FrameRecord>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let stall_at: Vec<u64> = stalls.iter().map(|s| s.0).collect();
     let stop = AtomicBool::new(false);
     let mut opts = RunOptions::new(&prefix, ch);
     opts.faults = faults;
@@ -120,6 +139,10 @@ fn drive(
     opts.matte_for = Some(Box::new(move |_| Some(matte.clone())));
     opts.on_record = Some(Box::new(move |r| {
         let _ = tx.send(*r);
+        if stall_at.contains(&r.frame) {
+            // The render stalls here until the core says go.
+            let _ = go_rx.recv_timeout(Duration::from_secs(120));
+        }
     }));
     std::thread::scope(|s| {
         let mut p = pipeline(Some(map(0.005)), ImageLoader::new(None).unwrap());
@@ -128,6 +151,25 @@ fn drive(
         let base = now().0 + if clock == Clock::Virtual { LEAD_NS } else { 0 };
         let mut seen = Vec::with_capacity(frames as usize);
         let mut next_real = now().0;
+        // Frames still to publish while the render is stalled, then the
+        // release once the frame after them is published.
+        let (mut gap_left, mut release) = (0u64, false);
+        let mut read_core = |n: u64, captured_at: u64| {
+            owner
+                .read_with(FrameId(n), MonoNs(captured_at + deadline_ns), |v| {
+                    let mut tile = vec![0u8; TILE_BYTES];
+                    let mut sum = 0u64;
+                    for t in v.info().mask.iter() {
+                        assert!(v.read_tile(t, &mut tile));
+                        sum += tile.iter().map(|&b| u64::from(b)).sum::<u64>();
+                    }
+                    sum
+                })
+                .map(|(info, sum)| {
+                    assert_eq!(info.frame, FrameId(n));
+                    sum
+                })
+        };
         for n in 0..frames {
             let captured_at = match clock {
                 Clock::Virtual => base + n * PERIOD_NS,
@@ -157,26 +199,39 @@ fn drive(
                     &[],
                 )
                 .unwrap();
+            if gap_left > 0 {
+                // The render is stalled: it never takes this frame, so the
+                // core finds no layer at the deadline and sends it clean.
+                gap_left -= 1;
+                release = gap_left == 0;
+                seen.push(Seen {
+                    rec: FrameRecord {
+                        frame: n,
+                        captured_at,
+                        outcome: NOT_TAKEN,
+                        ..FrameRecord::default()
+                    },
+                    core: read_core(n, captured_at),
+                });
+                continue;
+            }
+            if std::mem::take(&mut release) {
+                go_tx.send(()).unwrap();
+            }
             let rec = rx
                 .recv_timeout(Duration::from_secs(120))
                 .unwrap_or_else(|_| panic!("the render never recorded frame {n}"));
             assert_eq!(rec.frame, n, "the render took another frame");
             assert_eq!(rec.captured_at, captured_at);
-            let core = owner
-                .read_with(FrameId(n), MonoNs(captured_at + deadline_ns), |v| {
-                    let mut tile = vec![0u8; TILE_BYTES];
-                    let mut sum = 0u64;
-                    for t in v.info().mask.iter() {
-                        assert!(v.read_tile(t, &mut tile));
-                        sum += tile.iter().map(|&b| u64::from(b)).sum::<u64>();
-                    }
-                    sum
-                })
-                .map(|(info, sum)| {
-                    assert_eq!(info.frame, FrameId(n));
-                    sum
-                });
+            if let Some(&(_, g)) = stalls.iter().find(|s| s.0 == n) {
+                gap_left = g;
+                release = g == 0;
+            }
+            let core = read_core(n, captured_at);
             seen.push(Seen { rec, core });
+        }
+        if release || gap_left > 0 {
+            let _ = go_tx.send(());
         }
         stop.store(true, Ordering::Release);
         let summary = render.join().unwrap().unwrap();
@@ -201,7 +256,8 @@ fn assert_core_mixes_only_on_time_commits(o: &Outcome) {
             s.core
         );
     }
-    assert_eq!(o.summary.frames_not_taken, 0);
+    let not_taken = o.frames.iter().filter(|s| s.rec.outcome == NOT_TAKEN);
+    assert_eq!(o.summary.frames_not_taken, not_taken.count() as u64);
 }
 
 fn count(o: &Outcome, code: u8) -> usize {
@@ -223,14 +279,88 @@ fn gpu_run_three_misses_degrade_for_one_second_then_the_normal_fade_in() {
         Some(vec![colour_area()]),
         Faults::every(FaultKind::Miss, MISS),
     );
+    assert_one_degrade_then_the_first_show_again(&o, MISS, &[outcome::SKIPPED_LATE; 3]);
+}
+
+/// F6 (review r2; SPEC §5.4, §15 R2): a render stall is misses too. The
+/// render stalls for three frame periods after frame 59, so it never takes
+/// frames 60-62 and the core sends them clean: three misses within a second
+/// degrade the render, the frame it takes after the stall (63) is held with
+/// the rest of the second, and the graphic comes back through the normal
+/// pre-roll and fade-in, not straight back at full. Fails with the
+/// not-taken frames uncounted (frame 63 is committed with the graphic on).
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_run_a_three_frame_render_stall_degrades_then_the_normal_fade_in() {
+    const GAP: (u64, u64) = (60, 62);
+    let o = drive_with_stalls(
+        Clock::Virtual,
+        230,
+        Some(vec![colour_area()]),
+        Faults::NONE,
+        &[(GAP.0 - 1, GAP.1 - GAP.0 + 1)],
+    );
+    assert_eq!(o.summary.frames_not_taken, 3);
+    assert_eq!(o.frames[63].rec.outcome, outcome::DEGRADED, "frame 63");
+    assert_one_degrade_then_the_first_show_again(&o, GAP, &[NOT_TAKEN; 3]);
+}
+
+/// F6: one or two frames not taken never degrade on their own, and the
+/// graphic is back unchanged on the next frame; but they count, so two
+/// frames not taken and one late frame within a second degrade. Fails with
+/// the not-taken frames uncounted (the second run never degrades).
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_run_a_one_or_two_frame_stall_degrades_only_with_a_third_miss() {
+    // Frames 60-61 not taken, then (1.5 s later) frame 150.
+    let o = drive_with_stalls(
+        Clock::Virtual,
+        200,
+        Some(vec![colour_area()]),
+        Faults::NONE,
+        &[(59, 2), (149, 1)],
+    );
     assert_core_mixes_only_on_time_commits(&o);
+    assert_eq!(o.summary.frames_not_taken, 3);
+    assert_eq!(o.summary.degraded_entries, 0);
+    assert_eq!(count(&o, outcome::DEGRADED), 0);
+    let sums: Vec<u64> = o
+        .frames
+        .iter()
+        .map(|s| *s.core.as_ref().unwrap_or(&0))
+        .collect();
+    assert!(sums[59] > 0);
+    assert_eq!((sums[60], sums[61], sums[150]), (0, 0, 0));
+    assert_eq!(sums[62], sums[59], "not straight back after two");
+    assert_eq!(sums[151], sums[59], "not straight back after one");
+    // Two not taken and one late within a second: degraded from frame 62.
+    let d = drive_with_stalls(
+        Clock::Virtual,
+        200,
+        Some(vec![colour_area()]),
+        Faults::every(FaultKind::Miss, (62, 62)),
+        &[(59, 2)],
+    );
+    assert_one_degrade_then_the_first_show_again(
+        &d,
+        (60, 62),
+        &[NOT_TAKEN, NOT_TAKEN, outcome::SKIPPED_LATE],
+    );
+}
+
+/// One degraded entry at the last of the `misses` frames (each missed with
+/// its outcome in `codes`): every frame captured within the following second is held clean,
+/// then the graphic comes back exactly as at the first show (frames from 0).
+fn assert_one_degrade_then_the_first_show_again(o: &Outcome, misses: (u64, u64), codes: &[u8]) {
+    assert_eq!(codes.len() as u64, misses.1 - misses.0 + 1);
+    assert_core_mixes_only_on_time_commits(o);
     let f = &o.frames;
-    let entry_at = f[MISS.1 as usize].rec.captured_at;
+    let entry_at = f[misses.1 as usize].rec.captured_at;
     let held = |s: &Seen| s.rec.captured_at > entry_at && s.rec.captured_at < entry_at + HOLD_NS;
     for s in f {
         let n = s.rec.frame;
-        let want = if (MISS.0..=MISS.1).contains(&n) {
-            outcome::SKIPPED_LATE
+        let want = if (misses.0..=misses.1).contains(&n) {
+            codes[(n - misses.0) as usize]
         } else if held(s) {
             outcome::DEGRADED
         } else {
@@ -245,7 +375,7 @@ fn gpu_run_three_misses_degrade_for_one_second_then_the_normal_fade_in() {
     }
     let hold_frames = f.iter().filter(|s| held(s)).count();
     assert_eq!(hold_frames, 59, "one second of 59.94 Hz frames");
-    assert_eq!(count(&o, outcome::DEGRADED), hold_frames);
+    assert_eq!(count(o, outcome::DEGRADED), hold_frames);
     assert_eq!(o.summary.degraded_entries, 1);
     assert!(
         o.summary.alarms.iter().any(|a| a.contains("degraded")),
@@ -255,13 +385,13 @@ fn gpu_run_three_misses_degrade_for_one_second_then_the_normal_fade_in() {
     // Every frame from the first miss to the end of the hold went out
     // clean, and the graphic was on just before.
     let sums: Vec<u64> = f.iter().map(|s| *s.core.as_ref().unwrap_or(&0)).collect();
-    let resume = (MISS.1 + 1) as usize + hold_frames;
-    assert!(sums[MISS.0 as usize..resume].iter().all(|&s| s == 0));
-    let steady = sums[MISS.0 as usize - 1];
+    let resume = (misses.1 + 1) as usize + hold_frames;
+    assert!(sums[misses.0 as usize..resume].iter().all(|&s| s == 0));
+    let steady = sums[misses.0 as usize - 1];
     assert!(steady > 0, "the graphic was not on before the misses");
     // The re-show is the first show again: the same pre-roll (nothing
     // drawn) and the same fade-in, frame for frame.
-    let first: Vec<u64> = sums[..MISS.0 as usize].to_vec();
+    let first: Vec<u64> = sums[..misses.0 as usize].to_vec();
     let again: Vec<u64> = sums[resume..resume + first.len()].to_vec();
     assert_eq!(again, first, "the re-show differs from the first show");
     let fading = first.iter().filter(|&&s| s > 0 && s < steady).count();

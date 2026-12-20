@@ -15,7 +15,8 @@
 //! out clean and the render moves to the newest frame: a late layer is
 //! never applied to a later frame. The render never blocks the video core:
 //! it only reads the frame ring and writes its own layer slots. After three
-//! late frames within one second the render is degraded for one second
+//! misses within one second (late frames, and frames never taken because
+//! the render was busy or stalled) the render is degraded for one second
 //! (SPEC §5.4, R2; [`degraded`]): graphics off, then back through the normal
 //! gate pre-roll and fade-in.
 //!
@@ -439,6 +440,7 @@ pub fn run(
     let mut last_committed: Option<FrameId> = None;
     let (mut committed, mut late) = (0u64, 0u64);
     let mut degraded = degraded::Degraded::default();
+    let mut gaps = degraded::Gaps::default();
     let mut last_beat = Instant::now();
     let deadline_ns = records::budget_us(Stage::LayerDeadline)
         .map(|us| u64::from(us) * 1_000)
@@ -502,8 +504,13 @@ pub fn run(
             std::thread::sleep(Duration::from_micros(200));
             continue;
         }
-        if let Some(p) = last {
-            summary.frames_not_taken += f.0.saturating_sub(p.0 + 1);
+        if let Some(p) = last
+            && f.0 > p.0 + 1
+        {
+            // Never taken: the core sends them clean at their deadline, so
+            // each is a miss (SPEC §5.4), counted once a stamp is known.
+            summary.frames_not_taken += f.0 - (p.0 + 1);
+            gaps.not_taken(p.0 + 1, f.0 - 1);
         }
         last = Some(f);
         summary.frames_taken += 1;
@@ -526,6 +533,19 @@ pub fn run(
             break;
         }
         rec.captured_at = info.meta.captured_at.0;
+        // Frames not taken before this one (a busy or stalled render) are
+        // misses at their capture times: three within a second degrade the
+        // render, and this frame then falls in the hold (review r2 F6).
+        let (mut entries, mut at) = (0u64, f.0);
+        gaps.stamped(f.0, rec.captured_at, |k, t| {
+            if degraded.miss(t) {
+                entries += 1;
+                at = k;
+            }
+        });
+        for _ in 0..entries {
+            enter_degraded(pipeline, &mut summary, FrameId(at));
+        }
         if degraded.holds(rec.captured_at) {
             // Degraded (SPEC §5.4): graphics off for the hold, nothing
             // rendered or published, so the frame goes out clean; the gates
@@ -671,7 +691,7 @@ fn enter_degraded(pipeline: &mut Pipeline, summary: &mut RunSummary, f: FrameId)
     summary.degraded_entries += 1;
     if summary.alarms.len() < 64 {
         summary.alarms.push(format!(
-            "render degraded at frame {}: {} late frames within {} ms; graphics off for {} ms, then the normal fade-in",
+            "render degraded at frame {}: {} missed frames (late or not taken) within {} ms; graphics off for {} ms, then the normal fade-in",
             f.0,
             degraded::MISSES,
             degraded::WINDOW_NS / 1_000_000,

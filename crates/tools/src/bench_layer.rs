@@ -1183,6 +1183,15 @@ fn layer(args: &[String]) -> Result<bool, String> {
             outc[outcome::DEGRADED as usize] as f64,
             "frames",
         ),
+        // F6 (SPEC §5.4): a render stall is misses too, so the graphic never
+        // comes straight back at full after one.
+        Metric::judged(
+            "stall_back_at_once",
+            stalls_back_at_once(&o.render.records) as f64,
+            "stalls",
+            Op::Eq,
+            0.0,
+        ),
     ];
     // Per-substage split of the render's work (where a deadline miss goes).
     for st in substages(&o.render.records) {
@@ -1308,9 +1317,66 @@ fn layer(args: &[String]) -> Result<bool, String> {
     ctx.finish(&report)
 }
 
+/// Render stalls (at least `degraded::MISSES` frames never taken, with a
+/// graphic drawn just before) after which the next frame the render took
+/// carried a graphic again at once: neither held degraded nor back in the
+/// gate's pre-roll (nothing drawn). SPEC §5.4 counts each frame not taken
+/// as a miss, so such a stall degrades the render and the graphic returns
+/// only through the pre-roll and fade-in (review r2 F6).
+fn stalls_back_at_once(records: &[FrameRecord]) -> usize {
+    let stall = notele_render::process::degraded::MISSES as u64;
+    records
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| {
+            let Some(next) = records.get(i + 1) else {
+                return false;
+            };
+            r.outcome != outcome::DEGRADED
+                && r.drawn > 0
+                && next.frame.saturating_sub(r.frame + 1) >= stall
+        })
+        .filter(|(i, _)| {
+            records[i + 1..]
+                .iter()
+                .find(|r| r.outcome != outcome::READ_MISS)
+                .is_some_and(|r| r.outcome != outcome::DEGRADED && r.drawn > 0)
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stall_that_brings_the_graphic_straight_back_is_counted() {
+        let rec = |frame: u64, outcome: u8, drawn: u32| FrameRecord {
+            frame,
+            outcome,
+            drawn,
+            ..FrameRecord::default()
+        };
+        let c = outcome::COMMITTED;
+        // Healthy, then a three-frame stall held degraded: fine.
+        let held = [
+            rec(10, c, 1),
+            rec(14, outcome::DEGRADED, 0),
+            rec(15, outcome::DEGRADED, 0),
+        ];
+        assert_eq!(stalls_back_at_once(&held), 0);
+        // Back in the pre-roll after a long stall: fine.
+        assert_eq!(stalls_back_at_once(&[rec(10, c, 1), rec(400, c, 0)]), 0);
+        // Two frames not taken: not a stall.
+        assert_eq!(stalls_back_at_once(&[rec(10, c, 1), rec(13, c, 1)]), 0);
+        // Nothing drawn before the stall: nothing to come back.
+        assert_eq!(stalls_back_at_once(&[rec(10, c, 0), rec(14, c, 1)]), 0);
+        // The r2 negative-control shape: drawn at once after the stall.
+        assert_eq!(stalls_back_at_once(&[rec(124, c, 1), rec(304, c, 1)]), 1);
+        // A read miss after the stall is skipped over.
+        let rm = [rec(10, c, 1), rec(14, outcome::READ_MISS, 0), rec(15, c, 1)];
+        assert_eq!(stalls_back_at_once(&rm), 1);
+    }
 
     #[test]
     fn frame_codes_round_trip() {
