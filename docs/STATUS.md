@@ -1618,11 +1618,46 @@ Show threshold 1.00 in (D-036). No evidenced node of either medium is at or belo
 - **Fixed-focal calibration initialisation is sensitive to `approx_centre`** (M2-03's code): with the synthetic venue's approximate centre 2.7 m off (+1.5, -2.0, +1.0 m, the offset `calib-synth-proof.sh` uses with a sweep), medium B does not initialise ("0 scalar residuals after initialisation"); at 0.8 m off (+0.5, -0.5, +0.3) both mediums calibrate. Without a sweep there is no head to seed from. Worth an operator note in RUNBOOK (tape-measure the camera position to within about half a metre); not changed here.
 - `annotate simulate` places no crossings or centres on these 4 200 px synthetic mediums (every crossing snap refused; line and arc samples only). The calibration copes, but it is not how a person annotates; Caleb's real medium files are also line-only on many frames.
 
+### T-STILL ranges swept by injection (D-047 e; M3-07 follow-up, 2026-12-20)
+
+`SYN-BB-GATEOFF` has one point per T-STILL event class. `eval still --sweep` covers the ACCEPTANCE §10.4 ranges. It injects each disturbance into a locked, unoccluded `SYN-BB-GATEOFF` base shot, wide `bb-nfhs-shake-s2504` (1993 px) and medium `bb-ncaa-bump-s2501` (3108 px), with the disturbance taken off. It then renders the frames in memory with the suite's own renderer and noise; rendering every point to disk would need about 125 GB. Every point is judged by the code `eval still` runs on a suite clip: the stillness check alone, the renderer's gate, and the uninjected T-WRONG arm. Gate-off truth comes from each point's own per-frame `view_displacement_px` (off from the first frame whose median exceeds 0.75 px, plus whip frames), never from its label. Every step starts half way between frames 35 and 36 and runs 30 frames past it. A shake runs two periods plus 30 frames, sized by its truth as the suite's shake row is (largest per-frame median = the stated px, roll share 0.3). A drift runs until 30 frames past its first frame above 2.0 px, capped at 3 000 frames.
+
+**Parity, checked before every sweep:** `SYN-BB-GATEOFF/bb-ncaa-bump-s2501` rebuilt this way (base + 0.05 degree bump at frame 36) gives the suite row's shot exactly. Its truth-derived gate-off frames equal the manifest's (54 frames), and all 90 frames rendered in memory equal the clip on disk in planar hash, luma, matte and truth displacement. Unit tests: injection rebuilds every locked GATEOFF disturbance row (s2501, s2502, s2503, s2504, s2505, s2509, s2510), and a base's camera and scene do not depend on the clip length (90 vs 3 000 frames).
+
+Matte: the suite's matte truth. e95: stated claim 0.2 px. 60 points, 13 037 frames, all PASS:
+
+| Range (points, wide + medium) | Points swept | Events (cut events) | On air at event | Stillness alone late fade / cut | Gate late fade / cut | Truly still frames: cuts, fades | Wrong-graphic frames | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| bump (12) | 0.02, 0.05, 0.1, 0.2, 0.5, 1.0 deg pitch step | 10 (8) | 10 | 0 / 0 | 0 / 0 | 431: 0, 0 | 0 | PASS |
+| drift (10) | 0.002, 0.005, 0.01, 0.02, 0.05 deg/s pitch | 10 (9) | 10 | 0 / 0 | 0 / 0 | 1 288: 0, 0 | 0 | PASS |
+| shake amplitude (12) | 0.1, 0.25, 0.5, 1.0, 1.5, 2.0 px at 4 Hz | 6 (1) | 6 | 0 / 0 | 0 / 0 | 628: 0, 0 | 0 | PASS |
+| shake frequency (14) | 2.0 px at 1, 2, 4, 7, 10 Hz; 0.1 px at 1 and 10 Hz | 10 (3) | 10 | 0 / 0 | 0 / 0 | 888: 0, 0 | 0 | PASS |
+| zoom (12) | x1.005, 1.01, 1.02, 1.05, 1.10, and the 2x extender | 12 (12) | 12 | 0 / 0 | 0 / 0 | 432: 0, 0 | 0 | PASS |
+
+Reading it:
+
+- **Below 0.75 px there is no event.** That covers the 0.02 degree bump at the wide (0.28 px), the 0.05 degree bump at the wide (0.71 px), and the 0.1 to 0.5 px shakes. These points are judged on truly-still frames only: 0 cuts and 0 fades. The gate is allowed to take the graphic off between 0.5 and 0.75 px (SPEC §7.6 fades at 0.5 px measured), and it does for the 0.5 px shakes and the wide 0.05 degree bump. That costs availability, not correctness. The graphic stays on through the 0.1 and 0.25 px shakes and the 0.02 degree wide bump.
+- **The top of the shake range sits on the cut threshold.** A 2.0 px shake peaks at 2.0 px, so its truth crosses "above 2.0 px" only where rounding tips it over: 3 of the 7 2.0 px points (medium at 2, 4 and 10 Hz). Those 3 cut on time, and every shake event faded on time.
+- **The slowest drift at the wide reaches 1.40 px at the 3 000-frame cap (50 s).** Its fade is judged; its cut is not. The other 9 drifts reach 2.0 px and cut on time.
+- Every event's fade had already begun on its first frame above 0.75 px. The graphic was fully off on that same frame for 46 of the 48 events, and one frame later for the other 2 (the medium's 1.0 and 1.5 px shakes).
+
+**Negative control** (scratch worktree with the r2 reviewer's `nc-gate.patch`, never committed; bump and zoom ranges, both widths):
+
+| Switch | Range | Stillness alone late fade / cut | Gate late fade / cut | Verdict |
+|---|---|---|---|---|
+| `NOTELE_NC=stillhalf` (reading halved) | bump | 0 / 2 of 8 | 0 / 0 | **FAIL** |
+| | zoom | 0 / 1 of 12 | 0 / 0 | **FAIL** |
+| `NOTELE_NC=stilllag2` (reading 2 frames late) | bump | 10 of 10 / 8 of 8 | 0 / 0 | **FAIL** |
+| | zoom | 12 of 12 / 12 of 12 | 0 / 0 | **FAIL** |
+
+The gate line still passes under both switches, because the verifier catches every one of these events. That is why the stillness check is judged on its own output (review r1 F1).
+
 ### Commands (release build, this branch; evidence scripts outside git)
 
 ```
 eval wrong --suite SYN-BB --pose fixed --inject all [--claim-sigma-px 0.05|0.1|1.26] [--verifier-sweep]
 eval still --suite SYN-BB [--verifier-sweep]
+eval still --sweep --suite SYN-BB-m307 [--bases 2504,2501] [--range <name>]... [--jobs 8] [--jsonl <file>]   # T-STILL ranges by injection
 synth suite --out $NOTELE_DATA/synth/SYN-BB-m307 --only SYN-BB-GATEOFF        # adds the extender row
 annotate simulate <clip> --frames 0,10,20 --split tuning --shot locked --marking-bias 1.26 --bias-seed 101
 calibrate venue ... [--bias-floor-px 0|0.1]
@@ -1637,3 +1672,4 @@ eval confcal --pose fixed --venue <venue.toml> --annotations <dir> --graphics da
 - T-WRONG on SYN-BB with a solved calibration per clip (it uses a stated claim); the solved-calibration honesty test is the synthetic fixed-focal venue above, two shots, one seed.
 - T-JIT on the GATEOFF re-render: it has no `SYN-BB-STATIC` clip (measured on SYN-BB: 0.016 px RMS, limit 0.25 px).
 - Linux timings; the GPU path for the verifier and stillness (CPU implementations, measured on macOS only).
+- T-STILL range sweep (above), not swept: players during a disturbance (the bases are unoccluded; the occluded GATEOFF drift `s2506` is the only such point); roll-only and pan disturbances (bumps and drifts move the pitch only, as the suite rows do; shakes carry the suite's 0.3 roll share); the cut at the top of the shake range at the wide and at 1 and 7 Hz at the medium (truth peaks at exactly 2.0 px, never above it); the wide's 0.002 deg/s drift cut (1.40 px at the 3 000-frame cap). The sweep frames are the suite renderer's in memory, proven identical to the disk clips on `s2501` only.
