@@ -1174,15 +1174,6 @@ fn layer(args: &[String]) -> Result<bool, String> {
             0.0,
         ),
         Metric::info(
-            "mixed_fraction",
-            if checked > 0 {
-                mixed as f64 / checked as f64
-            } else {
-                f64::NAN
-            },
-            "ratio",
-        ),
-        Metric::info(
             "degraded_entries",
             o.render.degraded_entries as f64,
             "count",
