@@ -251,6 +251,9 @@ pub struct FixedPoseFit {
     pub quality: SolveQuality,
     /// The tuning frames it was solved from.
     pub frames: Vec<String>,
+    /// The full joint covariance propagated to the floor over the region
+    /// this shot's observations cover (D-054); what the gate reads.
+    pub floor_e95: Option<crate::gate::fixed::FloorE95Map>,
 }
 
 /// One frame's solved pose and fit.

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 /// floor; `2.448 * sqrt(larger eigenvalue)`, metres. No published safety
 /// factor and no model-error floor (those are M3-05's), so this is the raw
 /// covariance claim that a held-out floor error can be checked against.
-pub(super) fn propagated_e95_m(
+pub(crate) fn propagated_e95_m(
     cam: &CameraModel,
     surface: &notele_core::field::SurfaceModel,
     covariance: &[[f64; 3]; 3],
@@ -92,6 +92,14 @@ struct ZoomBin {
     /// floor-equivalent errors exceed it (an honest claim keeps that <= 5 %).
     e95_inches: Vec<f64>,
     e95_exceeded: usize,
+    /// Fixed poses with a written floor e95 map (D-054, full joint
+    /// covariance, no safety factor): the map's value at each held-out
+    /// floor position inside the evidenced region (inches), the floor
+    /// errors above 1x, the safety factor (published), 1.5x and 2x
+    /// published, and positions outside the region.
+    map_e95_inches: Vec<f64>,
+    map_exceeded: [usize; 4],
+    map_outside: usize,
     /// Per marking: count, sum and sum of squares of signed pixel rows.
     marks: BTreeMap<String, (usize, f64, f64)>,
     /// Per marking: floor-equivalent error, inches.
@@ -166,6 +174,11 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
         let group = coverage.entry(name.clone()).or_default();
         let fixed_covariance = if source.role == PlanRole::Locked {
             Some(set.fixed(&source)?.covariance)
+        } else {
+            None
+        };
+        let floor_map = if source.role == PlanRole::Locked {
+            set.fixed(&source)?.floor_e95.clone()
         } else {
             None
         };
@@ -299,6 +312,23 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                         bin.e95_exceeded += 1;
                     }
                 }
+                if let Some(map) = &floor_map
+                    && let Some(hit) = hit
+                {
+                    let e95 = map.at(hit.x, hit.y);
+                    if e95.is_finite() {
+                        bin.map_e95_inches.push(e95 / 0.0254);
+                        // The map value, the published value, 1.5x and 2x it.
+                        let s = notele_core::gate::fixed::FIXED_E95_SAFETY;
+                        for (k, f) in [1.0, s, 1.5 * s, 2.0 * s].into_iter().enumerate() {
+                            if metres.abs() > f * e95 {
+                                bin.map_exceeded[k] += 1;
+                            }
+                        }
+                    } else {
+                        bin.map_outside += 1;
+                    }
+                }
             }
             // Can this framing see the preset's default logo boxes at all?
             bin.logo.resize(boxes.len(), (0, 0));
@@ -380,6 +410,77 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                 bin.e95_exceeded,
                 e.len(),
                 100.0 * bin.e95_exceeded as f64 / e.len() as f64
+            ));
+        }
+        if !bin.map_e95_inches.is_empty() || bin.map_outside > 0 {
+            let mut e = bin.map_e95_inches.clone();
+            e.sort_by(f64::total_cmp);
+            let n = e.len();
+            let q = |f: f64| {
+                e.get(((n as f64 - 1.0) * f).round() as usize)
+                    .copied()
+                    .unwrap_or(f64::NAN)
+            };
+            let safety = notele_core::gate::fixed::FIXED_E95_SAFETY;
+            let show_in = notele_core::gate::GateThresholds::for_limit(set.sport.wrong_limit_m())
+                .show_e95_m
+                / 0.0254;
+            let showable = e.iter().filter(|v| safety * **v <= show_in).count();
+            // T-CONFCAL on held-out (ACCEPTANCE): the published value covers
+            // at least 95 %, none above twice it. The floor-equivalent error
+            // carries annotation noise, so this is judged on an upper bound.
+            let covered = n - bin.map_exceeded[1];
+            let map_ok = n == 0 || (covered as f64 >= 0.95 * n as f64 && bin.map_exceeded[3] == 0);
+            report(format!(
+                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above the map value {} ({:.1} %), above the published value (x{safety}) {}, above 1.5x published {}, above 2x published {}; with the {safety} safety factor at or below the {show_in:.2} in show threshold: {showable} of {n}{}",
+                bin.map_outside,
+                q(0.5),
+                q(0.0),
+                q(1.0),
+                bin.map_exceeded[0],
+                if n > 0 {
+                    100.0 * bin.map_exceeded[0] as f64 / n as f64
+                } else {
+                    f64::NAN
+                },
+                bin.map_exceeded[1],
+                bin.map_exceeded[2],
+                bin.map_exceeded[3],
+                if o.judge_map {
+                    format!(
+                        "; T-CONFCAL held-out: published covers {covered} of {n} (>= 95 %), none above 2x: {}",
+                        verdict(map_ok)
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+            if o.judge_map {
+                pass &= map_ok;
+            }
+        }
+        if bin.floor_inches.n > 0 {
+            // D-054 option b: a confidence from the held-out residuals in
+            // the region the shot covers. Isotropic 2D Gaussian with the 1D
+            // floor-equivalent RMS per axis; 2.448 sigma is its 95 % radius
+            // (SPEC §8.2). Printed for comparison only: held-out frames of a
+            // locked shot share its snap bias, so on a shared bias this
+            // understates the true error (D-054 b, synthetic evidence).
+            let safety = notele_core::gate::fixed::FIXED_E95_SAFETY;
+            let show_in = notele_core::gate::GateThresholds::for_limit(set.sport.wrong_limit_m())
+                .show_e95_m
+                / 0.0254;
+            let e95 = 2.448 * bin.floor_inches.rms();
+            report(format!(
+                "  fixed-pose held-out-residual alternative (D-054 option b, rejected: not a confidence; 2.448 x the floor-equivalent RMS, isotropic 2D): e95 {e95:.3} in (held-out max {:.3} in, n {}); with the {safety} safety factor {:.3} in against the {show_in:.2} in show threshold: {}",
+                bin.floor_inches.max,
+                bin.floor_inches.n,
+                safety * e95,
+                if safety * e95 <= show_in {
+                    "would show"
+                } else {
+                    "would not show"
+                }
             ));
         }
         for (label, (n, sum, squares)) in &bin.marks {

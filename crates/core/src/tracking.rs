@@ -33,6 +33,12 @@ pub enum PoseSource {
     /// Extrapolated from the latest measured frame (brief §2.2). The horizon
     /// is the distance in frames from that measurement.
     Predicted { horizon_frames: u32 },
+    /// A locked camera's pose from venue calibration (SPEC §7.6): no solve
+    /// and no prediction; the stillness check and the verifier gate it.
+    /// `calibration_revision` identifies the venue calibration it came from
+    /// ([`crate::gate::fixed::calibration_revision`]), so a graphic shown on
+    /// one calibration is never carried onto another.
+    Fixed { calibration_revision: u64 },
 }
 
 /// Evidence from one solve (SPEC §7.3).
@@ -91,4 +97,89 @@ pub struct PoseEstimate {
     /// `None` when `source` is `Predicted` (no solve on this frame).
     pub quality: Option<SolveQuality>,
     pub identity: Identity,
+}
+
+impl PoseEstimate {
+    /// The estimate of a locked camera on frame `frame` (SPEC §7.6): the
+    /// calibration's pose, covariance and solve quality, zero rate, and the
+    /// identity confirmed at calibration (geometry from the surveyed mount
+    /// plus the operator's calibration). The identity epoch is the
+    /// calibration revision, so re-calibrating while a graphic is visible
+    /// cuts it (SPEC §8.4).
+    pub fn fixed(
+        channel: ChannelId,
+        run: RunId,
+        frame: FrameId,
+        calibration_revision: u64,
+        pose: CameraPose,
+        covariance: PoseCovariance,
+        quality: SolveQuality,
+    ) -> PoseEstimate {
+        PoseEstimate {
+            channel,
+            run,
+            frame,
+            source: PoseSource::Fixed {
+                calibration_revision,
+            },
+            pose,
+            rate: PtzRate::default(),
+            covariance,
+            quality: Some(quality),
+            identity: Identity {
+                p_correct: 1.0,
+                cues: IdentityCues {
+                    geometry: true,
+                    operator_seed: true,
+                    ..IdentityCues::default()
+                },
+                epoch: calibration_revision,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::{Ptz, RadialDistortion};
+
+    #[test]
+    fn a_fixed_estimate_has_no_rate_and_carries_its_calibration() {
+        let pose = CameraPose {
+            ptz: Ptz {
+                pan_rad: 0.1,
+                tilt_rad: -0.3,
+                focal_px: 2500.0,
+            },
+            distortion: RadialDistortion { k1: 0.0, k2: 0.0 },
+        };
+        let q = SolveQuality {
+            markings_matched: 6,
+            inliers: 80,
+            residual_px_rms: 0.9,
+            iterations: 12,
+        };
+        let cov = PoseCovariance {
+            m: [[1e-8, 0.0, 0.0], [0.0, 1e-8, 0.0], [0.0, 0.0, 1e-8]],
+        };
+        let e = PoseEstimate::fixed(ChannelId(0), RunId(1), FrameId(9), 42, pose, cov, q);
+        assert_eq!(
+            e.source,
+            PoseSource::Fixed {
+                calibration_revision: 42
+            }
+        );
+        assert_eq!(e.rate, PtzRate::default());
+        assert_eq!(e.quality, Some(q));
+        assert_eq!(e.identity.epoch, 42);
+        assert_eq!(e.identity.p_correct, 1.0);
+        assert!(e.identity.cues.geometry && e.identity.cues.operator_seed);
+        assert_ne!(
+            e.source,
+            PoseSource::Fixed {
+                calibration_revision: 43
+            }
+        );
+    }
 }

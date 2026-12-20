@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub const USAGE: &str = "calibrate venue --sport <file> --preset <ncaa|nfhs|nba> [--param k=v]... --annotations <DIR> --out <venue.toml> [--revision N] [--verify-contrast CODES]\ncalibrate compare --venue <venue.toml> --annotations <DIR>\neval acc-real --hand --venue <venue.toml> --annotations <DIR>";
+pub const USAGE: &str = "calibrate venue --sport <file> --preset <ncaa|nfhs|nba> [--param k=v]... --annotations <DIR> --out <venue.toml> [--revision N] [--verify-contrast CODES] [--bias-floor-px PX]\ncalibrate compare --venue <venue.toml> --annotations <DIR>\neval acc-real --hand --venue <venue.toml> --annotations <DIR>";
 
 #[derive(Debug)]
 pub struct Options {
@@ -13,6 +13,12 @@ pub struct Options {
     pub venue: Option<PathBuf>,
     pub revision: Option<u64>,
     pub contrast: f64,
+    /// Diagnostic override of the documented snap-bias floor (D-049), pixels
+    /// (M3-07: the gate's evidence at several floors). Absent: the default.
+    pub bias_floor_px: Option<f64>,
+    /// `eval confcal --pose fixed`: judge each fixed pose's floor e95 map
+    /// against its held-out floor-equivalent errors (D-054), not only print.
+    pub judge_map: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -30,6 +36,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         venue: None,
         revision: None,
         contrast: notele_core::venue::DEFAULT_VERIFY_CONTRAST_CODES,
+        bias_floor_px: None,
+        judge_map: false,
     };
     let mut hand = false;
     let mut seen = std::collections::BTreeSet::new();
@@ -51,6 +59,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 "--out",
                 "--revision",
                 "--verify-contrast",
+                "--bias-floor-px",
             ]
             .contains(&flag.as_str()),
             _ => ["--venue", "--annotations"].contains(&flag.as_str()),
@@ -88,6 +97,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     .ok()
                     .filter(|n| n.is_finite() && *n >= 0.0 && (2.0 * n).is_finite())
                     .ok_or("--verify-contrast needs finite codes >= 0")?
+            }
+            "--bias-floor-px" => {
+                o.bias_floor_px = Some(
+                    value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .ok_or("--bias-floor-px needs finite pixels >= 0")?,
+                )
             }
             _ => return Err(USAGE.into()),
         }

@@ -3,10 +3,15 @@
 //! A graphic anchored to the field is shown only while the expected error of
 //! the camera solve *at that graphic* is small, the identity of repeated
 //! markings is certain, and an independent check on the frame being aired
-//! agrees. These are the thresholds and states; the gate logic itself is
-//! card M3-05.
+//! agrees. Thresholds, states and (card M3-07) the per-graphic state machine
+//! of SPEC §8.4 ([`Gate`]) with the fixed-pose rows (stillness and the
+//! 15-frame verifier rule, SPEC §7.6), and [`fixed`]: `e95_m` for a fixed
+//! pose (SPEC §8.2, D-054). Tracked poses feed the same machine from M3-05.
+
+pub mod fixed;
 
 use crate::time::FrameId;
+use crate::tracking::PoseSource;
 
 /// 6 inches in metres: a frame showing a line further than this from truth
 /// on the field is a wrong-line frame (brief §6). The gate thresholds below
@@ -132,6 +137,10 @@ pub enum CutReason {
     InputLost,
     /// Operator or API emergency clean (SPEC §14).
     Emergency,
+    /// Fixed pose (SPEC §7.6): the stillness check saw the floor move by more
+    /// than [`STILL_CUT_PX`], or fewer than [`STILL_MIN_PATCHES`] usable
+    /// patches for more than [`STILL_LOW_PATCH_FRAMES`] frames.
+    CameraMoved,
 }
 
 /// Per-graphic gate state (SPEC §8.4). `step` counts frames into a fade.
@@ -152,6 +161,316 @@ pub enum GateState {
     Cut {
         reason: CutReason,
     },
+}
+
+/// Stillness: above this median floor displacement against the calibrated
+/// view (pixels) a fixed-pose graphic fades out (SPEC §7.6, provisional,
+/// tuned by M3-07 with the evidence in D-054).
+pub const STILL_FADE_PX: f64 = 0.5;
+
+/// Stillness: above this displacement a fixed-pose graphic is cut
+/// ([`CutReason::CameraMoved`]).
+pub const STILL_CUT_PX: f64 = 1.5;
+
+/// Stillness: fewer usable patches than this on a frame means the check has
+/// no reading on that frame.
+pub const STILL_MIN_PATCHES: u32 = 8;
+
+/// Stillness: more consecutive frames than this without a reading cut a
+/// fixed-pose graphic ([`CutReason::CameraMoved`]).
+pub const STILL_LOW_PATCH_FRAMES: u32 = 15;
+
+/// Fixed pose: this many consecutive frames without a verifier result fade
+/// the graphic out (SPEC §8.4).
+pub const FIXED_UNVERIFIED_FADE_FRAMES: u32 = 15;
+
+/// What the stillness check measured on one frame (SPEC §7.6). The render
+/// measures it (`notele_render::stillness`); the gate only reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StillnessReading {
+    /// Median floor displacement over the usable patches, pixels; `None`
+    /// with fewer than [`STILL_MIN_PATCHES`] usable patches. A usable patch
+    /// whose reference was not found in the search window counts as
+    /// infinitely displaced, so a camera that moved too far to measure reads
+    /// `Some(f64::INFINITY)` here, never "no reading".
+    pub displacement_px: Option<f64>,
+    /// Patches keyed paintable on this frame.
+    pub usable_patches: u32,
+}
+
+/// Everything the gate reads for one graphic on one frame (SPEC §8.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateInput {
+    /// Operator or API emergency clean.
+    pub emergency: bool,
+    /// The input frame is missing or invalid.
+    pub input_lost: bool,
+    /// Where the pose used for this frame came from; `None`: no pose.
+    pub source: Option<PoseSource>,
+    /// `e95_m`, identity and verifier for this graphic on this frame.
+    /// `e95_m` may be `f64::INFINITY` (no honest estimate, for example a
+    /// graphic outside a fixed pose's validated region, D-054).
+    pub confidence: GraphicConfidence,
+    /// Identity epoch of the pose ([`crate::tracking::Identity::epoch`]).
+    pub identity_epoch: u64,
+    /// Fixed pose only: this frame's stillness reading. `None` on a fixed
+    /// pose is read as no usable patch.
+    pub stillness: Option<StillnessReading>,
+}
+
+/// Which row of the SPEC §8.4 table decided a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateDecision {
+    /// A cut row.
+    Cut(CutReason),
+    /// A fade-out row.
+    Fade(FadeReason),
+    /// Every show condition held (counts toward the reshow hysteresis).
+    Good,
+    /// Neither a fade nor good enough to (re)show: `e95_m` between the show
+    /// and fade thresholds, or a fixed pose without a verifier result on
+    /// this frame.
+    Hold,
+}
+
+/// Why a graphic fades out (SPEC §8.4 fade row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FadeReason {
+    /// `e95_m` above `fade_e95_m`.
+    ErrorAboveFade,
+    /// No verifier result and `e95_m` above `unverified_e95_m`.
+    UnverifiedError,
+    /// Fixed pose: stillness displacement above [`STILL_FADE_PX`].
+    CameraDisplaced,
+    /// Fixed pose: no verifier result for [`FIXED_UNVERIFIED_FADE_FRAMES`]
+    /// consecutive frames.
+    VerifierSilent,
+}
+
+/// The gate's output for one graphic on one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateOutput {
+    pub state: GateState,
+    pub decision: GateDecision,
+    /// The gate's factor of the graphic's alpha, `0.0..=1.0`; the render
+    /// multiplies it with the operator's fade into `DrawItem::gain`.
+    pub alpha: f64,
+}
+
+/// The per-graphic gate state machine of SPEC §8.4, with the fixed-pose
+/// rows of §7.6. One per graphic, stepped once per output frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gate {
+    thresholds: GateThresholds,
+    state: GateState,
+    alpha: f64,
+    /// Consecutive fixed-pose frames without a stillness reading.
+    no_reading_frames: u32,
+    /// Consecutive fixed-pose frames without a verifier result.
+    unverified_frames: u32,
+    /// Identity epoch while visible.
+    visible_epoch: Option<u64>,
+    /// The frame being decided has a verifier result, or is not a fixed
+    /// pose (a fixed pose fades in only on a verified frame, SPEC §8.4).
+    verified_now: bool,
+}
+
+impl Gate {
+    /// A gate that starts `Off` with no good frames (a new graphic never
+    /// appears without the hysteresis).
+    pub fn new(thresholds: GateThresholds) -> Gate {
+        Gate {
+            thresholds,
+            state: GateState::Off { good_frames: 0 },
+            alpha: 0.0,
+            no_reading_frames: 0,
+            unverified_frames: 0,
+            visible_epoch: None,
+            verified_now: false,
+        }
+    }
+
+    pub fn state(&self) -> GateState {
+        self.state
+    }
+
+    pub fn thresholds(&self) -> GateThresholds {
+        self.thresholds
+    }
+
+    /// The SPEC §8.4 row that applies to `input`, checked in the table's
+    /// order. Updates the fixed-pose run counters.
+    fn decide(&mut self, input: &GateInput) -> GateDecision {
+        let t = &self.thresholds;
+        let fixed = matches!(input.source, Some(PoseSource::Fixed { .. }));
+        // The fixed-pose run counters advance on every frame they apply to,
+        // whatever row decides it, so a cut does not reset them.
+        let reading = if fixed {
+            input
+                .stillness
+                .and_then(|s| (s.usable_patches >= STILL_MIN_PATCHES).then_some(s.displacement_px))
+                .flatten()
+        } else {
+            None
+        };
+        if fixed {
+            self.no_reading_frames = if reading.is_none() {
+                self.no_reading_frames.saturating_add(1)
+            } else {
+                0
+            };
+            self.unverified_frames = if input.confidence.verifier.is_none() {
+                self.unverified_frames.saturating_add(1)
+            } else {
+                0
+            };
+        } else {
+            self.no_reading_frames = 0;
+            self.unverified_frames = 0;
+        }
+        if input.emergency {
+            return GateDecision::Cut(CutReason::Emergency);
+        }
+        if input.input_lost {
+            return GateDecision::Cut(CutReason::InputLost);
+        }
+        let Some(source) = input.source else {
+            return GateDecision::Cut(CutReason::NoPose);
+        };
+        if let PoseSource::Predicted { horizon_frames } = source
+            && horizon_frames > t.max_prediction_frames
+        {
+            return GateDecision::Cut(CutReason::PredictionTooLong);
+        }
+        // NaN is never "small enough": every comparison below is written so
+        // that a NaN fails the safe way.
+        let displaced = |limit: f64| reading.is_some_and(|d| !at_most(d, limit));
+        if fixed && (displaced(STILL_CUT_PX) || self.no_reading_frames > STILL_LOW_PATCH_FRAMES) {
+            return GateDecision::Cut(CutReason::CameraMoved);
+        }
+        let c = &input.confidence;
+        let visible = !matches!(self.state, GateState::Off { .. } | GateState::Cut { .. });
+        if !at_least(c.identity_p, t.min_identity_p)
+            || (visible
+                && self
+                    .visible_epoch
+                    .is_some_and(|e| e != input.identity_epoch))
+        {
+            return GateDecision::Cut(CutReason::IdentityUncertain);
+        }
+        if let Some(score) = c.verifier
+            && !at_least(score, t.min_verifier)
+        {
+            return GateDecision::Cut(CutReason::VerifierFailed);
+        }
+        if !at_most(c.e95_m, t.cut_e95_m) {
+            return GateDecision::Cut(CutReason::ErrorTooLarge);
+        }
+        if !at_most(c.e95_m, t.fade_e95_m) {
+            return GateDecision::Fade(FadeReason::ErrorAboveFade);
+        }
+        if c.verifier.is_none() && !at_most(c.e95_m, t.unverified_e95_m) {
+            return GateDecision::Fade(FadeReason::UnverifiedError);
+        }
+        if fixed && displaced(STILL_FADE_PX) {
+            return GateDecision::Fade(FadeReason::CameraDisplaced);
+        }
+        if fixed && self.unverified_frames >= FIXED_UNVERIFIED_FADE_FRAMES {
+            return GateDecision::Fade(FadeReason::VerifierSilent);
+        }
+        // Show: e95 at or below the show threshold. A fixed pose needs a
+        // verifier result on the frame the fade-in starts (`show_ready`).
+        self.verified_now = !fixed || c.verifier.is_some();
+        if c.e95_m <= t.show_e95_m && (!fixed || reading.is_some()) {
+            GateDecision::Good
+        } else {
+            GateDecision::Hold
+        }
+    }
+
+    /// Steps the machine by one frame (SPEC §8.4): a cut takes the alpha to
+    /// zero on this frame; a fade-out runs `fade_out_frames` frames and
+    /// always finishes; the graphic returns only after `reshow_frames`
+    /// consecutive good frames, then fades in over `fade_in_frames`.
+    pub fn step(&mut self, input: &GateInput) -> GateOutput {
+        let t = self.thresholds;
+        let decision = self.decide(input);
+        let previous = self.alpha;
+        let (state, alpha) = match (decision, self.state) {
+            (GateDecision::Cut(reason), _) => (GateState::Cut { reason }, 0.0),
+            // A fade-out in progress always runs to the end.
+            (_, GateState::FadingOut { step }) => fade_out(step + 1, previous, t),
+            (GateDecision::Fade(_), GateState::On | GateState::FadingIn { .. }) => {
+                fade_out(1, previous, t)
+            }
+            (GateDecision::Fade(_) | GateDecision::Hold, GateState::Off { .. })
+            | (GateDecision::Fade(_) | GateDecision::Hold, GateState::Cut { .. }) => {
+                (GateState::Off { good_frames: 0 }, 0.0)
+            }
+            (GateDecision::Good, GateState::Cut { .. }) => (GateState::Off { good_frames: 1 }, 0.0),
+            (GateDecision::Good, GateState::Off { good_frames }) => {
+                if good_frames >= t.reshow_frames && self.verified_now {
+                    fade_in(1, t)
+                } else {
+                    (
+                        GateState::Off {
+                            good_frames: (good_frames + 1).min(t.reshow_frames),
+                        },
+                        0.0,
+                    )
+                }
+            }
+            (GateDecision::Good | GateDecision::Hold, GateState::FadingIn { step }) => {
+                fade_in(step + 1, t)
+            }
+            (GateDecision::Good | GateDecision::Hold, GateState::On) => (GateState::On, 1.0),
+        };
+        if alpha > 0.0 && self.visible_epoch.is_none() {
+            self.visible_epoch = Some(input.identity_epoch);
+        }
+        if alpha <= 0.0 {
+            self.visible_epoch = None;
+        }
+        self.state = state;
+        self.alpha = alpha;
+        GateOutput {
+            state,
+            decision,
+            alpha,
+        }
+    }
+}
+
+fn fade_in(step: u32, t: GateThresholds) -> (GateState, f64) {
+    let n = t.fade_in_frames.max(1);
+    if step >= n {
+        (GateState::On, 1.0)
+    } else {
+        (GateState::FadingIn { step }, f64::from(step) / f64::from(n))
+    }
+}
+
+/// Fade-out frame `step` (1-based). Alpha falls linearly to zero over
+/// `fade_out_frames` and never rises above the previous frame's alpha (a
+/// fade-out that starts during a fade-in starts from where it was).
+fn fade_out(step: u32, previous: f64, t: GateThresholds) -> (GateState, f64) {
+    let n = t.fade_out_frames.max(1);
+    if step >= n {
+        (GateState::Off { good_frames: 0 }, 0.0)
+    } else {
+        let ramp = 1.0 - f64::from(step) / f64::from(n);
+        (GateState::FadingOut { step }, ramp.min(previous))
+    }
+}
+
+/// `x <= limit`, false for NaN: a NaN is never small enough.
+fn at_most(x: f64, limit: f64) -> bool {
+    x <= limit
+}
+
+/// `x >= floor`, false for NaN: a NaN is never good enough.
+fn at_least(x: f64, floor: f64) -> bool {
+    x >= floor
 }
 
 #[cfg(test)]
@@ -270,5 +589,280 @@ mod tests {
             assert!(WRONG_LINE_LIMIT_M < WRONG_LIMIT_MAX_M);
         }
         assert!((WRONG_LIMIT_MIN_M * 12.0 - WRONG_LIMIT_MAX_M).abs() < 1e-15);
+    }
+
+    // ---- The SPEC §8.4 state machine with the fixed-pose rows (M3-07). ----
+
+    const COURT_LIMIT_M: f64 = 0.0762;
+
+    fn fixed_input(
+        e95_m: f64,
+        verifier: Option<f64>,
+        still_px: Option<f64>,
+        patches: u32,
+    ) -> GateInput {
+        GateInput {
+            emergency: false,
+            input_lost: false,
+            source: Some(PoseSource::Fixed {
+                calibration_revision: 7,
+            }),
+            confidence: GraphicConfidence {
+                frame: FrameId(0),
+                e95_m,
+                identity_p: 1.0,
+                verifier,
+            },
+            identity_epoch: 1,
+            stillness: Some(StillnessReading {
+                displacement_px: still_px,
+                usable_patches: patches,
+            }),
+        }
+    }
+
+    fn good() -> GateInput {
+        fixed_input(0.01, Some(1.0), Some(0.05), 40)
+    }
+
+    /// Steps until the graphic is fully on; returns the frame count.
+    fn bring_on(g: &mut Gate) -> u32 {
+        for n in 1..=100 {
+            if g.step(&good()).state == GateState::On {
+                return n;
+            }
+        }
+        panic!("never came on");
+    }
+
+    #[test]
+    fn a_new_graphic_waits_for_the_hysteresis_then_fades_in() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        let mut alphas = vec![];
+        for _ in 0..(t.reshow_frames + t.fade_in_frames) {
+            alphas.push(g.step(&good()).alpha);
+        }
+        // reshow_frames frames at zero, then the fade-in rises to 1.
+        assert!(alphas[..t.reshow_frames as usize].iter().all(|a| *a == 0.0));
+        assert!(alphas[t.reshow_frames as usize] > 0.0);
+        assert_eq!(*alphas.last().unwrap(), 1.0);
+        assert!(alphas.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(g.state(), GateState::On);
+    }
+
+    #[test]
+    fn stillness_above_the_cut_threshold_cuts_on_that_frame() {
+        let mut g = Gate::new(GateThresholds::for_limit(COURT_LIMIT_M));
+        bring_on(&mut g);
+        let out = g.step(&fixed_input(0.01, Some(1.0), Some(STILL_CUT_PX + 0.01), 40));
+        assert_eq!(out.alpha, 0.0);
+        assert_eq!(out.decision, GateDecision::Cut(CutReason::CameraMoved));
+        // A reference that cannot be found reads as infinitely displaced.
+        let mut g = Gate::new(GateThresholds::for_limit(COURT_LIMIT_M));
+        bring_on(&mut g);
+        let out = g.step(&fixed_input(0.01, Some(1.0), Some(f64::INFINITY), 40));
+        assert_eq!(out.decision, GateDecision::Cut(CutReason::CameraMoved));
+        // NaN is never "small enough".
+        let mut g = Gate::new(GateThresholds::for_limit(COURT_LIMIT_M));
+        bring_on(&mut g);
+        assert_eq!(
+            g.step(&fixed_input(0.01, Some(1.0), Some(f64::NAN), 40))
+                .alpha,
+            0.0
+        );
+    }
+
+    #[test]
+    fn stillness_above_the_fade_threshold_fades_out_over_the_fade_frames() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        bring_on(&mut g);
+        let moved = fixed_input(0.01, Some(1.0), Some(STILL_FADE_PX + 0.1), 40);
+        let first = g.step(&moved);
+        assert_eq!(
+            first.decision,
+            GateDecision::Fade(FadeReason::CameraDisplaced)
+        );
+        assert!(first.alpha < 1.0 && first.alpha > 0.0);
+        // The fade always finishes, even if the floor settles again.
+        let mut last = first;
+        for _ in 1..t.fade_out_frames {
+            last = g.step(&good());
+        }
+        assert_eq!(last.alpha, 0.0);
+        assert_eq!(last.state, GateState::Off { good_frames: 0 });
+    }
+
+    #[test]
+    fn too_few_patches_for_more_than_fifteen_frames_cuts() {
+        let mut g = Gate::new(GateThresholds::for_limit(COURT_LIMIT_M));
+        bring_on(&mut g);
+        let blind = fixed_input(0.01, Some(1.0), None, STILL_MIN_PATCHES - 1);
+        for n in 1..=STILL_LOW_PATCH_FRAMES {
+            let out = g.step(&blind);
+            assert_eq!(
+                out.alpha, 1.0,
+                "frame {n} without a reading keeps the graphic"
+            );
+        }
+        let out = g.step(&blind);
+        assert_eq!(out.decision, GateDecision::Cut(CutReason::CameraMoved));
+        assert_eq!(out.alpha, 0.0);
+        // Missing readings are the same as too few patches.
+        let mut g = Gate::new(GateThresholds::for_limit(COURT_LIMIT_M));
+        bring_on(&mut g);
+        let mut none = good();
+        none.stillness = None;
+        let cut = (0..=STILL_LOW_PATCH_FRAMES)
+            .map(|_| g.step(&none))
+            .last()
+            .unwrap();
+        assert_eq!(cut.decision, GateDecision::Cut(CutReason::CameraMoved));
+    }
+
+    #[test]
+    fn a_fixed_pose_never_shows_without_a_stillness_reading_or_a_verifier() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        for _ in 0..100 {
+            assert_eq!(g.step(&fixed_input(0.01, Some(1.0), None, 40)).alpha, 0.0);
+        }
+        let mut g = Gate::new(t);
+        // Verifier silent: the hysteresis counts, but the fade-in waits for a
+        // verified frame (and 15 silent frames are a fade row anyway).
+        for _ in 0..(FIXED_UNVERIFIED_FADE_FRAMES - 1) {
+            assert_eq!(g.step(&fixed_input(0.01, None, Some(0.0), 40)).alpha, 0.0);
+        }
+        let out = g.step(&fixed_input(0.01, None, Some(0.0), 40));
+        assert_eq!(out.decision, GateDecision::Fade(FadeReason::VerifierSilent));
+        assert_eq!(out.alpha, 0.0);
+    }
+
+    #[test]
+    fn verifier_silence_fades_and_a_failing_verifier_cuts() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        bring_on(&mut g);
+        let silent = fixed_input(0.01, None, Some(0.05), 40);
+        for _ in 1..FIXED_UNVERIFIED_FADE_FRAMES {
+            assert_eq!(g.step(&silent).alpha, 1.0);
+        }
+        assert_eq!(
+            g.step(&silent).decision,
+            GateDecision::Fade(FadeReason::VerifierSilent)
+        );
+        let mut g = Gate::new(t);
+        bring_on(&mut g);
+        let out = g.step(&fixed_input(
+            0.01,
+            Some(t.min_verifier - 0.01),
+            Some(0.05),
+            40,
+        ));
+        assert_eq!(out.decision, GateDecision::Cut(CutReason::VerifierFailed));
+        assert_eq!(out.alpha, 0.0);
+    }
+
+    #[test]
+    fn e95_rows_follow_the_limit_fractions() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        bring_on(&mut g);
+        // Between show and fade: stays on (no reshow needed while on).
+        assert_eq!(
+            g.step(&fixed_input(
+                0.5 * (t.show_e95_m + t.fade_e95_m),
+                Some(1.0),
+                Some(0.0),
+                40
+            ))
+            .alpha,
+            1.0
+        );
+        assert_eq!(
+            g.step(&fixed_input(
+                0.5 * (t.fade_e95_m + t.cut_e95_m),
+                Some(1.0),
+                Some(0.0),
+                40
+            ))
+            .decision,
+            GateDecision::Fade(FadeReason::ErrorAboveFade)
+        );
+        let mut g = Gate::new(t);
+        bring_on(&mut g);
+        let out = g.step(&fixed_input(f64::INFINITY, Some(1.0), Some(0.0), 40));
+        assert_eq!(out.decision, GateDecision::Cut(CutReason::ErrorTooLarge));
+        // Above the show threshold a graphic never comes on.
+        let mut g = Gate::new(t);
+        for _ in 0..100 {
+            assert_eq!(
+                g.step(&fixed_input(t.show_e95_m * 1.01, Some(1.0), Some(0.0), 40))
+                    .alpha,
+                0.0
+            );
+        }
+    }
+
+    #[test]
+    fn hard_rows_cut_in_table_order_and_return_only_through_the_hysteresis() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        bring_on(&mut g);
+        let mut e = good();
+        e.emergency = true;
+        e.input_lost = true;
+        assert_eq!(g.step(&e).decision, GateDecision::Cut(CutReason::Emergency));
+        let mut lost = good();
+        lost.input_lost = true;
+        assert_eq!(
+            g.step(&lost).decision,
+            GateDecision::Cut(CutReason::InputLost)
+        );
+        let mut nopose = good();
+        nopose.source = None;
+        assert_eq!(
+            g.step(&nopose).decision,
+            GateDecision::Cut(CutReason::NoPose)
+        );
+        let mut ident = good();
+        ident.confidence.identity_p = 0.99;
+        assert_eq!(
+            g.step(&ident).decision,
+            GateDecision::Cut(CutReason::IdentityUncertain)
+        );
+        // Back through the full hysteresis and fade-in.
+        let n = bring_on(&mut g);
+        assert_eq!(n, t.reshow_frames + t.fade_in_frames);
+        // Identity epoch change while visible cuts.
+        let mut epoch = good();
+        epoch.identity_epoch = 2;
+        assert_eq!(
+            g.step(&epoch).decision,
+            GateDecision::Cut(CutReason::IdentityUncertain)
+        );
+    }
+
+    #[test]
+    fn tracked_poses_do_not_use_the_fixed_rows() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        let mut m = good();
+        m.source = Some(PoseSource::Predicted { horizon_frames: 3 });
+        m.stillness = None;
+        m.confidence.verifier = None;
+        m.confidence.e95_m = t.unverified_e95_m * 0.5;
+        let n = (1..=100)
+            .find(|_| g.step(&m).state == GateState::On)
+            .unwrap();
+        assert_eq!(n, t.reshow_frames + t.fade_in_frames);
+        m.source = Some(PoseSource::Predicted {
+            horizon_frames: t.max_prediction_frames + 1,
+        });
+        assert_eq!(
+            g.step(&m).decision,
+            GateDecision::Cut(CutReason::PredictionTooLong)
+        );
     }
 }

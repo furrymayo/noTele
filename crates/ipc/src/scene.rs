@@ -14,7 +14,7 @@
 //! | `Anchor` | 0 `Field`, 1 `Screen`, 2 `Tracked` |
 //! | `Plane` | 0 `UnderForeground`, 1 `OverAll` |
 //! | `Shape` | 0 `Stripe`, 1 `Area`, 2 `Arc` |
-//! | `CutReason` | 0 `ErrorTooLarge`, 1 `IdentityUncertain`, 2 `VerifierFailed`, 3 `PredictionTooLong`, 4 `NoPose`, 5 `InputLost`, 6 `Emergency` |
+//! | `CutReason` | 0 `ErrorTooLarge`, 1 `IdentityUncertain`, 2 `VerifierFailed`, 3 `PredictionTooLong`, 4 `NoPose`, 5 `InputLost`, 6 `Emergency`, 7 `CameraMoved` |
 //! | `GateState` | 0 `Off`, 1 `FadingIn`, 2 `On`, 3 `FadingOut`, 4 `Cut` |
 //!
 //! A `SceneImage` path travels as a UTF-8 string: the control process
@@ -353,6 +353,7 @@ impl Wire for CutReason {
             CutReason::NoPose => 4,
             CutReason::InputLost => 5,
             CutReason::Emergency => 6,
+            CutReason::CameraMoved => 7,
         });
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
@@ -364,6 +365,7 @@ impl Wire for CutReason {
             4 => CutReason::NoPose,
             5 => CutReason::InputLost,
             6 => CutReason::Emergency,
+            7 => CutReason::CameraMoved,
             tag => {
                 return Err(WireError::BadTag {
                     what: "cut reason",
@@ -704,6 +706,7 @@ mod tests {
             CutReason::NoPose,
             CutReason::InputLost,
             CutReason::Emergency,
+            CutReason::CameraMoved,
         ]
         .iter()
         .enumerate()
@@ -711,7 +714,7 @@ mod tests {
             assert_eq!(to_vec(reason), vec![i as u8]);
             assert_eq!(from_slice::<CutReason>(&[i as u8]).unwrap(), *reason);
         }
-        assert!(from_slice::<CutReason>(&[7]).is_err());
+        assert!(from_slice::<CutReason>(&[8]).is_err());
         assert!(from_slice::<GateState>(&[5]).is_err());
     }
 

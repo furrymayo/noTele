@@ -33,8 +33,11 @@ use crate::report::{Dataset, EvidenceClass, Metric, Op};
 use crate::synth::colour::Planar;
 use crate::synth::hash;
 use crate::synth::mov::MovWriter;
+use notele_core::gate::GateThresholds;
 use notele_core::geometry::SurfacePoint;
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Rgb709, Shape, Style};
+use notele_core::time::FrameId;
+use notele_core::venue::DEFAULT_VERIFY_CONTRAST_CODES;
 use notele_matte::frame::{FrameView, PlanarFrame, V210Frame, pack_v210};
 use notele_render::GpuContext;
 use notele_render::compositor::{
@@ -42,8 +45,12 @@ use notele_render::compositor::{
     pass_check,
 };
 use notele_render::draw::{DrawItem, FieldGraphicsRenderer};
+use notele_render::gate::{FixedGraphicGate, GateFrame, item_gain};
 use notele_render::keyer::Frame;
+use notele_render::stillness::{MatteView, StillnessCheck, choose_patches};
+use notele_render::verifier::{calibration_verifiable, sample_groups};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub const TEST_ID: &str = "T-PASS";
@@ -54,7 +61,7 @@ pub const EDGE_PX: f32 = 1.5;
 
 pub const USAGE: &str = "\
 composite <synth clip dir> --out <file.mov> [--layout v210|planar16] [--frames <n>]
-          [--preset <keyer preset>] [--no-matte] [--gain <0..1>]
+          [--preset <keyer preset>] [--no-matte] [--gain <0..1>] [--fixed-gate <e95 in>]
           [--colour <r,g,b>] [--opacity <0..1>] [--texture-through <0..1>] [--width-m <m>]
           [--markings] [--reference-every <n>] [--contact-sheet <file.ppm>] [--threads <n>]";
 
@@ -73,6 +80,10 @@ pub struct Args {
     pub preset: Option<PathBuf>,
     pub matte: bool,
     pub gain: f32,
+    /// `--fixed-gate <e95 in>`: draw with frame 0's camera as a fixed pose and
+    /// take the layer gain from the fixed-pose gate (SPEC §7.6, §8.4; M3-07)
+    /// with this graphic e95, inches.
+    pub fixed_gate_e95_in: Option<f64>,
     pub colour: Rgb709,
     pub opacity: f32,
     pub texture_through: f32,
@@ -99,6 +110,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         preset: None,
         matte: true,
         gain: 1.0,
+        fixed_gate_e95_in: None,
         colour: Rgb709 {
             r: 1.0,
             g: 0.85,
@@ -145,6 +157,17 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--preset" => a.preset = Some(PathBuf::from(value()?)),
             "--no-matte" => a.matte = false,
             "--gain" => a.gain = unit("--gain", value()?)?,
+            "--fixed-gate" => {
+                let v = value()?;
+                a.fixed_gate_e95_in = Some(
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or_else(|| {
+                            format!("composite: --fixed-gate: '{v}' must be an e95 in inches")
+                        })?,
+                );
+            }
             "--opacity" => a.opacity = unit("--opacity", value()?)?,
             "--texture-through" => a.texture_through = unit("--texture-through", value()?)?,
             "--colour" => {
@@ -490,6 +513,18 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let mut rows: Vec<Vec<Tile>> = Vec::new();
     let mut t = Tally::default();
     let t0 = std::time::Instant::now();
+    // The fixed-pose path (M3-07): the field model for the verifier, and the
+    // calibrated pose with its gate once frame 0 is keyed.
+    let fixed_field = match a.fixed_gate_e95_in {
+        Some(_) => {
+            let job = crate::eval::clip_job(&a.clip, false)?;
+            Some((job.field, job.wrong_limit_m))
+        }
+        None => None,
+    };
+    let mut fixed: Option<(notele_core::camera::CameraModel, FixedGraphicGate)> = None;
+    let mut gate_gains: Vec<f32> = Vec::new();
+    let mut fixed_x: Option<f64> = None;
 
     for n in 0..frames {
         let line = match clip.truth(n) {
@@ -514,6 +549,11 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         };
         let fp = footprint::footprint(&cam, &clip.surface, &clip.extent, a.threads);
         let x_m = sheet::stripe_position(&fp).unwrap_or(0.0);
+        let x_m = if a.fixed_gate_e95_in.is_some() {
+            *fixed_x.get_or_insert(x_m)
+        } else {
+            x_m
+        };
         let line_g = line_graphic(&a, x_m, clip.extent.y_min_m, clip.extent.y_max_m);
         let items: Vec<DrawItem<'_>> = std::iter::once(&line_g)
             .chain(markings.iter())
@@ -538,6 +578,63 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             t.keyer_ms.push(keyer_ms);
         }
         let gpu = &keyer.gpu;
+        // Fixed pose: frame 0 is the calibration (its camera, reference
+        // crops and verifiable markings, on the keyer's matte); every frame
+        // is drawn with that pose and its gain is the gate's.
+        let mut gain = a.gain;
+        let cam = match (&fixed_field, a.fixed_gate_e95_in) {
+            (Some((field, limit_m)), Some(e95_in)) => {
+                let key = matte.read_back(gpu).map_err(|e| e.to_string())?;
+                let mv = MatteView {
+                    data: &key,
+                    width: w,
+                    height: h,
+                };
+                if fixed.is_none() {
+                    let check = StillnessCheck::new(choose_patches(
+                        &input.y,
+                        w,
+                        h,
+                        &|u, v| mv.paintable(u, v),
+                        64,
+                        32,
+                    ));
+                    let groups = calibration_verifiable(
+                        sample_groups(field, &cam, &BTreeSet::new()),
+                        &input.y,
+                        w,
+                        h,
+                        &mv,
+                        DEFAULT_VERIFY_CONTRAST_CODES,
+                    );
+                    let gate = FixedGraphicGate::new(
+                        GateThresholds::for_limit(*limit_m),
+                        check,
+                        groups,
+                        DEFAULT_VERIFY_CONTRAST_CODES,
+                        e95_in * 0.0254,
+                        1,
+                    );
+                    fixed = Some((cam.clone(), gate));
+                }
+                let Some((cam0, gate)) = fixed.as_mut() else {
+                    return Err("fixed gate missing".into());
+                };
+                let step = gate.step(&GateFrame {
+                    frame: FrameId(u64::from(n)),
+                    luma: &input.y,
+                    width: w,
+                    height: h,
+                    matte: mv,
+                    emergency: false,
+                    input_lost: false,
+                });
+                gain = item_gain(&step.output, f64::from(a.gain));
+                gate_gains.push(gain);
+                cam0.clone()
+            }
+            _ => cam,
+        };
         let (layer, rb, item_stats) = builder
             .build(
                 gpu,
@@ -547,7 +644,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 &items,
                 &frame,
                 a.matte.then_some(&matte),
-                a.gain,
+                gain,
             )
             .map_err(|e| format!("frame {n}: {e}"))?;
         t.items_not_drawn += u64::from(item_stats.first().is_none_or(|s| !s.drawn));
@@ -611,7 +708,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 layer: &drawn,
                 matte: matte_cpu.as_deref(),
                 frame: &planar_view(&input),
-                gain: a.gain,
+                gain,
             })
             .map_err(|e| format!("frame {n}: {e}"))?;
             check_reference(&mut t, &layer, &cpu_layer, &input, &mixed);
@@ -654,6 +751,21 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 mism == 0
             );
         }
+    }
+    if let Some(e95_in) = a.fixed_gate_e95_in {
+        let on = gate_gains.iter().filter(|g| **g >= 1.0).count();
+        let off = gate_gains.iter().filter(|g| **g <= 0.0).count();
+        println!(
+            "composite: fixed-pose gate (graphic e95 {e95_in} in; frame 0 is the calibration; matte: the keyer's): frames {}, gain 1 on {on}, 0 on {off}, between on {}; first frame off after on: {:?}",
+            gate_gains.len(),
+            gate_gains.len() - on - off,
+            gate_gains
+                .iter()
+                .enumerate()
+                .skip_while(|(_, g)| **g < 1.0)
+                .find(|(_, g)| **g <= 0.0)
+                .map(|(i, _)| i)
+        );
     }
     let bytes = writer
         .finish()

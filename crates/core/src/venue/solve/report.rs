@@ -211,6 +211,7 @@ pub(super) fn fixed(
                 })
             }),
         };
+        let floor_e95 = super::floor::floor_e95(joint, fit, joint_covariance, &sources);
         answer.push(FixedPoseFit {
             shot,
             lens: lens.lens.clone(),
@@ -227,6 +228,7 @@ pub(super) fn fixed(
                 .iter()
                 .map(|&i| joint.input.frames[joint.frames[i].source].id.clone())
                 .collect(),
+            floor_e95,
         });
     }
     Ok(answer)
