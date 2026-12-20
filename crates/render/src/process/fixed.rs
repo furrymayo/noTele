@@ -472,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn the_court_sport_gates_stricter_than_the_football_default() {
+    fn the_court_sport_gates_stricter_than_the_default() {
         // The limit `from_venue` takes (`sport.gate_thresholds()`) for the
         // shipped court sport file: 3 in (show 1 in), not the 6 in football
         // default the binary used to start from.

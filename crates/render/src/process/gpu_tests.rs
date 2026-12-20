@@ -350,7 +350,7 @@ fn gpu_a_frame_without_a_matte_draws_nothing_and_restarts_the_gate() {
 /// venue, whose gate started at `GateThresholds::DEFAULT`).
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn gpu_a_court_pose_never_gates_at_the_football_default() {
+fn gpu_a_court_pose_never_gates_at_a_looser_default_limit() {
     // e95 = 1.5 x the map (FIXED_E95_SAFETY): 1.5 in, between the court's
     // 1 in and the football default's 2 in show thresholds.
     const E95_M: f64 = 0.025;
