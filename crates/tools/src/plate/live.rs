@@ -13,6 +13,9 @@ mod diagnostic_run;
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
 #[cfg(test)]
+#[path = "reset_diagnostic_tests.rs"]
+mod reset_diagnostic_tests;
+#[cfg(test)]
 #[path = "tuning_tests.rs"]
 mod tuning_tests;
 
