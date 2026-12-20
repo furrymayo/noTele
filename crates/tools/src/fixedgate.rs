@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use notele_core::camera::{CameraModel, Projection};
-use notele_core::field::{FieldModel, Surface, SurfaceModel};
+use notele_core::field::{FieldExtent, FieldModel, Surface, SurfaceModel};
 use notele_core::gate::fixed::{FIXED_E95_SAFETY, area_samples};
 use notele_core::gate::{
     CutReason, FadeReason, Gate, GateDecision, GateInput, GateOutput, GateThresholds,
@@ -47,8 +47,10 @@ use serde_json::Value;
 
 use crate::eval::{Job, suite_job};
 use crate::matte::clip::SynthClip;
-use crate::synth::shot::frame_time_s;
+use crate::synth::shot::{ShotSpec, frame_time_s};
 use crate::synth::suite::{self, Manifest};
+
+mod sweep;
 
 /// The stated synthetic calibration claim: one standard error of pan, tilt
 /// and zoom, in pixels at the picture.
@@ -600,8 +602,13 @@ fn gate_off_frames(entry: &Value) -> BTreeSet<u32> {
 /// occluder weight (65535 = player), the gate wants paintable (65535 =
 /// floor), and nothing outside the frame's field footprint (stands, walls)
 /// is floor. This is what a perfect keyer would return.
-fn truth_paintable(occluder: &[u16], cam: &CameraModel, clip: &SynthClip) -> Vec<u16> {
-    let fp = crate::matte::footprint::footprint(cam, &clip.surface, &clip.extent, 0);
+fn truth_paintable(
+    occluder: &[u16],
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    extent: &FieldExtent,
+) -> Vec<u16> {
+    let fp = crate::matte::footprint::footprint(cam, surface, extent, 0);
     occluder
         .iter()
         .zip(&fp.mask)
@@ -609,18 +616,111 @@ fn truth_paintable(occluder: &[u16], cam: &CameraModel, clip: &SynthClip) -> Vec
         .collect()
 }
 
-#[allow(clippy::too_many_lines)]
+/// One frame as the gate evaluations read it: the picture's luma, the
+/// truth matte (occluder weight, 65535 = player) and the truth's median
+/// view displacement against frame 0 (`INFINITY` where it cannot be
+/// measured, as for an unreadable `truth.jsonl` value).
+#[derive(Clone, Debug, PartialEq)]
+struct SourceFrame {
+    /// The picture's fnv1a64 over its Planar16 bytes (`truth.jsonl`
+    /// `planar16_fnv1a64`).
+    planar_hash: u64,
+    luma: Vec<u16>,
+    occluder: Vec<u16>,
+    true_disp: f64,
+}
+
+/// Where a clip's frames come from: a rendered suite clip on disk, or the
+/// same renderer run in memory (the T-STILL range sweep, [`sweep`]).
+trait FrameSource {
+    fn size(&self) -> (u32, u32);
+    /// The surface and field extent the truth matte's footprint uses.
+    fn surface_extent(&self) -> (SurfaceModel, FieldExtent);
+    fn frame(&mut self, n: u32) -> Result<SourceFrame, String>;
+}
+
+/// A suite clip on disk; every frame's picture is checked against its
+/// truth hash.
+struct DiskFrames {
+    id: String,
+    clip: SynthClip,
+}
+
+impl FrameSource for DiskFrames {
+    fn size(&self) -> (u32, u32) {
+        (self.clip.width(), self.clip.height())
+    }
+
+    fn surface_extent(&self) -> (SurfaceModel, FieldExtent) {
+        (self.clip.surface.clone(), self.clip.extent)
+    }
+
+    fn frame(&mut self, n: u32) -> Result<SourceFrame, String> {
+        let line = self.clip.truth(n)?;
+        let (pic, hash_ok) = self.clip.read_frame(n, &line)?;
+        if !hash_ok {
+            return Err(format!("{}: frame {n} hash mismatch", self.id));
+        }
+        let true_disp = line["view_displacement_px"]["median"]
+            .as_f64()
+            .or_else(|| {
+                line["view_displacement_px"]
+                    .as_array()
+                    .and_then(|x| x.first()?.as_f64())
+            })
+            .unwrap_or(f64::INFINITY);
+        Ok(SourceFrame {
+            planar_hash: pic.fnv1a64(),
+            luma: pic.y,
+            occluder: self.clip.matte(n)?,
+            true_disp,
+        })
+    }
+}
+
+/// What [`run_frames`] needs to know about a clip besides its frames.
+struct ClipInput<'a> {
+    id: &'a str,
+    group: &'a str,
+    spec: &'a ShotSpec,
+    field: &'a FieldModel,
+    frames: u32,
+    wrong_limit_m: f64,
+    /// Expected gate-off frames.
+    gate_off: BTreeSet<u32>,
+}
+
 fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
-    let mut clip = SynthClip::open(&job.dir)?;
-    let (w, h) = (clip.width(), clip.height());
+    let mut src = DiskFrames {
+        id: job.id.clone(),
+        clip: SynthClip::open(&job.dir)?,
+    };
+    let input = ClipInput {
+        id: &job.id,
+        group: &job.group,
+        spec: &job.spec,
+        field: &job.field,
+        frames: job.frames,
+        wrong_limit_m: job.wrong_limit_m,
+        gate_off: gate_off_frames(entry),
+    };
+    run_frames(&input, &mut src, a)
+}
+
+/// The gate, the stillness check alone and the T-WRONG arms over a clip's
+/// frames, whatever their source.
+#[allow(clippy::too_many_lines)]
+fn run_frames(job: &ClipInput<'_>, src: &mut dyn FrameSource, a: &Args) -> Result<ClipOut, String> {
+    let (w, h) = src.size();
+    let (m_surface, m_extent) = src.surface_extent();
     let surface = job.spec.surface.clone();
     let limit = job.wrong_limit_m;
     let thresholds = GateThresholds::for_limit(limit);
     let cam_at = |n: u32| job.spec.camera_at(frame_time_s(n));
     let cam0 = cam_at(0).ok_or("frame 0 camera unavailable")?;
-    let line0 = clip.truth(0)?;
-    let (pic0, _) = clip.read_frame(0, &line0)?;
-    let matte0 = truth_paintable(&clip.matte(0)?, &cam0, &clip);
+    let frame0 = src.frame(0)?;
+    let pic0 = &frame0.luma;
+    let matte0 = truth_paintable(&frame0.occluder, &cam0, &m_surface, &m_extent);
     let mv0 = MatteView {
         data: &matte0,
         width: w,
@@ -628,7 +728,7 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
     };
     // Reference crops: calibration's choice (64 at most, 32 px) on frame 0,
     // wholly on keyed floor.
-    let picks = choose_patches(&pic0.y, w, h, &|u, v| mv0.paintable(u, v), 64, 32);
+    let picks = choose_patches(pic0, w, h, &|u, v| mv0.paintable(u, v), 64, 32);
     let patches = picks.len();
     let check = StillnessCheck::new(picks);
     // The graphic under the calibrated picture centre.
@@ -659,7 +759,7 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
     let mut e95_none = f64::INFINITY;
     for inj in &a.injects {
         let cam = inj.apply(&cam0);
-        let vs = verifier_groups(&job.field, &cam0, &cam, &pic0.y, w, h, &mv0);
+        let vs = verifier_groups(job.field, &cam0, &cam, pic0, w, h, &mv0);
         let e95 = graphic_e95(&cam, &surface, &samples, a.claim_sigma_px);
         if *inj == Inject::NONE {
             verify_samples = vs.iter().map(|(_, s)| s.len()).sum();
@@ -675,14 +775,14 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
         );
         arms.push((*inj, cam, gate, Arm::default(), None));
     }
-    let off = gate_off_frames(entry);
+    let off = &job.gate_off;
     let mut still = Still::default();
     let mut alone = StillnessAlone::new(thresholds);
     // Pre-roll: the calibrated camera, still, before the clip.
     for k in 0..PRE_ROLL_FRAMES {
         let f = GateFrame {
             frame: FrameId(u64::from(k)),
-            luma: &pic0.y,
+            luma: pic0,
             width: w,
             height: h,
             matte: mv0,
@@ -699,30 +799,23 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
         }
     }
     for n in 0..job.frames {
-        let line = clip.truth(n)?;
-        let (pic, hash_ok) = clip.read_frame(n, &line)?;
-        if !hash_ok {
-            return Err(format!("{}: frame {n} hash mismatch", job.id));
-        }
+        let fr = if n == 0 {
+            frame0.clone()
+        } else {
+            src.frame(n)?
+        };
         let truth_cam = cam_at(n).ok_or("frame camera unavailable")?;
-        let matte = truth_paintable(&clip.matte(n)?, &truth_cam, &clip);
+        let matte = truth_paintable(&fr.occluder, &truth_cam, &m_surface, &m_extent);
         let mv = MatteView {
             data: &matte,
             width: w,
             height: h,
         };
         let truth = cam_at(n).ok_or("frame camera unavailable")?;
-        let true_disp = line["view_displacement_px"]["median"]
-            .as_f64()
-            .or_else(|| {
-                line["view_displacement_px"]
-                    .as_array()
-                    .and_then(|x| x.first()?.as_f64())
-            })
-            .unwrap_or(f64::INFINITY);
+        let true_disp = fr.true_disp;
         let f = GateFrame {
             frame: FrameId(u64::from(PRE_ROLL_FRAMES + n)),
-            luma: &pic.y,
+            luma: &fr.luma,
             width: w,
             height: h,
             matte: mv,
@@ -809,10 +902,9 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
                 } else {
                     cam.pose.ptz.tilt_rad -= px / f;
                 }
-                let groups = verifier_groups(&job.field, &cam0, &cam, &pic0.y, w, h, &mv0);
-                let score =
-                    verify_groups(&groups, &pic0.y, w, h, &mv0, DEFAULT_VERIFY_CONTRAST_CODES)
-                        .fixed_score(MIN_VALID_SAMPLES);
+                let groups = verifier_groups(job.field, &cam0, &cam, pic0, w, h, &mv0);
+                let score = verify_groups(&groups, pic0, w, h, &mv0, DEFAULT_VERIFY_CONTRAST_CODES)
+                    .fixed_score(MIN_VALID_SAMPLES);
                 if score.is_none_or(|s| s < thresholds.min_verifier) {
                     found = Some(px);
                     floor_in = graphic_error_m(&cam, &cam0, &surface, &samples) / 0.0254;
@@ -823,9 +915,9 @@ fn run_clip(job: &Job, entry: &Value, a: &Args) -> Result<ClipOut, String> {
         }
     }
     Ok(ClipOut {
-        id: job.id.clone(),
+        id: job.id.to_owned(),
         limit_m: limit,
-        sub_suite: job.group.clone(),
+        sub_suite: job.group.to_owned(),
         focal_px: cam0.pose.ptz.focal_px,
         metres_per_px,
         patches,
@@ -992,37 +1084,9 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
         pass &= still_pass;
     }
     let t = &tally;
-    println!(
-        "T-STILL stillness check alone (its own reading, verifier excluded, graphic visibility ignored; {label}): events {}, fade late {}, cut events {} cut late {}; truly still frames {}: cuts {}, fades {} ({:.3} %); {}",
-        t.events,
-        t.alone_late_fade,
-        t.cut_events,
-        t.alone_late_cut,
-        t.still_frames,
-        t.alone_still_cuts,
-        t.alone_still_fades,
-        100.0 * f64::from(t.alone_still_fades) / f64::from(t.still_frames.max(1)),
-        if t.alone_pass() { "PASS" } else { "FAIL" }
-    );
-    println!(
-        "T-STILL gate (the renderer's gate): events {}, graphic on air when the event began {}; fade late {}, cut late {}; truly still frames {}: cuts {}, fades {}; per event type (graphic on air / events, gate late, stillness alone late): {}; {}",
-        t.events,
-        t.on_air,
-        t.gate_late_fade,
-        t.gate_late_cut,
-        t.still_frames,
-        t.gate_still_cuts,
-        t.gate_still_fades,
-        t.by_kind
-            .iter()
-            .map(|(k, c)| format!(
-                "{k} {}/{}, {} late, {} late",
-                c.on_air, c.events, c.gate_late, c.alone_late
-            ))
-            .collect::<Vec<_>>()
-            .join("; "),
-        if t.gate_pass() { "PASS" } else { "FAIL" }
-    );
+    for line in still_lines(t, &label) {
+        println!("{line}");
+    }
     println!(
         "T-STILL ({label}): measured - true displacement bias {bias:+.3} px, sd {spread:.3} px (n {}); {}",
         pairs.len(),
@@ -1087,6 +1151,45 @@ fn report(outs: &[ClipOut], mode: &str, a: &Args) -> Result<bool, String> {
     Ok(pass)
 }
 
+/// The two T-STILL judgement lines of a tally: the stillness check alone,
+/// then the renderer's gate (`eval still` and its range sweep print the
+/// same lines).
+fn still_lines(t: &StillTally, label: &str) -> [String; 2] {
+    [
+        format!(
+            "T-STILL stillness check alone (its own reading, verifier excluded, graphic visibility ignored; {label}): events {}, fade late {}, cut events {} cut late {}; truly still frames {}: cuts {}, fades {} ({:.3} %); {}",
+            t.events,
+            t.alone_late_fade,
+            t.cut_events,
+            t.alone_late_cut,
+            t.still_frames,
+            t.alone_still_cuts,
+            t.alone_still_fades,
+            100.0 * f64::from(t.alone_still_fades) / f64::from(t.still_frames.max(1)),
+            if t.alone_pass() { "PASS" } else { "FAIL" }
+        ),
+        format!(
+            "T-STILL gate (the renderer's gate): events {}, graphic on air when the event began {}; fade late {}, cut late {}; truly still frames {}: cuts {}, fades {}; per event type (graphic on air / events, gate late, stillness alone late): {}; {}",
+            t.events,
+            t.on_air,
+            t.gate_late_fade,
+            t.gate_late_cut,
+            t.still_frames,
+            t.gate_still_cuts,
+            t.gate_still_fades,
+            t.by_kind
+                .iter()
+                .map(|(k, c)| format!(
+                    "{k} {}/{}, {} late, {} late",
+                    c.on_air, c.events, c.gate_late, c.alone_late
+                ))
+                .collect::<Vec<_>>()
+                .join("; "),
+            if t.gate_pass() { "PASS" } else { "FAIL" }
+        ),
+    ]
+}
+
 fn width_class(focal_px: f64) -> String {
     if focal_px < 2500.0 {
         "wide".into()
@@ -1114,6 +1217,9 @@ pub fn wrong_main(args: &[String]) -> Result<bool, String> {
 }
 
 pub fn still_main(args: &[String]) -> Result<bool, String> {
+    if args.first().map(String::as_str) == Some("--sweep") {
+        return sweep::main(&args[1..]);
+    }
     run(args, "still")
 }
 
