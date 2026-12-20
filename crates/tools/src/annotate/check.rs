@@ -18,7 +18,6 @@ use notele_core::geometry::{ImagePoint, SurfacePoint};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
-use std::fmt::Write as _;
 use std::path::Path;
 
 /// The ground-truth limit of docs/PLAN.md M2-02, pixels.
@@ -154,14 +153,7 @@ pub struct FieldIndex {
     by_id: BTreeMap<String, usize>,
 }
 
-pub fn class_name(c: MarkingClass) -> &'static str {
-    match c {
-        MarkingClass::Line => "line",
-        MarkingClass::ShortMark => "short_mark",
-        MarkingClass::Glyph => "glyph",
-        MarkingClass::Region => "region",
-    }
-}
+pub use notele_core::field::digest::class_name;
 
 /// One place where the supporting curves of two centre lines meet.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -484,68 +476,9 @@ impl FieldIndex {
 }
 
 /// The canonical text of a field model's geometry, and its digest
-/// (D-043, `sport.field_digest`): one line per marking in id order,
-/// `marking <id> <class> <label> <ordinal or -> <shape> <numbers>`, the
-/// numbers in metres or radians with 6 decimals (`{:.6}`), after
-/// `sport <id>` and `extent <x_min> <x_max> <y_min> <y_max>`. It changes
-/// only when the resolved geometry changes: not with comments, unrelated
-/// presets or the order of tables in the sport file.
-pub fn field_text(model: &FieldModel) -> String {
-    let mut t = format!("sport {}\n", model.sport);
-    let e = &model.extent;
-    let _ = writeln!(
-        t,
-        "extent {:.6} {:.6} {:.6} {:.6}",
-        e.x_min_m, e.x_max_m, e.y_min_m, e.y_max_m
-    );
-    let mut ms: Vec<_> = model.markings.iter().collect();
-    ms.sort_by(|a, b| a.id.cmp(&b.id));
-    for m in ms {
-        let _ = write!(
-            t,
-            "marking {} {} {} {}",
-            m.id,
-            class_name(m.class),
-            m.label,
-            m.ordinal.map_or("-".to_owned(), |o| o.to_string())
-        );
-        match &m.geometry {
-            MarkingGeometry::Stripe { a, b, width_m } => {
-                let _ = write!(
-                    t,
-                    " stripe {:.6} {:.6} {:.6} {:.6} {:.6}",
-                    a.x, a.y, b.x, b.y, width_m
-                );
-            }
-            MarkingGeometry::Arc {
-                centre,
-                radius_m,
-                start_rad,
-                sweep_rad,
-                width_m,
-            } => {
-                let _ = write!(
-                    t,
-                    " arc {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
-                    centre.x, centre.y, radius_m, start_rad, sweep_rad, width_m
-                );
-            }
-            MarkingGeometry::Polygon { vertices } => {
-                let _ = write!(t, " polygon");
-                for p in vertices {
-                    let _ = write!(t, " {:.6} {:.6}", p.x, p.y);
-                }
-            }
-        }
-        t.push('\n');
-    }
-    t
-}
-
-/// SHA-256 of [`field_text`], lowercase hex.
-pub fn field_digest(model: &FieldModel) -> String {
-    notele_core::hash::hex(&notele_core::hash::sha256(field_text(model).as_bytes()))
-}
+/// (D-043, `sport.field_digest`); in the core since card M4-04 so the render
+/// process checks a venue's sport the same way.
+pub use notele_core::field::digest::field_digest;
 
 /// Where the centre lines of two stripes (extended) cross.
 pub fn crossing_xy(s: &Stripe, t: &Stripe) -> Option<(f64, f64)> {

@@ -25,6 +25,7 @@
 //! 2 = usage or internal error (nothing was judged).
 
 mod annotate;
+mod bench_layer;
 mod calibrate;
 mod composite;
 mod conv;
@@ -248,6 +249,7 @@ fn run(args: &[String]) -> u8 {
         "sport" => sport::main(rest),
         "synth" => synth::main(rest),
         "eval" => eval::main(rest),
+        "bench" => bench_layer::main(rest),
         "calibrate" => calibrate::main(rest),
         "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),

@@ -18,7 +18,11 @@ ndi = ["fileio", "notele-io/ndi"]
 [dependencies]
 notele-core = { path = "../core" }
 notele-matte = { path = "../matte" }
-notele-render = { path = "../render" }
+notele-render = { path = "../render", features = ["process"] }
+# bench layer (T-LAYER, card M4-04) runs the real video core in-process
+# against the render loop over the real shared memory.
+notele-engine = { path = "../engine" }
+notele-ipc = { path = "../ipc" }
 notele-io = { path = "../io" }
 # float_roundtrip: the ground-truth reader must parse every f64 back to the
 # exact value the writer printed (docs/DECISIONS.md D-022); the default parser

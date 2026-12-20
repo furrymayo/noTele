@@ -4,6 +4,7 @@
 //! file supplies labels and ordinals.
 
 pub mod arc;
+pub mod digest;
 
 pub use arc::{ArcBand, ArcError, ArcSide};
 

@@ -6,12 +6,25 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# The live render process (card M4-04, docs/SPEC.md §3.1, §5.3, §13): the
+# `process` module and the `notele-render` binary. It adds the shared-memory
+# transport (`notele-ipc`, allowed for this crate by SPEC §16); without it
+# the crate is the offline library the tools use.
+process = ["dep:notele-ipc"]
+
 [dependencies]
 notele-core = { path = "../core" }
 notele-matte = { path = "../matte" }
+notele-ipc = { path = "../ipc", optional = true }
 wgpu.workspace = true
 pollster.workspace = true
 png.workspace = true
+
+[[bin]]
+name = "notele-render"
+path = "src/bin/notele-render.rs"
+required-features = ["process"]
 
 [lints]
 workspace = true

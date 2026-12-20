@@ -26,9 +26,17 @@
 //! mix for both memory layouts (SPEC §11.2, §11.3; D-031 b), bit-exact
 //! against its CPU reference.
 //!
-//! Not here yet (other cards): the verifier and gate (§8.3, §8.4), the live
-//! render process (M4-04), image fills (M2-12), screen- and tracked-anchored
-//! graphics (drawing one is an error, not a silent skip).
+//! Implemented (cards M2-12, M3-07): [`image`] fills (SPEC §9.4, D-037),
+//! [`stillness`], [`verifier`] and the fixed-pose [`gate`] (SPEC §8.3,
+//! §8.4, D-054).
+//!
+//! Implemented (card M4-04, feature `process`): [`process`], the live render
+//! process on the fixed-pose path (SPEC §3.1, §5.3, §7.6): frame ring in,
+//! layer ring out by the layer deadline, images loaded off the frame path,
+//! per-stage timing records; binary `notele-render`.
+//!
+//! Not here yet (other cards): the predicted-pose path (M4-03), screen- and
+//! tracked-anchored graphics (drawing one is an error, not a silent skip).
 
 pub mod agreement;
 pub mod compositor;
@@ -38,6 +46,8 @@ pub mod gate;
 pub mod gpu;
 pub mod image;
 pub mod keyer;
+#[cfg(feature = "process")]
+pub mod process;
 pub mod stillness;
 pub mod synline;
 pub mod testimage;

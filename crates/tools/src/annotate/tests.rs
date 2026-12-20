@@ -2274,7 +2274,7 @@ fn reopening_refuses_another_preset_clip_params_or_geometry() {
     // loaded twice, and the field text names every marking.
     let again = sport_ref(&sport, "bb-ncaa", &[]).unwrap();
     assert_eq!(again.field_digest, base.sport.field_digest);
-    let text = super::check::field_text(&sport.field_model(SurfaceModel::Flat, 0));
+    let text = notele_core::field::digest::field_text(&sport.field_model(SurfaceModel::Flat, 0));
     assert!(text.starts_with("sport basketball\nextent "));
     assert!(text.contains("marking centre_circle line centre_circle - arc "));
     assert_ne!(
