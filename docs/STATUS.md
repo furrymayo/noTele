@@ -1542,3 +1542,95 @@ Caleb, 2026-12-16: "I am not re-shooting. What was supplied is enough to move fo
 | Gate-off on crowd, bench and tight no-marking shots (`REAL-GATEOFF-BB`, shot-list item 8) | not shot | those classes are evidenced on `SYN-BB-GATEOFF` only; on a locked medium they occur only if the camera is moved, which the stillness check cuts on. Tight B (too few court lines for a camera fit) is the nearest real case; M3-07 may use it, labelled |
 
 The shot list and RUNBOOK "Shooting court footage" stay as general guidance for other venues.
+
+## M3-07: fixed-pose gate, verifier and stillness check (first-use rule 1; card M3-07, 2026-12-20; D-054)
+
+A locked camera that moves loses the logo; it never carries it somewhere wrong. Developer evidence, Mac Studio, release build, branch `m3/fixed-pose-gate`. **Matte in every SYN-BB number below: the suite's matte truth, labelled so in every report (M2-15's keyer is not merged; it plugs into `stillness::MatteView`).** Real-footage gate evidence beyond the confidence question is pending (see Not proven).
+
+### What landed
+
+- `notele-core`: `PoseSource::Fixed`, `CutReason::CameraMoved` (wire tag 7, named in control's `state.rs`), the SPEC §8.4 gate state machine for a fixed pose (stillness fade 0.5 px / cut 1.5 px, 15 frames without a stillness reading cut, 15 frames without a verifier result fade), the floor e95 map (`venue::solve::floor`, `gate::fixed`, venue file `[fixed_pose.floor_e95]`; D-054 a).
+- `notele-render`: the polarity-free verifier (SPEC §8.3, fixed-pose worst-marking and 12-direction coverage rules), the stillness check (64 reference patches chosen and stored at calibration, NCC search +/-4 px, not found = moved), and `gate::FixedGraphicGate`, which returns the per-item gain the compositor draws with (Rayleigh's audit A6: the decision, not a caller-supplied gain).
+- `notele-tools`: `eval wrong`, `eval still`, `eval confcal --pose fixed` (the rehearsal calls these), `annotate simulate --marking-bias` and `calibrate venue --bias-floor-px` (evidence switches, D-054 e), a 2x-extender row in `SYN-BB-GATEOFF` (`bb-ncaa-extender-s2510`: a locked wide steps to 2x focal at frame 30).
+
+### Prove commands (results on this branch)
+
+| Command | Result |
+|---|---|
+| `cargo test -p notele-core -- tracking:: gate::` | 21 passed |
+| `cargo test -p notele-render -- gate:: verifier:: stillness::` | 17 passed |
+| `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `scripts/check-hygiene.sh` | clean / clean / all pass / pass |
+| `eval wrong --suite SYN-BB --pose fixed --inject all` (30 clips, 15 injections) | **0 wrong-graphic frames** in every injection; PASS |
+| same on the GATEOFF sub-suite re-rendered with the extender row (`SYN-BB-m307`, 10 clips) | **0 wrong-graphic frames**; PASS |
+| `eval still --suite SYN-BB` | T-STILL PASS: 15 displacement events, 0 late fades, 0 late cuts; 934 truly still frames, 0 cuts, 0 fades; measured minus true displacement +0.037 px, sd 0.083 px |
+| `eval confcal --pose fixed --venue <m3-07-b-med-r> --annotations real/cal/b-med-r --graphics data/graphics/bb-first-use.toml` (the first-use mediums venue; there is no `court1.toml`) | held-out PASS (15 of 15, 19 of 19 covered by the published value), maps PASS; both first-use graphics **not shown** |
+| same on `b-core-r` (wide + mediums) | **FAIL on the wide** (published value covers 50 of 55 held-out floor-equivalent errors, 91 % against >= 95 %; none above 1.5x published); mediums PASS (18 of 18, 22 of 22). The wide is not a first-use framing and its first-use graphics are outside its evidenced region, so the gate never shows on it (D-054) |
+| same on the synthetic fixed-focal venue (below) | PASS at every bias condition |
+
+**Fade latency:** 0 frames on every displacement event (15 in SYN-BB, 8 in the re-rendered GATEOFF including the extender step): the graphic is already fully off (the gate's 3-frame fade included) by the first frame truly displaced above 0.75 px (the gate fades at 0.5 px of measured displacement, and a step such as a bump or the extender cuts at once). The extender clip: 30 frames visible before the step, `cut CameraMoved` on all 30 after it, never visible at the old scale.
+
+**Availability** (inject none, claimed sigma 0.2 px): 47.8 % of usable frames on SYN-BB (wide 66.3 %, medium 39.3 %, tight 0 %), 90.3 % on the GATEOFF re-render. On Caleb's court: **0 %** (below).
+
+### The confidence question (D-052's open item; D-054)
+
+A synthetic fixed-focal venue shaped like the real first-use one (`bb-ncaa`, two locked mediums at 4 200 px aimed at each end area, no sweep, 3 tuning + 3 held-out frames each, `annotate simulate` clicks), calibrated with the real tool and checked node by node against the true camera:
+
+| Condition | Error model (between sigma used) | Map value, medium A / B (median in) | True floor error max, A / B (in) | Published value covers true error | Held-out-residual "e95" x1.5, A / B (in) |
+|---|---|---|---|---|---|
+| no shared bias, floor 0 (`--bias-floor-px 0`) | 0.0099 px (estimated) | 0.012 / 0.025 | 0.036 / 0.039 | 98.3 % / 100 % (map alone 89.8 % / 99.9 %) | — |
+| no shared bias, floor 0.05 px (default) | 0.05 px (floor) | 0.056 / 0.113 | 0.036 / 0.039 | 100 % / 100 % | 0.046 / 0.026 |
+| no shared bias, floor 0.1 px | 0.1 px (floor) | 0.111 / 0.225 | 0.036 / 0.039 | 100 % / 100 % | 0.046 / 0.026 |
+| **shared bias 1.26 px per marking** (the real measured level) | 1.14 px (estimated) | 1.46 / 2.71 | **1.02 / 2.27** | 100 % / 100 % (worst true/map 0.66 / 0.84) | **0.56** / 2.04 |
+
+Reading it: the floor map stays honest in every condition. The held-out-residual alternative says 0.56 in on medium A at the real bias while the true error there reaches 1.02 in (p95 0.84 in): it would show a logo on a confidence the truth does not support, so it is rejected (D-054 b). The synthetic first-use boxes fall partly outside these synthetic mediums' evidenced regions (35 and 52 of 181 samples), so the gate never shows them here.
+
+On Caleb's court (real error model: between sigma 1.26 px, D-049):
+
+| Venue | Map value, medium A (median / min in) | Medium B | First-use graphic published e95, end A / end B | Gate |
+|---|---|---|---|---|
+| mediums only (`b-med-r`) | 7.52 / 1.55 | 12.63 / 1.89 | 10.86 / 22.36 in | not shown (cut) |
+| wide + mediums (`b-core-r`) | 3.90 / 1.27 | 2.84 / 1.40 | 5.10 / 5.25 in | not shown (cut) |
+
+Show threshold 1.00 in (D-036). No evidenced node of either medium is at or below it even before the 1.5 safety factor. **The gate shows nothing on the first court delivery, and no honest version found here changes that.** For comparison the marginal pose block gave 34 to 85 in (D-052); the floor map is 5 to 30 times smaller and still not enough.
+
+### Gate decisions and the snap-bias floor (Rayleigh, 2026-12-14 and 2026-12-16)
+
+- Which decisions depend on the D-049 (e) floor: only the fixed-pose `e95_m` (the floor map is computed from the D-049 covariance, whose between sigma is the larger of the estimate and the floor). The verifier, the stillness check and the state machine's timing do not read it. On real footage the floor never binds (estimate 1.26 px against 0.05 px). On clean synthetic evidence it does, and the table above shows what it buys: with it off, the map alone covers 89.8 % of the true error and only the 1.5 safety factor brings the published value to 98.3 %.
+- `eval wrong` on SYN-BB uses a stated per-clip calibration claim propagated to the graphic, not a solve (labelled in every report). Run at the floor, twice the floor, the default and the real measured bias:
+
+| Claimed sigma | SYN-BB wrong-graphic frames (15 injections) | Availability, inject none | Worst visible error | GATEOFF re-render wrong / availability |
+|---|---|---|---|---|
+| 0.05 px | 0 | 61.7 % | 0.60 in | 0 / 90.3 % |
+| 0.1 px | 0 | 59.5 % | 0.31 in | 0 / 90.3 % |
+| 0.2 px | 0 | 47.8 % | 0.31 in | 0 / 90.3 % |
+| 1.26 px | 0 | **0 %** (graphic e95 2.2 to 6.0 in) | — | 0 / 0 % |
+
+- Real snap bias measured on Caleb's clips (M2-13b, D-049) is the prerequisite for trusting the gate on real footage; it is measured (1.26 px) and its consequence is the 0 % row.
+
+### Findings
+
+- **Verifier sensitivity** (SPEC §8.3 report): two shot widths where the verifier alone would miss the 2 in cut threshold, both tilt at a medium: `SYN-BB-MOTION/bb-nfhs-94ft-mixed-s2204` (0.75 px, 2.04 in) and `SYN-BB-GLOSS/bb-ncaa-pan-g100-s2410` (0.75 px, 3.30 in). The stillness check covers both (it fades at 0.5 px and cuts at 1.5 px of floor displacement).
+- **Injected calibration error drives availability to zero, never to a wrong graphic:** a 0.02 degree tilt error already leaves 5.8 % availability (the verifier cuts); 0.05 degree tilt, 0.2 degree pan or 1 % focal leave none.
+- One frame of `bb-nfhs-mount-shift-s2502` is visible after the gate-off label starts (error under 0.01 in): the mount shift is gradual and the picture has not moved yet on that frame.
+- **Fixed-focal calibration initialisation is sensitive to `approx_centre`** (M2-03's code): with the synthetic venue's approximate centre 2.7 m off (+1.5, -2.0, +1.0 m, the offset `calib-synth-proof.sh` uses with a sweep), medium B does not initialise ("0 scalar residuals after initialisation"); at 0.8 m off (+0.5, -0.5, +0.3) both mediums calibrate. Without a sweep there is no head to seed from. Worth an operator note in RUNBOOK (tape-measure the camera position to within about half a metre); not changed here.
+- `annotate simulate` places no crossings or centres on these 4 200 px synthetic mediums (every crossing snap refused; line and arc samples only). The calibration copes, but it is not how a person annotates; Caleb's real medium files are also line-only on many frames.
+
+### Commands (release build, this branch; evidence scripts outside git)
+
+```
+eval wrong --suite SYN-BB --pose fixed --inject all [--claim-sigma-px 0.05|0.1|1.26] [--verifier-sweep]
+eval still --suite SYN-BB
+synth suite --out $NOTELE_DATA/synth/SYN-BB-m307 --only SYN-BB-GATEOFF        # adds the extender row
+annotate simulate <clip> --frames 0,10,20 --split tuning --shot locked --marking-bias 1.26 --bias-seed 101
+calibrate venue ... [--bias-floor-px 0|0.1]
+eval confcal --pose fixed --venue <venue.toml> --annotations <dir> --graphics data/graphics/bb-first-use.toml
+```
+
+### NOT proven
+
+- Any real-footage stillness, verifier or T-JIT result: `cam1-bump-008` and the settling in medium A / tight B are not run (the stillness reference patches for those clips would come from a calibration of their own framing; not done here). Real T-STILL and real T-WRONG on `REAL-GATEOFF-BB` stay pending.
+- The M2-15 keyer's matte: every SYN-BB number uses the suite's matte truth. Re-run on M2-15's matte when it merges.
+- The compressed SYN-BB sub-suites (M2-18) for the stillness false-alarm test: not merged at the time of writing.
+- T-WRONG on SYN-BB with a solved calibration per clip (it uses a stated claim); the solved-calibration honesty test is the synthetic fixed-focal venue above, two shots, one seed.
+- T-JIT on the GATEOFF re-render: it has no `SYN-BB-STATIC` clip (measured on SYN-BB: 0.016 px RMS, limit 0.25 px).
+- Linux timings; the GPU path for the verifier and stillness (CPU implementations, measured on macOS only).

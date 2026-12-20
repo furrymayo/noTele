@@ -875,3 +875,41 @@ fn lens_hash_missing_held_out_and_revision_rules_fail_closed() {
             .contains("lens.sha256")
     );
 }
+
+#[test]
+fn confcal_judges_the_floor_map_only_when_asked() {
+    let f = fixture();
+    let mut v = VenueFile::parse(&input::text(&f.venue).unwrap()).unwrap();
+    // A pose a little off (about a pixel), so the held-out floor errors are
+    // a few millimetres, with a map that claims far less.
+    v.fixed_poses[0].pan_rad += 0.0004;
+    let map = |e95: f64| notele_core::gate::fixed::FloorE95Map {
+        x0_m: -20.0,
+        y0_m: -10.0,
+        step_m: 1.0,
+        nx: 41,
+        ny: 21,
+        e95_m: vec![e95; 41 * 21],
+    };
+    v.fixed_poses[0].floor_e95 = Some(map(1e-5));
+    output::atomic(&f.venue, &v.to_toml().unwrap()).unwrap();
+    let mut judged = options(&f, "acc-real");
+    judged.judge_map = true;
+    let mut lines = Vec::new();
+    assert!(acc::evaluate(&options(&f, "acc-real"), |s| lines.push(s)).unwrap());
+    assert!(!acc::evaluate(&judged, |s| lines.push(s)).unwrap());
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("T-CONFCAL held-out") && l.contains("FAIL"))
+    );
+    v.fixed_poses[0].floor_e95 = Some(map(1.0));
+    output::atomic(&f.venue, &v.to_toml().unwrap()).unwrap();
+    lines.clear();
+    assert!(acc::evaluate(&judged, |s| lines.push(s)).unwrap());
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("T-CONFCAL held-out") && l.contains("PASS"))
+    );
+}

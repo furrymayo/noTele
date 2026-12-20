@@ -95,9 +95,10 @@ struct ZoomBin {
     /// Fixed poses with a written floor e95 map (D-054, full joint
     /// covariance, no safety factor): the map's value at each held-out
     /// floor position inside the evidenced region (inches), the floor
-    /// errors above 1x, 1.5x and 2x it, and positions outside the region.
+    /// errors above 1x, the safety factor (published), 1.5x and 2x
+    /// published, and positions outside the region.
     map_e95_inches: Vec<f64>,
-    map_exceeded: [usize; 3],
+    map_exceeded: [usize; 4],
     map_outside: usize,
     /// Per marking: count, sum and sum of squares of signed pixel rows.
     marks: BTreeMap<String, (usize, f64, f64)>,
@@ -317,9 +318,9 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                     let e95 = map.at(hit.x, hit.y);
                     if e95.is_finite() {
                         bin.map_e95_inches.push(e95 / 0.0254);
-                        // The map value, the published value and twice it.
+                        // The map value, the published value, 1.5x and 2x it.
                         let s = notele_core::gate::fixed::FIXED_E95_SAFETY;
-                        for (k, f) in [1.0, s, 2.0 * s].into_iter().enumerate() {
+                        for (k, f) in [1.0, s, 1.5 * s, 2.0 * s].into_iter().enumerate() {
                             if metres.abs() > f * e95 {
                                 bin.map_exceeded[k] += 1;
                             }
@@ -429,9 +430,9 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
             // at least 95 %, none above twice it. The floor-equivalent error
             // carries annotation noise, so this is judged on an upper bound.
             let covered = n - bin.map_exceeded[1];
-            let map_ok = n == 0 || (covered as f64 >= 0.95 * n as f64 && bin.map_exceeded[2] == 0);
+            let map_ok = n == 0 || (covered as f64 >= 0.95 * n as f64 && bin.map_exceeded[3] == 0);
             report(format!(
-                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above the map value {} ({:.1} %), above the published value (x{safety}) {}, above 2x published {}; with the {safety} safety factor at or below the {show_in:.2} in show threshold: {showable} of {n}{}",
+                "  fixed-pose floor e95 map (D-054, full joint covariance, 2D rule, no safety factor): inside the evidenced region {n}, outside {}; e95 median {:.3} min {:.3} max {:.3} in; floor-equivalent error above the map value {} ({:.1} %), above the published value (x{safety}) {}, above 1.5x published {}, above 2x published {}; with the {safety} safety factor at or below the {show_in:.2} in show threshold: {showable} of {n}{}",
                 bin.map_outside,
                 q(0.5),
                 q(0.0),
@@ -444,6 +445,7 @@ pub(super) fn evaluate(o: &Options, mut report: impl FnMut(String)) -> Result<bo
                 },
                 bin.map_exceeded[1],
                 bin.map_exceeded[2],
+                bin.map_exceeded[3],
                 if o.judge_map {
                     format!(
                         "; T-CONFCAL held-out: published covers {covered} of {n} (>= 95 %), none above 2x: {}",
