@@ -66,7 +66,7 @@ use notele_engine::video::{
 use notele_io::{CaptureInfo, FrameBuf, FrameBufMut, IoError, SignalStatus, VideoInput};
 use notele_render::GpuContext;
 use notele_render::compositor::TileLayer;
-use notele_render::process::fixed::FixedPose;
+use notele_render::process::fixed::FixedShot;
 use notele_render::process::images::ImageLoader;
 use notele_render::process::pipeline::{MatteSource, Pipeline};
 use notele_render::process::records::{
@@ -490,7 +490,7 @@ impl FrameEncoder for Checker {
 
 struct Prepared {
     clip: Arc<Clip>,
-    pose: FixedPose,
+    pose: FixedShot,
     centre: [f64; 2],
     image_centre: [f64; 2],
     e95_colour_m: f64,
@@ -621,7 +621,7 @@ fn prepare(a: &Args) -> Result<Prepared, String> {
     let surface = job.spec.surface.clone();
     let centre = floor_under(&cam0, &surface, f64::from(w) / 2.0, f64::from(h) / 2.0)
         .ok_or("no floor under the picture centre")?;
-    let pose = FixedPose {
+    let pose = FixedShot {
         shot: job.id.clone(),
         camera: cam0.clone(),
         surface: surface.clone(),

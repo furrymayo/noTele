@@ -19,7 +19,7 @@ use notele_core::ChannelId;
 use notele_core::gate::GateThresholds;
 use notele_core::venue::file::VenueFile;
 use notele_render::GpuContext;
-use notele_render::process::fixed::{FixedPose, venue_sport};
+use notele_render::process::fixed::{FixedShot, venue_sport};
 use notele_render::process::images::ImageLoader;
 use notele_render::process::pipeline::{MatteSource, Pipeline};
 use notele_render::process::records::{FrameRecord, outcome, outcomes, summarize, table};
@@ -89,7 +89,7 @@ fn write_records(path: &Path, records: &[FrameRecord]) -> Result<(), String> {
 }
 
 fn main_inner(a: Args) -> Result<(), String> {
-    let pose = FixedPose::from_venue(&a.venue, &a.shot)?;
+    let pose = FixedShot::from_venue(&a.venue, &a.shot)?;
     let preset = notele_matte::preset::load_file(&a.keyer).map_err(|e| e.to_string())?;
     let scene = match &a.graphics {
         Some(g) => {

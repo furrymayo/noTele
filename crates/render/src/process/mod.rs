@@ -4,7 +4,7 @@
 //! ring before the frame's layer deadline, or not at all.
 //!
 //! This card ships the fixed-pose path (SPEC §7.6, D-031 e): the pose comes
-//! from the venue file ([`fixed::FixedPose::from_venue`]), every graphic's
+//! from the venue file ([`fixed::FixedShot::from_venue`]), every graphic's
 //! confidence from the venue's floor e95 map (D-054). The predicted-pose
 //! path (analysis estimates) is card M4-03's.
 //!

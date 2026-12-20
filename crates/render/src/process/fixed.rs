@@ -1,10 +1,10 @@
 //! The fixed-pose path of the render (SPEC §7.6, D-031 e, D-054): the pose
 //! comes from the venue file, not from analysis.
 //!
-//! A [`FixedPose`] is what the render needs of one locked framing: the
+//! A [`FixedShot`] is what the render needs of one locked framing: the
 //! calibrated camera, the stillness reference crops, the verifier positions
 //! of every verifiable line, the propagated floor e95 map and the
-//! calibration revision. [`FixedPose::from_venue`] builds it from a venue
+//! calibration revision. [`FixedShot::from_venue`] builds it from a venue
 //! file written by `notele-tools calibrate venue`; tests and the T-LAYER
 //! bench build it directly from a synthetic truth camera.
 //!
@@ -36,9 +36,10 @@ use crate::gate::FixedGraphicGate;
 use crate::stillness::StillnessCheck;
 use crate::verifier::{SampleTriple, sample_groups};
 
-/// One locked framing as the render uses it.
+/// One locked framing (shot) as the render uses it: the calibrated core
+/// `CameraModel` and surface plus the gate inputs for that shot.
 #[derive(Clone, Debug)]
-pub struct FixedPose {
+pub struct FixedShot {
     /// The shot id in the venue file (or a synthetic label).
     pub shot: String,
     pub camera: CameraModel,
@@ -54,14 +55,14 @@ pub struct FixedPose {
     pub revision: u64,
 }
 
-impl FixedPose {
+impl FixedShot {
     /// Builds the fixed pose of `shot` from the venue file at `venue_path`:
     /// the lens files it names (SHA-256 checked), the sport file it names
     /// (field digest checked), the camera mount, the pose and its distortion,
     /// the stillness crops, the verifiable lines (the venue's
     /// `not_verifiable` entries for this shot excluded) and the floor e95
     /// map. Any mismatch is an error, never a fallback.
-    pub fn from_venue(venue_path: &Path, shot: &str) -> Result<FixedPose, String> {
+    pub fn from_venue(venue_path: &Path, shot: &str) -> Result<FixedShot, String> {
         let dir = venue_path.parent().unwrap_or(Path::new("."));
         let text = read(venue_path)?;
         let venue =
@@ -126,7 +127,7 @@ impl FixedPose {
         let verifier_groups = sample_groups(&field, &camera, &not_verifiable);
         let stillness = StillnessCheck::from_venue(&entry.patches)
             .map_err(|e| format!("fixed pose {shot}: {e}"))?;
-        Ok(FixedPose {
+        Ok(FixedShot {
             shot: shot.to_owned(),
             camera,
             surface: venue.surface.clone(),

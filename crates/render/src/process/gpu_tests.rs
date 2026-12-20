@@ -21,7 +21,7 @@ use notele_core::time::FrameId;
 use notele_ipc::scene::ImageLoad;
 use notele_matte::frame::{FrameView, PlanarFrame};
 
-use super::fixed::FixedPose;
+use super::fixed::FixedShot;
 use super::images::ImageLoader;
 use super::pipeline::{MatteSource, Pipeline};
 use crate::stillness::{StillnessCheck, choose_patches};
@@ -85,7 +85,7 @@ fn map(e95_m: f64) -> FloorE95Map {
     }
 }
 
-fn pose(floor: Option<FloorE95Map>) -> FixedPose {
+fn pose(floor: Option<FloorE95Map>) -> FixedShot {
     let p = picture();
     let picks = choose_patches(
         &p,
@@ -96,7 +96,7 @@ fn pose(floor: Option<FloorE95Map>) -> FixedPose {
         16,
     );
     assert!(picks.len() >= 8, "{} patches", picks.len());
-    FixedPose {
+    FixedShot {
         shot: "synthetic".into(),
         camera: camera(),
         surface: SurfaceModel::Flat,

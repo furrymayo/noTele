@@ -32,7 +32,7 @@ use crate::image::ImageStore;
 use crate::keyer::{ColourKeyer, Frame, Matte};
 use crate::stillness::MatteView;
 
-use super::fixed::{FixedPose, graphic_e95};
+use super::fixed::{FixedShot, graphic_e95};
 use super::images::{ImageLoader, Loaded};
 
 /// One graphic's state across frames.
@@ -80,7 +80,7 @@ pub enum MatteSource {
 pub struct Pipeline {
     gpu: GpuContext,
     raster: ImageSize,
-    pose: FixedPose,
+    pose: FixedShot,
     renderer: FieldGraphicsRenderer,
     builder: LayerBuilder,
     keyer: ColourKeyer,
@@ -107,7 +107,7 @@ pub struct Pipeline {
 impl Pipeline {
     pub fn new(
         gpu: GpuContext,
-        pose: FixedPose,
+        pose: FixedShot,
         source: MatteSource,
         loader: ImageLoader,
         thresholds: GateThresholds,
@@ -159,7 +159,7 @@ impl Pipeline {
         self.raster
     }
 
-    pub fn pose(&self) -> &FixedPose {
+    pub fn pose(&self) -> &FixedShot {
         &self.pose
     }
 
