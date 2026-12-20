@@ -604,7 +604,7 @@ fn prepare(a: &Args) -> Result<Prepared, String> {
             *b = 0;
         }
         pictures.push(bytes);
-        let mut mt = truth_paintable(&clip.matte(n)?, &cam0, &clip);
+        let mut mt = truth_paintable(&clip.matte(n)?, &cam0, &clip.surface, &clip.extent);
         for v in &mut mt[..CODE_BITS] {
             *v = 0;
         }
