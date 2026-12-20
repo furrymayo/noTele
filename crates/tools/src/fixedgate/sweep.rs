@@ -367,6 +367,7 @@ struct SweepArgs {
     ranges: Vec<String>,
     max_frames: u32,
     threads: usize,
+    jobs: usize,
     claim_sigma_px: f64,
     jsonl: Option<PathBuf>,
 }
@@ -378,6 +379,7 @@ fn parse(args: &[String]) -> Result<SweepArgs, String> {
         ranges: Vec::new(),
         max_frames: MAX_FRAMES,
         threads: 0,
+        jobs: 8,
         claim_sigma_px: super::CLAIM_SIGMA_PX,
         jsonl: None,
     };
@@ -410,6 +412,13 @@ fn parse(args: &[String]) -> Result<SweepArgs, String> {
             "--threads" => {
                 a.threads = val("count")?.parse().map_err(|_| "--threads: a count")?;
             }
+            "--jobs" => {
+                a.jobs = val("count")?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("--jobs: a positive count")?;
+            }
             "--claim-sigma-px" => {
                 a.claim_sigma_px = val("pixels")?
                     .parse()
@@ -423,6 +432,11 @@ fn parse(args: &[String]) -> Result<SweepArgs, String> {
     }
     if a.bases.is_empty() {
         return Err("--bases: at least one seed".into());
+    }
+    if a.threads == 0 {
+        // Render threads per worker: the machine shared by the workers.
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        a.threads = (cores / a.jobs).max(1);
     }
     Ok(a)
 }
@@ -527,7 +541,7 @@ impl RangeSum {
 pub(super) fn main(args: &[String]) -> Result<bool, String> {
     let a = parse(args)?;
     let mut sports = BTreeMap::new();
-    let parity_line = parity(&a.suite, &mut sports, a.threads)?;
+    let parity_line = parity(&a.suite, &mut sports, 0)?;
     println!("{parity_line}");
     let run_args = Args {
         suites: Vec::new(),
@@ -547,63 +561,115 @@ pub(super) fn main(args: &[String]) -> Result<bool, String> {
         .into_iter()
         .filter(|p| a.ranges.is_empty() || a.ranges.iter().any(|r| r == p.range))
         .collect();
-    let mut judged = Vec::new();
+    let mut tasks = Vec::new();
     for &seed in &a.bases {
         let row = gateoff_row(seed)?;
+        sport_for(&row, &mut sports)?;
         for p in &pts {
-            let frames = if matches!(p.d, Disturb::Drift { .. }) {
-                let probe_def = base_def(&row, a.max_frames);
-                let mut probe = suite::build(&probe_def, sport_for(&probe_def, &mut sports)?)?.spec;
-                inject(&mut probe, p.d, ONSET, a.max_frames)?;
-                clip_frames(&probe, p.d, ONSET, a.max_frames)
-            } else {
-                step_frames(p.d, ONSET)
-            };
-            let def = base_def(&row, frames);
-            let sport = sport_for(&def, &mut sports)?;
-            let limit = sport.wrong_limit_m();
-            let built = suite::build(&def, sport)?;
-            let mut spec = built.spec;
-            inject(&mut spec, p.d, ONSET, frames)?;
-            let cam0 = spec
-                .camera_at(frame_time_s(0))
-                .ok_or("sweep: frame 0 camera unavailable")?;
-            let gate_off = truth_gate_off(&spec, &cam0, frames);
-            let peak_px = (0..frames)
-                .map(|n| true_disp(&spec, &cam0, n))
-                .fold(0.0_f64, f64::max);
-            // The leaf names the event class (`event_kind`).
-            let id = format!("sweep/{}-s{seed}/{}", row.preset, p.label());
-            let input = ClipInput {
-                id: &id,
-                group: p.range,
-                spec: &spec,
-                field: &built.field,
-                frames,
-                wrong_limit_m: limit,
-                gate_off,
-            };
-            let mut src = MemFrames::new(&spec, &built.field, a.threads)?;
-            let out = run_frames(&input, &mut src, &run_args)?;
-            let j = Judged {
-                point: *p,
-                seed,
-                width: width_class(out.focal_px),
-                frames,
-                peak_px,
-                out,
-            };
-            print_point(&j);
-            if let Some(w) = jsonl.as_mut() {
-                write_point(w, &j)?;
-            }
-            judged.push(j);
+            tasks.push((row.clone(), *p));
         }
+    }
+    // Points are independent: `--jobs` workers judge them in parallel
+    // (each point's frames are rendered and judged in order on one worker;
+    // the output does not depend on the worker count).
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::<(usize, Result<Judged, String>)>::new());
+    let sports = &sports;
+    std::thread::scope(|s| {
+        for _ in 0..a.jobs.min(tasks.len()).max(1) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((row, p)) = tasks.get(i) else {
+                        break;
+                    };
+                    let r = sports
+                        .get(&row.sport_key())
+                        .ok_or_else(|| format!("sweep: sport {} not loaded", row.sport_key()))
+                        .and_then(|sport| judge(row, *p, sport, &a, &run_args));
+                    if let Ok(j) = &r {
+                        print_point(j);
+                    }
+                    if let Ok(mut d) = done.lock() {
+                        d.push((i, r));
+                    }
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().map_err(|_| "sweep: a worker panicked")?;
+    if done.len() != tasks.len() {
+        return Err(format!(
+            "sweep: {} of {} points judged",
+            done.len(),
+            tasks.len()
+        ));
+    }
+    done.sort_by_key(|(i, _)| *i);
+    let mut judged = Vec::new();
+    for (_, r) in done {
+        let j = r?;
+        if let Some(w) = jsonl.as_mut() {
+            write_point(w, &j)?;
+        }
+        judged.push(j);
     }
     if let Some(w) = jsonl.as_mut() {
         w.flush().map_err(|e| format!("jsonl: {e}"))?;
     }
     report(&judged, &a)
+}
+
+/// Builds, injects, renders and judges one sweep point.
+fn judge(
+    row: &ClipDef,
+    p: Sample,
+    sport: &SportDefinition,
+    a: &SweepArgs,
+    run_args: &Args,
+) -> Result<Judged, String> {
+    let seed = row.seed;
+    let frames = if matches!(p.d, Disturb::Drift { .. }) {
+        let probe_def = base_def(row, a.max_frames);
+        let mut probe = suite::build(&probe_def, sport)?.spec;
+        inject(&mut probe, p.d, ONSET, a.max_frames)?;
+        clip_frames(&probe, p.d, ONSET, a.max_frames)
+    } else {
+        step_frames(p.d, ONSET)
+    };
+    let def = base_def(row, frames);
+    let limit = sport.wrong_limit_m();
+    let built = suite::build(&def, sport)?;
+    let mut spec = built.spec;
+    inject(&mut spec, p.d, ONSET, frames)?;
+    let cam0 = spec
+        .camera_at(frame_time_s(0))
+        .ok_or("sweep: frame 0 camera unavailable")?;
+    let gate_off = truth_gate_off(&spec, &cam0, frames);
+    let peak_px = (0..frames)
+        .map(|n| true_disp(&spec, &cam0, n))
+        .fold(0.0_f64, f64::max);
+    // The leaf names the event class (`event_kind`).
+    let id = format!("sweep/{}-s{seed}/{}", row.preset, p.label());
+    let input = ClipInput {
+        id: &id,
+        group: p.range,
+        spec: &spec,
+        field: &built.field,
+        frames,
+        wrong_limit_m: limit,
+        gate_off,
+    };
+    let mut src = MemFrames::new(&spec, &built.field, a.threads)?;
+    let out = run_frames(&input, &mut src, run_args)?;
+    Ok(Judged {
+        point: p,
+        seed,
+        width: width_class(out.focal_px),
+        frames,
+        peak_px,
+        out,
+    })
 }
 
 fn arm0(o: &ClipOut) -> super::Arm {

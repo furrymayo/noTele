@@ -1,5 +1,6 @@
 //! Fixed-pose gate evaluations on `SYN-BB` (card M3-07): `eval wrong`,
-//! `eval still` and `eval confcal --pose fixed`.
+//! `eval still`, `eval still --sweep` (the T-STILL ranges by injection,
+//! [`sweep`]) and `eval confcal --pose fixed`.
 //!
 //! Every locked-camera question is asked of the gate the renderer runs
 //! (`notele_render::gate::FixedGraphicGate`): per clip the calibration is
