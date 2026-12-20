@@ -28,7 +28,10 @@ pub mod outcome {
     pub const READ_MISS: u8 = 3;
     /// The GPU work failed; nothing was published (the frame goes out clean).
     pub const FAILED: u8 = 4;
-    pub const COUNT: usize = 5;
+    /// The render was degraded (SPEC §5.4, R2): graphics off, nothing
+    /// rendered or published (the frame goes out clean).
+    pub const DEGRADED: u8 = 5;
+    pub const COUNT: usize = 6;
 
     pub fn name(code: u8) -> &'static str {
         match code {
@@ -37,6 +40,7 @@ pub mod outcome {
             SKIPPED_LATE => "skipped_late",
             READ_MISS => "read_miss",
             FAILED => "failed",
+            DEGRADED => "degraded",
             _ => "unknown",
         }
     }
@@ -68,6 +72,76 @@ pub struct FrameRecord {
     /// Graphics the gate would show but whose image fill was not loaded yet
     /// (left undrawn, SPEC §9.4).
     pub image_waits: u32,
+    /// Sub-stage split of the render's work (ns): ring read and luma,
+    /// picture upload, matte (keyer and read-back, or the supplied matte),
+    /// gate (stillness, verifier, every graphic's step), draw (graphics,
+    /// layer build and read-back). `0` for a stage that did not run.
+    pub read_ns: u64,
+    pub upload_ns: u64,
+    pub matte_ns: u64,
+    pub gate_ns: u64,
+    pub draw_ns: u64,
+}
+
+/// A record's value of one sub-stage.
+pub type SubstageOf = fn(&FrameRecord) -> u64;
+
+/// The render's sub-stages, in order, with each record's value.
+pub const SUBSTAGES: [(&str, SubstageOf); 5] = [
+    ("read", |r| r.read_ns),
+    ("upload", |r| r.upload_ns),
+    ("matte", |r| r.matte_ns),
+    ("gate", |r| r.gate_ns),
+    ("draw", |r| r.draw_ns),
+];
+
+/// One sub-stage over a run (frames where it ran).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubstageStats {
+    pub name: &'static str,
+    pub frames: usize,
+    pub min_us: f64,
+    pub p50_us: f64,
+    pub p99_us: f64,
+    pub max_us: f64,
+}
+
+/// Per-sub-stage statistics of `records`, so an overrun of the render's
+/// budget can be attributed (upload, matte, gate or draw).
+pub fn substages(records: &[FrameRecord]) -> Vec<SubstageStats> {
+    SUBSTAGES
+        .iter()
+        .map(|&(name, get)| {
+            let mut v: Vec<f64> = records
+                .iter()
+                .map(get)
+                .filter(|&ns| ns > 0)
+                .map(|ns| ns as f64 / 1e3)
+                .collect();
+            v.sort_by(f64::total_cmp);
+            SubstageStats {
+                name,
+                frames: v.len(),
+                min_us: v.first().copied().unwrap_or(f64::NAN),
+                p50_us: percentile(&v, 50.0),
+                p99_us: percentile(&v, 99.0),
+                max_us: v.last().copied().unwrap_or(f64::NAN),
+            }
+        })
+        .collect()
+}
+
+/// A text table of `stats`.
+pub fn substage_table(stats: &[SubstageStats]) -> String {
+    let mut s = String::from("substage  frames    min_us    p50_us    p99_us    max_us\n");
+    for st in stats {
+        let _ = writeln!(
+            s,
+            "{:<8} {:>7} {:>9.0} {:>9.0} {:>9.0} {:>9.0}",
+            st.name, st.frames, st.min_us, st.p50_us, st.p99_us, st.max_us
+        );
+    }
+    s
 }
 
 impl FrameRecord {
@@ -88,11 +162,11 @@ impl FrameRecord {
         (s != 0 && s >= self.captured_at).then(|| (s - self.captured_at) as f64 / 1e3)
     }
 
-    pub const CSV_HEADER: &'static str = "frame,captured_at,render_upload,pose_wait,render_layer,layer_publish,injected_delay_ns,outcome,tiles,drawn,image_waits";
+    pub const CSV_HEADER: &'static str = "frame,captured_at,render_upload,pose_wait,render_layer,layer_publish,injected_delay_ns,outcome,tiles,drawn,image_waits,read_ns,upload_ns,matte_ns,gate_ns,draw_ns";
 
     pub fn csv(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.frame,
             self.captured_at,
             self.upload_done,
@@ -103,7 +177,12 @@ impl FrameRecord {
             outcome::name(self.outcome),
             self.tiles,
             self.drawn,
-            self.image_waits
+            self.image_waits,
+            self.read_ns,
+            self.upload_ns,
+            self.matte_ns,
+            self.gate_ns,
+            self.draw_ns
         )
     }
 }
@@ -253,6 +332,27 @@ mod tests {
             r[0].csv().split(',').count(),
             FrameRecord::CSV_HEADER.split(',').count()
         );
+    }
+
+    #[test]
+    fn substage_split_skips_stages_that_did_not_run() {
+        let r: Vec<FrameRecord> = (1..=100u64)
+            .map(|k| FrameRecord {
+                read_ns: k * 1_000,
+                upload_ns: 2_000,
+                gate_ns: if k % 2 == 0 { 5_000 } else { 0 },
+                ..FrameRecord::default()
+            })
+            .collect();
+        let s = substages(&r);
+        assert_eq!(s.len(), 5);
+        assert_eq!((s[0].name, s[0].frames), ("read", 100));
+        assert_eq!((s[0].min_us, s[0].p50_us, s[0].max_us), (1.0, 50.0, 100.0));
+        assert_eq!(s[1].p99_us, 2.0);
+        assert_eq!(s[2].frames, 0, "matte never ran");
+        assert!(s[2].p50_us.is_nan());
+        assert_eq!(s[3].frames, 50);
+        assert!(substage_table(&s).contains("gate"));
     }
 
     #[test]

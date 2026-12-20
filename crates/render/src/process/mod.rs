@@ -14,12 +14,20 @@
 //! core refuses it by its own clock (card M4-02). Either way the frame goes
 //! out clean and the render moves to the newest frame: a late layer is
 //! never applied to a later frame. The render never blocks the video core:
-//! it only reads the frame ring and writes its own layer slots.
+//! it only reads the frame ring and writes its own layer slots. After three
+//! late frames within one second the render is degraded for one second
+//! (SPEC §5.4, R2; [`degraded`]): graphics off, then back through the normal
+//! gate pre-roll and fade-in.
+//!
+//! Thresholds: the render gates at the venue sport's limit
+//! ([`fixed::FixedShot::limit`]); thresholds from control can make the gate
+//! stricter, never looser ([`fixed::no_looser_than`]).
 //!
 //! Every frame the render takes leaves a [`records::FrameRecord`] (SPEC
 //! §17.1); images are loaded on a separate thread ([`images`]) and never on
 //! the frame path.
 
+pub mod degraded;
 pub mod fixed;
 pub mod images;
 pub mod link;
@@ -55,15 +63,38 @@ use crate::compositor::layer::{TILE_BYTES, TILE_WORDS, tile_grid};
 use pipeline::Pipeline;
 use records::{FrameRecord, outcome};
 
-/// Scripted faults for the acceptance runs (T-LAYER): a delay before
-/// publishing on a fraction of frames.
+/// Scripted faults for the acceptance runs (T-LAYER) and the tests of the
+/// deadline paths: on a fraction of the frames in `frames`, a delay at
+/// `kind`'s point of the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Faults {
-    /// Fraction of frames delayed, `0..=1`.
+    /// Fraction of frames faulted, `0..=1`.
     pub delay_fraction: f64,
-    /// Largest delay; each delayed frame waits uniformly `0..=max`.
+    /// Largest delay; each faulted frame waits uniformly `0..=max`.
     pub delay_max: Duration,
     pub seed: u64,
+    /// The frame ids (inclusive) faults may hit.
+    pub frames: (u64, u64),
+    pub kind: FaultKind,
+}
+
+/// Where a faulted frame loses its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultKind {
+    /// Waits its delay after rendering, before the deadline check
+    /// (T-LAYER's slow render).
+    Delay,
+    /// Waits until its layer deadline has passed, then its delay: late
+    /// whatever the host's speed (skipped, never published).
+    PastDeadline,
+    /// Passes the deadline check, then waits until the deadline has passed
+    /// and its delay before committing (a slow publish: committed late, and
+    /// the video core must refuse it by its own clock).
+    AtCommit,
+    /// Declared late without waiting (a scripted miss): skipped, never
+    /// published, counted as late. For tests whose host cannot keep real
+    /// time (a software GPU); the wait-based kinds cover the clock paths.
+    Miss,
 }
 
 impl Faults {
@@ -71,6 +102,8 @@ impl Faults {
         delay_fraction: 0.0,
         delay_max: Duration::ZERO,
         seed: 0,
+        frames: (0, u64::MAX),
+        kind: FaultKind::Delay,
     };
 
     /// T-LAYER's render delays: 0 to 40 ms on 1 % of frames.
@@ -78,20 +111,47 @@ impl Faults {
         delay_fraction: 0.01,
         delay_max: Duration::from_millis(40),
         seed: 0x6e74_6c2d_6c61_7972,
+        frames: (0, u64::MAX),
+        kind: FaultKind::Delay,
     };
+
+    /// Every frame in `frames` faulted by `kind`, 1 ms past the deadline
+    /// for the wait-based kinds.
+    pub const fn every(kind: FaultKind, frames: (u64, u64)) -> Faults {
+        Faults {
+            delay_fraction: 1.0,
+            delay_max: Duration::from_millis(1),
+            seed: 1,
+            frames,
+            kind,
+        }
+    }
 
     /// The scripted delay of frame `n` (deterministic in `seed` and `n`).
     pub fn delay_for(&self, n: u64) -> Duration {
-        if self.delay_fraction.is_nan() || self.delay_fraction <= 0.0 || self.delay_max.is_zero() {
-            return Duration::ZERO;
+        self.delayed(n).unwrap_or(Duration::ZERO)
+    }
+
+    /// `Some(delay)` when frame `n` is a faulted frame (the delay may be
+    /// zero), `None` otherwise.
+    pub fn delayed(&self, n: u64) -> Option<Duration> {
+        if self.delay_fraction.is_nan()
+            || self.delay_fraction <= 0.0
+            || self.delay_max.is_zero()
+            || n < self.frames.0
+            || n > self.frames.1
+        {
+            return None;
         }
         let mut s = self.seed ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let a = unit(&mut s);
         if a >= self.delay_fraction {
-            return Duration::ZERO;
+            return None;
         }
         let b = unit(&mut s);
-        Duration::from_nanos((b * self.delay_max.as_nanos() as f64) as u64)
+        Some(Duration::from_nanos(
+            (b * self.delay_max.as_nanos() as f64) as u64,
+        ))
     }
 }
 
@@ -138,6 +198,10 @@ pub struct RunOptions {
     /// and tests on the synthetic suites' matte truth).
     #[allow(clippy::type_complexity, reason = "one hook")]
     pub matte_for: Option<Box<dyn FnMut(FrameId) -> Option<Arc<[u16]>> + Send>>,
+    /// Every taken frame's record as it is made (tests and benches that
+    /// pace the input to the render).
+    #[allow(clippy::type_complexity, reason = "one hook")]
+    pub on_record: Option<Box<dyn FnMut(&FrameRecord) + Send>>,
 }
 
 impl RunOptions {
@@ -156,6 +220,7 @@ impl RunOptions {
             max_records: 216_000,
             on_publish: None,
             matte_for: None,
+            on_record: None,
         }
     }
 }
@@ -171,7 +236,36 @@ pub struct RunSummary {
     pub counters: pipeline::PipelineCounters,
     pub alarms: Vec<String>,
     pub control_connects: u64,
+    /// Times the render entered degraded (SPEC §5.4, R2).
+    pub degraded_entries: u64,
     pub why_stopped: String,
+}
+
+/// The 10-bit luma of a raw picture of `layout` at `raster` (the frame
+/// ring's bytes) into `out` (row-major): Planar16's Y plane decoded once,
+/// V210 through [`luma_into`].
+pub fn picture_luma_into(layout: PixelLayout, raster: ImageSize, bytes: &[u8], out: &mut Vec<u16>) {
+    let n = (raster.width * raster.height) as usize;
+    match layout {
+        PixelLayout::Planar16 => {
+            out.clear();
+            out.extend(
+                bytes[..(2 * n).min(bytes.len())]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b)),
+            );
+        }
+        PixelLayout::V210 => luma_into(
+            &FrameView::V210(V210Frame {
+                width: raster.width,
+                height: raster.height,
+                bytes,
+            }),
+            out,
+        ),
+    }
 }
 
 /// The render's 10-bit luma of `view` into `out` (row-major).
@@ -301,6 +395,7 @@ fn status_counters(s: &RunSummary, committed: u64, late: u64) -> [u64; STATUS_CO
     c[4] = s.counters.images_loaded;
     c[5] = s.counters.images_refused;
     c[6] = s.counters.scene_revisions;
+    c[7] = s.degraded_entries;
     c
 }
 
@@ -334,7 +429,6 @@ pub fn run(
     }
     let mut link = opts.control_socket.clone().map(link::ControlLink::new);
     let mut picture = vec![0u8; picture_bytes];
-    let mut planes: Vec<u16> = Vec::with_capacity(picture_bytes / 2);
     let mut luma: Vec<u16> = Vec::with_capacity((raster.width * raster.height) as usize);
     let mut tile = vec![0u8; TILE_BYTES];
     let mut summary = RunSummary {
@@ -344,6 +438,7 @@ pub fn run(
     let mut last: Option<FrameId> = None;
     let mut last_committed: Option<FrameId> = None;
     let (mut committed, mut late) = (0u64, 0u64);
+    let mut degraded = degraded::Degraded::default();
     let mut last_beat = Instant::now();
     let deadline_ns = records::budget_us(Stage::LayerDeadline)
         .map(|us| u64::from(us) * 1_000)
@@ -416,12 +511,13 @@ pub fn run(
             frame: f.0,
             ..FrameRecord::default()
         };
+        let t_read = Instant::now();
         let read = reader.read_with(f, |v| v.read_picture(0, &mut picture));
         let info = match read {
             Ok((info, true)) => info,
             Ok((_, false)) | Err(_) => {
                 rec.outcome = outcome::READ_MISS;
-                push(&mut summary, &opts, rec);
+                push(&mut summary, &mut opts, rec);
                 continue;
             }
         };
@@ -430,14 +526,22 @@ pub fn run(
             break;
         }
         rec.captured_at = info.meta.captured_at.0;
+        if degraded.holds(rec.captured_at) {
+            // Degraded (SPEC §5.4): graphics off for the hold, nothing
+            // rendered or published, so the frame goes out clean; the gates
+            // were restarted on entry, so the graphics come back through
+            // the normal pre-roll and fade-in.
+            rec.outcome = outcome::DEGRADED;
+            push(&mut summary, &mut opts, rec);
+            continue;
+        }
         let deadline = MonoNs(rec.captured_at.saturating_add(deadline_ns));
-        let view = picture_view(layout, raster, &picture, &mut planes);
-        luma_into(&view, &mut luma);
-        rec.upload_done = now().0;
-        rec.pose_done = rec.upload_done;
+        picture_luma_into(layout, raster, &picture, &mut luma);
+        rec.read_ns = elapsed_ns(t_read);
         let input_lost = info.meta.signal != InputSignal::Valid;
         let supplied = opts.matte_for.as_mut().and_then(|m| m(f));
-        let rendered = pipeline.render(f, &view, &luma, input_lost, supplied.as_deref());
+        let rendered =
+            pipeline.render_raw(f, layout, &picture, &luma, input_lost, supplied.as_deref());
         rec.layer_done = now().0;
         let rendered = match rendered {
             Ok(r) => r,
@@ -446,22 +550,39 @@ pub fn run(
                 if summary.alarms.len() < 64 {
                     summary.alarms.push(format!("frame {}: {e}", f.0));
                 }
-                push(&mut summary, &opts, rec);
+                push(&mut summary, &mut opts, rec);
                 continue;
             }
         };
+        // The picture is on the GPU and its matte keyed once upload and
+        // matte are done (SPEC §17.1 RenderUpload); the fixed pose is
+        // available at once (PoseWait).
+        rec.upload_done = rec
+            .layer_done
+            .saturating_sub(rendered.gate_ns + rendered.draw_ns);
+        rec.pose_done = rec.upload_done;
+        rec.upload_ns = rendered.upload_ns;
+        rec.matte_ns = rendered.matte_ns;
+        rec.gate_ns = rendered.gate_ns;
+        rec.draw_ns = rendered.draw_ns;
         rec.tiles = rendered.layer.active_tiles() as u32;
         rec.drawn = rendered.drawn;
         rec.image_waits = rendered.image_waits;
-        let delay = opts.faults.delay_for(f.0);
-        if !delay.is_zero() {
-            rec.injected_delay_ns = delay.as_nanos() as u64;
-            std::thread::sleep(delay);
+        let fault = opts.faults.delayed(f.0);
+        let mut miss = false;
+        match (opts.faults.kind, fault) {
+            (FaultKind::Delay, Some(d)) => wait(&mut rec, d),
+            (FaultKind::PastDeadline, Some(d)) => wait(&mut rec, until(deadline) + d),
+            (FaultKind::Miss, Some(_)) => miss = true,
+            (FaultKind::AtCommit, _) | (_, None) => {}
         }
-        if now() >= deadline {
+        if miss || now() >= deadline {
             rec.outcome = outcome::SKIPPED_LATE;
             late += 1;
-            push(&mut summary, &opts, rec);
+            if degraded.miss(rec.captured_at) {
+                enter_degraded(pipeline, &mut summary, f);
+            }
+            push(&mut summary, &mut opts, rec);
             continue;
         }
         if let Some(hook) = opts.on_publish.as_mut() {
@@ -482,6 +603,9 @@ pub fn run(
                     .map_err(|e| e.to_string())?;
             }
         }
+        if let (FaultKind::AtCommit, Some(d)) = (opts.faults.kind, fault) {
+            wait(&mut rec, until(deadline) + d);
+        }
         let at = slot
             .commit(pipeline.scene_revision())
             .map_err(|e| e.to_string())?;
@@ -489,16 +613,20 @@ pub fn run(
         if at > deadline {
             rec.outcome = outcome::COMMITTED_LATE;
             late += 1;
+            if degraded.miss(rec.captured_at) {
+                enter_degraded(pipeline, &mut summary, f);
+            }
         } else {
             rec.outcome = outcome::COMMITTED;
             committed += 1;
             last_committed = Some(f);
         }
-        push(&mut summary, &opts, rec);
+        push(&mut summary, &mut opts, rec);
     }
     summary.counters = pipeline.counters();
     summary.alarms.extend(pipeline.take_alarms());
     summary.control_connects = link.as_ref().map_or(0, |l| l.connects);
+    debug_assert_eq!(summary.degraded_entries, degraded.entries);
     let _ = status.beat(
         run_id,
         1,
@@ -508,9 +636,47 @@ pub fn run(
     Ok(summary)
 }
 
-fn push(summary: &mut RunSummary, opts: &RunOptions, rec: FrameRecord) {
+fn push(summary: &mut RunSummary, opts: &mut RunOptions, rec: FrameRecord) {
+    if let Some(hook) = opts.on_record.as_mut() {
+        hook(&rec);
+    }
     if summary.records.len() < opts.max_records {
         summary.records.push(rec);
+    }
+}
+
+/// A scripted fault's wait (recorded on the frame).
+fn wait(rec: &mut FrameRecord, d: Duration) {
+    if !d.is_zero() {
+        rec.injected_delay_ns = rec.injected_delay_ns.saturating_add(d.as_nanos() as u64);
+        std::thread::sleep(d);
+    }
+}
+
+/// The time left until just past `deadline` (zero once it has passed).
+fn until(deadline: MonoNs) -> Duration {
+    Duration::from_nanos(deadline.0.saturating_sub(now().0).saturating_add(1_000))
+}
+
+fn elapsed_ns(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Enters degraded after frame `f` (SPEC §5.4): graphics off from the next
+/// frame on, counted and alarmed.
+fn enter_degraded(pipeline: &mut Pipeline, summary: &mut RunSummary, f: FrameId) {
+    pipeline.hold_off();
+    summary.degraded_entries += 1;
+    if summary.alarms.len() < 64 {
+        summary.alarms.push(format!(
+            "render degraded at frame {}: {} late frames within {} ms; graphics off for {} ms, then the normal fade-in",
+            f.0,
+            degraded::MISSES,
+            degraded::WINDOW_NS / 1_000_000,
+            degraded::HOLD_NS / 1_000_000
+        ));
     }
 }
 

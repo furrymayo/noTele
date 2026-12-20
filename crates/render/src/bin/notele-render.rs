@@ -16,13 +16,14 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use notele_core::ChannelId;
-use notele_core::gate::GateThresholds;
 use notele_core::venue::file::VenueFile;
 use notele_render::GpuContext;
 use notele_render::process::fixed::{FixedShot, venue_sport};
 use notele_render::process::images::ImageLoader;
 use notele_render::process::pipeline::{MatteSource, Pipeline};
-use notele_render::process::records::{FrameRecord, outcome, outcomes, summarize, table};
+use notele_render::process::records::{
+    FrameRecord, outcome, outcomes, substage_table, substages, summarize, table,
+};
 use notele_render::process::show::scene_from_graphics;
 use notele_render::process::{RunOptions, run};
 
@@ -104,7 +105,8 @@ fn main_inner(a: Args) -> Result<(), String> {
     };
     let gpu = GpuContext::new().map_err(|e| e.to_string())?;
     eprintln!(
-        "notele-render: {} shot {} revision {:016x}, floor e95 map {}, GPU {}",
+        "notele-render: {} shot {} revision {:016x}, floor e95 map {}, gate at the sport's limit \
+         (show e95 <= {:.2} in), GPU {}",
         a.venue.display(),
         a.shot,
         pose.revision,
@@ -113,6 +115,7 @@ fn main_inner(a: Args) -> Result<(), String> {
         } else {
             "absent (no graphic will show)"
         },
+        pose.limit.show_e95_m / 0.0254,
         gpu.describe()
     );
     let loader = ImageLoader::new(
@@ -120,13 +123,9 @@ fn main_inner(a: Args) -> Result<(), String> {
             .as_ref()
             .and_then(|g| g.parent().map(Path::to_path_buf)),
     )?;
-    let mut pipeline = Pipeline::new(
-        gpu,
-        pose,
-        MatteSource::Keyer(preset),
-        loader,
-        GateThresholds::DEFAULT,
-    )?;
+    // The gate starts at the venue sport's thresholds (`pose.limit`, from
+    // the sport file the venue names); control can only make it stricter.
+    let mut pipeline = Pipeline::new(gpu, pose, MatteSource::Keyer(preset), loader)?;
     let mut opts = RunOptions::new(&a.prefix, ChannelId(a.channel));
     opts.control_socket = a.control.clone();
     opts.scene = scene;
@@ -135,7 +134,7 @@ fn main_inner(a: Args) -> Result<(), String> {
     let s = run(&mut pipeline, opts, &stop)?;
     let o = outcomes(&s.records);
     println!(
-        "frames taken {} not taken {}; committed {} committed_late {} skipped_late {} read_miss {} failed {}; images loaded {} refused {}; stopped: {}",
+        "frames taken {} not taken {}; committed {} committed_late {} skipped_late {} read_miss {} failed {} degraded {} (entered {}); images loaded {} refused {}; stopped: {}",
         s.frames_taken,
         s.frames_not_taken,
         o[outcome::COMMITTED as usize],
@@ -143,11 +142,14 @@ fn main_inner(a: Args) -> Result<(), String> {
         o[outcome::SKIPPED_LATE as usize],
         o[outcome::READ_MISS as usize],
         o[outcome::FAILED as usize],
+        o[outcome::DEGRADED as usize],
+        s.degraded_entries,
         s.counters.images_loaded,
         s.counters.images_refused,
         s.why_stopped
     );
     print!("{}", table(&summarize(&s.records)));
+    print!("{}", substage_table(&substages(&s.records)));
     for al in &s.alarms {
         println!("ALARM {al}");
     }

@@ -173,6 +173,32 @@ impl Frame {
         self.footprint.is_some()
     }
 
+    /// Writes a raw picture straight into this frame's buffer: the frame
+    /// ring's bytes in `layout` (`Planar16`: the Y, Cb and Cr planes of
+    /// little-endian samples, as `PlanarFrame::to_bytes` lays them out;
+    /// `V210`: the rows), with no conversion. Returns `false`, changing
+    /// nothing, when the picture does not fit this frame (size, layout, or
+    /// a frame uploaded with a footprint).
+    pub fn rewrite_raw(
+        &mut self,
+        gpu: &GpuContext,
+        layout: PixelLayout,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> bool {
+        if width != self.width
+            || height != self.height
+            || layout != self.layout
+            || self.footprint.is_some()
+            || bytes.len() as u64 != self.buf.size()
+        {
+            return false;
+        }
+        gpu.queue.write_buffer(&self.buf, 0, bytes);
+        true
+    }
+
     /// The raw frame words (for the compositor's texture-through pass).
     pub(crate) fn buffer(&self) -> &wgpu::Buffer {
         &self.buf

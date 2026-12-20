@@ -70,7 +70,7 @@ use notele_render::process::fixed::FixedShot;
 use notele_render::process::images::ImageLoader;
 use notele_render::process::pipeline::{MatteSource, Pipeline};
 use notele_render::process::records::{
-    FrameRecord, budget_us, outcome, outcomes, summarize, table,
+    FrameRecord, budget_us, outcome, outcomes, substages, summarize, table,
 };
 use notele_render::process::{Faults, RunOptions, RunSummary, run};
 use notele_render::stillness::{MatteView, StillnessCheck, choose_patches};
@@ -316,6 +316,10 @@ struct CheckState {
     /// Pictures whose frame code had already been seen (a repeat).
     duplicate: u64,
     encoded: u64,
+    /// The last layer the render published, and how many drawn layers were
+    /// bit-identical to the one published before them.
+    last_published: Option<TileLayer>,
+    identical_adjacent: u64,
 }
 
 struct Checker {
@@ -630,6 +634,7 @@ fn prepare(a: &Args) -> Result<Prepared, String> {
         contrast_codes: DEFAULT_VERIFY_CONTRAST_CODES,
         floor_e95: Some(floor_map(&cam0, &surface, &clip.extent)),
         revision: 0x4d34_3034,
+        limit: GateThresholds::for_limit(job.wrong_limit_m),
     };
     let (colour, _) = scene_graphics(centre, centre);
     let e95_colour_m = notele_render::process::fixed::graphic_e95(pose.floor_e95.as_ref(), &colour);
@@ -840,14 +845,12 @@ fn run_once(a: &Args, p: &Prepared, image: &SceneImage) -> Result<Outcome, Strin
     let gpu = GpuContext::new().map_err(|e| e.to_string())?;
     let delay = Duration::from_millis(a.slow_image_ms);
     let loader = ImageLoader::with_delay(None, delay)?;
-    let mut pipeline = Pipeline::new(
-        gpu,
-        p.pose.clone(),
-        MatteSource::Supplied,
-        loader,
-        GateThresholds::for_limit(p.wrong_limit_m),
-    )?;
+    let mut pipeline = Pipeline::new(gpu, p.pose.clone(), MatteSource::Supplied, loader)?;
     pipeline.set_block_on_image_load(a.image_on_render_thread);
+    // Each frame's layer differs from its neighbours' (the camera is
+    // locked, so the graphics would otherwise be bit-identical frame to
+    // frame and a stale layer could pass as the right one, review r1 F5).
+    pipeline.set_frame_marking(true);
     let (s1, s2) = scenes(p.centre, p.image_centre, image);
     let mut opts = RunOptions::new(SHM_PREFIX, ChannelId(CHANNEL));
     opts.scene = Some(s1);
@@ -862,6 +865,13 @@ fn run_once(a: &Args, p: &Prepared, image: &SceneImage) -> Result<Outcome, Strin
     let st = Arc::clone(&state);
     opts.on_publish = Some(Box::new(move |f: FrameId, layer: &TileLayer| {
         if let Ok(mut s) = st.lock() {
+            // F5: a drawn layer bit-identical to the previous frame's would
+            // let a stale layer pass the checker; frame marking prevents it
+            // and this counts any that slip through.
+            if layer.active_tiles() > 0 && s.last_published.as_ref() == Some(layer) {
+                s.identical_adjacent += 1;
+            }
+            s.last_published = Some(layer.clone());
             s.layers.insert(f.0, layer.clone());
         }
     }));
@@ -1034,7 +1044,12 @@ fn layer(args: &[String]) -> Result<bool, String> {
             let end = w[0]
                 .publish_done
                 .max(w[0].layer_done + w[0].injected_delay_ns);
-            w[1].upload_done.saturating_sub(end) as f64 / 1e6
+            // The next frame's read started its read, upload and matte
+            // before `upload_done`.
+            let start = w[1]
+                .upload_done
+                .saturating_sub(w[1].read_ns + w[1].upload_ns + w[1].matte_ns);
+            start.saturating_sub(end) as f64 / 1e6
         })
         .fold(0.0f64, f64::max);
     let used = core.layer_results[layer_result::USED as usize];
@@ -1150,7 +1165,47 @@ fn layer(args: &[String]) -> Result<bool, String> {
             "ratio",
         ),
         Metric::info("render_stall_max", stall_ms, "ms"),
+        // F5: a stale layer must not be able to pass as the right one.
+        Metric::judged(
+            "identical_adjacent_layers",
+            o.state.identical_adjacent as f64,
+            "frames",
+            Op::Eq,
+            0.0,
+        ),
+        Metric::info(
+            "mixed_fraction",
+            if checked > 0 {
+                mixed as f64 / checked as f64
+            } else {
+                f64::NAN
+            },
+            "ratio",
+        ),
+        Metric::info(
+            "degraded_entries",
+            o.render.degraded_entries as f64,
+            "count",
+        ),
+        Metric::info(
+            "degraded_frames",
+            outc[outcome::DEGRADED as usize] as f64,
+            "frames",
+        ),
     ];
+    // Per-substage split of the render's work (where a deadline miss goes).
+    for st in substages(&o.render.records) {
+        metrics.push(Metric::info(
+            &format!("render_{}_p50", st.name),
+            st.p50_us,
+            "us",
+        ));
+        metrics.push(Metric::info(
+            &format!("render_{}_p99", st.name),
+            st.p99_us,
+            "us",
+        ));
+    }
     if a.inject {
         metrics.push(Metric::judged(
             "render_injected_delays_present",

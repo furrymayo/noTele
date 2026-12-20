@@ -28,6 +28,10 @@ use crate::stillness::{StillnessCheck, choose_patches};
 use crate::testimage::TestImage;
 use crate::tests::{BLUE, YELLOW, gpu, graphic, overhead};
 
+/// `run()` over real rings (shares this module's fixture).
+#[path = "run_tests.rs"]
+mod run_tests;
+
 const W: u32 = 192;
 const H: u32 = 144; // whole 96x72 layer tiles
 /// 10 px per metre (overhead at 100 m).
@@ -85,7 +89,15 @@ fn map(e95_m: f64) -> FloorE95Map {
     }
 }
 
+/// The court limit (3 in, D-036) every test pose gates at unless it says
+/// otherwise.
+const COURT_LIMIT_M: f64 = 0.0762;
+
 fn pose(floor: Option<FloorE95Map>) -> FixedShot {
+    pose_with(floor, GateThresholds::for_limit(COURT_LIMIT_M))
+}
+
+fn pose_with(floor: Option<FloorE95Map>, limit: GateThresholds) -> FixedShot {
     let p = picture();
     let picks = choose_patches(
         &p,
@@ -105,6 +117,7 @@ fn pose(floor: Option<FloorE95Map>) -> FixedShot {
         contrast_codes: 20.0,
         floor_e95: floor,
         revision: 9,
+        limit,
     }
 }
 
@@ -224,14 +237,7 @@ impl Frames {
 }
 
 fn pipeline(floor: Option<FloorE95Map>, loader: ImageLoader) -> Pipeline {
-    Pipeline::new(
-        gpu(),
-        pose(floor),
-        MatteSource::Supplied,
-        loader,
-        GateThresholds::for_limit(0.0762),
-    )
-    .unwrap()
+    Pipeline::new(gpu(), pose(floor), MatteSource::Supplied, loader).unwrap()
 }
 
 #[test]
@@ -334,6 +340,66 @@ fn gpu_a_frame_without_a_matte_draws_nothing_and_restarts_the_gate() {
             .unwrap();
         assert_eq!(r.drawn, 0, "frame {n}");
     }
+}
+
+/// F1 (rule 1, D-054): a graphic whose e95 is inside the football default's
+/// show threshold (2 in) but outside the court's (1 in) never comes on for
+/// a court pose, even when control asks for the football default; the
+/// looser request raises an alarm. Positive control: the same picture and
+/// map at a football limit draw (what 179eed7's binary did for a court
+/// venue, whose gate started at `GateThresholds::DEFAULT`).
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_a_court_pose_never_gates_at_the_football_default() {
+    // e95 = 1.5 x the map (FIXED_E95_SAFETY): 1.5 in, between the court's
+    // 1 in and the football default's 2 in show thresholds.
+    const E95_M: f64 = 0.025;
+    let f = Frames::new();
+    let run = |limit: GateThresholds, control: Option<GateThresholds>| {
+        let mut p = Pipeline::new(
+            gpu(),
+            pose_with(Some(map(E95_M)), limit),
+            MatteSource::Supplied,
+            ImageLoader::new(None).unwrap(),
+        )
+        .unwrap();
+        if let Some(t) = control {
+            p.apply_thresholds(t);
+        }
+        p.apply_scene(scene(1, vec![colour_area()], Vec::new()));
+        let drawn: u32 = (0..60u64)
+            .map(|n| {
+                p.render(FrameId(n), &f.view(), &f.y, false, Some(&f.matte))
+                    .unwrap()
+                    .drawn
+            })
+            .sum();
+        let e95 = p.graphic_e95(&colour_area());
+        (drawn, p.thresholds(), p.take_alarms(), e95)
+    };
+    let court = GateThresholds::for_limit(COURT_LIMIT_M);
+    let (drawn, t, alarms, e95) = run(court, None);
+    assert!(
+        e95 > court.show_e95_m && e95 < GateThresholds::DEFAULT.show_e95_m,
+        "fixture e95 {e95} must sit between the two show thresholds"
+    );
+    assert_eq!(drawn, 0, "court pose drew at e95 {e95}");
+    assert_eq!(t, court);
+    assert!(alarms.is_empty(), "{alarms:?}");
+    let (drawn, t, alarms, _) = run(court, Some(GateThresholds::DEFAULT));
+    assert_eq!(drawn, 0, "control loosened the court gate");
+    assert_eq!(t, court);
+    assert!(
+        alarms.iter().any(|a| a.contains("looser")),
+        "no alarm: {alarms:?}"
+    );
+    // Positive control: the football limit shows this graphic.
+    let (drawn, t, _, _) = run(GateThresholds::DEFAULT, None);
+    assert!(
+        drawn > 0,
+        "the fixture never shows, the test proves nothing"
+    );
+    assert_eq!(t, GateThresholds::DEFAULT);
 }
 
 /// SPEC §9.4: an image that is slow to load leaves its graphic undrawn and

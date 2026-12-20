@@ -13,11 +13,13 @@
 //!   clean).
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use notele_core::gate::{GateState, GateThresholds};
 use notele_core::geometry::ImageSize;
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, SceneSnapshot};
 use notele_core::time::FrameId;
+use notele_core::video::PixelLayout;
 use notele_ipc::scene::{GraphicGate, ImageLoad};
 use notele_matte::KeyerPreset;
 use notele_matte::frame::FrameView;
@@ -32,7 +34,7 @@ use crate::image::ImageStore;
 use crate::keyer::{ColourKeyer, Frame, Matte};
 use crate::stillness::MatteView;
 
-use super::fixed::{FixedShot, graphic_e95};
+use super::fixed::{FixedShot, graphic_e95, no_looser_than};
 use super::images::{ImageLoader, Loaded};
 
 /// One graphic's state across frames.
@@ -52,6 +54,26 @@ pub struct Rendered {
     pub drawn: u32,
     /// Graphics whose image fill was not loaded (left undrawn).
     pub image_waits: u32,
+    /// Sub-stage times of this frame (ns): picture upload, matte, gate,
+    /// draw (graphics, layer build and read-back); `0` for a stage that did
+    /// not run.
+    pub upload_ns: u64,
+    pub matte_ns: u64,
+    pub gate_ns: u64,
+    pub draw_ns: u64,
+}
+
+fn nanos(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// The bench's per-frame gain factor ([`Pipeline::set_frame_marking`]):
+/// `1 - 0.01 * (frame mod 16)`, so the layer of a frame differs from the
+/// layers of the 15 frames before it (more than the layer ring holds).
+pub fn frame_mark(frame: FrameId) -> f32 {
+    1.0 - 0.01 * (frame.0 % 16) as f32
 }
 
 /// Counters of the run (SPEC §17.1).
@@ -96,23 +118,32 @@ pub struct Pipeline {
     refused: BTreeMap<notele_core::scene::ImageId, ([u8; 32], String)>,
     scene: SceneSnapshot,
     thresholds: GateThresholds,
+    /// The last thresholds control asked for (before [`no_looser_than`]).
+    requested: Option<GateThresholds>,
     graphics: Vec<GraphicState>,
     counters: PipelineCounters,
     /// Negative control (bench only): load images on the render thread,
     /// which must make frames miss their deadline.
     block_on_image_load: bool,
+    /// Bench only: scale every graphic's gain by a factor that steps with
+    /// the frame id, so each frame's layer differs from the layers of the
+    /// frames before it and the bench checker can tell a stale layer.
+    frame_marking: bool,
     alarms: Vec<String>,
 }
 
 impl Pipeline {
+    /// The pipeline of `pose`, gating at the pose's sport limit
+    /// (`pose.limit`) until control sends thresholds; control can make the
+    /// gate stricter, never looser ([`Pipeline::apply_thresholds`]).
     pub fn new(
         gpu: GpuContext,
         pose: FixedShot,
         source: MatteSource,
         loader: ImageLoader,
-        thresholds: GateThresholds,
     ) -> Result<Pipeline, String> {
         let raster = pose.camera.raster;
+        let thresholds = pose.limit;
         let renderer = FieldGraphicsRenderer::new(&gpu, raster).map_err(|e| e.to_string())?;
         let builder = LayerBuilder::new(&gpu, raster).map_err(|e| e.to_string())?;
         let mut keyer = ColourKeyer::new(&gpu, raster).map_err(|e| e.to_string())?;
@@ -143,9 +174,11 @@ impl Pipeline {
                 images: Vec::new(),
             },
             thresholds,
+            requested: None,
             graphics: Vec::new(),
             counters: PipelineCounters::default(),
             block_on_image_load: false,
+            frame_marking: false,
             alarms: Vec::new(),
         })
     }
@@ -153,6 +186,17 @@ impl Pipeline {
     /// Negative control: load images on the render thread (blocks frames).
     pub fn set_block_on_image_load(&mut self, on: bool) {
         self.block_on_image_load = on;
+    }
+
+    /// Bench only: mark each frame's layer (see the field). Never on in
+    /// production.
+    pub fn set_frame_marking(&mut self, on: bool) {
+        self.frame_marking = on;
+    }
+
+    /// The thresholds the gates run at now.
+    pub fn thresholds(&self) -> GateThresholds {
+        self.thresholds
     }
 
     pub fn raster(&self) -> ImageSize {
@@ -234,15 +278,37 @@ impl Pipeline {
         self.counters.scene_revisions += 1;
     }
 
-    /// New gate thresholds: every gate restarts from `Off` (the thresholds
-    /// change what the gate may decide; a running state is not carried over).
-    pub fn apply_thresholds(&mut self, t: GateThresholds) {
+    /// Thresholds from control, made no looser than the pose's sport limit
+    /// ([`no_looser_than`]; a looser request raises an alarm once per
+    /// distinct request). A change restarts every gate from `Off` (the
+    /// thresholds change what the gate may decide; a running state is not
+    /// carried over).
+    pub fn apply_thresholds(&mut self, requested: GateThresholds) {
+        if self.requested == Some(requested) {
+            return;
+        }
+        self.requested = Some(requested);
+        let (t, looser) = no_looser_than(requested, self.pose.limit);
+        if !looser.is_empty() {
+            self.alarms.push(format!(
+                "gate thresholds from control are looser than the venue sport's limit ({}); \
+                 gating at the sport's",
+                looser.join(", ")
+            ));
+        }
         if t == self.thresholds {
             return;
         }
         self.thresholds = t;
+        self.hold_off();
+    }
+
+    /// Graphics off: every gate restarts from `Off`, so a graphic shows
+    /// again only through the gate's pre-roll and fade-in (the degraded
+    /// state of SPEC §5.4 holds this for its whole second).
+    pub fn hold_off(&mut self) {
         for s in &mut self.graphics {
-            s.gate = self.pose.gate(&s.graphic, t);
+            s.gate = self.pose.gate(&s.graphic, self.thresholds);
             s.last = None;
         }
     }
@@ -356,6 +422,7 @@ impl Pipeline {
                 view.height()
             ));
         }
+        let t = Instant::now();
         let reused = match self.frame.as_mut() {
             Some(f) => f
                 .rewrite(&self.gpu, view, &mut self.upload_scratch)
@@ -365,9 +432,71 @@ impl Pipeline {
         if !reused {
             self.frame = Some(Frame::upload(&self.gpu, view, None).map_err(|e| e.to_string())?);
         }
+        let upload_ns = nanos(t);
+        self.render_uploaded(frame, luma, input_lost, supplied, upload_ns)
+    }
+
+    /// [`Pipeline::render`] from the frame ring's bytes of a picture in
+    /// `layout` (the per-frame path of [`super::run`]): the bytes go to the
+    /// GPU buffer as they are, with no conversion (only the first frame,
+    /// which allocates the buffer, is decoded).
+    pub fn render_raw(
+        &mut self,
+        frame: FrameId,
+        layout: PixelLayout,
+        bytes: &[u8],
+        luma: &[u16],
+        input_lost: bool,
+        supplied: Option<&[u16]>,
+    ) -> Result<Rendered, String> {
+        let (w, h) = (self.raster.width, self.raster.height);
+        let want = notele_ipc::frame_ring::picture_bytes(layout, self.raster);
+        if want != Some(bytes.len()) || luma.len() != (w * h) as usize {
+            return Err(format!(
+                "picture of {} bytes is not one {layout:?} frame of the pose's raster {w}x{h}",
+                bytes.len()
+            ));
+        }
+        let t = Instant::now();
+        let reused = match self.frame.as_mut() {
+            Some(f) => f.rewrite_raw(&self.gpu, layout, w, h, bytes),
+            None => false,
+        };
+        if !reused {
+            let mut planes = Vec::new();
+            let view = super::picture_view(layout, self.raster, bytes, &mut planes);
+            self.frame = Some(Frame::upload(&self.gpu, &view, None).map_err(|e| e.to_string())?);
+        }
+        let upload_ns = nanos(t);
+        self.render_uploaded(frame, luma, input_lost, supplied, upload_ns)
+    }
+
+    /// The rest of a frame once its picture is on the GPU.
+    fn render_uploaded(
+        &mut self,
+        frame: FrameId,
+        luma: &[u16],
+        input_lost: bool,
+        supplied: Option<&[u16]>,
+        upload_ns: u64,
+    ) -> Result<Rendered, String> {
+        let (w, h) = (self.raster.width, self.raster.height);
         let Some(gpu_frame) = self.frame.as_ref() else {
             return Err("no frame uploaded".into());
         };
+        let t = Instant::now();
+        let empty =
+            |raster: ImageSize, image_waits: u32, times: [u64; 4]| -> Result<Rendered, String> {
+                Ok(Rendered {
+                    layer: TileLayer::empty(raster).map_err(|e| e.to_string())?,
+                    drawn: 0,
+                    image_waits,
+                    upload_ns: times[0],
+                    matte_ns: times[1],
+                    gate_ns: times[2],
+                    draw_ns: times[3],
+                })
+            };
         let key: std::borrow::Cow<'_, [u16]> = match (&self.source, supplied) {
             (MatteSource::Keyer(preset), _) => {
                 let ctx = MatteContext {
@@ -395,13 +524,11 @@ impl Pipeline {
                     s.gate = self.pose.gate(&s.graphic, self.thresholds);
                     s.last = None;
                 }
-                return Ok(Rendered {
-                    layer: TileLayer::empty(self.raster).map_err(|e| e.to_string())?,
-                    drawn: 0,
-                    image_waits: 0,
-                });
+                return empty(self.raster, 0, [upload_ns, nanos(t), 0, 0]);
             }
         };
+        let matte_ns = nanos(t);
+        let t = Instant::now();
         let gf = GateFrame {
             frame,
             luma,
@@ -447,8 +574,13 @@ impl Pipeline {
                 }
                 gain = 0.0;
             }
+            if self.frame_marking {
+                gain *= frame_mark(frame);
+            }
             gains.push(gain);
         }
+        let gate_ns = nanos(t);
+        let t = Instant::now();
         let items: Vec<DrawItem<'_>> = self
             .graphics
             .iter()
@@ -461,11 +593,7 @@ impl Pipeline {
             .collect();
         let drawn = items.len() as u32;
         if items.is_empty() {
-            return Ok(Rendered {
-                layer: TileLayer::empty(self.raster).map_err(|e| e.to_string())?,
-                drawn: 0,
-                image_waits,
-            });
+            return empty(self.raster, image_waits, [upload_ns, matte_ns, gate_ns, 0]);
         }
         let under = items
             .iter()
@@ -488,6 +616,10 @@ impl Pipeline {
             layer,
             drawn,
             image_waits,
+            upload_ns,
+            matte_ns,
+            gate_ns,
+            draw_ns: nanos(t),
         })
     }
 

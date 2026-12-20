@@ -53,6 +53,11 @@ pub struct FixedShot {
     pub floor_e95: Option<FloorE95Map>,
     /// `PoseSource::Fixed { calibration_revision }`.
     pub revision: u64,
+    /// The venue sport's gate thresholds (SPEC §8.4, D-031 d:
+    /// `GateThresholds::for_limit` of the sport's `wrong_limit`). The
+    /// render starts at these and never gates looser, whatever control
+    /// sends ([`no_looser_than`]).
+    pub limit: GateThresholds,
 }
 
 impl FixedShot {
@@ -117,7 +122,8 @@ impl FixedShot {
             .ok_or_else(|| format!("fixed pose {shot}: focal outside the lens profile"))?;
         camera.pose.distortion = entry.distortion();
 
-        let field = venue_field(&venue, dir)?;
+        let sport = venue_sport(&venue, dir)?;
+        let field = sport.field_model(venue.surface.clone(), venue.revision);
         let not_verifiable: BTreeSet<String> = venue
             .not_verifiable
             .iter()
@@ -136,6 +142,7 @@ impl FixedShot {
             contrast_codes: DEFAULT_VERIFY_CONTRAST_CODES,
             floor_e95: entry.floor_e95.clone(),
             revision: calibration_revision(&venue),
+            limit: sport.gate_thresholds(),
         })
     }
 
@@ -154,6 +161,64 @@ impl FixedShot {
 
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `requested` made no looser than `limit`, field by field (AGENTS.md rule
+/// 1, D-054): the distance thresholds and the prediction horizon at most the
+/// limit's, the identity and verifier minimums and the re-show hysteresis
+/// and fade-in at least the limit's, the fade-out at most the limit's.
+/// Returns the thresholds to gate at and the names of the fields that were
+/// looser than the limit (empty when `requested` was already as strict). A
+/// NaN field counts as looser and takes the limit's value.
+pub fn no_looser_than(
+    requested: GateThresholds,
+    limit: GateThresholds,
+) -> (GateThresholds, Vec<&'static str>) {
+    let mut looser = Vec::new();
+    let mut t = requested;
+    let mut at_most = |name: &'static str, v: &mut f64, l: f64| {
+        if v.is_nan() || *v > l {
+            *v = l;
+            looser.push(name);
+        }
+    };
+    at_most("show_e95_m", &mut t.show_e95_m, limit.show_e95_m);
+    at_most("fade_e95_m", &mut t.fade_e95_m, limit.fade_e95_m);
+    at_most("cut_e95_m", &mut t.cut_e95_m, limit.cut_e95_m);
+    at_most(
+        "unverified_e95_m",
+        &mut t.unverified_e95_m,
+        limit.unverified_e95_m,
+    );
+    let mut at_least = |name: &'static str, v: &mut f64, l: f64| {
+        if v.is_nan() || *v < l {
+            *v = l;
+            looser.push(name);
+        }
+    };
+    at_least(
+        "min_identity_p",
+        &mut t.min_identity_p,
+        limit.min_identity_p,
+    );
+    at_least("min_verifier", &mut t.min_verifier, limit.min_verifier);
+    if t.reshow_frames < limit.reshow_frames {
+        t.reshow_frames = limit.reshow_frames;
+        looser.push("reshow_frames");
+    }
+    if t.fade_in_frames < limit.fade_in_frames {
+        t.fade_in_frames = limit.fade_in_frames;
+        looser.push("fade_in_frames");
+    }
+    if t.fade_out_frames > limit.fade_out_frames {
+        t.fade_out_frames = limit.fade_out_frames;
+        looser.push("fade_out_frames");
+    }
+    if t.max_prediction_frames > limit.max_prediction_frames {
+        t.max_prediction_frames = limit.max_prediction_frames;
+        looser.push("max_prediction_frames");
+    }
+    (t, looser)
 }
 
 /// The venue's sport definition: its sport file (relative paths from the
@@ -348,6 +413,82 @@ mod tests {
             ny,
             e95_m,
         }
+    }
+
+    #[test]
+    fn control_thresholds_never_loosen_the_sport_limit() {
+        let court = GateThresholds::for_limit(0.0762);
+        // Control's no-show fallback is the football default (6 in): every
+        // distance threshold is looser than the court's 3 in, and clamped.
+        let (t, looser) = no_looser_than(GateThresholds::DEFAULT, court);
+        assert_eq!(t, court);
+        assert_eq!(
+            looser,
+            vec!["show_e95_m", "fade_e95_m", "cut_e95_m", "unverified_e95_m"]
+        );
+        // As strict or stricter: unchanged, nothing reported.
+        let strict = GateThresholds::for_limit(0.0508);
+        assert_eq!(no_looser_than(strict, court), (strict, Vec::new()));
+        assert_eq!(no_looser_than(court, court), (court, Vec::new()));
+        // Every field direction, and NaN.
+        let loose = GateThresholds {
+            show_e95_m: f64::NAN,
+            min_identity_p: 0.5,
+            min_verifier: f64::NAN,
+            reshow_frames: 1,
+            fade_in_frames: 0,
+            fade_out_frames: 100,
+            max_prediction_frames: 1_000,
+            ..court
+        };
+        let (t, looser) = no_looser_than(loose, court);
+        assert_eq!(t, court);
+        assert_eq!(
+            looser,
+            vec![
+                "show_e95_m",
+                "min_identity_p",
+                "min_verifier",
+                "reshow_frames",
+                "fade_in_frames",
+                "fade_out_frames",
+                "max_prediction_frames"
+            ]
+        );
+        // A stricter request in some fields keeps them; only the looser
+        // ones move.
+        let mixed = GateThresholds {
+            show_e95_m: 0.01,
+            cut_e95_m: 1.0,
+            reshow_frames: 30,
+            ..court
+        };
+        let (t, looser) = no_looser_than(mixed, court);
+        assert_eq!(looser, vec!["cut_e95_m"]);
+        assert_eq!(
+            (t.show_e95_m, t.cut_e95_m, t.reshow_frames),
+            (0.01, court.cut_e95_m, 30)
+        );
+    }
+
+    #[test]
+    fn the_court_sport_gates_stricter_than_the_football_default() {
+        // The limit `from_venue` takes (`sport.gate_thresholds()`) for the
+        // shipped court sport file: 3 in (show 1 in), not the 6 in football
+        // default the binary used to start from.
+        let text = include_str!("../../../../data/sports/basketball.toml");
+        let def = SportDefinition::from_toml_str_with(
+            "basketball.toml",
+            text,
+            &LoadOptions::preset("ncaa"),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let limit = def.gate_thresholds();
+        assert!((def.wrong_limit_m() - 0.0762).abs() < 1e-9);
+        assert!((limit.show_e95_m - 0.0254).abs() < 1e-9);
+        let (t, looser) = no_looser_than(GateThresholds::DEFAULT, limit);
+        assert_eq!(t, limit);
+        assert!(looser.contains(&"show_e95_m"));
     }
 
     #[test]
