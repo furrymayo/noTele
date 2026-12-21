@@ -1,9 +1,87 @@
-# M2-15 reset status: D-055 lighting family measured; availability still fails the output gates
+# M2-15 reset status: joint plate-range check (R16); availability still fails the output gates
 
 2026-12-21. **NOT ACCEPTED.** This supplements the unchanged predeclared
 `M2-15-RESET.md` and `data/keyer/m2-15-reset-protocol.json`. No threshold,
 preset, residual budget, hold length, denominator, seed or hold-out rule
 changed. The 36 tuning / 36 hold-out rows are still unspent and unopened.
+
+## R16: Rayleigh's R15 review (F1, F2)
+
+**F1: the plate-range check now searches the D-055 family, not a superset**
+(`1019976`). R15 bounded each channel over its own gain and combined the
+per-channel maxima, so Y's worst case at one gain could be added to Cb/Cr's
+worst case at another. The check now takes, for each admitted four-patch
+subset, one shared gain `g` (the joint interval's ends plus every envelope
+breakpoint inside it), the shifts that subset admits at that `g`, and the
+weighted distance at the plate box's worst joint corner; the maximum over
+those explanations is compared with `d_lo`. Between breakpoints every
+difference is linear in `g`, so the weighted sum of squares is convex and the
+candidates are exact. The per-channel split stays a diagnostic only.
+- RED on `5e88c3b` (detached worktree, new tests appended):
+  `per_channel_extremes_at_different_gains_are_not_one_explanation` computes
+  54.61 against `d_lo` 52.5 where one explanation reaches about 50.4; the
+  brute-force test also fails there (case 1: bound 87.02, densest sample
+  85.98).
+- GREEN at head: the same fixture gives 50.4; the seeded brute-force test
+  (12 cases, dense `g`/shift/plate sampling over every four-subset) never
+  exceeds the bound and comes within 0.014 codes of it.
+
+**Re-measured** (same already-opened OCCL/GLOSS set, rev3 presets and plates,
+binary at `1019976`, integrity 0, both exit 1). F1 lowers the distances by
+0.1–0.7 codes and changes almost nothing:
+
+| Sub-suite | Run | Raw P % | Raw H % | Output P % | Output H % | Availability |
+|---|---|---:|---:|---:|---:|---:|
+| OCCL | R15 | 0.094077190 | 1.732420467 | 0.030696969 | 64.052867747 | 17.186468% |
+| OCCL | R16 | 0.094077530 | 1.732399478 | 0.030724472 | 63.849430294 | 17.431084% |
+| GLOSS | R15 | 0.499609122 | 0.910960555 | 0.302195453 | 28.537395864 | 64.709281% |
+| GLOSS | R16 | 0.499609122 | 0.910960715 | 0.302195453 | 28.239122612 | 65.011060% |
+
+NCAA and NFHS do not clear the output gate, so the 36/36 rows were not spent.
+
+**F2: identity-lit empty control** (`d6046ba`, `d28dcaa`). The existing
+empty twins (`empty_floor`, zero occluder pixels, `light_gain` exactly 1 on
+every frame, asserted) go through the same checked fit, frame by frame
+(ignored tools test `reset_empty_twin_control_reports_the_plate_range_mechanism`).
+They still refuse. Per frame the refusal is split three ways (diagnostics,
+never read by a decision): the decision's distance over the plate box; the
+same check over the admitted sensor colours only (what the residual budgets
+alone allow, with no extrapolation); and lower/upper bounds over the drawn
+plate's **actual colours** (Rayleigh's F1 alternative; the upper bound is
+sound, the lower bound is the exact joint distance at the 64 worst colours).
+
+| Empty twin (`d_lo` / `w_c`) | Applied | Box distance | Sensor colours only | Actual colours lo–hi | Actual colours ≤ `d_lo` |
+|---|---:|---:|---:|---:|---:|
+| ncaa-static-s2301 (32 / 0.5) | 48/90 | 28.2–35.5 | 14.5–19.2 | 22.9–29.7 | 90/90 |
+| ncaa-static-g0-s2401 (32 / 0.5) | 40/45 | 28.6–32.6 | 14.5–17.0 | 23.5–27.5 | 45/45 |
+| nfhs-mixed-s2302 (64 / 2) | 0/90 | 69.1–98.5 | 24.8–30.7 | 55.0–76.4 | 73/87 (10 over) |
+| nfhs-static-g80-s2406 (64 / 2) | 0/60 | 70.8–77.8 | 25.8–27.7 | 55.9–62.0 | 60/60 |
+| nba-static-s2304 (16 / 2), data-only | 0/45 | 75.7–84.2 | 25.6–27.4 | 59.9–66.9 | 0/44 |
+
+Mechanism: for NCAA and NFHS the **residual budget is not the cause**; the
+budgets alone stay well inside `d_lo`. The refusals come from extrapolating
+the in-family uncertainty over the plate's per-channel colour box (Cb/Cr
+about 120–900): its joint corners (strong Cb and strong Cr together) are not
+colours the plate contains. Over the actual colours, the NCAA and NFHS empty
+floors are within `d_lo` on 268 of 282 checked frames. For NBA (`d_lo` 16)
+the budgets alone already exceed the bound.
+
+**What binds on the played clips.** The same split on the played NCAA/NFHS
+clips (540 frames; `reset-r16/played-mechanism/`): 256 applied (47.4%),
+160 refused as `ambiguous_majority` (29.6%), 122 on the plate range, 2 other.
+Actual colours would clear 114 of the 122 plate-range frames. That still
+leaves the 160 ambiguous frames. On every one of them the competing
+explanation's witness lies within `d_lo` of the proposal over the plate box,
+and on 135 of them **every** in-family explanation stays within `d_lo` over
+the actual colours. Frame-weighted ceilings (diagnostic estimates, not
+measured output): 68.5% with actual colours and the guard unchanged, 93.5%
+if ambiguity whose every explanation stays within `d_lo` were admitted. The
+output gate needs about 98%. Neither lever is applied here. Actual colours
+fit F1's wording, but the live check would need the plate's colour support
+precomputed at capture (its convex hull, since the distance is convex in the
+plate colour) and a timing check, and on its own it cannot clear the gate.
+Admitting immaterial ambiguity changes the guard, which this round keeps
+exactly as it is. Both are reported for disposition.
 
 ## R15: the declared family (D-055)
 
@@ -121,7 +199,14 @@ end-A medium (small-sample, not yet run).
 
 ## Verification
 
-At `a81d181`: full release workspace 995 pass / 0 fail / 68 ignored (matte
+R16 at `d28dcaa` (code head; the docs commit after it changes no code):
+release workspace 998 pass / 0 fail / 69 ignored (matte 85 / 1 ignored,
+tools 363 / 18 ignored); clippy `-D warnings`, rustfmt, hygiene (360 files)
+and `lint-types` (0 foreign types) pass; the empty-twin control and the
+played-clip split ran on all listed clips (exit 0). Native regression binary
+at `1019976`. Logs and per-frame JSON are in the card's private `reset-r16/`.
+
+R15, at `a81d181`: full release workspace 995 pass / 0 fail / 68 ignored (matte
 82 / 1 ignored, tools 363 / 17 ignored); the explicit empty-twin witness
 passes; clippy `-D warnings`, rustfmt, hygiene (360 files), `lint-types`
 (0 foreign types) and release build pass. One `notele-engine` realtime test

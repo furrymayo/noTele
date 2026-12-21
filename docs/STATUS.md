@@ -1674,6 +1674,13 @@ eval confcal --pose fixed --venue <venue.toml> --annotations <dir> --graphics da
 - Linux timings; the GPU path for the verifier and stillness (CPU implementations, measured on macOS only).
 - T-STILL range sweep (above), not swept: players during a disturbance (the bases are unoccluded; the occluded GATEOFF drift `s2506` is the only such point); roll-only and pan disturbances (bumps and drifts move the pitch only, as the suite rows do; shakes carry the suite's 0.3 roll share); the cut at the top of the shake range at the wide and at 1 and 7 Hz at the medium (truth peaks at exactly 2.0 px, never above it); the wide's 0.002 deg/s drift cut (1.40 px at the 3 000-frame cap). The sweep frames are the suite renderer's in memory, proven identical to the disk clips on `s2501` only.
 
+## M2-15 joint plate-range check (R16) — measured; NOT ACCEPTED (2026-12-21)
+
+- **What changed.** Rayleigh's R15 review: the plate-range certainty check now evaluates one explanation at a time (one shared gain, that gain's shifts, joint plate-box corners) instead of combining per-channel maxima taken at different gains (F1, RED on `5e88c3b`, seeded brute-force soundness/tightness test GREEN). Identity-lit empty twins run as an explicit control with an offline mechanism split (F2). Guard, budgets, presets, `d_lo`/`w_c`, family, hold and denominators unchanged.
+- **Measured** (already-opened OCCL/GLOSS, rev3 presets, integrity 0, both exit 1): availability OCCL 17.43%, GLOSS 65.01%; output H 63.85% / 28.24% against 2%; raw P/H unchanged. F1 moves distances by under a code. The 36 / 36 rows were not spent.
+- **Mechanism.** On the empty twins the residual budgets alone fit inside `d_lo` for NCAA and NFHS; the refusals come from extrapolating over the plate's per-channel colour box. Over the plate's actual colours, 268 of 282 NCAA/NFHS empty frames would be within `d_lo` (NBA, data-only, stays over). On the played NCAA/NFHS clips in-family ambiguity alone refuses 160 of 540 frames, so the output gate cannot clear without a guard decision. Detail and per-clip tables: `docs/M2-15-RESET-STATUS.md`.
+- **Not proven.** As for R15 below.
+
 ## M2-15 lighting family (D-055) — measured; NOT ACCEPTED (2026-12-21)
 
 **Not live readiness.** Under D-054 the delivered court clips give the gate nothing to work with, so any real-floor claim for this keyer is about matte quality only. Detail, per-clip table and receipts: `docs/M2-15-RESET-STATUS.md`.
