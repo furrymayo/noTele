@@ -376,6 +376,7 @@ fn assert_one_degrade_then_the_first_show_again(o: &Outcome, misses: (u64, u64),
     let hold_frames = f.iter().filter(|s| held(s)).count();
     assert_eq!(hold_frames, 59, "one second of 59.94 Hz frames");
     assert_eq!(count(o, outcome::DEGRADED), hold_frames);
+    assert_eq!(o.summary.frames_degraded, hold_frames as u64);
     assert_eq!(o.summary.degraded_entries, 1);
     assert!(
         o.summary.alarms.iter().any(|a| a.contains("degraded")),

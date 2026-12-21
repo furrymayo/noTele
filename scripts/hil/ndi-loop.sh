@@ -10,7 +10,7 @@
 #
 # Usage: scripts/hil/ndi-loop.sh --minutes <n> [--source <name|ndi://host:port>]
 #                                [--out-name <name>] [--report-dir <dir>]
-#                                [--no-record] [--list]
+#                                [--no-record] [--list] [--gpu-gate <control.toml>]
 #                                [--reselect <name|ndi://host:port>] [--reselect-at <s>]
 #   --minutes     how long the core runs (frames = minutes * 60 * 60000/1001)
 #   --source      the sender to receive; default $NOTELE_NDI_SOURCE, else the
@@ -29,11 +29,18 @@
 #   --reselect-at seconds into the run of the first re-select (default 60,
 #                 or a third of the run if shorter); the switch back comes
 #                 30 s later
+#   --gpu-gate    a notele-control config with a [gpu] table (default
+#                 $NOTELE_CONTROL_CONFIG): run scripts/hil/gpu-preflight.sh
+#                 against its min_mem_clock_mhz first and refuse (exit 4)
+#                 below it or when the clock cannot be read; a config
+#                 without a [gpu] watch, or no --gpu-gate, only records it
 #
 # Exit: 0 PASS (the core ran its frames, the output was received for the same
 # span with frame count and order intact, no wrong-format ticks); 1 FAIL (a
 # check failed; the report says which); 2 usage or build error; 3 NOT RUN
-# (NDI runtime or plugin missing, or no sender to receive).
+# (NDI runtime or plugin missing, or no sender to receive); 4 REFUSED (the
+# GPU memory clock is below the --gpu-gate threshold or cannot be read,
+# D-058).
 #
 # Checks (T-NDI, T-INPUT NDI variant, T-AV NDI variant; developer evidence
 # until run on NDI-LIVE):
@@ -62,6 +69,7 @@ record=1
 list_only=0
 reselect=""
 reselect_at=""
+gpu_gate="${NOTELE_CONTROL_CONFIG:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --minutes) minutes="$2"; shift 2 ;;
@@ -72,7 +80,8 @@ while [ $# -gt 0 ]; do
     --list) list_only=1; shift ;;
     --reselect) reselect="$2"; shift 2 ;;
     --reselect-at) reselect_at="$2"; shift 2 ;;
-    -h|--help) sed -n '2,56p' "$0"; exit 0 ;;
+    --gpu-gate) gpu_gate="$2"; shift 2 ;;
+    -h|--help) sed -n '2,61p' "$0"; exit 0 ;;
     *) echo "ndi-loop: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -125,6 +134,41 @@ if [ -z "$source_arg" ]; then
 fi
 say "source: $source_arg"
 say "output sender: $out_name"
+
+# GPU memory-clock gate (card t_18ac951a, D-058): this loop runs the video
+# core only, but its numbers are read as "the host keeps time", and on the
+# first-use workstation a slow GPU memory clock is the difference between a
+# show and a logo that keeps vanishing. With a threshold (--gpu-gate or
+# NOTELE_CONTROL_CONFIG naming a control config with [gpu]) a slow clock
+# refuses the run (exit 4); without one the clock is recorded.
+#
+# gpu_gate_check <control.toml>: runs the preflight and returns this
+# script's exit for it, 0 to go on. A config without a [gpu] watch (preflight
+# NOT RUN) goes on; a clock below the threshold (REFUSED) or one that cannot
+# be read (INCONCLUSIVE: no nvidia-smi, no memory clock) refuses, since the
+# operator asked for a gate (review r1 of card t_18ac951a). The selftest
+# (gpu-preflight-selftest.sh) runs this function from this file.
+gpu_gate_check() {
+  local rc=0 out
+  out=$(bash "${GPU_PREFLIGHT:-scripts/hil/gpu-preflight.sh}" --config "$1" 2>&1) || rc=$?
+  say "$out"
+  case "$rc" in
+    0) return 0 ;;
+    3) say "ndi-loop: no GPU gate: $1 has no [gpu] watch, so the clock is only recorded"; return 0 ;;
+    4) say "ndi-loop: REFUSED: GPU memory clock below the host threshold (above)"; return 4 ;;
+    5) say "ndi-loop: REFUSED: the GPU memory clock could not be read, so the gate cannot pass (above)"; return 4 ;;
+    *) say "ndi-loop: gpu-preflight failed with exit $rc"; return 2 ;;
+  esac
+}
+if [ -n "$gpu_gate" ]; then
+  gate_rc=0
+  gpu_gate_check "$gpu_gate" || gate_rc=$?
+  if [ "$gate_rc" -ne 0 ]; then
+    exit "$gate_rc"
+  fi
+elif command -v nvidia-smi > /dev/null 2>&1; then
+  say "gpu (no threshold; give --gpu-gate <control.toml>): $(nvidia-smi --query-gpu=pstate,clocks.mem,clocks.max.mem --format=csv,noheader 2>&1 | head -1)"
+fi
 
 frames=$(( minutes * 60 * 60000 / 1001 ))
 say "frames: $frames ($minutes min at 59.94)"
