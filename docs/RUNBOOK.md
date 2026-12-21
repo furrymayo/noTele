@@ -201,14 +201,14 @@ Not proven anywhere yet: output on the card, reference lock, T-LAT, fill and key
 
 #### 2.8a Clocks before timing runs (Caleb, root; runtime only for now)
 
-The installed defaults (CPU governor `schedutil` with intel_pstate passive, GPU idling at P8) starve the render stage: on the first-use workstation the render dropped to its degraded state about once a second. With the two commands below it did not drop at all in the same 30 s run (docs/STATUS.md, first-use workstation). Both are runtime settings: a reboot undoes them, so run them after every boot until a persistent form is chosen and tested.
+The installed defaults (CPU governor `schedutil` with intel_pstate passive, GPU idling at P8) starve the render stage: on the first-use workstation the render dropped to its degraded state about once a second. With the two commands below it did not drop at all in the same 30 s run (docs/STATUS.md, first-use workstation), but that run drew no graphic (the gate refused on its sim input). **With a logo actually drawn, on the live NDI loop at these clocks, the render was still degraded on about half of all frames** (docs/STATUS.md), so these settings are needed but are not the cure. Both are runtime settings: a reboot undoes them, so run them after every boot until a persistent form is chosen and tested.
 ```sh
 echo performance | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
 ```
 ```sh
 sudo nvidia-smi -lgc 1500,2100
 ```
-`-lgc` locks the GPU core clock only; the memory clock still follows load (it stayed at P5, 810 MHz, during the engine's runs). With persistence mode off, the driver can also drop the lock while no process holds the GPU, so read `nvidia-smi --query-gpu=pstate,clocks.gr,clocks.mem --format=csv` right before and after any timed run and report it with the numbers. To undo without a reboot:
+`-lgc` locks the GPU core clock only; the memory clock still follows load (it stayed at P5, 810 MHz, through the engine's NDI runs). Locking it too (`nvidia-smi -lmc`) has not been tried. With persistence mode off, the driver can also drop the lock while no process holds the GPU, so read `nvidia-smi --query-gpu=pstate,clocks.gr,clocks.mem --format=csv` right before and after any timed run and report it with the numbers. To undo without a reboot:
 ```sh
 echo schedutil | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
 ```

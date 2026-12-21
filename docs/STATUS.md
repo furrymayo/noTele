@@ -1690,7 +1690,7 @@ Read-only commands, 2026-12-21, as the unprivileged service account. Caleb insta
 | RAM | 32 GB (30 GiB usable) |
 | GPU | NVIDIA Quadro RTX 4000, 8192 MiB, Turing TU104, compute capability 7.5 |
 | GPU driver | NVIDIA 620.73.04, open kernel module (`nvidia-driver-620-open`, held); CUDA user-mode driver 13.5; no CUDA toolkit or TensorRT installed |
-| Vulkan | loader 1.4.341; NVIDIA apiVersion 1.4.357 (discrete); lavapipe (Mesa 26.0.8, CPU) also present. wgpu's high-performance request picks the RTX 4000. |
+| Vulkan | loader 1.4.341; NVIDIA apiVersion 1.4.357 (discrete); lavapipe (Mesa 26.2.4, CPU) also present. wgpu's high-performance request picks the RTX 4000. |
 | SDI | AJA Corvid 88 (PCI `f1d0:eb0d`); DKMS `ajantv2/18.0.0` installed and loaded, one device node (below) |
 | GStreamer | 1.28.2, runtime and development files (host set installed 12-21) |
 | NDI | runtime 6.4.0 in the service account's home, `NDI_RUNTIME_DIR_V6` set in its login profile (Caleb's install, licence accepted); `avahi-daemon` active |
@@ -1769,27 +1769,55 @@ That is 1128 s for the whole gate. The render tests on the real GPU (117 of 117,
 - `scripts/build-gst-aja.sh`: exit 0. `ajasrc`, `ajasink`, `ajasrcdemux`, `ajasinkcombiner` and `ajadeviceprovider` resolve (gst-plugins-bad 1.28.2, LGPL); `--check` exits 0 with the driver loaded.
 - No plugin in GStreamer's blacklist.
 
-**Clocks and the render stage (the 11:38 dry run repeated).** The same 30 s three-process chain (core sim input, null output, synthetic fixed-focal venue, logo taken), once for each frame layout. "Before" is the installed default; "after" is governor `performance` and `nvidia-smi -lgc 1500,2100`. GPU state was read immediately before and after each run.
+**Clocks and the render stage, with no graphic drawn (the 11:38 dry run repeated).** The same 30 s three-process chain (core sim input, null output, synthetic fixed-focal venue), once for each frame layout. A TAKE was sent, but **in all four runs the gate refused on the sim picture (`cut: camera moved`: the test pattern is not the court), so no graphic was drawn** (`drawn` is 0 in every render record of every run). This table therefore measures read + upload + matte with the gate cut, not a render that draws. "Before" is the installed default; "after" is governor `performance` and `nvidia-smi -lgc 1500,2100`. GPU state was read immediately before and after each run, and every 0.5 s during the after runs.
 
 | | before (v210) | after (v210) | before (planar16) | after (planar16) |
 |---|---|---|---|---|
-| CPU governor / GPU state | `schedutil`, about 1.2 GHz / P8, 300 MHz core, 405 MHz memory | `performance`, 3.7 GHz / P5, 1500 MHz core, 810 MHz memory | as v210 | as v210 |
+| CPU governor / GPU state before and after the run | `schedutil`, about 1.2 GHz / P8, 300 MHz core, 405 MHz memory | `performance`, 3.7 GHz / P5, 1500 MHz core, 810 MHz memory | as v210 | as v210 |
+| GPU memory clock during the run (0.5 s samples) | | 6500 MHz in 23, 5000 in 28, 810 in 13 of 64 | | 6500 MHz in 25, 5000 in 27, 810 in 12 of 64 |
+| graphic drawn | 0 records | 0 of 1670 | 0 records | 0 of 1671 |
 | render degraded entries in 30 s | 24 | **0** | 19 | **0** |
+| render records in degraded | 1391 of 1628 (85 %) | **0** | 1101 of 1649 (67 %) | **0** |
 | layer used / missed by the core | 185 / 1489 | **1546 / 129** | | |
 | read + upload + matte (RenderUpload), mean | 17.9 ms | **8.8 ms** (p99 13.5) | 16.6 ms | **7.7 ms** (p99 12.8) |
-| of which read / upload / matte, p50 | | 3.3 / 0.6 / 3.7 ms | | 1.5 / – / 3.8 ms |
+| of which read / upload / matte, mean | | 3.32 / 0.66 / 4.14 ms | | 1.53 / 1.01 / 4.15 ms |
 
-Every frame left the core on time in all four runs (1798 out, 0 dropped). The clock settings remove the degraded entries, but **the render stage is still about three times its 2.5 ms budget**. Two measured facts point away from the GPU's clocks: `-lgc` locks the core clock but not the memory clock, which stayed at P5 (810 MHz) in 425 of 439 half-second samples across the two NDI runs below; and the GPU was 5–13 % busy on average in those runs. The matte (`notele-matte`) is CPU code with no GPU dependency, and it alone is 3.7–4.8 ms at p50. Locking the memory clock (`nvidia-smi -lmc`) has not been tried; that would settle the memory-clock question directly.
+Every frame left the core on time in all four runs (1798 out, 0 dropped). With nothing drawn, the clock settings remove the degraded state entirely, but **read + upload + matte is still about three times its 2.5 ms budget**. The GPU was 8.6–8.7 % busy on average (9 % at most) in the two after runs. The matte (`notele-matte`) is CPU code with no GPU dependency, and it alone is 4.1 ms mean.
 
-**Live NDI loop, synthetic venue (plumbing smoke).** A sender on the same machine published the synthetic venue clip (M3-07 `med-a`, looped, 1080p59.94) with a frame counter burned into an off-court corner. The engine received it over NDI, the render drew the logo on the synthetic venue, the core published an NDI output, and a separate receiver on the same machine timed that output against the counter. The control API took the Companion key requests (TAKE, OUT, TAKE, CLEAN, TAKE refused 409 `clean_on`, NORMAL, SEEN, TAKE) and the output followed each one.
-- End-to-end latency, sender to output receiver: **p50 101.4 ms, p99 102.3 ms, max 110.0 ms** over 3837 frames. A single NDI hop on the same machine, measured alone, is 6.5 ms.
-- Output: 0 dropped, 0 repeated, 0 skipped frames by the counter; `device_slipped` 0, `present_late` 0, `mix_late` 0.
-- **The render went degraded 38 times in 70 s once the logo was drawn** (each time graphics off for 1 s; every frame still out on time, which is SPEC rules 1 and 2 working). In that run the gate cost 6.2 ms, the draw 2.6 ms, and RenderLayer 16.0 ms mean against its 17.5 ms budget, with the GPU memory clock at P5 in 184 of 191 samples. This is the render-stage cost above, not a new fault.
+**Live NDI loop, synthetic venue (plumbing smoke).** A sender on the same machine published the synthetic venue clip (M3-07 `med-a`, looped, 1080p59.94) with a frame counter burned into an off-court corner. The engine received it over NDI, the render drew the logo on the synthetic venue, the core published an NDI output, and a separate receiver on the same machine timed that output against the counter. The control API took the Companion key requests (TAKE, OUT, TAKE, CLEAN, TAKE refused 409 `clean_on`, NORMAL, SEEN, TAKE) and the output followed each one. Three runs at the after clocks: 60 s at 12:38, 70 s at 12:41, and 70 s at 13:27 (the memory-clock check below).
+
+| | run 1 (60 s) | run 2 (70 s) | run 3 (70 s) |
+|---|---|---|---|
+| **logo drawn** (render records with `drawn` > 0) | **638 of 3468 (18.4 %)** | **486 of 4067 (11.9 %)** | **641 of 4067 (15.8 %)** |
+| **render in degraded** (records) | **1771 (51.1 %)** | **2242 (55.1 %)** | **2243 (55.2 %)** |
+| degraded entries (graphics off 1 s each) | 31 | 38 | 39 |
+| layer used / missed by the core | 1482 / 1991 | 1606 / 2466 | 1643 / 2428 |
+| end-to-end latency, sender to output receiver, p50 / p99 / max | 101.0 / 101.8 / 107.3 ms (3057 frames) | 101.4 / 102.3 / 105.1 ms (3656) | 100.4 / 101.1 / 104.1 ms (3656) |
+| output by the counter: repeated / skipped | 0 / 0 | 0 / 0 | 0 / 0 |
+| core: `device_slipped`, `present_late`, `mix_late` | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
+| core: input dropped | 0 | 0 | 1 |
+| GPU memory clock during the run | not sampled | 810 MHz in 184 of 191 samples | 810 MHz in 184 of 191 samples |
+
+A single NDI hop on the same machine, measured alone, is 6.5 ms. **The logo was on for only 12–18 % of frames, and the render was in degraded on about half of all frames.** Every frame still left the core on time (SPEC rules 1 and 2 working), so this is a usable plumbing result and not a usable graphic.
+
+Per-stage means from these drawing runs, over the frames the render processed (a degraded record skips every stage and logs 0, so means over all records read about half of these):
+
+| stage (budget) | processed, nothing drawn | drawn |
+|---|---|---|
+| read / upload / matte | 1.55–1.57 / 1.39–1.42 / 4.61–4.68 ms | 1.54–1.57 / 1.38–1.41 / 4.62–4.69 ms |
+| read + upload + matte (RenderUpload, 2.5 ms) | 7.6 ms | 7.6 ms |
+| gate | 6.25–6.28 ms | 6.25–6.27 ms |
+| draw | – | 2.55–2.60 ms (p99 3.1–3.8) |
+| capture to layer ready (RenderLayer, 17.5 ms) | 15.0–15.1 ms | **18.5–18.7 ms** |
+
+What the numbers show: every processed frame is about three times over the RenderUpload budget, with or without a graphic; the gate costs 6.25 ms on every processed frame here, against 0.12 ms when it is cut in the sim runs above; drawing adds 2.6 ms; and a drawn frame's capture-to-layer time is over the 17.5 ms RenderLayer budget while an undrawn frame's is under it. The GPU was 5.0 % busy on average (9 % at most). Which change would bring the render inside its budgets is not established here.
+
+**GPU memory clock: not locked, so not tried.** `-lgc` locks the core clock only. At 13:26 the idle GPU read P5, 1500 MHz core, 810 MHz memory, and through run 3 the memory clock sat at 810 MHz in 184 of 191 samples (6500 MHz in 7, at start-up), the same as run 2. `nvidia-smi -lmc` was not in effect, so whether a locked memory clock changes these numbers is untested; power management is not ruled out.
 
 **Live NDI camera (a PTZ on the network; name withheld).** UYVY 1080p59.94 BT.709, 8-bit.
 - Same chain, 2 min: 7192 of 7192 frames out, 0 input dropped, `device_slipped` 0, 1 sender repeat. The gate refused every TAKE with `cut: camera moved`, which is right: the camera is not looking at the synthetic venue. No graphic was drawn and no pose was set by hand.
 - **Audio: every buffer refused.** The camera's audio arrives from `ndisrcdemux` as F32 **non-interleaved** 48 kHz stereo; the NDI input accepts F32 interleaved only (`crates/io/src/ndi/live.rs`), so 7503 of 7503 buffers were refused and the output carried silence. The synthetic sender had no audio, so the earlier runs could not show this.
-- `scripts/hil/ndi-loop.sh --minutes 2`, twice: every engine check PASS (core exit 0, 7192 of 7192 out, latency exactly `D` frames, 0 dropped or repeated, tick jitter p99 5 and 320 µs). **The script's verdict is FAIL** both times, on `record-ndi`: it refused the engine's output at frame 14 and at frame 59 with "1 frame lost before it" (`--clock timestamp`). The counter-based receiver above saw no lost frame in 3837. The cause is not diagnosed.
+- `scripts/hil/ndi-loop.sh --minutes 2`, twice: every engine check PASS (core exit 0, 7192 of 7192 out, latency exactly `D` frames, 0 dropped or repeated, tick jitter p99 5 and 320 µs). **The script's verdict is FAIL** both times, on `record-ndi`: it refused the engine's output at frame 14 and at frame 59 with "1 frame lost before it" (`--clock timestamp`). The counter-based receiver above saw no repeated or skipped frame in any of its three runs. The cause is not diagnosed.
 
 **AJA Corvid 88.** DKMS `ajantv2/18.0.0` built and installed for 7.0.0-48-generic; `ajantv2` loaded with one device node. `ajardma` is built and not loaded, which is right: it is NVIDIA GPUDirect RDMA support, the driver build only adds it on request, and the engine moves frames through host memory (`ajasrc`/`ajasink` do not need it). `supportlog -s`: SDK 18.0.0, driver 18.0.0 (build 184), `Corvid88`, bitfile `corvid_88.bit` of 2019-05-17, PCI FPGA version 36, PCIe x8, reference free run, 1080p59.94 present on SDI inputs 1 and 2 (3–8 empty). `ajasrc` on channels 0 and 1: 600 frames each, exit 0, v210 1080p59.94 BT.709 with 16 audio channels, `signal = true`, in 10.26 and 10.27 s. That is the plugin capturing; the engine has no AJA backend yet.
 
@@ -1811,7 +1839,7 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 ### NOT proven here
 
 - On the AJA card: anything through the engine (it has no AJA backend yet), output, reference lock, T-LAT, and fill and key alignment (M4-09 and M4-10, bench). Only the driver, the firmware version and plugin-level capture on two inputs are shown above.
-- The render stage inside its budgets on this machine (above: about three times the 2.5 ms RenderUpload budget at the clocks set so far), and with it a logo that stays up on the live NDI loop.
+- The render stage inside its budgets on this machine (above: about three times the 2.5 ms RenderUpload budget at the clocks set so far, and a drawn frame over the 17.5 ms RenderLayer budget), and with it a logo that stays up on the live NDI loop (it was drawn on 12–18 % of frames, with the render degraded on about half). A locked GPU memory clock has not been tried.
 - NDI audio from a sender that sends non-interleaved audio (above), and a clean `ndi-loop.sh` verdict (its `record-ndi` check failed twice).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
