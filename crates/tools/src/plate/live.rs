@@ -39,6 +39,16 @@ pub struct PlateStats {
     pub ambiguous_majority_frames: u64,
     pub unbounded_plate_prediction_frames: u64,
     pub feasibility_budget_exhausted_frames: u64,
+    /// D-055: proposals refused as outside the declared lighting family.
+    pub outside_lighting_family_frames: u64,
+    /// Extent of verified (applied) corrections: gain [min, max] and the
+    /// largest |shift| about the D-055 pivots per channel.
+    pub applied_gain: Option<[f64; 2]>,
+    pub applied_shift_max_abs: [f64; 3],
+    /// The same for refused proposals (`outside_lighting_family`,
+    /// `implausible_chroma`): what the fit wanted, reported, never applied.
+    pub refused_gain: Option<[f64; 2]>,
+    pub refused_shift_max_abs: [f64; 3],
     pub longest_lighting_hold: u32,
     pub stale_alarms: u64,
     pub offset_only: [u64; 3],
@@ -59,12 +69,26 @@ impl PlateStats {
             "ambiguous_majority_frames": self.ambiguous_majority_frames,
             "unbounded_plate_prediction_frames": self.unbounded_plate_prediction_frames,
             "feasibility_budget_exhausted_frames": self.feasibility_budget_exhausted_frames,
+            "outside_lighting_family_frames": self.outside_lighting_family_frames,
+            "applied_gain_min_max": self.applied_gain,
+            "applied_shift_max_abs_y_cb_cr": self.applied_shift_max_abs,
+            "refused_gain_min_max": self.refused_gain,
+            "refused_shift_max_abs_y_cb_cr": self.refused_shift_max_abs,
             "longest_lighting_hold": self.longest_lighting_hold,
             "stale_alarms": self.stale_alarms,
             "offset_only_fits_y_cb_cr": self.offset_only,
             "gain_offset_fits_y_cb_cr": self.gain_offset,
             "plate_draws": self.draws,
         })
+    }
+}
+
+/// Widen a reported gain range and per-channel |shift| maxima (D-055 terms).
+fn extent(gain: &mut Option<[f64; 2]>, shift_max: &mut [f64; 3], c: Correction) {
+    let g = f64::from(c.gain[0]);
+    *gain = Some(gain.map_or([g, g], |[lo, hi]| [lo.min(g), hi.max(g)]));
+    for (max, s) in shift_max.iter_mut().zip(c.family_shift()) {
+        *max = max.max(s.abs());
     }
 }
 
@@ -296,6 +320,22 @@ impl Session {
             u64::from(fit.unsupported_reason == "unbounded_plate_prediction");
         self.stats.feasibility_budget_exhausted_frames +=
             u64::from(fit.unsupported_reason == "feasibility_budget_exhausted");
+        self.stats.outside_lighting_family_frames +=
+            u64::from(fit.unsupported_reason == "outside_lighting_family");
+        if lighting.confidence > 0.0 {
+            extent(
+                &mut self.stats.applied_gain,
+                &mut self.stats.applied_shift_max_abs,
+                lighting.correction,
+            );
+        }
+        if let Some(refused) = fit.refused_proposal {
+            extent(
+                &mut self.stats.refused_gain,
+                &mut self.stats.refused_shift_max_abs,
+                refused,
+            );
+        }
         self.stats.longest_lighting_hold =
             self.stats.longest_lighting_hold.max(lighting.held_frames);
         for view in views {
@@ -596,7 +636,9 @@ mod tests {
             cr: vec![520; 512],
         };
         let mut ambiguous = clean.clone();
-        ambiguous.y[..576].fill(434);
+        // D-055: an in-family lookalike (g 1.08), so the refusal is genuine
+        // ambiguity rather than an out-of-family proposal.
+        ambiguous.y[..576].fill(427);
         ambiguous.cb[..288].fill(488);
         ambiguous.cr[..288].fill(512);
         for (n, picture, verified) in [(0, &clean, true), (1, &ambiguous, false), (2, &clean, true)]

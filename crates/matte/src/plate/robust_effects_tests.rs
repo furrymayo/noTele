@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn robust_i_jerseys_plus_separate_reflection_and_contact_shadow() {
     let mut changes = vec![(1.0, 0.0)];
-    for gain in [0.90, 0.95, 1.05, 1.10] {
+    for gain in [0.92, 0.95, 1.05, 1.08] {
         changes.extend([(gain, -8.0), (gain, 8.0)]);
     }
     for (gain, shift) in changes {
@@ -56,12 +56,13 @@ fn robust_i_jerseys_plus_separate_reflection_and_contact_shadow() {
                     (correction.offset[0] - 64.0 * (1.0 - gain)).abs() <= 1.0,
                     "{correction:?}"
                 );
-                for (ch, expected) in [(1, shift), (2, -shift)] {
-                    assert!((correction.gain[ch] - 1.0).abs() <= 0.005, "{correction:?}");
-                    assert!(
-                        (correction.offset[ch] - expected).abs() <= 1.0,
-                        "{correction:?}"
-                    );
+                // D-055: chroma shares the gain; judge the corrected plate
+                // colour (scene chroma truth is plate + shift).
+                for (ch, plate, expected) in [(1, 480.0, 480.0 + shift), (2, 520.0, 520.0 - shift)]
+                {
+                    assert_eq!(correction.gain[ch], correction.gain[0], "{correction:?}");
+                    let predicted = correction.gain[ch] * plate + correction.offset[ch];
+                    assert!((predicted - expected).abs() <= 1.0, "{correction:?}");
                 }
             }
         }

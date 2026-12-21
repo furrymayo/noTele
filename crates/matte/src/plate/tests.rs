@@ -288,14 +288,17 @@ fn fit_fixture() -> (PlateView, [Vec<u16>; 3], Vec<f32>, Correction) {
         valid: vec![1; n],
         patch: vec![0; n],
     };
+    // D-055 member: g 17/16, shifts +5 / +20 / -8 about 64 / 512 / 512.
+    // Exactly representable, so the quantised frame stays exact.
     let corr = Correction {
-        gain: [1.25, 0.75, 1.5],
-        offset: [8.0, 12.0, -16.0],
+        gain: [1.0625; 3],
+        offset: [1.0, -12.0, -40.0],
     };
+    assert_eq!(corr.family_reason(), "");
     let mut pic = [vec![0; n], vec![0; n / 2], vec![0; n / 2]];
     for i in 0..n {
         // Distinct PATCH medians identify a joint model under D4.
-        let value = 160.0 + 32.0 * (i / 32) as f32 + 8.0 * (i % 2) as f32;
+        let value = 160.0 + 32.0 * (i / 32) as f32 + 16.0 * (i % 2) as f32;
         v.y[i] = value;
         v.cb[i] = value;
         v.cr[i] = value;
@@ -406,10 +409,12 @@ fn lighting_hold_alarms_immediately_retains_verified_scalars_and_recovers() {
     let mut h = LightingHold::default();
     // Stored identity at cold start has not been verified.
     assert!(h.update(None).alarm);
+    // D-055 member: g 1.05, shift +4 in every channel.
     let corr = Correction {
-        gain: [1.1; 3],
-        offset: [4.0; 3],
+        gain: [1.05; 3],
+        offset: [0.8, -21.6, -21.6],
     };
+    assert_eq!(corr.family_reason(), "");
     assert_eq!(h.update(Some(corr)).held_frames, 0);
     for n in 1..=40 {
         let s = h.update(None);

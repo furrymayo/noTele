@@ -94,18 +94,19 @@ fn bounded_subset_work_exhaustion_refuses_instead_of_certifying() {
 }
 
 #[test]
-fn vertex_range_covers_uniform_and_affine_extremes_and_conditions_release() {
+fn vertex_range_covers_the_family_extremes_and_conditions_release() {
+    // D-055: four patches at Y 400 (budget 6) admit g in about [0.958, 1.042]
+    // with |sY| <= 8, so the prediction at Y 940 spans [911.5, 968.5]
+    // (64 + 876 (342 - s)/336 + s at s = -8, and the 330 bound at s = +8).
+    // D-050's box spanned at least [664, 1486] here.
     let s = vec![summary([400.0, 480.0, 520.0], [400.0, 480.0, 520.0]); 4];
-    let points = vertices(&s, [0, 1, 2, 3], 0).unwrap();
-    let lo = points
-        .iter()
-        .map(|p| p[0] * 940.0 + p[1])
-        .fold(f64::INFINITY, f64::min);
-    let hi = points
-        .iter()
-        .map(|p| p[0] * 940.0 + p[1])
-        .fold(f64::NEG_INFINITY, f64::max);
-    assert!(lo <= 664.0 && hi >= 1486.0, "{lo}..{hi}");
+    let gain = joint_gain(&s, [0, 1, 2, 3]).unwrap();
+    let points = vertices(&s, [0, 1, 2, 3], 0, gain).unwrap();
+    let at = |p: &[f64; 2]| 64.0 + p[0] * (940.0 - 64.0) + p[1];
+    let lo = points.iter().map(at).fold(f64::INFINITY, f64::min);
+    let hi = points.iter().map(at).fold(f64::NEG_INFINITY, f64::max);
+    assert!(lo <= 911.6 && hi >= 968.4, "covers: {lo}..{hi}");
+    assert!(lo >= 911.4 && hi <= 968.6, "family-bounded: {lo}..{hi}");
     let params = DifferenceParams {
         d_lo: 64.0,
         d_hi: 128.0,
@@ -119,8 +120,18 @@ fn vertex_range_covers_uniform_and_affine_extremes_and_conditions_release() {
     );
     let mut wide = ranges;
     wide[0][1] = 940.0;
+    // Within d_lo 64 inside the family; the same extrapolation refuses at 16.
     assert_eq!(
         prediction_reason(&s, &[true; 4], Correction::IDENTITY, wide, &params),
+        ""
+    );
+    let strict = DifferenceParams {
+        d_lo: 16.0,
+        d_hi: 64.0,
+        ..params
+    };
+    assert_eq!(
+        prediction_reason(&s, &[true; 4], Correction::IDENTITY, wide, &strict),
         "unbounded_plate_prediction"
     );
     wide[0][1] = f64::NAN;

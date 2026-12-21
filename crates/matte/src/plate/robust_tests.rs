@@ -92,9 +92,13 @@ fn check(g: f32, s: f32, bad: usize, fraction: f32, uniform: bool) {
         (c.offset[0] - 64.0 * (1.0 - g)).abs() <= offset_tolerance,
         "{c:?}"
     );
-    for (ch, expected) in [(1, s), (2, -s)] {
-        assert!((c.gain[ch] - 1.0).abs() <= 0.01, "{c:?}");
-        assert!((c.offset[ch] - expected).abs() <= offset_tolerance, "{c:?}");
+    // D-055: chroma shares the Y gain about neutral 512. The scene's chroma
+    // truth is `plate + shift`, so judge the corrected plate colour itself
+    // (Cb 480, Cr 520), not D-050's gain-1 parameters.
+    for (ch, plate, expected) in [(1, 480.0, 480.0 + s), (2, 520.0, 520.0 - s)] {
+        assert_eq!(c.gain[ch], c.gain[0], "{c:?}");
+        let predicted = c.gain[ch] * plate + c.offset[ch];
+        assert!((predicted - expected).abs() <= offset_tolerance, "{c:?}");
     }
 }
 #[test]
@@ -107,7 +111,9 @@ fn robust_a_identity_with_one_to_six_partially_or_fully_occupied_patches() {
 }
 #[test]
 fn robust_b_clean_physical_lighting_changes_track() {
-    for g in [0.90, 0.95, 1.05, 1.10] {
+    // D-055: inside the family. 0.90/1.10 themselves round outside it
+    // (366/336, 370/336 after 10-bit quantisation); see the refusal test.
+    for g in [0.92, 0.95, 1.05, 1.08] {
         for s in [-8.0, 8.0] {
             check(g, s, 0, 0.0, false);
         }
@@ -115,7 +121,7 @@ fn robust_b_clean_physical_lighting_changes_track() {
 }
 #[test]
 fn robust_c_lighting_changes_and_occupancy_track_together() {
-    for g in [0.90, 0.95, 1.05, 1.10] {
+    for g in [0.92, 0.95, 1.05, 1.08] {
         for s in [-8.0, 8.0] {
             for bad in 1..=6 {
                 for f in [0.3, 0.5, 0.7, 1.0] {
@@ -145,8 +151,17 @@ fn robust_e_uniform_wood_selects_physical_one_parameter_models() {
     for bad in 0..=6 {
         check(1.0, 0.0, bad, 1.0, true);
         let (v, p, r) = scene(1.05, 8.0, bad, 1.0, true);
-        let (fit, _) = observe(&v, &p, &r);
-        assert_eq!(fit.offset_only, [false, true, true]);
+        let (fit, d) = observe(&v, &p, &r);
+        // D-055: no gain-1 offset-only chroma model; chroma shares Y's gain.
+        assert_eq!(fit.offset_only, [false; 3]);
+        assert_eq!(
+            d.models,
+            [
+                "gain_about_black_64",
+                "shared_gain_about_neutral",
+                "shared_gain_about_neutral"
+            ]
+        );
     }
 }
 #[test]
@@ -227,7 +242,14 @@ fn robust_h_conditioned_affine_consensus_tolerates_six_occupied_patches() {
     let (fit, d) = observe(&v, &p, &raw);
     assert!(!d.backstop_triggered);
     if let Some(c) = fit.correction {
-        assert_eq!(d.models, ["affine_repeated_median"; 3]);
+        assert_eq!(
+            d.models,
+            [
+                "affine_repeated_median",
+                "shared_gain_about_neutral",
+                "shared_gain_about_neutral"
+            ]
+        );
         for ch in 0..3 {
             assert!((c.gain[ch] - expected.gain[ch]).abs() < 1e-5, "{c:?}");
             assert!((c.offset[ch] - expected.offset[ch]).abs() < 1e-3, "{c:?}");
@@ -306,4 +328,52 @@ fn checked_fit_rejects_white_marking_extrapolation_even_if_every_sensor_is_an_in
         "white marking has feasible materially different predictions: {checked:?}"
     );
     assert_eq!(checked.unsupported_reason, "unbounded_plate_prediction");
+}
+
+/// D-055 (d): lighting outside the declared family is refused with its own
+/// reason and the refused proposal is reported, never clamped into range.
+#[test]
+fn d055_lighting_outside_the_family_is_refused_and_reported_not_clamped() {
+    for g in [0.80, 0.88, 1.12, 1.25] {
+        let (v, p, r) = scene(g, 0.0, 0, 0.0, true);
+        let (fit, d) = observe(&v, &p, &r);
+        assert!(fit.correction.is_none(), "g={g}: {fit:?}");
+        assert_eq!(fit.unsupported_reason, "outside_lighting_family");
+        assert_eq!(d.failure_reason, "outside_lighting_family");
+        assert!(!d.backstop_triggered);
+        let refused = fit.refused_proposal.expect("refusal is reported");
+        assert_eq!(d.refused_proposal, Some(refused));
+        // The reported proposal is the fit itself, not a clamped value.
+        assert!((refused.gain[0] - g).abs() <= 0.005, "{refused:?}");
+        let state = LightingHold::default().update(fit.correction);
+        assert!(state.alarm);
+        assert_eq!(state.confidence, 0.0);
+    }
+    // A black-level shift beyond 8 codes at unit gain is outside too. (On a
+    // narrow-span plate the Y model is gain about black, so a pedestal there
+    // is read as a gain; this checks the membership test itself.)
+    let pedestal = Correction {
+        gain: [1.0; 3],
+        offset: [12.0, 0.0, 0.0],
+    };
+    assert_eq!(pedestal.family_reason(), "outside_lighting_family");
+    assert_eq!(
+        LightingHold::default().update(Some(pedestal)).confidence,
+        0.0
+    );
+    // The hold applies the same membership test to whatever it is given.
+    let outside = Correction {
+        gain: [1.12; 3],
+        offset: [64.0 * -0.12, 512.0 * -0.12, 512.0 * -0.12],
+    };
+    assert!(outside.check().is_ok());
+    assert_eq!(outside.family_reason(), "outside_lighting_family");
+    let state = LightingHold::default().update(Some(outside));
+    assert!(state.alarm);
+    assert_eq!(state.correction, Correction::IDENTITY);
+    let split = Correction {
+        gain: [1.0, 1.05, 1.0],
+        offset: [0.0, -25.6, 0.0],
+    };
+    assert_eq!(split.family_reason(), "outside_lighting_family");
 }

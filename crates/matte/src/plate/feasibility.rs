@@ -2,8 +2,11 @@
 //!
 //! Observation-residual certification and conservative plate-colour prediction
 //! bounds. Output confidence is propagated by the checked-fit caller.
+//!
+//! The search domain is the D-055 lighting family: one gain shared by all
+//! three channels, a pivot per channel and a bounded shift about it.
 use super::{MIN_PATCHES, NOISE_FLOOR_CODES, NORMAL_MAD, Summary};
-use crate::plate::Correction;
+use crate::plate::{Correction, FAMILY_GAIN, FAMILY_PIVOT, FAMILY_SHIFT};
 
 const MAX_SUBSETS: usize = 65_536;
 
@@ -33,28 +36,31 @@ fn constrain(gain: &mut [f64; 2], a: f64, b: f64) -> bool {
     gain[0] <= gain[1]
 }
 
-/// Shared affine correction for exactly these four patch identities. Each
-/// channel is independent, but a different subset per channel is forbidden.
-fn witness(summaries: &[Summary], subset: [usize; MIN_PATCHES]) -> Option<Correction> {
-    let mut correction = Correction::IDENTITY;
+/// The shared-gain interval over which exactly these four patch identities
+/// have an in-family explanation in all three channels at once, or `None`.
+/// For one channel and gain g, patch i admits shifts
+/// `[y_i - b_i - g x_i, y_i + b_i - g x_i]` (x, y about the pivot), and the
+/// family admits `[-sigma, sigma]`; every lower end <= every upper end is
+/// necessary and sufficient for a common shift. Each is linear in g.
+fn joint_gain(summaries: &[Summary], subset: [usize; MIN_PATCHES]) -> Option<[f64; 2]> {
+    let mut gain = FAMILY_GAIN;
     for ch in 0..3 {
-        let mut gain = [0.5, 2.0];
+        let (pivot, sigma) = (FAMILY_PIVOT[ch], FAMILY_SHIFT[ch]);
         for i in subset {
             let a = &summaries[i];
             let budget_a = NOISE_FLOOR_CODES + NORMAL_MAD * a.mad[ch];
-            if ch != 0 {
-                // lower_i(g) <= +24 and -24 <= upper_i(g).
-                if !constrain(&mut gain, -a.p[ch], 24.0 - a.f[ch] + budget_a)
-                    || !constrain(&mut gain, a.p[ch], a.f[ch] + budget_a + 24.0)
-                {
-                    return None;
-                }
+            let (xa, ya) = (a.p[ch] - pivot, a.f[ch] - pivot);
+            // lower_i(g) <= +sigma and -sigma <= upper_i(g).
+            if !constrain(&mut gain, -xa, sigma - ya + budget_a)
+                || !constrain(&mut gain, xa, ya + budget_a + sigma)
+            {
+                return None;
             }
             for j in subset {
                 let b = &summaries[j];
                 let budget_b = NOISE_FLOOR_CODES + NORMAL_MAD * b.mad[ch];
-                // lower_i(g) <= upper_j(g), including equality. This is
-                // necessary and sufficient for the offset intervals to meet.
+                // lower_i(g) <= upper_j(g), including equality. The pivot
+                // cancels between two patches of one channel.
                 if !constrain(
                     &mut gain,
                     b.p[ch] - a.p[ch],
@@ -64,23 +70,30 @@ fn witness(summaries: &[Summary], subset: [usize; MIN_PATCHES]) -> Option<Correc
                 }
             }
         }
-        let g = (gain[0] + gain[1]) * 0.5;
-        let mut offset = if ch == 0 {
-            [f64::NEG_INFINITY, f64::INFINITY]
-        } else {
-            [-24.0, 24.0]
-        };
+    }
+    Some(gain)
+}
+
+/// One in-family correction explaining exactly these four patch identities.
+/// Diagnostic witness only; it is NEVER used as the applied correction.
+fn witness(summaries: &[Summary], subset: [usize; MIN_PATCHES]) -> Option<Correction> {
+    let gain = joint_gain(summaries, subset)?;
+    let g = (gain[0] + gain[1]) * 0.5;
+    let mut correction = Correction::IDENTITY;
+    for ch in 0..3 {
+        let (pivot, sigma) = (FAMILY_PIVOT[ch], FAMILY_SHIFT[ch]);
+        let mut shift = [-sigma, sigma];
         for i in subset {
             let s = &summaries[i];
             let budget = NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch];
-            offset[0] = offset[0].max(s.f[ch] - budget - g * s.p[ch]);
-            offset[1] = offset[1].min(s.f[ch] + budget - g * s.p[ch]);
+            let (x, y) = (s.p[ch] - pivot, s.f[ch] - pivot);
+            shift[0] = shift[0].max(y - budget - g * x);
+            shift[1] = shift[1].min(y + budget - g * x);
         }
         // The outward-rounded gain constraints may meet at a numerically
-        // touching offset boundary. Still return a conservative witness; it
-        // is diagnostic only and is NEVER used as the applied correction.
+        // touching shift boundary. Still return a conservative witness.
         correction.gain[ch] = g as f32;
-        correction.offset[ch] = ((offset[0] + offset[1]) * 0.5) as f32;
+        correction.offset[ch] = (pivot * (1.0 - g) + (shift[0] + shift[1]) * 0.5) as f32;
     }
     Some(correction)
 }
@@ -130,20 +143,27 @@ pub(super) fn competing(
     Decision::Clear
 }
 
-/// Linear constraints a*gain + b*offset <= c, rounded outwards. A bounded
-/// nonempty strip intersection has vertices, including degenerate boundaries.
-fn vertices(summaries: &[Summary], subset: [usize; 4], ch: usize) -> Option<Vec<[f64; 2]>> {
-    let mut planes = vec![[1.0, 0.0, 2.0], [-1.0, 0.0, -0.5]];
-    if ch != 0 {
-        planes.extend([[0.0, 1.0, 24.0], [0.0, -1.0, 24.0]]);
-    }
+/// Linear constraints a*gain + b*shift <= c, rounded outwards, for one
+/// channel over the joint (all-channel) gain interval. A bounded nonempty
+/// intersection has vertices, including degenerate boundaries.
+fn vertices(
+    summaries: &[Summary],
+    subset: [usize; 4],
+    ch: usize,
+    gain: [f64; 2],
+) -> Option<Vec<[f64; 2]>> {
+    let (pivot, sigma) = (FAMILY_PIVOT[ch], FAMILY_SHIFT[ch]);
+    let mut planes = vec![
+        [1.0, 0.0, gain[1]],
+        [-1.0, 0.0, -gain[0]],
+        [0.0, 1.0, sigma],
+        [0.0, -1.0, sigma],
+    ];
     for i in subset {
         let s = summaries[i];
         let budget = NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch];
-        planes.extend([
-            [s.p[ch], 1.0, s.f[ch] + budget],
-            [-s.p[ch], -1.0, -s.f[ch] + budget],
-        ]);
+        let (x, y) = (s.p[ch] - pivot, s.f[ch] - pivot);
+        planes.extend([[x, 1.0, y + budget], [-x, -1.0, -y + budget]]);
     }
     for plane in &mut planes {
         let margin = 256.0 * f64::EPSILON * (1.0 + plane[0].abs() + plane[2].abs());
@@ -206,19 +226,21 @@ pub(super) fn prediction_reason(
                     }
                     examined += 1;
                     let subset = [indices[a], indices[b], indices[c], indices[d]];
-                    // All three channels must admit the very same clean subset.
-                    if witness(summaries, subset).is_none() {
+                    // All three channels must admit the very same clean subset
+                    // at one shared gain.
+                    let Some(gain) = joint_gain(summaries, subset) else {
                         continue;
-                    }
+                    };
                     for ch in 0..3 {
-                        let Some(points) = vertices(summaries, subset, ch) else {
+                        let Some(points) = vertices(summaries, subset, ch, gain) else {
                             return "unbounded_plate_prediction";
                         };
+                        let pivot = FAMILY_PIVOT[ch];
                         for point in points {
                             for value in ranges[ch] {
                                 let proposed = f64::from(candidate.gain[ch]) * value
                                     + f64::from(candidate.offset[ch]);
-                                let other = point[0] * value + point[1];
+                                let other = pivot + point[0] * (value - pivot) + point[1];
                                 let difference = (other - proposed).abs();
                                 if !difference.is_finite() {
                                     return "unbounded_plate_prediction";

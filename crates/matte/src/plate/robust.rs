@@ -58,51 +58,62 @@ fn solve(summaries: &[Summary], usable: &[bool]) -> Option<Solution> {
     let mut spans = [0.0; 3];
     for ch in 0..3 {
         spans[ch] = conditioned_span(selected.iter().map(|s| s.p[ch]).collect());
-        let (gain, offset) = if spans[ch] >= AFFINE_SPAN_CODES {
-            // Siegel repeated median: unlike all-pairs Theil-Sen, its replacement
-            // breakdown approaches 50%, supporting 6/16 occupied sensor patches.
-            let mut slopes = Vec::new();
-            for a in &selected {
-                let mut inner: Vec<_> = selected
-                    .iter()
-                    .filter_map(|b| {
-                        let dx = b.p[ch] - a.p[ch];
-                        (dx.abs() >= PAIR_SPAN_CODES).then(|| (b.f[ch] - a.f[ch]) / dx)
-                    })
-                    .collect();
-                if !inner.is_empty() {
-                    slopes.push(median(&mut inner));
-                }
-            }
-            if slopes.len() < MIN_PATCHES {
-                return None;
-            }
-            let g = median(&mut slopes);
-            let mut intercepts: Vec<_> = selected.iter().map(|s| s.f[ch] - g * s.p[ch]).collect();
-            models[ch] = "affine_repeated_median";
-            (g, median(&mut intercepts))
-        } else if ch == 0 {
-            let mut ratios: Vec<_> = selected
+    }
+    // Y: D-050's two models. Membership of the D-055 family is checked by the
+    // caller on the final proposal, never forced here.
+    let (gain, offset) = if spans[0] >= AFFINE_SPAN_CODES {
+        // Siegel repeated median: unlike all-pairs Theil-Sen, its replacement
+        // breakdown approaches 50%, supporting 6/16 occupied sensor patches.
+        let mut slopes = Vec::new();
+        for a in &selected {
+            let mut inner: Vec<_> = selected
                 .iter()
-                .filter_map(|s| {
-                    let x = s.p[ch] - 64.0;
-                    (x.abs() >= PAIR_SPAN_CODES).then(|| (s.f[ch] - 64.0) / x)
+                .filter_map(|b| {
+                    let dx = b.p[0] - a.p[0];
+                    (dx.abs() >= PAIR_SPAN_CODES).then(|| (b.f[0] - a.f[0]) / dx)
                 })
                 .collect();
-            if ratios.len() < MIN_PATCHES || ratios.len() * 2 <= selected.len() {
-                return None;
+            if !inner.is_empty() {
+                slopes.push(median(&mut inner));
             }
-            let g = median(&mut ratios);
-            models[ch] = "gain_about_black_64";
-            (g, 64.0 * (1.0 - g))
-        } else {
-            let mut offsets: Vec<_> = selected.iter().map(|s| s.f[ch] - s.p[ch]).collect();
-            offset_only[ch] = true;
-            models[ch] = "offset";
-            (1.0, median(&mut offsets))
-        };
-        c.gain[ch] = gain as f32;
-        c.offset[ch] = offset as f32;
+        }
+        if slopes.len() < MIN_PATCHES {
+            return None;
+        }
+        let g = median(&mut slopes);
+        let mut intercepts: Vec<_> = selected.iter().map(|s| s.f[0] - g * s.p[0]).collect();
+        models[0] = "affine_repeated_median";
+        (g, median(&mut intercepts))
+    } else {
+        let mut ratios: Vec<_> = selected
+            .iter()
+            .filter_map(|s| {
+                let x = s.p[0] - 64.0;
+                (x.abs() >= PAIR_SPAN_CODES).then(|| (s.f[0] - 64.0) / x)
+            })
+            .collect();
+        if ratios.len() < MIN_PATCHES || ratios.len() * 2 <= selected.len() {
+            return None;
+        }
+        let g = median(&mut ratios);
+        models[0] = "gain_about_black_64";
+        (g, 64.0 * (1.0 - g))
+    };
+    c.gain[0] = gain as f32;
+    c.offset[0] = offset as f32;
+    // Cb/Cr (D-055): the same gain about neutral, plus the median shift. One
+    // illuminance change scales every encoded channel by one factor.
+    let g = f64::from(c.gain[0]);
+    for ch in 1..3 {
+        let pivot = FAMILY_PIVOT[ch];
+        let mut shifts: Vec<_> = selected
+            .iter()
+            .map(|s| (s.f[ch] - pivot) - g * (s.p[ch] - pivot))
+            .collect();
+        models[ch] = "shared_gain_about_neutral";
+        offset_only[ch] = false;
+        c.gain[ch] = c.gain[0];
+        c.offset[ch] = (pivot * (1.0 - g) + median(&mut shifts)) as f32;
     }
     Some((c, offset_only, models, spans))
 }
@@ -260,10 +271,12 @@ pub(super) fn fit(
         }
         return Ok(fit);
     };
-    if c.offset[1..].iter().any(|o| o.abs() > 24.0) {
+    if c.family_reason() == "implausible_chroma" {
         fit.unsupported_reason = "implausible_chroma";
+        fit.refused_proposal = Some(c);
         if let Some(d) = detail {
             d.failure_reason = "implausible_chroma";
+            d.refused_proposal = Some(c);
         }
         return Ok(fit);
     }
@@ -271,6 +284,17 @@ pub(super) fn fit(
         if let Some(d) = detail {
             d.backstop_triggered = true;
             d.failure_reason = "gain_bounds_or_nonfinite";
+        }
+        return Ok(fit);
+    }
+    // D-055: a proposal outside the declared family is refused and reported,
+    // never moved into range.
+    if !c.family_reason().is_empty() {
+        fit.unsupported_reason = "outside_lighting_family";
+        fit.refused_proposal = Some(c);
+        if let Some(d) = detail {
+            d.failure_reason = "outside_lighting_family";
+            d.refused_proposal = Some(c);
         }
         return Ok(fit);
     }

@@ -11,6 +11,9 @@ pub struct Fit {
     pub offset_only: [bool; 3],
     /// Unsupported physical evidence, distinct from an integrity/backstop error.
     pub unsupported_reason: &'static str,
+    /// The final proposal refused as `outside_lighting_family` or
+    /// `implausible_chroma` (D-055), for reporting; never applied.
+    pub refused_proposal: Option<Correction>,
 }
 
 /// Optional, transient observation of the same fit used by the live caller.
@@ -44,6 +47,8 @@ pub struct FitDiagnostics {
     pub backstop_triggered: bool,
     pub alternative: Option<Correction>,
     pub alternative_inliers: usize,
+    /// See `Fit::refused_proposal`.
+    pub refused_proposal: Option<Correction>,
     pub consensus_rejected: usize,
     /// Componentwise maximum over admitted patches; per-patch budgets remain available.
     pub residual_budget_codes: [f64; 3],
@@ -158,10 +163,9 @@ impl LightingHold {
         let unsupported_reason = fit.map_or("no_fit", |c| {
             if c.check().is_err() {
                 "invalid_correction"
-            } else if c.offset[1..].iter().any(|o| o.abs() > 24.0) {
-                "implausible_chroma"
             } else {
-                ""
+                // D-055 membership, including `implausible_chroma`.
+                c.family_reason()
             }
         });
         if let Some(c) = fit.filter(|_| unsupported_reason.is_empty()) {

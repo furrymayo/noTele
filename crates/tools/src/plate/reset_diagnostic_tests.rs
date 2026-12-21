@@ -1,5 +1,12 @@
 //! Explicit diagnosis of an already-opened clean native regression row.
 //! No reset tuning/hold-out inputs or preset search are permitted here.
+//!
+//! R14 evidence: under D-050's box (gain 0.5..2 per channel, Y offset
+//! unbounded) an independent witness fits the admitted wood patches with
+//! gainY 0.5 and predicts far from the proposal over the drawn plate. Since
+//! D-055 the production check searches the declared family instead; this
+//! test keeps the independent box witness, asserts it is OUTSIDE the family,
+//! and reports (does not assert) what the checked fit now decides.
 use super::*;
 
 #[test]
@@ -46,11 +53,12 @@ fn reset_clean_floor_has_a_physical_material_alternative() {
     let raw = notele_matte::reference::raw_key(&frame, &session.lut);
     let (fit, detail) =
         plate::fit_correction_regions_checked_diagnostic(&frame, &views, &raw, &params).unwrap();
-    assert!(fit.correction.is_none());
-    assert_eq!(detail.failure_reason, "unbounded_plate_prediction");
-    let (point_fit, _) = plate::fit_correction_regions_diagnostic(&frame, &views, &raw).unwrap();
+    let (point_fit, point_detail) =
+        plate::fit_correction_regions_diagnostic(&frame, &views, &raw).unwrap();
     let proposed = point_fit.correction.unwrap();
-    let admitted: Vec<_> = detail
+    // Same admission as the checked fit; the point fit is never refused by
+    // the guard, so its patch record exists in every case.
+    let admitted: Vec<_> = point_detail
         .patches
         .iter()
         .filter(|p| matches!(p.reason, "used" | "consensus_outlier"))
@@ -135,12 +143,15 @@ fn reset_clean_floor_has_a_physical_material_alternative() {
                         if discrepancy.iter().all(|x| *x <= f64::from(params.d_lo)) {
                             continue;
                         }
-                        found = Some(
-                            json!({"frame":0,"seed":2401,"occluder_pixels":0,"reason":detail.failure_reason,
+                        // D-055: the box witness is not a physical lighting state.
+                        assert_eq!(correction.family_reason(), "outside_lighting_family");
+                        found = Some(json!({"frame":0,"seed":2401,"occluder_pixels":0,
+                "witness_family":correction.family_reason(),
+                "checked_fit_d055":{"applied":fit.correction.map(|c| json!({"gain":c.gain,"offset":c.offset,"shift":c.family_shift()})),
+                    "reason":detail.failure_reason},
                 "d_lo":params.d_lo,"plate_y_range":range,"proposed":{"gain":proposed.gain,"offset":proposed.offset},
                 "alternative":{"gain":correction.gain,"offset":correction.offset},"endpoint_y_discrepancy":discrepancy,
-                "patches":patches.iter().zip(residuals).map(|(p,r)| json!({"region":p.region,"patch":p.patch,"plate":p.plate_median,"frame":p.frame_median,"budget":p.consensus_budget_codes,"residual":r})).collect::<Vec<_>>() }),
-                        );
+                "patches":patches.iter().zip(residuals).map(|(p,r)| json!({"region":p.region,"patch":p.patch,"plate":p.plate_median,"frame":p.frame_median,"budget":p.consensus_budget_codes,"residual":r})).collect::<Vec<_>>() }));
                         break 'search;
                     }
                 }

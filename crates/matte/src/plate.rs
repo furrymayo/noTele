@@ -34,6 +34,12 @@ pub const MIN_PATCHES: usize = 4;
 /// No positive display-safe hold is established. Keep the last correction
 /// diagnostically, but alarm and suppress output on the first unsupported frame.
 pub const HOLD_FRAMES: u32 = 0;
+/// D-055 lighting family, 10-bit codes: one gain shared by all channels...
+pub const FAMILY_GAIN: [f64; 2] = [0.90, 1.10];
+/// ...about black for Y and neutral for Cb/Cr...
+pub const FAMILY_PIVOT: [f64; 3] = [64.0, 512.0, 512.0];
+/// ...plus a bounded shift per channel (Cb/Cr: the `implausible_chroma` value).
+pub const FAMILY_SHIFT: [f64; 3] = [8.0, 24.0, 24.0];
 // Bound allocation and malformed headers, not a second texel convention.
 const MAX_TEXELS: usize = 64 * 1024 * 1024;
 
@@ -235,6 +241,36 @@ impl Correction {
             ));
         }
         Ok(())
+    }
+    /// Per-channel shift about the D-055 pivot at this channel's own gain.
+    pub fn family_shift(&self) -> [f64; 3] {
+        std::array::from_fn(|ch| {
+            f64::from(self.offset[ch]) - FAMILY_PIVOT[ch] * (1.0 - f64::from(self.gain[ch]))
+        })
+    }
+    /// Why this correction is not a member of the D-055 family; empty if it
+    /// is. Reported, never clamped. Integrity (`check`) is the caller's.
+    pub fn family_reason(&self) -> &'static str {
+        // f32 storage of an f64 boundary value: one part in 10^6 of slack.
+        const GAIN_SLACK: f64 = 1e-6;
+        const SHIFT_SLACK: f64 = 1e-3;
+        let shift = self.family_shift();
+        if shift[1..]
+            .iter()
+            .zip(&FAMILY_SHIFT[1..])
+            .any(|(s, bound)| s.abs() > bound + SHIFT_SLACK)
+        {
+            return "implausible_chroma";
+        }
+        let g = f64::from(self.gain[0]);
+        let shared = self.gain[1..].iter().all(|other| *other == self.gain[0]);
+        if !shared
+            || !(FAMILY_GAIN[0] - GAIN_SLACK..=FAMILY_GAIN[1] + GAIN_SLACK).contains(&g)
+            || shift[0].abs() > FAMILY_SHIFT[0] + SHIFT_SLACK
+        {
+            return "outside_lighting_family";
+        }
+        ""
     }
 }
 #[derive(Clone, Debug, PartialEq)]

@@ -136,20 +136,26 @@ fn uniform_patch_level_change_is_corrected_without_hold() {
     }
     let fit = fit_correction(&fv(&pic, &c), &view, &raw).unwrap();
     assert_eq!(fit.patches_used, 16);
-    assert_eq!(fit.offset_only, [false, true, true]);
+    assert_eq!(fit.offset_only, [false; 3]);
     let correction = fit.correction.unwrap();
     let y_gain = (420.0_f32 - 64.0) / (400.0 - 64.0);
     assert!((correction.gain[0] - y_gain).abs() < 1e-6);
     assert!((correction.gain[0] * 400.0 + correction.offset[0] - 420.0).abs() < 1e-4);
-    assert_eq!(&correction.gain[1..], &[1.0; 2]);
-    assert_eq!(&correction.offset[1..], &[-7.0, 11.0]);
+    // D-055: Cb/Cr take Y's gain about neutral plus a shift; the corrected
+    // plate colour still lands on the frame.
+    assert_eq!(&correction.gain[1..], &[correction.gain[0]; 2]);
+    for (ch, plate, frame) in [(1, 480.0, 473.0), (2, 520.0, 531.0)] {
+        let predicted = correction.gain[ch] * plate + correction.offset[ch];
+        assert!((predicted - frame).abs() < 1e-3, "{correction:?}");
+    }
+    assert_eq!(correction.family_reason(), "");
     let state = LightingHold::default().update(Some(correction));
     assert_eq!(state.held_frames, 0);
     assert!(!state.alarm);
 }
 
 #[test]
-fn fit_model_is_selected_per_channel_at_conditioned_patch_span() {
+fn y_model_is_selected_at_conditioned_patch_span_and_chroma_shares_its_gain() {
     let (mut view, mut pic, raw, _) = fit_fixture();
     let c = CameraModel {
         raster: ImageSize {
@@ -176,20 +182,35 @@ fn fit_model_is_selected_per_channel_at_conditioned_patch_span() {
             };
             plane[row * 32..(row + 1) * 32].fill(value);
             let width = if ch == 0 { 32 } else { 16 };
+            // Y 400 -> 428: g = 364/336 = 13/12. Cb spans 240 codes but
+            // still gets no model of its own (D-055).
+            let g = 13.0 / 12.0;
             let frame = match ch {
-                0 => 434.0,
-                1 => 0.75 * value + 12.0,
-                _ => value - 8.0,
+                0 => 428.0,
+                1 => 512.0 + g * (value - 512.0) + 6.0,
+                _ => 512.0 + g * (value - 512.0) - 8.0,
             };
-            pic[ch][row * width..(row + 1) * width].fill(frame as u16);
+            pic[ch][row * width..(row + 1) * width].fill(frame.round() as u16);
         }
     }
-    let fit = fit_correction(&fv(&pic, &c), &view, &raw).unwrap();
-    assert_eq!(fit.offset_only, [false, false, true]);
+    let (fit, d) = fit_correction_regions_diagnostic(&fv(&pic, &c), &[&view], &raw).unwrap();
+    assert_eq!(fit.offset_only, [false; 3]);
+    assert_eq!(
+        d.models,
+        [
+            "gain_about_black_64",
+            "shared_gain_about_neutral",
+            "shared_gain_about_neutral"
+        ]
+    );
     let correction = fit.correction.unwrap();
-    assert!((correction.gain[0] - (434.0 - 64.0) / (400.0 - 64.0)).abs() < 1e-6);
-    assert_eq!(&correction.gain[1..], &[0.75, 1.0]);
-    assert_eq!(&correction.offset[1..], &[12.0, -8.0]);
+    assert!((correction.gain[0] - 13.0 / 12.0).abs() < 1e-6);
+    assert_eq!(&correction.gain[1..], &[correction.gain[0]; 2]);
+    let shift = correction.family_shift();
+    assert!(
+        (shift[1] - 6.0).abs() <= 0.6 && (shift[2] + 8.0).abs() <= 0.6,
+        "{shift:?}"
+    );
 }
 
 #[test]
@@ -404,12 +425,17 @@ fn fit_low_spread_and_malformed_inputs_do_not_panic() {
         },
         ..camera()
     };
+    // Y 100 -> 103: g 39/36, inside D-055; flat chroma at shift < 1 code.
     v.y.fill(100.0);
-    pic[0].fill(104);
+    v.cb.fill(480.0);
+    v.cr.fill(520.0);
+    pic[0].fill(103);
+    pic[1].fill(478);
+    pic[2].fill(521);
     let fit = fit_correction(&fv(&pic, &c), &v, &raw).unwrap();
-    assert!(fit.correction.is_some());
+    assert!(fit.correction.is_some(), "{}", fit.unsupported_reason);
     assert_eq!(fit.offset_only, [false, false, false]);
-    assert!((fit.correction.unwrap().gain[0] - (104.0 - 64.0) / (100.0 - 64.0)).abs() < 1e-6);
+    assert!((fit.correction.unwrap().gain[0] - (103.0 - 64.0) / (100.0 - 64.0)).abs() < 1e-6);
     v.patch[0] = 255;
     assert!(fit_correction(&fv(&pic, &c), &v, &raw).is_err());
     assert!(v.check().is_err());
