@@ -18,6 +18,10 @@ pub struct Fit {
     /// explanations from the proposal, and the weighted distance vs `d_lo`.
     pub prediction_spread_codes: Option<[f64; 3]>,
     pub prediction_distance_codes: Option<f64>,
+    /// R16 decision 2: a feasible dissenting in-family explanation existed
+    /// but every in-family explanation stayed within `d_lo` of the proposal
+    /// over the plate colour support, so the frame applied. Checked fit only.
+    pub immaterial_ambiguity: bool,
 }
 
 /// Optional, transient observation of the same fit used by the live caller.
@@ -68,16 +72,21 @@ pub struct PlateRangeDiagnostic {
     pub plate_range_codes: [[f64; 2]; 3],
     /// The admitted sensor patches' plate colours (natural wood).
     pub sensor_range_codes: [[f64; 2]; 3],
-    /// The decision's distance (full plate box), compared with `d_lo`.
+    /// The decision's distance (plate colour support, R16 decision 1),
+    /// compared with `d_lo`.
     pub distance_codes: Option<f64>,
     pub spread_codes: Option<[f64; 3]>,
+    /// The same check over the drawn colour box (the R15/R16 decision).
+    pub box_distance_codes: Option<f64>,
+    /// Plate colour support vertices the decision evaluated.
+    pub support_vertices: usize,
     /// The same check over the sensor colours only: what the residual
     /// budgets allow with no extrapolation from wood to paint.
     pub sensor_range_distance_codes: Option<f64>,
     pub sensor_range_spread_codes: Option<[f64; 3]>,
     /// Ambiguous frames: weighted distance between the proposal and the
-    /// feasibility witness over the full plate box (the guard does not use
-    /// a magnitude; this says how different the competing explanation is).
+    /// feasibility witness over the plate colour support (the guard uses the
+    /// largest in-family distance, `distance_codes`; this is the witness's).
     pub alternative_distance_codes: Option<f64>,
     /// Bounds on the distance if the check covered the drawn plate's actual
     /// colours rather than its per-channel box (lower, upper). Offline only.

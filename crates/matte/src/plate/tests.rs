@@ -287,6 +287,7 @@ fn fit_fixture() -> (PlateView, [Vec<u16>; 3], Vec<f32>, Correction) {
         cr: vec![0.0; n],
         valid: vec![1; n],
         patch: vec![0; n],
+        support: None,
     };
     // D-055 member: g 17/16, shifts +5 / +20 / -8 about 64 / 512 / 512.
     // Exactly representable, so the quantised frame stays exact.
@@ -594,4 +595,50 @@ fn plate_file_exact_round_trip_and_strict_errors() {
     assert!(Plate::parse(&header, &bad).is_err());
     assert!(p.header_toml("../floor.bin", &hash).is_err());
     assert!(p.header_toml("floor.bin", "bad").is_err());
+}
+
+#[test]
+fn r16_capture_load_and_draw_carry_one_colour_support_covering_the_drawn_colours() {
+    let p = captured();
+    let support = p.support().expect("capture computes the colour support");
+    eprintln!(
+        "captured plate: {} grid colours -> {} hull vertices",
+        support.colours(),
+        support.vertices().len()
+    );
+    assert!(support.vertices().len() < support.colours());
+    // Load recomputes it from the hashed texels: equal, never stored apart.
+    let header = p.header_toml("floor.bin", &"d".repeat(64)).unwrap();
+    let (back, _) = Plate::parse(&header, &p.data_bytes()).unwrap();
+    assert_eq!(back.support(), p.support());
+    // `draw` attaches the plate's own support; bilinear draws stay inside it.
+    let c = camera();
+    let view = draw(&p, &c, &SurfaceModel::Flat, 2);
+    assert!(std::sync::Arc::ptr_eq(
+        view.support.as_ref().unwrap(),
+        support
+    ));
+    let mut rng = SplitMix64::new(1717);
+    let dot = |u: &[f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let mut drawn = 0;
+    for _ in 0..2000 {
+        let u: [f64; 3] = std::array::from_fn(|_| rng.range(-1.0, 1.0));
+        let h = support
+            .vertices()
+            .iter()
+            .map(|v| dot(&u, *v))
+            .fold(f64::NEG_INFINITY, f64::max)
+            + SUPPORT_MARGIN_CODES * u.iter().map(|x| x.abs()).sum::<f64>();
+        for i in 0..view.valid.len() {
+            if view.valid[i] == 1 {
+                let colour = [view.y[i], view.cb[i], view.cr[i]].map(f64::from);
+                assert!(
+                    dot(&u, colour) <= h,
+                    "drawn colour {colour:?} outside support"
+                );
+                drawn += 1;
+            }
+        }
+    }
+    assert!(drawn > 0);
 }

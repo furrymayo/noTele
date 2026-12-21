@@ -134,27 +134,66 @@ fn plate_ranges(views: &[&PlateView]) -> [[f64; 2]; 3] {
     ranges
 }
 
-/// Offline mechanism split of the plate-range check (R15 review F2): the
-/// decision's distance over the plate box, the same check over the sensor
-/// colours only (residual budgets without extrapolation) and bounds over the
-/// plate's actual colours. Never read by a decision.
+/// The plate colour support the checked fit evaluates (R16 decision 1): the
+/// union of the views' plate hulls. Refuses when a view has none, or when a
+/// drawn colour range falls outside the support's bounds (the support was
+/// not built from the colours this view shows).
+fn plate_support(
+    views: &[&PlateView],
+    drawn: [[f64; 2]; 3],
+) -> Result<Vec<[f64; 3]>, &'static str> {
+    let mut vertices = Vec::new();
+    let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+    let mut seen: Vec<&std::sync::Arc<PlateSupport>> = Vec::new();
+    for view in views {
+        let Some(support) = view.support.as_ref() else {
+            return Err("plate_support_missing");
+        };
+        if seen.iter().any(|s| std::sync::Arc::ptr_eq(s, support)) {
+            continue;
+        }
+        seen.push(support);
+        vertices.extend_from_slice(support.vertices());
+        for (range, own) in bounds.iter_mut().zip(support.bounds()) {
+            range[0] = range[0].min(own[0]);
+            range[1] = range[1].max(own[1]);
+        }
+    }
+    let covered = drawn.iter().zip(bounds).all(|(d, b)| {
+        d[0] > d[1] || (d[0] >= b[0] - SUPPORT_MARGIN_CODES && d[1] <= b[1] + SUPPORT_MARGIN_CODES)
+    });
+    if vertices.is_empty() || !covered {
+        return Err("plate_support_stale");
+    }
+    Ok(vertices)
+}
+
+/// Offline mechanism split of the plate-range check (R15 review F2, R16):
+/// the decision's distance (plate colour support), the same check over the
+/// drawn colour box (the R15/R16 decision), over the sensor colours only
+/// (residual budgets without extrapolation) and bounds over the drawn
+/// view's own colours. Never read by a decision.
 fn plate_range_split(
     summaries: &[Summary],
     admitted: &[bool],
     c: Correction,
     views: &[&PlateView],
     params: &DifferenceParams,
+    support: &[[f64; 3]],
+    decision: &feasibility::Prediction,
 ) -> PlateRangeDiagnostic {
     let ranges = plate_ranges(views);
-    let full = feasibility::prediction(summaries, admitted, c, ranges, params);
+    let boxed = feasibility::prediction(summaries, admitted, c, ranges, params);
     let sensor = sensor_ranges(summaries, admitted);
     let local = feasibility::prediction(summaries, admitted, c, sensor, params);
     let colours = plate_colours(views);
     PlateRangeDiagnostic {
         plate_range_codes: ranges,
         sensor_range_codes: sensor,
-        distance_codes: Some(full.distance),
-        spread_codes: Some(full.spread),
+        distance_codes: Some(decision.distance),
+        spread_codes: Some(decision.spread),
+        box_distance_codes: Some(boxed.distance),
+        support_vertices: support.len(),
         sensor_range_distance_codes: Some(local.distance),
         sensor_range_spread_codes: Some(local.spread),
         alternative_distance_codes: None,
@@ -395,32 +434,8 @@ pub(super) fn fit(
         }
         return Ok(fit);
     }
-    match feasibility::competing(&summaries, &admitted, c) {
-        feasibility::Decision::Conflict(alternative) => {
-            fit.unsupported_reason = "ambiguous_majority";
-            if let Some(d) = detail {
-                d.failure_reason = "ambiguous_majority";
-                d.alternative = Some(alternative);
-                // The witness is a feasibility result on exactly four joint
-                // observations, not a second point fit's estimated support.
-                d.alternative_inliers = MIN_PATCHES;
-                if let Some(params) = params {
-                    // Offline mechanism only (R15 review F2); not a decision.
-                    // The plate-range figures say whether every in-family
-                    // explanation, the competing one included, stays within
-                    // d_lo of the proposal over the plate.
-                    let mut split = plate_range_split(&summaries, &admitted, c, views, params);
-                    split.alternative_distance_codes = Some(feasibility::correction_distance(
-                        c,
-                        alternative,
-                        split.plate_range_codes,
-                        f64::from(params.w_c),
-                    ));
-                    d.plate_range = Some(split);
-                }
-            }
-            return Ok(fit);
-        }
+    let conflict = match feasibility::competing(&summaries, &admitted, c) {
+        feasibility::Decision::Conflict(alternative) => Some(alternative),
         feasibility::Decision::Exhausted => {
             fit.unsupported_reason = "feasibility_budget_exhausted";
             if let Some(d) = detail {
@@ -428,36 +443,131 @@ pub(super) fn fit(
             }
             return Ok(fit);
         }
-        feasibility::Decision::Clear => {}
-    }
-    if let Some(params) = params {
-        let ranges = plate_ranges(views);
-        let prediction = feasibility::prediction(&summaries, &admitted, c, ranges, params);
-        let reason = prediction.reason;
-        fit.prediction_spread_codes = Some(prediction.spread);
-        fit.prediction_distance_codes = Some(prediction.distance);
-        if let Some(d) = detail.as_deref_mut() {
-            // Offline mechanism only (R15 review F2). Never read by the
-            // decision; recomputes the same prediction for the record.
-            let split = plate_range_split(&summaries, &admitted, c, views, params);
-            debug_assert_eq!(split.distance_codes, Some(prediction.distance));
-            d.plate_range = Some(split);
-        }
-        if !reason.is_empty() {
-            fit.unsupported_reason = reason;
+        feasibility::Decision::Clear => None,
+    };
+    let Some(params) = params else {
+        // Observation-only fit: no preset, so no materiality tolerance. Any
+        // feasible dissenting explanation refuses, as before.
+        if let Some(alternative) = conflict {
+            fit.unsupported_reason = "ambiguous_majority";
             if let Some(d) = detail {
-                d.failure_reason = reason;
+                d.failure_reason = "ambiguous_majority";
+                d.alternative = Some(alternative);
+                // The witness is a feasibility result on exactly four joint
+                // observations, not a second point fit's estimated support.
+                d.alternative_inliers = MIN_PATCHES;
             }
             return Ok(fit);
         }
+        return Ok(applied(
+            fit,
+            c,
+            offset_only,
+            models,
+            spans,
+            &summaries,
+            &usable,
+            detail,
+        ));
+    };
+    // R16 decision 1: the plate-range check covers the plate's actual colour
+    // support, never a substitute for it.
+    let support = match plate_support(views, plate_ranges(views)) {
+        Ok(support) => support,
+        Err(reason) => {
+            fit.unsupported_reason = reason;
+            if let Some(d) = detail {
+                d.failure_reason = reason;
+                d.alternative = conflict;
+            }
+            return Ok(fit);
+        }
+    };
+    let prediction = feasibility::prediction_over(
+        &summaries,
+        &admitted,
+        c,
+        &support,
+        SUPPORT_MARGIN_CODES,
+        params,
+    );
+    fit.prediction_spread_codes = Some(prediction.spread);
+    fit.prediction_distance_codes = Some(prediction.distance);
+    if let Some(d) = detail.as_deref_mut() {
+        // Offline mechanism only (R15 review F2). Never read by the decision.
+        let mut split = plate_range_split(
+            &summaries,
+            &admitted,
+            c,
+            views,
+            params,
+            &support,
+            &prediction,
+        );
+        if let Some(alternative) = conflict {
+            split.alternative_distance_codes = Some(feasibility::correction_distance_over(
+                c,
+                alternative,
+                &support,
+                f64::from(params.w_c),
+            ));
+        }
+        d.plate_range = Some(split);
+        d.alternative = conflict;
     }
+    // R16 decision 2: a dissenting in-family explanation refuses only if some
+    // feasible in-family explanation (the dissenting one included) lies more
+    // than d_lo from the proposal over the support, i.e. exactly when the
+    // plate-range check above refuses. Otherwise it is immaterial: the frame
+    // applies and the ambiguity is counted, never silent.
+    let mut reason = prediction.reason;
+    if conflict.is_some() {
+        if reason == "unbounded_plate_prediction" {
+            reason = "ambiguous_majority";
+            if let Some(d) = detail.as_deref_mut() {
+                d.alternative_inliers = MIN_PATCHES;
+            }
+        } else if reason.is_empty() {
+            fit.immaterial_ambiguity = true;
+        }
+    }
+    if !reason.is_empty() {
+        fit.unsupported_reason = reason;
+        if let Some(d) = detail {
+            d.failure_reason = reason;
+        }
+        return Ok(fit);
+    }
+    Ok(applied(
+        fit,
+        c,
+        offset_only,
+        models,
+        spans,
+        &summaries,
+        &usable,
+        detail,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn applied(
+    mut fit: Fit,
+    c: Correction,
+    offset_only: [bool; 3],
+    models: [&'static str; 3],
+    spans: [f64; 3],
+    summaries: &[Summary],
+    usable: &[bool],
+    detail: Option<&mut FitDiagnostics>,
+) -> Fit {
     fit.correction = Some(c);
     fit.offset_only = offset_only;
     if let Some(d) = detail {
         d.models = models;
         d.conditioned_span_codes = spans;
         let mut sum = 0.0;
-        for (s, u) in summaries.iter().zip(&usable) {
+        for (s, u) in summaries.iter().zip(usable) {
             if *u {
                 for ch in 0..3 {
                     sum += (s.f[ch] - (f64::from(c.gain[ch]) * s.p[ch] + f64::from(c.offset[ch])))
@@ -467,5 +577,5 @@ pub(super) fn fit(
         }
         d.final_rms_codes = Some((sum / fit.patches_used as f64).sqrt());
     }
-    Ok(fit)
+    fit
 }

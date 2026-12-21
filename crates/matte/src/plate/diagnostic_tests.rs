@@ -19,6 +19,7 @@ fn diagnostic_fit_is_identical_and_reports_patch_eligibility() {
         cr: vec![512.0; 64],
         valid: vec![1; 64],
         patch: (0..64).map(|i| (i / 16 + 1) as u8).collect(),
+        support: None,
     };
     let raw = vec![1.0; 64];
     let ordinary = fit_correction_regions(&frame, &[&view], &raw).unwrap();

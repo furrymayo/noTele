@@ -208,7 +208,7 @@ impl Plate {
             })
             .collect();
         let mut planes = planes.into_iter();
-        let plate = Self {
+        let mut plate = Self {
             revision,
             region,
             width,
@@ -219,8 +219,11 @@ impl Plate {
             valid: data[n * 12..].to_vec(),
             patches,
             source,
+            support: None,
         };
         plate.check()?;
+        // Derived from the hashed texels just read, never stored separately.
+        plate.support = PlateSupport::of_plate(&plate).map(Arc::new);
         Ok((
             plate,
             PlateHeaderInfo {

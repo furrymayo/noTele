@@ -41,6 +41,13 @@ pub struct PlateStats {
     pub feasibility_budget_exhausted_frames: u64,
     /// D-055: proposals refused as outside the declared lighting family.
     pub outside_lighting_family_frames: u64,
+    /// R16 decision 1: the plate's colour support was missing, or did not
+    /// cover the drawn colours (stale); the checked fit refused.
+    pub plate_support_missing_frames: u64,
+    pub plate_support_stale_frames: u64,
+    /// R16 decision 2: a feasible dissent existed but every in-family
+    /// explanation stayed within d_lo of the proposal; the frame applied.
+    pub immaterial_ambiguity_frames: u64,
     /// Extent of verified (applied) corrections: gain [min, max] and the
     /// largest |shift| about the D-055 pivots per channel.
     pub applied_gain: Option<[f64; 2]>,
@@ -77,6 +84,9 @@ impl PlateStats {
             "unbounded_plate_prediction_frames": self.unbounded_plate_prediction_frames,
             "feasibility_budget_exhausted_frames": self.feasibility_budget_exhausted_frames,
             "outside_lighting_family_frames": self.outside_lighting_family_frames,
+            "plate_support_missing_frames": self.plate_support_missing_frames,
+            "plate_support_stale_frames": self.plate_support_stale_frames,
+            "immaterial_ambiguity_frames": self.immaterial_ambiguity_frames,
             "applied_gain_min_max": self.applied_gain,
             "applied_shift_max_abs_y_cb_cr": self.applied_shift_max_abs,
             "refused_gain_min_max": self.refused_gain,
@@ -284,6 +294,7 @@ impl Session {
             cr: vec![0.0; n],
             valid: vec![0; n],
             patch: vec![0; n],
+            support: None,
         };
         for region in &mut self.regions {
             if region
@@ -336,6 +347,11 @@ impl Session {
             u64::from(fit.unsupported_reason == "feasibility_budget_exhausted");
         self.stats.outside_lighting_family_frames +=
             u64::from(fit.unsupported_reason == "outside_lighting_family");
+        self.stats.plate_support_missing_frames +=
+            u64::from(fit.unsupported_reason == "plate_support_missing");
+        self.stats.plate_support_stale_frames +=
+            u64::from(fit.unsupported_reason == "plate_support_stale");
+        self.stats.immaterial_ambiguity_frames += u64::from(fit.immaterial_ambiguity);
         if lighting.confidence > 0.0 {
             extent(
                 &mut self.stats.applied_gain,
@@ -475,6 +491,7 @@ mod tests {
             cr: vec![520.0; 2],
             valid: vec![1, 0],
             patch: vec![0; 2],
+            support: None,
         }
     }
 
@@ -622,6 +639,18 @@ mod tests {
 
     #[test]
     fn verified_gpu_output_recovers_after_ambiguity_without_a_rate_bypass() {
+        // R16 decision 2: at d_lo 64 / w_c 0.5 every in-family explanation of
+        // this plate stays within d_lo of the proposal (Y at most ~42 codes
+        // from identity on a Y 400 plate), so the dissent is immaterial and
+        // the frame applies, counted. At the default preset tolerance
+        // (d_lo 24, w_c 2) the same dissent is material: refuse, alarm,
+        // suppress, then recover on the next verified frame.
+        for (tolerance, material) in [((24.0, 88.0, 2.0), true), ((64.0, 128.0, 0.5), false)] {
+            recovers_after_ambiguity(tolerance, material);
+        }
+    }
+
+    fn recovers_after_ambiguity((d_lo, d_hi, w_c): (f32, f32, f32), material: bool) {
         let mut preset =
             crate::matte::load_preset(&crate::matte::default_preset_path().unwrap()).unwrap();
         preset.include.truncate(1);
@@ -635,9 +664,9 @@ mod tests {
         preset.exclude.clear();
         preset.blend.clear();
         preset.difference = Some(plate::DifferenceParams {
-            d_lo: 64.0,
-            d_hi: 128.0,
-            w_c: 0.5,
+            d_lo,
+            d_hi,
+            w_c,
             ..plate::DifferenceParams::default()
         });
         let mut cam = notele_core::conformance::random_camera(
@@ -647,7 +676,7 @@ mod tests {
             width: 64,
             height: 16,
         };
-        let view = PlateView {
+        let mut view = PlateView {
             width: 64,
             height: 16,
             y: vec![400.0; 1024],
@@ -655,7 +684,9 @@ mod tests {
             cr: vec![520.0; 1024],
             valid: vec![1; 1024],
             patch: (0..1024).map(|i| (i / 64 + 1) as u8).collect(),
+            support: None,
         };
+        view.support = plate::PlateSupport::of_view(&view).map(std::sync::Arc::new);
         let mut session = Session::new(vec![crate::plate::tests::fixture()], &preset).unwrap();
         session.regions[0].cached = Some((cam.clone(), view));
         let mut keyer = GpuKeyer::new(notele_render::GpuContext::new().unwrap(), preset);
@@ -672,8 +703,11 @@ mod tests {
         ambiguous.y[..576].fill(427);
         ambiguous.cb[..288].fill(488);
         ambiguous.cr[..288].fill(512);
-        for (n, picture, verified) in [(0, &clean, true), (1, &ambiguous, false), (2, &clean, true)]
-        {
+        for (n, picture, verified) in [
+            (0, &clean, true),
+            (1, &ambiguous, !material),
+            (2, &clean, true),
+        ] {
             let keyed = session
                 .key(&mut keyer, picture, None, n, &cam, &SurfaceModel::Flat)
                 .unwrap();
@@ -684,9 +718,11 @@ mod tests {
                 assert!(keyed.output_matte().iter().all(|k| *k == 0));
             }
         }
-        assert_eq!(session.stats.lighting_alarms, 1);
-        assert_eq!(session.stats.ambiguous_majority_frames, 1);
-        assert_eq!(session.stats.longest_lighting_hold, 1);
+        let refused = u64::from(material);
+        assert_eq!(session.stats.lighting_alarms, refused);
+        assert_eq!(session.stats.ambiguous_majority_frames, refused);
+        assert_eq!(session.stats.immaterial_ambiguity_frames, 1 - refused);
+        assert_eq!(session.stats.longest_lighting_hold, refused as u32);
     }
 
     #[test]

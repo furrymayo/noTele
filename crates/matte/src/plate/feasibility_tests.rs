@@ -404,3 +404,169 @@ fn vertex_range_covers_the_family_extremes_and_conditions_release() {
         "unbounded_plate_prediction"
     );
 }
+
+#[test]
+fn r16_support_bound_is_sound_over_every_actual_colour_and_tight() {
+    // R16 decision 1. The decision evaluates the plate's colour hull
+    // vertices (snapped to 1/16 code, each widened by the support margin).
+    // Soundness against every actual (unsnapped) plate colour, two ways:
+    // (a) the same explanation enumeration over all colours, with no hull and
+    //     no margin, never exceeds it, and comes within a few hundredths;
+    // (b) an independent brute force (dense g grid, its own shift intervals,
+    //     shift extremes, every colour) never exceeds it either.
+    use crate::plate::{PlateSupport, SUPPORT_MARGIN_CODES};
+    let mut rng = Rng(0x5eed_2026_1221_0171);
+    const SUBSETS: [[usize; 4]; 15] = [
+        [0, 1, 2, 3],
+        [0, 1, 2, 4],
+        [0, 1, 2, 5],
+        [0, 1, 3, 4],
+        [0, 1, 3, 5],
+        [0, 1, 4, 5],
+        [0, 2, 3, 4],
+        [0, 2, 3, 5],
+        [0, 2, 4, 5],
+        [0, 3, 4, 5],
+        [1, 2, 3, 4],
+        [1, 2, 3, 5],
+        [1, 2, 4, 5],
+        [1, 3, 4, 5],
+        [2, 3, 4, 5],
+    ];
+    for case in 0..10 {
+        let truth_g = rng.range(0.93, 1.07);
+        let truth_s = [
+            rng.range(-4.0, 4.0),
+            rng.range(-12.0, 12.0),
+            rng.range(-12.0, 12.0),
+        ];
+        let mut s = Vec::new();
+        for k in 0..6 {
+            let p = [
+                rng.range(380.0, 520.0),
+                rng.range(460.0, 520.0),
+                rng.range(500.0, 560.0),
+            ];
+            let mut f = [0.0; 3];
+            let mut mad = [0.0; 3];
+            for ch in 0..3 {
+                let pivot = FAMILY_PIVOT[ch];
+                f[ch] = pivot + truth_g * (p[ch] - pivot) + truth_s[ch] + rng.range(-4.0, 4.0);
+                mad[ch] = rng.range(0.0, 2.0);
+            }
+            if k == 5 && case % 2 == 0 {
+                f[0] += rng.range(15.0, 40.0);
+            }
+            s.push(Summary { p, f, mad });
+        }
+        let g = rng.range(0.97, 1.03);
+        let candidate = Correction {
+            gain: [g as f32; 3],
+            offset: std::array::from_fn(|ch| {
+                (FAMILY_PIVOT[ch] * (1.0 - g) + truth_s[ch] + rng.range(-2.0, 2.0)) as f32
+            }),
+        };
+        // A wood ramp with noise plus two paint groups (unsnapped f32).
+        let colours: Vec<[f32; 3]> = (0..300)
+            .map(|k| {
+                let t = rng.unit();
+                match k % 5 {
+                    0 => [
+                        rng.range(880.0, 940.0) as f32,
+                        rng.range(505.0, 519.0) as f32,
+                        rng.range(505.0, 519.0) as f32,
+                    ],
+                    1 => [
+                        rng.range(150.0, 220.0) as f32,
+                        rng.range(600.0, 660.0) as f32,
+                        rng.range(380.0, 420.0) as f32,
+                    ],
+                    _ => [
+                        (380.0 + 160.0 * t + rng.range(-3.0, 3.0)) as f32,
+                        (470.0 - 20.0 * t + rng.range(-2.0, 2.0)) as f32,
+                        (520.0 + 25.0 * t + rng.range(-2.0, 2.0)) as f32,
+                    ],
+                }
+            })
+            .collect();
+        let support = PlateSupport::from_colours(colours.iter().copied()).unwrap();
+        let all: Vec<[f64; 3]> = colours.iter().map(|c| c.map(f64::from)).collect();
+        let w_c = [0.5_f32, 1.0, 2.0][case % 3];
+        let params = DifferenceParams {
+            d_lo: 1.0e6,
+            d_hi: 2.0e6,
+            w_c,
+            ..DifferenceParams::default()
+        };
+        let bound = prediction_over(
+            &s,
+            &[true; 6],
+            candidate,
+            support.vertices(),
+            SUPPORT_MARGIN_CODES,
+            &params,
+        )
+        .distance;
+        let every = prediction_over(&s, &[true; 6], candidate, &all, 0.0, &params).distance;
+        assert!(bound.is_finite() && every.is_finite(), "case {case}");
+        assert!(
+            every <= bound,
+            "case {case}: every colour {every} > hull {bound}"
+        );
+        assert!(bound - every < 0.05, "case {case}: hull {bound} vs {every}");
+        let w = f64::from(w_c);
+        let mut sampled = f64::NEG_INFINITY;
+        const STEPS: usize = 400;
+        for subset in SUBSETS {
+            for step in 0..=STEPS {
+                let g =
+                    FAMILY_GAIN[0] + (FAMILY_GAIN[1] - FAMILY_GAIN[0]) * step as f64 / STEPS as f64;
+                let mut interval = [[0.0; 2]; 3];
+                let mut feasible = true;
+                for ch in 0..3 {
+                    let (pivot, sigma) = (FAMILY_PIVOT[ch], FAMILY_SHIFT[ch]);
+                    let (mut lo, mut hi) = (-sigma, sigma);
+                    for i in subset {
+                        let budget = 6.0 + 1.4826 * s[i].mad[ch];
+                        let fit = s[i].f[ch] - pivot - g * (s[i].p[ch] - pivot);
+                        lo = lo.max(fit - budget);
+                        hi = hi.min(fit + budget);
+                    }
+                    feasible &= lo <= hi;
+                    interval[ch] = [lo, hi];
+                }
+                if !feasible {
+                    continue;
+                }
+                for colour in &all {
+                    for corner in 0..8 {
+                        let mut sum = 0.0;
+                        for ch in 0..3 {
+                            let pivot = FAMILY_PIVOT[ch];
+                            let shift = interval[ch][(corner >> ch) & 1];
+                            let other = pivot + g * (colour[ch] - pivot) + shift;
+                            let proposed = f64::from(candidate.gain[ch]) * colour[ch]
+                                + f64::from(candidate.offset[ch]);
+                            let weight = if ch == 0 { 1.0 } else { w };
+                            sum += (weight * (other - proposed)).powi(2);
+                        }
+                        let distance = sum.sqrt();
+                        assert!(
+                            distance <= bound,
+                            "case {case}: sampled {distance} > bound {bound} at g {g}"
+                        );
+                        sampled = sampled.max(distance);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "support case {case}: {} colours -> {} vertices; hull {bound:.4} every {every:.4} sampled {sampled:.4}",
+            colours.len(),
+            support.vertices().len()
+        );
+        // Grid step 5e-4 in g; at plate values below about 1000 codes the
+        // distance moves well under 3 codes between samples.
+        assert!(sampled >= bound - 3.0, "case {case}: {sampled} vs {bound}");
+    }
+}

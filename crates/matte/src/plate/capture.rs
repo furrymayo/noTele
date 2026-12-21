@@ -103,8 +103,10 @@ impl PlateCapture {
             valid,
             patches: Vec::new(),
             source,
+            support: None,
         };
         plate.patches = choose_patches(&plate);
+        plate.support = PlateSupport::of_plate(&plate).map(Arc::new);
         plate.check()?;
         Ok(plate)
     }
@@ -274,6 +276,7 @@ pub fn draw(plate: &Plate, cam: &CameraModel, surface: &SurfaceModel, threads: u
         cr: vec![0.0; n],
         valid: vec![0; n],
         patch: vec![0; n],
+        support: plate.support.clone(),
     };
     if w == 0 || h == 0 {
         return view;

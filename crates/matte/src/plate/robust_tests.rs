@@ -15,6 +15,7 @@ fn scene(
         cr: vec![0.0; 1024],
         valid: vec![1; 1024],
         patch: vec![0; 1024],
+        support: None,
     };
     let mut pic = [vec![0; 1024], vec![0; 512], vec![0; 512]];
     for row in 0..16 {
@@ -54,6 +55,8 @@ fn scene(
             }
         }
     }
+    // The colour support a capture of this plate would carry (R16 decision 1).
+    view.support = PlateSupport::of_view(&view).map(std::sync::Arc::new);
     (view, pic, vec![1.0; 1024]) // strongest case: the colour gate admits every contaminant
 }
 fn observe(view: &PlateView, pic: &[Vec<u16>; 3], raw: &[f32]) -> (Fit, FitDiagnostics) {
@@ -307,6 +310,9 @@ fn checked_fit_rejects_white_marking_extrapolation_even_if_every_sensor_is_an_in
     // family at the narrow sensor colour leaves the white paint unidentified.
     view.patch[0] = 0;
     view.y[0] = 940.0;
+    let stale = view.clone();
+    // The white texel is part of this plate's capture, so its support has it.
+    view.support = PlateSupport::of_view(&view).map(std::sync::Arc::new);
     let frame = FrameView::Planar16(PlanarFrame {
         width: view.width,
         height: view.height,
@@ -328,6 +334,20 @@ fn checked_fit_rejects_white_marking_extrapolation_even_if_every_sensor_is_an_in
         "white marking has feasible materially different predictions: {checked:?}"
     );
     assert_eq!(checked.unsupported_reason, "unbounded_plate_prediction");
+    // R16 decision 1: a support built without the white texel is stale for
+    // this view and refuses, rather than certifying over the wrong colours.
+    let refused =
+        fit_correction_regions_checked(&frame, &[&stale], &raw, &DifferenceParams::default())
+            .unwrap();
+    assert!(refused.correction.is_none());
+    assert_eq!(refused.unsupported_reason, "plate_support_stale");
+    let mut missing = view.clone();
+    missing.support = None;
+    let refused =
+        fit_correction_regions_checked(&frame, &[&missing], &raw, &DifferenceParams::default())
+            .unwrap();
+    assert!(refused.correction.is_none());
+    assert_eq!(refused.unsupported_reason, "plate_support_missing");
     // R15 review F2 mechanism diagnostic: the refusal comes from
     // extrapolating to the white texel, not from the sensor colours' budgets.
     let params = DifferenceParams::default();
@@ -399,3 +419,6 @@ fn d055_lighting_outside_the_family_is_refused_and_reported_not_clamped() {
     };
     assert_eq!(split.family_reason(), "outside_lighting_family");
 }
+
+#[path = "materiality_tests.rs"]
+mod materiality_tests;

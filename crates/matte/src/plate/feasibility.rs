@@ -220,65 +220,54 @@ fn candidate_gains(
 /// inputs; 1e-3 codes leaves a factor of ten and is invisible next to `d_lo`.
 const BREAKPOINT_ALLOWANCE_CODES: f64 = 1e-3;
 
-/// One explanation (subset, shared g): per-channel largest |explanation -
-/// proposal| over the plate box corners and that g's shift interval, and the
-/// weighted distance of that single explanation. For a fixed g the box and
-/// the shifts are products over channels, so the per-channel maxima ARE the
-/// joint corner maximum at this g.
-fn explanation(
-    summaries: &[Summary],
-    subset: [usize; MIN_PATCHES],
-    g: f64,
-    candidate: Correction,
-    ranges: [[f64; 2]; 3],
-    w_c: f64,
-) -> ([f64; 3], f64) {
-    let mut channel = [0.0_f64; 3];
-    for (ch, worst) in channel.iter_mut().enumerate() {
-        let pivot = FAMILY_PIVOT[ch];
-        for shift in shift_interval(summaries, subset, ch, g) {
-            for value in ranges[ch] {
-                let proposed =
-                    f64::from(candidate.gain[ch]) * value + f64::from(candidate.offset[ch]);
-                let other = pivot + g * (value - pivot) + shift;
-                let difference = (other - proposed).abs();
-                if !difference.is_finite() {
-                    // f64::max would drop a NaN; refuse instead.
-                    *worst = f64::INFINITY;
-                    continue;
-                }
-                // Account for evaluating a linear extremum in floating point.
-                let rounding = 512.0 * f64::EPSILON * (1.0 + other.abs() + proposed.abs())
-                    + BREAKPOINT_ALLOWANCE_CODES;
-                *worst = worst.max(difference + rounding);
-            }
-        }
-    }
-    let distance =
-        (channel[0].powi(2) + (w_c * channel[1]).powi(2) + (w_c * channel[2]).powi(2)).sqrt();
-    (channel, distance)
+/// One explanation (subset, shared g) against the proposal, per channel:
+/// `difference(v) = slope * v + mid +/- half` over the shift interval, so the
+/// largest |difference| at plate value v is `|slope * v + mid| + half`.
+/// `slack` covers floating-point evaluation, the computed-breakpoint
+/// allowance and the support's per-vertex margin (times |slope|).
+struct Explanation {
+    slope: [f64; 3],
+    mid: [f64; 3],
+    half: [f64; 3],
+    slack: [f64; 3],
 }
-
-/// Weighted distance between two corrections over a plate colour box
-/// (offline diagnostic): each channel's |difference| is linear in the plate
-/// colour, so its maximum is at a box end, and the box is a product.
-pub(super) fn correction_distance(
-    a: Correction,
-    b: Correction,
-    ranges: [[f64; 2]; 3],
-    w_c: f64,
-) -> f64 {
-    let channel: [f64; 3] = std::array::from_fn(|ch| {
-        ranges[ch]
-            .iter()
-            .map(|v| {
-                ((f64::from(a.gain[ch]) - f64::from(b.gain[ch])) * v + f64::from(a.offset[ch])
-                    - f64::from(b.offset[ch]))
-                .abs()
-            })
-            .fold(0.0, f64::max)
-    });
-    (channel[0].powi(2) + (w_c * channel[1]).powi(2) + (w_c * channel[2]).powi(2)).sqrt()
+impl Explanation {
+    fn new(
+        summaries: &[Summary],
+        subset: [usize; MIN_PATCHES],
+        g: f64,
+        candidate: Correction,
+        margin: f64,
+    ) -> Self {
+        let mut e = Self {
+            slope: [0.0; 3],
+            mid: [0.0; 3],
+            half: [0.0; 3],
+            slack: [0.0; 3],
+        };
+        for ch in 0..3 {
+            let pivot = FAMILY_PIVOT[ch];
+            let [lo, hi] = shift_interval(summaries, subset, ch, g);
+            let (gp, op) = (
+                f64::from(candidate.gain[ch]),
+                f64::from(candidate.offset[ch]),
+            );
+            e.slope[ch] = g - gp;
+            e.mid[ch] = pivot * (1.0 - g) + (lo + hi) * 0.5 - op;
+            e.half[ch] = (hi - lo) * 0.5;
+            // |values| stay below a few thousand codes; 512 ulps of 4096 is
+            // under 1e-9 codes, so 1e-6 is a generous evaluation allowance.
+            e.slack[ch] = 1e-6 + BREAKPOINT_ALLOWANCE_CODES + margin * e.slope[ch].abs();
+        }
+        e
+    }
+    fn channel(&self, ch: usize, value: f64) -> f64 {
+        (self.slope[ch] * value + self.mid[ch]).abs() + self.half[ch] + self.slack[ch]
+    }
+    fn distance(&self, colour: [f64; 3], w_c: f64) -> f64 {
+        let e: [f64; 3] = std::array::from_fn(|ch| self.channel(ch, colour[ch]));
+        (e[0].powi(2) + (w_c * e[1]).powi(2) + (w_c * e[2]).powi(2)).sqrt()
+    }
 }
 
 /// Offline diagnostic (R15 review F1's "actual colour support" alternative;
@@ -421,19 +410,18 @@ pub(super) fn prediction_reason(
 pub(super) struct Prediction {
     pub reason: &'static str,
     /// Diagnostic only, never compared with `d_lo`: per channel, the largest
-    /// |explanation - proposal| over the drawn plate's range, every shared
-    /// gain and every admitted four-patch subset examined. Different channels'
-    /// maxima may come from different explanations.
+    /// |explanation - proposal| over the colours, every shared gain and every
+    /// admitted four-patch subset examined. Different channels' maxima may
+    /// come from different explanations.
     pub spread: [f64; 3],
     /// The weighted distance compared with `d_lo`: the largest over single
-    /// explanations (one subset, one g, its shifts) of the weighted distance
-    /// at the plate box's worst joint corner (R15 review F1).
+    /// explanations (one subset, one g, its shifts) and over the colours of
+    /// the weighted distance (R15 review F1; R16 decision 1).
     pub distance: f64,
 }
 
-/// Every subset within the work bound is examined so the reported spread and
-/// distance are complete. A work-bound refusal only wins when no range
-/// refusal was found first, as before.
+/// The same check over a per-channel colour box: its eight corners, no
+/// margin. Kept for diagnostics (the R15/R16 box decision) and box fixtures.
 pub(super) fn prediction(
     summaries: &[Summary],
     admitted: &[bool],
@@ -441,16 +429,62 @@ pub(super) fn prediction(
     ranges: [[f64; 2]; 3],
     params: &crate::plate::DifferenceParams,
 ) -> Prediction {
-    let unbounded = Prediction {
-        reason: "unbounded_plate_prediction",
-        spread: [f64::INFINITY; 3],
-        distance: f64::INFINITY,
-    };
     if ranges
         .iter()
         .any(|r| r.iter().any(|v| !v.is_finite()) || r[0] > r[1])
     {
-        return unbounded;
+        return Prediction::UNBOUNDED;
+    }
+    let corners: Vec<[f64; 3]> = (0..8)
+        .map(|k| std::array::from_fn(|ch| ranges[ch][(k >> ch) & 1]))
+        .collect();
+    prediction_over(summaries, admitted, candidate, &corners, 0.0, params)
+}
+
+impl Prediction {
+    const UNBOUNDED: Self = Self {
+        reason: "unbounded_plate_prediction",
+        spread: [f64::INFINITY; 3],
+        distance: f64::INFINITY,
+    };
+}
+
+/// The plate-range decision over a colour point set (the plate's colour
+/// support, R16 decision 1), each point standing for a cube of half-width
+/// `margin` codes per channel.
+///
+/// Exact for the point set: for one explanation the weighted distance is a
+/// norm of an affine function of the colour, so a box bound over the set's
+/// per-channel range is an upper bound, and the exact maximum is taken over
+/// the points only when that bound could raise the running maximum. Per
+/// channel the |difference| depends on that channel's value alone and is
+/// convex, so the spread over the set's range ends is the set's spread (the
+/// range ends are attained by points of the set).
+///
+/// Every subset within the work bound is examined so the reported spread and
+/// distance are complete. A work-bound refusal only wins when no range
+/// refusal was found first, as before.
+pub(super) fn prediction_over(
+    summaries: &[Summary],
+    admitted: &[bool],
+    candidate: Correction,
+    colours: &[[f64; 3]],
+    margin: f64,
+    params: &crate::plate::DifferenceParams,
+) -> Prediction {
+    if colours.is_empty()
+        || !margin.is_finite()
+        || margin < 0.0
+        || colours.iter().any(|c| c.iter().any(|v| !v.is_finite()))
+    {
+        return Prediction::UNBOUNDED;
+    }
+    let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+    for colour in colours {
+        for ch in 0..3 {
+            bounds[ch][0] = bounds[ch][0].min(colour[ch]);
+            bounds[ch][1] = bounds[ch][1].max(colour[ch]);
+        }
     }
     let w_c = f64::from(params.w_c);
     let mut reason = "";
@@ -481,15 +515,28 @@ pub(super) fn prediction(
                         continue;
                     };
                     for g in candidate_gains(summaries, subset, gain) {
-                        let (channel, joint) =
-                            explanation(summaries, subset, g, candidate, ranges, w_c);
-                        if !joint.is_finite() {
-                            return unbounded;
+                        let e = Explanation::new(summaries, subset, g, candidate, margin);
+                        let channel: [f64; 3] = std::array::from_fn(|ch| {
+                            e.channel(ch, bounds[ch][0])
+                                .max(e.channel(ch, bounds[ch][1]))
+                        });
+                        let upper = (channel[0].powi(2)
+                            + (w_c * channel[1]).powi(2)
+                            + (w_c * channel[2]).powi(2))
+                        .sqrt();
+                        if !upper.is_finite() {
+                            // f64::max would drop a NaN; refuse instead.
+                            return Prediction::UNBOUNDED;
                         }
                         for (worst, value) in spread.iter_mut().zip(channel) {
                             *worst = worst.max(value);
                         }
-                        distance = distance.max(joint);
+                        if upper <= distance {
+                            continue;
+                        }
+                        for colour in colours {
+                            distance = distance.max(e.distance(*colour, w_c));
+                        }
                     }
                     if distance > f64::from(params.d_lo) && reason.is_empty() {
                         reason = "unbounded_plate_prediction";
@@ -503,4 +550,25 @@ pub(super) fn prediction(
         spread,
         distance,
     }
+}
+
+/// Weighted distance between two corrections over a colour point set
+/// (diagnostic): the largest over the points.
+pub(super) fn correction_distance_over(
+    a: Correction,
+    b: Correction,
+    colours: &[[f64; 3]],
+    w_c: f64,
+) -> f64 {
+    colours
+        .iter()
+        .map(|v| {
+            let e: [f64; 3] = std::array::from_fn(|ch| {
+                ((f64::from(a.gain[ch]) - f64::from(b.gain[ch])) * v[ch] + f64::from(a.offset[ch])
+                    - f64::from(b.offset[ch]))
+                .abs()
+            });
+            (e[0].powi(2) + (w_c * e[1]).powi(2) + (w_c * e[2]).powi(2)).sqrt()
+        })
+        .fold(0.0, f64::max)
 }

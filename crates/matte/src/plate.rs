@@ -12,10 +12,12 @@ use notele_core::camera::{CameraModel, Projection};
 use notele_core::field::{Surface, SurfaceModel};
 use notele_core::geometry::{ImagePoint, SurfacePoint};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 mod capture;
 mod file;
 mod lighting;
+mod support;
 pub use capture::{PlateCapture, draw};
 #[cfg(test)]
 use capture::{choose_patches, low_pass, sample_frame};
@@ -25,6 +27,7 @@ pub use lighting::{
     fit_correction, fit_correction_regions, fit_correction_regions_checked,
     fit_correction_regions_checked_diagnostic, fit_correction_regions_diagnostic,
 };
+pub use support::{PlateSupport, SUPPORT_MARGIN_CODES};
 
 pub const TEXEL_M: f64 = 0.005;
 pub const MARGIN_M: f64 = 0.5;
@@ -148,6 +151,9 @@ pub struct Plate {
     valid: Vec<u8>,
     patches: Vec<SensorPatch>,
     source: PlateSource,
+    /// Derived from the valid texels at capture/load; `None` if the hull
+    /// could not be built and verified (the checked fit then refuses).
+    support: Option<Arc<PlateSupport>>,
 }
 impl Plate {
     pub fn revision(&self) -> u64 {
@@ -179,6 +185,9 @@ impl Plate {
     }
     pub fn source(&self) -> &PlateSource {
         &self.source
+    }
+    pub fn support(&self) -> Option<&Arc<PlateSupport>> {
+        self.support.as_ref()
     }
 }
 
@@ -282,6 +291,10 @@ pub struct PlateView {
     pub cr: Vec<f32>,
     pub valid: Vec<u8>,
     pub patch: Vec<u8>,
+    /// The colour support of the plate this view was drawn from (`draw`
+    /// attaches it). The checked fit refuses without one, or when the drawn
+    /// colours fall outside its bounds.
+    pub support: Option<Arc<PlateSupport>>,
 }
 impl PlateView {
     pub fn check(&self) -> Result<(), PlateError> {

@@ -327,6 +327,9 @@ fn capture_partial_graphic_and_sparse_patches_are_valid() {
         }
     }
     p.patches = choose_patches(&p);
+    // The edit stands in for a different capture; its derived colour support
+    // follows the texels, as `finish` and `parse` compute it.
+    p.support = PlateSupport::of_plate(&p).map(std::sync::Arc::new);
     assert!(p.patches.len() < MIN_PATCHES);
     let header = p.header_toml("floor.bin", &"d".repeat(64)).unwrap();
     let (back, _) = Plate::parse(&header, &p.data_bytes()).unwrap();
