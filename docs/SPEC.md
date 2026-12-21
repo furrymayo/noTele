@@ -614,7 +614,7 @@ The render produces a **layer**: premultiplied fill and key for this frame, over
 | fill and key | fill = `64 + P_Y`, `512 + P_C` (shaped, premultiplied); key = `64 + A * 876` | key disappears; the switcher shows its own clean camera | the switcher's camera input delayed by exactly `L` frames downstream, or the key is early; a device that outputs fill and key (10-bit YUVA keying only on some cards, docs/RESEARCH.md §4) |
 | both | composited on one output, fill and key on two more | as above per output | as above |
 
-The choice was a gate question (docs/PLAN.md, Q5). On the **DeckLink Duo 2**, the SDI card chosen (D-017), the output is **composited**: that card keys at 8-bit only, so 10-bit fill and key is not enabled on it. Fill and key stays designed and tested (M4-09, against the mixer) so it can be switched on with a card that keys at 10-bit. Over NDI (§12.3) the output is composited too; an NDI alpha output is not in Phase 1.
+The choice was a gate question (docs/PLAN.md, Q5). On the **AJA Corvid 88**, the SDI card of the first-use workstation (D-057, which replaced D-017's DeckLink Duo 2), the output is **composited first** (M4-09, GStreamer `ajasink`), **then 10-bit fill and key** (M4-10): two v210 playback channels on two SDI outputs carrying the mixer's own fill and key, started on the same output interrupt, so no hardware keyer or YUVA format is needed. The full configuration is "both": one input and three outputs. Over NDI (§12.3) the output is composited too; an NDI alpha output is not in Phase 1.
 
 ## 12. I/O traits
 
@@ -624,14 +624,14 @@ The choice was a gate question (docs/PLAN.md, Q5). On the **DeckLink Duo 2**, th
 
 ### 12.2 Backends
 
-Priority (D-017): file -> NDI -> SDI -> ST 2110. The initial build's live input is NDI; SDI on the DeckLink Duo 2 follows (docs/PLAN.md M4).
+Priority (D-017): file -> NDI -> SDI -> ST 2110. The initial build's live input is NDI; SDI on the AJA Corvid 88 follows (D-057, docs/PLAN.md M4).
 
 | Backend | Phase / card | Implementation (D-009) | Notes |
 |---|---|---|---|
 | file in and out | M2-06 | GStreamer through `gstreamer-rs`; the `ffmpeg` command-line tool only as a test reference, never linked | frame count, rate and colour tags checked at every file boundary (D-012); the GStreamer end-of-stream frame loss seen on 1.24.2 is reproduced and fixed or reported first (not reproduced on 1.28.9, D-018). Timing runs name their output codec (T-RTFILE, D-018) |
 | image sequence in | M1-04 | the synthetic generator's own output | ground truth travels with it |
 | NDI in and out | M4-07 (backend), M4-08 (live run) | NDI runtime loaded at run time; the program runs cleanly without it and reports "NDI unavailable" | the initial build's live input; any sender, chosen at run time (§12.3); 8-bit sources widened to 10 bits (§6.1); never commit the SDK |
-| SDI | M4-09 | GStreamer `decklinkvideosrc`/`sink` on the **DeckLink Duo 2** first; a thin C++ shim over the vendor SDK as fallback (M4-10) | composited output on the Duo 2 (§11.4); vendor SDK fetched by `scripts/bootstrap.sh`, never committed |
+| SDI | M4-09, M4-10 | GStreamer `ajasrc`/`ajasink` (gst-plugins-bad, built from source against libajantv2 by `scripts/build-gst-aja.sh`) on the **AJA Corvid 88** first, composited; then a thin C shim over libajantv2 (MIT) for frame-locked 10-bit fill and key (M4-10). GStreamer's `decklink` elements stay an untested option (D-057 (f)) | v210; `queue-size` tuned from the default 16 (about 8 frames); `reference-source=external`; the AJA SDK is fetched at a pinned release, never committed; the driver is AJA's DKMS package (vendor runtime) |
 | ST 2110 | later phase | GStreamer RTP raw + PTP, or Intel MTL | desk study only |
 
 ### 12.3 NDI input: any sender, chosen at run time
