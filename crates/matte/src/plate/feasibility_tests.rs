@@ -128,6 +128,54 @@ fn per_channel_extremes_at_different_gains_are_not_one_explanation() {
     assert!(mixed > 52.5, "{mixed}");
 }
 
+#[test]
+fn support_bounds_bracket_the_joint_distance() {
+    // Offline diagnostic (R15 review F2 mechanism). With the box's eight
+    // corners as the colour support, the exact-joint lower bound is the box
+    // distance and the per-channel envelope bound is the mixed one; with one
+    // interior colour both are below the box distance.
+    let s = vec![summary([400.0, 512.0, 512.0], [405.0, 517.0, 512.0]); 4];
+    let ranges = [[400.0, 940.0], [300.0, 512.0], [512.0, 512.0]];
+    let params = DifferenceParams {
+        d_lo: 52.5,
+        d_hi: 105.0,
+        w_c: 2.0,
+        ..DifferenceParams::default()
+    };
+    let p = prediction(&s, &[true; 4], Correction::IDENTITY, ranges, &params);
+    let corners: Vec<[f64; 3]> = (0..8)
+        .map(|k| std::array::from_fn(|ch| ranges[ch][(k >> ch) & 1]))
+        .collect();
+    let (lower, upper) =
+        support_bounds(&s, &[true; 4], Correction::IDENTITY, &corners, 2.0, 8).unwrap();
+    assert!(
+        (lower - p.distance).abs() < 1e-2,
+        "{lower} vs {}",
+        p.distance
+    );
+    let mixed =
+        (p.spread[0].powi(2) + 4.0 * p.spread[1].powi(2) + 4.0 * p.spread[2].powi(2)).sqrt();
+    assert!(
+        upper >= lower && (upper - mixed).abs() < 1e-2,
+        "{upper} vs {mixed}"
+    );
+    let (lower, upper) = support_bounds(
+        &s,
+        &[true; 4],
+        Correction::IDENTITY,
+        &[[600.0, 450.0, 512.0]],
+        2.0,
+        8,
+    )
+    .unwrap();
+    assert!(
+        lower <= upper && upper < p.distance,
+        "{lower} {upper} {}",
+        p.distance
+    );
+    assert!(support_bounds(&s, &[true; 4], Correction::IDENTITY, &[], 2.0, 8).is_none());
+}
+
 /// Deterministic xorshift64*, test-only, so the brute-force cases are fixed.
 struct Rng(u64);
 impl Rng {

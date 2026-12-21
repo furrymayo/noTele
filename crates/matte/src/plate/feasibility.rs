@@ -281,6 +281,130 @@ pub(super) fn correction_distance(
     (channel[0].powi(2) + (w_c * channel[1]).powi(2) + (w_c * channel[2]).powi(2)).sqrt()
 }
 
+/// Offline diagnostic (R15 review F1's "actual colour support" alternative;
+/// not a decision): bounds on the plate-range distance if the check covered
+/// only the drawn plate's actual colours instead of its per-channel box.
+/// Returns `(lower, upper)`:
+/// - `upper` takes, per channel and plate value, the worst |difference| over
+///   every explanation, then the worst colour of that per-channel envelope.
+///   It is sound (never below the joint support distance): it lets channels
+///   pick different explanations, and it reads the envelope on a grid of
+///   `SUPPORT_GRID_CODES` (each explanation's per-channel |difference| is a
+///   maximum of absolute linear functions of the plate value, hence convex,
+///   and so is the envelope: inside a grid cell it never exceeds the larger
+///   end).
+/// - `lower` is the exact joint distance (one explanation, all channels) at
+///   the `probe` colours ranking highest under `upper`.
+pub(super) fn support_bounds(
+    summaries: &[Summary],
+    admitted: &[bool],
+    candidate: Correction,
+    colours: &[[f64; 3]],
+    w_c: f64,
+    probe: usize,
+) -> Option<(f64, f64)> {
+    const SUPPORT_GRID_CODES: usize = 4;
+    const NODES: usize = 1024 / SUPPORT_GRID_CODES + 1;
+    let indices: Vec<_> = admitted
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.then_some(i))
+        .collect();
+    let n = indices.len();
+    if colours.is_empty() || n < MIN_PATCHES {
+        return None;
+    }
+    // Calls `visit(g, shifts)` for every explanation the decision examines.
+    let each = |visit: &mut dyn FnMut(f64, &[[f64; 2]; 3])| -> usize {
+        let mut count = 0;
+        let mut examined = 0;
+        for a in 0..n {
+            for b in a + 1..n {
+                for c in b + 1..n {
+                    for d in c + 1..n {
+                        if examined == MAX_SUBSETS {
+                            return usize::MAX;
+                        }
+                        examined += 1;
+                        let subset = [indices[a], indices[b], indices[c], indices[d]];
+                        let Some(gain) = joint_gain(summaries, subset) else {
+                            continue;
+                        };
+                        for g in candidate_gains(summaries, subset, gain) {
+                            let shifts: [[f64; 2]; 3] =
+                                std::array::from_fn(|ch| shift_interval(summaries, subset, ch, g));
+                            visit(g, &shifts);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        count
+    };
+    let worst = |ch: usize, g: f64, shifts: &[f64; 2], value: f64| -> f64 {
+        let proposed = f64::from(candidate.gain[ch]) * value + f64::from(candidate.offset[ch]);
+        shifts
+            .iter()
+            .map(|shift| {
+                let other = FAMILY_PIVOT[ch] + g * (value - FAMILY_PIVOT[ch]) + shift;
+                (other - proposed).abs() + BREAKPOINT_ALLOWANCE_CODES
+            })
+            .fold(0.0, f64::max)
+    };
+    let mut envelope = [[0.0_f64; NODES]; 3];
+    let count = each(&mut |g, shifts| {
+        for (ch, nodes) in envelope.iter_mut().enumerate() {
+            for (k, node) in nodes.iter_mut().enumerate() {
+                let value = (k * SUPPORT_GRID_CODES) as f64;
+                *node = node.max(worst(ch, g, &shifts[ch], value));
+            }
+        }
+    });
+    if count == 0 || count == usize::MAX {
+        return None;
+    }
+    let bound = |ch: usize, value: f64| -> f64 {
+        if !(0.0..=1024.0).contains(&value) {
+            return f64::INFINITY;
+        }
+        let lo = (value / SUPPORT_GRID_CODES as f64).floor() as usize;
+        let hi = ((value / SUPPORT_GRID_CODES as f64).ceil() as usize).min(NODES - 1);
+        envelope[ch][lo].max(envelope[ch][hi])
+    };
+    let weights = [1.0, w_c, w_c];
+    let combine = |e: [f64; 3]| -> f64 {
+        e.iter()
+            .zip(weights)
+            .map(|(v, w)| (w * v).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let mut ranked: Vec<(f64, usize)> = colours
+        .iter()
+        .enumerate()
+        .map(|(i, colour)| {
+            let e: [f64; 3] = std::array::from_fn(|ch| bound(ch, colour[ch]));
+            (combine(e), i)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let upper = ranked[0].0;
+    let probes: Vec<[f64; 3]> = ranked
+        .iter()
+        .take(probe.max(1))
+        .map(|(_, i)| colours[*i])
+        .collect();
+    let mut lower = 0.0_f64;
+    each(&mut |g, shifts| {
+        for colour in &probes {
+            let e: [f64; 3] = std::array::from_fn(|ch| worst(ch, g, &shifts[ch], colour[ch]));
+            lower = lower.max(combine(e));
+        }
+    });
+    Some((lower, upper))
+}
+
 #[cfg(test)]
 pub(super) fn prediction_reason(
     summaries: &[Summary],

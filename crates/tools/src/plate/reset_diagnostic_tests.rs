@@ -177,9 +177,12 @@ fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
     // extrapolation) and, for ambiguous frames, how far the competing
     // explanation is from the proposal. Asserts only the control's premise.
     let dir = PathBuf::from(std::env::var("NOTELE_RESET_TWIN_CLIP").unwrap());
+    // NOTELE_RESET_PLAYED: the same per-frame split on an already-opened
+    // played clip (occluders, synthetic lighting); premises not asserted.
+    let played = std::env::var_os("NOTELE_RESET_PLAYED").is_some();
     let mut clip = crate::matte::clip::SynthClip::open(&dir).unwrap();
-    assert_eq!(
-        clip.clip["empty_floor"], true,
+    assert!(
+        played || clip.clip["empty_floor"] == true,
         "control needs the empty twin"
     );
     let court = clip.clip["preset"]["name"].as_str().unwrap().to_owned();
@@ -204,12 +207,12 @@ fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
             .get("light_gain")
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0);
-        assert_eq!(gain, 1.0, "identity-lit control: frame {n}");
+        assert!(played || gain == 1.0, "identity-lit control: frame {n}");
         let cam = clip.camera(&truth).unwrap();
         let (pic, hash_ok) = clip.read_frame(n, &truth).unwrap();
         assert!(hash_ok);
         assert!(
-            clip.matte(n).unwrap().iter().all(|m| *m == 0),
+            played || clip.matte(n).unwrap().iter().all(|m| *m == 0),
             "frame {n} has occluders"
         );
         let drawn: Vec<_> = session
@@ -232,6 +235,7 @@ fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
         let range = detail.plate_range.clone().unwrap_or_default();
         rows.push(json!({
             "frame": n,
+            "light_gain": gain,
             "applied": fit.correction.is_some(),
             "reason": if fit.correction.is_some() { "" } else { detail.failure_reason },
             "patches_used": fit.patches_used,
@@ -242,6 +246,8 @@ fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
             "sensor_range_distance_codes": range.sensor_range_distance_codes,
             "sensor_range_spread_codes": range.sensor_range_spread_codes,
             "alternative_distance_codes": range.alternative_distance_codes,
+            "support_distance_bounds_codes": range.support_distance_bounds_codes,
+            "support_colours": range.support_colours,
             "plate_range_codes": range.plate_range_codes,
             "sensor_range_codes": range.sensor_range_codes,
             "proposal": detail.initial.map(|c| json!({"gain": c.gain, "offset": c.offset})),
@@ -253,7 +259,11 @@ fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
         "court": court,
         "d_lo": params.d_lo,
         "w_c": params.w_c,
-        "scope": "already-opened empty twin, identity lighting, zero occluders; control, not acceptance",
+        "scope": if played {
+            "already-opened played clip; mechanism diagnostic, not acceptance"
+        } else {
+            "already-opened empty twin, identity lighting, zero occluders; control, not acceptance"
+        },
         "frames": rows,
     });
     std::fs::write(

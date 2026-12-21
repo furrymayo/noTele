@@ -79,6 +79,11 @@ pub struct PlateRangeDiagnostic {
     /// feasibility witness over the full plate box (the guard does not use
     /// a magnitude; this says how different the competing explanation is).
     pub alternative_distance_codes: Option<f64>,
+    /// Bounds on the distance if the check covered the drawn plate's actual
+    /// colours rather than its per-channel box (lower, upper). Offline only.
+    pub support_distance_bounds_codes: Option<(f64, f64)>,
+    /// Distinct plate colours behind those bounds.
+    pub support_colours: usize,
 }
 
 /// Independent per-frame fit. Patch membership is fixed at capture/draw;

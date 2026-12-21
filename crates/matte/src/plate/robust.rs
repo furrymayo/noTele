@@ -134,6 +134,60 @@ fn plate_ranges(views: &[&PlateView]) -> [[f64; 2]; 3] {
     ranges
 }
 
+/// Offline mechanism split of the plate-range check (R15 review F2): the
+/// decision's distance over the plate box, the same check over the sensor
+/// colours only (residual budgets without extrapolation) and bounds over the
+/// plate's actual colours. Never read by a decision.
+fn plate_range_split(
+    summaries: &[Summary],
+    admitted: &[bool],
+    c: Correction,
+    views: &[&PlateView],
+    params: &DifferenceParams,
+) -> PlateRangeDiagnostic {
+    let ranges = plate_ranges(views);
+    let full = feasibility::prediction(summaries, admitted, c, ranges, params);
+    let sensor = sensor_ranges(summaries, admitted);
+    let local = feasibility::prediction(summaries, admitted, c, sensor, params);
+    let colours = plate_colours(views);
+    PlateRangeDiagnostic {
+        plate_range_codes: ranges,
+        sensor_range_codes: sensor,
+        distance_codes: Some(full.distance),
+        spread_codes: Some(full.spread),
+        sensor_range_distance_codes: Some(local.distance),
+        sensor_range_spread_codes: Some(local.spread),
+        alternative_distance_codes: None,
+        support_distance_bounds_codes: feasibility::support_bounds(
+            summaries,
+            admitted,
+            c,
+            &colours,
+            f64::from(params.w_c),
+            SUPPORT_PROBES,
+        ),
+        support_colours: colours.len(),
+    }
+}
+
+/// Exact-joint probes behind the support lower bound (diagnostic).
+const SUPPORT_PROBES: usize = 64;
+
+/// The drawn plate's distinct valid colours (diagnostic).
+fn plate_colours(views: &[&PlateView]) -> Vec<[f64; 3]> {
+    let mut seen = std::collections::HashSet::new();
+    let mut colours = Vec::new();
+    for view in views {
+        for (i, valid) in view.valid.iter().enumerate() {
+            let colour = [view.y[i], view.cb[i], view.cr[i]];
+            if *valid != 0 && seen.insert(colour.map(f32::to_bits)) {
+                colours.push(colour.map(f64::from));
+            }
+        }
+    }
+    colours
+}
+
 /// The admitted sensor patches' plate colours, per channel (diagnostic).
 fn sensor_ranges(summaries: &[Summary], admitted: &[bool]) -> [[f64; 2]; 3] {
     let mut ranges = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
@@ -352,18 +406,17 @@ pub(super) fn fit(
                 d.alternative_inliers = MIN_PATCHES;
                 if let Some(params) = params {
                     // Offline mechanism only (R15 review F2); not a decision.
-                    let ranges = plate_ranges(views);
-                    d.plate_range = Some(PlateRangeDiagnostic {
-                        plate_range_codes: ranges,
-                        sensor_range_codes: sensor_ranges(&summaries, &admitted),
-                        alternative_distance_codes: Some(feasibility::correction_distance(
-                            c,
-                            alternative,
-                            ranges,
-                            f64::from(params.w_c),
-                        )),
-                        ..PlateRangeDiagnostic::default()
-                    });
+                    // The plate-range figures say whether every in-family
+                    // explanation, the competing one included, stays within
+                    // d_lo of the proposal over the plate.
+                    let mut split = plate_range_split(&summaries, &admitted, c, views, params);
+                    split.alternative_distance_codes = Some(feasibility::correction_distance(
+                        c,
+                        alternative,
+                        split.plate_range_codes,
+                        f64::from(params.w_c),
+                    ));
+                    d.plate_range = Some(split);
                 }
             }
             return Ok(fit);
@@ -384,19 +437,11 @@ pub(super) fn fit(
         fit.prediction_spread_codes = Some(prediction.spread);
         fit.prediction_distance_codes = Some(prediction.distance);
         if let Some(d) = detail.as_deref_mut() {
-            // Offline mechanism only (R15 review F2): the same check over the
-            // sensor colours alone. Never read by the decision above.
-            let sensor = sensor_ranges(&summaries, &admitted);
-            let local = feasibility::prediction(&summaries, &admitted, c, sensor, params);
-            d.plate_range = Some(PlateRangeDiagnostic {
-                plate_range_codes: ranges,
-                sensor_range_codes: sensor,
-                distance_codes: Some(prediction.distance),
-                spread_codes: Some(prediction.spread),
-                sensor_range_distance_codes: Some(local.distance),
-                sensor_range_spread_codes: Some(local.spread),
-                alternative_distance_codes: None,
-            });
+            // Offline mechanism only (R15 review F2). Never read by the
+            // decision; recomputes the same prediction for the record.
+            let split = plate_range_split(&summaries, &admitted, c, views, params);
+            debug_assert_eq!(split.distance_codes, Some(prediction.distance));
+            d.plate_range = Some(split);
         }
         if !reason.is_empty() {
             fit.unsupported_reason = reason;
