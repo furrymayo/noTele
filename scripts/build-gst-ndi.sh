@@ -102,7 +102,10 @@ got=$(git -C "$src" rev-parse 'HEAD^{commit}')
 
 "$RUSTUP" toolchain list | grep -q "^$RUST_TC" || "$RUSTUP" toolchain install "$RUST_TC" --profile minimal
 # Only this package, release, against the locked dependency set of the tag.
-( cd "$src" && "$RUSTUP" run "$RUST_TC" cargo build --locked --release -p gst-plugin-ndi )
+# The target directory is pinned to the checkout: the engine's build exports
+# CARGO_TARGET_DIR (docs/RUNBOOK.md §2.6), and inheriting it would put the
+# plugin in the engine's cache, where the line below does not look.
+( cd "$src" && CARGO_TARGET_DIR="$src/target" "$RUSTUP" run "$RUST_TC" cargo build --locked --release -p gst-plugin-ndi )
 so="$src/target/release/libgstndi.so"
 [ -f "$so" ] || { echo "build-gst-ndi: $so not produced" >&2; exit 1; }
 mkdir -p "$dest"

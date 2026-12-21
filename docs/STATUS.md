@@ -1686,17 +1686,17 @@ Read-only commands, 2026-12-21, as the unprivileged service account. Caleb insta
 |---|---|
 | Machine | the first-use workstation: a retired broadcast-graphics workstation |
 | OS / kernel | Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic (GA kernel; the HWE metapackages are held) |
-| CPU | Intel Core i9-10900X, 10 cores, SMT off; governor `schedutil`, power profile `balanced`; AVX2 and AVX-512 |
+| CPU | Intel Core i9-10900X, 10 cores, SMT off; AVX2 and AVX-512. Installed default: governor `schedutil` (intel_pstate passive), power profile `balanced`. Since the evening of 12-21: governor `performance`, set at runtime by Caleb (a reboot undoes it; docs/RUNBOOK.md §2.8a) |
 | RAM | 32 GB (30 GiB usable) |
 | GPU | NVIDIA Quadro RTX 4000, 8192 MiB, Turing TU104, compute capability 7.5 |
 | GPU driver | NVIDIA 620.73.04, open kernel module (`nvidia-driver-620-open`, held); CUDA user-mode driver 13.5; no CUDA toolkit or TensorRT installed |
 | Vulkan | loader 1.4.341; NVIDIA apiVersion 1.4.357 (discrete); lavapipe (Mesa 26.0.8, CPU) also present. wgpu's high-performance request picks the RTX 4000. |
-| SDI | AJA Corvid 88 (PCI `f1d0:eb0d`); driver not installed yet (Caleb's step, docs/RUNBOOK.md §2.8) |
-| GStreamer | 1.28.2 (runtime only; development files are in the host set, not installed yet) |
+| SDI | AJA Corvid 88 (PCI `f1d0:eb0d`); DKMS `ajantv2/18.0.0` installed and loaded, one device node (below) |
+| GStreamer | 1.28.2, runtime and development files (host set installed 12-21) |
 | NDI | runtime 6.4.0 in the service account's home, `NDI_RUNTIME_DIR_V6` set in its login profile (Caleb's install, licence accepted); `avahi-daemon` active |
 | Time | chrony 4.8, synchronised |
 | Secure Boot | off |
-| Updates | five packages held (kernel and HWE metapackages, NVIDIA). **`apt-daily-upgrade.timer` is still enabled**: `unattended-upgrade` installed security updates on 12-18 and 12-19. The fix is in docs/RUNBOOK.md §2.2 and was handed to Caleb. |
+| Updates | 16 packages held: the 15 of docs/RUNBOOK.md §2.4 (kernel, HWE and NVIDIA five, ten GStreamer) plus `linux-generic-hwe-24.04`, an earlier hold. `apt-daily-upgrade.timer` disabled and `Unattended-Upgrade "0"` since 12-21 (before that, `unattended-upgrade` had installed security updates on 12-18 and 12-19). |
 | Disk | 850 GB free |
 | Rust | rustup in user space; rustc 1.100.1 from `rust-toolchain.toml` |
 
@@ -1744,15 +1744,54 @@ Run as the service account over SSH, with no root. The bootstrap packages were *
   The same binary in the container above failed 6 of these 12 tests, because the worker host was loaded (load average about 38, tick jitter p99 54 ms). That was the container's host, not 26.04.
 - **Synthetic court suite**, `notele-tools synth suite SYN-BB --set ci`: 6 clips, 17 frames, PASS in 40.1 s (worst reprojection 0.0053 px). T-FILEIO NOT RUN, because there is no `ffmpeg` until the host set is installed.
 - **AJA driver**: `ajantv2.ko` from libajantv2 `ntv2_18_0_0` built against the machine's own 7.0.0-48 headers. `make` exited 0; vermagic `7.0.0-48-generic SMP preempt mod_unload modversions`; licence `Dual MIT/GPL`; PCI alias `f1d0:eb0d` present. **It is not loaded**: installing AJA's DKMS package is Caleb's step (docs/RUNBOOK.md §2.8), and so is the firmware check.
-- **Pending Caleb's host-set install** (docs/RUNBOOK.md §2.3), then run as the service account:
-  - `ci-local.sh` on the machine;
-  - the NDI and AJA plugin builds;
-  - `vulkaninfo --summary`;
-  - the NDI loop and the compositor smoke test (§2.9).
-
 - **CI gate items run on the machine before the host set**, with the same commands as `ci-local.sh`'s part unit:
   - debug `cargo test -p notele-engine --test video_rt`: **12 passed, 0 failed** in 70.6 s, at load average 0.03;
   - the `jq` test above: passed.
+
+### After the host set: first full bring-up (developer evidence, first-use host; card: first-use workstation bring-up, 2026-12-21)
+
+Caleb installed the host set, the holds, the AJA DKMS package, and the runtime clock settings (docs/RUNBOOK.md §2.2–2.4, §2.8, §2.8a) on the evening of 12-21. Everything below ran as the service account over SSH, with no root, on a git checkout of `main` at `0990a8d`. It is developer evidence from the first-use workstation. None of it is an on-air claim.
+
+**Host checks.** All host-set packages present; 16 holds (table above); `apt-daily-upgrade.timer` disabled; `Unattended-Upgrade "0"`. `vulkaninfo --summary`: `Quadro RTX 4000`, discrete, driver NVIDIA 620.73.04, Vulkan apiVersion 1.4.357; lavapipe (`llvmpipe`, Mesa 26.2.4) is the second ICD. `ci-local.sh` pins lavapipe on purpose (it sets `VK_DRIVER_FILES`, so its results match CI). The engine's render process picks the RTX 4000: its start-up line names it.
+
+**`scripts/ci-local.sh --require-swrast --require-ffmpeg --require-gstreamer`, first-use workstation, developer class**, run by part on a quiet machine (governor `performance`):
+
+| Part | Result | Wall time | Detail |
+|---|---|---|---|
+| unit | PASS | 490 s | hygiene, fmt, clippy `-D warnings`, workspace tests: 870 passed, 0 failed, 35 ignored (the GPU tests that need a real adapter, run separately below) |
+| tools-tests | PASS | 254 s | `notele-tools`: 318 passed, 0 failed, 4 ignored |
+| gates | PASS | 384 s | workspace gates incl. the synth end-to-end with T-FILEIO through FFmpeg 8.0.1; report verify 15 + 2 reports, 0 problems |
+
+That is 1128 s for the whole gate. The render tests on the real GPU (117 of 117, above) stand from the earlier run on this machine.
+
+**GStreamer plugins, built in user space from the pinned scripts:**
+- `scripts/build-gst-ndi.sh`: exit 0 in 35 s (the cargo build was cached from a first attempt). `gst-plugin-ndi` 0.15.1-08eeb63, MPL. `ndisrc`, `ndisink`, `ndisrcdemux` and `ndisinkcombiner` resolve in `gst-inspect-1.0`, the plugin finds the NDI runtime in the service account's home, and `--check` exits 0. The first attempt failed: the script did not set its own `CARGO_TARGET_DIR`, so in the §2.6 shell (which exports the engine's) cargo built the plugin into the engine's target directory and the script found no `libgstndi.so`. Fixed on this branch: the script now pins `CARGO_TARGET_DIR` to its own source tree.
+- `scripts/build-gst-aja.sh`: exit 0. `ajasrc`, `ajasink`, `ajasrcdemux`, `ajasinkcombiner` and `ajadeviceprovider` resolve (gst-plugins-bad 1.28.2, LGPL); `--check` exits 0 with the driver loaded.
+- No plugin in GStreamer's blacklist.
+
+**Clocks and the render stage (the 11:38 dry run repeated).** The same 30 s three-process chain (core sim input, null output, synthetic fixed-focal venue, logo taken), once for each frame layout. "Before" is the installed default; "after" is governor `performance` and `nvidia-smi -lgc 1500,2100`. GPU state was read immediately before and after each run.
+
+| | before (v210) | after (v210) | before (planar16) | after (planar16) |
+|---|---|---|---|---|
+| CPU governor / GPU state | `schedutil`, about 1.2 GHz / P8, 300 MHz core, 405 MHz memory | `performance`, 3.7 GHz / P5, 1500 MHz core, 810 MHz memory | as v210 | as v210 |
+| render degraded entries in 30 s | 24 | **0** | 19 | **0** |
+| layer used / missed by the core | 185 / 1489 | **1546 / 129** | | |
+| read + upload + matte (RenderUpload), mean | 17.9 ms | **8.8 ms** (p99 13.5) | 16.6 ms | **7.7 ms** (p99 12.8) |
+| of which read / upload / matte, p50 | | 3.3 / 0.6 / 3.7 ms | | 1.5 / – / 3.8 ms |
+
+Every frame left the core on time in all four runs (1798 out, 0 dropped). The clock settings remove the degraded entries, but **the render stage is still about three times its 2.5 ms budget**. Two measured facts point away from the GPU's clocks: `-lgc` locks the core clock but not the memory clock, which stayed at P5 (810 MHz) in 425 of 439 half-second samples across the two NDI runs below; and the GPU was 5–13 % busy on average in those runs. The matte (`notele-matte`) is CPU code with no GPU dependency, and it alone is 3.7–4.8 ms at p50. Locking the memory clock (`nvidia-smi -lmc`) has not been tried; that would settle the memory-clock question directly.
+
+**Live NDI loop, synthetic venue (plumbing smoke).** A sender on the same machine published the synthetic venue clip (M3-07 `med-a`, looped, 1080p59.94) with a frame counter burned into an off-court corner. The engine received it over NDI, the render drew the logo on the synthetic venue, the core published an NDI output, and a separate receiver on the same machine timed that output against the counter. The control API took the Companion key requests (TAKE, OUT, TAKE, CLEAN, TAKE refused 409 `clean_on`, NORMAL, SEEN, TAKE) and the output followed each one.
+- End-to-end latency, sender to output receiver: **p50 101.4 ms, p99 102.3 ms, max 110.0 ms** over 3837 frames. A single NDI hop on the same machine, measured alone, is 6.5 ms.
+- Output: 0 dropped, 0 repeated, 0 skipped frames by the counter; `device_slipped` 0, `present_late` 0, `mix_late` 0.
+- **The render went degraded 38 times in 70 s once the logo was drawn** (each time graphics off for 1 s; every frame still out on time, which is SPEC rules 1 and 2 working). In that run the gate cost 6.2 ms, the draw 2.6 ms, and RenderLayer 16.0 ms mean against its 17.5 ms budget, with the GPU memory clock at P5 in 184 of 191 samples. This is the render-stage cost above, not a new fault.
+
+**Live NDI camera (a PTZ on the network; name withheld).** UYVY 1080p59.94 BT.709, 8-bit.
+- Same chain, 2 min: 7192 of 7192 frames out, 0 input dropped, `device_slipped` 0, 1 sender repeat. The gate refused every TAKE with `cut: camera moved`, which is right: the camera is not looking at the synthetic venue. No graphic was drawn and no pose was set by hand.
+- **Audio: every buffer refused.** The camera's audio arrives from `ndisrcdemux` as F32 **non-interleaved** 48 kHz stereo; the NDI input accepts F32 interleaved only (`crates/io/src/ndi/live.rs`), so 7503 of 7503 buffers were refused and the output carried silence. The synthetic sender had no audio, so the earlier runs could not show this.
+- `scripts/hil/ndi-loop.sh --minutes 2`, twice: every engine check PASS (core exit 0, 7192 of 7192 out, latency exactly `D` frames, 0 dropped or repeated, tick jitter p99 5 and 320 µs). **The script's verdict is FAIL** both times, on `record-ndi`: it refused the engine's output at frame 14 and at frame 59 with "1 frame lost before it" (`--clock timestamp`). The counter-based receiver above saw no lost frame in 3837. The cause is not diagnosed.
+
+**AJA Corvid 88.** DKMS `ajantv2/18.0.0` built and installed for 7.0.0-48-generic; `ajantv2` loaded with one device node. `ajardma` is built and not loaded, which is right: it is NVIDIA GPUDirect RDMA support, the driver build only adds it on request, and the engine moves frames through host memory (`ajasrc`/`ajasink` do not need it). `supportlog -s`: SDK 18.0.0, driver 18.0.0 (build 184), `Corvid88`, bitfile `corvid_88.bit` of 2019-05-17, PCI FPGA version 36, PCIe x8, reference free run, 1080p59.94 present on SDI inputs 1 and 2 (3–8 empty). `ajasrc` on channels 0 and 1: 600 frames each, exit 0, v210 1080p59.94 BT.709 with 16 audio channels, `signal = true`, in 10.26 and 10.27 s. That is the plugin capturing; the engine has no AJA backend yet.
 
 ### Turing (compute capability 7.5) against what SPEC assumes
 
@@ -1771,7 +1810,8 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 
 ### NOT proven here
 
-- Anything on the AJA card: loading the driver, the firmware version, input or output, reference lock, T-LAT, and fill and key alignment (M4-09 and M4-10, bench).
-- The NDI loop with a live sender, end-to-end latency, and output clock slip on the first-use workstation (pending the host set and the NDI plugin build on the machine).
-- Anything on air. The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover. On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic.
+- On the AJA card: anything through the engine (it has no AJA backend yet), output, reference lock, T-LAT, and fill and key alignment (M4-09 and M4-10, bench). Only the driver, the firmware version and plugin-level capture on two inputs are shown above.
+- The render stage inside its budgets on this machine (above: about three times the 2.5 ms RenderUpload budget at the clocks set so far), and with it a logo that stays up on the live NDI loop.
+- NDI audio from a sender that sends non-interleaved audio (above), and a clean `ndi-loop.sh` verdict (its `record-ndi` check failed twice).
+- Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
