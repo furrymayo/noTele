@@ -1673,3 +1673,105 @@ eval confcal --pose fixed --venue <venue.toml> --annotations <dir> --graphics da
 - T-JIT on the GATEOFF re-render: it has no `SYN-BB-STATIC` clip (measured on SYN-BB: 0.016 px RMS, limit 0.25 px).
 - Linux timings; the GPU path for the verifier and stillness (CPU implementations, measured on macOS only).
 - T-STILL range sweep (above), not swept: players during a disturbance (the bases are unoccluded; the occluded GATEOFF drift `s2506` is the only such point); roll-only and pan disturbances (bumps and drifts move the pitch only, as the suite rows do; shakes carry the suite's 0.3 roll share); the cut at the top of the shake range at the wide and at 1 and 7 Hz at the medium (truth peaks at exactly 2.0 px, never above it); the wide's 0.002 deg/s drift cut (1.40 px at the 3 000-frame cap). The sweep frames are the suite renderer's in memory, proven identical to the disk clips on `s2501` only.
+
+## First-use workstation and Ubuntu 26.04 (D-056, D-057; card: production OS and first-use host setup, 2026-12-21)
+
+The production and first-use host is **the first-use workstation** on Ubuntu 26.04 LTS (D-056), with an AJA Corvid 88 as its SDI card (D-057). This section covers three things. First, what a clean `ubuntu:26.04` container proved about the package set and the builds. Second, what ran on the machine itself: this is **the first evidence from the first-use workstation**, so it is labelled with that host and is **developer evidence** (brief §2.5) until the card that owns each test says otherwise. Third, what its Turing GPU lacks compared with what SPEC assumes. The M4-04 "Linux + NVIDIA bench box" numbers came from the CachyOS bench box (RTX 5080), not from this machine.
+
+### The first-use workstation (environment)
+
+Read-only commands, 2026-12-21, as the unprivileged service account. Caleb installed the OS himself. Agents have no sudo there, and every root step is a single command handed to him.
+
+| Item | Value |
+|---|---|
+| Machine | the first-use workstation: a retired broadcast-graphics workstation |
+| OS / kernel | Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic (GA kernel; the HWE metapackages are held) |
+| CPU | Intel Core i9-10900X, 10 cores, SMT off; governor `schedutil`, power profile `balanced`; AVX2 and AVX-512 |
+| RAM | 32 GB (30 GiB usable) |
+| GPU | NVIDIA Quadro RTX 4000, 8192 MiB, Turing TU104, compute capability 7.5 |
+| GPU driver | NVIDIA 620.73.04, open kernel module (`nvidia-driver-620-open`, held); CUDA user-mode driver 13.5; no CUDA toolkit or TensorRT installed |
+| Vulkan | loader 1.4.341; NVIDIA apiVersion 1.4.357 (discrete); lavapipe (Mesa 26.0.8, CPU) also present. wgpu's high-performance request picks the RTX 4000. |
+| SDI | AJA Corvid 88 (PCI `f1d0:eb0d`); driver not installed yet (Caleb's step, docs/RUNBOOK.md §2.8) |
+| GStreamer | 1.28.2 (runtime only; development files are in the host set, not installed yet) |
+| NDI | runtime 6.4.0 in the service account's home, `NDI_RUNTIME_DIR_V6` set in its login profile (Caleb's install, licence accepted); `avahi-daemon` active |
+| Time | chrony 4.8, synchronised |
+| Secure Boot | off |
+| Updates | five packages held (kernel and HWE metapackages, NVIDIA). **`apt-daily-upgrade.timer` is still enabled**: `unattended-upgrade` installed security updates on 12-18 and 12-19. The fix is in docs/RUNBOOK.md §2.2 and was handed to Caleb. |
+| Disk | 850 GB free |
+| Rust | rustup in user space; rustc 1.100.1 from `rust-toolchain.toml` |
+
+### Ubuntu 26.04 in a container (Mac worker host, `ubuntu:26.04` arm64, native)
+
+The container is a clean 26.04.1 image. It is arm64, because the Mac is: package names and versions match amd64, but nothing below says anything about x86_64 or NVIDIA. The run went through the worker host's quiet-window gate and disk guard.
+
+- **Package set.** `bootstrap.sh --print ubuntu --host` (tier 1, tier 2 and the AJA build tools, D-056 (d)) installed with exit 0. The only change was dropping the kernel headers, because a container has no host kernel. No package name needed changing for 26.04. The tier 1 and tier 2 sets also installed separately in an amd64 `ubuntu:26.04` container (emulated), and the `--ci` set in an arm64 one, each with exit 0.
+- **Versions (26.04.1, 2026-12-21):**
+
+| Package | Version |
+|---|---|
+| GStreamer (`libgstreamer1.0-0`, `-dev`) | 1.28.2-1ubuntu0.2 |
+| gst-plugins-base / good / bad / libav | 1.28.2-1ubuntu0.6 / 1.28.2-2ubuntu0.7 / 1.28.2-1ubuntu1.3 / 1.28.2-1 |
+| FFmpeg | 8.0.1-3ubuntu2 (configured `--enable-gpl`: CLI only, THIRD_PARTY.md) |
+| Mesa (`mesa-vulkan-drivers`, lavapipe) | 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2); Vulkan API 1.4.354 |
+| Vulkan loader, `vulkan-tools` | 1.4.341 |
+| Kernel headers (first-use workstation) | `linux-headers-7.0.0-48-generic` (GA) |
+| clang / cmake / meson / ninja | 21.1.6 / 4.2.3 / 1.10.1 / 1.13.2 |
+| OpenSSL (`libssl-dev`) | 3.5.5 |
+| dkms | 3.2.2 |
+
+- **`scripts/ci-local.sh --require-swrast --require-ffmpeg`** (the CI gate, on lavapipe): run by part on a quiet host, because a whole-gate run under load lost its real-time tests to the VM's timers.
+  - `--part gates`: **PASS** in 742 s. This includes the synth end-to-end with T-FILEIO through FFmpeg 8.0.1, `notele-video rtfile`, and report verify with 15 + 2 reports and 0 problems.
+  - `--part tools-tests`: 317 passed and **1 failed**, `calibrate::file_tests::proof_recipe_covers_wide_stop_splits_and_four_refusals`, with `jq: command not found`. A clean 26.04 has no `jq`, and GitHub's runner image does. That is fixed here: `jq` is in tier 1 (D-056 (d)). The same test passes on the first-use workstation, which has `jq`.
+  - Workspace tests (part unit, debug, run with `--no-fail-fast`): 545 passed, 8 failed. All 8 are in `notele-engine`'s `video_rt` and all are about timing: tick jitter p99 was 47 ms and frames came out black or late. The VM's timers cause this, not 26.04. The same debug `video_rt` passes 12/12 on the first-use workstation (below).
+- **`scripts/build-gst-ndi.sh`**: exit 0. The cargo build took 3 min 53 s (237 s for the whole script). `gst-plugin-ndi` 0.15.1 (gst-plugins-rs tag `gstreamer-1.28.2`, commit `08eeb63`), licence MPL. `ndisrc`, `ndisink`, `ndisrcdemux` and `ndisinkcombiner` resolve. `--check` exits 3 ("no runtime"), which is right for a container with no NDI runtime.
+- **`scripts/build-gst-aja.sh`**: exit 0 in 66 s. libajantv2 `ntv2_18_0_0` built static, plus `supportlog`. GStreamer's `aja` plugin is from gst-plugins-bad 1.28.2, licence LGPL. `ajasrc`, `ajasink`, `ajasrcdemux` and `ajasinkcombiner` resolve. `ajasink`'s `queue-size` defaults to 16; the property text says "half of this is allocated as device buffers and equal to the latency". `reference-source` offers `auto`, `freerun` and `external`. `--check` exits 3 ("driver not loaded"). Note: the SDK's demos are not built, because `ntv2vcam` needs ALSA headers.
+
+### On the first-use workstation (developer evidence, first-use host)
+
+Run as the service account over SSH, with no root. The bootstrap packages were **not** installed yet (they are Caleb's step), so only what builds without them ran. Branch `docs/ubuntu-2604-host`.
+
+- **Workspace release build** (default features): finished in 39.8 s with 10 cores.
+- **Render tests on the real GPU**, `cargo test --release -p notele-render --features process -- --include-ignored`: **117 passed, 0 failed, 0 ignored, in 10.6 s**. Every GPU test reports `adapter: Quadro RTX 4000 (Vulkan, DiscreteGpu, driver NVIDIA 620.73.04)`. Values from that run (single runs, not timing evidence):
+  - keyer submission 2.85 ms (planar) and 3.60 ms (v210) at 1080p, gpu-cpu agreement 1.5e-5 of full scale;
+  - readback of 30 tiles: 3.6 ms on the GPU (no-matte v210: 34 tiles, 5.4 ms);
+  - an empty layer: 5.2 ms on the GPU, the first submission included;
+  - committed keyer preset bake: 25.3 ms.
+- **Engine real-time tests**, `cargo test --release -p notele-engine --test video_rt`: **12 passed, 0 failed, in 53.5 s**. Across the 15 real-time runs of the `realtime` tests (`--test-threads=1`; 384x288; L from 3 to 5; 120 ticks each), the worst values were:
+  - tick jitter: p99 at most 11 µs, max 858 µs;
+  - present end after tick: p99 at most 402 µs;
+  - 0 dropped and 0 repeated frames, with latency exactly `D` in every run.
+
+  The same binary in the container above failed 6 of these 12 tests, because the worker host was loaded (load average about 38, tick jitter p99 54 ms). That was the container's host, not 26.04.
+- **Synthetic court suite**, `notele-tools synth suite SYN-BB --set ci`: 6 clips, 17 frames, PASS in 40.1 s (worst reprojection 0.0053 px). T-FILEIO NOT RUN, because there is no `ffmpeg` until the host set is installed.
+- **AJA driver**: `ajantv2.ko` from libajantv2 `ntv2_18_0_0` built against the machine's own 7.0.0-48 headers. `make` exited 0; vermagic `7.0.0-48-generic SMP preempt mod_unload modversions`; licence `Dual MIT/GPL`; PCI alias `f1d0:eb0d` present. **It is not loaded**: installing AJA's DKMS package is Caleb's step (docs/RUNBOOK.md §2.8), and so is the firmware check.
+- **Pending Caleb's host-set install** (docs/RUNBOOK.md §2.3), then run as the service account:
+  - `ci-local.sh` on the machine;
+  - the NDI and AJA plugin builds;
+  - `vulkaninfo --summary`;
+  - the NDI loop and the compositor smoke test (§2.9).
+
+- **CI gate items run on the machine before the host set**, with the same commands as `ci-local.sh`'s part unit:
+  - debug `cargo test -p notele-engine --test video_rt`: **12 passed, 0 failed** in 70.6 s, at load average 0.03;
+  - the `jq` test above: passed.
+
+### Turing (compute capability 7.5) against what SPEC assumes
+
+The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0). The first-use workstation's RTX 4000 is three generations older.
+
+- **wgpu 30.0.2 on Vulkan: supported.** All 117 render tests run on it (above).
+- **Vulkan queue global priority (SPEC §5.5 mitigation 3): exposed, but not usable as things stand.**
+  - The driver lists `VK_KHR_global_priority`, `VK_EXT_global_priority` and `VK_EXT_global_priority_query`.
+  - Creating a device with a HIGH or REALTIME priority queue as the unprivileged service account fails with `VK_ERROR_NOT_PERMITTED` (a direct Vulkan probe, 2026-12-21).
+  - The pinned wgpu does not ask for it: `wgpu-hal` 30.0.2 creates one queue at priority 1.0, with no global-priority structure. Its unsafe `open_with_callback` hook lets the caller add the extension and the queue's `pNext`.
+  - So mitigation 3 needs both a HAL-level device open in the render process and a privilege (probably `CAP_SYS_NICE` on the render service). Whether NVIDIA grants HIGH with that capability is not measured yet; that is a root step on the bench. M4-06 decides whether it is needed at all. Mitigations 1, 2 and 4 are unaffected.
+- **CUDA: 7.5 is the oldest supported generation.** CUDA 13.0 removed offline compilation for anything older than 7.5, and the driver here reports CUDA 13.5. TensorRT 11.5.0 requires compute capability 7.5 or later (NVIDIA's support matrix and support policy, checked 2026-12-21). Turing is therefore the generation most likely to be dropped next: pin the CUDA and TensorRT versions that M4-06 installs (D-018) and do not follow TensorRT's latest without checking. TensorRT-RTX leaves Turing out of its default portable engines (it needs a Turing-specific engine).
+- **Tensor-core precisions:** Turing has FP16 and INT8 (and INT4). It has no BF16, TF32 or FP8; those start with Ampere and Ada. Any model the analysis process runs through the CUDA or TensorRT execution providers must run in FP16, INT8 or FP32 on this GPU. SPEC names no precision, so nothing in SPEC changes; the first model card states its precision.
+- **Video engines:** Vulkan Video H.264 decode and encode queues are exposed. Turing's NVDEC has no AV1. SPEC assumes no NVENC or NVDEC use (the file backend decodes on the CPU through GStreamer), so nothing is missing.
+- **Memory:** 8 GiB, the same as the RTX 5070 laptop. The 1080p frame ring and the analysis model must fit beside the render's textures; M4-06 measures it.
+
+### NOT proven here
+
+- Anything on the AJA card: loading the driver, the firmware version, input or output, reference lock, T-LAT, and fill and key alignment (M4-09 and M4-10, bench).
+- The NDI loop with a live sender, end-to-end latency, and output clock slip on the first-use workstation (pending the host set and the NDI plugin build on the machine).
+- Anything on air. The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover. On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic.
+- Target-class timings (SPEC §5.3), which are M4-06's.

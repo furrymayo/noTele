@@ -15,6 +15,226 @@ Written by M6-04, rehearsed once before the first live use, with values from T-V
 
 Written by M6-03. Packages through `scripts/bootstrap.sh`, systemd units, real-time limits, model and GPU-kernel caches, version check.
 
+### First-use host setup (Ubuntu 26.04) (D-056, D-057)
+
+The first-use workstation runs Ubuntu 26.04 LTS on its GA kernel (D-056). This section takes a fresh install to a built, checked engine. **Root steps are Caleb's**: one command per block, nothing interactive except where it says so. Everything else runs as the unprivileged service account, which needs no sudo. The account must be in the `video` and `render` groups. The machine's name, addresses and accounts never go in this file (AGENTS.md rule 9).
+
+What has been proven where is in docs/STATUS.md, "First-use workstation and Ubuntu 26.04". In short: the package set and both plugin builds were proven in a clean `ubuntu:26.04` container. The render and engine real-time tests ran on the machine's GPU. Loading the AJA driver, the card's firmware, and any SDI or live NDI measurement are bench steps.
+
+#### 2.1 NVIDIA driver (Caleb, root)
+
+The open kernel driver, version 570 or later. The RTX 4000 (Turing) is supported by the open module.
+
+List the packaged drivers (the `-open` ones are the open kernel module):
+```sh
+ubuntu-drivers list
+```
+Install the newest `-open` one from that list:
+```sh
+sudo apt-get install -y nvidia-driver-620-open
+```
+**Secure Boot.** Check its state:
+```sh
+mokutil --sb-state
+```
+If it is enabled, DKMS signs the NVIDIA and AJA modules with the machine's key (MOK). Enrolling the key is a one-time step: Ubuntu asks for a password during the driver install, and at the next boot MokManager asks for it again under "Enroll MOK". A module that is not enrolled does not load (`nvidia-smi` then fails). With Secure Boot off, nothing is needed.
+
+Reboot, then check (as any user):
+```sh
+nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv
+```
+Expect `Quadro RTX 4000, 620.xx, 7.5, 8192 MiB`.
+
+#### 2.2 SSH, time, and no automatic updates (Caleb, root)
+
+SSH (on 26.04 it is socket-activated):
+```sh
+sudo apt-get install -y openssh-server
+```
+```sh
+sudo systemctl enable --now ssh.socket
+```
+Time: 26.04 ships chrony. Check that it is synchronised (expect `Leap status : Normal` and a system time offset well under 1 ms):
+```sh
+chronyc tracking
+```
+If chrony is missing: `sudo apt-get install -y chrony`.
+
+**Automatic updates off.** The show machine changes only when someone decides to change it (D-056 (b)). Disabling `unattended-upgrades.service` is not enough: that unit is only the shutdown hook. The daily upgrade runs from `apt-daily-upgrade.timer`.
+```sh
+sudo systemctl disable --now apt-daily-upgrade.timer
+```
+```sh
+sudo sed -i 's/Unattended-Upgrade "1"/Unattended-Upgrade "0"/' /etc/apt/apt.conf.d/20auto-upgrades
+```
+Check (expect `disabled` and `APT::Periodic::Unattended-Upgrade "0";`):
+```sh
+systemctl is-enabled apt-daily-upgrade.timer; apt-config dump APT::Periodic::Unattended-Upgrade
+```
+
+#### 2.3 Packages (Caleb, root)
+
+`scripts/bootstrap.sh --print ubuntu --host` prints exactly these (D-056 (d)). Tier 1 and tier 2 are listed with their reasons in `bootstrap.sh --list`. The extra build tools are for the AJA path: cmake builds libajantv2, meson and ninja-build build GStreamer's `aja` plugin, and dkms with the running kernel's headers builds the driver. `--no-upgrade` means nothing already installed is upgraded just because it is named. Some `-dev` packages still pull newer libraries they depend on (on the first-use workstation: systemd/udev, Mesa and libdrm point releases). The held kernel and NVIDIA packages are never touched: if apt would have to change one, it stops with an error.
+```sh
+sudo apt-get update
+```
+```sh
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade git curl jq build-essential pkg-config clang mesa-vulkan-drivers libvulkan1 libvulkan-dev vulkan-tools libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-tools gstreamer1.0-plugins-bad libssl-dev ffmpeg cmake meson ninja-build dkms linux-headers-$(uname -r)
+```
+
+#### 2.4 Hold the versions (Caleb, root)
+
+After 2.1 to 2.3, hold the kernel, the NVIDIA driver and GStreamer. The HWE metapackages are held so the machine stays on the GA kernel: the AJA driver release breaks on kernel 7.2 (D-057 (e)). GStreamer is held because the NDI and AJA plugins are built against its exact version.
+```sh
+sudo apt-mark hold linux-generic-hwe-26.04 linux-image-generic-hwe-26.04 linux-headers-generic-hwe-26.04 nvidia-driver-620-open libnvidia-gl-620
+```
+```sh
+sudo apt-mark hold libgstreamer1.0-0 libgstreamer1.0-dev gstreamer1.0-plugins-base libgstreamer-plugins-base1.0-0 libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad libgstreamer-plugins-bad1.0-0 gstreamer1.0-libav gstreamer1.0-tools
+```
+Check:
+```sh
+apt-mark showhold
+```
+To change a held version later: unhold, upgrade, rebuild the NDI and AJA plugins (2.7, 2.8), re-run the smoke test (2.9), hold again. That is planned maintenance, never a game-day step.
+
+#### 2.5 NDI runtime (Caleb, as the service account)
+
+NDI's runtime is proprietary. Installing it means accepting NDI's licence, which is Caleb's to do. It is never copied into the repo or redistributed. It goes in the service account's home, with no root.
+```sh
+curl -fLO https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz
+```
+```sh
+tar xzf Install_NDI_SDK_v6_Linux.tar.gz
+```
+Interactive: it shows the licence and asks you to accept it.
+```sh
+sh Install_NDI_SDK_v6_Linux.sh
+```
+```sh
+mkdir -p ~/ndi && cp -a "NDI SDK for Linux/lib/x86_64-linux-gnu/." ~/ndi/
+```
+```sh
+echo 'export NDI_RUNTIME_DIR_V6="$HOME/ndi"' >> ~/.profile
+```
+Log in again (or `. ~/.profile`), then check that nothing is missing (expect no `not found` lines):
+```sh
+ldd ~/ndi/libndi.so.6 | grep 'not found'
+```
+Discovery needs `avahi-daemon` running (`systemctl is-active avahi-daemon`), which a desktop install has. A systemd unit does not read `~/.profile`: the engine's units (M6-03) set `NDI_RUNTIME_DIR_V6` themselves.
+
+#### 2.6 Rust and the engine (service account, no root)
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+```
+```sh
+. ~/.cargo/env
+```
+```sh
+git clone https://github.com/furrymayo/noTele.git && cd noTele
+```
+The repo's `rust-toolchain.toml` installs the pinned compiler on first use. The build goes to one target directory outside the clone:
+```sh
+export CARGO_TARGET_DIR="$HOME/.cache/notele-target"
+```
+```sh
+cargo build --workspace --release
+```
+```sh
+bash scripts/bootstrap.sh --check
+```
+
+#### 2.7 GStreamer's NDI plugin (service account, no root)
+
+Ubuntu ships no NDI plugin. `scripts/build-gst-ndi.sh` builds `gst-plugin-ndi` from gst-plugins-rs at a pinned tag and commit (the release that matches GStreamer 1.28.2). It installs `libgstndi.so` to `~/.local/share/gstreamer-1.0/plugins`, which GStreamer scans without any environment variable. The first build takes a few minutes.
+```sh
+bash scripts/build-gst-ndi.sh
+```
+Check: the elements resolve and the runtime is found (exit 0; exit 3 means no runtime, see 2.5):
+```sh
+bash scripts/build-gst-ndi.sh --check
+```
+
+#### 2.8 AJA Corvid 88 driver and GStreamer's aja plugin
+
+The SDI card (D-057). There are three parts: the SDK and plugin (service account), the kernel driver (Caleb, root), and a firmware and version check (service account).
+
+**Kernel pin.** The driver release `ntv2_18_0_0` builds on the GA kernel 7.0, but not on kernel 7.2 or later (it still calls `strncpy`). Keep the HWE metapackages held (2.4). Before any kernel upgrade, rebuild the driver from a libajantv2 commit that has the fix, and record it in DECISIONS.
+
+SDK, plugin and AJA's `supportlog` tool, built from the pinned sources (libajantv2 `ntv2_18_0_0`, gst-plugins-bad 1.28.2). The plugin is installed to the same per-user plugin directory:
+```sh
+bash scripts/build-gst-aja.sh
+```
+The driver: AJA's DKMS package from the same release. Download it as the service account:
+```sh
+mkdir -p ~/.cache/notele-src/aja && cd ~/.cache/notele-src/aja && curl -fLO https://github.com/aja-video/libajantv2/releases/download/ntv2_18_0_0/ajantv2-dkms_18.0.0-2232-99b4289f0_all.deb
+```
+Check its checksum (expect `76a4d1f121c8327b5485c8e941a53b27b941538734472c2096bb09bbc4295a66`):
+```sh
+sha256sum ~/.cache/notele-src/aja/ajantv2-dkms_18.0.0-2232-99b4289f0_all.deb
+```
+Install it (Caleb, root). DKMS builds `ajantv2` for the running kernel, the package adds it to `/etc/modules-load.d/` and loads it. With Secure Boot on, DKMS signs it with the MOK (2.1). apt may print a note that it could not read the file as user `_apt`; that note is harmless.
+```sh
+sudo apt-get install -y ~/.cache/notele-src/aja/ajantv2-dkms_18.0.0-2232-99b4289f0_all.deb
+```
+Check the driver (expect `ajantv2/18.0.0 ... installed`, the module loaded, and a device node `/dev/ajantv20`, readable and writable by every user):
+```sh
+dkms status ajantv2
+```
+```sh
+lsmod | grep ajantv2; ls -l /dev/ajantv2*
+```
+Only `ajantv2` is loaded. `ajardma` (GPU RDMA) is built by the package but not used, and it is not loaded.
+
+**Firmware and version check (bench step).** `build-gst-aja.sh` prints where `supportlog` is. Its report names each card the driver sees, the SDK and driver versions (expect 18.0.0) and the firmware date. Hand the report back with the bench report.
+```sh
+~/.cache/notele-src/aja/libajantv2-build/tools/supportlog/supportlog > ~/aja-supportlog.txt
+```
+```sh
+grep -i -E 'corvid|firmware|bitfile|driver|sdk' ~/aja-supportlog.txt | head -20
+```
+```sh
+bash scripts/build-gst-aja.sh --check
+```
+Not proven anywhere yet: input or output on the card, reference lock, T-LAT, fill and key alignment. Those are M4-09 and M4-10 on the bench.
+
+#### 2.9 Smoke test (service account)
+
+This checks the machine and the build, not the show. Every result is labelled as coming from the first-use workstation and is developer evidence until the card that owns the test says otherwise (docs/STATUS.md).
+
+1. The GPU Vulkan picks. Expect `Quadro RTX 4000` with `PHYSICAL_DEVICE_TYPE_DISCRETE_GPU` and `driverName = NVIDIA`, alongside lavapipe (`llvmpipe`, CPU):
+   ```sh
+   vulkaninfo --summary
+   ```
+2. The workspace gate, as CI runs it (lavapipe only, so the results match CI):
+   ```sh
+   bash scripts/ci-local.sh --require-swrast --require-ffmpeg
+   ```
+3. The render tests on the real GPU (outside `ci-local.sh`, which hides it). The tests print the adapter they used, which must be the RTX 4000:
+   ```sh
+   cargo test --release -p notele-render --features process -- --include-ignored
+   ```
+4. The NDI loop. First its selftest, which needs no runtime or sender (exit 0):
+   ```sh
+   bash scripts/hil/ndi-loop-selftest.sh
+   ```
+   Then, with a sender on the network: discovery, then a 2-minute loop (exit 0 PASS, 3 NOT RUN names what is missing; §6 "The NDI loop"):
+   ```sh
+   bash scripts/hil/ndi-loop.sh --list
+   ```
+   ```sh
+   bash scripts/hil/ndi-loop.sh --minutes 2 --source 'MACHINE (SOURCE)'
+   ```
+5. The offline compositor on a synthetic court clip, on the real GPU (M2-05). First the reduced synthetic court suite (about 40 s, 225 MB), then one clip through the compositor (it needs the host set's GStreamer to write the `.mov`):
+   ```sh
+   "$CARGO_TARGET_DIR"/release/notele-tools synth suite SYN-BB --set ci --out ~/notele-data/synth/SYN-BB-ci
+   ```
+   ```sh
+   "$CARGO_TARGET_DIR"/release/notele-tools composite "$(ls -d ~/notele-data/synth/SYN-BB-ci/SYN-BB-OCCL/*/ | head -1)" --out ~/notele-data/smoke-composite.mov --contact-sheet ~/notele-data/smoke-composite.ppm
+   ```
+
+What a pass here does not mean: nothing has been on air. The keyer (M2-15) and the supervisor (M4-05) are not merged. On Caleb's court footage the gate correctly shows nothing (D-054).
+
 ## 3. Venue setup
 
 Written by M5-04 (M2-03 tools until then). Field preset, surface and crown, camera mounts, lens profiles, keyer presets per lighting condition. For the court first use (M6-06): calibrating the locked camera and its stillness patches, capturing the floor plates, loading the graphics file.
