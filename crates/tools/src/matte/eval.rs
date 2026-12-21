@@ -246,6 +246,11 @@ pub struct Sums {
     pub ordinary_floor: f64,
     pub suppressed_frames: u64,
     pub suppressed_footprint: u64,
+    /// The same output sums over on-air (verified) frames only: R16 gate
+    /// option (a), reported for Caleb's decision, never gated here.
+    pub on_air_footprint: u64,
+    pub on_air_painted: f64,
+    pub on_air_holes: f64,
     pub unplated_footprint_px: u64,
     /// Σ m k.
     pub painted: f64,
@@ -281,6 +286,9 @@ impl Sums {
         self.ordinary_floor += o.ordinary_floor;
         self.suppressed_frames += o.suppressed_frames;
         self.suppressed_footprint += o.suppressed_footprint;
+        self.on_air_footprint += o.on_air_footprint;
+        self.on_air_painted += o.on_air_painted;
+        self.on_air_holes += o.on_air_holes;
         self.unplated_footprint_px += o.unplated_footprint_px;
         self.painted += o.painted;
         self.holes += o.holes;
@@ -565,9 +573,17 @@ fn accumulate_output(
             0.0
         };
         sums.output_painted += m * k;
-        if reflection.is_none_or(|r| r[i] == 0) {
+        let ordinary = reflection.is_none_or(|r| r[i] == 0);
+        if ordinary {
             sums.ordinary_floor += 1.0 - m;
             sums.output_holes += (1.0 - m) * (1.0 - k);
+        }
+        if verified {
+            sums.on_air_footprint += 1;
+            sums.on_air_painted += m * k;
+            if ordinary {
+                sums.on_air_holes += (1.0 - m) * (1.0 - k);
+            }
         }
     }
 }
@@ -1043,6 +1059,12 @@ fn sums_json(
             "ordinary_floor_weight": s.ordinary_floor,
             "ordinary_floor_fraction": ratio(s.ordinary_floor, s.footprint as f64),
             "denominator": "same complete footprint as raw; suppressed frames are not dropped",
+            "on_air": {
+                "occluder_painted": ratio(s.on_air_painted, s.on_air_footprint as f64),
+                "field_holes": ratio(s.on_air_holes, s.on_air_footprint as f64),
+                "footprint_px": s.on_air_footprint,
+                "rule": "R16 gate option (a): P/H over frames with the logo on air only; reported, not gated",
+            },
         },
         "unplated_footprint_px": s.unplated_footprint_px,
         "unplated_footprint_fraction": ratio(s.unplated_footprint_px as f64, s.footprint as f64),
@@ -1672,6 +1694,11 @@ mod tests {
         assert_eq!(sums.suppressed_frames, 1);
         assert_eq!(sums.suppressed_footprint, 4);
         assert_eq!(sums.ordinary_floor, 4.0);
+        // R16 option (a), reported only: the on-air sums cover the verified
+        // frame alone, and do not change the gated output figures above.
+        assert_eq!(sums.on_air_footprint, 4);
+        assert_eq!(sums.on_air_holes, 0.0);
+        assert_eq!(sums.on_air_painted, 0.0);
         let mut merged = Sums::default();
         merged.merge(&sums);
         assert_eq!(merged, sums);

@@ -241,7 +241,10 @@ fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
             "patches_used": fit.patches_used,
             "consensus_rejected": detail.consensus_rejected,
             "residual_budget_max_codes": detail.residual_budget_codes,
+            "immaterial_ambiguity": fit.immaterial_ambiguity,
             "distance_codes": range.distance_codes,
+            "box_distance_codes": range.box_distance_codes,
+            "support_vertices": range.support_vertices,
             "spread_codes": range.spread_codes,
             "sensor_range_distance_codes": range.sensor_range_distance_codes,
             "sensor_range_spread_codes": range.sensor_range_spread_codes,
@@ -276,4 +279,110 @@ fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
         "EMPTY_TWIN_CONTROL {} applied {applied}/{frames}",
         report["clip"]
     );
+}
+
+#[test]
+#[ignore = "explicit timing of the plate colour support on already-opened clips; not acceptance"]
+fn r16_plate_support_timing_on_the_largest_plates() {
+    // R16 decision 1: per-frame cost of the checked fit with the plate-range
+    // check over the plate colour support, and the support's build cost, on
+    // already-opened played clips (NOTELE_R16_TIMING_CLIPS, colon-separated
+    // relative paths under NOTELE_R16_TIMING_CLIP_ROOT; plates under
+    // NOTELE_R16_TIMING_PLATES). Release build, one thread, wall clock.
+    use std::time::Instant;
+    let clip_root = PathBuf::from(std::env::var("NOTELE_R16_TIMING_CLIP_ROOT").unwrap());
+    let plate_root = PathBuf::from(std::env::var("NOTELE_R16_TIMING_PLATES").unwrap());
+    let root = crate::workspace::root().unwrap();
+    let mut out = Vec::new();
+    for rel in std::env::var("NOTELE_R16_TIMING_CLIPS").unwrap().split(':') {
+        let dir = clip_root.join(rel);
+        let mut clip = crate::matte::clip::SynthClip::open(&dir).unwrap();
+        let court = clip.clip["preset"]["name"].as_str().unwrap().to_owned();
+        let rs =
+            crate::matte::eval::clip_regions(&clip.clip, &root.join("data/graphics/bb-test.toml"))
+                .unwrap()
+                .unwrap();
+        let preset =
+            crate::matte::load_preset(&root.join(format!("data/keyer/syn-{court}.toml"))).unwrap();
+        let params = preset.difference.unwrap();
+        let session = Session::from_dir(&plate_root.join(rel), &rs, &preset).unwrap();
+        let mut plates = Vec::new();
+        for r in &session.regions {
+            let support = r.plate.support().expect("loaded plate has a support");
+            let start = Instant::now();
+            let rebuilt = plate::PlateSupport::of_plate(&r.plate).unwrap();
+            let build_ms = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(&rebuilt, support.as_ref());
+            plates.push(json!({
+                "texels": r.plate.valid().iter().filter(|v| **v == 1).count(),
+                "grid_colours": support.colours(),
+                "vertices": support.vertices().len(),
+                "build_ms": build_ms,
+            }));
+        }
+        let frames = clip.clip["frames"].as_u64().unwrap() as u32;
+        let mut fit_ms = Vec::new();
+        let mut observe_ms = Vec::new();
+        let mut applied = 0;
+        for n in 0..frames {
+            let truth = clip.truth(n).unwrap();
+            let cam = clip.camera(&truth).unwrap();
+            let (pic, _) = clip.read_frame(n, &truth).unwrap();
+            let drawn: Vec<_> = session
+                .regions
+                .iter()
+                .map(|r| plate::draw(&r.plate, &cam, &clip.surface, 0))
+                .collect();
+            let views: Vec<_> = drawn.iter().collect();
+            let frame = FrameView::Planar16(PlanarFrame {
+                width: pic.width,
+                height: pic.height,
+                y: &pic.y,
+                cb: &pic.cb,
+                cr: &pic.cr,
+            });
+            let raw = notele_matte::reference::raw_key(&frame, &session.lut);
+            let start = Instant::now();
+            let fit = plate::fit_correction_regions_checked(&frame, &views, &raw, &params).unwrap();
+            fit_ms.push(start.elapsed().as_secs_f64() * 1e3);
+            applied += usize::from(fit.correction.is_some());
+            // Baseline: the observation-only fit (same consensus and
+            // feasibility search, no plate-range or materiality check).
+            let start = Instant::now();
+            let _ = plate::fit_correction_regions(&frame, &views, &raw).unwrap();
+            observe_ms.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let summary = |ms: &[f64]| {
+            let mut sorted = ms.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
+            json!({
+                "mean": ms.iter().sum::<f64>() / ms.len() as f64,
+                "p50": at(0.5),
+                "p99": at(0.99),
+                "max": at(1.0),
+            })
+        };
+        let row = json!({
+            "clip": rel,
+            "court": court,
+            "plates": plates,
+            "frames": frames,
+            "applied": applied,
+            "checked_fit_ms": summary(&fit_ms),
+            "observation_fit_ms": summary(&observe_ms),
+        });
+        println!("R16_SUPPORT_TIMING {row}");
+        out.push(row);
+    }
+    std::fs::write(
+        std::env::var("NOTELE_RESET_DIAG_OUT").unwrap(),
+        serde_json::to_string_pretty(&json!({
+            "scope": "timing on already-opened clips; release build, one thread; not acceptance",
+            "clips": out,
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
 }
