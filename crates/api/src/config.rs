@@ -26,14 +26,24 @@
 //!
 //! [status]
 //! shm_prefix = "ntl"             # optional: write the control status block (SPEC §13.3)
+//!
+//! [gpu]                          # optional: the GPU clock watch (card t_18ac951a, D-058)
+//! sampler = "nvidia-smi"         # or "none"
+//! min_mem_clock_mhz = 6000       # below this: alarm gpu_slow (red); justify it in a comment
+//! refuse_take = true             # default true: TAKE refused while gpu_slow
+//! period_ms = 2000               # default 2000 (500 to 60000)
+//! device = 0                     # default 0: nvidia-smi's GPU index
 //! ```
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
+
+use crate::gpu::{GpuSampler, GpuWatch};
 
 pub const FORMAT: &str = "notele-control";
 pub const SCHEMA_VERSION: i64 = 1;
@@ -52,7 +62,12 @@ pub struct ControlConfig {
     pub shows_dir: Option<PathBuf>,
     pub autoload: Option<String>,
     pub shm_prefix: Option<String>,
+    /// The GPU clock watch (`[gpu]`); `None` = no watch.
+    pub gpu: Option<GpuWatch>,
 }
+
+/// `[gpu] period_ms` default: one reading every 2 s.
+pub const DEFAULT_GPU_PERIOD_MS: u64 = 2_000;
 
 impl Default for ControlConfig {
     fn default() -> Self {
@@ -68,6 +83,7 @@ impl Default for ControlConfig {
             shows_dir: None,
             autoload: None,
             shm_prefix: None,
+            gpu: None,
         }
     }
 }
@@ -131,6 +147,34 @@ fn boolean(v: &Spanned<DeValue<'_>>, key: &str, sink: &mut Sink<'_>) -> Option<b
         DeValue::Boolean(b) => Some(*b),
         _ => {
             sink.at(v.span(), format!("{key}: expected true or false"));
+            None
+        }
+    }
+}
+
+fn integer(
+    v: &Spanned<DeValue<'_>>,
+    key: &str,
+    range: std::ops::RangeInclusive<i64>,
+    sink: &mut Sink<'_>,
+) -> Option<i64> {
+    match v.get_ref() {
+        DeValue::Integer(i) => match i64::from_str_radix(i.as_str(), i.radix()) {
+            Ok(n) if range.contains(&n) => Some(n),
+            _ => {
+                sink.at(
+                    v.span(),
+                    format!(
+                        "{key}: expected an integer from {} to {}",
+                        range.start(),
+                        range.end()
+                    ),
+                );
+                None
+            }
+        },
+        _ => {
+            sink.at(v.span(), format!("{key}: expected an integer"));
             None
         }
     }
@@ -311,6 +355,11 @@ impl ControlConfig {
                         }
                     }
                 }
+                "gpu" => {
+                    if let Some(t) = table(v, "gpu", &mut sink) {
+                        cfg.gpu = gpu_table(t, k.span(), &mut sink);
+                    }
+                }
                 other => sink.at(k.span(), format!("unknown key `{other}`")),
             }
         }
@@ -352,6 +401,65 @@ impl ControlConfig {
         let base = path.parent().unwrap_or(Path::new("."));
         ControlConfig::from_toml_str(&path.display().to_string(), &text, base)
     }
+}
+
+/// The `[gpu]` table: the GPU clock watch (card t_18ac951a, D-058).
+/// `sampler` and `min_mem_clock_mhz` are required once the table is there;
+/// `sampler = "none"` turns the watch off explicitly.
+fn gpu_table(t: &DeTable<'_>, at: std::ops::Range<usize>, sink: &mut Sink<'_>) -> Option<GpuWatch> {
+    let mut sampler: Option<bool> = None; // Some(false) = "none"
+    let mut device = 0u32;
+    let mut min = None;
+    let mut refuse_take = true;
+    let mut period_ms = DEFAULT_GPU_PERIOD_MS;
+    for (k, v) in t.iter() {
+        match k.get_ref().as_ref() {
+            "sampler" => match string(v, "gpu.sampler", sink).as_deref() {
+                Some("nvidia-smi") => sampler = Some(true),
+                Some("none") => sampler = Some(false),
+                Some(other) => sink.at(
+                    v.span(),
+                    format!("gpu.sampler: `{other}`: expected \"nvidia-smi\" or \"none\""),
+                ),
+                None => {}
+            },
+            "device" => {
+                device = integer(v, "gpu.device", 0..=15, sink).unwrap_or(0) as u32;
+            }
+            "min_mem_clock_mhz" => {
+                min = integer(v, "gpu.min_mem_clock_mhz", 1..=100_000, sink).map(|n| n as u32);
+            }
+            "refuse_take" => {
+                refuse_take = boolean(v, "gpu.refuse_take", sink).unwrap_or(true);
+            }
+            "period_ms" => {
+                period_ms = integer(v, "gpu.period_ms", 500..=60_000, sink)
+                    .unwrap_or(DEFAULT_GPU_PERIOD_MS as i64) as u64;
+            }
+            other => sink.at(k.span(), format!("unknown key `gpu.{other}`")),
+        }
+    }
+    let sampler = match sampler {
+        None => {
+            sink.at(at, "gpu.sampler is required: \"nvidia-smi\" or \"none\"");
+            return None;
+        }
+        Some(false) => return None,
+        Some(true) => GpuSampler::NvidiaSmi { gpu: device },
+    };
+    let Some(min) = min else {
+        sink.at(
+            at,
+            "gpu.min_mem_clock_mhz is required with a sampler (the host's threshold, with its justification in a comment)",
+        );
+        return None;
+    };
+    Some(GpuWatch {
+        sampler,
+        min_mem_clock_mhz: min,
+        refuse_take,
+        period: Duration::from_millis(period_ms),
+    })
 }
 
 /// A show name as the API and `shows.autoload` accept it: a file stem.
@@ -554,6 +662,81 @@ mod tests {
         ] {
             assert!(web_origin(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn gpu_table_is_checked() {
+        let base = "format = \"notele-control\"\nschema_version = 1\n";
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            &format!("{base}[gpu]\nsampler = \"nvidia-smi\"\nmin_mem_clock_mhz = 6000\n"),
+            Path::new("/x"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.gpu,
+            Some(GpuWatch {
+                sampler: GpuSampler::NvidiaSmi { gpu: 0 },
+                min_mem_clock_mhz: 6000,
+                refuse_take: true,
+                period: Duration::from_millis(DEFAULT_GPU_PERIOD_MS),
+            })
+        );
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            &format!(
+                "{base}[gpu]\nsampler = \"nvidia-smi\"\nmin_mem_clock_mhz = 5000\nrefuse_take = false\nperiod_ms = 1000\ndevice = 1\n"
+            ),
+            Path::new("/x"),
+        )
+        .unwrap();
+        let g = c.gpu.unwrap();
+        assert_eq!(g.sampler, GpuSampler::NvidiaSmi { gpu: 1 });
+        assert!(!g.refuse_take);
+        assert_eq!(g.period, Duration::from_secs(1));
+        // "none" turns it off; no table = off.
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            &format!("{base}[gpu]\nsampler = \"none\"\n"),
+            Path::new("/x"),
+        )
+        .unwrap();
+        assert!(c.gpu.is_none());
+        assert!(
+            ControlConfig::from_toml_str("c.toml", base, Path::new("/x"))
+                .unwrap()
+                .gpu
+                .is_none()
+        );
+        // A sampler needs a threshold; bad values are located.
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            &format!("{base}[gpu]\nsampler = \"nvidia-smi\"\n"),
+            Path::new("/x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("gpu.min_mem_clock_mhz is required"), "{e}");
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            &format!(
+                "{base}[gpu]\nsampler = \"nvml\"\nmin_mem_clock_mhz = \"6000\"\nperiod_ms = 10\nbogus = 1\n"
+            ),
+            Path::new("/x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("c.toml:4:11: gpu.sampler: `nvml`"), "{e}");
+        assert!(
+            e.contains("c.toml:5:21: gpu.min_mem_clock_mhz: expected an integer"),
+            "{e}"
+        );
+        assert!(
+            e.contains("gpu.period_ms: expected an integer from 500 to 60000"),
+            "{e}"
+        );
+        assert!(e.contains("unknown key `gpu.bogus`"), "{e}");
+        assert!(e.contains("gpu.sampler is required"), "{e}");
     }
 
     #[test]

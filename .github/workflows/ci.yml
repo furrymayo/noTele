@@ -127,6 +127,7 @@ jobs:
           cargo test -p notele-engine --features ndi --locked --test video_ndi -- --test-threads=1 --nocapture
           cargo test -p notele-engine --features ndi --locked --test video_rt_alloc -- --test-threads=1 --nocapture
           bash scripts/hil/ndi-loop-selftest.sh
+          bash scripts/hil/gpu-preflight-selftest.sh
 
       - name: T-FILEIO (eval fileio)
         env:

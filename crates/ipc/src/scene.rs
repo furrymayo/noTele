@@ -531,6 +531,46 @@ impl Wire for GateReport {
     const MIN_BYTES: usize = 8 + 8 + 4;
 }
 
+/// The render's frame counters since it started
+/// ([`crate::MsgKind::RENDER_HEALTH`], newest wins; card t_18ac951a).
+/// Control differences two reports to get the degraded rate over a window:
+/// the share of taken frames that went out with graphics held off because
+/// the render had missed its deadline (SPEC §5.4). The same counters are in
+/// the render's status block (counters 0, 2, 3, 7 and 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderHealth {
+    /// Frames the render took from the frame ring (one record each).
+    pub frames_taken: u64,
+    /// Frames captured while the render was busy (never taken; out clean).
+    pub frames_not_taken: u64,
+    /// Taken frames whose layer missed the deadline.
+    pub frames_late: u64,
+    /// Taken frames held clean by the degraded state (graphics off).
+    pub frames_degraded: u64,
+    /// Times the render entered degraded.
+    pub degraded_entries: u64,
+}
+
+impl Wire for RenderHealth {
+    fn encode(&self, w: &mut Writer) {
+        w.u64(self.frames_taken)
+            .u64(self.frames_not_taken)
+            .u64(self.frames_late)
+            .u64(self.frames_degraded)
+            .u64(self.degraded_entries);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        Ok(RenderHealth {
+            frames_taken: r.u64()?,
+            frames_not_taken: r.u64()?,
+            frames_late: r.u64()?,
+            frames_degraded: r.u64()?,
+            degraded_entries: r.u64()?,
+        })
+    }
+    const MIN_BYTES: usize = 5 * 8;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +740,22 @@ mod tests {
         want.extend([1, 2, 0, 0, 0]); // taken, fade
         want.extend([0, 0, 0, 0]); // 0 images
         assert_eq!(b, want);
+    }
+
+    #[test]
+    fn render_health_round_trip() {
+        let h = RenderHealth {
+            frames_taken: 3_596,
+            frames_not_taken: 4,
+            frames_late: 116,
+            frames_degraded: 1_985,
+            degraded_entries: 33,
+        };
+        let b = to_vec(&h);
+        assert_eq!(b.len(), 40);
+        assert_eq!(&b[..8], &3_596u64.to_le_bytes());
+        assert_eq!(from_slice::<RenderHealth>(&b).unwrap(), h);
+        assert!(from_slice::<RenderHealth>(&b[..39]).is_err());
     }
 
     #[test]

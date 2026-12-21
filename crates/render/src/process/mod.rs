@@ -51,7 +51,7 @@ use notele_core::scene::SceneSnapshot;
 use notele_core::time::{FrameId, MonoNs, Stage};
 use notele_core::video::PixelLayout;
 use notele_ipc::frame_ring::InputSignal;
-use notele_ipc::scene::GateReport;
+use notele_ipc::scene::{GateReport, RenderHealth};
 use notele_ipc::status::STATUS_COUNTERS;
 use notele_ipc::{
     FrameRingReader, LayerRingSpec, LayerRingWriter, ProcessRole, ShmNames, StatusWriter, now,
@@ -239,6 +239,9 @@ pub struct RunSummary {
     pub control_connects: u64,
     /// Times the render entered degraded (SPEC §5.4, R2).
     pub degraded_entries: u64,
+    /// Taken frames that went out clean because the render was degraded
+    /// (outcome `degraded`; card t_18ac951a).
+    pub frames_degraded: u64,
     pub why_stopped: String,
 }
 
@@ -397,7 +400,20 @@ fn status_counters(s: &RunSummary, committed: u64, late: u64) -> [u64; STATUS_CO
     c[5] = s.counters.images_refused;
     c[6] = s.counters.scene_revisions;
     c[7] = s.degraded_entries;
+    c[8] = s.frames_degraded;
     c
+}
+
+/// What the render sends control with each gate report (card t_18ac951a):
+/// the same counters as the status block, for the degraded-rate alarm.
+fn render_health(s: &RunSummary, late: u64) -> RenderHealth {
+    RenderHealth {
+        frames_taken: s.frames_taken,
+        frames_not_taken: s.frames_not_taken,
+        frames_late: late,
+        frames_degraded: s.frames_degraded,
+        degraded_entries: s.degraded_entries,
+    }
 }
 
 /// The render loop (module docs). Returns when `stop` is set, after
@@ -489,6 +505,7 @@ pub fn run(
                     frame: last_committed.unwrap_or(FrameId(0)),
                     graphics: pipeline.gates(),
                 });
+                l.health(&render_health(&summary, late));
             }
         }
         let Some(f) = reader.latest() else {
@@ -553,6 +570,7 @@ pub fn run(
             // were restarted on entry, so the graphics come back through
             // the normal pre-roll and fade-in.
             rec.outcome = outcome::DEGRADED;
+            summary.frames_degraded += 1;
             push(&mut summary, &mut opts, rec);
             continue;
         }

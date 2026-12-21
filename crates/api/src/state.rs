@@ -18,10 +18,11 @@ use std::time::Duration;
 
 use notele_core::gate::{CutReason, GateState, GateThresholds};
 use notele_core::scene::{Graphic, GraphicId, SceneSnapshot};
-use notele_ipc::scene::{GateReport, GraphicGate, ImageLoad};
+use notele_ipc::scene::{GateReport, GraphicGate, ImageLoad, RenderHealth};
 use notele_ipc::vcore::VcoreStatus;
 use serde_json::{Value, json};
 
+use crate::gpu::{GpuSample, GpuView, GpuWatch};
 use crate::show::LoadedShow;
 
 /// The output mode (UI.md §4.7).
@@ -60,6 +61,41 @@ pub struct RenderView {
     pub connected: bool,
     pub report: Option<GateReport>,
     pub at_ms: u64,
+    /// Frame counters received (`RENDER_HEALTH`), oldest first, covering at
+    /// most [`DEGRADED_WINDOW`] plus one report; cleared on disconnect and
+    /// when the counters go backwards (a restarted render).
+    pub health: VecDeque<(u64, RenderHealth)>,
+}
+
+/// The window the degraded rate is measured over.
+pub const DEGRADED_WINDOW: Duration = Duration::from_secs(10);
+/// Least span of reports before a degraded rate is given (a fresh render).
+pub const DEGRADED_MIN_SPAN: Duration = Duration::from_secs(2);
+/// Degraded share of taken frames, over [`DEGRADED_WINDOW`], from which the
+/// `render_degraded` alarm is raised. On the first-use workstation healthy
+/// runs measured 0 to 1.7 % and runs at the slow memory clock 51 to 58 %
+/// (docs/STATUS.md); 5 % is clear of both, and at 5 % a taken graphic is
+/// already off air for a second at a time several times a minute.
+pub const DEGRADED_ALARM_PCT: f64 = 5.0;
+
+impl RenderView {
+    /// Degraded frames as a percentage of taken frames over the newest
+    /// [`DEGRADED_WINDOW`], with the frame count it is based on. `None`
+    /// until the reports span [`DEGRADED_MIN_SPAN`] or when no frame was
+    /// taken in it.
+    pub fn degraded_pct(&self) -> Option<(f64, u64)> {
+        let (t1, last) = self.health.back()?;
+        let (t0, first) = self.health.front()?;
+        if t1.saturating_sub(*t0) < DEGRADED_MIN_SPAN.as_millis() as u64 {
+            return None;
+        }
+        let taken = last.frames_taken.saturating_sub(first.frames_taken);
+        if taken == 0 {
+            return None;
+        }
+        let degraded = last.frames_degraded.saturating_sub(first.frames_degraded);
+        Some((100.0 * degraded as f64 / taken as f64, taken))
+    }
 }
 
 /// Why a request was refused.
@@ -76,6 +112,9 @@ pub enum Refusal {
     /// A CLEAN came in while this NORMAL waited for the video core; the
     /// later press wins and the output stays clean (409).
     SupersededByClean,
+    /// The GPU's memory clock is measured below the host's threshold and
+    /// the host config refuses TAKE then (409; card t_18ac951a).
+    GpuSlow { mem_clock_mhz: u32, min_mhz: u32 },
 }
 
 impl Refusal {
@@ -92,6 +131,7 @@ impl Refusal {
             Refusal::NoGraphic(_) => "no_such_graphic",
             Refusal::CleanOn => "clean_on",
             Refusal::SupersededByClean => "superseded_by_clean",
+            Refusal::GpuSlow { .. } => "gpu_slow",
         }
     }
     pub fn message(&self) -> String {
@@ -108,8 +148,23 @@ impl Refusal {
                 "a CLEAN came in before the video core confirmed this NORMAL; the output stays clean"
                     .to_owned()
             }
+            Refusal::GpuSlow {
+                mem_clock_mhz,
+                min_mhz,
+            } => gpu_slow_message(*mem_clock_mhz, *min_mhz, "TAKE refused"),
         }
     }
+}
+
+/// What the operator reads when the GPU is slow: the clock, the threshold,
+/// what it does to the show and what to do (RUNBOOK §2.8a).
+pub fn gpu_slow_message(mem_clock_mhz: u32, min_mhz: u32, what: &str) -> String {
+    format!(
+        "GPU SLOW: memory clock {mem_clock_mhz} MHz, below the {min_mhz} MHz this host needs \
+         ([gpu] min_mem_clock_mhz); the render will miss frames and graphics will drop out. \
+         {what}. Start the GPU keep-alive (scripts/hil/gpu-keepalive.sh, docs/RUNBOOK.md 2.8a) \
+         and wait for this alarm to clear"
+    )
 }
 
 /// One line of the event log (also the `state` of the event socket's
@@ -156,6 +211,8 @@ pub struct Control {
     /// compares it to see whether a CLEAN came in meanwhile (D-040 d).
     cleans: u64,
     started_ms: u64,
+    /// The GPU clock watch (card t_18ac951a); no watch = no GPU alarms.
+    gpu: GpuView,
 }
 
 impl Control {
@@ -172,6 +229,70 @@ impl Control {
             seen: BTreeSet::new(),
             cleans: 0,
             started_ms: now_ms,
+            gpu: GpuView::default(),
+        }
+    }
+
+    /// Turns the GPU clock watch on (the control config's `[gpu]` table).
+    pub fn set_gpu_watch(&mut self, watch: Option<GpuWatch>) {
+        self.gpu = GpuView {
+            watch,
+            ..GpuView::default()
+        };
+    }
+    pub fn gpu(&self) -> &GpuView {
+        &self.gpu
+    }
+
+    /// Records one GPU reading; logs when the GPU becomes slow or recovers.
+    pub fn note_gpu(&mut self, now_ms: u64, reading: Result<GpuSample, String>) {
+        let (was_slow, was_unread) = (self.gpu.slow(), self.gpu.unread());
+        self.gpu.note(now_ms, reading);
+        let min = self.gpu.watch.as_ref().map_or(0, |w| w.min_mem_clock_mhz);
+        let mhz = self.gpu.last.as_ref().map_or(0, |s| s.mem_clock_mhz);
+        if self.gpu.slow() && !was_slow {
+            self.log(
+                now_ms,
+                "gpu",
+                format!("GPU slow: memory clock {mhz} MHz, below {min} MHz"),
+            );
+        } else if !self.gpu.slow() && was_slow {
+            self.log(
+                now_ms,
+                "gpu",
+                format!("GPU memory clock back to {mhz} MHz (at least {min} MHz)"),
+            );
+        }
+        if self.gpu.unread() && !was_unread {
+            let e = self.gpu.last_error.clone().unwrap_or_default();
+            self.log(now_ms, "gpu", format!("GPU clock unreadable: {e}"));
+        }
+    }
+
+    /// Records the render's frame counters (`RENDER_HEALTH`).
+    pub fn note_render_health(&mut self, now_ms: u64, h: RenderHealth) {
+        let restarted = self
+            .render
+            .health
+            .back()
+            .is_some_and(|(_, last)| h.frames_taken < last.frames_taken);
+        if restarted {
+            self.render.health.clear();
+        }
+        self.render.health.push_back((now_ms, h));
+        let window = DEGRADED_WINDOW.as_millis() as u64;
+        while self.render.health.len() > 2
+            && self
+                .render
+                .health
+                .get(1)
+                .is_some_and(|(t, _)| now_ms.saturating_sub(*t) >= window)
+        {
+            self.render.health.pop_front();
+        }
+        // Bounded whatever the clock does: 10 Hz over the window, with room.
+        while self.render.health.len() > 512 {
+            self.render.health.pop_front();
         }
     }
 
@@ -292,6 +413,15 @@ impl Control {
             }
             None => show.graphics.iter().map(|g| g.graphic.id).collect(),
         };
+        // Going live on a GPU measured too slow to carry the show is
+        // refused (card t_18ac951a); a TAKE of what is already taken
+        // changes nothing and is not refused.
+        if self.gpu.refuses_take() && ids.iter().any(|id| !self.taken.contains(id)) {
+            return Err(Refusal::GpuSlow {
+                mem_clock_mhz: self.gpu.last.as_ref().map_or(0, |s| s.mem_clock_mhz),
+                min_mhz: self.gpu.watch.as_ref().map_or(0, |w| w.min_mem_clock_mhz),
+            });
+        }
         let mut changed = false;
         for id in ids {
             changed |= self.taken.insert(id);
@@ -455,6 +585,7 @@ impl Control {
         self.render.connected = connected;
         if !connected {
             self.render.report = None;
+            self.render.health.clear();
         }
     }
 
@@ -673,6 +804,57 @@ impl Control {
                 });
             }
         }
+        // Card t_18ac951a: the render missing its deadline shows as a rate,
+        // and a slow GPU shows before anything is taken.
+        if self.render.connected
+            && let Some((pct, frames)) = self.render.degraded_pct()
+            && pct >= DEGRADED_ALARM_PCT
+        {
+            out.push(Alarm {
+                code: "render_degraded",
+                severity: if self.taken.is_empty() {
+                    "amber"
+                } else {
+                    "red"
+                },
+                message: format!(
+                    "render degraded on {pct:.0} % of the last {frames} frames (graphics off a second at a time){}",
+                    if self.gpu.slow() {
+                        "; the GPU is slow (see gpu_slow)"
+                    } else {
+                        ""
+                    }
+                ),
+            });
+        }
+        if self.gpu.slow() {
+            let mhz = self.gpu.last.as_ref().map_or(0, |s| s.mem_clock_mhz);
+            let min = self.gpu.watch.as_ref().map_or(0, |w| w.min_mem_clock_mhz);
+            let refuse = self.gpu.watch.as_ref().is_some_and(|w| w.refuse_take);
+            out.push(Alarm {
+                code: "gpu_slow",
+                severity: "red",
+                message: gpu_slow_message(
+                    mhz,
+                    min,
+                    if refuse {
+                        "TAKE is refused until it clears"
+                    } else {
+                        "TAKE is allowed (refuse_take = false)"
+                    },
+                ),
+            });
+        }
+        if self.gpu.unread() {
+            out.push(Alarm {
+                code: "gpu_unread",
+                severity: "amber",
+                message: format!(
+                    "GPU clock not readable, so a slow GPU would not be seen: {}",
+                    self.gpu.last_error.as_deref().unwrap_or("no reading")
+                ),
+            });
+        }
         out
     }
 
@@ -806,9 +988,40 @@ impl Control {
                 "scene_revision": self.render.report.as_ref().map(|r| r.scene_revision),
                 "frame": self.render.report.as_ref().map(|r| r.frame.0),
                 "age_ms": self.render.report.as_ref().map(|_| now_ms.saturating_sub(self.render.at_ms)),
+                "frames": self.render.health.back().map(|(_, h)| json!({
+                    "taken": h.frames_taken,
+                    "not_taken": h.frames_not_taken,
+                    "late": h.frames_late,
+                    "degraded": h.frames_degraded,
+                    "degraded_entries": h.degraded_entries,
+                })),
+                "degraded_pct": self.render.degraded_pct().map(|(p, _)| round1(p)),
+                "degraded_window_s": DEGRADED_WINDOW.as_secs(),
             },
+            "gpu": self.gpu_json(now_ms),
             "thresholds": thresholds_json(&self.thresholds()),
             "graphics": self.graphics_json(),
+        })
+    }
+
+    /// The GPU clock watch (card t_18ac951a); `null` when not configured.
+    pub fn gpu_json(&self, now_ms: u64) -> Value {
+        let Some(w) = &self.gpu.watch else {
+            return Value::Null;
+        };
+        let s = self.gpu.last.as_ref();
+        json!({
+            "min_mem_clock_mhz": w.min_mem_clock_mhz,
+            "refuse_take": w.refuse_take,
+            "slow": self.gpu.slow(),
+            "mem_clock_mhz": s.map(|s| s.mem_clock_mhz),
+            "max_mem_clock_mhz": s.and_then(|s| s.max_mem_clock_mhz),
+            "gr_clock_mhz": s.and_then(|s| s.gr_clock_mhz),
+            "pstate": s.map(|s| s.pstate.clone()),
+            "power_w": s.and_then(|s| s.power_w),
+            "util_pct": s.and_then(|s| s.util_pct),
+            "age_ms": s.map(|_| now_ms.saturating_sub(self.gpu.at_ms)),
+            "last_error": self.gpu.last_error,
         })
     }
 
@@ -864,6 +1077,9 @@ impl Control {
             "alarms": alarms.len(),
             "alarms_red": red,
             "alarms_unseen": alarms.iter().filter(|a| !self.seen.contains(a.code)).count(),
+            "render_degraded_pct": self.render.degraded_pct().map(|(p, _)| round1(p)),
+            "gpu_mem_clock_mhz": self.gpu.watch.as_ref().and(self.gpu.last.as_ref()).map(|s| s.mem_clock_mhz),
+            "gpu_slow": self.gpu.slow(),
         })
     }
 
@@ -907,8 +1123,30 @@ impl Control {
                 s.push_str(&format!("notele_vcore_counter{{index=\"{i}\"}} {c}\n"));
             }
         }
+        if let Some((_, h)) = self.render.health.back() {
+            s.push_str(&format!("notele_render_frames_taken {}\n", h.frames_taken));
+            s.push_str(&format!(
+                "notele_render_frames_degraded {}\n",
+                h.frames_degraded
+            ));
+            s.push_str(&format!("notele_render_frames_late {}\n", h.frames_late));
+        }
+        if let Some((p, _)) = self.render.degraded_pct() {
+            s.push_str(&format!("notele_render_degraded_pct {}\n", round1(p)));
+        }
+        if self.gpu.watch.is_some() {
+            s.push_str(&format!("notele_gpu_slow {}\n", u8::from(self.gpu.slow())));
+            if let Some(g) = &self.gpu.last {
+                s.push_str(&format!("notele_gpu_mem_clock_mhz {}\n", g.mem_clock_mhz));
+            }
+        }
         s
     }
+}
+
+/// One decimal, for percentages in JSON.
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
 }
 
 pub fn event_json(e: &Event) -> Value {
@@ -1174,6 +1412,167 @@ pub(crate) mod tests {
                 "show", "take", "take", "out", "clean", "normal", "take", "show"
             ]
         );
+    }
+
+    #[test]
+    fn gpu_slow_refuses_take_and_raises_alarms() {
+        use crate::gpu::{GpuSample, GpuSampler, GpuWatch};
+        let mut c = Control::new(0);
+        c.note_vcore(1, Some(vstatus(true, 0)));
+        c.load_show(2, show(), None).unwrap();
+        c.note_render_connected(3, true);
+        c.note_gate_report(3, report(c.revision(), &[(1001, GateState::On)]));
+        let codes = |c: &Control, now: u64| -> Vec<&'static str> {
+            c.alarms(now).iter().map(|a| a.code).collect()
+        };
+        let at = |mhz: u32| {
+            Ok(GpuSample {
+                mem_clock_mhz: mhz,
+                max_mem_clock_mhz: Some(6501),
+                gr_clock_mhz: Some(1500),
+                pstate: if mhz >= 6000 { "P0" } else { "P5" }.to_owned(),
+                power_w: Some(20.0),
+                util_pct: Some(4),
+            })
+        };
+        // No watch: a slow reading changes nothing.
+        c.note_gpu(4, at(810));
+        c.note_gpu(5, at(810));
+        assert!(codes(&c, 5).is_empty());
+        assert_eq!(c.gpu_json(5), Value::Null);
+        c.set_gpu_watch(Some(GpuWatch {
+            sampler: GpuSampler::External,
+            min_mem_clock_mhz: 6000,
+            refuse_take: true,
+            period: Duration::from_secs(2),
+        }));
+        c.note_gpu(6, at(810));
+        assert!(codes(&c, 6).is_empty(), "one reading is not enough");
+        c.note_gpu(8, at(810));
+        assert_eq!(codes(&c, 8), ["gpu_slow"]);
+        let a = &c.alarms(8)[0];
+        assert_eq!(a.severity, "red");
+        assert!(a.message.contains("810 MHz"), "{}", a.message);
+        assert!(a.message.contains("6000 MHz"), "{}", a.message);
+        assert!(a.message.contains("gpu-keepalive"), "{}", a.message);
+        assert_eq!(c.health_json(8)["status"], "alarm");
+        assert_eq!(c.health_json(8)["gpu_mem_clock_mhz"], 810);
+        assert_eq!(c.health_json(8)["gpu_slow"], true);
+        assert_eq!(c.gpu_json(8)["pstate"], "P5");
+        assert!(c.metrics_text(8).contains("notele_gpu_slow 1\n"));
+        // TAKE refused, naming the clock; OUT and CLEAN never are.
+        let rev = c.revision();
+        let e = c.take(9, Some(GraphicId(1001)), None).unwrap_err();
+        assert_eq!(e.code(), "gpu_slow");
+        assert_eq!(e.status(), 409);
+        assert!(e.message().contains("TAKE refused"), "{}", e.message());
+        assert_eq!(c.revision(), rev);
+        assert!(c.taken().is_empty());
+        assert!(
+            c.events()
+                .iter()
+                .any(|e| e.kind == "gpu" && e.message.contains("GPU slow"))
+        );
+        // The clock comes back: alarm clears, TAKE works.
+        c.note_gpu(10, at(6500));
+        assert!(codes(&c, 10).is_empty());
+        assert!(c.take(11, Some(GraphicId(1001)), None).unwrap());
+        c.note_gate_report(11, report(c.revision(), &[(1001, GateState::On)]));
+        // Slow again with the graphic taken: re-TAKE of a taken graphic is
+        // not refused (it changes nothing), OUT works.
+        c.note_gpu(12, at(810));
+        c.note_gpu(14, at(810));
+        assert_eq!(c.take(15, Some(GraphicId(1001)), None), Ok(false));
+        assert!(c.out(16, Some(GraphicId(1001)), None).unwrap());
+        // refuse_take = false: alarm only.
+        c.set_gpu_watch(Some(GpuWatch {
+            sampler: GpuSampler::External,
+            min_mem_clock_mhz: 6000,
+            refuse_take: false,
+            period: Duration::from_secs(2),
+        }));
+        c.note_gpu(17, at(810));
+        c.note_gpu(19, at(810));
+        c.note_gate_report(19, report(c.revision(), &[(1001, GateState::On)]));
+        assert_eq!(codes(&c, 19), ["gpu_slow"]);
+        assert!(c.take(20, Some(GraphicId(1001)), None).unwrap());
+        // Unreadable: amber gpu_unread after three failures.
+        for t in 21..24 {
+            c.note_gpu(t, Err("nvidia-smi: cannot start: not found".into()));
+        }
+        assert!(codes(&c, 24).contains(&"gpu_unread"));
+    }
+
+    #[test]
+    fn render_degraded_rate_over_the_window() {
+        let mut c = Control::new(0);
+        c.note_vcore(1, Some(vstatus(true, 0)));
+        c.load_show(2, show(), None).unwrap();
+        c.note_render_connected(3, true);
+        c.note_gate_report(3, report(c.revision(), &[(1001, GateState::On)]));
+        let h = |taken: u64, degraded: u64| RenderHealth {
+            frames_taken: taken,
+            frames_not_taken: 0,
+            frames_late: 0,
+            frames_degraded: degraded,
+            degraded_entries: degraded / 60,
+        };
+        // Healthy for 20 s at 60 frames/s, 0.5 % degraded: no rate for the
+        // first 2 s, then no alarm.
+        let mut taken = 0;
+        let mut deg = 0;
+        for i in 0..200u64 {
+            taken += 6;
+            if i % 33 == 0 {
+                deg += 1;
+            }
+            c.note_render_health(1_000 + i * 100, h(taken, deg));
+            c.note_gate_report(
+                1_000 + i * 100,
+                report(c.revision(), &[(1001, GateState::On)]),
+            );
+            if i == 10 {
+                assert!(c.render().degraded_pct().is_none());
+            }
+        }
+        let (p, n) = c.render().degraded_pct().unwrap();
+        assert!(p < 1.0, "{p}");
+        assert!((590..=610).contains(&n), "the window is 10 s: {n}");
+        let ours = |c: &Control, now: u64| -> Vec<Alarm> {
+            c.alarms(now)
+                .into_iter()
+                .filter(|a| a.code == "render_degraded")
+                .collect()
+        };
+        assert!(ours(&c, 20_900).is_empty());
+        // Half of all frames degraded (the slow-clock rate): amber, red once
+        // a graphic is taken; the rate is in health and the channel.
+        for i in 200..300u64 {
+            taken += 6;
+            deg += 3;
+            c.note_render_health(1_000 + i * 100, h(taken, deg));
+            c.note_gate_report(
+                1_000 + i * 100,
+                report(c.revision(), &[(1001, GateState::On)]),
+            );
+        }
+        let now = 1_000 + 299 * 100;
+        let a: Vec<Alarm> = ours(&c, now);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].code, "render_degraded");
+        assert_eq!(a[0].severity, "amber");
+        assert!(a[0].message.contains("50 %"), "{}", a[0].message);
+        assert_eq!(c.health_json(now)["render_degraded_pct"], 50.0);
+        assert_eq!(c.channel_json(now)["render"]["degraded_pct"], 50.0);
+        assert_eq!(c.channel_json(now)["render"]["frames"]["degraded"], deg);
+        c.take(now, Some(GraphicId(1001)), None).unwrap();
+        assert_eq!(ours(&c, now)[0].severity, "red");
+        // A restarted render (counters go back) starts a new window.
+        c.note_render_health(now + 100, h(6, 0));
+        assert!(c.render().degraded_pct().is_none());
+        // A disconnect forgets the counters.
+        c.note_render_connected(now + 200, false);
+        assert!(c.render().health.is_empty());
     }
 
     #[test]

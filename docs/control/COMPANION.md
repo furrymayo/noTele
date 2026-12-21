@@ -46,16 +46,28 @@ socket = "/run/notele/control-1.sock" # the render connects here (absent until M
 [shows]
 dir = "/var/lib/notele/shows"
 autoload = "floor"                    # loads <dir>/floor.toml at start
+
+# The GPU clock watch (docs/DECISIONS.md D-058). On the first-use workstation
+# (Quadro RTX 4000) the render misses its deadline on about half of all
+# frames when the GPU memory clock sits at 810 MHz and on 0-2 % at 6500 MHz
+# (docs/STATUS.md, "GPU memory clock: the latch"); its only steps are
+# 405/810/5001/6501 MHz, so 6000 means "at the top step". Another GPU needs
+# its own number, measured the same way.
+[gpu]
+sampler = "nvidia-smi"
+min_mem_clock_mhz = 6000
+refuse_take = true                    # TAKE answers 409 gpu_slow while it is slow
 ```
 
 ```sh
-notele-control --config control.toml --check   # loads config, token and the autoload show; exits 0 or 2
+notele-control --config control.toml --check   # loads config, token and the autoload show, reads the GPU clock once; exits 0 or 2
 notele-control --config control.toml           # serves until SIGINT/SIGTERM
 curl -s -H "Authorization: Bearer $(cat /path/to/control.token)" http://HOST:8750/health
 ```
 
 `/health` answers `{"status":"ok"|"alarm", "output":"normal"|"clean", "taken":N,
-"video_core_connected":…, "render_connected":…}`. A show file for the floor
+"video_core_connected":…, "render_connected":…, "render_degraded_pct":…,
+"gpu_mem_clock_mhz":…, "gpu_slow":…}`. A show file for the floor
 logo:
 
 ```toml
@@ -104,7 +116,7 @@ toggles come with M5-01/M5-02 and are not part of this set.
 
 | Key | Label | Request | Button colour (static) | Notes |
 |---|---|---|---|---|
-| 8 | TAKE | `POST /take` | white text on dark | Takes every graphic of the show (the floor logo). Idempotent: a second press answers 200 with no change. Answers **409 `clean_on`** while emergency clean is on. |
+| 8 | TAKE | `POST /take` | white text on dark | Takes every graphic of the show (the floor logo). Idempotent: a second press answers 200 with no change. Answers **409 `clean_on`** while emergency clean is on, and **409 `gpu_slow`** while the GPU watch measures the memory clock below the host's threshold (the message names the clock and says to start the GPU keep-alive, docs/RUNBOOK.md §2.8a); a graphic already on air stays on. |
 | 16 | OUT | `POST /out` | grey | Every graphic out, with its fade. Idempotent. |
 | 32 | CLEAN | `POST /output/clean` | red | Emergency: `MIX_DISABLE` straight to the video core over its socket (works with the render down), every graphic out, mode `clean`. **Never refused**; the response's `video_core` field says `ok` or carries the error, and the `clean_on` alarm goes red. One press, no confirmation (design §4.7). |
 | 31 (page 2) | NORMAL | `POST /output/normal` | amber | Back to normal mix. Refused **503 `video_core_unavailable`** until the core confirms; refused **409 `superseded_by_clean`** if CLEAN is pressed before the core confirmed it (the later press wins: output stays clean); graphics stay out until TAKE (two deliberate actions, design §4.7). Set the key's **Press duration** so a 1 s hold fires it (Companion: button → "Press and hold" with a 1000 ms step), or leave it a plain press on the bench. |
@@ -114,6 +126,14 @@ Optional display keys (no request): Companion's **Generic HTTP → GET** action
 with "store result in a custom variable" against `/health` every 1–2 s, then a
 button text of `$(custom:health)`. Live feedback colours (red ON AIR, flashing
 CLEAN) are M5-08's job; this card documents polling only, as the plan says.
+
+**GPU SLOW key (recommended on the first-use workstation).** Poll `/health`
+as above into a variable and show `gpu_slow`, `gpu_mem_clock_mhz` and
+`render_degraded_pct` on one display key. `gpu_slow: true` (alarm `gpu_slow`,
+red) means the render cannot keep up and the logo will keep vanishing;
+`render_degraded_pct` above 5 (alarm `render_degraded`) means it already is.
+What to do is in the alarm's message and docs/RUNBOOK.md §2.8a. Both alarms
+also count in `alarms_red` and turn `status` to `alarm`.
 
 ## 4. Try it (bench, no camera)
 
@@ -155,7 +175,7 @@ not race a human may send `{"if_revision": N}` in the body and get **409
 `revision_mismatch`** if the state moved; the Companion keys send `{}` and
 never do. Errors are `{"error": {"code", "message"}}`: `unauthorized` (401),
 `not_found` (404, no such route), `no_such_graphic` (404), `bad_request`
-(400), `clean_on` (409), `no_show` (409), `revision_mismatch` (409),
+(400), `clean_on` (409), `gpu_slow` (409), `no_show` (409), `revision_mismatch` (409),
 `show_refused` (422, with `problems` and `where`), `video_core_unavailable`
 (503), `not_available` (503, NDI listing before M4-07), `busy` (503, more than
 the connection limit).

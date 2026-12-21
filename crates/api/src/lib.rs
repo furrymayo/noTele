@@ -22,6 +22,7 @@
 //! | [`server`] | the TCP listener, per-connection threads, bearer auth, the event socket |
 //! | [`http`], [`ws`], [`digest`] | hand-sized HTTP/1.1, WebSocket framing and the handshake digest |
 //! | [`config`] | the control process's own configuration file |
+//! | [`gpu`] | the GPU clock watch: `nvidia-smi` sampler thread, `gpu_slow` (card t_18ac951a) |
 //!
 //! Dependencies: `notele-core` and `notele-ipc` only (SPEC §16), plus
 //! `serde_json` for bodies and `toml` for files. The HTTP and WebSocket
@@ -31,6 +32,7 @@
 pub mod api;
 pub mod config;
 pub mod digest;
+pub mod gpu;
 pub mod http;
 pub mod openapi;
 pub mod render_link;

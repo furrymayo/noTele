@@ -2,7 +2,9 @@
 //! `render_link`): the render connects to control's Unix socket (so a
 //! restarted render re-attaches by itself), receives `GATE_THRESHOLDS` and
 //! `SCENE_SNAPSHOT` (newest wins; control resends both on every connect)
-//! and answers with `GATE_STATUS` on change and at 10 Hz. Nothing here
+//! and answers with `GATE_STATUS` on change and at 10 Hz, and with
+//! `RENDER_HEALTH` (frame counters for control's degraded-rate alarm) at
+//! 10 Hz. Nothing here
 //! blocks: a missing or dead control socket leaves the render on its last
 //! scene, retrying the connection once a second.
 
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use notele_core::gate::GateThresholds;
 use notele_core::scene::SceneSnapshot;
-use notele_ipc::scene::GateReport;
+use notele_ipc::scene::{GateReport, RenderHealth};
 use notele_ipc::wire::{from_slice, to_vec};
 use notele_ipc::{Conn, MsgKind};
 
@@ -119,6 +121,20 @@ impl ControlLink {
         }
         self.last_report = Some((Instant::now(), report.clone()));
     }
+
+    /// Sends the frame counters (`RENDER_HEALTH`, newest wins; card
+    /// t_18ac951a). The caller sends at the heartbeat, 10 Hz; the counters
+    /// change every frame, so there is nothing to deduplicate. Never blocks;
+    /// a send failure drops the connection.
+    pub fn health(&mut self, health: &RenderHealth) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        if conn.send(MsgKind::RENDER_HEALTH, &to_vec(health)).is_err() || conn.flush().is_err() {
+            self.conn = None;
+            self.drops += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +200,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(seen, Some(report));
+        let health = RenderHealth {
+            frames_taken: 10,
+            frames_not_taken: 0,
+            frames_late: 3,
+            frames_degraded: 5,
+            degraded_entries: 1,
+        };
+        link.health(&health);
+        let t0 = Instant::now();
+        let mut got_health = None;
+        while got_health.is_none() && t0.elapsed() < Duration::from_secs(5) {
+            let mut msgs = Vec::new();
+            server.recv(&mut msgs).unwrap();
+            got_health = msgs
+                .iter()
+                .find(|m| m.kind == MsgKind::RENDER_HEALTH)
+                .and_then(|m| from_slice::<RenderHealth>(&m.payload).ok());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(got_health, Some(health));
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
     }

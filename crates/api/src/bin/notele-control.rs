@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use notele_api::api::Hub;
 use notele_api::config::{ControlConfig, read_token};
+use notele_api::gpu::{GpuSampler, read_nvidia_smi};
 use notele_api::render_link::RenderLink;
 use notele_api::server::{Server, ServerConfig, log};
 use notele_api::show::load_show;
@@ -67,6 +68,7 @@ fn run() -> Result<(), String> {
     };
     let now = notele_api::now_ms();
     let mut control = Control::new(now);
+    control.set_gpu_watch(cfg.gpu.clone());
     if let (Some(dir), Some(name)) = (&cfg.shows_dir, &cfg.autoload) {
         let path = dir.join(format!("{name}.toml"));
         match load_show(&path) {
@@ -112,6 +114,30 @@ fn run() -> Result<(), String> {
                 .map(|s| s.name.clone())
                 .unwrap_or_else(|| "none".into()),
         );
+        if let Some(g) = &cfg.gpu {
+            let GpuSampler::NvidiaSmi { gpu } = g.sampler else {
+                return Ok(());
+            };
+            println!(
+                "gpu watch: nvidia-smi on GPU {gpu}, every {} ms, slow below {} MHz memory clock, TAKE {} while slow; now: {}",
+                g.period.as_millis(),
+                g.min_mem_clock_mhz,
+                if g.refuse_take { "refused" } else { "allowed" },
+                match read_nvidia_smi(gpu) {
+                    Ok(s) => format!(
+                        "{} MHz ({}){}",
+                        s.mem_clock_mhz,
+                        s.pstate,
+                        if s.mem_clock_mhz < g.min_mem_clock_mhz {
+                            ", BELOW the threshold"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Err(e) => e,
+                }
+            );
+        }
         return Ok(());
     }
     let vcore = cfg.video_core_socket.as_deref().map(VcoreClient::new);

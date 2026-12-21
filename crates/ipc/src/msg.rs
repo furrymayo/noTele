@@ -19,7 +19,7 @@
 //! happens to a queued message depends on its kind's [`Delivery`], assigned
 //! once in [`MsgKind::delivery`]:
 //!
-//! - [`Delivery::NewestWins`] (the §13.3 channels, kinds 1 to 6): a newer
+//! - [`Delivery::NewestWins`] (the §13.3 channels, kinds 1 to 7): a newer
 //!   message of a kind the peer has not started to receive **replaces** the
 //!   queued one ([`Sent::Superseded`], counted). At most one per kind waits.
 //! - [`Delivery::Ordered`] (the §13.4 requests and replies, and every kind
@@ -83,6 +83,12 @@ impl MsgKind {
     /// video core -> control: counters, signal and reference status, 10 Hz.
     /// Payload: M4-02.
     pub const VIDEO_COUNTERS: MsgKind = MsgKind(6);
+    /// render -> control: frame counters for the degraded-rate alarm, at
+    /// 10 Hz with the gate report. Payload: [`crate::scene::RenderHealth`]
+    /// (card t_18ac951a). Additive: a control that does not know the kind
+    /// ignores it, and a render that does not send it leaves the rate
+    /// unknown.
+    pub const RENDER_HEALTH: MsgKind = MsgKind(7);
     /// client -> video core, on its local control socket (§13.4): status,
     /// mix enable, mix disable, list sources, select source. Payload: M4-02,
     /// M4-07.
@@ -112,7 +118,8 @@ impl MsgKind {
             | MsgKind::GATE_THRESHOLDS
             | MsgKind::KEYER_PRESET
             | MsgKind::GATE_STATUS
-            | MsgKind::VIDEO_COUNTERS => Delivery::NewestWins,
+            | MsgKind::VIDEO_COUNTERS
+            | MsgKind::RENDER_HEALTH => Delivery::NewestWins,
             _ => Delivery::Ordered,
         }
     }
@@ -708,10 +715,10 @@ mod tests {
 
     #[test]
     fn delivery_policy_per_kind() {
-        for k in 1..=6 {
+        for k in 1..=7 {
             assert_eq!(MsgKind(k).delivery(), Delivery::NewestWins, "kind {k}");
         }
-        for k in [0, 7, 15, 16, 17, 18, 999, u16::MAX] {
+        for k in [0, 8, 15, 16, 17, 18, 999, u16::MAX] {
             assert_eq!(MsgKind(k).delivery(), Delivery::Ordered, "kind {k}");
         }
     }

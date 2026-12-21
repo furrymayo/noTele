@@ -586,6 +586,17 @@ impl Hub {
                         x.remove("age_ms");
                         x.remove("counters");
                         x.remove("last_frame_plus_1");
+                        // Frame counters and the rate move every report;
+                        // the `render_degraded` alarm carries the change.
+                        x.remove("frames");
+                        x.remove("degraded_pct");
+                    }
+                }
+                // GPU readings that move every sample; the clock, the
+                // performance state and `slow` stay compared.
+                if let Some(x) = ch.get_mut("gpu").and_then(|x| x.as_object_mut()) {
+                    for k in ["age_ms", "power_w", "util_pct", "gr_clock_mhz"] {
+                        x.remove(k);
                     }
                 }
             }
