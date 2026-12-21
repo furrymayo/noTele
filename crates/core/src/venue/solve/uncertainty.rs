@@ -232,6 +232,7 @@ mod tests {
             approx_centre: FieldPoint::default(),
             crown_half_width_m: 1.0,
             settings: CalSettings::DEFAULT,
+            fixed_focal: Vec::new(),
             frames: roles
                 .into_iter()
                 .enumerate()

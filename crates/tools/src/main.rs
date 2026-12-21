@@ -25,11 +25,13 @@
 //! 2 = usage or internal error (nothing was judged).
 
 mod annotate;
+mod bench_layer;
 mod calibrate;
 mod composite;
 mod conv;
 mod eval;
 mod fileio;
+mod fixedgate;
 mod ingest;
 mod lint;
 mod logo;
@@ -217,7 +219,8 @@ camera files (docs/PLAN.md M2-13a; needs ffprobe/ffmpeg):
                    classify camera files: ACCEPT, or REFUSE with every reason
                    as the camera setting to change (1920x1080p59.94
                    progressive; ProRes 422 HQ, HQX 4:2:2, or H.264/HEVC 8- or
-                   10-bit 4:2:0/4:2:2 at 50 Mb/s or more; legal range; Rec.709
+                   10-bit 4:2:0/4:2:2 at any bit rate, noted under 20 Mb/s;
+                   legal range; Rec.709
                    SDR); exit 1 on any refusal
   ingest <in> --out <out.mov> [--overwrite] [--keep-failed]
                    bring an accepted camera file to the internal format: a
@@ -255,6 +258,7 @@ fn run(args: &[String]) -> u8 {
         "sport" => sport::main(rest),
         "synth" => synth::main(rest),
         "eval" => eval::main(rest),
+        "bench" => bench_layer::main(rest),
         "calibrate" => calibrate::main(rest),
         "annotate" => annotate::main(rest),
         "matte" => matte::main(rest),

@@ -14,7 +14,7 @@
 //! | `Anchor` | 0 `Field`, 1 `Screen`, 2 `Tracked` |
 //! | `Plane` | 0 `UnderForeground`, 1 `OverAll` |
 //! | `Shape` | 0 `Stripe`, 1 `Area`, 2 `Arc` |
-//! | `CutReason` | 0 `ErrorTooLarge`, 1 `IdentityUncertain`, 2 `VerifierFailed`, 3 `PredictionTooLong`, 4 `NoPose`, 5 `InputLost`, 6 `Emergency` |
+//! | `CutReason` | 0 `ErrorTooLarge`, 1 `IdentityUncertain`, 2 `VerifierFailed`, 3 `PredictionTooLong`, 4 `NoPose`, 5 `InputLost`, 6 `Emergency`, 7 `CameraMoved` |
 //! | `GateState` | 0 `Off`, 1 `FadingIn`, 2 `On`, 3 `FadingOut`, 4 `Cut` |
 //!
 //! A `SceneImage` path travels as a UTF-8 string: the control process
@@ -353,6 +353,7 @@ impl Wire for CutReason {
             CutReason::NoPose => 4,
             CutReason::InputLost => 5,
             CutReason::Emergency => 6,
+            CutReason::CameraMoved => 7,
         });
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
@@ -364,6 +365,7 @@ impl Wire for CutReason {
             4 => CutReason::NoPose,
             5 => CutReason::InputLost,
             6 => CutReason::Emergency,
+            7 => CutReason::CameraMoved,
             tag => {
                 return Err(WireError::BadTag {
                     what: "cut reason",
@@ -431,6 +433,46 @@ impl Wire for GraphicConfidence {
     const MIN_BYTES: usize = 8 + 8 + 8 + 1;
 }
 
+/// The load state of a graphic's image fill (SPEC §9.4), reported by the
+/// render with the gate so control can show it and alarm on a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageLoad {
+    /// The graphic has no image fill.
+    NoImage,
+    /// Named by the snapshot, not loaded yet: the graphic is not drawn.
+    Loading,
+    Loaded,
+    /// Failed to load, failed its hash or exceeded the limits: the graphic
+    /// stays undrawn and control raises an alarm.
+    Refused,
+}
+
+impl Wire for ImageLoad {
+    fn encode(&self, w: &mut Writer) {
+        w.u8(match self {
+            ImageLoad::NoImage => 0,
+            ImageLoad::Loading => 1,
+            ImageLoad::Loaded => 2,
+            ImageLoad::Refused => 3,
+        });
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        Ok(match r.u8()? {
+            0 => ImageLoad::NoImage,
+            1 => ImageLoad::Loading,
+            2 => ImageLoad::Loaded,
+            3 => ImageLoad::Refused,
+            tag => {
+                return Err(WireError::BadTag {
+                    what: "image load",
+                    tag,
+                });
+            }
+        })
+    }
+    const MIN_BYTES: usize = 1;
+}
+
 /// One graphic's gate as the render reports it (SPEC §13.3 "render ->
 /// control: gate states and `GraphicConfidence`, on change and at 10 Hz").
 #[derive(Clone, Debug, PartialEq)]
@@ -440,20 +482,25 @@ pub struct GraphicGate {
     /// `None` when the render has no confidence for this graphic yet, or the
     /// graphic is screen-anchored (no field error).
     pub confidence: Option<GraphicConfidence>,
+    pub image: ImageLoad,
 }
 
 impl Wire for GraphicGate {
     fn encode(&self, w: &mut Writer) {
-        w.put(&self.id).put(&self.state).put(&self.confidence);
+        w.put(&self.id)
+            .put(&self.state)
+            .put(&self.confidence)
+            .put(&self.image);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
         Ok(GraphicGate {
             id: r.get()?,
             state: r.get()?,
             confidence: r.get()?,
+            image: r.get()?,
         })
     }
-    const MIN_BYTES: usize = 4 + 1 + 1;
+    const MIN_BYTES: usize = 4 + 1 + 1 + 1;
 }
 
 /// The render's report to control ([`crate::MsgKind::GATE_STATUS`], newest
@@ -689,6 +736,12 @@ mod tests {
                         identity_p: 0.999,
                         verifier: (i % 4 == 0).then_some(0.9),
                     }),
+                    image: [
+                        ImageLoad::NoImage,
+                        ImageLoad::Loading,
+                        ImageLoad::Loaded,
+                        ImageLoad::Refused,
+                    ][i % 4],
                 })
                 .collect(),
         };
@@ -704,6 +757,7 @@ mod tests {
             CutReason::NoPose,
             CutReason::InputLost,
             CutReason::Emergency,
+            CutReason::CameraMoved,
         ]
         .iter()
         .enumerate()
@@ -711,8 +765,22 @@ mod tests {
             assert_eq!(to_vec(reason), vec![i as u8]);
             assert_eq!(from_slice::<CutReason>(&[i as u8]).unwrap(), *reason);
         }
-        assert!(from_slice::<CutReason>(&[7]).is_err());
+        assert!(from_slice::<CutReason>(&[8]).is_err());
         assert!(from_slice::<GateState>(&[5]).is_err());
+        // Every image load state has a distinct tag and comes back.
+        for (i, s) in [
+            ImageLoad::NoImage,
+            ImageLoad::Loading,
+            ImageLoad::Loaded,
+            ImageLoad::Refused,
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(to_vec(s), vec![i as u8]);
+            assert_eq!(from_slice::<ImageLoad>(&[i as u8]).unwrap(), *s);
+        }
+        assert!(from_slice::<ImageLoad>(&[4]).is_err());
     }
 
     #[test]

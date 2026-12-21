@@ -168,6 +168,21 @@ pub struct CalInput {
     pub crown_half_width_m: f64,
     pub frames: Vec<CalFrame>,
     pub settings: CalSettings,
+    /// Lens ids calibrated in fixed-focal mode (D-052): no sweep; the lens
+    /// carries exactly one locked shot, whose own focal and distortion are
+    /// fitted and written as a one-sample profile spanning
+    /// `focal / focal_end_ratio ..= focal * focal_end_ratio`. The zoom must
+    /// stay at that shot's position; any other focal is refused by the
+    /// existing profile-range checks. Moving frames on such a lens are not
+    /// part of the joint fit (they are hand-solved at evaluation only).
+    pub fixed_focal: Vec<String>,
+}
+
+impl CalInput {
+    /// Whether `lens` is calibrated in fixed-focal mode (D-052).
+    pub fn is_fixed_focal(&self, lens: &str) -> bool {
+        self.fixed_focal.iter().any(|l| l == lens)
+    }
 }
 
 /// The solved mount and its standard errors.
@@ -236,6 +251,9 @@ pub struct FixedPoseFit {
     pub quality: SolveQuality,
     /// The tuning frames it was solved from.
     pub frames: Vec<String>,
+    /// The full joint covariance propagated to the floor over the region
+    /// this shot's observations cover (D-054); what the gate reads.
+    pub floor_e95: Option<crate::gate::fixed::FloorE95Map>,
 }
 
 /// One frame's solved pose and fit.

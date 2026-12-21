@@ -7,6 +7,7 @@ use super::{CrownFit, FixedPoseFit, LensFit};
 use crate::CameraId;
 use crate::camera::{CameraMount, LensProfile, MountAttitude, Ptz, RadialDistortion};
 use crate::field::SurfaceModel;
+pub use crate::gate::fixed::FloorE95Map;
 use crate::geometry::{FieldPoint, ImagePoint, ImageSize};
 use crate::tracking::{PoseCovariance, SolveQuality};
 use std::collections::BTreeMap;
@@ -137,6 +138,9 @@ pub struct FixedPoseEntry {
     pub frames: Vec<String>,
     pub held_out_rms_px: Option<f64>,
     pub patches: Vec<StillnessPatch>,
+    /// The propagated floor e95 of this shot (D-054, SPEC §8.2); absent in
+    /// files written before M3-07, which then never show a fixed-pose graphic.
+    pub floor_e95: Option<FloorE95Map>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +210,9 @@ pub struct CalibrationPlan {
 pub struct PlanOptic {
     pub id: String,
     pub extender_factor: f64,
+    /// Fixed-focal mode (D-052): no sweep, exactly one locked shot; written
+    /// as `fixed_focal = true` only when set.
+    pub fixed_focal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +278,7 @@ impl FixedPoseEntry {
                 iterations: self.iterations,
             },
             frames: self.frames.clone(),
+            floor_e95: self.floor_e95.clone(),
         }
     }
 }
@@ -292,10 +300,12 @@ mod tests {
                 PlanOptic {
                     id: "lens1".into(),
                     extender_factor: 1.0,
+                    fixed_focal: false,
                 },
                 PlanOptic {
                     id: "lens2".into(),
                     extender_factor: 2.0,
+                    fixed_focal: false,
                 },
             ],
             files: vec![
@@ -438,6 +448,14 @@ mod tests {
                     texture: 23.5,
                     luma: "00003f2003ff".into(),
                 }],
+                floor_e95: Some(FloorE95Map {
+                    x0_m: -1.0,
+                    y0_m: 2.5,
+                    step_m: 0.25,
+                    nx: 2,
+                    ny: 2,
+                    e95_m: vec![0.0123, 0.000_002, f64::INFINITY, 0.5],
+                }),
             }],
             calibration: CalibrationSummary {
                 residual_px_rms: 0.25,
@@ -681,6 +699,52 @@ mod tests {
             p.optics[0].extender_factor = factor;
             plan_refuses(p, "extender_factor");
         }
+    }
+
+    /// D-052: lens2 fixed-focal with its own locked shot; lens1 keeps its sweep.
+    fn fixed_plan() -> CalibrationPlan {
+        let mut p = plan();
+        p.optics[1].fixed_focal = true;
+        p.optics[1].extender_factor = 1.0;
+        p.files[3] = PlanFile {
+            annotations: "medium.json".into(),
+            role: PlanRole::Locked,
+            optic: "lens2".into(),
+            shot: Some("medium".into()),
+        };
+        p
+    }
+
+    #[test]
+    fn fixed_focal_plan_round_trips_and_defaults_off() {
+        let p = fixed_plan();
+        let text = p.to_toml().unwrap();
+        assert_eq!(text.matches("fixed_focal = true").count(), 1, "{text}");
+        assert_eq!(CalibrationPlan::parse(&text).unwrap(), p);
+        // Plans written before D-052 carry no key and read as not fixed.
+        assert!(!plan().to_toml().unwrap().contains("fixed_focal"));
+    }
+    #[test]
+    fn fixed_focal_plan_refuses_a_sweep_and_a_second_shot() {
+        let mut p = fixed_plan();
+        p.files[0].optic = "lens2".into();
+        plan_refuses(p, "file[0].role");
+        let mut p = fixed_plan();
+        p.files.push(PlanFile {
+            annotations: "tight.json".into(),
+            role: PlanRole::Locked,
+            optic: "lens2".into(),
+            shot: Some("tight".into()),
+        });
+        plan_refuses(p, "file[4].shot");
+    }
+    #[test]
+    fn fixed_focal_optics_share_one_extender_factor() {
+        let mut p = fixed_plan();
+        p.optics[0].fixed_focal = true;
+        p.files.remove(0);
+        p.optics[0].extender_factor = 2.0;
+        plan_refuses(p, "extender_factor");
     }
 
     #[test]

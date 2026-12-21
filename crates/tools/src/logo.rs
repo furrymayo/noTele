@@ -1161,6 +1161,9 @@ mod tests {
             ("bb-ad-test.toml", "ncaa"),
             ("bb-ad-test.toml", "nfhs"),
             ("bb-ad-test.toml", "nba"),
+            ("bb-first-use.toml", "ncaa"),
+            ("bb-first-use.toml", "nfhs"),
+            ("bb-first-use.toml", "nba"),
         ] {
             let g = root.join("data/graphics").join(file);
             let options = LoadOptions {
@@ -1343,13 +1346,13 @@ mod tests {
     }
 
     /// Review round 1, F2: `--suite`'s poses wanted come from the recipes
-    /// (28 full, 5 CI), not from the poses found; a clip built to show the
+    /// (29 full, 5 CI), not from the poses found; a clip built to show the
     /// logo regions that falls out of view fails the run even when the
     /// remaining poses would satisfy a count taken from what was found.
     #[test]
     fn suite_poses_come_from_the_recipes_and_a_lost_view_fails() {
         use crate::synth::suite::{Set, Suite, clip_defs};
-        for (set, want) in [(Set::Full, 28), (Set::Ci, 5)] {
+        for (set, want) in [(Set::Full, 29), (Set::Ci, 5)] {
             let defs = clip_defs(Suite::Court, set);
             let mut t = LogoViewTally {
                 wanted: defs.iter().filter(|d| d.logo_in_view_expected()).count(),

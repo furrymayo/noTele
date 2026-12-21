@@ -8,8 +8,9 @@
 //! ticks over the file (a 90 kHz or 30 kHz track cannot hold 1001/60000 s
 //! exactly, so ffprobe's average comes out a tick off), progressive (an
 //! unrecorded field order is accepted with a note); ProRes 422 HQ, HQX
-//! 4:2:2, or H.264/HEVC 8- or 10-bit 4:2:0 or 4:2:2 at 50 Mb/s or more;
-//! legal (`tv`) or untagged range; BT.709 or untagged colour (untagged is
+//! 4:2:2, or H.264/HEVC 8- or 10-bit 4:2:0 or 4:2:2 at any bit rate (no
+//! floor since D-051: the measured rate goes into the manifest's format
+//! and a rate under [`LOW_BITRATE_NOTE_BELOW`] gets a note); legal (`tv`) or untagged range; BT.709 or untagged colour (untagged is
 //! assumed BT.709 limited range and said so in a note); square pixels; no
 //! display rotation; regular frame intervals (variable frame rate is
 //! refused from the packet timestamps, and from the rates when the average
@@ -28,8 +29,11 @@
 
 use super::probe::{MediaProbe, VideoStream};
 
-/// The lowest accepted H.264/HEVC video bit rate, bits per second.
-pub const MIN_COMPRESSED_BITRATE: u64 = 50_000_000;
+/// An H.264/HEVC video bit rate under this (bits per second) is accepted
+/// with a note, never refused (D-051 replaced D-045's 50 Mb/s floor:
+/// typical school recordings, 8-bit 4:2:0 at about 30 Mb/s, are supported
+/// input).
+pub const LOW_BITRATE_NOTE_BELOW: u64 = 20_000_000;
 /// Frame intervals may differ by this much (one tick of a 90 kHz container
 /// clock is 0.011 ms) before a file is variable frame rate. A container
 /// whose tick is coarser (QuickTime 1/600, Matroska 1/1000) cannot place a
@@ -445,23 +449,23 @@ pub fn classify(p: &MediaProbe) -> Verdict {
                         mbps(b)
                     ));
                 }
-                if b < MIN_COMPRESSED_BITRATE {
-                    out.refusals.push(format!(
-                        "{codec} at {}: too compressed for keying and annotation: record at 50 Mb/s or more, or ProRes 422 HQ",
+                // No floor (D-051): a low rate is said, never refused.
+                if b < LOW_BITRATE_NOTE_BELOW {
+                    out.notes.push(format!(
+                        "{codec} at {}: a low bit rate (under 20 Mb/s): accepted; expect more compression artefacts on painted lines and in the matte (ProRes 422 HQ or a higher rate, if the camera offers it, gives cleaner pictures)",
                         mbps(b)
                     ));
                 }
             }
-            None => out.refusals.push(format!(
-                "{codec} bit rate unknown (no header figure, no duration to compute it from): record at 50 Mb/s or more, or ProRes 422 HQ"
+            None => out.notes.push(format!(
+                "{codec} bit rate unknown (no header figure, no duration to compute it from): accepted; the manifest's format says \"bit rate unknown\""
             )),
         },
-        "" => out.refusals.push(
-            "codec not identified: record ProRes 422 HQ, or H.264/HEVC at 50 Mb/s or more"
-                .into(),
-        ),
+        "" => out
+            .refusals
+            .push("codec not identified: record ProRes 422 HQ, H.264 or HEVC".into()),
         other => out.refusals.push(format!(
-            "codec {other}: set the camera to record ProRes 422 HQ, or H.264/HEVC at 50 Mb/s or more"
+            "codec {other}: set the camera to record ProRes 422 HQ, H.264 or HEVC"
         )),
     }
 
@@ -589,6 +593,8 @@ pub fn classify(p: &MediaProbe) -> Verdict {
     if let Some(b) = out.bitrate {
         format.push(' ');
         format.push_str(&mbps(b));
+    } else if matches!(v.codec_name.as_str(), "h264" | "hevc") {
+        format.push_str(" bit rate unknown");
     }
     out.format = format;
     out

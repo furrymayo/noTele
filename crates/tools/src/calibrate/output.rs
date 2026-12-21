@@ -325,6 +325,7 @@ pub fn save(
                 frames: p.frames.clone(),
                 held_out_rms_px: None,
                 patches: vec![],
+                floor_e95: p.floor_e95.clone(),
             })
             .collect(),
         calibration: CalibrationSummary {

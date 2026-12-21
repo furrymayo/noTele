@@ -85,6 +85,7 @@ usage:
                         [--clip <clip file or synth clip dir>] [--require-split]
   notele-tools annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>]
                         [--seed <n>] [--out <file.json>] [--shot locked|moving] [--split tuning|held-out]
+                        [--marking-bias <px> [--bias-seed <n>]]
 
 <clip> is a video file or a `synth` clip directory. A video file must be in
 the internal format (ProRes 422 HQ or v210, 10-bit 4:2:2, 1080p59.94, BT.709
@@ -126,6 +127,8 @@ struct Opts {
     clip: Option<PathBuf>,
     click_error: f64,
     seed: u64,
+    marking_bias: f64,
+    bias_seed: u64,
     shot: Option<format::Shot>,
 }
 
@@ -143,6 +146,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         clip: None,
         click_error: DEFAULT_CLICK_ERROR_PX,
         seed: 1,
+        marking_bias: 0.0,
+        bias_seed: 1,
         shot: None,
     };
     let mut it = args.iter();
@@ -191,6 +196,18 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.seed = value("--seed")?
                     .parse()
                     .map_err(|_| "--seed needs a whole number".to_owned())?;
+            }
+            "--marking-bias" => {
+                o.marking_bias = value("--marking-bias")?
+                    .parse()
+                    .ok()
+                    .filter(|x: &f64| x.is_finite() && *x >= 0.0)
+                    .ok_or("--marking-bias needs a number of pixels >= 0")?;
+            }
+            "--bias-seed" => {
+                o.bias_seed = value("--bias-seed")?
+                    .parse()
+                    .map_err(|_| "--bias-seed needs a whole number".to_owned())?;
             }
             "--no-browser" => o.no_browser = true,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -827,6 +844,13 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
         o.seed,
     );
     simulate::set_shot(&mut a, o.shot);
+    if o.marking_bias > 0.0 {
+        simulate::add_marking_bias(&mut a, o.marking_bias, o.bias_seed);
+        println!(
+            "  evidence switch: shared bias per marking, normal {} px per axis, bias seed {} (M3-07; not a real annotation)",
+            o.marking_bias, o.bias_seed
+        );
+    }
     let mut problems = validate(&a, &idx);
     if std::env::var_os(simulate::KEEP_LONE_ENV).is_some() {
         // Debug: lone samples were kept on purpose (see KEEP_LONE_ENV).

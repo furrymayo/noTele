@@ -94,6 +94,7 @@ fn tuning_conversion_never_interprets_held_out_features() {
         optics: vec![PlanOptic {
             id: "optic1".into(),
             extender_factor: 1.0,
+            fixed_focal: false,
         }],
         files: vec![],
     };
@@ -158,6 +159,7 @@ fn sweep_input(
             .map(|id| PlanOptic {
                 id: id.into(),
                 extender_factor: if id == "lens1" { 1.0 } else { 2.0 },
+                fixed_focal: false,
             })
             .collect(),
         files: loaded.iter().map(|(file, _)| file.clone()).collect(),
@@ -216,4 +218,51 @@ fn optic_ids_cannot_escape_output_directory() {
         assert!(input::safe_optic(bad).is_err(), "{bad}");
     }
     assert!(input::safe_optic("lens1-x2").is_ok());
+}
+
+#[test]
+fn propagated_e95_scales_with_range_and_pose_error() {
+    use notele_core::camera::{
+        CameraModel, CameraMount, CameraPose, MountAttitude, Ptz, RadialDistortion,
+    };
+    use notele_core::field::SurfaceModel;
+    use notele_core::geometry::{FieldPoint, ImagePoint};
+    // Level head 20 m back from the floor point and 8 m up, aimed at it.
+    let cam = CameraModel {
+        mount: CameraMount {
+            camera: notele_core::CameraId("c".into()),
+            rotation_centre: FieldPoint::new(0.0, -20.0, 8.0),
+            attitude: MountAttitude {
+                roll_rad: 0.0,
+                pitch_rad: 0.0,
+            },
+            nodal_offset_m: 0.0,
+        },
+        raster: ImageSize::HD_1080,
+        principal_point: ImagePoint::new(960.0, 540.0),
+        max_valid_radius: 1.0,
+        pose: CameraPose {
+            ptz: Ptz {
+                pan_rad: 0.0,
+                tilt_rad: 8.0_f64.atan2(20.0),
+                focal_px: 3000.0,
+            },
+            distortion: RadialDistortion { k1: 0.0, k2: 0.0 },
+        },
+    };
+    let sigma = 1e-3;
+    let z = 5.991_f64.sqrt();
+    // Pan only: the floor point moves sideways by R_h * d(pan).
+    let pan = [[sigma * sigma, 0.0, 0.0], [0.0; 3], [0.0; 3]];
+    let e = acc::propagated_e95_m(&cam, &SurfaceModel::Flat, &pan, [0.0, 0.0]).unwrap();
+    assert!((e / (z * 20.0 * sigma) - 1.0).abs() < 1e-3, "{e}");
+    // Tilt only: along the line of sight, R^2 / height per radian.
+    let tilt = [[0.0; 3], [0.0, sigma * sigma, 0.0], [0.0; 3]];
+    let e = acc::propagated_e95_m(&cam, &SurfaceModel::Flat, &tilt, [0.0, 0.0]).unwrap();
+    let expected = z * (20.0_f64.powi(2) + 64.0) / 8.0 * sigma;
+    assert!((e / expected - 1.0).abs() < 1e-3, "{e} {expected}");
+    // Focal only at the image centre: no movement.
+    let focal = [[0.0; 3], [0.0; 3], [0.0, 0.0, sigma * sigma]];
+    let e = acc::propagated_e95_m(&cam, &SurfaceModel::Flat, &focal, [0.0, 0.0]).unwrap();
+    assert!(e < 1e-6, "{e}");
 }

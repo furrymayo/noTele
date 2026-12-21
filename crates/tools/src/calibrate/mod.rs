@@ -8,9 +8,10 @@ mod file_tests;
 #[cfg(test)]
 mod tests;
 
-mod acc;
+pub(crate) mod acc;
 mod cli;
 mod compare;
+pub(crate) mod confcal;
 pub mod contrast;
 mod input;
 pub mod observe;
@@ -31,6 +32,16 @@ pub fn acc_real_main(args: &[String]) -> Result<bool, String> {
     let mut all = vec!["acc-real".to_owned()];
     all.extend_from_slice(args);
     let options = cli::parse(&all)?;
+    refusal(acc::run(&options))
+}
+
+/// `eval confcal --pose fixed` on the held-out files: `eval acc-real` with
+/// each fixed pose's floor e95 map judged (T-CONFCAL, D-054).
+pub fn confcal_held_out_main(args: &[String]) -> Result<bool, String> {
+    let mut all = vec!["acc-real".to_owned()];
+    all.extend_from_slice(args);
+    let mut options = cli::parse(&all)?;
+    options.judge_map = true;
     refusal(acc::run(&options))
 }
 
@@ -57,8 +68,15 @@ fn venue(options: &cli::Options) -> Result<bool, String> {
     binding.field_digest = identity.field_digest.clone();
     let plan = input::plan(&options.annotations)?;
     let loaded = input::load(&options.annotations, &plan, &identity)?;
-    let (cal, reflections) =
+    let (mut cal, reflections) =
         input::build_input(&plan, &loaded, &crate::annotate::field_index(&sport))?;
+    if let Some(floor) = options.bias_floor_px {
+        println!(
+            "snap-bias floor overridden for this run: {floor} px (default {} px, D-049); diagnostic only",
+            cal.settings.bias_floor_px
+        );
+        cal.settings.bias_floor_px = floor;
+    }
     let fit = match notele_core::venue::solve::calibrate(&cal) {
         Ok(fit) => fit,
         Err(error) => {

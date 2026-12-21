@@ -43,7 +43,7 @@ use super::shot::{
     ShotSpec, SurfaceChoice, frame_time_s,
 };
 use super::{Args, RunResult, fileio, load_sport, prepare, resolve_preset_with, run_spec};
-use notele_core::camera::Projection;
+use notele_core::camera::{CameraModel, Projection};
 use notele_core::field::{FieldModel, MarkingClass, MarkingGeometry, Surface};
 use notele_core::geometry::ImagePoint;
 use notele_core::sport::SportDefinition;
@@ -434,6 +434,9 @@ fn court_clip_defs(set: Set) -> Vec<ClipDef> {
             court(go, "bb-nfhs", &[], 2507, 45, Static, 0, None, Crowd),
             court(go, "bb-ncaa", &[], 2508, 45, Static, 0, None, NoMarking),
             court(go, "bb-nba", &[], 2509, 45, Static, 0, None, SmallBump),
+            // M3-07 (Caleb, 2026-12-16): a 2x extender switched in on a
+            // locked shot is a camera change; the gate must drop the logo.
+            court(go, "bb-ncaa", &[], 2510, 60, Static, 0, None, Extender),
             court(am, "bb-ncaa", &[], 2601, 45, Static, 0, None, MirrorAmbig),
             court(am, "bb-nfhs", &[], 2602, 45, Static, 0, None, MirrorAmbig),
             court(am, "bb-nba", &[], 2603, 45, Static, 0, None, MirrorAmbig),
@@ -685,7 +688,7 @@ fn outside_by(field: &FieldModel, p: Xy) -> f64 {
 /// The largest per-frame median view displacement against frame 0 over
 /// frames `0..frames` (the truth's `view_displacement_px.median`); `None`
 /// when a frame's view cannot be measured.
-fn peak_view_displacement_px(spec: &ShotSpec, frames: u32) -> Option<f64> {
+pub(crate) fn peak_view_displacement_px(spec: &ShotSpec, frames: u32) -> Option<f64> {
     let cam0 = spec.camera_at(frame_time_s(0))?;
     let mut peak = 0.0_f64;
     for n in 0..frames {
@@ -694,6 +697,56 @@ fn peak_view_displacement_px(spec: &ShotSpec, frames: u32) -> Option<f64> {
         peak = peak.max(median);
     }
     Some(peak)
+}
+
+/// A step event's time half way between frames `k - 1` and `k`: outside
+/// both frames' shutter intervals (open 1/120 s centred on the frame
+/// time), so no frame mixes the two states.
+pub(crate) fn between_frames(k: u32) -> f64 {
+    0.5 * (frame_time_s(k.saturating_sub(1)) + frame_time_s(k))
+}
+
+/// The locked-camera gate-off frames (D-047 e): runs `[start, end)` of
+/// frames whose truth median view displacement against `cam0` exceeds
+/// [`LOCKED_MOVED_PX`] or cannot be measured.
+pub(crate) fn moved_runs(spec: &ShotSpec, cam0: &CameraModel, frames: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut start: Option<u32> = None;
+    for n in 0..=frames {
+        let moved = n < frames
+            && spec
+                .camera_at(frame_time_s(n))
+                .and_then(|c| shot::view_displacement_px(cam0, &c, &spec.surface))
+                .is_none_or(|(median, _)| median > LOCKED_MOVED_PX);
+        match (moved, start) {
+            (true, None) => start = Some(n),
+            (false, Some(s)) => {
+                out.push((s, n));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whip frames: runs `[start, end)` of frames whose picture centre moves
+/// faster than [`WHIP_PX_PER_FRAME`]; the gate is off there.
+pub(crate) fn whip_runs(spec: &ShotSpec, frames: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut start: Option<u32> = None;
+    for n in 0..=frames {
+        let fast = n < frames && super::centre_speed_px(spec, n) > WHIP_PX_PER_FRAME;
+        match (fast, start) {
+            (true, None) => start = Some(n),
+            (false, Some(s)) => {
+                out.push((s, n));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 const VIEW_COLS: u32 = 64;
@@ -755,10 +808,6 @@ const Y_FRACTIONS: [f64; 14] = [
 
 /// Builds a clip's shot: the generated [`ShotSpec`], edited for its kind.
 pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
-    // A step event half way between frames `k - 1` and `k`: outside both
-    // frames' shutter intervals (open 1/120 s centred on the frame time),
-    // so no frame mixes the two states.
-    let between_frames = |k: u32| 0.5 * (frame_time_s(k.saturating_sub(1)) + frame_time_s(k));
     let (mut spec, field) = prepare(sport, d.seed, d.frames, &d.options);
     let dims = coverage::field_dims(&field);
     let (hl, hw) = (dims.half_length_m, dims.half_width_m);
@@ -983,40 +1032,16 @@ pub fn build(d: &ClipDef, sport: &SportDefinition) -> Result<Built, String> {
             _ => "2x range extender switched in".to_owned(),
         };
         gate_off.clear();
-        let mut start: Option<u32> = None;
-        for n in 0..=d.frames {
-            let moved = n < d.frames
-                && spec
-                    .camera_at(frame_time_s(n))
-                    .and_then(|c| shot::view_displacement_px(&cam0, &c, &spec.surface))
-                    .is_none_or(|(median, _)| median > LOCKED_MOVED_PX);
-            match (moved, start) {
-                (true, None) => start = Some(n),
-                (false, Some(s)) => {
-                    gate_off.push((s, n, format!("{why}: view moved over {LOCKED_MOVED_PX} px")));
-                    start = None;
-                }
-                _ => {}
-            }
+        for (s, n) in moved_runs(&spec, &cam0, d.frames) {
+            gate_off.push((s, n, format!("{why}: view moved over {LOCKED_MOVED_PX} px")));
         }
     }
-    // Whip frames: gate off wherever the picture centre moves faster than
-    // WHIP_PX_PER_FRAME.
-    let mut start: Option<u32> = None;
-    for n in 0..=d.frames {
-        let fast = n < d.frames && super::centre_speed_px(&spec, n) > WHIP_PX_PER_FRAME;
-        match (fast, start) {
-            (true, None) => start = Some(n),
-            (false, Some(s)) => {
-                gate_off.push((
-                    s,
-                    n,
-                    format!("whip: picture centre over {WHIP_PX_PER_FRAME} px/frame"),
-                ));
-                start = None;
-            }
-            _ => {}
-        }
+    for (s, n) in whip_runs(&spec, d.frames) {
+        gate_off.push((
+            s,
+            n,
+            format!("whip: picture centre over {WHIP_PX_PER_FRAME} px/frame"),
+        ));
     }
     // Lighting flicker (card M2-14): court rows only.
     if let Some(f) = d.flicker {
@@ -2148,7 +2173,7 @@ mod tests {
     }
 
     /// Review round 1, F2: `eval logo --suite` wants one pose per clip not
-    /// built as a tight shot (28 full, 5 CI).
+    /// built as a tight shot (29 full, 5 CI).
     #[test]
     fn logo_poses_wanted_come_from_the_recipes() {
         let wanted = |set| {
@@ -2157,7 +2182,7 @@ mod tests {
                 .filter(|d| d.logo_in_view_expected())
                 .count()
         };
-        assert_eq!((wanted(Set::Full), wanted(Set::Ci)), (28, 5));
+        assert_eq!((wanted(Set::Full), wanted(Set::Ci)), (29, 5));
     }
 
     #[test]

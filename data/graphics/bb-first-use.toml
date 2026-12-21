@@ -1,0 +1,77 @@
+# noTele first-use test graphics file (docs/SPEC.md §9.5; D-053): one
+# generated test image in each end area, inside the floor region that the
+# medium locked framings validate (D-052: medium A sees end A, medium B sees
+# end B, each only from the end line to the top of the three-point arc). The
+# preset logo boxes of bb-test.toml are in neither medium frame, so the first
+# use places its graphic here instead. This is data: a real logo replaces the
+# image in a show's own graphics file outside git (SPEC §9.5), at the same
+# position or another one inside the same region.
+#
+# Position (court frame, SPEC §4.1: end A at -x, camera on the -y side): an
+# 8 x 8 ft box on the camera's side of the lane, from 3 ft to 11 ft in from
+# the end line and from 4 ft to 12 ft outside the lane's outside edge. On
+# `ncaa` that is x -44..-36 ft (end A) or +36..+44 ft (end B), y -18..-10 ft.
+# Clearances on `ncaa`: 3 ft from the end line, 3 ft 4 in from the lane-space
+# marks, at least 3 ft from the three-point line (`nba` at least 1 ft 10 in,
+# `nfhs` at least 8 in, where the arc is a semicircle).
+#
+# Images are never committed (SPEC §9.5, D-036 c). Regenerate them with
+#   notele-tools testimage --seed 1 --out <dir>/test-1.png              (256 x 256)
+#   notele-tools testimage --seed 2 --out <dir>/test-2.png --size 192x192
+# and point `eval logo --images <dir>` at them (default: this directory).
+# The hashes below are those of exactly those files (as in bb-test.toml).
+
+format = "notele-graphics"
+schema_version = 1
+sport = "basketball"
+
+[[image]]
+id = "test-1"
+path = "test-1.png"
+sha256 = "e301760e281ea944366859989446dd59d9663cdb86a54b949a92f07f72b91eec"
+
+[[image]]
+id = "test-2"
+path = "test-2.png"
+sha256 = "c6fd8fea93ade61b9d82c225458c8c8eb3e1d28a7c234d49487a4a492b25433f"
+
+# End A (medium A framing): reads upright for a camera on the -y side
+# (image rows run toward -y, SPEC §9.1).
+[[graphic]]
+id = 1201
+name = "first_use_logo_a"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 12
+shape = "area"
+vertices = [
+  { x = "-court_half_length_inside + 3 ft", y = "-lane_half_width_outside - 12 ft" },
+  { x = "-court_half_length_inside + 11 ft", y = "-lane_half_width_outside - 12 ft" },
+  { x = "-court_half_length_inside + 11 ft", y = "-lane_half_width_outside - 4 ft" },
+  { x = "-court_half_length_inside + 3 ft", y = "-lane_half_width_outside - 4 ft" },
+]
+image = { id = "test-1", x_min = "-court_half_length_inside + 3 ft", x_max = "-court_half_length_inside + 11 ft", y_min = "-lane_half_width_outside - 12 ft", y_max = "-lane_half_width_outside - 4 ft" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0.2
+edge_px = 1.5
+
+# End B (medium B framing): the +x mirror, the second image.
+[[graphic]]
+id = 1202
+name = "first_use_logo_b"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 12
+shape = "area"
+vertices = [
+  { x = "court_half_length_inside - 11 ft", y = "-lane_half_width_outside - 12 ft" },
+  { x = "court_half_length_inside - 3 ft", y = "-lane_half_width_outside - 12 ft" },
+  { x = "court_half_length_inside - 3 ft", y = "-lane_half_width_outside - 4 ft" },
+  { x = "court_half_length_inside - 11 ft", y = "-lane_half_width_outside - 4 ft" },
+]
+image = { id = "test-2", x_min = "court_half_length_inside - 11 ft", x_max = "court_half_length_inside - 3 ft", y_min = "-lane_half_width_outside - 12 ft", y_max = "-lane_half_width_outside - 4 ft" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0.2
+edge_px = 1.5

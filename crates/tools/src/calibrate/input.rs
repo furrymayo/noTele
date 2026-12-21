@@ -186,6 +186,12 @@ pub fn build_input(
             crown_half_width_m: (idx.extent.3 - idx.extent.2) / 2.0,
             frames,
             settings: CalSettings::DEFAULT,
+            fixed_focal: plan
+                .optics
+                .iter()
+                .filter(|o| o.fixed_focal)
+                .map(|o| o.id.clone())
+                .collect(),
         },
         reflections,
     ))

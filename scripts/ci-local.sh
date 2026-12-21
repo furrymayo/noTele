@@ -10,7 +10,9 @@
 #   3. cargo fmt --all --check
 #   4. cargo clippy --workspace --all-targets --locked -- -D warnings
 #   5. cargo test --workspace --locked, then the GPU tests
-#      (cargo test -p notele-render -- --ignored) and, when the FFmpeg CLI
+#      (cargo test -p notele-render --features process -- --include-ignored: the GPU
+#      tests and the process feature's plain tests, which the workspace run
+#      without notele-tools never builds) and, when the FFmpeg CLI
 #      is installed, the synth end-to-end T-FILEIO test (NOT RUN otherwise;
 #      CI installs it and passes --require-ffmpeg, D-025); with GStreamer,
 #      clippy and the tests of the file backend (--features file, M2-06)
@@ -236,8 +238,11 @@ fi # --- end of parts unit and tools-tests: step 5 ---
 if want unit; then # --- part unit: the rest of step 5 ---
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
-echo "--- GPU tests (notele-render, --ignored)"
-cargo test -p notele-render --locked -- --ignored
+# --include-ignored: the process feature's plain tests (degraded state,
+# thresholds, records) run nowhere else, because part unit excludes
+# notele-tools, the only crate that turns the feature on.
+echo "--- GPU tests + process tests (notele-render --features process, --include-ignored)"
+cargo test -p notele-render --features process --locked -- --include-ignored
 # The synth end-to-end test runs the T-FILEIO checks through the FFmpeg CLI,
 # a bootstrap tier-2 package that CI installs through `bootstrap.sh --ci`
 # (D-025). It runs wherever ffprobe and ffmpeg are installed and is reported

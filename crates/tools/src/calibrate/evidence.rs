@@ -245,6 +245,13 @@ pub fn sample_xy(idx: &FieldIndex, boxes: &[(f64, f64, f64, f64)]) -> Vec<Surfac
             out.push(SurfacePoint::new(p.0, p.1));
         }
     }
+    out.extend(box_xy(boxes));
+    out
+}
+
+/// 0.25 m stations round each box's perimeter (corners included).
+pub fn box_xy(boxes: &[(f64, f64, f64, f64)]) -> Vec<SurfacePoint> {
+    let mut out = Vec::new();
     for &(x0, y0, x1, y1) in boxes {
         let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)];
         for edge in corners.windows(2) {

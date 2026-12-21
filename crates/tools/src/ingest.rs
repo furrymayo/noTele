@@ -160,7 +160,8 @@ ingest <in>    bring one accepted camera file to the internal format
 
 Accepted camera files (everything else is refused with the setting to change):
   1920x1080, exactly 59.94 fps (60000/1001), progressive; ProRes 422 HQ, HQX
-  4:2:2, or H.264/HEVC 8- or 10-bit 4:2:0 or 4:2:2 at 50 Mb/s or more;
+  4:2:2, or H.264/HEVC 8- or 10-bit 4:2:0 or 4:2:2 at any bit rate (the
+  measured rate goes into the manifest; under 20 Mb/s prints a note);
   legal/video range; Rec.709 SDR (untagged colour is assumed BT.709 and said
   so). Audio is ignored, never refused.
 
