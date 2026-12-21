@@ -21,8 +21,8 @@ pub use capture::{PlateCapture, draw};
 use capture::{choose_patches, low_pass, sample_frame};
 pub use file::PlateHeaderInfo;
 pub use lighting::{
-    Fit, FitDiagnostics, LightingHold, LightingState, PatchFitDiagnostic, fit_correction,
-    fit_correction_regions, fit_correction_regions_checked,
+    Fit, FitDiagnostics, LightingHold, LightingState, PatchFitDiagnostic, PlateRangeDiagnostic,
+    fit_correction, fit_correction_regions, fit_correction_regions_checked,
     fit_correction_regions_checked_diagnostic, fit_correction_regions_diagnostic,
 };
 

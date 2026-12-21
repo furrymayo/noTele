@@ -328,6 +328,28 @@ fn checked_fit_rejects_white_marking_extrapolation_even_if_every_sensor_is_an_in
         "white marking has feasible materially different predictions: {checked:?}"
     );
     assert_eq!(checked.unsupported_reason, "unbounded_plate_prediction");
+    // R15 review F2 mechanism diagnostic: the refusal comes from
+    // extrapolating to the white texel, not from the sensor colours' budgets.
+    let params = DifferenceParams::default();
+    let (observed, detail) =
+        fit_correction_regions_checked_diagnostic(&frame, &[&view], &raw, &params).unwrap();
+    assert_eq!(
+        observed, checked,
+        "the diagnostic observes the same decision"
+    );
+    let split = detail.plate_range.expect("plate-range mechanism recorded");
+    assert_eq!(split.distance_codes, checked.prediction_distance_codes);
+    let (full, local) = (
+        split.distance_codes.unwrap(),
+        split.sensor_range_distance_codes.unwrap(),
+    );
+    assert!(full > f64::from(params.d_lo), "{full}");
+    assert!(
+        local <= f64::from(params.d_lo) && local <= full,
+        "{local} vs {full}"
+    );
+    assert_eq!(split.plate_range_codes[0][1], 940.0);
+    assert!(split.sensor_range_codes[0][1] < 940.0);
 }
 
 /// D-055 (d): lighting outside the declared family is refused with its own

@@ -118,6 +118,34 @@ fn solve(summaries: &[Summary], usable: &[bool]) -> Option<Solution> {
     Some((c, offset_only, models, spans))
 }
 
+/// The drawn plate's colour box over every valid texel, per channel.
+fn plate_ranges(views: &[&PlateView]) -> [[f64; 2]; 3] {
+    let mut ranges = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+    for view in views {
+        for (i, valid) in view.valid.iter().enumerate() {
+            if *valid != 0 {
+                for (ch, value) in [view.y[i], view.cb[i], view.cr[i]].into_iter().enumerate() {
+                    ranges[ch][0] = ranges[ch][0].min(f64::from(value));
+                    ranges[ch][1] = ranges[ch][1].max(f64::from(value));
+                }
+            }
+        }
+    }
+    ranges
+}
+
+/// The admitted sensor patches' plate colours, per channel (diagnostic).
+fn sensor_ranges(summaries: &[Summary], admitted: &[bool]) -> [[f64; 2]; 3] {
+    let mut ranges = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+    for (s, _) in summaries.iter().zip(admitted).filter(|(_, a)| **a) {
+        for (range, value) in ranges.iter_mut().zip(s.p) {
+            range[0] = range[0].min(value);
+            range[1] = range[1].max(value);
+        }
+    }
+    ranges
+}
+
 pub(super) fn fit(
     frame: &FrameView<'_>,
     views: &[&PlateView],
@@ -322,6 +350,21 @@ pub(super) fn fit(
                 // The witness is a feasibility result on exactly four joint
                 // observations, not a second point fit's estimated support.
                 d.alternative_inliers = MIN_PATCHES;
+                if let Some(params) = params {
+                    // Offline mechanism only (R15 review F2); not a decision.
+                    let ranges = plate_ranges(views);
+                    d.plate_range = Some(PlateRangeDiagnostic {
+                        plate_range_codes: ranges,
+                        sensor_range_codes: sensor_ranges(&summaries, &admitted),
+                        alternative_distance_codes: Some(feasibility::correction_distance(
+                            c,
+                            alternative,
+                            ranges,
+                            f64::from(params.w_c),
+                        )),
+                        ..PlateRangeDiagnostic::default()
+                    });
+                }
             }
             return Ok(fit);
         }
@@ -335,21 +378,26 @@ pub(super) fn fit(
         feasibility::Decision::Clear => {}
     }
     if let Some(params) = params {
-        let mut ranges = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
-        for view in views {
-            for (i, valid) in view.valid.iter().enumerate() {
-                if *valid != 0 {
-                    for (ch, value) in [view.y[i], view.cb[i], view.cr[i]].into_iter().enumerate() {
-                        ranges[ch][0] = ranges[ch][0].min(f64::from(value));
-                        ranges[ch][1] = ranges[ch][1].max(f64::from(value));
-                    }
-                }
-            }
-        }
+        let ranges = plate_ranges(views);
         let prediction = feasibility::prediction(&summaries, &admitted, c, ranges, params);
         let reason = prediction.reason;
         fit.prediction_spread_codes = Some(prediction.spread);
         fit.prediction_distance_codes = Some(prediction.distance);
+        if let Some(d) = detail.as_deref_mut() {
+            // Offline mechanism only (R15 review F2): the same check over the
+            // sensor colours alone. Never read by the decision above.
+            let sensor = sensor_ranges(&summaries, &admitted);
+            let local = feasibility::prediction(&summaries, &admitted, c, sensor, params);
+            d.plate_range = Some(PlateRangeDiagnostic {
+                plate_range_codes: ranges,
+                sensor_range_codes: sensor,
+                distance_codes: Some(prediction.distance),
+                spread_codes: Some(prediction.spread),
+                sensor_range_distance_codes: Some(local.distance),
+                sensor_range_spread_codes: Some(local.spread),
+                alternative_distance_codes: None,
+            });
+        }
         if !reason.is_empty() {
             fit.unsupported_reason = reason;
             if let Some(d) = detail {

@@ -166,3 +166,104 @@ fn reset_clean_floor_has_a_physical_material_alternative() {
     .unwrap();
     println!("CLEAN_PHYSICAL_ALTERNATIVE {report}");
 }
+
+#[test]
+#[ignore = "explicit already-opened empty-twin control only; not acceptance or tuning"]
+fn reset_empty_twin_control_reports_the_plate_range_mechanism() {
+    // R15 review F2: an identity-lit empty floor (zero occluders, no lighting
+    // change) through the checked fit, every frame. Reports, per frame, the
+    // decision, the plate-range distance against `d_lo`, the same check over
+    // the sensor colours only (residual budgets, no wood-to-paint
+    // extrapolation) and, for ambiguous frames, how far the competing
+    // explanation is from the proposal. Asserts only the control's premise.
+    let dir = PathBuf::from(std::env::var("NOTELE_RESET_TWIN_CLIP").unwrap());
+    let mut clip = crate::matte::clip::SynthClip::open(&dir).unwrap();
+    assert_eq!(
+        clip.clip["empty_floor"], true,
+        "control needs the empty twin"
+    );
+    let court = clip.clip["preset"]["name"].as_str().unwrap().to_owned();
+    let root = crate::workspace::root().unwrap();
+    let rs = crate::matte::eval::clip_regions(&clip.clip, &root.join("data/graphics/bb-test.toml"))
+        .unwrap()
+        .unwrap();
+    let preset_path = root.join(format!("data/keyer/syn-{court}.toml"));
+    let preset = crate::matte::load_preset(&preset_path).unwrap();
+    let params = preset.difference.unwrap();
+    let session = Session::from_dir(
+        Path::new(&std::env::var("NOTELE_RESET_TWIN_PLATES").unwrap()),
+        &rs,
+        &preset,
+    )
+    .unwrap();
+    let frames = clip.clip["frames"].as_u64().unwrap() as u32;
+    let mut rows = Vec::new();
+    for n in 0..frames {
+        let truth = clip.truth(n).unwrap();
+        let gain = truth
+            .get("light_gain")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        assert_eq!(gain, 1.0, "identity-lit control: frame {n}");
+        let cam = clip.camera(&truth).unwrap();
+        let (pic, hash_ok) = clip.read_frame(n, &truth).unwrap();
+        assert!(hash_ok);
+        assert!(
+            clip.matte(n).unwrap().iter().all(|m| *m == 0),
+            "frame {n} has occluders"
+        );
+        let drawn: Vec<_> = session
+            .regions
+            .iter()
+            .map(|r| plate::draw(&r.plate, &cam, &clip.surface, 0))
+            .collect();
+        let views: Vec<_> = drawn.iter().collect();
+        let frame = FrameView::Planar16(PlanarFrame {
+            width: pic.width,
+            height: pic.height,
+            y: &pic.y,
+            cb: &pic.cb,
+            cr: &pic.cr,
+        });
+        let raw = notele_matte::reference::raw_key(&frame, &session.lut);
+        let (fit, detail) =
+            plate::fit_correction_regions_checked_diagnostic(&frame, &views, &raw, &params)
+                .unwrap();
+        let range = detail.plate_range.clone().unwrap_or_default();
+        rows.push(json!({
+            "frame": n,
+            "applied": fit.correction.is_some(),
+            "reason": if fit.correction.is_some() { "" } else { detail.failure_reason },
+            "patches_used": fit.patches_used,
+            "consensus_rejected": detail.consensus_rejected,
+            "residual_budget_max_codes": detail.residual_budget_codes,
+            "distance_codes": range.distance_codes,
+            "spread_codes": range.spread_codes,
+            "sensor_range_distance_codes": range.sensor_range_distance_codes,
+            "sensor_range_spread_codes": range.sensor_range_spread_codes,
+            "alternative_distance_codes": range.alternative_distance_codes,
+            "plate_range_codes": range.plate_range_codes,
+            "sensor_range_codes": range.sensor_range_codes,
+            "proposal": detail.initial.map(|c| json!({"gain": c.gain, "offset": c.offset})),
+            "alternative": detail.alternative.map(|c| json!({"gain": c.gain, "offset": c.offset})),
+        }));
+    }
+    let report = json!({
+        "clip": dir.file_name().unwrap().to_string_lossy(),
+        "court": court,
+        "d_lo": params.d_lo,
+        "w_c": params.w_c,
+        "scope": "already-opened empty twin, identity lighting, zero occluders; control, not acceptance",
+        "frames": rows,
+    });
+    std::fs::write(
+        std::env::var("NOTELE_RESET_DIAG_OUT").unwrap(),
+        serde_json::to_string_pretty(&report).unwrap() + "\n",
+    )
+    .unwrap();
+    let applied = rows.iter().filter(|r| r["applied"] == true).count();
+    println!(
+        "EMPTY_TWIN_CONTROL {} applied {applied}/{frames}",
+        report["clip"]
+    );
+}

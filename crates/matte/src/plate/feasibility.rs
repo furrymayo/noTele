@@ -259,6 +259,28 @@ fn explanation(
     (channel, distance)
 }
 
+/// Weighted distance between two corrections over a plate colour box
+/// (offline diagnostic): each channel's |difference| is linear in the plate
+/// colour, so its maximum is at a box end, and the box is a product.
+pub(super) fn correction_distance(
+    a: Correction,
+    b: Correction,
+    ranges: [[f64; 2]; 3],
+    w_c: f64,
+) -> f64 {
+    let channel: [f64; 3] = std::array::from_fn(|ch| {
+        ranges[ch]
+            .iter()
+            .map(|v| {
+                ((f64::from(a.gain[ch]) - f64::from(b.gain[ch])) * v + f64::from(a.offset[ch])
+                    - f64::from(b.offset[ch]))
+                .abs()
+            })
+            .fold(0.0, f64::max)
+    });
+    (channel[0].powi(2) + (w_c * channel[1]).powi(2) + (w_c * channel[2]).powi(2)).sqrt()
+}
+
 #[cfg(test)]
 pub(super) fn prediction_reason(
     summaries: &[Summary],

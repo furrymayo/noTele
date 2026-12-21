@@ -56,6 +56,29 @@ pub struct FitDiagnostics {
     pub consensus_rejected: usize,
     /// Componentwise maximum over admitted patches; per-patch budgets remain available.
     pub residual_budget_codes: [f64; 3],
+    /// Offline mechanism split of a plate-range or ambiguity refusal (R15
+    /// review F2). Never read by a decision.
+    pub plate_range: Option<PlateRangeDiagnostic>,
+}
+
+/// Where a checked fit's plate-range distance comes from. Offline only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlateRangeDiagnostic {
+    /// The drawn plate's colour box, per channel, that the check covers.
+    pub plate_range_codes: [[f64; 2]; 3],
+    /// The admitted sensor patches' plate colours (natural wood).
+    pub sensor_range_codes: [[f64; 2]; 3],
+    /// The decision's distance (full plate box), compared with `d_lo`.
+    pub distance_codes: Option<f64>,
+    pub spread_codes: Option<[f64; 3]>,
+    /// The same check over the sensor colours only: what the residual
+    /// budgets allow with no extrapolation from wood to paint.
+    pub sensor_range_distance_codes: Option<f64>,
+    pub sensor_range_spread_codes: Option<[f64; 3]>,
+    /// Ambiguous frames: weighted distance between the proposal and the
+    /// feasibility witness over the full plate box (the guard does not use
+    /// a magnitude; this says how different the competing explanation is).
+    pub alternative_distance_codes: Option<f64>,
 }
 
 /// Independent per-frame fit. Patch membership is fixed at capture/draw;
