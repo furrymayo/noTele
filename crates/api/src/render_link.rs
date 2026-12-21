@@ -185,6 +185,7 @@ mod tests {
         let health = RenderHealth {
             frames_taken: 600,
             frames_not_taken: 1,
+            frames_committed: 280,
             frames_late: 20,
             frames_degraded: 300,
             degraded_entries: 5,

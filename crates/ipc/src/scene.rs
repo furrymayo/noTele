@@ -533,16 +533,20 @@ impl Wire for GateReport {
 
 /// The render's frame counters since it started
 /// ([`crate::MsgKind::RENDER_HEALTH`], newest wins; card t_18ac951a).
-/// Control differences two reports to get the degraded rate over a window:
-/// the share of taken frames that went out with graphics held off because
-/// the render had missed its deadline (SPEC §5.4). The same counters are in
-/// the render's status block (counters 0, 2, 3, 7 and 8).
+/// Control differences two reports to get the missed rate over a window:
+/// the share of frames that went out without the render's layer, so without
+/// graphics: captured frames (taken + not taken) minus those published by
+/// their deadline (committed). The same counters are in the render's status
+/// block (counters 0, 1, 2, 3, 7 and 8).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderHealth {
     /// Frames the render took from the frame ring (one record each).
     pub frames_taken: u64,
     /// Frames captured while the render was busy (never taken; out clean).
     pub frames_not_taken: u64,
+    /// Taken frames whose layer was published by its deadline (the only
+    /// frames that go out with graphics).
+    pub frames_committed: u64,
     /// Taken frames whose layer missed the deadline.
     pub frames_late: u64,
     /// Taken frames held clean by the degraded state (graphics off).
@@ -555,6 +559,7 @@ impl Wire for RenderHealth {
     fn encode(&self, w: &mut Writer) {
         w.u64(self.frames_taken)
             .u64(self.frames_not_taken)
+            .u64(self.frames_committed)
             .u64(self.frames_late)
             .u64(self.frames_degraded)
             .u64(self.degraded_entries);
@@ -563,12 +568,13 @@ impl Wire for RenderHealth {
         Ok(RenderHealth {
             frames_taken: r.u64()?,
             frames_not_taken: r.u64()?,
+            frames_committed: r.u64()?,
             frames_late: r.u64()?,
             frames_degraded: r.u64()?,
             degraded_entries: r.u64()?,
         })
     }
-    const MIN_BYTES: usize = 5 * 8;
+    const MIN_BYTES: usize = 6 * 8;
 }
 
 #[cfg(test)]
@@ -747,15 +753,17 @@ mod tests {
         let h = RenderHealth {
             frames_taken: 3_596,
             frames_not_taken: 4,
+            frames_committed: 1_495,
             frames_late: 116,
             frames_degraded: 1_985,
             degraded_entries: 33,
         };
         let b = to_vec(&h);
-        assert_eq!(b.len(), 40);
+        assert_eq!(b.len(), 48);
         assert_eq!(&b[..8], &3_596u64.to_le_bytes());
+        assert_eq!(&b[16..24], &1_495u64.to_le_bytes());
         assert_eq!(from_slice::<RenderHealth>(&b).unwrap(), h);
-        assert!(from_slice::<RenderHealth>(&b[..39]).is_err());
+        assert!(from_slice::<RenderHealth>(&b[..47]).is_err());
     }
 
     #[test]

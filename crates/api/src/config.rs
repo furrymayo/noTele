@@ -30,7 +30,8 @@
 //! [gpu]                          # optional: the GPU clock watch (card t_18ac951a, D-058)
 //! sampler = "nvidia-smi"         # or "none"
 //! min_mem_clock_mhz = 6000       # below this: alarm gpu_slow (red); justify it in a comment
-//! refuse_take = true             # default true: TAKE refused while gpu_slow
+//! refuse_take = true             # default true: TAKE refused while gpu_slow, and until the clock has held
+//! settle_ms = 10000              # default 10000 (0 to 300000): how long it must hold with the render running
 //! period_ms = 2000               # default 2000 (500 to 60000)
 //! device = 0                     # default 0: nvidia-smi's GPU index
 //! ```
@@ -68,6 +69,13 @@ pub struct ControlConfig {
 
 /// `[gpu] period_ms` default: one reading every 2 s.
 pub const DEFAULT_GPU_PERIOD_MS: u64 = 2_000;
+/// `[gpu] settle_ms` default: how long the memory clock must hold at or
+/// above the threshold, with the render connected, before TAKE. On the
+/// first-use workstation the driver's start-up P0 lasted 2.6 to 3.3 s
+/// (sampled every 0.5 s) and up to about 5 s as control saw it, then the
+/// clock fell to 810 MHz; 10 s is twice the longest, so a start-up P0 is
+/// over before TAKE can open (review r1 of card t_18ac951a, D-058).
+pub const DEFAULT_GPU_SETTLE_MS: u64 = 10_000;
 
 impl Default for ControlConfig {
     fn default() -> Self {
@@ -412,6 +420,7 @@ fn gpu_table(t: &DeTable<'_>, at: std::ops::Range<usize>, sink: &mut Sink<'_>) -
     let mut min = None;
     let mut refuse_take = true;
     let mut period_ms = DEFAULT_GPU_PERIOD_MS;
+    let mut settle_ms = DEFAULT_GPU_SETTLE_MS;
     for (k, v) in t.iter() {
         match k.get_ref().as_ref() {
             "sampler" => match string(v, "gpu.sampler", sink).as_deref() {
@@ -436,6 +445,10 @@ fn gpu_table(t: &DeTable<'_>, at: std::ops::Range<usize>, sink: &mut Sink<'_>) -
                 period_ms = integer(v, "gpu.period_ms", 500..=60_000, sink)
                     .unwrap_or(DEFAULT_GPU_PERIOD_MS as i64) as u64;
             }
+            "settle_ms" => {
+                settle_ms = integer(v, "gpu.settle_ms", 0..=300_000, sink)
+                    .unwrap_or(DEFAULT_GPU_SETTLE_MS as i64) as u64;
+            }
             other => sink.at(k.span(), format!("unknown key `gpu.{other}`")),
         }
     }
@@ -459,6 +472,7 @@ fn gpu_table(t: &DeTable<'_>, at: std::ops::Range<usize>, sink: &mut Sink<'_>) -
         min_mem_clock_mhz: min,
         refuse_take,
         period: Duration::from_millis(period_ms),
+        settle: Duration::from_millis(settle_ms),
     })
 }
 
@@ -680,12 +694,13 @@ mod tests {
                 min_mem_clock_mhz: 6000,
                 refuse_take: true,
                 period: Duration::from_millis(DEFAULT_GPU_PERIOD_MS),
+                settle: Duration::from_millis(DEFAULT_GPU_SETTLE_MS),
             })
         );
         let c = ControlConfig::from_toml_str(
             "c.toml",
             &format!(
-                "{base}[gpu]\nsampler = \"nvidia-smi\"\nmin_mem_clock_mhz = 5000\nrefuse_take = false\nperiod_ms = 1000\ndevice = 1\n"
+                "{base}[gpu]\nsampler = \"nvidia-smi\"\nmin_mem_clock_mhz = 5000\nrefuse_take = false\nperiod_ms = 1000\ndevice = 1\nsettle_ms = 15000\n"
             ),
             Path::new("/x"),
         )
@@ -694,6 +709,7 @@ mod tests {
         assert_eq!(g.sampler, GpuSampler::NvidiaSmi { gpu: 1 });
         assert!(!g.refuse_take);
         assert_eq!(g.period, Duration::from_secs(1));
+        assert_eq!(g.settle, Duration::from_secs(15));
         // "none" turns it off; no table = off.
         let c = ControlConfig::from_toml_str(
             "c.toml",
@@ -720,7 +736,7 @@ mod tests {
         let e = ControlConfig::from_toml_str(
             "c.toml",
             &format!(
-                "{base}[gpu]\nsampler = \"nvml\"\nmin_mem_clock_mhz = \"6000\"\nperiod_ms = 10\nbogus = 1\n"
+                "{base}[gpu]\nsampler = \"nvml\"\nmin_mem_clock_mhz = \"6000\"\nperiod_ms = 10\nbogus = 1\nsettle_ms = -1\n"
             ),
             Path::new("/x"),
         )
@@ -736,6 +752,10 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("unknown key `gpu.bogus`"), "{e}");
+        assert!(
+            e.contains("gpu.settle_ms: expected an integer from 0 to 300000"),
+            "{e}"
+        );
         assert!(e.contains("gpu.sampler is required"), "{e}");
     }
 

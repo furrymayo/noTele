@@ -32,13 +32,15 @@
 #   --gpu-gate    a notele-control config with a [gpu] table (default
 #                 $NOTELE_CONTROL_CONFIG): run scripts/hil/gpu-preflight.sh
 #                 against its min_mem_clock_mhz first and refuse (exit 4)
-#                 below it; without one the GPU clock is only recorded
+#                 below it or when the clock cannot be read; a config
+#                 without a [gpu] watch, or no --gpu-gate, only records it
 #
 # Exit: 0 PASS (the core ran its frames, the output was received for the same
 # span with frame count and order intact, no wrong-format ticks); 1 FAIL (a
 # check failed; the report says which); 2 usage or build error; 3 NOT RUN
 # (NDI runtime or plugin missing, or no sender to receive); 4 REFUSED (the
-# GPU memory clock is below the --gpu-gate threshold, D-058).
+# GPU memory clock is below the --gpu-gate threshold or cannot be read,
+# D-058).
 #
 # Checks (T-NDI, T-INPUT NDI variant, T-AV NDI variant; developer evidence
 # until run on NDI-LIVE):
@@ -79,7 +81,7 @@ while [ $# -gt 0 ]; do
     --reselect) reselect="$2"; shift 2 ;;
     --reselect-at) reselect_at="$2"; shift 2 ;;
     --gpu-gate) gpu_gate="$2"; shift 2 ;;
-    -h|--help) sed -n '2,59p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,61p' "$0"; exit 0 ;;
     *) echo "ndi-loop: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -139,15 +141,31 @@ say "output sender: $out_name"
 # show and a logo that keeps vanishing. With a threshold (--gpu-gate or
 # NOTELE_CONTROL_CONFIG naming a control config with [gpu]) a slow clock
 # refuses the run (exit 4); without one the clock is recorded.
+#
+# gpu_gate_check <control.toml>: runs the preflight and returns this
+# script's exit for it, 0 to go on. A config without a [gpu] watch (preflight
+# NOT RUN) goes on; a clock below the threshold (REFUSED) or one that cannot
+# be read (INCONCLUSIVE: no nvidia-smi, no memory clock) refuses, since the
+# operator asked for a gate (review r1 of card t_18ac951a). The selftest
+# (gpu-preflight-selftest.sh) runs this function from this file.
+gpu_gate_check() {
+  local rc=0 out
+  out=$(bash "${GPU_PREFLIGHT:-scripts/hil/gpu-preflight.sh}" --config "$1" 2>&1) || rc=$?
+  say "$out"
+  case "$rc" in
+    0) return 0 ;;
+    3) say "ndi-loop: no GPU gate: $1 has no [gpu] watch, so the clock is only recorded"; return 0 ;;
+    4) say "ndi-loop: REFUSED: GPU memory clock below the host threshold (above)"; return 4 ;;
+    5) say "ndi-loop: REFUSED: the GPU memory clock could not be read, so the gate cannot pass (above)"; return 4 ;;
+    *) say "ndi-loop: gpu-preflight failed with exit $rc"; return 2 ;;
+  esac
+}
 if [ -n "$gpu_gate" ]; then
   gate_rc=0
-  gate_out=$(bash scripts/hil/gpu-preflight.sh --config "$gpu_gate" --for 5 2>&1) || gate_rc=$?
-  say "$gate_out"
-  case "$gate_rc" in
-    0|3) ;;
-    4) say "ndi-loop: REFUSED: GPU memory clock below the host threshold (above)"; exit 4 ;;
-    *) say "ndi-loop: gpu-preflight failed with exit $gate_rc"; exit 2 ;;
-  esac
+  gpu_gate_check "$gpu_gate" || gate_rc=$?
+  if [ "$gate_rc" -ne 0 ]; then
+    exit "$gate_rc"
+  fi
 elif command -v nvidia-smi > /dev/null 2>&1; then
   say "gpu (no threshold; give --gpu-gate <control.toml>): $(nvidia-smi --query-gpu=pstate,clocks.mem,clocks.max.mem --format=csv,noheader 2>&1 | head -1)"
 fi

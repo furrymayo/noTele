@@ -119,10 +119,17 @@ fn run() -> Result<(), String> {
                 return Ok(());
             };
             println!(
-                "gpu watch: nvidia-smi on GPU {gpu}, every {} ms, slow below {} MHz memory clock, TAKE {} while slow; now: {}",
+                "gpu watch: nvidia-smi on GPU {gpu}, every {} ms, slow below {} MHz memory clock, TAKE {}; now: {}",
                 g.period.as_millis(),
                 g.min_mem_clock_mhz,
-                if g.refuse_take { "refused" } else { "allowed" },
+                if g.refuse_take {
+                    format!(
+                        "refused while slow and until the clock has held for {} ms with the render running",
+                        g.settle.as_millis()
+                    )
+                } else {
+                    "allowed while slow".to_owned()
+                },
                 match read_nvidia_smi(gpu) {
                     Ok(s) => format!(
                         "{} MHz ({}){}",

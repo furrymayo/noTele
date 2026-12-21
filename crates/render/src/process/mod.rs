@@ -405,11 +405,12 @@ fn status_counters(s: &RunSummary, committed: u64, late: u64) -> [u64; STATUS_CO
 }
 
 /// What the render sends control with each gate report (card t_18ac951a):
-/// the same counters as the status block, for the degraded-rate alarm.
-fn render_health(s: &RunSummary, late: u64) -> RenderHealth {
+/// the same counters as the status block, for the missed-rate alarm.
+fn render_health(s: &RunSummary, committed: u64, late: u64) -> RenderHealth {
     RenderHealth {
         frames_taken: s.frames_taken,
         frames_not_taken: s.frames_not_taken,
+        frames_committed: committed,
         frames_late: late,
         frames_degraded: s.frames_degraded,
         degraded_entries: s.degraded_entries,
@@ -505,7 +506,7 @@ pub fn run(
                     frame: last_committed.unwrap_or(FrameId(0)),
                     graphics: pipeline.gates(),
                 });
-                l.health(&render_health(&summary, late));
+                l.health(&render_health(&summary, committed, late));
             }
         }
         let Some(f) = reader.latest() else {
