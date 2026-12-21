@@ -128,7 +128,7 @@ if [ "$low" -eq 0 ]; then
 fi
 echo "gpu-preflight: REFUSED: the GPU memory clock was ${worst} MHz on ${low} of ${n} readings, below the ${min} MHz this host needs."
 echo "  At that clock the render misses its deadline on about half of all frames and the graphic is off air most of the time."
-echo "  Start the GPU keep-alive (bash scripts/hil/gpu-keepalive.sh, or its unit; docs/RUNBOOK.md 2.8a), wait 5 s, run this again."
+echo "  Start the GPU keep-alive (bash scripts/hil/gpu-keepalive.sh; docs/RUNBOOK.md 2.8a), wait 5 s, run this again."
 if [ "$report" -eq 1 ]; then
   exit 0
 fi
