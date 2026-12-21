@@ -1776,6 +1776,20 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - Anything on air. The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover. On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic.
 - Target-class timings (SPEC §5.3), which are M4-06's.
 
+## M2-15 colour support + material ambiguity (R17), gate rule (a) (R18) — measured; NOT ACCEPTED (2026-12-21)
+
+- **What changed.** Rayleigh's R16 decisions (D-055 (i)): the plate-range check runs over the plate's actual colour support (convex hull built at capture, recomputed at load; `plate_support_missing` / `plate_support_stale` refusals), and in-family ambiguity refuses only when material (some explanation more than `d_lo` from the proposal over that support), otherwise applies and is counted. Caleb's rule (a) (D-058) is now `eval matte`'s court gate: effective-output P/H judged on on-air frames, plus availability ≥ 90 % per league (NCAA, NFHS; NBA reported). Presets, budgets, family, hold, denominators and the four-clean / dual-feasible / zero-hold tests unchanged.
+- **Measured** (already-opened OCCL/GLOSS, rev3 presets, integrity 0), both rules side by side:
+
+| Sub-suite | Raw P / H % | On-air P / H % (rule a) | Availability NCAA / NFHS % | Complete-footprint output P / H % (old rule) | Rule (a) | Old rule |
+|---|---:|---:|---:|---:|---|---|
+| OCCL | 0.0943 / 1.7323 | 0.1103 / 1.4441 | 77.86 / 86.74 | 0.0817 / 21.2363 | FAIL (availability) | FAIL |
+| GLOSS | 0.4998 / 0.9108 | 0.5033 / 0.9024 | 98.56 / 100.00 | 0.4973 / 1.7031 | FAIL (on-air P) | PASS |
+
+- **Mechanism.** OCCL: the NCAA pan and NFHS mixed clips refuse 18 and 13 frames, and their identity-lit empty twins (no occluders) refuse about as many, so the loss is limited by the sensor-patch evidence, not by players. GLOSS: one clip (NCAA gloss 0.6) paints 2.45 % over occluders, dark skin over glossy floor, the raw keyer's per-clip failure since R11; the old rule only passed because two suppressed frames diluted it. The 36 / 36 rows were **not** spent, and nothing was retuned. Per-clip tables: `docs/M2-15-RESET-STATUS.md`.
+- **Timing, flagged for the target-timing work.** The checked fit costs 44.3 ms mean / 52.3 ms max per frame at the largest NCAA hull (M4 Max, release, one thread): several frame periods, so the keyer as written cannot run live. Not optimised here.
+- **Not proven.** As for R15 below, plus live timing of the lighting check.
+
 ## M2-15 joint plate-range check (R16) — measured; NOT ACCEPTED (2026-12-21)
 
 - **What changed.** Rayleigh's R15 review: the plate-range certainty check now evaluates one explanation at a time (one shared gain, that gain's shifts, joint plate-box corners) instead of combining per-channel maxima taken at different gains (F1, RED on `5e88c3b`, seeded brute-force soundness/tightness test GREEN). Identity-lit empty twins run as an explicit control with an offline mechanism split (F2). Guard, budgets, presets, `d_lo`/`w_c`, family, hold and denominators unchanged.

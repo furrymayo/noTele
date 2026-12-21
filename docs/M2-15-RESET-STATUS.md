@@ -1,9 +1,93 @@
-# M2-15 reset status: joint plate-range check (R16); availability still fails the output gates
+# M2-15 reset status: colour support and material ambiguity (R17), gate rule (a) (R18); still fails, now narrowly
 
 2026-12-21. **NOT ACCEPTED.** This supplements the unchanged predeclared
 `M2-15-RESET.md` and `data/keyer/m2-15-reset-protocol.json`. No threshold,
 preset, residual budget, hold length, denominator, seed or hold-out rule
 changed. The 36 tuning / 36 hold-out rows are still unspent and unopened.
+
+## R17/R18: Rayleigh's R16 decisions, Caleb's gate rule (a)
+
+**What changed.** R17 (`c49130d`, `5dd0c4a`, `8a6b73c`) implements Rayleigh's
+two R16 decisions, recorded as D-055 (i): the plate-range check runs over the
+plate's actual colour support (exact convex hull of valid texel colours,
+built at capture, recomputed at load; refusals `plate_support_missing` /
+`plate_support_stale`), and in-family ambiguity refuses only when some
+feasible in-family explanation is more than `d_lo` (`w_c` weighted) from the
+proposal over that support; otherwise the frame applies and is counted
+(`immaterial_ambiguity_frames`). R18 makes Caleb's rule (a) the court gate in
+`eval matte` (D-058): P/H on on-air frames plus availability ≥ 90 % per
+league (NCAA, NFHS; NBA reported), the complete-footprint rule still reported.
+
+Tests (R17): soundness of the support bound against every actual colour and a
+dense-`g` brute force (10 seeded cases, a half-vertex mutant goes RED);
+immaterial dual applies and is counted, material dual refuses and alarms,
+`d_lo` ∓ 0.01 around the largest in-family distance flips refuse/apply; RED on
+`8589c4a` for the immaterial dual (`ambiguous_majority`) and the box-corner
+fixture (`unbounded_plate_prediction`, 40.38 vs `d_lo` 37.75; support 35.11).
+The four-clean boundary, dual-feasible and zero-hold tests are unchanged and
+pass. Tests (R18): suppress-to-clean fails on availability, always-on dirty
+fails on quality, availability per league at the 0.90 edge, NBA reported
+only, unknown league gated.
+
+**Re-measured** once (same already-opened OCCL/GLOSS set, rev3 presets and
+plates, binary at `8a6b73c`, integrity 0). Percentages; "on air" = rule (a):
+
+| Sub-suite | Raw P | Raw H | Raw R (ungated) | Output P / H, complete footprint | Output P / H, on air | Availability NCAA / NFHS / NBA |
+|---|---:|---:|---:|---:|---:|---:|
+| OCCL R16 | 0.094078 | 1.732399 | 40.897 | 0.030724 / 63.849430 | — | 33.85 / 0.00 / 0.00 |
+| OCCL R17 | 0.094253 | 1.732339 | 40.868 | 0.081710 / 21.236275 | 0.110252 / 1.444129 | **77.86 / 86.74** / 0.00 |
+| GLOSS R16 | 0.499609 | 0.910961 | 81.146 | 0.302195 / 28.239123 | — | 79.14 / 0.00 / — |
+| GLOSS R17 | 0.499822 | 0.910806 | 81.111 | 0.497333 / 1.703061 | **0.503299** / 0.902429 | 98.56 / 100.00 / — |
+
+| Sub-suite | Current rule (complete footprint) | Rule (a), D-058 |
+|---|---|---|
+| OCCL | FAIL (output H 21.24 %) | **FAIL**: on-air P/H pass; availability NCAA 77.86 %, NFHS 86.74 % < 90 % |
+| GLOSS | PASS (output P 0.4973 %, H 1.70 %) | **FAIL**: on-air P 0.5033 % > 0.5 %; availability passes |
+
+The 36/36 rows were **not** spent: rule (a) does not pass.
+
+**Mechanism.**
+- OCCL availability: two clips. `ncaa-pan-s2303` is 61.34 % available
+  (refused: 13 material ambiguity, 5 plate-range); `nfhs-mixed-s2302` is
+  86.74 % (10 / 3). The identity-lit empty twins of the same two clips, with
+  no occluder at all, refuse almost as much: 60.43 % (7 / 12) and 82.79 %
+  (3 / 14). So the loss is evidence-limited, not player-caused: on those
+  frames the sensor patches in view (pan: at least 11 used, mean 17.9) leave
+  in-family explanations more than `d_lo` apart over the plate's colours
+  (pan distances up to 40.4 against `d_lo` 32). The two static OCCL clips are
+  100 %; NBA (data-only) stays 0 %.
+- GLOSS on-air P: one clip. `ncaa-static-g60-s2403` paints 2.45 % of its
+  footprint over occluders (27 % of its occluder pixels), identical in raw and
+  output; dark skin over glossy floor is 83 % of the sub-suite's P. This is
+  the raw keyer's colour/difference contrast, the per-clip failure reported
+  since R11, not the lighting guard. Under the complete-footprint rule the two
+  suppressed `g100` frames add P-free footprint to the denominator, which is
+  what keeps that rule at 0.4973 %; rule (a) removes them and P lands at
+  0.5033 %.
+- Neither is a threshold or guard question that R17/R18 may change. No
+  retuning was done to reach the gate.
+
+| Clip | Avail. | On-air P / H | Raw P / H | Refused: material amb. / plate-range | Immaterial amb. | Support distance min–mean–max |
+|---|---:|---:|---:|---:|---:|---:|
+| OCCL nba-static-s2304 (data) | 0.00 | — | 0.0764 / 4.2495 | 14 / 31 | 0 | 57.2–60.8–65.7 |
+| OCCL ncaa-pan-s2303 | 61.34 | 0.0489 / 1.513 | 0.0422 / 1.5311 | 13 / 5 | 14 | 20.7–28.6–40.4 |
+| OCCL ncaa-static-s2301 | 100.00 | 0.2228 / 1.208 | 0.2228 / 1.2075 | 0 / 0 | 27 | 23.1–26.0–28.8 |
+| OCCL nfhs-mixed-s2302 | 86.74 | 0.0700 / 1.561 | 0.0654 / 1.5820 | 10 / 3 | 31 | 53.9–60.3–71.7 |
+| GLOSS ncaa-pan-g100-s2410 | 100.00 | 0.0070 / 0.098 | 0.0070 / 0.0983 | 0 / 0 | 1 | 19.5–22.3–26.6 |
+| GLOSS ncaa-static-g0-s2401 | 100.00 | 0.0000 / 1.164 | 0.0000 / 1.1642 | 0 / 0 | 0 | 23.9–25.6–28.1 |
+| GLOSS ncaa-static-g100-s2404 | 95.56 | 0.2618 / 1.425 | 0.2595 / 1.4330 | 0 / 0 (2 suppressed) | 5 | 19.6–20.8–22.2 |
+| GLOSS ncaa-static-g30-s2402 | 100.00 | 0.1100 / 1.869 | 0.1100 / 1.8694 | 0 / 0 | 9 | 22.1–23.9–26.4 |
+| GLOSS ncaa-static-g60-s2403 | 100.00 | **2.4547** / 0.848 | 2.4547 / 0.8484 | 0 / 0 | 24 | 21.2–23.4–28.8 |
+| GLOSS nfhs-static-g80-s2406 | 100.00 | 0.0114 / 0.216 | 0.0114 / 0.2159 | 0 / 0 | 26 | 55.0–58.1–62.6 |
+
+Identity-lit empty twins (control): OCCL availability NCAA 77.35 %, NFHS
+82.79 %, NBA 0 %; GLOSS 100 % on every clip (was 0 % on NFHS g80 in R16).
+
+**Timing (flagged, not optimised here).** The checked fit costs 44.3 ms mean /
+52.3 ms max per frame at the largest NCAA hull pair (M4 Max, release, one
+thread; the R16 box check was 41.3 / 61.9 ms on the same clip). That is
+several frame periods at 59.94 Hz: the keyer as written cannot run live. The
+figure goes to the target-timing work; it is not proven and not fixed here.
 
 ## R16: Rayleigh's R15 review (F1, F2)
 
@@ -199,6 +283,10 @@ end-A medium (small-sample, not yet run).
 
 ## Verification
 
+R18: see the R18 entry in `docs/STATUS.md` for the final-head gates (the
+eval change is gate logic only; the numbers above were re-produced at the
+final head).
+
 R16 at `d28dcaa` (code head; the docs commit after it changes no code):
 release workspace 998 pass / 0 fail / 69 ignored (matte 85 / 1 ignored,
 tools 363 / 18 ignored); clippy `-D warnings`, rustfmt, hygiene (360 files)
@@ -228,6 +316,8 @@ its failed receipt is retained.
 
 ## Not proven
 
+Live timing of the lighting check (44.3 ms mean / 52.3 ms max per frame on an
+M4 Max, several frame periods; goes to the target-timing work).
 Fresh medium A/B quality and the declared tuning/hold-out run; real T-MATTE
 on the M2-13b delivery (small sample; the delivery is final, no reshoot);
 the family on real footage; medium-B plate coverage; real contact-sheet
