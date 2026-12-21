@@ -226,12 +226,12 @@ sudo nvidia-smi -rgc
    nohup bash scripts/hil/gpu-keepalive.sh > ~/gpu-keepalive.log 2>&1 &
    ```
    Stop it with `kill` on the pid it prints; the clock falls back to 810 MHz within about 1.5 s. Until M6-03 ships the units, it is a manual step like the clocks above. What it costs is in docs/STATUS.md (about 18 W more at idle, no measured effect on the output's timing).
-2. Give the control process its `[gpu]` table (docs/control/COMPANION.md §2): with it, `notele-control` reads the clock every 2 s, raises the red alarm `gpu_slow` below `min_mem_clock_mhz` and refuses TAKE (409 `gpu_slow`) until it clears, and `--check` prints the clock it reads.
-3. Before going live, the gate (exit 0 PASS, 4 REFUSED with the clock named, 3 NOT RUN):
+2. Give the control process its `[gpu]` table (docs/control/COMPANION.md §2): with it, `notele-control` reads the clock every 2 s, raises the red alarm `gpu_slow` below `min_mem_clock_mhz` and refuses TAKE (409 `gpu_slow`) until it clears, and `--check` prints the clock it reads. After the render starts or reconnects, TAKE is also refused (409 `gpu_settling`) until the clock has held at or above the threshold for `settle_ms` (10 s here): for the first seconds the driver runs the clock fast whatever it will do next, so an early reading proves nothing. Wait for `gpu_take_block` in `/health` to read `null`.
+3. Before going live, the gate (exit 0 PASS, 4 REFUSED with the clock named, 5 INCONCLUSIVE: the clock could not be read, do not go live; 3 NOT RUN: the config has no `[gpu]` watch). It watches for `settle_ms` (10 s here), longer than the driver's start-up P0, so it can run as soon as the engine is up:
    ```sh
    bash scripts/hil/gpu-preflight.sh --config /path/to/control.toml
    ```
-   `scripts/hil/ndi-loop.sh --gpu-gate /path/to/control.toml` runs the same gate first and refuses its run (exit 4) on a slow clock.
+   `scripts/hil/ndi-loop.sh --gpu-gate /path/to/control.toml` runs the same gate first and refuses its run (exit 4) on a slow or unreadable clock.
 
 The threshold lives in the control config, not in code: `min_mem_clock_mhz = 6000` on this host, because its memory clock has only the steps 405, 810, 5001 and 6501 MHz and the render meets its deadlines only at the top one. Another GPU needs its own number, measured the same way (STATUS has the method).
 
@@ -479,13 +479,13 @@ The exact sequence for the day Caleb's court clips arrive (card M2-13b runs it).
 
 Written by M6-04. Signal and reference status, latency `L`, calibration validity per camera, gate state on a known shot, keyer preset per light.
 
-On the first-use workstation, before anything else: the GPU keep-alive is running and `bash scripts/hil/gpu-preflight.sh --config <control.toml>` says PASS (§2.8a, D-058). A REFUSED here means the render would be degraded on about half of all frames: do not go live.
+On the first-use workstation, before anything else: the GPU keep-alive is running and `bash scripts/hil/gpu-preflight.sh --config <control.toml>` says PASS (§2.8a, D-058; it watches 10 s, longer than the driver's start-up P0, so it can run as soon as the engine is up). A REFUSED here means the render would be degraded on about half of all frames, and an INCONCLUSIVE means the clock could not be read: do not go live on either.
 
 ## 5. During the show
 
 Button panel (first use, M5-10): docs/control/COMPANION.md has the `notele-control` config, the Companion generic-HTTP connection and the five keys (TAKE 8, OUT 16, CLEAN 32, NORMAL 31, SEEN 24). CLEAN works with the render down; NORMAL leaves every graphic out until TAKE.
 
-GPU SLOW: the red alarm `gpu_slow` (memory clock below the host threshold; TAKE refused) or `render_degraded` (the render is sending more than 5 % of taken frames without graphics over the last 10 s) means the logo will keep vanishing. Check the keep-alive is still running (§2.8a), restart it if not, and wait for the alarm to clear before TAKE.
+GPU SLOW: the red alarm `gpu_slow` (memory clock below the host threshold; TAKE refused) or `render_degraded` (more than 5 % of the frames over the last 10 s went out without graphics: not taken, late or degraded) means the logo will keep vanishing. Check the keep-alive is still running (§2.8a), restart it if not, and wait for the alarm to clear and `gpu_take_block` in `/health` to read `null` (the clock has held for `settle_ms`) before TAKE. A TAKE refused with `gpu_settling` just means "not held long enough yet": wait the seconds its message gives and press again.
 
 Written by M6-04. Alarms and what each means (SPEC §17.2), operator re-seed, preset switching, what a faded line means (the system is being careful, SPEC §8).
 
