@@ -94,6 +94,206 @@ fn bounded_subset_work_exhaustion_refuses_instead_of_certifying() {
 }
 
 #[test]
+fn per_channel_extremes_at_different_gains_are_not_one_explanation() {
+    // R15 review F1. Four identical patches: Y plate 400 read 405, Cb at
+    // neutral read 517, Cr at neutral read 512 (budget 6 each). The family
+    // admits g in about [0.9732, 1.0565]. Over the plate box Y 400..940,
+    // Cb 300..512, Cr 512: Y's worst case (about 41.5 codes at Y 940) needs
+    // g at the top of the interval, Cb's (about 16.7 at Cb 300) needs g at
+    // the bottom. One explanation has one g: the joint worst case is about
+    // 50.4 (top of the interval, Cb 13.0 there), not
+    // sqrt(41.5^2 + (2*16.7)^2 + (2*6)^2) = 54.6 from mixing two gains.
+    let s = vec![summary([400.0, 512.0, 512.0], [405.0, 517.0, 512.0]); 4];
+    let ranges = [[400.0, 940.0], [300.0, 512.0], [512.0, 512.0]];
+    let params = DifferenceParams {
+        d_lo: 52.5,
+        d_hi: 105.0,
+        w_c: 2.0,
+        ..DifferenceParams::default()
+    };
+    let p = prediction(&s, &[true; 4], Correction::IDENTITY, ranges, &params);
+    assert!(
+        (50.3..=50.6).contains(&p.distance),
+        "joint distance {} (spread {:?})",
+        p.distance,
+        p.spread
+    );
+    assert_eq!(p.reason, "", "one explanation is within d_lo");
+    // The per-channel split stays reported, as a diagnostic only: combining
+    // it would refuse.
+    assert!((p.spread[0] - 41.5).abs() < 0.1, "{:?}", p.spread);
+    assert!((p.spread[1] - 16.7).abs() < 0.1, "{:?}", p.spread);
+    let mixed =
+        (p.spread[0].powi(2) + 4.0 * p.spread[1].powi(2) + 4.0 * p.spread[2].powi(2)).sqrt();
+    assert!(mixed > 52.5, "{mixed}");
+}
+
+/// Deterministic xorshift64*, test-only, so the brute-force cases are fixed.
+struct Rng(u64);
+impl Rng {
+    fn unit(&mut self) -> f64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.unit()
+    }
+}
+
+#[test]
+fn joint_bound_is_never_exceeded_by_brute_force_sampling_and_is_tight() {
+    // R15 review F1 (b). Independent of the production envelope and
+    // breakpoint code: an in-family explanation is any (g, sY, sCb, sCr) with
+    // g in the family range, |s| within the family bound, and every patch of
+    // some admitted four-subset within its budget in every channel. Sample a
+    // dense g grid, both shift extremes plus interior shifts, and box corners
+    // plus interior plate colours; the weighted distance must never exceed
+    // the computed bound (soundness), and the densest samples must come within
+    // a grid-step allowance of it (no gross over-bounding).
+    let mut rng = Rng(0x5eed_2026_1221);
+    let mut checked = 0;
+    for case in 0..12 {
+        let truth_g = rng.range(0.93, 1.07);
+        let truth_s = [
+            rng.range(-4.0, 4.0),
+            rng.range(-12.0, 12.0),
+            rng.range(-12.0, 12.0),
+        ];
+        let mut s = Vec::new();
+        for k in 0..6 {
+            let p = [
+                rng.range(300.0, 760.0),
+                rng.range(430.0, 600.0),
+                rng.range(430.0, 600.0),
+            ];
+            let mut f = [0.0; 3];
+            let mut mad = [0.0; 3];
+            for ch in 0..3 {
+                let pivot = FAMILY_PIVOT[ch];
+                f[ch] = pivot + truth_g * (p[ch] - pivot) + truth_s[ch] + rng.range(-4.0, 4.0);
+                mad[ch] = rng.range(0.0, 2.0);
+            }
+            if k == 5 && case % 2 == 0 {
+                // A coherent occluder: some subsets are infeasible.
+                f[0] += rng.range(15.0, 40.0);
+            }
+            s.push(Summary { p, f, mad });
+        }
+        let g = rng.range(0.97, 1.03);
+        let candidate = Correction {
+            gain: [g as f32; 3],
+            offset: std::array::from_fn(|ch| {
+                (FAMILY_PIVOT[ch] * (1.0 - g) + truth_s[ch] + rng.range(-2.0, 2.0)) as f32
+            }),
+        };
+        let ranges = [
+            [rng.range(64.0, 400.0), rng.range(600.0, 940.0)],
+            [rng.range(380.0, 500.0), rng.range(520.0, 650.0)],
+            [rng.range(380.0, 500.0), rng.range(520.0, 650.0)],
+        ];
+        let w_c = [0.5_f32, 1.0, 2.0][case % 3];
+        let params = DifferenceParams {
+            d_lo: 1.0e6,
+            d_hi: 2.0e6,
+            w_c,
+            ..DifferenceParams::default()
+        };
+        let bound = prediction(&s, &[true; 6], candidate, ranges, &params).distance;
+        assert!(bound.is_finite(), "case {case}");
+        let w = f64::from(w_c);
+        let mut sampled = f64::NEG_INFINITY;
+        const STEPS: usize = 4000;
+        for subset in [
+            [0, 1, 2, 3],
+            [0, 1, 2, 4],
+            [0, 1, 2, 5],
+            [0, 1, 3, 4],
+            [0, 1, 3, 5],
+            [0, 1, 4, 5],
+            [0, 2, 3, 4],
+            [0, 2, 3, 5],
+            [0, 2, 4, 5],
+            [0, 3, 4, 5],
+            [1, 2, 3, 4],
+            [1, 2, 3, 5],
+            [1, 2, 4, 5],
+            [1, 3, 4, 5],
+            [2, 3, 4, 5],
+        ] {
+            for step in 0..=STEPS {
+                let g =
+                    FAMILY_GAIN[0] + (FAMILY_GAIN[1] - FAMILY_GAIN[0]) * step as f64 / STEPS as f64;
+                // Exact shift interval per channel at this g (no rounding).
+                let mut interval = [[0.0; 2]; 3];
+                let mut feasible = true;
+                for ch in 0..3 {
+                    let (pivot, sigma) = (FAMILY_PIVOT[ch], FAMILY_SHIFT[ch]);
+                    let (mut lo, mut hi) = (-sigma, sigma);
+                    for i in subset {
+                        let budget = 6.0 + 1.4826 * s[i].mad[ch];
+                        let fit = s[i].f[ch] - pivot - g * (s[i].p[ch] - pivot);
+                        lo = lo.max(fit - budget);
+                        hi = hi.min(fit + budget);
+                    }
+                    feasible &= lo <= hi;
+                    interval[ch] = [lo, hi];
+                }
+                if !feasible {
+                    continue;
+                }
+                checked += 1;
+                // Corners (both shift extremes x both plate ends per channel),
+                // then a few interior points of the explanation and the box.
+                let mut points = Vec::new();
+                for corner in 0..64 {
+                    points.push(std::array::from_fn::<_, 3, _>(|ch| {
+                        let shift = interval[ch][(corner >> (2 * ch)) & 1];
+                        let value = ranges[ch][(corner >> (2 * ch + 1)) & 1];
+                        (shift, value)
+                    }));
+                }
+                for _ in 0..4 {
+                    points.push(std::array::from_fn(|ch| {
+                        (
+                            rng.range(interval[ch][0], interval[ch][1]),
+                            rng.range(ranges[ch][0], ranges[ch][1]),
+                        )
+                    }));
+                }
+                for point in points {
+                    let mut sum = 0.0;
+                    for ch in 0..3 {
+                        let (shift, value) = point[ch];
+                        let pivot = FAMILY_PIVOT[ch];
+                        let other = pivot + g * (value - pivot) + shift;
+                        let proposed =
+                            f64::from(candidate.gain[ch]) * value + f64::from(candidate.offset[ch]);
+                        let weight = if ch == 0 { 1.0 } else { w };
+                        sum += (weight * (other - proposed)).powi(2);
+                    }
+                    let distance = sum.sqrt();
+                    assert!(
+                        distance <= bound,
+                        "case {case}: sampled {distance} > bound {bound} at g {g}"
+                    );
+                    sampled = sampled.max(distance);
+                }
+            }
+        }
+        // Grid step 5e-5 in g; the distance moves under 4096 * 3 codes per
+        // unit gain with w_c <= 2, so at most about 0.6 codes between samples.
+        eprintln!("brute-force case {case}: bound {bound:.4} sampled {sampled:.4}");
+        assert!(
+            sampled >= bound - 0.7,
+            "case {case}: bound {bound} not approached (sampled {sampled})"
+        );
+    }
+    assert!(checked > 10_000, "too few feasible samples: {checked}");
+}
+
+#[test]
 fn vertex_range_covers_the_family_extremes_and_conditions_release() {
     // D-055: four patches at Y 400 (budget 6) admit g in about [0.958, 1.042]
     // with |sY| <= 8, so the prediction at Y 940 spans [911.5, 968.5]
@@ -101,10 +301,17 @@ fn vertex_range_covers_the_family_extremes_and_conditions_release() {
     // D-050's box spanned at least [664, 1486] here.
     let s = vec![summary([400.0, 480.0, 520.0], [400.0, 480.0, 520.0]); 4];
     let gain = joint_gain(&s, [0, 1, 2, 3]).unwrap();
-    let points = vertices(&s, [0, 1, 2, 3], 0, gain).unwrap();
-    let at = |p: &[f64; 2]| 64.0 + p[0] * (940.0 - 64.0) + p[1];
-    let lo = points.iter().map(at).fold(f64::INFINITY, f64::min);
-    let hi = points.iter().map(at).fold(f64::NEG_INFINITY, f64::max);
+    // Every in-family explanation's Y prediction at 940: each candidate gain
+    // with both ends of its shift interval (the extremes of a linear
+    // function over the explanation set).
+    let at: Vec<f64> = candidate_gains(&s, [0, 1, 2, 3], gain)
+        .into_iter()
+        .flat_map(|g| {
+            shift_interval(&s, [0, 1, 2, 3], 0, g).map(|shift| 64.0 + g * (940.0 - 64.0) + shift)
+        })
+        .collect();
+    let lo = at.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = at.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     assert!(lo <= 911.6 && hi >= 968.4, "covers: {lo}..{hi}");
     assert!(lo >= 911.4 && hi <= 968.6, "family-bounded: {lo}..{hi}");
     let params = DifferenceParams {

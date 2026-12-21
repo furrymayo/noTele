@@ -143,57 +143,120 @@ pub(super) fn competing(
     Decision::Clear
 }
 
-/// Linear constraints a*gain + b*shift <= c, rounded outwards, for one
-/// channel over the joint (all-channel) gain interval. A bounded nonempty
-/// intersection has vertices, including degenerate boundaries.
-fn vertices(
+/// The shifts this subset admits in one channel at ONE shared gain `g`:
+/// `[max(-sigma, max_i lower_i(g)), min(sigma, min_i upper_i(g))]`, rounded
+/// outwards. At an outward-rounded end of the joint gain interval the two
+/// envelopes may touch or cross by roundoff; both are then covered.
+fn shift_interval(
     summaries: &[Summary],
-    subset: [usize; 4],
+    subset: [usize; MIN_PATCHES],
     ch: usize,
-    gain: [f64; 2],
-) -> Option<Vec<[f64; 2]>> {
+    g: f64,
+) -> [f64; 2] {
     let (pivot, sigma) = (FAMILY_PIVOT[ch], FAMILY_SHIFT[ch]);
-    let mut planes = vec![
-        [1.0, 0.0, gain[1]],
-        [-1.0, 0.0, -gain[0]],
-        [0.0, 1.0, sigma],
-        [0.0, -1.0, sigma],
-    ];
+    let (mut lo, mut hi) = (-sigma, sigma);
+    let mut scale = sigma;
     for i in subset {
-        let s = summaries[i];
+        let s = &summaries[i];
         let budget = NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch];
         let (x, y) = (s.p[ch] - pivot, s.f[ch] - pivot);
-        planes.extend([[x, 1.0, y + budget], [-x, -1.0, -y + budget]]);
+        lo = lo.max(y - budget - g * x);
+        hi = hi.min(y + budget - g * x);
+        scale = scale.max(y.abs() + budget + (g * x).abs());
     }
-    for plane in &mut planes {
-        let margin = 256.0 * f64::EPSILON * (1.0 + plane[0].abs() + plane[2].abs());
-        plane[2] += margin;
-    }
-    let mut result = Vec::new();
-    for (i, a) in planes.iter().enumerate() {
-        for b in &planes[i + 1..] {
-            let determinant = a[0] * b[1] - b[0] * a[1];
-            if determinant == 0.0 {
-                continue;
+    let margin = 256.0 * f64::EPSILON * (1.0 + scale);
+    [lo.min(hi) - margin, hi.max(lo) + margin]
+}
+
+/// The shared gains at which one explanation's weighted plate-range distance
+/// can peak: the ends of the subset's joint gain interval plus every point
+/// inside it where some channel's lower or upper shift envelope changes its
+/// active line (a superset: every pairwise crossing of the envelope's lines,
+/// the shift bound included).
+///
+/// Why this is exact: between consecutive candidates both envelopes of every
+/// channel are linear in g, so each (plate corner, envelope) difference is
+/// linear in g, a channel's largest |difference| is a maximum of absolute
+/// linear functions (convex, non-negative), its square is convex, and the
+/// weighted sum of squares is convex. A convex function on an interval peaks
+/// at an end.
+fn candidate_gains(
+    summaries: &[Summary],
+    subset: [usize; MIN_PATCHES],
+    gain: [f64; 2],
+) -> Vec<f64> {
+    let mut gains = vec![gain[0], gain[1]];
+    for ch in 0..3 {
+        let (pivot, sigma) = (FAMILY_PIVOT[ch], FAMILY_SHIFT[ch]);
+        for side in [-1.0, 1.0] {
+            // Envelope lines c - g x: the shift bound, then one per patch.
+            let mut lines = vec![(side * sigma, 0.0)];
+            for i in subset {
+                let s = &summaries[i];
+                let budget = NOISE_FLOOR_CODES + NORMAL_MAD * s.mad[ch];
+                lines.push((s.f[ch] - pivot + side * budget, s.p[ch] - pivot));
             }
-            let point = [
-                (a[2] * b[1] - b[2] * a[1]) / determinant,
-                (a[0] * b[2] - b[0] * a[2]) / determinant,
-            ];
-            if point.iter().any(|v| !v.is_finite()) {
-                return None;
-            }
-            if planes.iter().all(|p| {
-                let roundoff = 256.0
-                    * f64::EPSILON
-                    * (1.0 + (p[0] * point[0]).abs() + (p[1] * point[1]).abs() + p[2].abs());
-                p[0] * point[0] + p[1] * point[1] <= p[2] + roundoff
-            }) {
-                result.push(point);
+            for (k, a) in lines.iter().enumerate() {
+                for b in &lines[k + 1..] {
+                    if a.1 != b.1 {
+                        let g = (a.0 - b.0) / (a.1 - b.1);
+                        if g > gain[0] && g < gain[1] {
+                            gains.push(g);
+                        }
+                    }
+                }
             }
         }
     }
-    (!result.is_empty()).then_some(result)
+    gains
+}
+
+/// Absolute allowance (codes) for evaluating the distance at a computed
+/// rather than exact envelope breakpoint. The distance is Lipschitz in g with
+/// a constant below 4096 codes per unit gain, and a crossing's computed gain
+/// is off by about `eps * |c| / |dx|`; for nearly parallel lines (small dx)
+/// the envelope instead differs from either line by at most `|dx|` times the
+/// interval width. The worse of the two is below 1e-4 codes for 10-bit
+/// inputs; 1e-3 codes leaves a factor of ten and is invisible next to `d_lo`.
+const BREAKPOINT_ALLOWANCE_CODES: f64 = 1e-3;
+
+/// One explanation (subset, shared g): per-channel largest |explanation -
+/// proposal| over the plate box corners and that g's shift interval, and the
+/// weighted distance of that single explanation. For a fixed g the box and
+/// the shifts are products over channels, so the per-channel maxima ARE the
+/// joint corner maximum at this g.
+fn explanation(
+    summaries: &[Summary],
+    subset: [usize; MIN_PATCHES],
+    g: f64,
+    candidate: Correction,
+    ranges: [[f64; 2]; 3],
+    w_c: f64,
+) -> ([f64; 3], f64) {
+    let mut channel = [0.0_f64; 3];
+    for (ch, worst) in channel.iter_mut().enumerate() {
+        let pivot = FAMILY_PIVOT[ch];
+        for shift in shift_interval(summaries, subset, ch, g) {
+            for value in ranges[ch] {
+                let proposed =
+                    f64::from(candidate.gain[ch]) * value + f64::from(candidate.offset[ch]);
+                let other = pivot + g * (value - pivot) + shift;
+                let difference = (other - proposed).abs();
+                if !difference.is_finite() {
+                    // f64::max would drop a NaN; refuse instead.
+                    *worst = f64::INFINITY;
+                    continue;
+                }
+                // Account for evaluating a linear extremum in floating point.
+                let rounding = 512.0 * f64::EPSILON * (1.0 + other.abs() + proposed.abs())
+                    + BREAKPOINT_ALLOWANCE_CODES;
+                *worst = worst.max(difference + rounding);
+            }
+        }
+    }
+    let distance =
+        (channel[0].powi(2) + (w_c * channel[1]).powi(2) + (w_c * channel[2]).powi(2)).sqrt();
+    (channel, distance)
 }
 
 #[cfg(test)]
@@ -208,20 +271,23 @@ pub(super) fn prediction_reason(
 }
 
 /// The plate-range decision plus how far in-family explanations spread from
-/// the proposal (diagnostic: which channel drives a refusal).
+/// the proposal.
 pub(super) struct Prediction {
     pub reason: &'static str,
-    /// Per channel, the largest |explanation - proposal| over the drawn
-    /// plate's range and every admitted four-patch subset examined.
+    /// Diagnostic only, never compared with `d_lo`: per channel, the largest
+    /// |explanation - proposal| over the drawn plate's range, every shared
+    /// gain and every admitted four-patch subset examined. Different channels'
+    /// maxima may come from different explanations.
     pub spread: [f64; 3],
-    /// The weighted distance compared with `d_lo`.
+    /// The weighted distance compared with `d_lo`: the largest over single
+    /// explanations (one subset, one g, its shifts) of the weighted distance
+    /// at the plate box's worst joint corner (R15 review F1).
     pub distance: f64,
 }
 
-/// Decision identical to stopping at the first refusal (the per-channel
-/// maxima only grow), but every subset within the work bound is examined so
-/// the reported spread is complete. A work-bound refusal only wins when no
-/// range refusal was found first, as before.
+/// Every subset within the work bound is examined so the reported spread and
+/// distance are complete. A work-bound refusal only wins when no range
+/// refusal was found first, as before.
 pub(super) fn prediction(
     summaries: &[Summary],
     admitted: &[bool],
@@ -240,6 +306,7 @@ pub(super) fn prediction(
     {
         return unbounded;
     }
+    let w_c = f64::from(params.w_c);
     let mut reason = "";
     let indices: Vec<_> = admitted
         .iter()
@@ -248,7 +315,8 @@ pub(super) fn prediction(
         .collect();
     let n = indices.len();
     let mut examined = 0;
-    let mut uncertainty = [0.0_f64; 3];
+    let mut spread = [0.0_f64; 3];
+    let mut distance = 0.0_f64;
     'subsets: for a in 0..n {
         for b in a + 1..n {
             for c in b + 1..n {
@@ -266,33 +334,16 @@ pub(super) fn prediction(
                     let Some(gain) = joint_gain(summaries, subset) else {
                         continue;
                     };
-                    for ch in 0..3 {
-                        let Some(points) = vertices(summaries, subset, ch, gain) else {
+                    for g in candidate_gains(summaries, subset, gain) {
+                        let (channel, joint) =
+                            explanation(summaries, subset, g, candidate, ranges, w_c);
+                        if !joint.is_finite() {
                             return unbounded;
-                        };
-                        let pivot = FAMILY_PIVOT[ch];
-                        for point in points {
-                            for value in ranges[ch] {
-                                let proposed = f64::from(candidate.gain[ch]) * value
-                                    + f64::from(candidate.offset[ch]);
-                                let other = pivot + point[0] * (value - pivot) + point[1];
-                                let difference = (other - proposed).abs();
-                                if !difference.is_finite() {
-                                    return unbounded;
-                                }
-                                // Account for evaluating a linear extremum in floating point.
-                                let rounding =
-                                    512.0 * f64::EPSILON * (1.0 + other.abs() + proposed.abs());
-                                uncertainty[ch] = uncertainty[ch].max(difference + rounding);
-                            }
                         }
-                    }
-                    let distance = (uncertainty[0].powi(2)
-                        + (f64::from(params.w_c) * uncertainty[1]).powi(2)
-                        + (f64::from(params.w_c) * uncertainty[2]).powi(2))
-                    .sqrt();
-                    if !distance.is_finite() {
-                        return unbounded;
+                        for (worst, value) in spread.iter_mut().zip(channel) {
+                            *worst = worst.max(value);
+                        }
+                        distance = distance.max(joint);
                     }
                     if distance > f64::from(params.d_lo) && reason.is_empty() {
                         reason = "unbounded_plate_prediction";
@@ -301,13 +352,9 @@ pub(super) fn prediction(
             }
         }
     }
-    let distance = (uncertainty[0].powi(2)
-        + (f64::from(params.w_c) * uncertainty[1]).powi(2)
-        + (f64::from(params.w_c) * uncertainty[2]).powi(2))
-    .sqrt();
     Prediction {
         reason,
-        spread: uncertainty,
+        spread,
         distance,
     }
 }
