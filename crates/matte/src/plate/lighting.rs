@@ -14,6 +14,10 @@ pub struct Fit {
     /// The final proposal refused as `outside_lighting_family` or
     /// `implausible_chroma` (D-055), for reporting; never applied.
     pub refused_proposal: Option<Correction>,
+    /// Plate-range check, when it ran: per-channel spread of in-family
+    /// explanations from the proposal, and the weighted distance vs `d_lo`.
+    pub prediction_spread_codes: Option<[f64; 3]>,
+    pub prediction_distance_codes: Option<f64>,
 }
 
 /// Optional, transient observation of the same fit used by the live caller.

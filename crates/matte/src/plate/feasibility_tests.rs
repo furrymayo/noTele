@@ -120,6 +120,15 @@ fn vertex_range_covers_the_family_extremes_and_conditions_release() {
     );
     let mut wide = ranges;
     wide[0][1] = 940.0;
+    // The reported Y spread is the family's extreme at 940 (968.5 - 940).
+    let reported = prediction(&s, &[true; 4], Correction::IDENTITY, wide, &params);
+    assert_eq!(reported.reason, "");
+    assert!(
+        (reported.spread[0] - 28.5).abs() < 0.1,
+        "{:?}",
+        reported.spread
+    );
+    assert!(reported.distance >= reported.spread[0] && reported.distance <= 64.0);
     // Within d_lo 64 inside the family; the same extrapolation refuses at 16.
     assert_eq!(
         prediction_reason(&s, &[true; 4], Correction::IDENTITY, wide, &params),

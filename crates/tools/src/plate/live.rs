@@ -49,6 +49,13 @@ pub struct PlateStats {
     /// `implausible_chroma`): what the fit wanted, reported, never applied.
     pub refused_gain: Option<[f64; 2]>,
     pub refused_shift_max_abs: [f64; 3],
+    /// Plate-range check (diagnostic, scalar running sums only): frames it
+    /// ran on, weighted distance min/sum/max, per-channel spread sum/max.
+    pub prediction_frames: u64,
+    pub prediction_distance: Option<[f64; 2]>,
+    pub prediction_distance_sum: f64,
+    pub prediction_spread_sum: [f64; 3],
+    pub prediction_spread_max: [f64; 3],
     pub longest_lighting_hold: u32,
     pub stale_alarms: u64,
     pub offset_only: [u64; 3],
@@ -74,6 +81,13 @@ impl PlateStats {
             "applied_shift_max_abs_y_cb_cr": self.applied_shift_max_abs,
             "refused_gain_min_max": self.refused_gain,
             "refused_shift_max_abs_y_cb_cr": self.refused_shift_max_abs,
+            "prediction_checked_frames": self.prediction_frames,
+            "prediction_distance_min_max": self.prediction_distance,
+            "prediction_distance_mean": (self.prediction_frames > 0)
+                .then(|| self.prediction_distance_sum / self.prediction_frames as f64),
+            "prediction_spread_mean_y_cb_cr": (self.prediction_frames > 0)
+                .then(|| self.prediction_spread_sum.map(|s| s / self.prediction_frames as f64)),
+            "prediction_spread_max_y_cb_cr": self.prediction_spread_max,
             "longest_lighting_hold": self.longest_lighting_hold,
             "stale_alarms": self.stale_alarms,
             "offset_only_fits_y_cb_cr": self.offset_only,
@@ -328,6 +342,23 @@ impl Session {
                 &mut self.stats.applied_shift_max_abs,
                 lighting.correction,
             );
+        }
+        if let (Some(spread), Some(distance)) =
+            (fit.prediction_spread_codes, fit.prediction_distance_codes)
+        {
+            let s = &mut self.stats;
+            s.prediction_frames += 1;
+            s.prediction_distance = Some(
+                s.prediction_distance
+                    .map_or([distance, distance], |[lo, hi]| {
+                        [lo.min(distance), hi.max(distance)]
+                    }),
+            );
+            s.prediction_distance_sum += distance;
+            for ch in 0..3 {
+                s.prediction_spread_sum[ch] += spread[ch];
+                s.prediction_spread_max[ch] = s.prediction_spread_max[ch].max(spread[ch]);
+            }
         }
         if let Some(refused) = fit.refused_proposal {
             extent(

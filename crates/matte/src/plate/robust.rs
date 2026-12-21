@@ -346,7 +346,10 @@ pub(super) fn fit(
                 }
             }
         }
-        let reason = feasibility::prediction_reason(&summaries, &admitted, c, ranges, params);
+        let prediction = feasibility::prediction(&summaries, &admitted, c, ranges, params);
+        let reason = prediction.reason;
+        fit.prediction_spread_codes = Some(prediction.spread);
+        fit.prediction_distance_codes = Some(prediction.distance);
         if !reason.is_empty() {
             fit.unsupported_reason = reason;
             if let Some(d) = detail {

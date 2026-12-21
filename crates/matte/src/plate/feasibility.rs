@@ -196,6 +196,7 @@ fn vertices(
     (!result.is_empty()).then_some(result)
 }
 
+#[cfg(test)]
 pub(super) fn prediction_reason(
     summaries: &[Summary],
     admitted: &[bool],
@@ -203,12 +204,43 @@ pub(super) fn prediction_reason(
     ranges: [[f64; 2]; 3],
     params: &crate::plate::DifferenceParams,
 ) -> &'static str {
+    prediction(summaries, admitted, candidate, ranges, params).reason
+}
+
+/// The plate-range decision plus how far in-family explanations spread from
+/// the proposal (diagnostic: which channel drives a refusal).
+pub(super) struct Prediction {
+    pub reason: &'static str,
+    /// Per channel, the largest |explanation - proposal| over the drawn
+    /// plate's range and every admitted four-patch subset examined.
+    pub spread: [f64; 3],
+    /// The weighted distance compared with `d_lo`.
+    pub distance: f64,
+}
+
+/// Decision identical to stopping at the first refusal (the per-channel
+/// maxima only grow), but every subset within the work bound is examined so
+/// the reported spread is complete. A work-bound refusal only wins when no
+/// range refusal was found first, as before.
+pub(super) fn prediction(
+    summaries: &[Summary],
+    admitted: &[bool],
+    candidate: Correction,
+    ranges: [[f64; 2]; 3],
+    params: &crate::plate::DifferenceParams,
+) -> Prediction {
+    let unbounded = Prediction {
+        reason: "unbounded_plate_prediction",
+        spread: [f64::INFINITY; 3],
+        distance: f64::INFINITY,
+    };
     if ranges
         .iter()
         .any(|r| r.iter().any(|v| !v.is_finite()) || r[0] > r[1])
     {
-        return "unbounded_plate_prediction";
+        return unbounded;
     }
+    let mut reason = "";
     let indices: Vec<_> = admitted
         .iter()
         .enumerate()
@@ -217,12 +249,15 @@ pub(super) fn prediction_reason(
     let n = indices.len();
     let mut examined = 0;
     let mut uncertainty = [0.0_f64; 3];
-    for a in 0..n {
+    'subsets: for a in 0..n {
         for b in a + 1..n {
             for c in b + 1..n {
                 for d in c + 1..n {
                     if examined == MAX_SUBSETS {
-                        return "feasibility_budget_exhausted";
+                        if reason.is_empty() {
+                            reason = "feasibility_budget_exhausted";
+                        }
+                        break 'subsets;
                     }
                     examined += 1;
                     let subset = [indices[a], indices[b], indices[c], indices[d]];
@@ -233,7 +268,7 @@ pub(super) fn prediction_reason(
                     };
                     for ch in 0..3 {
                         let Some(points) = vertices(summaries, subset, ch, gain) else {
-                            return "unbounded_plate_prediction";
+                            return unbounded;
                         };
                         let pivot = FAMILY_PIVOT[ch];
                         for point in points {
@@ -243,7 +278,7 @@ pub(super) fn prediction_reason(
                                 let other = pivot + point[0] * (value - pivot) + point[1];
                                 let difference = (other - proposed).abs();
                                 if !difference.is_finite() {
-                                    return "unbounded_plate_prediction";
+                                    return unbounded;
                                 }
                                 // Account for evaluating a linear extremum in floating point.
                                 let rounding =
@@ -256,12 +291,23 @@ pub(super) fn prediction_reason(
                         + (f64::from(params.w_c) * uncertainty[1]).powi(2)
                         + (f64::from(params.w_c) * uncertainty[2]).powi(2))
                     .sqrt();
-                    if !distance.is_finite() || distance > f64::from(params.d_lo) {
-                        return "unbounded_plate_prediction";
+                    if !distance.is_finite() {
+                        return unbounded;
+                    }
+                    if distance > f64::from(params.d_lo) && reason.is_empty() {
+                        reason = "unbounded_plate_prediction";
                     }
                 }
             }
         }
     }
-    ""
+    let distance = (uncertainty[0].powi(2)
+        + (f64::from(params.w_c) * uncertainty[1]).powi(2)
+        + (f64::from(params.w_c) * uncertainty[2]).powi(2))
+    .sqrt();
+    Prediction {
+        reason,
+        spread: uncertainty,
+        distance,
+    }
 }
