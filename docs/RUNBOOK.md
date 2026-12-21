@@ -186,17 +186,35 @@ lsmod | grep ajantv2; ls -l /dev/ajantv2*
 ```
 Only `ajantv2` is loaded. `ajardma` (GPU RDMA) is built by the package but not used, and it is not loaded.
 
-**Firmware and version check (bench step).** `build-gst-aja.sh` prints where `supportlog` is. Its report names each card the driver sees, the SDK and driver versions (expect 18.0.0) and the firmware date. Hand the report back with the bench report.
+**Firmware and version check (service account).** `build-gst-aja.sh` prints where `supportlog` is. Its report names each card the driver sees, the SDK and driver versions (expect 18.0.0), the firmware (bitfile) date, and the format each SDI input detects. `-s` is required: without it `supportlog` prints nothing and writes its report to a file in the current directory whose name contains the card's serial number. Hand the report back with the bench report, never commit it.
 ```sh
-~/.cache/notele-src/aja/libajantv2-build/tools/supportlog/supportlog > ~/aja-supportlog.txt
+~/.cache/notele-src/aja/libajantv2-build/tools/supportlog/supportlog -s > ~/aja-supportlog.txt
 ```
 ```sh
-grep -i -E 'corvid|firmware|bitfile|driver|sdk' ~/aja-supportlog.txt | head -20
+grep -i -E '^(NTV2 SDK Version|Driver Version|Device:|Video Bitfile|PCI FPGA Version|Input [0-9] (Geometry|Frame Rate)|Reference Source)' ~/aja-supportlog.txt
 ```
+On the first-use workstation (2026-12-21) that showed SDK 18.0.0, driver 18.0.0 (build 184), `Corvid88`, bitfile `corvid_88.bit` of 2019-05-17, PCI FPGA version 36, and 1080p59.94 detected on SDI inputs 1 and 2.
 ```sh
 bash scripts/build-gst-aja.sh --check
 ```
-Not proven anywhere yet: input or output on the card, reference lock, T-LAT, fill and key alignment. Those are M4-09 and M4-10 on the bench.
+Not proven anywhere yet: output on the card, reference lock, T-LAT, fill and key alignment, and any input through the engine. Those are M4-09 and M4-10 on the bench.
+
+#### 2.8a Clocks before timing runs (Caleb, root; runtime only for now)
+
+The installed defaults (CPU governor `schedutil` with intel_pstate passive, GPU idling at P8) starve the render stage: on the first-use workstation the render dropped to its degraded state about once a second. With the two commands below it did not drop at all in the same 30 s run (docs/STATUS.md, first-use workstation), but that run drew no graphic (the gate refused on its sim input). **With a logo actually drawn, on the live NDI loop at these clocks, the render was still degraded on about half of all frames** (docs/STATUS.md), so these settings are needed but are not the cure. **The cure is the GPU memory clock** (docs/STATUS.md, section "Timing retest: the GPU memory clock"): with it at 6500 MHz the same runs were degraded on 0–1.7 % of frames, and at 810 MHz on 51–58 %. No setting that holds it there has been found yet (below). Both commands are runtime settings: a reboot undoes them, so run them after every boot until a persistent form is chosen and tested.
+```sh
+echo performance | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
+```
+```sh
+sudo nvidia-smi -lgc 1500,2100
+```
+`-lgc` locks the GPU core clock only; the memory clock still follows load, and on the engine's load the driver keeps it at P5, 810 MHz, after the first few seconds. On this GPU (Quadro RTX 4000, driver 620) it cannot be locked: `nvidia-smi -lmc` is refused as not supported, application clocks (`-ac`) are deprecated, and persistence mode (`nvidia-smi -pm 1`) was measured not to hold it (docs/STATUS.md). Do not add any of those as a step. So read `nvidia-smi --query-gpu=pstate,clocks.gr,clocks.mem --format=csv` right before and after any timed run, sample it during the run (`-lms 500`), and report it with the numbers: a run at 810 MHz and a run at 6500 MHz are different results. Note for persistence mode: Ubuntu's `nvidia-persistenced` unit is started by the driver's udev rule with `--no-persistence-mode`, so `-pm 1` lasts only until the next reboot. To undo without a reboot:
+```sh
+echo schedutil | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
+```
+```sh
+sudo nvidia-smi -rgc
+```
 
 #### 2.9 Smoke test (service account)
 
@@ -225,6 +243,7 @@ This checks the machine and the build, not the show. Every result is labelled as
    ```sh
    bash scripts/hil/ndi-loop.sh --minutes 2 --source 'MACHINE (SOURCE)'
    ```
+   On the first-use workstation (2026-12-21) every engine check passed but the verdict was FAIL twice, because `record-ndi` refused the output with "1 frame lost" early in the recording; that is not diagnosed yet (docs/STATUS.md). Read the per-check lines, not only the verdict.
 5. The offline compositor on a synthetic court clip, on the real GPU (M2-05). First the reduced synthetic court suite (about 40 s, 225 MB), then one clip through the compositor (it needs the host set's GStreamer to write the `.mov`):
    ```sh
    "$CARGO_TARGET_DIR"/release/notele-tools synth suite SYN-BB --set ci --out ~/notele-data/synth/SYN-BB-ci
