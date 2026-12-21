@@ -646,12 +646,12 @@ fn availability_by_court<'a>(
 }
 
 /// A judged gate: name, value, unit, comparison, limit.
-type Gate = (String, f64, &'static str, Op, f64);
+type JudgedGate = (String, f64, &'static str, Op, f64);
 
 /// D-058 (Caleb's rule (a)) effective-output gates on court runs: P/H over
 /// on-air frames at the unchanged limits, and availability >= 0.90 for every
 /// league not reported-only. Both are gates; neither alone is a pass.
-fn court_output_gates(total: &Sums, by_court: &BTreeMap<String, (u64, u64)>) -> Vec<Gate> {
+fn court_output_gates(total: &Sums, by_court: &BTreeMap<String, (u64, u64)>) -> Vec<JudgedGate> {
     let mut gates = vec![
         (
             "output_on_air_occluder_painted".to_string(),
@@ -1325,7 +1325,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     );
     // D-058: on courts rule (a) gates the effective output; the
     // complete-footprint figures stay reported (info) so the change is visible.
-    let mut judged: Vec<Gate> = if has_court {
+    let mut judged: Vec<JudgedGate> = if has_court {
         court_output_gates(&total, &by_court)
     } else {
         complete_output
@@ -1860,7 +1860,7 @@ mod tests {
     }
 
     /// Names of the gates that fail.
-    fn failing(gates: &[Gate]) -> Vec<String> {
+    fn failing(gates: &[JudgedGate]) -> Vec<String> {
         gates
             .iter()
             .filter(|(_, v, _, op, l)| !op.holds(*v, *l))
