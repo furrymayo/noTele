@@ -16,7 +16,10 @@
 # Then it shows one status line every 5 s (memory clock, TAKE ready or why
 # not, graphics on air, frames missed, alarms) until the session ends by
 # itself after --minutes, stops everything it started, and prints the
-# session's numbers (docs/RUNBOOK.md §6 lists them).
+# session's numbers (docs/RUNBOOK.md §6 lists them). With the test sender as
+# the source it also receives its own NDI output for the whole session
+# (scripts/hil/ndi-counter-latency.py) and prints the end-to-end latency, with
+# the window it covers stated.
 #
 # Bench evidence, developer class, not an on-air claim: the hardwood keyer
 # (M2-15) is not merged, so nothing keys under players, and there is no
@@ -26,7 +29,7 @@
 #
 # Usage: scripts/hil/first-use-dryrun.sh [--minutes <n>] [--source syn|<NDI name>]
 #                                        [--no-keepalive] [--lan] [--port <n>]
-#                                        [--no-build]
+#                                        [--no-build] [--no-latency]
 #        scripts/hil/first-use-dryrun.sh --restart-render
 #        scripts/hil/first-use-dryrun.sh --stop
 #   --minutes       session length (default 10); the video core stops by
@@ -47,6 +50,10 @@
 #                   127.0.0.1 only
 #   --port          API port (default 8750)
 #   --no-build      use the release binaries as they are
+#   --no-latency    do not receive the output to time it (the latency
+#                   receiver is one more NDI receiver on this machine); it
+#                   is off anyway for a --source other than syn, whose
+#                   picture carries no frame counter
 #   --restart-render  (from a second terminal, during a session) stop the
 #                   render and start it again; control then holds TAKE for
 #                   the settle window again (the gate re-arms)
@@ -70,6 +77,7 @@ keepalive=1
 lan=0
 port=8750
 build=1
+latency=1
 action=run
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -79,9 +87,10 @@ while [ $# -gt 0 ]; do
     --lan) lan=1; shift ;;
     --port) port="$2"; shift 2 ;;
     --no-build) build=0; shift ;;
+    --no-latency) latency=0; shift ;;
     --restart-render) action=restart; shift ;;
     --stop) action=stop; shift ;;
-    -h|--help) sed -n '2,66p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "first-use-dryrun: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -122,7 +131,8 @@ bin="$target/release"
 run_id="$(date -u +%Y%m%dT%H%M%SZ)"
 work="$data/dryrun/$run_id"
 t0=$SECONDS
-t0_epoch=$(date +%s)
+t0_ns=$(date +%s%N)
+t0_epoch=${t0_ns:0:10}
 
 say() { printf '%s\n' "$*" | tee -a "$work/session.txt"; }
 step() { say ""; say "=== Step $1 of 6: $2   [$(date +%H:%M:%S), +$((SECONDS - t0)) s]"; }
@@ -167,11 +177,11 @@ done
 # --- everything this script starts is stopped on the way out ----------------
 mkdir -p "$state"
 echo $$ > "$state/pid"
-ka_pid="" snd_pid="" vid_pid="" ctl_pid="" ren_pid="" gpu_pid="" mon_pid=""
+ka_pid="" snd_pid="" vid_pid="" ctl_pid="" ren_pid="" gpu_pid="" mon_pid="" lat_pid=""
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM USR1
-  for p in "$ren_pid" "$ctl_pid" "$vid_pid" "$snd_pid" "$mon_pid"; do
+  for p in "$ren_pid" "$ctl_pid" "$vid_pid" "$snd_pid" "$mon_pid" "$lat_pid"; do
     [ -n "$p" ] && kill "$p" 2> /dev/null || true
   done
   sleep 1
@@ -336,6 +346,7 @@ check_rc=0
 [ "$check_rc" -eq 0 ] || die 2 "control config refused: $(tail -n 3 "$work/control-check.txt")"
 "$bin/notele-video" --config "$work/video.toml" --ndi-source "$src" > "$work/video.out" 2> "$work/video.err" &
 vid_pid=$!
+vid_start_ns=$(date +%s%N)
 sleep 1
 "$bin/notele-control" --config "$work/control.toml" > "$work/control.out" 2> "$work/control.err" &
 ctl_pid=$!
@@ -349,6 +360,29 @@ start_render() {
 }
 start_render
 say "  video core pid $vid_pid, control pid $ctl_pid, render pid $ren_pid; NDI output \"$out_name\"; $frames frames ($minutes min)"
+
+# End-to-end latency: receive this session's own output for the whole
+# session and read the test sender's burned-in counter. It starts as soon as
+# NDI discovery shows the output; the report states when the first frame
+# arrived, so the window is never silently shortened (scripts/hil/ndi-counter-latency.py).
+if [ "$source_arg" = syn ] && [ "$latency" -eq 1 ]; then
+  host_up=$(hostname -s | tr '[:lower:]' '[:upper:]')
+  (
+    o=""
+    for _ in $(seq 1 60); do
+      l=$("$bin/notele-video" --ndi-list --wait-ms 500 2> /dev/null | cut -f1 | grep -F "($out_name)" || true)
+      o=$(grep -m 1 -F "$host_up ($out_name)" <<< "$l" || head -n 1 <<< "$l")
+      [ -n "$o" ] && break
+      sleep 0.5
+    done
+    [ -n "$o" ] || { echo "the output never appeared in NDI discovery"; exit 1; }
+    exec python3 scripts/hil/ndi-counter-latency.py receive "$o" "$work/recv.csv"
+  ) > "$work/latency-rx.txt" 2>&1 &
+  lat_pid=$!
+  say "  latency receiver on the output started (pid $lat_pid); --no-latency turns it off"
+elif [ "$source_arg" != syn ]; then
+  say "  latency not measured: only the test sender's picture carries the frame counter"
+fi
 
 base="http://127.0.0.1:$port"
 auth="Authorization: Bearer $(head -n 1 "$token_file")"
@@ -424,6 +458,7 @@ say ""
 say "=== Session running; it ends by itself at about $end_at. Status every 5 s:"
 
 restart_render() {
+  date +%s.%N | cut -c1-14 >> "$work/restarts.txt"
   say "$(date +%H:%M:%S) render restart: stopping render $ren_pid"
   kill "$ren_pid" 2> /dev/null || true
   wait "$ren_pid" 2> /dev/null || true
@@ -452,10 +487,28 @@ done
 vid_rc=0
 wait "$vid_pid" || vid_rc=$?
 vid_pid=""
+# The output has ended: stop the latency receiver now, before it starts
+# rebuilding on the silence.
+if [ -n "$lat_pid" ]; then
+  kill -TERM "$lat_pid" 2> /dev/null || true
+  for _ in $(seq 1 25); do kill -0 "$lat_pid" 2> /dev/null || break; sleep 0.2; done
+  kill -KILL "$lat_pid" 2> /dev/null || true
+  wait "$lat_pid" 2> /dev/null || true
+  lat_pid=""
+  lat_ran=1
+fi
 for _ in $(seq 1 25); do kill -0 "$ren_pid" 2> /dev/null || break; sleep 0.2; done
 kill "$ren_pid" 2> /dev/null || true
 wait "$ren_pid" 2> /dev/null || true
 ren_pid=""
+# The test sender is no longer needed; stopping it closes its send log, which
+# the latency report reads.
+if [ -n "$snd_pid" ]; then
+  kill "$snd_pid" 2> /dev/null || true
+  for _ in $(seq 1 25); do kill -0 "$snd_pid" 2> /dev/null || break; sleep 0.2; done
+  wait "$snd_pid" 2> /dev/null || true
+  snd_pid=""
+fi
 
 # --- the session's numbers -------------------------------------------------------
 say ""
@@ -502,14 +555,52 @@ if [ -n "$first" ]; then
 else
   say "  no TAKE was accepted in this session"
 fi
-# Control's missed share (frames out without graphics over the last 10 s),
-# split at the moment TAKE was first ready: the render's start-up is in the
-# first part, where TAKE is held anyway.
-worst() { awk -v a="$1" -v b="$2" '$1 >= a && $1 < b { s = substr($0, index($0, " ") + 1); print s }' "$work/health.log" | jq -r '.render_missed_pct // empty' 2> /dev/null | sort -g | tail -n 1; }
-if [ -n "${ready_epoch:-}" ]; then
-  say "  worst missed share control saw: $(worst 0 "$ready_epoch" || true) % during start-up (before TAKE was ready); $(worst "$ready_epoch" 9999999999 || true) % from TAKE ready to the end"
+# Control's missed share: frames out without the render's layer over the
+# newest 10 s, so each value looks 10 s back. The worst value is reported
+# per part of the session, split where the render started and where TAKE
+# became ready: start-up (from the command to 10 s after TAKE was first
+# ready), the run, and for every render restart its own start-up (from the
+# restart to 10 s after TAKE was ready again) and the run after it. A
+# render's start-up misses are then never reported as part of a run.
+worst_of() { awk -v a="$1" -v b="$2" -F'\t' '$1 >= a && $1 < b && $4 != "-" { print $4 }' "$work/health.tsv" | sort -g | tail -n 1; }
+rel() { awk -v a="$1" -v b="$t0_epoch" 'BEGIN { printf "%.0f", a - b }'; }
+sed -E 's/^([0-9.]+) (.*)$/{"t":\1,"h":\2}/' "$work/health.log" \
+  | jq -rR 'fromjson? // empty | [.t, (.h.gpu_take_block // "none"), (.h.render_connected | tostring), (.h.render_missed_pct // "-" | tostring)] | @tsv' \
+    > "$work/health.tsv" 2> /dev/null || true
+say "  worst missed share control saw (each value covers the 10 s before it; null until a render has reported 2 s):"
+if [ -z "${ready_epoch:-}" ]; then
+  say "    whole session (TAKE was never ready): $(worst_of 0 9999999999 || true) %"
 else
-  say "  worst missed share control saw: $(worst 0 9999999999 || true) %"
+  part_end=9999999999
+  [ -s "$work/restarts.txt" ] && part_end=$(head -n 1 "$work/restarts.txt")
+  say "    start-up, to 10 s after TAKE was first ready (+$(rel "$((ready_epoch + 10))") s): $(worst_of 0 "$((ready_epoch + 10))" || true) %"
+  say "    from then to $([ "$part_end" = 9999999999 ] && echo "the end" || echo "render restart 1 (+$(rel "$part_end") s)"): $(worst_of "$((ready_epoch + 10))" "$part_end" || true) %"
+  k=0
+  while read -r r; do
+    k=$((k + 1))
+    nxt=$(sed -n "$((k + 1))p" "$work/restarts.txt"); nxt=${nxt:-9999999999}
+    # TAKE ready again: the first second after the restart, once control has
+    # seen the render go (TAKE held or render down), where it is ready again.
+    rearm=$(awk -v r="$r" -v n="$nxt" -F'\t' '$1 >= r && $1 < n { if ($2 != "none" || $3 != "true") down = 1; else if (down) { print $1; exit } }' "$work/health.tsv")
+    if [ -z "$rearm" ]; then
+      say "    render restart $k (+$(rel "$r") s): TAKE was not ready again before $([ "$nxt" = 9999999999 ] && echo "the end" || echo "the next restart"); worst $(worst_of "$r" "$nxt" || true) %"
+      continue
+    fi
+    cut=$(awk -v a="$rearm" -v n="$nxt" 'BEGIN { c = a + 10; if (c > n) c = n; printf "%.3f", c }')
+    say "    render restart $k (+$(rel "$r") s), its start-up, to 10 s after TAKE was ready again (ready $(awk -v a="$rearm" -v b="$r" 'BEGIN { printf "%.0f", a - b }') s after the restart): $(worst_of "$r" "$cut" || true) %"
+    say "    from then to $([ "$nxt" = 9999999999 ] && echo "the end" || echo "render restart $((k + 1))"): $(worst_of "$cut" "$nxt" || true) %"
+  done < <(cat "$work/restarts.txt" 2> /dev/null || true)
+fi
+# End-to-end latency over this session's own output.
+if [ -n "${lat_ran:-}" ]; then
+  if [ -s "$work/recv.csv" ] && [ -s "$work/send.csv" ]; then
+    say "  (the video core, and so its output, started $(awk -v a="$vid_start_ns" -v b="$t0_ns" 'BEGIN { printf "%.1f", (a - b) / 1e9 }') s after the command; its output frames before the receiver's first are not in the window)"
+    python3 scripts/hil/ndi-counter-latency.py report "$work/send.csv" "$work/recv.csv" "$t0_ns" 3 > "$work/latency.txt" 2>&1 || true
+    sed 's/^/  /' "$work/latency.txt" | tee -a "$work/session.txt"
+    say "  receiver: $(tail -n 1 "$work/latency-rx.txt" 2> /dev/null | sed 's/^ndi-counter-latency: //')"
+  else
+    say "  latency: not measured ($(tail -n 1 "$work/latency-rx.txt" 2> /dev/null || echo "no receiver log"))"
+  fi
 fi
 api "$base/api/v1/events" > "$work/events.json" 2> /dev/null || true
 say "  everything is in $work"
