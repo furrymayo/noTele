@@ -17,6 +17,7 @@ Needs GStreamer's Python bindings (PyGObject) and the NDI plugin (ndisink).
 """
 import signal
 import sys
+import threading
 import time
 
 import gi
@@ -94,7 +95,29 @@ def main():
     )
     p.use_clock(clock)
     a = p.get_by_name("a")
-    p.set_state(Gst.State.PLAYING)
+    bus = p.get_bus()
+    if p.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+        m = bus.pop_filtered(Gst.MessageType.ERROR)
+        why = m.parse_error()[0].message if m is not None else "no error message"
+        p.set_state(Gst.State.NULL)
+        print(f"ndi-test-sender: the NDI sender did not start: {why}", file=sys.stderr, flush=True)
+        return 3
+    # A pipeline error (the NDI runtime not found, for one) stops streaming;
+    # push-buffer (block=true) would then wait for ever inside GStreamer, where
+    # SIGTERM is never acted on, and the sender outlived its session (card
+    # t_6b752483). This thread reports the error and stops the pipeline, which
+    # returns the blocked push.
+    failed = []
+
+    def watch_bus():
+        while True:
+            m = bus.timed_pop_filtered(200 * Gst.MSECOND, Gst.MessageType.ERROR)
+            if m is not None:
+                failed.append(f"{m.src.get_name()}: {m.parse_error()[0].message}")
+                p.set_state(Gst.State.NULL)
+                return
+
+    threading.Thread(target=watch_bus, daemon=True).start()
     dur = Gst.util_uint64_scale(Gst.SECOND, FPS_D, FPS_N)
     total = int(secs * FPS_N / FPS_D) if secs > 0 else None
     log = open(logp, "w") if logp else None
@@ -121,6 +144,9 @@ def main():
     if log:
         log.close()
     print(f"ndi-test-sender: sent {n} frames", flush=True)
+    if failed:
+        print(f"ndi-test-sender: stopped by a pipeline error: {failed[0]}", file=sys.stderr, flush=True)
+        return 3
     return 0
 
 

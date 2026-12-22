@@ -49,7 +49,12 @@
 #                   machine; the host firewall must allow the port), else on
 #                   127.0.0.1 only
 #   --port          API port (default 8750)
-#   --no-build      use the release binaries as they are
+#   --no-build      use the release binaries as they are, unchecked. Without
+#                   it the script builds them with cargo; when cargo is not
+#                   on PATH it reads rustup's ~/.cargo/env, and when there is
+#                   still no cargo it uses the binaries only if they were
+#                   built from this checkout and are newer than every source
+#                   file, else stops (NOT RUN) and says why
 #   --no-latency    do not receive the output to time it (the latency
 #                   receiver is one more NDI receiver on this machine); it
 #                   is off anyway for a --source other than syn, whose
@@ -63,12 +68,21 @@
 # read from $NOTELE_DATA/synvenue: venue/venue.toml, keyer.toml and
 # <shot>/clip.mov), NOTELE_DRYRUN_SHOT (default med-a), NOTELE_TOKEN_FILE (the
 # API's bearer token, default ~/.config/notele/control.token, made on first
-# use, mode 600), CARGO_TARGET_DIR.
+# use, mode 600), CARGO_TARGET_DIR, CARGO_HOME (rustup's, default ~/.cargo),
+# NDI_RUNTIME_DIR_V6 (set to ~/ndi when unset and the runtime is there,
+# docs/RUNBOOK.md §2.5).
+#
+# Before it starts anything it checks what the host needs: the tools it calls,
+# a usable build (cargo, or binaries that need none), the NDI runtime. A
+# missing one stops it there with exit 3 and a line naming what is missing
+# and how to fix it, never with bash's bare "line N: command not found".
 #
 # Exit: 0 the session ran to its end; 2 usage, build or start error; 3 NOT RUN
-# (no NDI runtime or plugin, no sender, no synthetic venue, not an NVIDIA
-# host); 4 REFUSED (the keep-alive was started and the gate still refused,
-# or could not read the clock: nothing is left running); 130 stopped early.
+# (a tool it needs not on PATH, no cargo and no binaries that can run without
+# a build, no NDI runtime or plugin, no sender, no synthetic venue, not an
+# NVIDIA host); 4 REFUSED (the keep-alive was started and the gate still
+# refused, or could not read the clock: nothing is left running); 130 stopped
+# early.
 set -euo pipefail
 
 minutes=10
@@ -119,6 +133,7 @@ fi
 
 cd "$(dirname "$0")/../.."
 repo=$PWD
+repo_phys=$(pwd -P)
 data="${NOTELE_DATA:-$HOME/notele-data}"
 syn="$data/synvenue"
 shot="${NOTELE_DRYRUN_SHOT:-med-a}"
@@ -137,15 +152,47 @@ t0_epoch=${t0_ns:0:10}
 say() { printf '%s\n' "$*" | tee -a "$work/session.txt"; }
 step() { say ""; say "=== Step $1 of 6: $2   [$(date +%H:%M:%S), +$((SECONDS - t0)) s]"; }
 die() { say "first-use-dryrun: $2"; exit "$1"; }
+# binaries_stale: nothing when all four release binaries exist, were built
+# from this checkout (cargo's dep-info file beside each names its sources)
+# and are newer than every file a build reads; else the first reason not.
+# A file newer than a binary means a build could change it: a pull, a
+# checkout or an edit since the last build.
+binaries_stale() {
+  local b n
+  for b in notele-control notele-render notele-video notele-tools; do
+    if [ ! -x "$bin/$b" ]; then echo "$bin/$b is missing"; return 0; fi
+    if ! grep -q -F "$repo_phys/crates/" "$bin/$b.d" 2> /dev/null; then
+      echo "$b was not built from this checkout ($bin/$b.d does not name it)"; return 0
+    fi
+    n=$(find Cargo.toml Cargo.lock rust-toolchain.toml crates data -newer "$bin/$b" -type f -print 2> /dev/null | head -n 1 || true)
+    if [ -n "$n" ]; then echo "$n is newer than $b"; return 0; fi
+  done
+}
 
 mkdir -p "$work/sock" "$work/report" "$work/gfx" "$work/shows"
-say "first-use-dryrun: session $run_id, $(git rev-parse --short=12 HEAD), $minutes min, source $source_arg, keep-alive $([ "$keepalive" -eq 1 ] && echo on || echo "OFF (refusal run)")"
+say "first-use-dryrun: session $run_id, $(git rev-parse --short=12 HEAD 2> /dev/null || echo "revision unknown"), $minutes min, source $source_arg, keep-alive $([ "$keepalive" -eq 1 ] && echo on || echo "OFF (refusal run)")"
 say "  work directory: $work"
 say "  bench evidence, developer class, not an on-air claim: nothing keys under players (M2-15 not merged) and a crash does not recover (no supervisor, M4-05)"
 
+# Anything the checks below do not foresee still ends with a line that names
+# the command, never with bash's bare "line N: ..." alone.
+trap 'rc=$?; say "first-use-dryrun: stopped: \"$BASH_COMMAND\" failed (exit $rc) at line $LINENO of $0"' ERR
+
 # --- before anything starts: what this host needs ---------------------------
+# Every check here stops the script before it has started anything, with its
+# own exit code and the step that fixes it (card t_6b752483: on the operator's
+# first run cargo was not on PATH and bash's own error was all they saw).
 command -v nvidia-smi > /dev/null 2>&1 || die 3 "NOT RUN: no nvidia-smi (this is the first-use workstation's script)"
-command -v jq > /dev/null 2>&1 || die 3 "NOT RUN: jq is needed to read the API"
+tools="curl jq git awk sed pgrep sha256sum od seq"
+[ "$source_arg" = syn ] && tools="$tools python3"
+missing=""
+for t in $tools; do
+  command -v "$t" > /dev/null 2>&1 || missing="$missing $t"
+done
+[ -z "$missing" ] || die 3 "NOT RUN: not on PATH:$missing. docs/RUNBOOK.md §2.3 installs them (Caleb, root); curl, jq, git and python3 are Ubuntu packages of the same name"
+if [ "$source_arg" = syn ] && ! python3 -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst' > /dev/null 2>&1; then
+  die 3 "NOT RUN: python3 cannot load GStreamer's Python bindings, which the test sender needs (Ubuntu packages python3-gi and gir1.2-gstreamer-1.0; Caleb, root)"
+fi
 if [ "$source_arg" = syn ]; then
   for f in "$venue" "$keyer" "$clip"; do
     [ -r "$f" ] || die 3 "NOT RUN: synthetic venue file missing: $f (docs/RUNBOOK.md §6)"
@@ -164,27 +211,87 @@ if [ ! -s "$token_file" ]; then
   say "  made an API token in $token_file (Companion needs it once: see step 6)"
 fi
 if [ "$build" -eq 1 ]; then
+  # cargo comes from rustup, which installs it in ~/.cargo/bin and puts that on
+  # PATH only through ~/.cargo/env. A shell whose profile does not read that
+  # file has no cargo (docs/RUNBOOK.md §2.6 adds it to the profile), so read it
+  # here when cargo is missing.
+  cargo_env="${CARGO_HOME:-$HOME/.cargo}/env"
+  if ! command -v cargo > /dev/null 2>&1 && [ -r "$cargo_env" ]; then
+    # shellcheck disable=SC1090  # rustup's env file, at a run-time path
+    . "$cargo_env"
+    if command -v cargo > /dev/null 2>&1; then
+      say "  cargo was not on this shell's PATH; using rustup's (read $cargo_env; docs/RUNBOOK.md §2.6 puts it on every login's PATH)"
+    fi
+  fi
+  if ! command -v cargo > /dev/null 2>&1; then
+    # No cargo: the binaries already built are used only if no build could
+    # change them (built from this checkout, newer than every source file).
+    why=$(binaries_stale)
+    if [ -n "$why" ]; then
+      if [ -r "$cargo_env" ]; then
+        fix="reading $cargo_env did not provide it; reinstall rustup (docs/RUNBOOK.md §2.6)"
+      else
+        fix="rustup is not installed for this account ($cargo_env missing). Install it, no root (docs/RUNBOOK.md §2.6): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none"
+      fi
+      die 3 "NOT RUN: cargo is not on PATH: $fix. The release binaries cannot be used without a build: $why. (--no-build runs whatever is in $bin as it is, unchecked.)"
+    fi
+    build=0
+    say "  cargo is not on PATH; the four release binaries were built from this checkout and are newer than every source file, so they are used as built"
+  fi
+fi
+if [ "$build" -eq 1 ]; then
   say "  building the release binaries (seconds when up to date; several minutes the first time)"
-  cargo build -q --release -p notele-api --bin notele-control
-  cargo build -q --release -p notele-render --features process --bin notele-render
-  cargo build -q --release -p notele-engine --features ndi --bin notele-video
-  cargo build -q --release -p notele-tools
+  build_failed() { die 2 "the release build failed (cargo's message is above); --no-build runs the binaries already in $bin as they are"; }
+  cargo build -q --release -p notele-api --bin notele-control || build_failed
+  cargo build -q --release -p notele-render --features process --bin notele-render || build_failed
+  cargo build -q --release -p notele-engine --features ndi --bin notele-video || build_failed
+  cargo build -q --release -p notele-tools || build_failed
 fi
 for b in notele-control notele-render notele-video notele-tools; do
   [ -x "$bin/$b" ] || die 2 "missing $bin/$b (run without --no-build)"
 done
+# NDI: the runtime is found through NDI_RUNTIME_DIR_V6, which the profile sets
+# (docs/RUNBOOK.md §2.5). A shell that has not read the profile since that
+# line was added (a desktop terminal from an older login) lacks it; then the
+# sender's NDI start fails and the video core reports NOT RUN, after the
+# keep-alive and the sender have started. Find it here, before anything runs.
+if [ -z "${NDI_RUNTIME_DIR_V6:-}" ] && [ -r "$HOME/ndi/libndi.so.6" ]; then
+  export NDI_RUNTIME_DIR_V6="$HOME/ndi"
+  say "  NDI_RUNTIME_DIR_V6 was not set in this shell; using $HOME/ndi (docs/RUNBOOK.md §2.5; a new login sets it)"
+fi
+ndi_rc=0
+ndi_out=$("$bin/notele-video" --ndi-list --wait-ms 200 2>&1) || ndi_rc=$?
+case "$ndi_rc" in
+  0) ;;
+  2) die 3 "NOT RUN: $(tail -n 1 <<< "$ndi_out") (docs/RUNBOOK.md §2.5)" ;;
+  *) die 2 "notele-video --ndi-list failed (exit $ndi_rc): $(tail -n 1 <<< "$ndi_out")" ;;
+esac
 
 # --- everything this script starts is stopped on the way out ----------------
 mkdir -p "$state"
 echo $$ > "$state/pid"
 ka_pid="" snd_pid="" vid_pid="" ctl_pid="" ren_pid="" gpu_pid="" mon_pid="" lat_pid=""
 cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM USR1
+  local rc=$? p alive=""
+  trap - EXIT INT TERM USR1 ERR
   for p in "$ren_pid" "$ctl_pid" "$vid_pid" "$snd_pid" "$mon_pid" "$lat_pid"; do
     [ -n "$p" ] && kill "$p" 2> /dev/null || true
   done
-  sleep 1
+  # Up to 3 s for them to stop, then SIGKILL: a test sender whose NDI start
+  # failed blocks inside GStreamer and never acts on TERM, and was once left
+  # running after its session (card t_6b752483).
+  for _ in $(seq 1 15); do
+    alive=""
+    for p in "$ren_pid" "$ctl_pid" "$vid_pid" "$snd_pid" "$mon_pid" "$lat_pid"; do
+      if [ -n "$p" ] && kill -0 "$p" 2> /dev/null; then alive="$alive $p"; fi
+    done
+    [ -z "$alive" ] && break
+    sleep 0.2
+  done
+  if [ -n "$alive" ]; then
+    for p in $alive; do kill -KILL "$p" 2> /dev/null || true; done
+    say "  still running 3 s after TERM, stopped with SIGKILL: pid$alive"
+  fi
   [ -n "$ka_pid" ] && kill "$ka_pid" 2> /dev/null || true
   # "After": 5 s past the keep-alive's stop, when the driver has let the
   # clock fall (it drops about 1.5 s after the last NVENC session closes).
