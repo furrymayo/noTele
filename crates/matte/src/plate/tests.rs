@@ -5,6 +5,8 @@ mod diagnostic_tests;
 mod edge_tests;
 #[path = "robust_tests.rs"]
 mod robust_tests;
+#[path = "station_tests.rs"]
+mod station_tests;
 use crate::frame::PlanarFrame;
 use notele_core::camera::{CameraMount, CameraPose, MountAttitude, Ptz, RadialDistortion};
 use notele_core::conformance::SplitMix64;
@@ -242,7 +244,24 @@ fn patches_are_ordered_deterministic_and_invalid_candidates_drop() {
     }
     let kept = choose_patches(&p);
     assert!(!kept.contains(&first));
-    assert!(kept.len() < MAX_PATCHES);
+    // D-060 (c): an invalid station is replaced by its nearest valid flat
+    // station on the 64-station ring, so the count need not drop; no kept
+    // square may touch an invalid texel.
+    for k in &kept {
+        assert!(patch_valid_for_test(&p, k), "{k:?}");
+    }
+}
+
+fn patch_valid_for_test(p: &Plate, s: &SensorPatch) -> bool {
+    let half = s.size_m / 2.0;
+    (0..p.height).all(|j| {
+        (0..p.width).all(|i| {
+            let c = p.region.centre(i, j);
+            let overlaps = (c[0] - s.centre[0]).abs() < half + TEXEL_M / 2.0
+                && (c[1] - s.centre[1]).abs() < half + TEXEL_M / 2.0;
+            !overlaps || p.valid[(j * p.width + i) as usize] == 1
+        })
+    })
 }
 
 #[test]

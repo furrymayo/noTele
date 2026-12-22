@@ -173,7 +173,26 @@ pub(super) fn low_pass(planes: &mut [Vec<f32>; 3], valid: &[u8], w: usize, h: us
     }
 }
 
-pub(super) fn choose_patches(p: &Plate) -> Vec<SensorPatch> {
+/// D-060 summary of a plate's 64-station ring: how many stations were
+/// admitted as sensor patches and why the rest were not (capture report
+/// only; never per frame).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StationReport {
+    /// Stations on the ring (`PATCH_STATIONS`).
+    pub stations: usize,
+    /// Stations whose square overlaps an invalid texel.
+    pub invalid: usize,
+    /// Valid stations whose texture MAD exceeds `PATCH_TEXTURE_MAD_CODES`.
+    pub textured: usize,
+    /// Largest per-channel texture MAD among the textured stations (codes).
+    pub max_textured_mad: f64,
+    /// Admitted (valid and flat) stations, before the at-most-16 choice.
+    pub admitted: usize,
+}
+
+/// D-060 ring: rectangle 0.25 m outside the graphic, station `k` at arc
+/// `k * P / PATCH_STATIONS` in perimeter order.
+fn station_ring(p: &Plate) -> ([f64; 4], f64) {
     let g = p.region.graphic;
     let r = [
         g[0] - MARGIN_M / 2.0,
@@ -181,41 +200,134 @@ pub(super) fn choose_patches(p: &Plate) -> Vec<SensorPatch> {
         g[2] - MARGIN_M / 2.0,
         g[3] + MARGIN_M / 2.0,
     ];
+    (r, 2.0 * ((r[1] - r[0]) + (r[3] - r[2])))
+}
+fn station(r: [f64; 4], perimeter: f64, k: usize) -> SensorPatch {
     let (w, h) = (r[1] - r[0], r[3] - r[2]);
-    let perimeter = 2.0 * (w + h);
-    let mut out = Vec::new();
-    for k in 0..MAX_PATCHES {
-        let d = perimeter * k as f64 / MAX_PATCHES as f64;
-        let centre = if d < w {
-            [r[0] + d, r[2]]
-        } else if d < w + h {
-            [r[1], r[2] + d - w]
-        } else if d < 2.0 * w + h {
-            [r[1] - (d - w - h), r[3]]
-        } else {
-            [r[0], r[3] - (d - 2.0 * w - h)]
-        };
-        let patch = SensorPatch {
-            centre,
-            size_m: PATCH_M,
-        };
-        if patch_valid(p, &patch) {
-            out.push(patch);
+    let d = perimeter * k as f64 / PATCH_STATIONS as f64;
+    let centre = if d < w {
+        [r[0] + d, r[2]]
+    } else if d < w + h {
+        [r[1], r[2] + d - w]
+    } else if d < 2.0 * w + h {
+        [r[1] - (d - w - h), r[3]]
+    } else {
+        [r[0], r[3] - (d - 2.0 * w - h)]
+    };
+    SensorPatch {
+        centre,
+        size_m: PATCH_M,
+    }
+}
+
+enum Station {
+    Invalid,
+    Textured(f64),
+    Flat,
+}
+fn classify(p: &Plate, patch: &SensorPatch) -> Station {
+    if !patch_valid(p, patch) {
+        return Station::Invalid;
+    }
+    let mad = patch_texture_mad(p, patch);
+    let worst = mad.iter().copied().fold(0.0, f64::max);
+    if mad.iter().all(|m| *m <= PATCH_TEXTURE_MAD_CODES) {
+        Station::Flat
+    } else {
+        Station::Textured(worst)
+    }
+}
+
+/// D-060 (b): per channel, the MAD of the plate's texels whose cell overlaps
+/// the square (the same texel set `patch_valid` checks), in codes.
+pub(super) fn patch_texture_mad(p: &Plate, patch: &SensorPatch) -> [f64; 3] {
+    let (x0, x1, y0, y1) = patch_texels(p, patch);
+    let mut values =
+        Vec::with_capacity(x1.saturating_sub(x0) as usize * y1.saturating_sub(y0) as usize);
+    [&p.y, &p.cb, &p.cr].map(|plane| {
+        values.clear();
+        for j in y0..y1 {
+            for i in x0..x1 {
+                values.push(f64::from(plane[j as usize * p.width as usize + i as usize]));
+            }
+        }
+        let m = median(&mut values);
+        for v in values.iter_mut() {
+            *v = (*v - m).abs();
+        }
+        median(&mut values)
+    })
+}
+fn median(v: &mut [f64]) -> f64 {
+    if v.is_empty() {
+        return f64::INFINITY;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+/// D-060 station summary of a plate (capture report).
+pub(super) fn station_report(p: &Plate) -> StationReport {
+    let (r, perimeter) = station_ring(p);
+    let mut out = StationReport {
+        stations: PATCH_STATIONS,
+        invalid: 0,
+        textured: 0,
+        max_textured_mad: 0.0,
+        admitted: 0,
+    };
+    for k in 0..PATCH_STATIONS {
+        match classify(p, &station(r, perimeter, k)) {
+            Station::Invalid => out.invalid += 1,
+            Station::Textured(m) => {
+                out.textured += 1;
+                out.max_textured_mad = out.max_textured_mad.max(m);
+            }
+            Station::Flat => out.admitted += 1,
         }
     }
     out
 }
-fn patch_valid(p: &Plate, patch: &SensorPatch) -> bool {
-    let half = patch.size_m / 2.0;
-    if !inside(
-        p.region.region,
-        [patch.centre[0] - half, patch.centre[1] - half],
-    ) || !inside(
-        p.region.region,
-        [patch.centre[0] + half, patch.centre[1] + half],
-    ) {
-        return false;
+
+/// D-060 (c): admitted (valid, flat) stations of the 64-station ring; for
+/// each of `MAX_PATCHES` evenly spaced targets the nearest admitted station
+/// along the perimeter (cyclic, ties to the lower index) not yet chosen and
+/// not overlapping a chosen square; stored in station order.
+pub(super) fn choose_patches(p: &Plate) -> Vec<SensorPatch> {
+    let (r, perimeter) = station_ring(p);
+    let admitted: Vec<(usize, SensorPatch)> = (0..PATCH_STATIONS)
+        .map(|k| (k, station(r, perimeter, k)))
+        .filter(|(_, s)| matches!(classify(p, s), Station::Flat))
+        .collect();
+    let step = PATCH_STATIONS / MAX_PATCHES;
+    let mut chosen: Vec<(usize, SensorPatch)> = Vec::with_capacity(MAX_PATCHES);
+    for j in 0..MAX_PATCHES {
+        let target = j * step;
+        let best = admitted
+            .iter()
+            .filter(|(k, s)| !chosen.iter().any(|(c, t)| c == k || overlaps(s, t)))
+            .min_by_key(|(k, _)| {
+                let d = k.abs_diff(target);
+                (d.min(PATCH_STATIONS - d), *k)
+            });
+        if let Some(&(k, s)) = best {
+            chosen.push((k, s));
+        }
     }
+    chosen.sort_by_key(|(k, _)| *k);
+    chosen.into_iter().map(|(_, s)| s).collect()
+}
+fn overlaps(a: &SensorPatch, b: &SensorPatch) -> bool {
+    (a.centre[0] - b.centre[0]).abs() < (a.size_m + b.size_m) / 2.0
+        && (a.centre[1] - b.centre[1]).abs() < (a.size_m + b.size_m) / 2.0
+}
+fn patch_texels(p: &Plate, patch: &SensorPatch) -> (u32, u32, u32, u32) {
+    let half = patch.size_m / 2.0;
     // Include every texel whose cell overlaps the square (not only centres).
     let x0 = ((patch.centre[0] - half - p.region.region[0]) / TEXEL_M)
         .floor()
@@ -229,6 +341,20 @@ fn patch_valid(p: &Plate, patch: &SensorPatch) -> bool {
     let y1 = ((patch.centre[1] + half - p.region.region[2]) / TEXEL_M)
         .ceil()
         .min(f64::from(p.height)) as u32;
+    (x0, x1, y0, y1)
+}
+fn patch_valid(p: &Plate, patch: &SensorPatch) -> bool {
+    let half = patch.size_m / 2.0;
+    if !inside(
+        p.region.region,
+        [patch.centre[0] - half, patch.centre[1] - half],
+    ) || !inside(
+        p.region.region,
+        [patch.centre[0] + half, patch.centre[1] + half],
+    ) {
+        return false;
+    }
+    let (x0, x1, y0, y1) = patch_texels(p, patch);
     (y0..y1).all(|j| (x0..x1).all(|i| p.valid[j as usize * p.width as usize + i as usize] == 1))
 }
 

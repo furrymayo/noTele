@@ -18,9 +18,10 @@ mod capture;
 mod file;
 mod lighting;
 mod support;
-pub use capture::{PlateCapture, draw};
+pub use capture::{PlateCapture, StationReport, draw};
+use capture::{choose_patches, station_report};
 #[cfg(test)]
-use capture::{choose_patches, low_pass, sample_frame};
+use capture::{low_pass, sample_frame};
 pub use file::PlateHeaderInfo;
 pub use lighting::{
     Fit, FitDiagnostics, LightingHold, LightingState, PatchFitDiagnostic, PlateRangeDiagnostic,
@@ -34,6 +35,11 @@ pub const MARGIN_M: f64 = 0.5;
 pub const PATCH_M: f64 = 0.10;
 pub const MAX_PATCHES: usize = 16;
 pub const MIN_PATCHES: usize = 4;
+/// D-060: candidate stations on the sensor-patch ring (4 per chosen patch).
+pub const PATCH_STATIONS: usize = 64;
+/// D-060: a station is lighting evidence only if the plate's own texture
+/// (MAD of its texels) is at most this many codes in every channel.
+pub const PATCH_TEXTURE_MAD_CODES: f64 = 6.0;
 /// No positive display-safe hold is established. Keep the last correction
 /// diagnostically, but alarm and suppress output on the first unsupported frame.
 pub const HOLD_FRAMES: u32 = 0;
@@ -188,6 +194,11 @@ impl Plate {
     }
     pub fn support(&self) -> Option<&Arc<PlateSupport>> {
         self.support.as_ref()
+    }
+    /// D-060 station summary (admitted, textured, invalid) for the capture
+    /// report; recomputed from the texels on each call.
+    pub fn station_report(&self) -> StationReport {
+        station_report(self)
     }
 }
 

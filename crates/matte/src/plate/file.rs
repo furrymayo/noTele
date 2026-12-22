@@ -222,6 +222,14 @@ impl Plate {
             support: None,
         };
         plate.check()?;
+        // D-060 (e): the sensor-patch choice is re-derived from the hashed
+        // texels; a plate stored under another rule must be re-captured.
+        if choose_patches(&plate) != plate.patches {
+            return Err(error(
+                "patch",
+                "stale selection: differs from the D-060 choice recomputed from the texels (re-capture the plate)",
+            ));
+        }
         // Derived from the hashed texels just read, never stored separately.
         plate.support = PlateSupport::of_plate(&plate).map(Arc::new);
         Ok((
