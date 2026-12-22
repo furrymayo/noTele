@@ -5,7 +5,8 @@
 # Synthetic only. Resumable: every step skips work whose output exists.
 #
 # usage: scripts/m2-15-reset-rows.sh OUT tuning|holdout STAGE [ROW-FILTER]
-#   STAGE: calibrate | rows | probe | eval | sweep | all
+#   STAGE: list | calibrate | rows | probe | eval | sweep | all
+#   (list prints the row table and touches nothing)
 #   ROW-FILTER: optional extended regex on row ids (e.g. '^ncaa-A-')
 # The hold-out split refuses unless NOTELE_RESET_HOLDOUT_FROZEN=1 and
 # OUT/../FREEZE.json exists (D-061 (k)); this script never sets either.
@@ -21,15 +22,13 @@ BIN=${NOTELE_TOOLS:-$ROOT/target/release/notele-tools}
 HELPER="$ROOT/scripts/plate-synth-proof.py"
 PROTOCOL="$ROOT/data/keyer/m2-15-reset-protocol.json"
 case "$SPLIT" in tuning) BASE=61001 ;; holdout) BASE=71001 ;; *) exit 64 ;; esac
-case "$STAGE" in calibrate|rows|probe|eval|sweep|all) ;; *) exit 64 ;; esac
+case "$STAGE" in list|calibrate|rows|probe|eval|sweep|all) ;; *) exit 64 ;; esac
 if [[ $SPLIT == holdout ]]; then
   [[ ${NOTELE_RESET_HOLDOUT_FROZEN:-0} == 1 && -f "$OUT/../FREEZE.json" ]] || {
     printf 'hold-out refused: freeze first (D-061 (k))\n' >&2
     exit 65
   }
 fi
-python3 "$HELPER" check-output "$OUT" "$ROOT"
-mkdir -p "$OUT"/{calibration,venues,graphics,empty,played,plates,probe,eval,sweep,status}
 LOG="$OUT/rows.log"
 say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
 quiet() { if [[ -n ${NOTELE_QUIET_GUARD:-} ]]; then "$NOTELE_QUIET_GUARD" wait; fi; }
@@ -59,9 +58,12 @@ print(json.load(open(path)).get(key, "") if os.path.exists(path) else "")
 PY
 }
 
-# Rows in protocol order: court, end, recipe.
-ROWS=()
-while IFS= read -r line; do ROWS+=("$line"); done < <(python3 - "$PROTOCOL" "$BASE" <<'PY'
+# Rows in protocol order: court, end, recipe. The table is a function, not a
+# heredoc inside <(...): macOS /bin/bash 3.2 mis-parses a heredoc containing
+# braces inside a process substitution ("bad substitution") and `bash -n`
+# does not catch it. scripts/test_m2_15_reset_rows.py runs `list` under bash.
+row_table() {
+  python3 - "$PROTOCOL" "$BASE" <<'PY'
 import json, sys
 p = json.load(open(sys.argv[1])); base = int(sys.argv[2])
 geo = {"ncaa": ("-11.43", "8.535"), "nfhs": ("-9.90", "7.01"), "nba": ("-11.43", "8.535")}
@@ -75,8 +77,13 @@ for ci, court in enumerate(p["court_order"]):
                             str(p["graphic_by_end"][end]), str(r["gloss"]), str(r["players"]),
                             r["lighting"]]))
 PY
-)
-[[ ${#ROWS[@]} == 36 ]] || { say "expected 36 rows, got ${#ROWS[@]}"; exit 70; }
+}
+ROWS=()
+while IFS= read -r line; do ROWS+=("$line"); done < <(row_table)
+[[ ${#ROWS[@]} == 36 ]] || { printf 'expected 36 rows, got %s\n' "${#ROWS[@]}" >&2; exit 70; }
+if [[ $STAGE == list ]]; then printf '%s\n' "${ROWS[@]}"; exit 0; fi
+python3 "$HELPER" check-output "$OUT" "$ROOT"
+mkdir -p "$OUT"/{calibration,venues,graphics,empty,played,plates,probe,eval,sweep,status}
 
 calibrate_row() { # id court end seed lane ft ...
   local id=$1 court=$2 seed=$4 lane=$5 ft=$6 rc=0 cal
