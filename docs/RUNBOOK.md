@@ -519,6 +519,43 @@ Run each on the target with two senders on the network (a camera or converter, a
 5. **10-bit sender** (only if one exists: a sender sending P216/PA16, which few do; most NDI is 8-bit UYVY): a 2-minute run; the `input: NDI, 10-bit source` note and no `SOURCE_8BIT` flag (bit 5, value 32) in `frames.csv` `flags`. Every 8-bit run has that flag on every picture frame.
 6. **Live audio.** With an audio-carrying sender, `record-ndi`'s clip of the output has continuous audio; `summary.json` notes for the NDI sender show `with silence for missing audio` and `audio dropped` near 0.
 
+### Operator dry run on the first-use workstation (`scripts/hil/first-use-dryrun.sh`, D-058)
+
+One command brings up the whole first-use chain the way the operator meets it: the GPU keep-alive, a picture source, the video core (NDI in, NDI out `MACHINE (noTele dryrun)`), the control process (the M5-10 API with the `[gpu]` watch of D-058), the render (fixed pose on the synthetic venue), then the go-live gate and its verdict, the settle window, and the API check. It prints one line per step and then a status line every 5 s: memory clock, whether TAKE is ready or why not, the logo's own state (`ON AIR`, `taken, held (<gate word>)` or `out`), clean or normal, the share of frames missed over the last 10 s, and the alarms. At the end it prints the session's numbers. It sets no pose and changes no gate. It is bench evidence of developer class, not an on-air claim: the hardwood keyer (M2-15) is not merged, so nothing keys under players, and there is no supervisor (M4-05), so a crash does not recover.
+
+Setup (once, service account, no root):
+- The release binaries (`notele-control`, `notele-render --features process`, `notele-video --features ndi`, `notele-tools`), built by the script unless `--no-build` is given.
+- The synthetic venue under `$NOTELE_DATA/synvenue`: `venue/venue.toml` (the M3-07 fixed-focal synthetic venue), `keyer.toml` (its keyer preset) and `<shot>/clip.mov` (its clip, `med-a` by default; `NOTELE_DRYRUN_SHOT` picks another).
+- `jq`, and GStreamer's Python bindings for the test sender.
+- The API token is made on first use in `~/.config/notele/control.token` (mode 600; `NOTELE_TOKEN_FILE` overrides). Companion needs it once (docs/control/COMPANION.md §2).
+
+```sh
+bash scripts/hil/first-use-dryrun.sh --lan                              # the show: keep-alive on, 10 min
+bash scripts/hil/first-use-dryrun.sh --lan --no-keepalive --minutes 2   # the refusal
+bash scripts/hil/first-use-dryrun.sh --restart-render                   # second terminal, during a session
+bash scripts/hil/first-use-dryrun.sh --lan --minutes 2 --source '<camera NDI name>'
+bash scripts/hil/first-use-dryrun.sh --stop                             # end a session early
+```
+
+- **Source.** The default is a test sender on the same machine (`scripts/hil/ndi-test-sender.py`). It sends the synthetic venue's clip at 1080p59.94, 8-bit UYVY, looping, with a frame counter burned into its top-left corner, so a receiver can time latency frame by frame. **It is the only picture on which the logo can be drawn**, because the fixed-pose gate passes only the picture its venue describes. A real camera named with `--source` is accepted by control (TAKE answers 200) and refused by the render's gate. The logo stays off, the status line shows `taken, held (cut: camera moved)` (the gate's word exactly as the API's `gate.word` gives it), the key's tally is `held`, and the amber alarm `graphic_held` is raised. The court venue of D-054 would likewise show nothing. Any sender must be 1080p59.94; an 8-bit sender is labelled `8-bit source` in the summary (D-017).
+- **`--lan`** binds the API on every interface so Companion on another machine can reach it. Without it the API listens on 127.0.0.1 only. The host firewall must allow the port; on the first-use workstation it is off.
+- **What each session shows.**
+  - *With the keep-alive:* the gate says PASS, and TAKE is held (`gpu_settling`) until the clock has held for `settle_ms`, about 24 s after the command.
+  - *Without it (`--no-keepalive`):* the gate says REFUSED and names the clock. The session goes on so the refusal can be seen: TAKE answers 409 `gpu_settling` in the driver's first fast seconds, then 409 `gpu_slow` with the red alarm. With the keep-alive running, a REFUSED stops everything (exit 4).
+  - *Render restart:* the gate re-arms. A new TAKE is held (`gpu_settling`) for about 10 s, then accepted. A graphic that was already on air stays on through the restart, so press OUT first to see the hold.
+- **Ending.** A session ends by itself after `--minutes` (default 10). Ctrl-C or `--stop` ends it early. Either way everything the script started is stopped, the keep-alive included. The video core and the render write their numbers only at a normal end, and a render stopped by `--restart-render` writes none.
+- **Numbers at the end**, all in `$NOTELE_DATA/dryrun/<run>/`:
+  - The core's `frames_in` / `frames_output`, input dropped, clock slips (`device_slipped`), late, no-signal and wrong-format ticks, and layer used / missed, with the missed share over the whole session including start-up.
+  - The bit-depth note.
+  - Per render: frames, degraded %, late, drawn %, and drawn capture-to-layer p99.
+  - The memory clock over the session in 0.5 s samples (`gpu.csv`, sampled from before the keep-alive starts to the end).
+  - How long after the command TAKE was first ready and first accepted.
+  - The worst missed share control reported, per part of the session. Each value covers the 10 s before it, so the parts are: start-up (from the command to 10 s after TAKE was first ready), the run after it, and for every render restart its own start-up (from the restart to 10 s after TAKE was ready again) and the run after that. A restarted render's start-up is never reported as part of a run.
+  - The end-to-end latency, sender to output, when the source is the test sender (`--no-latency` turns it off; a camera carries no counter). `scripts/hil/ndi-counter-latency.py` receives the session's own NDI output from the moment discovery shows it to the end of the session, reads the burned-in counter and joins it with the sender's log. The report states the window: when the video core started and when the first frame was received, both counted from the command, then p50 / p99 / max for the whole window, for its first 3 s and for the rest. Nothing is left out silently. It is NDI send, the core's fixed delay and NDI receive on one host, not glass to glass, and the receiver is one more NDI receiver on the host.
+  - Also kept: `health.log` (`/health` every second), `health.tsv` (the same, one line per second), `restarts.txt`, `events.json` (control's event log), `send.csv` and `recv.csv` (the counter logs) and `latency.txt`.
+- **Rehearsing without an operator.** `scripts/hil/first-use-dryrun-keys.sh refuse|show|restart [--port <n>]` presses Companion's keys with `curl` against a running session, from a second terminal, at the times an operator would, and logs each answer. `restart` ends with OUT, `--restart-render`, a TAKE 3 s later (held) and a TAKE once TAKE is ready again.
+- Exit: 0 the session ran to its end; 2 usage, build or start error; 3 NOT RUN (no NDI runtime or plugin, no sender, no synthetic venue, no `nvidia-smi`); 4 REFUSED (the gate refused with the keep-alive running, or the clock could not be read); 130 stopped early.
+
 ## 7. Diagnostics
 
 Written by M6-02. Producing the diagnostics bundle and what it contains.
