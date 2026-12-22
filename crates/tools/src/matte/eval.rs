@@ -1811,6 +1811,10 @@ fn reflection_metric(total: &Sums) -> Metric {
 }
 
 #[cfg(test)]
+#[path = "reset_sweep_tests.rs"]
+mod reset_sweep_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

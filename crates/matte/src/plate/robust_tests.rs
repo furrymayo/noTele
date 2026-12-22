@@ -420,5 +420,25 @@ fn d055_lighting_outside_the_family_is_refused_and_reported_not_clamped() {
     assert_eq!(split.family_reason(), "outside_lighting_family");
 }
 
+#[test]
+fn no_fit_reason_names_the_stop_instead_of_leaving_it_to_inference() {
+    // R20 review item 4: a frame with fewer than four sensor patches is
+    // reported by name on the fit itself, not inferred from other counters.
+    let (mut v, p, r) = scene(1.0, 0.0, 0, 0.0, true);
+    let (fit, d) = observe(&v, &p, &r);
+    assert!(fit.correction.is_some());
+    assert_eq!(fit.no_fit_reason, "");
+    v.patch[3 * 64..].fill(0);
+    let (fit, d3) = observe(&v, &p, &r);
+    assert!(fit.correction.is_none());
+    assert_eq!(fit.no_fit_reason, "fewer_than_four_usable_patches");
+    assert_eq!(d3.failure_reason, fit.no_fit_reason);
+    assert_eq!(
+        fit.unsupported_reason, "",
+        "not an unsupported-evidence refusal"
+    );
+    assert_eq!(d.failure_reason, "");
+}
+
 #[path = "materiality_tests.rs"]
 mod materiality_tests;

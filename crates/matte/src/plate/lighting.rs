@@ -22,6 +22,12 @@ pub struct Fit {
     /// but every in-family explanation stayed within `d_lo` of the proposal
     /// over the plate colour support, so the frame applied. Checked fit only.
     pub immaterial_ambiguity: bool,
+    /// Why no proposal was formed at all (`fewer_than_four_usable_patches`,
+    /// `fewer_than_four_consensus_patches`, `fewer_than_four_final_inliers`,
+    /// `unidentifiable_patch_consensus`, `unidentifiable_consensus_refit`,
+    /// `gain_bounds_or_nonfinite`), so callers count it instead of
+    /// inferring it (R20 review item 4). Empty when a proposal was formed.
+    pub no_fit_reason: &'static str,
 }
 
 /// Optional, transient observation of the same fit used by the live caller.

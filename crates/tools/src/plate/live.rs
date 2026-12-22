@@ -13,6 +13,9 @@ mod diagnostic_run;
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
 #[cfg(test)]
+#[path = "r21_timing_tests.rs"]
+mod r21_timing_tests;
+#[cfg(test)]
 #[path = "reset_diagnostic_tests.rs"]
 mod reset_diagnostic_tests;
 #[cfg(test)]
@@ -48,6 +51,12 @@ pub struct PlateStats {
     /// R16 decision 2: a feasible dissent existed but every in-family
     /// explanation stayed within d_lo of the proposal; the frame applied.
     pub immaterial_ambiguity_frames: u64,
+    /// Frames on which no proposal was formed, by reason (`Fit::no_fit_reason`;
+    /// R20 review item 4): counted, never inferred from the other counters.
+    pub fewer_than_four_usable_patches_frames: u64,
+    pub fewer_than_four_consensus_patches_frames: u64,
+    pub fewer_than_four_final_inliers_frames: u64,
+    pub other_no_fit_frames: u64,
     /// Extent of verified (applied) corrections: gain [min, max] and the
     /// largest |shift| about the D-055 pivots per channel.
     pub applied_gain: Option<[f64; 2]>,
@@ -87,6 +96,10 @@ impl PlateStats {
             "plate_support_missing_frames": self.plate_support_missing_frames,
             "plate_support_stale_frames": self.plate_support_stale_frames,
             "immaterial_ambiguity_frames": self.immaterial_ambiguity_frames,
+            "fewer_than_four_usable_patches_frames": self.fewer_than_four_usable_patches_frames,
+            "fewer_than_four_consensus_patches_frames": self.fewer_than_four_consensus_patches_frames,
+            "fewer_than_four_final_inliers_frames": self.fewer_than_four_final_inliers_frames,
+            "other_no_fit_frames": self.other_no_fit_frames,
             "applied_gain_min_max": self.applied_gain,
             "applied_shift_max_abs_y_cb_cr": self.applied_shift_max_abs,
             "refused_gain_min_max": self.refused_gain,
@@ -254,6 +267,20 @@ impl Session {
         Ok(keyed)
     }
 
+    /// Offline tuning seam (D-061 (e)): the checked fit and corrected plate
+    /// for one (`d_lo`, `w_c`) pair, so every (mode, `d_hi`) of that pair can
+    /// be keyed from the same lighting decision. Never the live path.
+    #[cfg(test)]
+    pub(crate) fn prepare_checked(
+        &mut self,
+        planar: &Planar,
+        cam: &CameraModel,
+        surface: &SurfaceModel,
+        params: &plate::DifferenceParams,
+    ) -> Result<(PlateView, f32), String> {
+        self.prepare_impl(planar, cam, surface, Some(params))
+    }
+
     /// Legacy observation-only diagnostic seam. Never display authorization.
     #[cfg(test)]
     fn prepare(
@@ -352,6 +379,17 @@ impl Session {
         self.stats.plate_support_stale_frames +=
             u64::from(fit.unsupported_reason == "plate_support_stale");
         self.stats.immaterial_ambiguity_frames += u64::from(fit.immaterial_ambiguity);
+        match fit.no_fit_reason {
+            "" => {}
+            "fewer_than_four_usable_patches" => {
+                self.stats.fewer_than_four_usable_patches_frames += 1
+            }
+            "fewer_than_four_consensus_patches" => {
+                self.stats.fewer_than_four_consensus_patches_frames += 1
+            }
+            "fewer_than_four_final_inliers" => self.stats.fewer_than_four_final_inliers_frames += 1,
+            _ => self.stats.other_no_fit_frames += 1,
+        }
         if lighting.confidence > 0.0 {
             extent(
                 &mut self.stats.applied_gain,
@@ -772,5 +810,71 @@ mod tests {
         );
         assert_eq!(keyed.lighting_confidence, 0.0);
         assert_eq!(session.stats.lighting_alarms, 1);
+        // No plate in view at all: zero usable patches, counted by name.
+        assert_eq!(session.stats.fewer_than_four_usable_patches_frames, 1);
+    }
+
+    #[test]
+    fn fewer_than_four_usable_patches_is_an_explicit_per_clip_counter() {
+        // R20 review item 4: three flat sensor patches only. The frame
+        // refuses and suppresses, and the reason is counted in the clip's
+        // plate_stats rather than inferred from the absence of others.
+        let mut preset =
+            crate::matte::load_preset(&crate::matte::default_preset_path().unwrap()).unwrap();
+        preset.include.truncate(1);
+        preset.include[0].centre = notele_matte::YCbCr10 {
+            y: 400,
+            cb: 480,
+            cr: 520,
+        };
+        preset.include[0].inner = [64.0; 3];
+        preset.include[0].outer = [128.0; 3];
+        preset.exclude.clear();
+        preset.blend.clear();
+        preset.difference = Some(plate::DifferenceParams::default());
+        let mut cam = notele_core::conformance::random_camera(
+            &mut notele_core::conformance::SplitMix64::new(4101),
+        );
+        cam.raster = notele_core::geometry::ImageSize {
+            width: 64,
+            height: 16,
+        };
+        let mut view = PlateView {
+            width: 64,
+            height: 16,
+            y: vec![400.0; 1024],
+            cb: vec![480.0; 1024],
+            cr: vec![520.0; 1024],
+            valid: vec![1; 1024],
+            patch: (0..1024)
+                .map(|i| if i / 64 < 3 { (i / 64 + 1) as u8 } else { 0 })
+                .collect(),
+            support: None,
+        };
+        view.support = plate::PlateSupport::of_view(&view).map(std::sync::Arc::new);
+        let mut session = Session::new(vec![crate::plate::tests::fixture()], &preset).unwrap();
+        session.regions[0].cached = Some((cam.clone(), view));
+        let mut keyer = GpuKeyer::new(notele_render::GpuContext::new().unwrap(), preset);
+        let clean = Planar {
+            width: 64,
+            height: 16,
+            y: vec![400; 1024],
+            cb: vec![480; 512],
+            cr: vec![520; 512],
+        };
+        for n in 0..2 {
+            let keyed = session
+                .key(&mut keyer, &clean, None, n, &cam, &SurfaceModel::Flat)
+                .unwrap();
+            assert_eq!(keyed.lighting_confidence, 0.0);
+            assert!(keyed.output_matte().iter().all(|k| *k == 0));
+        }
+        assert_eq!(session.stats.fewer_than_four_usable_patches_frames, 2);
+        assert_eq!(session.stats.fewer_than_four_consensus_patches_frames, 0);
+        assert_eq!(session.stats.other_no_fit_frames, 0);
+        assert_eq!(session.stats.ambiguous_majority_frames, 0);
+        let json = session.stats.json();
+        assert_eq!(json["fewer_than_four_usable_patches_frames"], 2);
+        assert_eq!(json["patches_used_min"], 3);
     }
 }

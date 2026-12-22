@@ -334,12 +334,14 @@ pub(super) fn fit(
         }
     }
     if fit.patches_used < MIN_PATCHES {
+        fit.no_fit_reason = "fewer_than_four_usable_patches";
         if let Some(d) = detail {
             d.failure_reason = "fewer_than_four_usable_patches";
         }
         return Ok(fit);
     }
     let Some((initial, _, _, _)) = solve(&summaries, &usable) else {
+        fit.no_fit_reason = "unidentifiable_patch_consensus";
         if let Some(d) = detail {
             d.failure_reason = "unidentifiable_patch_consensus";
         }
@@ -381,12 +383,14 @@ pub(super) fn fit(
         d.consensus_rejected = rejected.iter().filter(|r| **r).count();
     }
     if fit.patches_used < MIN_PATCHES {
+        fit.no_fit_reason = "fewer_than_four_consensus_patches";
         if let Some(d) = detail {
             d.failure_reason = "fewer_than_four_consensus_patches";
         }
         return Ok(fit);
     }
     let Some((c, offset_only, models, spans)) = solve(&summaries, &usable) else {
+        fit.no_fit_reason = "unidentifiable_consensus_refit";
         if let Some(d) = detail {
             d.failure_reason = "unidentifiable_consensus_refit";
         }
@@ -402,6 +406,7 @@ pub(super) fn fit(
         return Ok(fit);
     }
     if c.check().is_err() {
+        fit.no_fit_reason = "gain_bounds_or_nonfinite";
         if let Some(d) = detail {
             d.backstop_triggered = true;
             d.failure_reason = "gain_bounds_or_nonfinite";
@@ -429,6 +434,7 @@ pub(super) fn fit(
     }
     fit.patches_used = usable.iter().filter(|u| **u).count();
     if fit.patches_used < MIN_PATCHES {
+        fit.no_fit_reason = "fewer_than_four_final_inliers";
         if let Some(d) = detail {
             d.failure_reason = "fewer_than_four_final_inliers";
         }
