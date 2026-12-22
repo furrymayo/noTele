@@ -274,6 +274,28 @@ check "core mix on" True "$(j 'v["state"]["output"]["mix_enabled"]')"
 check "graphics stay out after NORMAL" "[False, False]" "$(j '[g["taken"] for g in v["state"]["graphics"]]')"
 req POST /api/v1/take; check "TAKE after NORMAL" 200 "$code"
 
+echo "--- the same keys from a shell (scripts/hil/notele-api.sh, card t_6b752483)"
+if command -v jq > /dev/null 2>&1; then
+  keys() { NOTELE_TOKEN_FILE="$work/token" bash "$root/scripts/hil/notele-api.sh" --port "$lport" "$@" > "$work/keys.out" 2>&1; echo $?; }
+  check "keys: OUT accepted" 0 "$(keys out)"
+  check "keys: OUT says so" True "$(grep -q '^out: accepted$' "$work/keys.out" && echo True || echo False)"
+  check "keys: CLEAN accepted" 0 "$(keys clean)"
+  check "keys: TAKE during CLEAN refused (exit 1)" 1 "$(keys take)"
+  check "keys: refusal names clean_on" True "$(grep -q '^take: REFUSED clean_on: .*(HTTP 409)$' "$work/keys.out" && echo True || echo False)"
+  check "keys: state line after it" True "$(grep -q '^output clean | ' "$work/keys.out" && echo True || echo False)"
+  check "keys: NORMAL accepted" 0 "$(keys normal)"
+  check "keys: TAKE accepted" 0 "$(keys take)"
+  check "keys: health line" 0 "$(keys health)"
+  check "keys: health shows the take" True "$(grep -q '^output normal | test_logo_1 taken, held (.*) | TAKE ready | .* | render DOWN | alarms: ' "$work/keys.out" && echo True || echo False)"
+  check "keys: alarms listed" 0 "$(keys alarms)"
+  check "keys: SEEN accepted" 0 "$(keys seen)"
+  check "keys: no such key (exit 2)" 2 "$(keys nope)"
+  check "keys: control not answering (exit 3)" 3 "$(NOTELE_TOKEN_FILE="$work/token" bash "$root/scripts/hil/notele-api.sh" --port 1 health > /dev/null 2>&1; echo $?)"
+  check "keys: token never printed" False "$(grep -q -F "$token" "$work/keys.out" && echo True || echo False)"
+else
+  echo "INFO [$leg] jq not installed: the shell keys (scripts/hil/notele-api.sh) not checked"
+fi
+
 echo "--- SEEN (key 24), sources, events, OpenAPI, metrics"
 req POST /api/v1/alarms/ack; check "SEEN -> 200" 200 "$code"
 check "unseen 0" 0 "$(j 'v["state"]["alarms"]["unseen"]')"

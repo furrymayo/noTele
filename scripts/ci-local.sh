@@ -236,6 +236,9 @@ esac
 fi # --- end of parts unit and tools-tests: step 5 ---
 
 if want unit; then # --- part unit: the rest of step 5 ---
+# The operator dry run's checks before it starts anything (card t_6b752483):
+# no tool, cargo or NDI runtime missing ends in bash's bare "line N".
+bash scripts/hil/first-use-dryrun-selftest.sh
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 # --include-ignored: the process feature's plain tests (degraded state,
