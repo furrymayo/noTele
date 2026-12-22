@@ -11,8 +11,10 @@
 #   4. the gate's verdict;
 #   5. the settle window: it waits until control would accept TAKE
 #      (`gpu_take_block` null in /health) and says how long that took;
-#   6. the control API: it checks it answers, then prints the Companion
-#      settings and the curl line of every key.
+#   6. the control API: it checks it answers, then prints the shell keys
+#      first (scripts/hil/notele-api.sh take|out|clean|normal|seen|health),
+#      so the logo can be taken without Companion, then the Companion
+#      settings; 30 s after TAKE is ready with nothing taken it says so once.
 # Then it shows one status line every 5 s (memory clock, TAKE ready or why
 # not, graphics on air, frames missed, alarms) until the session ends by
 # itself after --minutes, stops everything it started, and prints the
@@ -546,23 +548,31 @@ else
 fi
 
 # --- 6. the API and the keys ----------------------------------------------------
-step 6 "control API and Companion"
+step 6 "control API: take the logo now, Companion later"
 code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' -H "$auth" "$base/health" || true)
 [ "$code" = 200 ] || die 2 "the control API did not answer on $base (HTTP $code); see $work/control.err"
 say "  API answering on $bind."
+# Card t_6b752483: the operator's first full session ran ten minutes with
+# nothing taken because the only way given was Companion, not yet set up.
+# The shell keys come first; Companion is for after.
+port_arg=""
+[ "$port" = 8750 ] || port_arg=" --port $port"
+say "  The picture is on the NDI output: watch it with an NDI monitor on another machine. Without"
+say "  one, the status line below (and 'health') is the only view of what the output carries."
+say "  Take the logo now, from a second terminal in this checkout (no Companion needed):"
+say "    bash scripts/hil/notele-api.sh take$port_arg      (then out, clean, normal, seen)"
+say "    bash scripts/hil/notele-api.sh health$port_arg    (the state in one line; alarms lists them)"
 if [ "$lan" -eq 1 ]; then host_hint="<this machine's address>"; else host_hint="127.0.0.1"; fi
-say "  Companion: Generic HTTP Requests, base URL http://$host_hint:$port/api/v1,"
-say "    every key POST, body {}, content type application/json, header {\"Authorization\": \"Bearer <token>\"}"
-say "    (token: cat $token_file)"
+say "  Companion, once the session runs (setup in docs/control/COMPANION.md §2): Generic HTTP Requests,"
+say "    base URL http://$host_hint:$port/api/v1, every key POST, body {}, content type application/json,"
+say "    header {\"Authorization\": \"Bearer <token>\"} (token: cat $token_file)"
 say "    key 8 TAKE  /take   key 16 OUT  /out   key 32 CLEAN  /output/clean   key 31 NORMAL  /output/normal   key 24 SEEN  /alarms/ack"
-say "  Or from a shell on this machine:"
-say "    T=\$(cat $token_file); curl -s -X POST -H \"Authorization: Bearer \$T\" -H 'Content-Type: application/json' -d '{}' $base/api/v1/take"
-say "    (replace take with out, output/clean, output/normal, alarms/ack; GET $base/health for the state)"
 say "  Restart the render (the gate re-arms): bash scripts/hil/first-use-dryrun.sh --restart-render (second terminal)"
 say "  Stop early: Ctrl-C here, or bash scripts/hil/first-use-dryrun.sh --stop"
 end_at=$(date -d "+$(( frames * 1001 / 60000 - (SECONDS - t0) + 3 )) seconds" +%H:%M:%S 2> /dev/null || echo "?")
 say ""
 say "=== Session running; it ends by itself at about $end_at. Status every 5 s:"
+reminded=0
 
 restart_render() {
   date +%s.%N | cut -c1-14 >> "$work/restarts.txt"
@@ -582,6 +592,12 @@ while kill -0 "$vid_pid" 2> /dev/null; do
   logo=$(api "$base/api/v1/graphics" 2> /dev/null | jq -r '[.[]? | if .on_air then "ON AIR" elif .taken then "taken, held (" + (.gate.word // "no gate yet") + ")" else "out" end] | join(",")' 2> /dev/null || true)
   if [ -n "$h" ]; then
     say "$(date +%H:%M:%S) clock $(jq -r '.gpu_mem_clock_mhz // "?"' <<< "$h") MHz | TAKE $(jq -r 'if .gpu_take_block == null then "ready" else "held: " + .gpu_take_block end' <<< "$h") | logo ${logo:-?} | output $(jq -r .output <<< "$h") | missed $(jq -r '.render_missed_pct // "-"' <<< "$h") % | render $(jq -r 'if .render_connected then "up" else "DOWN" end' <<< "$h") | alarms: ${al:-none}"
+    # Nothing taken 30 s after TAKE was ready: say how, once.
+    if [ "$reminded" -eq 0 ] && [ -n "$ready" ] && [ $((SECONDS - t0)) -ge $((ready + 30)) ] \
+      && [ "$(jq -r .taken <<< "$h")" = 0 ] && ! grep -q '"taken":[1-9]' "$work/health.log" 2> /dev/null; then
+      reminded=1
+      say "$(date +%H:%M:%S) nothing taken yet: in a second terminal, bash scripts/hil/notele-api.sh take$port_arg"
+    fi
   else
     say "$(date +%H:%M:%S) control API not answering"
   fi
@@ -660,7 +676,7 @@ first=$(awk '{ s = substr($0, index($0, " ") + 1); if (s ~ /"taken":[1-9]/) { pr
 if [ -n "$first" ]; then
   say "  first TAKE accepted by control: $(awk -v a="$first" -v b="$t0_epoch" 'BEGIN {printf "%.0f", a - b}') s after the command started (TAKE was ready at ${ready:-never} s); whether the logo then drew is the render's gate: \"drawn\" above"
 else
-  say "  no TAKE was accepted in this session"
+  say "  no TAKE was accepted in this session (take the logo with bash scripts/hil/notele-api.sh take$port_arg)"
 fi
 # Control's missed share: frames out without the render's layer over the
 # newest 10 s, so each value looks 10 s back. The worst value is reported

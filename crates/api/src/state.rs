@@ -252,6 +252,24 @@ pub const EVENT_LOG_MAX: usize = 256;
 pub const RENDER_STALE: Duration = Duration::from_millis(1000);
 /// A video-core status older than this means the core is not reporting.
 pub const VCORE_STALE: Duration = Duration::from_millis(1000);
+/// How long the render may draw an older scene revision than control's
+/// before `scene_not_applied` is raised (card t_6b752483). Every TAKE,
+/// OUT, CLEAN, NORMAL and show load makes a new revision, and the render's
+/// report of it arrives only after: control publishes the scene at once,
+/// the render applies it between two frames (at most one frame, 16.7 ms at
+/// 59.94), reports its revision on its 100 ms beat
+/// (`notele_render::process`), and control reads the report within one
+/// 10 ms poll (`server::RENDER_PERIOD`): up to about 127 ms on every
+/// ordinary press. Alarming on that lag put an amber alarm on every TAKE
+/// of the operator's dry run, which clears by itself and so teaches
+/// operators to ignore alarms. 500 ms is four times that path, so jitter
+/// of three missed report beats stays quiet, and half of [`RENDER_STALE`],
+/// so a render that has stopped applying scenes but still reports is
+/// named within 30 frames of the press it did not apply.
+pub const SCENE_APPLY_GRACE: Duration = Duration::from_millis(500);
+/// Most unapplied revisions remembered (only the oldest one's time matters;
+/// the bound keeps a render that never applies from growing the list).
+const UNAPPLIED_MAX: usize = 64;
 
 #[derive(Debug)]
 pub struct Control {
@@ -273,6 +291,12 @@ pub struct Control {
     started_ms: u64,
     /// The GPU clock watch (card t_18ac951a); no watch = no GPU alarms.
     gpu: GpuView,
+    /// Revisions the connected render has not reported applying, oldest
+    /// first, with when control made each (or, for a revision the render
+    /// was found behind without a press, when that was first seen). Empty
+    /// while the render is caught up. `scene_not_applied` is raised when
+    /// the oldest is older than [`SCENE_APPLY_GRACE`].
+    unapplied: VecDeque<(u64, u64)>,
 }
 
 impl Control {
@@ -290,7 +314,32 @@ impl Control {
             cleans: 0,
             started_ms: now_ms,
             gpu: GpuView::default(),
+            unapplied: VecDeque::new(),
         }
+    }
+
+    /// A new scene revision (load, take, out, clean, normal): the render
+    /// has until [`SCENE_APPLY_GRACE`] from now to report it.
+    fn bump_revision(&mut self, now_ms: u64) {
+        self.revision += 1;
+        if !self.render.connected {
+            return;
+        }
+        if self.unapplied.len() >= UNAPPLIED_MAX {
+            // Keep the oldest: its time is the one the alarm reads.
+            self.unapplied.remove(1);
+        }
+        self.unapplied.push_back((self.revision, now_ms));
+    }
+
+    /// Since when the render has drawn an older scene than control's, if it
+    /// does now.
+    pub fn scene_behind_since(&self) -> Option<u64> {
+        let r = self.render.report.as_ref()?;
+        if r.scene_revision == self.revision {
+            return None;
+        }
+        self.unapplied.front().map(|(_, t)| *t)
     }
 
     /// Turns the GPU clock watch on (the control config's `[gpu]` table).
@@ -459,7 +508,7 @@ impl Control {
         );
         self.show = Some(show);
         self.taken.clear();
-        self.revision += 1;
+        self.bump_revision(now_ms);
         Ok(())
     }
 
@@ -516,7 +565,7 @@ impl Control {
             changed |= self.taken.insert(id);
         }
         if changed {
-            self.revision += 1;
+            self.bump_revision(now_ms);
             self.log(now_ms, "take", self.describe(which, "take"));
         }
         Ok(changed)
@@ -546,7 +595,7 @@ impl Control {
             }
         };
         if changed {
-            self.revision += 1;
+            self.bump_revision(now_ms);
             self.log(now_ms, "out", self.describe(which, "out"));
         }
         Ok(changed)
@@ -592,7 +641,7 @@ impl Control {
         if changed {
             self.output = OutputMode::Clean;
             self.taken.clear();
-            self.revision += 1;
+            self.bump_revision(now_ms);
             self.log(now_ms, "clean", "emergency clean".to_owned());
         }
         changed
@@ -604,7 +653,7 @@ impl Control {
         let changed = self.output != OutputMode::Normal;
         if changed {
             self.output = OutputMode::Normal;
-            self.revision += 1;
+            self.bump_revision(now_ms);
             self.log(
                 now_ms,
                 "normal",
@@ -675,6 +724,9 @@ impl Control {
             );
         }
         self.render.connected = connected;
+        // A new connection gets the current scene on connect; what an old
+        // one had not applied no longer counts.
+        self.unapplied.clear();
         if !connected {
             self.render.report = None;
             self.render.health.clear();
@@ -710,6 +762,20 @@ impl Control {
                         ),
                     );
                 }
+            }
+        }
+        // What the render has now applied (card t_6b752483).
+        let applied = report.scene_revision;
+        if applied == self.revision {
+            self.unapplied.clear();
+        } else {
+            if applied < self.revision {
+                self.unapplied.retain(|(r, _)| *r > applied);
+            }
+            // Behind without a press control timed (a render that reports
+            // an old or foreign revision): count from now.
+            if self.unapplied.is_empty() {
+                self.unapplied.push_back((self.revision, now_ms));
             }
         }
         self.render.report = Some(report);
@@ -841,13 +907,22 @@ impl Control {
                     ),
                 });
             }
-            if r.scene_revision != self.revision {
+            // A new revision reaches the render's report up to ~127 ms
+            // after the press on every ordinary TAKE; only a lag past
+            // SCENE_APPLY_GRACE is a fault (card t_6b752483).
+            if let Some(since) = self.scene_behind_since()
+                && now_ms.saturating_sub(since) >= SCENE_APPLY_GRACE.as_millis() as u64
+            {
                 out.push(Alarm {
                     code: "scene_not_applied",
                     severity: "amber",
+                    // No running age in the text: the event socket pushes
+                    // the alarm list whenever it changes.
                     message: format!(
-                        "render draws scene revision {} but control is at {}",
-                        r.scene_revision, self.revision
+                        "render draws scene revision {} but control is at {} (not applied within {} ms)",
+                        r.scene_revision,
+                        self.revision,
+                        SCENE_APPLY_GRACE.as_millis()
                     ),
                 });
             }
@@ -1903,6 +1978,87 @@ pub(crate) mod tests {
         // The old rate (degraded / taken) read 0 % for both windows.
     }
 
+    /// Card t_6b752483: an ordinary TAKE, whose revision the render reports
+    /// on its next beat, raises no alarm at any moment; a render that keeps
+    /// reporting the old revision past SCENE_APPLY_GRACE still does, and
+    /// presses made while it is behind do not push the deadline back.
+    #[test]
+    fn scene_not_applied_waits_out_the_ordinary_lag_only() {
+        let grace = SCENE_APPLY_GRACE.as_millis() as u64;
+        let has =
+            |c: &Control, now: u64| c.alarms(now).iter().any(|a| a.code == "scene_not_applied");
+        let on = |c: &Control| report(c.revision(), &[(1001, GateState::On)]);
+        let mut c = Control::new(0);
+        c.note_vcore(1, Some(vstatus(true, 0)));
+        c.load_show(2, show(), None).unwrap();
+        c.note_render_connected(3, true);
+        c.note_gate_report(3, on(&c));
+        // Clean TAKE / OUT / TAKE, each reported one beat (~127 ms) later;
+        // every read in between (the TAKE's own response, event pushes)
+        // sees no alarm.
+        let mut t = 100;
+        for press in 0..3 {
+            if press == 1 {
+                c.out(t, Some(GraphicId(1001)), None).unwrap();
+            } else {
+                c.take(t, Some(GraphicId(1001)), None).unwrap();
+            }
+            for dt in 0..=127 {
+                c.note_vcore(t + dt, Some(vstatus(true, 0)));
+                assert!(
+                    !has(&c, t + dt),
+                    "alarm {dt} ms after an ordinary press {press}"
+                );
+                assert!(c.alarms(t + dt).is_empty(), "{:?}", c.alarms(t + dt));
+            }
+            c.note_gate_report(t + 127, on(&c));
+            assert!(!has(&c, t + 127 + 2 * grace));
+            t += 500;
+        }
+        // A render stuck on the old revision but still reporting: quiet
+        // inside the grace, amber from the grace on.
+        c.out(t, Some(GraphicId(1001)), None).unwrap();
+        let stuck = c.revision() - 1;
+        let old = |at_rev: u64| report(at_rev, &[(1001, GateState::On)]);
+        c.note_gate_report(t + 100, old(stuck));
+        assert!(!has(&c, t + grace - 1));
+        // Another press while behind does not restart the clock.
+        c.take(t + 300, Some(GraphicId(1001)), None).unwrap();
+        c.note_gate_report(t + 400, old(stuck));
+        assert!(has(&c, t + grace));
+        let a = c.alarms(t + grace);
+        let a = a.iter().find(|a| a.code == "scene_not_applied").unwrap();
+        assert_eq!(a.severity, "amber");
+        assert!(a.message.contains(&format!(
+            "revision {stuck} but control is at {}",
+            c.revision()
+        )));
+        // It catches up to the first press only: still behind on the
+        // second, which counts from its own press.
+        c.note_gate_report(t + grace + 10, old(stuck + 1));
+        assert!(!has(&c, t + 300 + grace - 1));
+        assert!(has(&c, t + 300 + grace));
+        // Caught up: cleared.
+        c.note_gate_report(t + 900, on(&c));
+        assert!(!has(&c, t + 900));
+        // A render that reports a revision control never timed (one left
+        // over from before a control restart) is behind from that report.
+        t += 2000;
+        c.note_gate_report(t, report(c.revision() + 40, &[(1001, GateState::On)]));
+        assert!(!has(&c, t + grace - 1));
+        c.note_gate_report(t + 200, report(c.revision() + 40, &[(1001, GateState::On)]));
+        assert!(has(&c, t + grace));
+        // A new connection starts clean: it is sent the current scene.
+        c.note_render_connected(t + grace + 1, false);
+        c.note_render_connected(t + grace + 2, true);
+        c.note_gate_report(
+            t + grace + 3,
+            report(c.revision() - 1, &[(1001, GateState::On)]),
+        );
+        assert!(!has(&c, t + 2 * grace + 2));
+        assert!(has(&c, t + 2 * grace + 3));
+    }
+
     #[test]
     fn alarms_follow_the_state() {
         let mut c = Control::new(0);
@@ -1921,9 +2077,11 @@ pub(crate) mod tests {
             report(c.revision(), &[(1001, GateState::Off { good_frames: 0 })]),
         );
         assert!(codes(&c, 3).is_empty());
-        // Taken but held.
+        // Taken but held. The render has not yet reported the TAKE's
+        // revision: inside SCENE_APPLY_GRACE that is the ordinary lag.
         c.take(4, Some(GraphicId(1001)), None).unwrap();
-        assert_eq!(codes(&c, 4), ["scene_not_applied", "graphic_held"]);
+        assert_eq!(codes(&c, 4), ["graphic_held"]);
+        assert_eq!(codes(&c, 504), ["scene_not_applied", "graphic_held"]);
         assert!(c.note_gate_report(5, report(c.revision(), &[(1001, GateState::On)])));
         assert!(codes(&c, 5).is_empty());
         assert!(!c.note_gate_report(6, report(c.revision(), &[(1001, GateState::On)])));
