@@ -15,7 +15,7 @@ built at capture, recomputed at load; refusals `plate_support_missing` /
 feasible in-family explanation is more than `d_lo` (`w_c` weighted) from the
 proposal over that support; otherwise the frame applies and is counted
 (`immaterial_ambiguity_frames`). R18 makes Caleb's rule (a) the court gate in
-`eval matte` (D-058): P/H on on-air frames plus availability ≥ 90 % per
+`eval matte` (D-059): P/H on on-air frames plus availability ≥ 90 % per
 league (NCAA, NFHS; NBA reported), the complete-footprint rule still reported.
 
 Tests (R17): soundness of the support bound against every actual colour and a
@@ -39,7 +39,7 @@ plates, binary at `8a6b73c`, integrity 0). Percentages; "on air" = rule (a):
 | GLOSS R16 | 0.499609 | 0.910961 | 81.146 | 0.302195 / 28.239123 | — | 79.14 / 0.00 / — |
 | GLOSS R17 | 0.499822 | 0.910806 | 81.111 | 0.497333 / 1.703061 | **0.503299** / 0.902429 | 98.56 / 100.00 / — |
 
-| Sub-suite | Current rule (complete footprint) | Rule (a), D-058 |
+| Sub-suite | Current rule (complete footprint) | Rule (a), D-059 |
 |---|---|---|
 | OCCL | FAIL (output H 21.24 %) | **FAIL**: on-air P/H pass; availability NCAA 77.86 %, NFHS 86.74 % < 90 % |
 | GLOSS | PASS (output P 0.4973 %, H 1.70 %) | **FAIL**: on-air P 0.5033 % > 0.5 %; availability passes |

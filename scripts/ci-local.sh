@@ -304,6 +304,8 @@ if [ "$fileio" -eq 1 ]; then
   # sits behind the `ndi` feature, so the plain workspace run never sees it.
   cargo test -p notele-engine --features ndi --locked --test video_rt_alloc -- --test-threads=1 --nocapture
   bash scripts/hil/ndi-loop-selftest.sh
+  # The GPU memory-clock gate's verdicts against a fake nvidia-smi (D-058).
+  bash scripts/hil/gpu-preflight-selftest.sh
   vndi_rc=0
   vndi_out=$(cargo run -q -p notele-engine --features ndi --locked --bin notele-video -- --ndi-list --wait-ms 1000 2>&1) || vndi_rc=$?
   echo "$vndi_out"

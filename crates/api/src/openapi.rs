@@ -105,7 +105,7 @@ fn schemas() -> Value {
             "type": "object",
             "required": ["error"],
             "properties": { "error": { "type": "object", "required": ["code", "message"], "properties": {
-                "code": { "type": "string", "enum": ["bad_request", "unauthorized", "forbidden_origin", "not_found", "method_not_allowed", "revision_mismatch", "no_show", "no_such_graphic", "clean_on", "superseded_by_clean", "show_refused", "video_core_unavailable", "not_available", "upgrade_required"] },
+                "code": { "type": "string", "enum": ["bad_request", "unauthorized", "forbidden_origin", "not_found", "method_not_allowed", "revision_mismatch", "no_show", "no_such_graphic", "clean_on", "superseded_by_clean", "gpu_slow", "gpu_settling", "gpu_unread", "show_refused", "video_core_unavailable", "not_available", "upgrade_required"] },
                 "message": { "type": "string" },
                 "where": { "type": "string", "description": "file:line:col of a refused show file, when applicable." }
             } } }
@@ -208,7 +208,27 @@ fn schemas() -> Value {
                     "age_ms": { "type": ["integer", "null"] }, "last_error": { "type": ["string", "null"] } } },
                 "render": { "type": "object", "properties": {
                     "connected": { "type": "boolean" }, "scene_revision": { "type": ["integer", "null"] },
-                    "frame": { "type": ["integer", "null"] }, "age_ms": { "type": ["integer", "null"] } } },
+                    "frame": { "type": ["integer", "null"] }, "age_ms": { "type": ["integer", "null"] },
+                    "frames": { "type": ["object", "null"], "description": "The render's frame counters since it started (RENDER_HEALTH).", "properties": {
+                        "taken": { "type": "integer" }, "not_taken": { "type": "integer", "description": "Frames captured while the render was busy: out without graphics." },
+                        "committed": { "type": "integer", "description": "Taken frames whose layer was published by its deadline: the only frames out with graphics." },
+                        "late": { "type": "integer" },
+                        "degraded": { "type": "integer", "description": "Taken frames sent out clean because the render was degraded (graphics off)." },
+                        "degraded_entries": { "type": "integer" } } },
+                    "missed_pct": { "type": ["number", "null"], "description": "Frames that went out without the render's layer (so without graphics: not taken, late, degraded or failed) as a percentage of all frames captured over the last missed_window_s; null until 2 s of reports. The render_degraded alarm is raised at 5 %." },
+                    "missed_window_s": { "type": "integer" } } },
+                "gpu": { "oneOf": [ { "type": "null", "description": "No GPU watch configured ([gpu] in the control config)." }, { "type": "object", "properties": {
+                    "min_mem_clock_mhz": { "type": "integer", "description": "The host's threshold ([gpu] min_mem_clock_mhz)." },
+                    "refuse_take": { "type": "boolean" },
+                    "settle_ms": { "type": "integer", "description": "How long the clock must hold at or above the threshold, with the render connected, before TAKE ([gpu] settle_ms)." },
+                    "slow": { "type": "boolean", "description": "Two readings in a row below the threshold: alarm gpu_slow, and TAKE refused with 409 gpu_slow when refuse_take." },
+                    "held_ms": { "type": ["integer", "null"], "description": "How long the current unbroken run of readings at or above the threshold has lasted since the render connected; null when there is none." },
+                    "take_ready": { "type": "boolean", "description": "The watch allows TAKE now." },
+                    "take_block": { "type": ["string", "null"], "enum": ["gpu_slow", "gpu_settling", "gpu_unread", null], "description": "The 409 code TAKE would get from the watch now; null when it allows TAKE." },
+                    "mem_clock_mhz": { "type": ["integer", "null"] }, "max_mem_clock_mhz": { "type": ["integer", "null"] },
+                    "gr_clock_mhz": { "type": ["integer", "null"] }, "pstate": { "type": ["string", "null"] },
+                    "power_w": { "type": ["number", "null"] }, "util_pct": { "type": ["integer", "null"] },
+                    "age_ms": { "type": ["integer", "null"] }, "last_error": { "type": ["string", "null"] } } } ] },
                 "thresholds": { "type": "object", "description": "GateThresholds in force (SPEC §8.4)." },
                 "graphics": { "type": "array", "items": { "$ref": "#/components/schemas/Graphic" } }
             }
@@ -226,7 +246,7 @@ fn schemas() -> Value {
             "properties": {
                 "count": { "type": "integer" }, "unseen": { "type": "integer" },
                 "alarms": { "type": "array", "items": { "type": "object", "properties": {
-                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held"] },
+                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held", "image_refused", "render_degraded", "gpu_slow", "gpu_unread"] },
                     "severity": { "type": "string", "enum": ["red", "amber"] },
                     "message": { "type": "string" }, "seen": { "type": "boolean" } } } }
             }
@@ -238,7 +258,11 @@ fn schemas() -> Value {
                 "revision": { "type": "integer", "format": "int64" }, "uptime_ms": { "type": "integer", "format": "int64" },
                 "output": { "type": "string", "enum": ["normal", "clean"] }, "show": { "type": ["string", "null"] },
                 "taken": { "type": "integer" }, "video_core_connected": { "type": "boolean" }, "render_connected": { "type": "boolean" },
-                "alarms": { "type": "integer" }, "alarms_red": { "type": "integer" }, "alarms_unseen": { "type": "integer" }
+                "alarms": { "type": "integer" }, "alarms_red": { "type": "integer" }, "alarms_unseen": { "type": "integer" },
+                "render_missed_pct": { "type": ["number", "null"], "description": "As channel.render.missed_pct." },
+                "gpu_mem_clock_mhz": { "type": ["integer", "null"], "description": "Last GPU memory clock reading; null without a GPU watch." },
+                "gpu_slow": { "type": "boolean", "description": "The GPU watch measures the memory clock below the host threshold (alarm gpu_slow)." },
+                "gpu_take_block": { "type": ["string", "null"], "enum": ["gpu_slow", "gpu_settling", "gpu_unread", null], "description": "As channel.gpu.take_block: why TAKE would be refused by the GPU watch now; null when it would not." }
             }
         },
         "Event": {

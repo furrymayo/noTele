@@ -23,7 +23,7 @@
 //!   excludes nonzero reflection-mask pixels, keeping the same F, and the
 //!   reflection-weight hole ratio is reported ungated (provisional, D-050). The old
 //!   all-pixel holes and the whole court are reported separately;
-//! - effective output on courts (D-058, Caleb's rule (a)): P/H over the frames
+//! - effective output on courts (D-059, Caleb's rule (a)): P/H over the frames
 //!   with the logo on air gate at the same limits, and footprint availability
 //!   gates separately at >= 0.90 per court league (NBA reported only). The
 //!   complete-footprint output P/H (suppressed floor counted as holes) is still
@@ -68,10 +68,10 @@ pub const OCCLUDER_PAINTED_LIMIT: f64 = 0.005;
 pub const FIELD_HOLES_LIMIT: f64 = 0.02;
 /// Provisional reflection-hole reference only, not a gate (D-050, ACCEPTANCE §10.3).
 pub const REFLECTION_HOLES_LIMIT: f64 = 0.05;
-/// D-058 (Caleb's rule (a)): minimum footprint availability of the effective
+/// D-059 (Caleb's rule (a)): minimum footprint availability of the effective
 /// output per court league; quality is judged on the on-air frames.
 pub const AVAILABILITY_LIMIT: f64 = 0.90;
-/// Court leagues whose availability is reported, not gated (D-036, D-058).
+/// Court leagues whose availability is reported, not gated (D-036, D-059).
 /// Any other league, including an unrecognised one, is gated.
 pub const AVAILABILITY_REPORTED_ONLY: &[&str] = &["nba"];
 /// Rows of the contact sheet.
@@ -611,13 +611,13 @@ pub struct ClipResult {
     pub gpu_ms: Vec<f64>,
     pub plate_stats: Option<Value>,
     pub preset: Value,
-    /// League of a court clip from its own `clip.json` (D-058); `None` on turf.
+    /// League of a court clip from its own `clip.json` (D-059); `None` on turf.
     pub court: Option<String>,
 }
 
 /// The league of a court clip from the preset name in its own `clip.json`
 /// (`bb-ncaa` -> `ncaa`), independent of any `--preset` override; `None` on
-/// turf. A missing name gives `unknown`, which is gated (D-058).
+/// turf. A missing name gives `unknown`, which is gated (D-059).
 fn court_league(clip: &Value) -> Option<String> {
     if clip["shot"]["court"].is_null() {
         return None;
@@ -648,7 +648,7 @@ fn availability_by_court<'a>(
 /// A judged gate: name, value, unit, comparison, limit.
 type JudgedGate = (String, f64, &'static str, Op, f64);
 
-/// D-058 (Caleb's rule (a)) effective-output gates on court runs: P/H over
+/// D-059 (Caleb's rule (a)) effective-output gates on court runs: P/H over
 /// on-air frames at the unchanged limits, and availability >= 0.90 for every
 /// league not reported-only. Both are gates; neither alone is a pass.
 fn court_output_gates(total: &Sums, by_court: &BTreeMap<String, (u64, u64)>) -> Vec<JudgedGate> {
@@ -1146,7 +1146,7 @@ fn sums_json(
                 "occluder_painted": ratio(s.on_air_painted, s.on_air_footprint as f64),
                 "field_holes": ratio(s.on_air_holes, s.on_air_footprint as f64),
                 "footprint_px": s.on_air_footprint,
-                "rule": "D-058 rule (a): P/H over frames with the logo on air; gated on court runs together with availability >= 0.90 per league (NBA reported)",
+                "rule": "D-059 rule (a): P/H over frames with the logo on air; gated on court runs together with availability >= 0.90 per league (NBA reported)",
             },
         },
         "unplated_footprint_px": s.unplated_footprint_px,
@@ -1323,7 +1323,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             .iter()
             .filter_map(|c| c.court.as_deref().map(|court| (court, &c.sums))),
     );
-    // D-058: on courts rule (a) gates the effective output; the
+    // D-059: on courts rule (a) gates the effective output; the
     // complete-footprint figures stay reported (info) so the change is visible.
     let mut judged: Vec<JudgedGate> = if has_court {
         court_output_gates(&total, &by_court)
@@ -1637,7 +1637,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         format!("preset: {} fnv1a64 {preset_sum}", preset_path.display()),
         "footprint = pixels whose centre ray through the truth camera meets the surface inside the field extent; m = truth occluder weight, k = GPU filtered key; occluder_painted = sum(m k) / F, field_holes = sum((1-m)(1-k)) / F (D-027)".into(),
         "keyer_gpu_ms is the wall time of the keyer submission (lookup + median + stats), upload and readback excluded: a rough cost, not a timing result".into(),
-        "Raw P/H gate at unchanged limits; unverified lighting suppresses output immediately. Courts (D-058, rule (a)): effective-output P/H over on-air frames gate at the same limits, and footprint availability over the complete denominator gates at >=0.90 per league (NBA reported); the complete-footprint output P/H (suppressed ordinary floor counted as holes) is reported. Off courts the complete-footprint output P/H gates. Every court row needs ordinary floor support >=0.10.".into(),
+        "Raw P/H gate at unchanged limits; unverified lighting suppresses output immediately. Courts (D-059, rule (a)): effective-output P/H over on-air frames gate at the same limits, and footprint availability over the complete denominator gates at >=0.90 per league (NBA reported); the complete-footprint output P/H (suppressed ordinary floor counted as holes) is reported. Off courts the complete-footprint output P/H gates. Every court row needs ordinary floor support >=0.10.".into(),
     ];
     if ctx.git.dirty {
         notes.push("working tree differs from the commit".into());
@@ -1673,7 +1673,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             total.reflection_as_occluder_of_reflection()
         );
         println!(
-            "T-MATTE: {dataset_id}: output (D-058 rule a): on-air occluder_painted {:.5}, field_holes {:.5} over {} on-air px; availability {}; complete-footprint (reported) occluder_painted {:.5}, field_holes {:.5}",
+            "T-MATTE: {dataset_id}: output (D-059 rule a): on-air occluder_painted {:.5}, field_holes {:.5} over {} on-air px; availability {}; complete-footprint (reported) occluder_painted {:.5}, field_holes {:.5}",
             ratio(total.on_air_painted, total.on_air_footprint as f64),
             ratio(total.on_air_holes, total.on_air_footprint as f64),
             total.on_air_footprint,
@@ -1731,7 +1731,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         "limits": limits,
         "gate_rule": if has_court {
             json!({
-                "rule": "D-058 rule (a): raw P/H; output P/H over on-air frames; availability per league (complete denominator)",
+                "rule": "D-059 rule (a): raw P/H; output P/H over on-air frames; availability per league (complete denominator)",
                 "availability_limit": AVAILABILITY_LIMIT,
                 "availability_reported_only": AVAILABILITY_REPORTED_ONLY,
                 "availability_by_court": by_court.iter().map(|(c, (a, f))| (c.clone(), json!({
@@ -1849,7 +1849,7 @@ mod tests {
         assert_eq!(sums.suppressed_frames, 1);
         assert_eq!(sums.suppressed_footprint, 4);
         assert_eq!(sums.ordinary_floor, 4.0);
-        // D-058 rule (a): the on-air sums cover the verified frame alone and
+        // D-059 rule (a): the on-air sums cover the verified frame alone and
         // do not change the complete-footprint output figures above.
         assert_eq!(sums.on_air_footprint, 4);
         assert_eq!(sums.on_air_holes, 0.0);
@@ -1892,7 +1892,7 @@ mod tests {
 
     #[test]
     fn rule_a_needs_both_on_air_quality_and_availability() {
-        // D-058: a run that suppresses its way to a clean on-air P/H fails on
+        // D-059: a run that suppresses its way to a clean on-air P/H fails on
         // availability; a run that is always up but dirty fails on quality.
         let suppressing = [("ncaa", output_sums(1000, 1000, 0.0, 0.0))];
         assert_eq!(rule_a(&suppressing), ["output_availability.ncaa"]);

@@ -17,6 +17,7 @@ use notele_ipc::status::STATUS_COUNTERS;
 use notele_ipc::{ProcessRole, StatusWriter};
 
 use crate::api::{Hub, Step, Turn, api_path, run_core};
+use crate::gpu::Sampler;
 use crate::http::{Request, Response, read_request, write_response};
 use crate::ws::{
     Incoming, MessageReader, WsError, handshake_response, write_close, write_pong, write_text,
@@ -529,9 +530,13 @@ fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<Sta
     let mut last_metrics = Instant::now();
     let mut last_status = Instant::now() - Duration::from_millis(100);
     let run = RunId(u64::from(std::process::id()));
-    // The video-core client, shared with the request handlers (api::Hub).
-    let vcore = match hub.lock() {
-        Ok(h) => h.vcore.clone(),
+    // The video-core client, shared with the request handlers (api::Hub),
+    // and the GPU clock watch's sampler thread when the config has one.
+    let (vcore, sampler) = match hub.lock() {
+        Ok(h) => (
+            h.vcore.clone(),
+            h.control.gpu().watch.as_ref().and_then(Sampler::start),
+        ),
         Err(_) => return,
     };
     while !stop.load(Ordering::SeqCst) {
@@ -576,6 +581,14 @@ fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<Sta
                 if let Some(r) = p.report {
                     gate_changed = h.control.note_gate_report(now, r);
                 }
+                if let Some(health) = p.health {
+                    h.control.note_render_health(now, health);
+                }
+            }
+            if let Some(s) = &sampler {
+                for r in s.drain() {
+                    h.control.note_gpu(now, r);
+                }
             }
             if gate_changed {
                 h.push_gate();
@@ -590,12 +603,22 @@ fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<Sta
             {
                 last_status = Instant::now();
                 let mut counters = [0u64; STATUS_COUNTERS];
+                // 0 revision, 1 taken, 2 clean, 3 alarms, 4 video core
+                // connected, 5 render connected, 6 GPU slow, 7 GPU memory
+                // clock in MHz (0 = no reading; card t_18ac951a).
                 counters[0] = h.control.revision();
                 counters[1] = h.control.taken().len() as u64;
                 counters[2] = u64::from(h.control.output() == crate::state::OutputMode::Clean);
                 counters[3] = h.control.alarms(now).len() as u64;
                 counters[4] = u64::from(h.control.vcore().connected);
                 counters[5] = u64::from(h.control.render().connected);
+                counters[6] = u64::from(h.control.gpu().slow());
+                counters[7] = h
+                    .control
+                    .gpu()
+                    .last
+                    .as_ref()
+                    .map_or(0, |s| u64::from(s.mem_clock_mhz));
                 let _ = w.beat(run, 1, None, &counters);
             }
         }

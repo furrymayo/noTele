@@ -208,13 +208,32 @@ echo performance | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_gove
 ```sh
 sudo nvidia-smi -lgc 1500,2100
 ```
-`-lgc` locks the GPU core clock only; the memory clock still follows load, and on the engine's load the driver keeps it at P5, 810 MHz, after the first few seconds. On this GPU (Quadro RTX 4000, driver 620) it cannot be locked: `nvidia-smi -lmc` is refused as not supported, application clocks (`-ac`) are deprecated, and persistence mode (`nvidia-smi -pm 1`) was measured not to hold it (docs/STATUS.md). Do not add any of those as a step. So read `nvidia-smi --query-gpu=pstate,clocks.gr,clocks.mem --format=csv` right before and after any timed run, sample it during the run (`-lms 500`), and report it with the numbers: a run at 810 MHz and a run at 6500 MHz are different results. Note for persistence mode: Ubuntu's `nvidia-persistenced` unit is started by the driver's udev rule with `--no-persistence-mode`, so `-pm 1` lasts only until the next reboot. To undo without a reboot:
+`-lgc` locks the GPU core clock only; the memory clock still follows load, and on the engine's load the driver keeps it at P5, 810 MHz, after the first few seconds. On this GPU (Quadro RTX 4000, driver 620) it cannot be locked: `nvidia-smi -lmc` is refused as not supported, application clocks (`-ac`) are deprecated, and persistence mode (`nvidia-smi -pm 1`) was measured not to hold it (docs/STATUS.md). Do not add any of those as a step. Instead the host uses the GPU keep-alive and the clock gate below (no root needed). Read `nvidia-smi --query-gpu=pstate,clocks.gr,clocks.mem --format=csv` right before and after any timed run, sample it during the run (`-lms 500`), and report it with the numbers: a run at 810 MHz and a run at 6500 MHz are different results. Note for persistence mode: Ubuntu's `nvidia-persistenced` unit is started by the driver's udev rule with `--no-persistence-mode`, so `-pm 1` lasts only until the next reboot. To undo without a reboot:
 ```sh
 echo schedutil | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
 ```
 ```sh
 sudo nvidia-smi -rgc
 ```
+
+**GPU memory clock: keep-alive and gate (service account, no root; D-058).** The engine cannot raise the memory clock itself (docs/STATUS.md, "GPU memory clock: the latch"), so on this host:
+
+1. Start the keep-alive before the engine and leave it running for the whole show. It keeps one tiny NVENC encode session open (256x144 black, 1 frame per second, thrown away); the driver holds P0 while any encode session is open. It needs `ffmpeg` with `h264_nvenc` (Ubuntu's `ffmpeg` has it); `--check` says whether this host can run it.
+   ```sh
+   bash scripts/hil/gpu-keepalive.sh --check
+   ```
+   ```sh
+   nohup bash scripts/hil/gpu-keepalive.sh > ~/gpu-keepalive.log 2>&1 &
+   ```
+   Stop it with `kill` on the pid it prints; the clock falls back to 810 MHz within about 1.5 s. Until M6-03 ships the units, it is a manual step like the clocks above. What it costs is in docs/STATUS.md (about 18 W more at idle, no measured effect on the output's timing).
+2. Give the control process its `[gpu]` table (docs/control/COMPANION.md §2): with it, `notele-control` reads the clock every 2 s, raises the red alarm `gpu_slow` below `min_mem_clock_mhz` and refuses TAKE (409 `gpu_slow`) until it clears, and `--check` prints the clock it reads. After the render starts or reconnects, TAKE is also refused (409 `gpu_settling`) until the clock has held at or above the threshold for `settle_ms` (10 s here): for the first seconds the driver runs the clock fast whatever it will do next, so an early reading proves nothing. Wait for `gpu_take_block` in `/health` to read `null`.
+3. Before going live, the gate (exit 0 PASS, 4 REFUSED with the clock named, 5 INCONCLUSIVE: the clock could not be read, do not go live; 3 NOT RUN: the config has no `[gpu]` watch). It watches for `settle_ms` (10 s here), longer than the driver's start-up P0, so it can run as soon as the engine is up:
+   ```sh
+   bash scripts/hil/gpu-preflight.sh --config /path/to/control.toml
+   ```
+   `scripts/hil/ndi-loop.sh --gpu-gate /path/to/control.toml` runs the same gate first and refuses its run (exit 4) on a slow or unreadable clock.
+
+The threshold lives in the control config, not in code: `min_mem_clock_mhz = 6000` on this host, because its memory clock has only the steps 405, 810, 5001 and 6501 MHz and the render meets its deadlines only at the top one. Another GPU needs its own number, measured the same way (STATUS has the method).
 
 #### 2.9 Smoke test (service account)
 
@@ -485,9 +504,13 @@ The exact sequence for the day Caleb's court clips arrive (card M2-13b runs it).
 
 Written by M6-04. Signal and reference status, latency `L`, calibration validity per camera, gate state on a known shot, keyer preset per light.
 
+On the first-use workstation, before anything else: the GPU keep-alive is running and `bash scripts/hil/gpu-preflight.sh --config <control.toml>` says PASS (§2.8a, D-058; it watches 10 s, longer than the driver's start-up P0, so it can run as soon as the engine is up). A REFUSED here means the render would be degraded on about half of all frames, and an INCONCLUSIVE means the clock could not be read: do not go live on either.
+
 ## 5. During the show
 
 Button panel (first use, M5-10): docs/control/COMPANION.md has the `notele-control` config, the Companion generic-HTTP connection and the five keys (TAKE 8, OUT 16, CLEAN 32, NORMAL 31, SEEN 24). CLEAN works with the render down; NORMAL leaves every graphic out until TAKE.
+
+GPU SLOW: the red alarm `gpu_slow` (memory clock below the host threshold; TAKE refused) or `render_degraded` (more than 5 % of the frames over the last 10 s went out without graphics: not taken, late or degraded) means the logo will keep vanishing. Check the keep-alive is still running (§2.8a), restart it if not, and wait for the alarm to clear and `gpu_take_block` in `/health` to read `null` (the clock has held for `settle_ms`) before TAKE. A TAKE refused with `gpu_settling` just means "not held long enough yet": wait the seconds its message gives and press again.
 
 Written by M6-04. Alarms and what each means (SPEC §17.2), operator re-seed, preset switching, what a faded line means (the system is being careful, SPEC §8).
 
@@ -520,6 +543,43 @@ Run each on the target with two senders on the network (a camera or converter, a
 4. **Format change.** As row 3, but instead of stopping the sender, switch its format for 20 s to 1080p29.97 or 720p59.94 (Test Patterns' format menu), then back to 1080p59.94. Read: `input_wrong_format` about 20 s worth (counter and `frames.csv` `signal` = 2 for that span), the output black at house timing, no crash, `frames_out` complete; during the wrong span `notele-video --control <socket> status` shows `input_signal=wrong-format`. The `input_wrong_format` check fails by design here.
 5. **10-bit sender** (only if one exists: a sender sending P216/PA16, which few do; most NDI is 8-bit UYVY): a 2-minute run; the `input: NDI, 10-bit source` note and no `SOURCE_8BIT` flag (bit 5, value 32) in `frames.csv` `flags`. Every 8-bit run has that flag on every picture frame.
 6. **Live audio.** With an audio-carrying sender, `record-ndi`'s clip of the output has continuous audio; `summary.json` notes for the NDI sender show `with silence for missing audio` and `audio dropped` near 0.
+
+### Operator dry run on the first-use workstation (`scripts/hil/first-use-dryrun.sh`, D-058)
+
+One command brings up the whole first-use chain the way the operator meets it: the GPU keep-alive, a picture source, the video core (NDI in, NDI out `MACHINE (noTele dryrun)`), the control process (the M5-10 API with the `[gpu]` watch of D-058), the render (fixed pose on the synthetic venue), then the go-live gate and its verdict, the settle window, and the API check. It prints one line per step and then a status line every 5 s: memory clock, whether TAKE is ready or why not, the logo's own state (`ON AIR`, `taken, held (<gate word>)` or `out`), clean or normal, the share of frames missed over the last 10 s, and the alarms. At the end it prints the session's numbers. It sets no pose and changes no gate. It is bench evidence of developer class, not an on-air claim: the hardwood keyer (M2-15) is not merged, so nothing keys under players, and there is no supervisor (M4-05), so a crash does not recover.
+
+Setup (once, service account, no root):
+- The release binaries (`notele-control`, `notele-render --features process`, `notele-video --features ndi`, `notele-tools`), built by the script unless `--no-build` is given.
+- The synthetic venue under `$NOTELE_DATA/synvenue`: `venue/venue.toml` (the M3-07 fixed-focal synthetic venue), `keyer.toml` (its keyer preset) and `<shot>/clip.mov` (its clip, `med-a` by default; `NOTELE_DRYRUN_SHOT` picks another).
+- `jq`, and GStreamer's Python bindings for the test sender.
+- The API token is made on first use in `~/.config/notele/control.token` (mode 600; `NOTELE_TOKEN_FILE` overrides). Companion needs it once (docs/control/COMPANION.md §2).
+
+```sh
+bash scripts/hil/first-use-dryrun.sh --lan                              # the show: keep-alive on, 10 min
+bash scripts/hil/first-use-dryrun.sh --lan --no-keepalive --minutes 2   # the refusal
+bash scripts/hil/first-use-dryrun.sh --restart-render                   # second terminal, during a session
+bash scripts/hil/first-use-dryrun.sh --lan --minutes 2 --source '<camera NDI name>'
+bash scripts/hil/first-use-dryrun.sh --stop                             # end a session early
+```
+
+- **Source.** The default is a test sender on the same machine (`scripts/hil/ndi-test-sender.py`). It sends the synthetic venue's clip at 1080p59.94, 8-bit UYVY, looping, with a frame counter burned into its top-left corner, so a receiver can time latency frame by frame. **It is the only picture on which the logo can be drawn**, because the fixed-pose gate passes only the picture its venue describes. A real camera named with `--source` is accepted by control (TAKE answers 200) and refused by the render's gate. The logo stays off, the status line shows `taken, held (cut: camera moved)` (the gate's word exactly as the API's `gate.word` gives it), the key's tally is `held`, and the amber alarm `graphic_held` is raised. The court venue of D-054 would likewise show nothing. Any sender must be 1080p59.94; an 8-bit sender is labelled `8-bit source` in the summary (D-017).
+- **`--lan`** binds the API on every interface so Companion on another machine can reach it. Without it the API listens on 127.0.0.1 only. The host firewall must allow the port; on the first-use workstation it is off.
+- **What each session shows.**
+  - *With the keep-alive:* the gate says PASS, and TAKE is held (`gpu_settling`) until the clock has held for `settle_ms`, about 24 s after the command.
+  - *Without it (`--no-keepalive`):* the gate says REFUSED and names the clock. The session goes on so the refusal can be seen: TAKE answers 409 `gpu_settling` in the driver's first fast seconds, then 409 `gpu_slow` with the red alarm. With the keep-alive running, a REFUSED stops everything (exit 4).
+  - *Render restart:* the gate re-arms. A new TAKE is held (`gpu_settling`) for about 10 s, then accepted. A graphic that was already on air stays on through the restart, so press OUT first to see the hold.
+- **Ending.** A session ends by itself after `--minutes` (default 10). Ctrl-C or `--stop` ends it early. Either way everything the script started is stopped, the keep-alive included. The video core and the render write their numbers only at a normal end, and a render stopped by `--restart-render` writes none.
+- **Numbers at the end**, all in `$NOTELE_DATA/dryrun/<run>/`:
+  - The core's `frames_in` / `frames_output`, input dropped, clock slips (`device_slipped`), late, no-signal and wrong-format ticks, and layer used / missed, with the missed share over the whole session including start-up.
+  - The bit-depth note.
+  - Per render: frames, degraded %, late, drawn %, and drawn capture-to-layer p99.
+  - The memory clock over the session in 0.5 s samples (`gpu.csv`, sampled from before the keep-alive starts to the end).
+  - How long after the command TAKE was first ready and first accepted.
+  - The worst missed share control reported, per part of the session. Each value covers the 10 s before it, so the parts are: start-up (from the command to 10 s after TAKE was first ready), the run after it, and for every render restart its own start-up (from the restart to 10 s after TAKE was ready again) and the run after that. A restarted render's start-up is never reported as part of a run.
+  - The end-to-end latency, sender to output, when the source is the test sender (`--no-latency` turns it off; a camera carries no counter). `scripts/hil/ndi-counter-latency.py` receives the session's own NDI output from the moment discovery shows it to the end of the session, reads the burned-in counter and joins it with the sender's log. The report states the window: when the video core started and when the first frame was received, both counted from the command, then p50 / p99 / max for the whole window, for its first 3 s and for the rest. Nothing is left out silently. It is NDI send, the core's fixed delay and NDI receive on one host, not glass to glass, and the receiver is one more NDI receiver on the host.
+  - Also kept: `health.log` (`/health` every second), `health.tsv` (the same, one line per second), `restarts.txt`, `events.json` (control's event log), `send.csv` and `recv.csv` (the counter logs) and `latency.txt`.
+- **Rehearsing without an operator.** `scripts/hil/first-use-dryrun-keys.sh refuse|show|restart [--port <n>]` presses Companion's keys with `curl` against a running session, from a second terminal, at the times an operator would, and logs each answer. `restart` ends with OUT, `--restart-render`, a TAKE 3 s later (held) and a TAKE once TAKE is ready again.
+- Exit: 0 the session ran to its end; 2 usage, build or start error; 3 NOT RUN (no NDI runtime or plugin, no sender, no synthetic venue, no `nvidia-smi`); 4 REFUSED (the gate refused with the keep-alive running, or the clock could not be read); 130 stopped early.
 
 ## 7. Diagnostics
 

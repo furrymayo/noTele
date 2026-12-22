@@ -756,6 +756,8 @@ Every process stamps each stage of §5.3 with `MonoNs` per frame into a timing r
 
 Counters: input frames dropped by the device, output frames repeated or slipped, layer misses, torn reads, process restarts, gate cuts by reason, log entries dropped. Alarms go to the control API (`alarms` events) and the logs.
 
+Render health and GPU clock (D-058): the render reports its frame counters to control (`RENDER_HEALTH`: frames taken, not taken, committed by their deadline, late, degraded, degraded entries) and its status block carries frames degraded; control turns the share of captured frames (taken or not) that went out without graphics (not committed by their deadline) over the last 10 s into the alarm `render_degraded` at 5 %. With a `[gpu]` watch in its config, control reads the GPU memory clock every 2 s off every real-time path and raises `gpu_slow` (red; TAKE refused unless `refuse_take = false`) below the host's `min_mem_clock_mhz`, or `gpu_unread` (amber) when the reading fails; with `refuse_take`, TAKE is also refused (`gpu_settling`) until the clock has held at or above the threshold for `settle_ms` with the render connected.
+
 ### 17.3 Evidence classes
 
 Every reported number names its host and one evidence class, and test reports carry them in their header:
