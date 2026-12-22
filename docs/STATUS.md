@@ -1994,6 +1994,19 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
 
+## M2-15 flat sensor patches (R20, D-060) — measured; NOT ACCEPTED (2026-12-21)
+
+- **What changed.** Caleb's "all" ruling puts the moving framings under the ≥ 90 % availability gate. R19 traced their refusals to wood texture inside the fixed sensor patches (blur and gloss ruled out). D-060, declared before code: sensor patches are chosen at capture from 64 ring stations, admitted only where the plate's own texture is ≤ 6 codes MAD per channel, at most 16; load refuses a stale choice. Plates re-captured as rev4: texel bytes identical to rev3, only patch lists differ. Nothing changes per frame; presets, budgets, family, `d_lo`/`w_c`, hold, denominators and the guard tests unchanged.
+- **Measured** (already-opened OCCL/GLOSS, rev3 presets, rev4 plates, integrity 0):
+
+| Sub-suite | On-air P / H % (rule a) | Availability NCAA / NFHS % | Complete-footprint output P / H % (old rule) | Rule (a) | Old rule |
+|---|---:|---:|---:|---|---|
+| OCCL | 0.0970 / 1.4767 | 100.00 / 97.88 | 0.0872 / 8.3957 | **PASS** | FAIL |
+| GLOSS | 0.5069 / 0.8936 | 97.11 / 100.00 | 0.4948 / 2.4339 | FAIL (on-air P) | FAIL |
+
+- **Moving framings fixed.** Played NCAA pan 61.3 → 100 %, NFHS mixed 86.7 → 97.9 %; their identity-lit empty twins 100 %. What remains is GLOSS on-air P from one clip (NCAA gloss 0.6, dark skin over gloss, 2.46 %), the raw keyer, whose fix is Rayleigh's R18 decision 2 (36 tuning rows). The 36 / 36 rows were **not** spent, and nothing was retuned. Per-clip tables: `docs/M2-15-RESET-STATUS.md`.
+- **Timing, flagged.** Checked fit up to 50.3 ms mean / 67.4 ms max per frame (M4 Max, release, one thread). The keyer as written cannot run live. Not optimised here.
+
 ## M2-15 colour support + material ambiguity (R17), gate rule (a) (R18) — measured; NOT ACCEPTED (2026-12-21)
 
 - **What changed.** Rayleigh's R16 decisions (D-055 (i)): the plate-range check runs over the plate's actual colour support (convex hull built at capture, recomputed at load; `plate_support_missing` / `plate_support_stale` refusals), and in-family ambiguity refuses only when material (some explanation more than `d_lo` from the proposal over that support), otherwise applies and is counted. Caleb's rule (a) (D-059; numbered D-058 until main's D-058 landed) is now `eval matte`'s court gate: effective-output P/H judged on on-air frames, plus availability ≥ 90 % per league (NCAA, NFHS; NBA reported). Presets, budgets, family, hold, denominators and the four-clean / dual-feasible / zero-hold tests unchanged.

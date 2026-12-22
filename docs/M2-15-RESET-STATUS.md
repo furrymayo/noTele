@@ -1,9 +1,92 @@
-# M2-15 reset status: colour support and material ambiguity (R17), gate rule (a) (R18); still fails, now narrowly
+# M2-15 reset status: flat sensor patches (R20, D-060) fix the moving framings; GLOSS on-air P still fails
 
-2026-12-21. **NOT ACCEPTED.** This supplements the unchanged predeclared
+2026-12-21. **NOT ACCEPTED** (GLOSS on-air P). This supplements the unchanged predeclared
 `M2-15-RESET.md` and `data/keyer/m2-15-reset-protocol.json`. No threshold,
 preset, residual budget, hold length, denominator, seed or hold-out rule
 changed. The 36 tuning / 36 hold-out rows are still unspent and unopened.
+
+## R20: flat sensor patches (D-060), Caleb's "all" ruling
+
+**Why.** Under Caleb's "all" ruling the ≥ 90 % availability gate covers the
+moving framings too. R19's diagnostic (re-renders with blur and gloss off)
+ruled out blur and gloss and found wood texture inside the fixed sensor
+patches: the plate is point-sampled at each pixel-centre ray, the camera
+integrates its footprint, and on grain and joints the two disagree by a
+different amount every frame of a moving shot. On the identity-lit
+`ncaa-pan` twin, patches with plate texture MAD < 6 codes err 0.85–1.0
+codes on average; MAD ≥ 10 err 6.5–9.4 (max 18).
+
+**What changed** (`19885e1`, declared first in `e9d9399`). Sensor patches are
+chosen at capture from 64 stations on the same ring (the old 16 are every
+4th), admitted only where the plate's own texture is ≤ 6 codes MAD in each
+channel, at most 16 non-overlapping, nearest to 16 evenly spaced targets.
+Load re-derives the choice from the hashed texels and refuses a stale list,
+so the rev3 plates were re-captured as rev4 with the same command: **all 20
+texel files are byte-identical to rev3**, only the patch lists differ. The
+capture report now prints admitted / textured / invalid stations. Nothing
+changes per frame.
+
+Tests: four new (`station_tests.rs`), all RED on `e9d9399` (a textured
+station chosen, MAD 18.9; τ 6.01 admitted; station 0 not relocated; stale
+list loads) and GREEN at head. One existing assertion changed:
+`patches_are_ordered_deterministic_and_invalid_candidates_drop` no longer
+asserts the count drops after a station is invalidated (D-060 (c) replaces
+it with the nearest flat station); it asserts no kept square touches an
+invalid texel. Four-clean, dual-feasible, zero-hold, immaterial-dual and
+soundness tests unchanged and green.
+
+**Re-measured** once (same already-opened OCCL/GLOSS set, rev3 presets, rev4
+plates, binary at `19885e1`, integrity 0). Percentages:
+
+| Sub-suite | Raw P / H | On-air P / H (rule a) | Availability NCAA / NFHS / NBA | Complete-footprint output P / H | Rule (a), D-059 | Old rule |
+|---|---:|---:|---:|---:|---|---|
+| OCCL R17 | 0.0943 / 1.7323 | 0.1103 / 1.4441 | 77.86 / 86.74 / 0.00 | 0.0817 / 21.2363 | FAIL (availability) | FAIL |
+| OCCL R20 | 0.0947 / 1.7321 | 0.0970 / 1.4767 | **100.00 / 97.88** / 0.00 | 0.0872 / 8.3957 | **PASS** | FAIL |
+| GLOSS R17 | 0.4998 / 0.9108 | 0.5033 / 0.9024 | 98.56 / 100.00 / — | 0.4973 / 1.7031 | FAIL (on-air P) | PASS |
+| GLOSS R20 | 0.5007 / 0.9122 | **0.5069** / 0.8936 | 97.11 / 100.00 / — | 0.4948 / 2.4339 | **FAIL** (on-air P) | FAIL (output H) |
+
+Identity-lit empty twins (`eval matte`): OCCL NCAA 100 %, NFHS 100 % (R17:
+77.35 / 82.79), NBA 0 %; GLOSS 100 % on every clip. The per-frame twin
+control applies 100 % on every NCAA/NFHS twin, incl. `ncaa-pan` (R17 41/60)
+and `nfhs-mixed` (73/90); its support distances are 20.0–23.5 (d_lo 32) and
+55.0–61.9 (d_lo 64).
+
+| Clip (played) | Avail. R20 (R17) | On-air P / H | Refused: material amb. / plate-range | Immaterial amb. | Support distance min–mean–max |
+|---|---:|---:|---:|---:|---:|
+| OCCL nba-static-s2304 (data) | 0.00 (0.00) | — | 14 / 31 | 0 | 54.7–57.6–60.2 |
+| OCCL ncaa-pan-s2303 | **100.00** (61.34) | 0.0423 / 1.532 | 0 / 0 | 21 | 20.0–21.8–23.5 |
+| OCCL ncaa-static-s2301 | 100.00 (100.00) | 0.2246 / 1.210 | 0 / 0 | 20 | 20.6–22.1–23.9 |
+| OCCL nfhs-mixed-s2302 | **97.88** (86.74) | 0.0659 / 1.587 | 1 / 1 | 28 | 55.0–58.2–64.1 |
+| GLOSS ncaa-pan-g100-s2410 | 100.00 (100.00) | 0.0070 / 0.098 | 0 / 0 | 1 | 19.5–22.3–26.6 |
+| GLOSS ncaa-static-g0-s2401 | 100.00 (100.00) | 0.0000 / 1.164 | 0 / 0 | 0 | 23.1–25.0–28.1 |
+| GLOSS ncaa-static-g100-s2404 | 91.11 (95.56) | 0.2593 / 1.414 | 0 / 0 (4 suppressed) | 3 | 20.9–22.1–25.2 |
+| GLOSS ncaa-static-g30-s2402 | 100.00 (100.00) | 0.1099 / 1.869 | 0 / 0 | 6 | 21.0–23.1–24.7 |
+| GLOSS ncaa-static-g60-s2403 | 100.00 (100.00) | **2.4619** / 0.850 | 0 / 0 | 20 | 20.5–22.7–27.7 |
+| GLOSS nfhs-static-g80-s2406 | 100.00 (100.00) | 0.0114 / 0.216 | 0 / 0 | 18 | 54.4–56.7–61.0 |
+
+**Mechanism of what is left.**
+- GLOSS on-air P is the same single clip as R17: `ncaa-static-g60` paints
+  2.46 % over occluders (dark skin over gloss), identical in raw and output.
+  It is the raw keyer, not the lighting guard; Rayleigh's R18 decision 2
+  puts its fix on the 36 tuning rows. Not attempted here.
+- `ncaa-static-g100` suppresses 4 frames (R17: 2), each a lighting alarm
+  with no plate-range, ambiguity or family refusal and 0 patches usable at
+  the minimum, i.e. fewer than four usable patches with players over them
+  (inferred from the counters). The plate behind this clip is 35 % / 71 %
+  valid, so few flat stations exist; it still clears 90 %. The extra
+  suppressed footprint is what moves the old rule's output H to 2.43 %.
+- `nfhs-mixed` refuses 2 played frames (1 material ambiguity, 1 plate
+  range) that its empty twin applies: players, not evidence.
+- No retuning; τ = 6 was fixed in D-060 before this run, and no played clip
+  had been run under any τ.
+
+**Timing (flagged, not optimised here).** Checked fit per frame (M4 Max,
+release, one thread): ncaa-static-g0 50.3 ms mean / 61.2 ms max (R17 44.3 /
+52.3 on the same hull pair, texels identical); largest max 67.4 ms
+(ncaa-static-g60); ncaa-pan 18.3 / 57.9; nfhs-mixed 12.4 / 22.4. Not isolated
+whether the g0 increase is the new patch choice (more usable patches, more
+four-subsets) or host load. Still several frame periods: the keyer as
+written cannot run live.
 
 ## R17/R18: Rayleigh's R16 decisions, Caleb's gate rule (a)
 
