@@ -124,11 +124,13 @@ render_row() { # id court end seed lane ft aim graphic gloss players lighting
   python3 "$HELPER" graphics "$ROOT/data/graphics/bb-first-use.toml" "$OUT/graphics/$id.toml" "$graphic"
   if [[ $lighting == FAST ]]; then flicker=(--light-flicker fast); fi
   rm -rf "$OUT/empty/$id" "$OUT/played/$id"
+  # D-062: the players follow the first-use aim in both twins (the empty
+  # twin keeps them for shutter scheduling only; they are never drawn).
   run "$BIN" synth --preset "bb-$court" --seed "$seed" --motion static --focal 2800 \
-    --aim "$aim,0" --frames 6 --occluders "$players" --gloss "$gloss" --empty-floor \
+    --aim "$aim,0" --occluders-follow-aim --frames 6 --occluders "$players" --gloss "$gloss" --empty-floor \
     --out "$OUT/empty/$id" || { status "$id" render "failed empty"; return 0; }
   run "$BIN" synth --preset "bb-$court" --seed "$seed" --motion static --focal 2800 \
-    --aim "$aim,0" --frames 48 --occluders "$players" --gloss "$gloss" ${flicker[@]+"${flicker[@]}"} \
+    --aim "$aim,0" --occluders-follow-aim --frames 48 --occluders "$players" --gloss "$gloss" ${flicker[@]+"${flicker[@]}"} \
     --out "$OUT/played/$id" || { status "$id" render "failed played"; return 0; }
   if python3 "$HELPER" views "$OUT/empty/$id" "$OUT/empty/$id" "$ref" >> "$LOG" 2>&1 \
     && python3 "$HELPER" views "$OUT/played/$id" "$OUT/played/$id" "$ref" >> "$LOG" 2>&1; then

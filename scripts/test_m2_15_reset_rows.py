@@ -64,6 +64,16 @@ class ResetRows(unittest.TestCase):
                 self.assertEqual(done.returncode, 65)
                 self.assertIn("hold-out refused", done.stderr)
 
+    def test_every_row_render_has_players_follow_the_aim(self):
+        # D-062: both twins of every row move the players with --aim.
+        text = SCRIPT.read_text()
+        calls = [c for c in text.split('run "$BIN" synth')[1:]]
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            command = call.split("--out", 1)[0]
+            self.assertIn("--aim", command)
+            self.assertIn("--occluders-follow-aim", command)
+
 
 if __name__ == "__main__":
     unittest.main()

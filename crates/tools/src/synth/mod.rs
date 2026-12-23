@@ -51,6 +51,7 @@ synth --out <dir> [--preset ncaa|nfl|nfhs|toy|bb-ncaa|bb-nfhs|bb-nba|<file.toml>
       [--param <name>=<value>]... [--seed <n>] [--frames <n>]
       [--motion static|pan|zoom|whip|mixed|sweep] [--occluders <n>] [--surface flat|crown[:<height_m>]]
       [--steps <n>] [--focal-range <LO:HI>] [--focal <px>] [--aim <X,Y>] [--extender <factor>]
+      [--occluders-follow-aim]
       [--floor turf|hardwood] [--gloss <0..1>] [--empty-floor] [--light-flicker fast]
       [--noise <sigma_y_codes>] [--no-blur] [--no-shadows] [--threads <n>]
       [--contact-sheet <file.ppm>]";
@@ -78,6 +79,10 @@ pub fn parse_calibration(args: &[String]) -> Result<(Args, shot::ShotEdits), Str
     while let Some(flag) = it.next() {
         if flag == "--empty-floor" {
             edits.empty_floor = true;
+            continue;
+        }
+        if flag == "--occluders-follow-aim" {
+            edits.occluders_follow_aim = true;
             continue;
         }
         if !matches!(
@@ -640,6 +645,10 @@ pub fn run_spec(
     );
     if let Some(sweep) = spec.sweep_json() {
         clip["sweep"] = sweep;
+    }
+    if let Some(shift) = spec.occluder_shift() {
+        // D-062: the players were moved with the camera's --aim shift.
+        clip["occluders_follow_aim"] = json!({ "shift_m": [shift.x, shift.y] });
     }
     if spec.empty_floor {
         clip["empty_floor"] = json!(true);
