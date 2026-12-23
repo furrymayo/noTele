@@ -1994,6 +1994,12 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
 
+## M2-15 tuning-row selection (R21/R22, D-061/D-062) — stopped, no candidate; NOT ACCEPTED (2026-12-23)
+
+- **Basis: 14 of 36 tuning rows.** 22 per-seed calibrations failed in the unchanged M2-03 shots (simulated clicks snapped off truth, pan coverage, short click yield, one distortion check); ineligible under D-061 (b), not replaced. This is an M2-03 harness finding that needs its own diagnosis.
+- **D-062 re-render.** Players follow the first-use aim; all 14 empty-twin plates byte-identical to R21; 12 rows support-eligible (R21: 2), every gated group covered; CLI cross-check matches on all 12.
+- **Selection stopped (D-061 (i)): no eligible tuple for NCAA or NFHS.** 106 / 192 NCAA and 98 / 192 NFHS tuples meet every raw and on-air P/H limit; every tuple fails availability at end B (best 79.2 % NCAA, 77.4 % NFHS; end A up to 97.9 / 98.3 %). Three 32-player rows hold the lighting fit for lack of four agreeing sensor patches (29, 23 and 14 of 48 frames); their empty twins apply every frame with 16 patches, so the players or their reflections cause it (inferred: covering the sensor patches next to the logo), not missing evidence. Nothing frozen, presets unchanged, hold-out sealed, regression re-run not run. Detail: `docs/M2-15-RESET-STATUS.md`.
+
 ## M2-15 flat sensor patches (R20, D-060) — measured; NOT ACCEPTED (2026-12-21)
 
 - **What changed.** Caleb's "all" ruling puts the moving framings under the ≥ 90 % availability gate. R19 traced their refusals to wood texture inside the fixed sensor patches (blur and gloss ruled out). D-060, declared before code: sensor patches are chosen at capture from 64 ring stations, admitted only where the plate's own texture is ≤ 6 codes MAD per channel, at most 16; load refuses a stale choice. Plates re-captured as rev4: texel bytes identical to rev3, only patch lists differ. Nothing changes per frame; presets, budgets, family, `d_lo`/`w_c`, hold, denominators and the guard tests unchanged.

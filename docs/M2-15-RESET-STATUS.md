@@ -1,9 +1,97 @@
-# M2-15 reset status: flat sensor patches (R20, D-060) fix the moving framings; GLOSS on-air P still fails
+# M2-15 reset status: D-061 tuning-row selection stopped (R22): no NCAA/NFHS tuple reaches 90 % availability at the logo end with players over it; GLOSS on-air P still fails on the regression set
 
-2026-12-21. **NOT ACCEPTED** (GLOSS on-air P). This supplements the unchanged predeclared
+2026-12-23. **NOT ACCEPTED** (GLOSS on-air P on the regression set; no
+tuning-row candidate). This supplements the unchanged predeclared
 `M2-15-RESET.md` and `data/keyer/m2-15-reset-protocol.json`. No threshold,
 preset, residual budget, hold length, denominator, seed or hold-out rule
-changed. The 36 tuning / 36 hold-out rows are still unspent and unopened.
+changed. The 36 tuning rows are spent as declared (D-061, D-062); the 36
+hold-out rows are unopened and sealed (D-062 amendment).
+
+## R21/R22: D-061 selection on the tuning rows (D-062 re-render)
+
+**Basis: 14 of 36 tuning rows.** 22 rows failed per-seed calibration in the
+unchanged M2-03 shots (R21; classified in R22: 12 snapped clicks off truth,
+6 pan-coverage refusals, 3 short click yields, 1 distortion check). They are
+ineligible under D-061 (b) and were not replaced. The 14 calibrations were
+reused as solved in R22.
+
+**D-062 did what it was declared to do.** Players now sit in the first-use
+framing. All 14 empty-twin plates (28 files) are byte-identical to R21, so
+the flag moved only the players (rayleigh's condition 1). Player fraction
+over the footprint, R21 → R22:
+
+| Row | R21 | R22 | R22 support |
+|---|---:|---:|---|
+| ncaa-A-r0 | 0.00020 | 0.00000 | ineligible (player fraction, player weight) |
+| ncaa-A-r1 | 0.00399 | 0.20430 | eligible |
+| ncaa-A-r5 | 0.00000 | 0.05108 | ineligible (ordinary floor 0.0996 < 0.10) |
+| ncaa-B-r1 | 0.01981 | 0.10248 | eligible |
+| ncaa-B-r3 | 0.00000 | 0.02683 | eligible |
+| nfhs-A-r2 | 0.00000 | 0.00769 | eligible |
+| nfhs-A-r4 | 0.00000 | 0.05326 | eligible |
+| nfhs-A-r5 | 0.00000 | 0.05407 | eligible |
+| nfhs-B-r1 | 0.00000 | 0.07449 | eligible |
+| nfhs-B-r3 | 0.05264 | 0.14263 | eligible |
+| nfhs-B-r4 | 0.00000 | 0.03918 | eligible |
+| nba-A-r3 | 0.00000 | 0.07361 | eligible (reported only) |
+| nba-A-r5 | 0.00000 | 0.10495 | eligible (reported only) |
+| nba-B-r1 | 0.00000 | 0.06503 | eligible (reported only) |
+
+12 support-eligible rows (R21: 2); every gated group has at least one. The
+`eval matte` CLI cross-check at the rev3 presets matches the sweep on all 12.
+
+**Selection stopped under D-061 (i): no eligible tuple for NCAA or NFHS.**
+Nothing was frozen, the presets are unchanged and the hold-out is unspent.
+Quality is not what blocks it: 106 of 192 NCAA tuples and 98 of 192 NFHS
+tuples meet every raw and on-air P/H limit and integrity counter in both
+groups. Every tuple fails footprint availability in **group B**:
+
+| Court | Group A max availability | Group B max availability | Group B at d_lo 64 (top of grid) |
+|---|---:|---:|---:|
+| NCAA | 97.9 % | 79.2 % | 78.5–79.2 % |
+| NFHS | 98.3 % | 77.4 % | 15.7–77.4 % |
+
+D-061 (i) diagnostic (smallest rule-(a) violation, reported only):
+
+| Court | Tuple (mode, d_lo, d_hi, w_c) | Violation | Fails | On-air P / H % group A | On-air P / H % group B |
+|---|---|---:|---|---:|---:|
+| NCAA | Difference, 32, 48, 0.5 | 1.137 | B availability 79.16 % | 0.018 / 1.872 | 0.016 / 0.342 |
+| NFHS | Difference, 48, 64, 0.5 | 1.162 | B availability 77.43 % | 0.032 / 0.200 | 0.029 / 0.632 |
+
+**Mechanism.** At the rev3 presets the availability loss is three rows, each
+a lighting hold on "fewer than four consensus patches" (patches are usable,
+but no four agree):
+
+| Row (recipe) | Hold frames / 48 | Consensus < 4 | Patches used mean | Empty twin |
+|---|---:|---:|---:|---|
+| ncaa-B-r1 (32 players, gloss 0.6) | 29 | 29 | 3.62 | 0 / 6 held, 16 patches every frame |
+| nfhs-B-r1 (32 players, gloss 0.6) | 23 | 23 | 3.71 | 0 / 6 held, 16 patches every frame |
+| nfhs-B-r3 (32 players, gloss 1.0) | 14 | 14 | 5.50 | 0 / 6 held, 16 patches every frame |
+
+Every NCAA/NFHS empty twin applies on every frame with all 16 patches, so
+this is not missing evidence (unlike R17's moving framings). The twins
+differ only in the players and their reflections. The inferred cause is
+players (or their reflections) crowding the logo and covering the sensor
+patches on the plate's perimeter next to it, so the fit finds no four
+agreeing patches; the counters cannot separate players from reflections,
+and patch-level occlusion was not measured. The other 32-player
+rows pass (ncaa-A-r1 97.9 %, ncaa-B-r3 97.9 %, nfhs-A-r5 95.8 %), and every
+16-player row is at 100 % (no 8-player row is support-eligible). Raising
+`d_lo` within the grid does not reach 90 %: group B saturates by `d_lo` 48.
+
+NBA: support-eligible rows held on every frame (played and empty), as in
+every earlier round; reported only (D-061 (h)).
+
+**Not changed in R22.** No seed, recipe, player count, calibration, support
+threshold, grid, eligibility/objective/stop rule, preset, budget, family,
+hold or guard test. The regression re-run (D-061 (j)) and the hold-out (k)
+did not run: nothing was selected.
+
+**Open (needs a decision, not taken here).** Whether the lighting evidence
+must survive a crowd over the logo (a design change, for example sensor
+stations further from the logo), or whether crowding at the logo end is
+scoped or held differently. Each changes a declared rule, and the hold-out
+stays sealed either way.
 
 ## R20: flat sensor patches (D-060), Caleb's "all" ruling
 
