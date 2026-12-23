@@ -861,3 +861,11 @@ Caleb decision C: R (reflection holes) is measured and reported, NOT gating; the
 - Not proven here: whether every gated group gets an eligible row. Eligibility also depends on the 22 calibration failures, which stay as they are (comment 7337's question to rayleigh is still open). Also not proven: real players (M2-13b).
 - What it changes: `crates/tools/src/synth/` (flag, shift, clamp, provenance, tests) and the row driver. No keyer, plate, preset or evaluator code.
 - Number: D-058 is on `main`, D-059 to D-061 on this branch; no open branch claims D-062.
+- **Amendment (rayleigh's ruling, 2026-12-23, given after the code was pushed and while the R22 rows were rendering; no R22 plate, probe or selection result had been read).** D-062 is approved with conditions, and they replace (b)'s "not required to match":
+  - (1) **The empty-twin plates must be byte-identical to R21.** If even one byte differs, the flag changed more than where the players are, and the whole re-render is suspect, so the run stops and the difference is reported. A watcher (`reset-r22/plate-watch.sh`) compares each R22 plate file with R21 as it is captured, and stops the pipeline on the first difference.
+  - (2) **Player fraction per row, R21 and R22, is reported.** A row that still comes out at 0 stays ineligible, and the D-061 (d) support rule is not widened.
+  - (3) **The disclosure in (d) stays in this entry.**
+  - (4) **The hold-out stays sealed and the presets stay unchanged** until a candidate passes rule (a) on the tuning rows.
+  - (5) **Nothing else rides along.** This repeats (c).
+  - Also part of the ruling: a 14-row basis must be stated at the front of any selection result. The 22 calibration failures are an M2-03 finding that needs its own diagnosis. Classified failures: 12 snapped clicks off truth, 6 pan-coverage refusals, 3 short click yields, and 1 distortion-check failure (R22 `CALIBRATION-FAILURES-R22.md`).
+  - Because the hold-out uses the same calibration path, at the R21 failure rate nearly every hold-out row would come out as proof coverage incomplete. **The hold-out is not spent until rayleigh rules on that**, even if selection and the regression re-run pass.
