@@ -2677,8 +2677,8 @@ fn snap_crossing_refuses_shallow_stepped_or_mixed_crossings() {
 /// A lane fill seen end-on is a wide dark band; the free-throw line at its
 /// edge can be far thinner than a pixel. A click at the band's edge is
 /// refused, not moved to the band's middle (main moved such clicks 14 to
-/// 20 px on seeds 61106 and 63003); a click in the band's middle, and one
-/// up to `MAX_MOVE_PX + 1.5` px off a narrower stripe, still snap.
+/// 20 px on seeds 61106 and 63003); a click in the band's middle still
+/// snaps, and so does an outer-quarter click on a line on plain ground.
 #[test]
 fn snap_line_refuses_a_click_at_the_edge_of_a_wide_band() {
     let (top, bottom) = (181.3, 215.7);
@@ -2709,10 +2709,15 @@ fn snap_line_refuses_a_click_at_the_edge_of_a_wide_band() {
             .unwrap_or_else(|e| panic!("click at v {click_v}: {e}"));
         assert!((s.v - mid).abs() < 0.2, "{} ({})", s.v, s.detail);
     }
-    // An 8 px line clicked 4.6 px from its centre (just off its paint)
-    // still snaps: the move is under MAX_MOVE_PX + 1.5 px.
+    // On plain ground a line keeps the M2-03 reach: an 8 px line snaps from
+    // a click in its outer quarter, a 3 px line from one 3 px off centre.
     let img = render(200, 160, 4.0, |_, v| (v - 80.3).abs() <= 4.0);
-    let s = snap::snap_line(&img, (100.0, 84.9), None, false).unwrap();
+    for click_v in [82.1, 82.9, 84.9] {
+        let s = snap::snap_line(&img, (100.0, click_v), None, false).unwrap();
+        assert!((s.v - 80.3).abs() < LINE_TOL_PX, "{} ({})", s.v, s.detail);
+    }
+    let img = render(200, 160, 4.0, |_, v| (v - 80.3).abs() <= 1.5);
+    let s = snap::snap_line(&img, (100.0, 83.3), None, false).unwrap();
     assert!((s.v - 80.3).abs() < LINE_TOL_PX, "{} ({})", s.v, s.detail);
 }
 
@@ -2782,7 +2787,8 @@ fn rendered_shot_frame(
 /// `synth` arguments from `scripts/calib-synth-proof.sh`: an inner centre
 /// circle on the centre-disc fill crossed at 62 and 76 degrees (63005,
 /// 63104: 1.6 and 2.5 px), a lane fill's edge taken for its middle (61106:
-/// the free-throw line moved 18 to 20 px). Simulated clicks at the default
+/// the free-throw line moved 18 to 20 px), the apron strip behind a far end
+/// line taken for the line (61101: 3.0 px). Simulated clicks at the default
 /// click error, a few draws each: every position placed is within the
 /// truth limit (a refusal is allowed; a wrong snap is not).
 ///
@@ -2794,7 +2800,7 @@ fn rendered_shot_frame(
 /// Telling them apart needs the line width a rough calibration predicts.
 #[test]
 fn fresh_court_seeds_snap_within_truth_or_refuse() {
-    const SHOTS: [(&str, &str, &[&str]); 3] = [
+    const SHOTS: [(&str, &str, &[&str]); 4] = [
         (
             "bb-nba",
             "--preset bb-nba --seed 63104 --motion pan --focal 2500 --frames 60 --occluders 0",
@@ -2809,6 +2815,11 @@ fn fresh_court_seeds_snap_within_truth_or_refuse() {
             "bb-ncaa",
             "--preset bb-ncaa --seed 61106 --motion static --focal 2800 --aim -11.43,0 --frames 48 --occluders 4",
             &["line free_throw_circle#0 ", "line restricted_area_arc#0 "],
+        ),
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 61101 --motion static --focal 1800 --aim 0,0 --frames 30 --occluders 4",
+            &[],
         ),
     ];
     let mut bad = Vec::new();

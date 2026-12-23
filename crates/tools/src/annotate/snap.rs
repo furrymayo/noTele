@@ -95,14 +95,22 @@ fn reach(w: f64) -> f64 {
 pub const MAX_MOVE_PX: f64 = 4.0;
 /// See `reach`.
 const EDGE_REACH_PX: f64 = 1.5;
-/// A line snap that would move the click farther than this (only possible
-/// on a stripe wider than `2 * (FAR_MOVE_PX - EDGE_REACH_PX)`) must start
-/// from a click in the middle half of the stripe: a click nearer the edge
-/// of a wide band than its middle may mean a line along that edge, and the
-/// band a painted area (card t_6f054248: a lane fill seen end-on as a 30 to
-/// 37 px dark band, the 0.5 px free-throw line at its edge; the snap moved
-/// those clicks 14 to 20 px to the band's middle).
+/// A line snap must start from a click in the middle half of the stripe
+/// when it would move the click farther than `FAR_MOVE_PX`, or the stripe
+/// is wider than `WIDE_STRIPE_PX` and the ground on its two sides differs
+/// by more than `EDGE_STEP_RATIO` of its contrast. A click nearer the edge
+/// of such a stripe than its middle may mean a thin line along that edge,
+/// the stripe being a painted area beside it, and the image alone cannot
+/// tell the two apart (card t_6f054248: a lane fill seen end-on as a 30 to
+/// 37 px dark band, the 0.5 px free-throw line at its edge, clicks moved
+/// 14 to 20 px to the band's middle; the apron strip behind a far end line
+/// as a 5 to 9 px light band between the wood and the surround, steps 2.1
+/// to 4.9, the sub-pixel end line at its inner edge, clicks moved 1.3 to
+/// 5.3 px). Of the correct wide snaps on that card's frames, 3 of about
+/// 330 had a step over 2 with the click in the outer quarter.
 const FAR_MOVE_PX: f64 = MAX_MOVE_PX + EDGE_REACH_PX;
+const WIDE_STRIPE_PX: f64 = 4.0;
+const EDGE_STEP_RATIO: f64 = 2.0;
 /// Widest stripe accepted at scan radius `r`, as a fraction of `r`
 /// (wider ones are measured at a larger radius, with background to spare).
 const MAX_WIDTH_OF_RADIUS: f64 = 0.3;
@@ -119,9 +127,10 @@ const SEPARATE_VALLEY_RATIO: f64 = 0.8;
 /// A crossing under this angle (degrees) is refused when the ground steps
 /// across one of its stripes by more than `BIG_STEP_RATIO` of the
 /// stripe's contrast, or the two stripes are of opposite polarity (see
-/// `snap_crossing`).
+/// `snap_crossing`). Main used 0.8; card t_6f054248 found a 24 degree
+/// crossing with steps of 0.4 placed 0.59 px off (end line on its apron).
 const STEEP_CROSSING_DEG: f64 = 45.0;
-const BIG_STEP_RATIO: f64 = 0.5;
+const BIG_STEP_RATIO: f64 = 0.3;
 /// Past a step of 1 (or for stripes of opposite polarity, which count as a
 /// step of at least 1) the smallest angle a crossing needs rises by this
 /// many degrees per unit of step, to 90 at a step of 3: there the stripe is
@@ -1975,7 +1984,9 @@ fn judge_line(
             "the nearest stripe is {dist:.1} px from the click; click on the paint (zoom in), or turn snap off"
         ));
     }
-    if dist > FAR_MOVE_PX && dist > line.width_px / 4.0 {
+    let edge_band =
+        dist > FAR_MOVE_PX || (line.width_px > WIDE_STRIPE_PX && line.step_ratio > EDGE_STEP_RATIO);
+    if edge_band && dist > line.width_px / 4.0 {
         return Err(format!(
             "the click is {dist:.1} px from the middle of a {:.0} px wide band, nearer its edge than its middle: the band may be a painted area and the line meant may run along its edge; click in the middle of the line, or turn snap off",
             line.width_px
@@ -2059,11 +2070,12 @@ fn judge_line(
         u,
         v,
         detail: format!(
-            "line ({} paint): moved {dist:.2} px; width {:.1} px; edge rise {:.1} px; skew {:.2} px; {} sections, rms {:.2} px{bend}",
+            "line ({} paint): moved {dist:.2} px; width {:.1} px; edge rise {:.1} px; skew {:.2} px; step {:.2}; {} sections, rms {:.2} px{bend}",
             f.pol.name(),
             line.width_px,
             line.rise_px,
             line.skew_px,
+            line.step_ratio,
             line.stations,
             line.rms_px
         ),
