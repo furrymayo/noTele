@@ -2670,6 +2670,197 @@ fn snap_crossing_refuses_shallow_stepped_or_mixed_crossings() {
 }
 
 // ---------------------------------------------------------------------------
+// Card t_6f054248: snap on court paint seen from fresh seeds (the D-061
+// tuning rows of card M2-15)
+// ---------------------------------------------------------------------------
+
+/// A lane fill seen end-on is a wide dark band; the free-throw line at its
+/// edge can be far thinner than a pixel. A click at the band's edge is
+/// refused, not moved to the band's middle (main moved such clicks 14 to
+/// 20 px on seeds 61106 and 63003); a click in the band's middle, and one
+/// up to `MAX_MOVE_PX + 1.5` px off a narrower stripe, still snap.
+#[test]
+fn snap_line_refuses_a_click_at_the_edge_of_a_wide_band() {
+    let (top, bottom) = (181.3, 215.7);
+    let mid = 0.5 * (top + bottom);
+    let img = render_with(400, 400, 4.0, |_, v| {
+        if v < top {
+            560.0
+        } else if v <= bottom {
+            160.0
+        } else {
+            620.0
+        }
+    });
+    for click_v in [bottom + 0.6, bottom - 0.8, top + 1.0] {
+        let r = snap::snap_line(&img, (200.0, click_v), None, false);
+        match r {
+            Err(e) => assert!(e.contains("nearer its edge than its middle"), "{e}"),
+            Ok(s) => panic!(
+                "click at v {click_v}: moved {:.1} px to v {:.2} ({})",
+                (s.v - click_v).abs(),
+                s.v,
+                s.detail
+            ),
+        }
+    }
+    for click_v in [mid + 0.4, mid - 6.0] {
+        let s = snap::snap_line(&img, (200.0, click_v), None, false)
+            .unwrap_or_else(|e| panic!("click at v {click_v}: {e}"));
+        assert!((s.v - mid).abs() < 0.2, "{} ({})", s.v, s.detail);
+    }
+    // An 8 px line clicked 4.6 px from its centre (just off its paint)
+    // still snaps: the move is under MAX_MOVE_PX + 1.5 px.
+    let img = render(200, 160, 4.0, |_, v| (v - 80.3).abs() <= 4.0);
+    let s = snap::snap_line(&img, (100.0, 84.9), None, false).unwrap();
+    assert!((s.v - 80.3).abs() < LINE_TOL_PX, "{} ({})", s.v, s.detail);
+}
+
+/// Frame `frame` of the shot `synth <args>` renders, as a one-frame clip
+/// with its truth (frame 0 of the clip is `frame` of the shot).
+fn rendered_shot_frame(
+    sport: &SportDefinition,
+    preset: &str,
+    args: &str,
+    frame: u32,
+    dir: &std::path::Path,
+) -> (SynthTruth, ClipSource, Luma) {
+    let mut raw: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+    raw.extend(["--out".to_owned(), dir.display().to_string()]);
+    let (a, edits) = crate::synth::parse_calibration(&raw).unwrap();
+    let (mut spec, field) = prepare(sport, a.seed, a.frames, &a.options);
+    spec.apply_calibration(&edits).unwrap();
+    let scene = Scene::new(&spec, &field);
+    let window = Window::full(spec.raster);
+    let full = render_frame(&scene, frame, Shading::Full, window, 0).unwrap();
+    let clean = render_frame(&scene, frame, Shading::Clean, window, 0).unwrap();
+    let planar = colour::to_planar(
+        &full.rgb,
+        spec.raster.width,
+        spec.raster.height,
+        Some((spec.seed, frame, &spec.noise)),
+    );
+    std::fs::create_dir_all(dir.join("matte")).unwrap();
+    crate::synth::write_matte_pgm(
+        &dir.join("matte/000000.pgm"),
+        &full.matte,
+        spec.raster.width,
+        spec.raster.height,
+    )
+    .unwrap();
+    let vis: BTreeMap<String, f64> = truth::visibility(&scene, &clean, &full.matte)
+        .into_iter()
+        .map(|v| {
+            let f = if v.coverage_px > 0.0 {
+                v.visible_px / v.coverage_px
+            } else {
+                0.0
+            };
+            (v.id, f)
+        })
+        .collect();
+    let cam = spec.camera_at(frame_time_s(frame));
+    let t = SynthTruth::from_parts(preset, spec.surface.clone(), vec![cam], vec![vis]);
+    let c = ClipSource {
+        video: dir.join("clip.mov"),
+        synth_dir: Some(dir.to_path_buf()),
+        root: dir.to_path_buf(),
+        rel: format!("{preset}-s{}-f{frame}", a.seed),
+        width: spec.raster.width,
+        height: spec.raster.height,
+        frames: 1,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: "0".repeat(64),
+        notes: Vec::new(),
+    };
+    (t, c, clip::luma_of(&planar))
+}
+
+/// Frames of the M2-15 D-061 tuning seeds (card t_55b72da9 round 21) where
+/// the snap placed paint other than the one clicked, with the shots'
+/// `synth` arguments from `scripts/calib-synth-proof.sh`: an inner centre
+/// circle on the centre-disc fill crossed at 62 and 76 degrees (63005,
+/// 63104: 1.6 and 2.5 px), a lane fill's edge taken for its middle (61106:
+/// the free-throw line moved 18 to 20 px). Simulated clicks at the default
+/// click error, a few draws each: every position placed is within the
+/// truth limit (a refusal is allowed; a wrong snap is not).
+///
+/// Known gap, listed and not asserted: on 61106 the free-throw circle and
+/// the restricted-area arc are team colour on the team-colour lane fill and
+/// under a pixel wide at this range; a click on them is a click in the
+/// middle of the fill's 36 px band, which the image alone cannot tell from
+/// a click on a 36 px line, so the snap takes the band (2 to 6 px off).
+/// Telling them apart needs the line width a rough calibration predicts.
+#[test]
+fn fresh_court_seeds_snap_within_truth_or_refuse() {
+    const SHOTS: [(&str, &str, &[&str]); 3] = [
+        (
+            "bb-nba",
+            "--preset bb-nba --seed 63104 --motion pan --focal 2500 --frames 60 --occluders 0",
+            &[],
+        ),
+        (
+            "bb-nba",
+            "--preset bb-nba --seed 63005 --motion pan --focal 2500 --frames 60 --occluders 0",
+            &[],
+        ),
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 61106 --motion static --focal 2800 --aim -11.43,0 --frames 48 --occluders 4",
+            &["line free_throw_circle#0 ", "line restricted_area_arc#0 "],
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (i, (preset, args, gap)) in SHOTS.into_iter().enumerate() {
+        let frame = 0;
+        let (sport, idx) = bb(preset);
+        let dir = temp_dir(&format!("t6f-{i}"));
+        let (t, c, luma) = rendered_shot_frame(&sport, preset, args, frame, &dir);
+        for draw in 1..=3u64 {
+            let base = empty_annotations(&c, sport_ref(&sport, preset, &[]).unwrap(), None);
+            let (a, counts) = simulate::simulate(
+                &c,
+                &t,
+                &idx,
+                base,
+                &[0],
+                std::slice::from_ref(&luma),
+                3.0,
+                draw,
+            );
+            let (misses, errors) = t.compare(&a, &idx);
+            assert!(errors.is_empty(), "{errors:?}");
+            println!(
+                "{} draw {draw}: {} features, {} refused, {} positions, max {:.3} px",
+                c.rel,
+                counts.features,
+                counts.snap_failures.len(),
+                misses.len(),
+                misses.iter().map(|m| m.error_px).fold(0.0, f64::max)
+            );
+            for m in misses.iter().filter(|m| m.error_px > TRUTH_LIMIT_PX) {
+                let what = format!(
+                    "{} draw {draw}: {} is {:.3} px off",
+                    c.rel, m.what, m.error_px
+                );
+                if gap.iter().any(|g| format!("{} ", m.what).starts_with(g)) {
+                    println!("  known gap: {what}");
+                } else {
+                    bad.push(what);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert!(
+        bad.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        bad.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Audit A8 (annotation side, card M2-13a round 2): a video file is judged
 // by the camera-file classifier before it opens
 // ---------------------------------------------------------------------------

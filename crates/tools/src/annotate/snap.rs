@@ -95,6 +95,14 @@ fn reach(w: f64) -> f64 {
 pub const MAX_MOVE_PX: f64 = 4.0;
 /// See `reach`.
 const EDGE_REACH_PX: f64 = 1.5;
+/// A line snap that would move the click farther than this (only possible
+/// on a stripe wider than `2 * (FAR_MOVE_PX - EDGE_REACH_PX)`) must start
+/// from a click in the middle half of the stripe: a click nearer the edge
+/// of a wide band than its middle may mean a line along that edge, and the
+/// band a painted area (card t_6f054248: a lane fill seen end-on as a 30 to
+/// 37 px dark band, the 0.5 px free-throw line at its edge; the snap moved
+/// those clicks 14 to 20 px to the band's middle).
+const FAR_MOVE_PX: f64 = MAX_MOVE_PX + EDGE_REACH_PX;
 /// Widest stripe accepted at scan radius `r`, as a fraction of `r`
 /// (wider ones are measured at a larger radius, with background to spare).
 const MAX_WIDTH_OF_RADIUS: f64 = 0.3;
@@ -113,7 +121,25 @@ const SEPARATE_VALLEY_RATIO: f64 = 0.8;
 /// stripe's contrast, or the two stripes are of opposite polarity (see
 /// `snap_crossing`).
 const STEEP_CROSSING_DEG: f64 = 45.0;
-const BIG_STEP_RATIO: f64 = 0.8;
+const BIG_STEP_RATIO: f64 = 0.5;
+/// Past a step of 1 (or for stripes of opposite polarity, which count as a
+/// step of at least 1) the smallest angle a crossing needs rises by this
+/// many degrees per unit of step, to 90 at a step of 3: there the stripe is
+/// more the edge of a fill than a line, and no angle saves its centre (card
+/// t_6f054248: NBA inner centre circle on the centre-disc fill, steps 10 to
+/// 16 at 62 to 76 degrees, 1.6 and 2.5 px off; light on dark at 57 degrees
+/// with a step of 1.9, 1.0 px off; lane-fill crossings at 44 to 48 degrees
+/// with steps 0.7 to 2.1, 0.50 to 0.55 px off).
+const STEP_ANGLE_DEG: f64 = 22.5;
+
+/// The smallest angle at which a crossing is placed when the ground steps
+/// across one of its stripes by `step` of the stripe's contrast (see
+/// `cross_section`) or its stripes are of opposite polarity (`mixed`). See
+/// `STEEP_CROSSING_DEG` and `STEP_ANGLE_DEG`.
+fn steep_enough_deg(step: f64, mixed: bool) -> f64 {
+    let s = if mixed { step.max(1.0) } else { step };
+    (STEEP_CROSSING_DEG + STEP_ANGLE_DEG * (s - 1.0).max(0.0)).min(90.0)
+}
 /// Background sides differing by more than this fraction of the stripe's
 /// contrast are treated as a step, see `cross_section`.
 const BG_STEP_RATIO: f64 = 0.15;
@@ -1949,6 +1975,12 @@ fn judge_line(
             "the nearest stripe is {dist:.1} px from the click; click on the paint (zoom in), or turn snap off"
         ));
     }
+    if dist > FAR_MOVE_PX && dist > line.width_px / 4.0 {
+        return Err(format!(
+            "the click is {dist:.1} px from the middle of a {:.0} px wide band, nearer its edge than its middle: the band may be a painted area and the line meant may run along its edge; click in the middle of the line, or turn snap off",
+            line.width_px
+        ));
+    }
     if line.rise_px > MAX_RISE_PX {
         return Err(format!(
             "the stripe is smeared here (edges rise over {:.1} px; motion blur?), so its centre is not sharp; pick a still frame, or turn snap off",
@@ -2250,16 +2282,24 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
         // boundary), the centres carry a few tenths of a pixel of bias
         // that a shallow angle takes over the limit (card M2-13a round 1:
         // 0.50 to 0.65 px at 34 to 39 degrees on the court pan clips,
-        // under 0.31 px at 77 degrees); such a crossing is refused.
+        // under 0.31 px at 77 degrees); such a crossing is refused. The
+        // bias grows with the step, so a strongly stepped crossing needs a
+        // steeper angle, and one stepped by three times its contrast is
+        // never placed (`steep_enough_deg`).
         let angle = cos.acos().to_degrees();
-        let stepped = a.step_ratio.max(b.step_ratio) > BIG_STEP_RATIO;
-        if angle < STEEP_CROSSING_DEG && (stepped || p1 != p2) {
+        let step = a.step_ratio.max(b.step_ratio);
+        let stepped = step > BIG_STEP_RATIO;
+        let mixed = p1 != p2;
+        let need = steep_enough_deg(if stepped { step } else { 0.0 }, mixed);
+        if (stepped || mixed) && angle < need {
             return Err(format!(
-                "the two stripes meet at only {angle:.0} degrees and {}, which would carry the crossing's error over the limit; pick a crossing nearer a right angle, or turn snap off",
+                "the two stripes meet at {angle:.0} degrees and {}, which needs at least {need:.0} degrees to keep the crossing's error under the limit; pick a crossing nearer a right angle or away from painted areas, or turn snap off",
                 if stepped {
-                    "the ground steps strongly across one of them"
+                    format!(
+                        "the ground steps strongly across one of them ({step:.1} times its contrast)"
+                    )
                 } else {
-                    "they are of opposite polarity"
+                    "they are of opposite polarity".to_string()
                 }
             ));
         }
