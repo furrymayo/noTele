@@ -4,7 +4,7 @@
 # comments are not preserved by a rewrite.
 schema_version = 2
 name = "syn-bb-ncaa"
-revision = 4
+revision = 3
 camera = "synth"
 lighting = "indoor"
 blend = [["floor", "floor"]]
@@ -74,6 +74,6 @@ outer = [345.75, 303.0, 50.5]
 
 [difference]
 mode = "difference"
-d_lo = 64.0
-d_hi = 128.0
-w_c = 1.0
+d_lo = 32.0
+d_hi = 64.0
+w_c = 0.5
