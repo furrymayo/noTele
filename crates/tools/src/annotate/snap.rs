@@ -111,6 +111,33 @@ const EDGE_REACH_PX: f64 = 1.5;
 const FAR_MOVE_PX: f64 = MAX_MOVE_PX + EDGE_REACH_PX;
 const WIDE_STRIPE_PX: f64 = 4.0;
 const EDGE_STEP_RATIO: f64 = 2.0;
+
+/// Whether a click `off` pixels from the centre line of `l` is outside
+/// the middle half of a stripe that needs a middle-half click (see
+/// `FAR_MOVE_PX`). Holds for each stripe of a crossing too: card
+/// t_6f054248 round 2 found an end line's crossing with a lane line placed
+/// 6.95 px off, its click 2.9 px from the crossing and 5.8 px from the
+/// middle of a 10 px band beside the lane line, taken as that line.
+fn off_middle(l: &LineFit, off: f64) -> bool {
+    let needs_middle =
+        off > FAR_MOVE_PX || (l.width_px > WIDE_STRIPE_PX && l.step_ratio > EDGE_STEP_RATIO);
+    needs_middle && off > l.width_px / 4.0
+}
+/// A curved line's snap (an arc or circle) refuses a stripe wider than
+/// this, pixels, whose ground steps by more than `EDGE_STEP_RATIO` of its
+/// contrast, wherever it is clicked: such a band is a painted area (a lane
+/// fill seen end-on), and an arc painted on it in the fill's colour is
+/// invisible, so a click on the arc lands on the band and the band's
+/// middle is taken (card t_6f054248 round 2: the free-throw circle and
+/// restricted-area arc on the team-colour lane fill, NCAA seeds 61005,
+/// 61106 and 91002, read as 19 to 37 px bands with steps 2.6 to 5.0 and
+/// were placed 1.2 to 6.2 px off). On that card's population sweeps (over
+/// 6,000 curved samples on two seed families) every curved line placed right
+/// with a step over 2 was at most 7.3 px wide, and every one wider than
+/// 8 px stepped at most 1.0. Straight lines are not held to it: end and
+/// lane lines beside the surround or a fill are placed right at over 20 px
+/// with steps over 2.
+const PAINTED_AREA_PX: f64 = 12.0;
 /// Widest stripe accepted at scan radius `r`, as a fraction of `r`
 /// (wider ones are measured at a larger radius, with background to spare).
 const MAX_WIDTH_OF_RADIUS: f64 = 0.3;
@@ -127,8 +154,9 @@ const SEPARATE_VALLEY_RATIO: f64 = 0.8;
 /// A crossing under this angle (degrees) is refused when the ground steps
 /// across one of its stripes by more than `BIG_STEP_RATIO` of the
 /// stripe's contrast, or the two stripes are of opposite polarity (see
-/// `snap_crossing`). Main used 0.8; card t_6f054248 found a 24 degree
-/// crossing with steps of 0.4 placed 0.59 px off (end line on its apron).
+/// `snap_crossing`). Before t_6f054248 this was 0.8; that card found a 24
+/// degree crossing with steps of 0.4 placed 0.59 px off (end line on its
+/// apron).
 const STEEP_CROSSING_DEG: f64 = 45.0;
 const BIG_STEP_RATIO: f64 = 0.3;
 /// Past a step of 1 (or for stripes of opposite polarity, which count as a
@@ -152,6 +180,9 @@ fn steep_enough_deg(step: f64, mixed: bool) -> f64 {
 /// Background sides differing by more than this fraction of the stripe's
 /// contrast are treated as a step, see `cross_section`.
 const BG_STEP_RATIO: f64 = 0.15;
+/// The fraction of a cross-section at each end taken as its background,
+/// see `cross_section`.
+const OUTER_FRACTION: f64 = 0.3;
 /// Largest 20-80 % edge rise of the paint a snap measures, pixels. Sharp
 /// paint rises in about a pixel; a wider rise means the paint is smeared
 /// (motion blur, focus) and its centre cannot be trusted to a fraction of
@@ -808,7 +839,7 @@ fn cross_section(img: &Luma, q: (f64, f64), n: (f64, f64), half: f64) -> Option<
     // surround past a sideline), each edge is measured against its own
     // side; otherwise against their pooled median, which a short mark in
     // one tail cannot move.
-    let outer = (len as f64 * 0.3) as usize;
+    let outer = (len as f64 * OUTER_FRACTION) as usize;
     let bg_l = median(&mut f[..outer].to_vec())?;
     let bg_r = median(&mut f[len - outer..].to_vec())?;
     let pooled = median(
@@ -904,19 +935,76 @@ fn fit_points(pts: &[(f64, f64)]) -> Option<((f64, f64), (f64, f64))> {
     d.0.is_finite().then_some(((cx, cy), d))
 }
 
+/// Keeps the cross-sections of one stripe of a crossing clear of the
+/// other stripe `of`: no sample of a section comes within `reach` pixels
+/// of `of`'s centre line (its half width and blur skirt). A section's half
+/// length is cut short where it would reach, and a section left shorter
+/// than `min_half` (too little ground beside the stripe to measure its
+/// background) is not taken.
+///
+/// A cross-section's background is the median of its outer tails, and
+/// near a crossing those tails reach the other stripe and the ground
+/// beyond it. That moves one side's background: a step is then read that
+/// is not under the stripe, or a real one is missed, and the section's
+/// centre moves by tenths of a pixel to pixels. Those sections are the
+/// ones nearest the crossing, so they weigh most where the two fits are
+/// carried to their meeting (card t_6f054248 round 2: on seed 83003 the
+/// free-throw circle's section 7 px from the free-throw line read a step
+/// of 0.8 and a skew of 3 px from the lane fill past the line, and the
+/// crossing landed 0.5 to 0.9 px off at 61 to 64 degrees; on seed 63001
+/// the lane line's and free-throw line's sections 10 to 20 px from their
+/// corner lost the lane fill's step to the other line in their tails and
+/// sat 0.2 px off, 0.55 px at the crossing at 45 degrees). Until then only
+/// the sections whose stripe itself the other stripe reached were left
+/// out.
+#[derive(Clone, Copy)]
+struct Clear<'a> {
+    of: &'a LineFit,
+    reach: f64,
+    min_half: f64,
+}
+
+impl Clear<'_> {
+    /// For the stripe `l` of a crossing, clear of the other one `of`.
+    fn of_stripe<'a>(l: &LineFit, of: &'a LineFit) -> Clear<'a> {
+        Clear {
+            of,
+            reach: of.width_px / 2.0 + SKIRT_PX,
+            min_half: (l.width_px / 2.0 + SKIRT_PX) / (1.0 - OUTER_FRACTION),
+        }
+    }
+
+    /// The half length (at most `half`) of a section through `q` along
+    /// `n`, or `None` when the section cannot be kept clear.
+    fn half_at(&self, q: (f64, f64), n: (f64, f64), half: f64) -> Option<f64> {
+        let dq = self.of.distance(q).abs();
+        if dq <= self.reach {
+            return None;
+        }
+        let no = self.of.normal_at(self.of.param_of(q));
+        let c = (n.0 * no.0 + n.1 * no.1).abs();
+        let h = if c > 1e-9 {
+            half.min((dq - self.reach) / c)
+        } else {
+            half
+        };
+        (h >= self.min_half).then_some(h)
+    }
+}
+
 /// Cross-sections along a rough line through `p` with direction `d`,
 /// over `[-len, len]`, then a fit with outliers removed: a straight line,
 /// or for a curved marking a quadratic along `d` (`y = a + b x + c x^2`,
 /// then re-expressed at its point over `p` with its tangent there).
-/// `skip`: no cross-section within this distance (along the line) of
-/// this point.
+/// `clear`: every cross-section kept clear of another stripe (see
+/// `Clear`).
 fn fit_line(
     img: &Luma,
     p: (f64, f64),
     d: (f64, f64),
     len: f64,
     half: f64,
-    skip: Option<((f64, f64), f64)>,
+    clear: Option<Clear<'_>>,
     curved: bool,
 ) -> Option<LineFit> {
     let n = (-d.1, d.0);
@@ -928,13 +1016,11 @@ fn fit_line(
     for i in -k..=k {
         let s = i as f64 * step;
         let q = (p.0 + s * d.0, p.1 + s * d.1);
-        if let Some((x, rho)) = skip
-            && ((q.0 - x.0) * d.0 + (q.1 - x.1) * d.1).abs() < rho
-        {
+        let Some(h) = clear.map_or(Some(half), |c| c.half_at(q, n, half)) else {
             continue;
-        }
+        };
         tried += 1;
-        if let Some(x) = cross_section(img, q, n, half) {
+        if let Some(x) = cross_section(img, q, n, h) {
             sec.push(((q.0 + x.t * n.0, q.1 + x.t * n.1), x));
         }
     }
@@ -1984,12 +2070,16 @@ fn judge_line(
             "the nearest stripe is {dist:.1} px from the click; click on the paint (zoom in), or turn snap off"
         ));
     }
-    let edge_band =
-        dist > FAR_MOVE_PX || (line.width_px > WIDE_STRIPE_PX && line.step_ratio > EDGE_STEP_RATIO);
-    if edge_band && dist > line.width_px / 4.0 {
+    if off_middle(line, dist) {
         return Err(format!(
             "the click is {dist:.1} px from the middle of a {:.0} px wide band, nearer its edge than its middle: the band may be a painted area and the line meant may run along its edge; click in the middle of the line, or turn snap off",
             line.width_px
+        ));
+    }
+    if curved && line.width_px > PAINTED_AREA_PX && line.step_ratio > EDGE_STEP_RATIO {
+        return Err(format!(
+            "the stripe here is {:.0} px wide with ground {:.1} times its contrast different on its two sides: more likely a painted area than this arc, and an arc painted on it in the same colour would not show; click the arc where it runs on plain ground, or turn snap off",
+            line.width_px, line.step_ratio
         ));
     }
     if line.rise_px > MAX_RISE_PX {
@@ -2274,6 +2364,15 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
                 "the crossing found is {dist:.1} px from the click; click on the crossing itself (zoom in), or turn snap off"
             ));
         }
+        for l in [&a, &b] {
+            let off = l.distance(click).abs();
+            if off_middle(l, off) {
+                return Err(format!(
+                    "the click is {off:.1} px from the middle of a {:.0} px wide band of the crossing, nearer its edge than its middle: the band may be a painted area and the line meant may run along its edge; click on the crossing of the lines themselves, or turn snap off",
+                    l.width_px
+                ));
+            }
+        }
         let sin = (1.0 - cos * cos).sqrt();
         if gap(&a, x) > MEET_WIDTHS * b.width_px / sin + a.step + 2.0
             || gap(&b, x) > MEET_WIDTHS * a.width_px / sin + b.step + 2.0
@@ -2340,18 +2439,14 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
                 ));
             }
         }
-        // Refit each line without the cross-sections the other stripe
-        // reaches into (its paint in their skirt pulls them towards it;
-        // at a T-junction that is all on one side). Stripe `o` at angle
-        // `t` reaches a cross-section of `l` up to
-        // (l.w / 2 + K) / tan t + (o.w / 2 + K) / sin t from the crossing.
-        let tan = sin / cos.max(1e-9);
-        let zone = |l: &LineFit, o: &LineFit| {
-            (l.width_px / 2.0 + SKIRT_PX) / tan + (o.width_px / 2.0 + SKIRT_PX) / sin
-        };
+        // Refit each line with its cross-sections kept clear of the other
+        // stripe (`Clear`): none whose stripe the other one reaches into
+        // (its paint in their skirt pulls them towards it; at a T-junction
+        // that is all on one side), and none whose background tails reach
+        // it or the ground beyond it.
         // The refit window is centred where the first fit was (the
         // click's foot), so the kept cross-sections are the same
-        // stations less the zone.
+        // stations less those that cannot be kept clear.
         let refit = |pol: Polarity, l: &LineFit, o: &LineFit| {
             let at = l.recentred_at(click);
             fit_line(
@@ -2360,7 +2455,7 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
                 at.d,
                 r,
                 0.75 * r,
-                Some((x, zone(l, o))),
+                Some(Clear::of_stripe(l, o)),
                 curved,
             )
             .filter(|f| (f.d.0 * at.d.0 + f.d.1 * at.d.1).abs() > 0.999)
