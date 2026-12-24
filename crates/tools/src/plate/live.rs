@@ -16,6 +16,12 @@ mod diagnostic_tests;
 #[path = "r21_timing_tests.rs"]
 mod r21_timing_tests;
 #[cfg(test)]
+#[path = "r23_attribution_tests.rs"]
+mod r23_attribution_tests;
+#[cfg(test)]
+#[path = "r23_layout_experiment_tests.rs"]
+mod r23_layout_experiment_tests;
+#[cfg(test)]
 #[path = "reset_diagnostic_tests.rs"]
 mod reset_diagnostic_tests;
 #[cfg(test)]
