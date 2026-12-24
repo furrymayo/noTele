@@ -138,6 +138,20 @@ fn off_middle(l: &LineFit, off: f64) -> bool {
 /// lane lines beside the surround or a fill are placed right at over 20 px
 /// with steps over 2.
 const PAINTED_AREA_PX: f64 = 12.0;
+/// Largest bend a curved fit may be extended over to reach a crossing,
+/// pixels: `|c| g^2` for a fit `y = c x^2` (about its point there) whose
+/// kept cross-sections stop `g` px short of it. A quadratic carries on
+/// with the bend it read; a circle in perspective is an ellipse whose bend
+/// grows fastest at the ends of its long axis, and the centre circle meets
+/// the division line there (it is centred on the line). On a low or
+/// oblique view its cross-sections nearest the line are lost to the other
+/// stripe and the fits were extended 5 to 13 px around a tip of 20 to
+/// 45 px radius: card t_6f054248 round 3, division line by centre circle
+/// placed 2.1 to 5.0 px off (seeds 54001, 56003, 61005, 91002), often as
+/// the circle's two halves meeting in a V off the line. On that card's
+/// crossing sweeps every one of those bent 0.52 px or more, and no curved
+/// crossing placed right was extended at all. Half the truth limit.
+const MAX_BEND_PX: f64 = 0.25;
 /// Widest stripe accepted at scan radius `r`, as a fraction of `r`
 /// (wider ones are measured at a larger radius, with background to spare).
 const MAX_WIDTH_OF_RADIUS: f64 = 0.3;
@@ -2466,6 +2480,20 @@ pub fn snap_crossing(img: &Luma, click: (f64, f64), curved: bool) -> Result<Snap
             continue;
         };
         let Some(x) = intersect(&a, &b) else { continue };
+        // A curved fit extended to the crossing past its last kept
+        // cross-section keeps the bend it read there (`MAX_BEND_PX`).
+        if let Some(bend) = [&a, &b]
+            .into_iter()
+            .map(|l| {
+                let g = gap(l, x);
+                l.recentred_at(x).curv.abs() * g * g
+            })
+            .find(|&bend| bend > MAX_BEND_PX)
+        {
+            return Err(format!(
+                "a curved stripe of the crossing stops short of it where it bends ({bend:.2} px of bend over the gap), so where the two meet is a guess; click a crossing whose paint is seen right up to it, or turn snap off"
+            ));
+        }
         let dist = (x.0 - click.0).hypot(x.1 - click.1);
         return Ok(Snapped {
             u: x.0,

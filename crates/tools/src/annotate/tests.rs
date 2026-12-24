@@ -2789,7 +2789,7 @@ fn rendered_shot_frame(
 /// 63104: 1.6 and 2.5 px), a lane fill's edge taken for its middle (61106:
 /// the free-throw line moved 18 to 20 px), the apron strip behind a far end
 /// line taken for the line (61101: 3.0 px). Simulated clicks at the default
-/// click error, a few draws each: every position placed is within the
+/// click error (one draw, each shot in its own thread): every position placed is within the
 /// truth limit (a refusal is allowed; a wrong snap is not).
 ///
 /// The free-throw circle and the restricted-area arc on 61106, and the
@@ -2822,13 +2822,14 @@ fn fresh_court_seeds_snap_within_truth_or_refuse() {
             "--preset bb-ncaa --seed 61005 --motion pan --focal 2500 --frames 60 --occluders 0",
         ),
     ];
-    let mut bad = Vec::new();
-    for (i, (preset, args)) in SHOTS.into_iter().enumerate() {
+    let bad = each_shot(&SHOTS, |i, &(preset, args)| {
+        let mut bad = Vec::new();
         let frame = 0;
         let (sport, idx) = bb(preset);
         let dir = temp_dir(&format!("t6f-{i}"));
         let (t, c, luma) = rendered_shot_frame(&sport, preset, args, frame, &dir);
-        for draw in 1..=3u64 {
+        // One draw: every defect this pins failed on draw 1 (main, e8eb201).
+        for draw in 1..=1u64 {
             let base = empty_annotations(&c, sport_ref(&sport, preset, &[]).unwrap(), None);
             let (a, counts) = simulate::simulate(
                 &c,
@@ -2858,7 +2859,8 @@ fn fresh_court_seeds_snap_within_truth_or_refuse() {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
-    }
+        bad
+    });
     assert!(
         bad.is_empty(),
         "over {TRUTH_LIMIT_PX} px:\n{}",
@@ -2936,31 +2938,34 @@ fn crossing_click_at_the_edge_of_a_wide_band_refuses() {
 /// background from the far side of the other stripe, so they read a step
 /// from the lane fill that is not under them and sat 0.2 to 0.4 px off.
 /// Each click either refuses or lands within the truth limit, and so does
-/// every crossing the simulated clicks place on those frames.
+/// every crossing one simulated annotation places on those frames (draw 1:
+/// on e8eb201 it placed the free-throw crossings 0.50 to 0.88 px off).
 #[test]
 fn crossings_beside_a_lane_fill_snap_within_truth_or_refuse() {
     const WIDE: &str = "--preset bb-nba --seed 83003 --motion static --focal 1900 --aim 0,0 --frames 30 --occluders 4";
     const SWEEP: &str = "--preset bb-nba --seed 83003 --motion sweep --steps 5 --focal-range 1800:6000 --aim -8.535,0 --frames 102 --occluders 0";
     const MEDIUM: &str = "--preset bb-nba --seed 63001 --motion static --focal 2800 --aim -11.43,0 --frames 48 --occluders 4";
-    // (shot, frame, [(click, a, b)])
-    type Click = ((f64, f64), &'static str, &'static str);
-    let shots: [(&str, u32, Vec<Click>); 4] = [
+    let shots: [ClickShot; 4] = [
         (
+            "bb-nba",
             WIDE,
             0,
             vec![((219.71, 502.71), "free_throw_line#0", "free_throw_circle#0")],
         ),
         (
+            "bb-nba",
             WIDE,
             5,
             vec![((219.62, 506.45), "free_throw_line#0", "free_throw_circle#0")],
         ),
         (
+            "bb-nba",
             SWEEP,
             3,
             vec![((912.09, 601.43), "free_throw_line#0", "free_throw_circle#0")],
         ),
         (
+            "bb-nba",
             MEDIUM,
             15,
             vec![
@@ -2969,69 +2974,143 @@ fn crossings_beside_a_lane_fill_snap_within_truth_or_refuse() {
             ],
         ),
     ];
-    let (sport, idx) = bb("bb-nba");
-    let mut bad = Vec::new();
-    for (i, (args, frame, clicks)) in shots.into_iter().enumerate() {
-        let dir = temp_dir(&format!("t6f-x-{i}"));
-        let (t, c, luma) = rendered_shot_frame(&sport, "bb-nba", args, frame, &dir);
-        for (click, a, b) in clicks {
-            let curved = [a, b]
-                .iter()
-                .any(|id| idx.get(id).is_some_and(|m| m.arc.is_some()));
-            match snap::snap_crossing(&luma, click, curved) {
-                Ok(s) => {
-                    let e = idx
-                        .crossing_candidates(a, b)
-                        .unwrap()
-                        .iter()
-                        .filter_map(|xy| t.project_xy(0, *xy))
-                        .map(|p| (p.u - s.u).hypot(p.v - s.v))
-                        .fold(f64::INFINITY, f64::min);
-                    println!(
-                        "{} frame {frame}: {a} x {b} at {click:?}: {e:.3} px ({})",
-                        c.rel, s.detail
-                    );
-                    if e > TRUTH_LIMIT_PX {
-                        bad.push(format!(
-                            "{} frame {frame}: {a} x {b} at {click:?} is {e:.3} px off",
-                            c.rel
-                        ));
-                    }
-                }
-                Err(e) => println!(
-                    "{} frame {frame}: {a} x {b} at {click:?}: refused ({e})",
-                    c.rel
-                ),
-            }
-        }
-        for draw in 1..=3u64 {
-            let base = empty_annotations(&c, sport_ref(&sport, "bb-nba", &[]).unwrap(), None);
-            let (an, _) = simulate::simulate(
-                &c,
-                &t,
-                &idx,
-                base,
-                &[0],
-                std::slice::from_ref(&luma),
-                3.0,
-                draw,
-            );
-            let (misses, errors) = t.compare(&an, &idx);
-            assert!(errors.is_empty(), "{errors:?}");
-            for m in misses.iter().filter(|m| m.error_px > TRUTH_LIMIT_PX) {
-                bad.push(format!(
-                    "{} frame {frame} draw {draw}: {} is {:.3} px off",
-                    c.rel, m.what, m.error_px
-                ));
-            }
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let bad = each_shot(&shots, |i, shot| {
+        crossing_clicks_within_truth(shot, 1, &format!("t6f-x-{i}"))
+    });
     assert!(
         bad.is_empty(),
         "over {TRUTH_LIMIT_PX} px:\n{}",
         bad.join("\n")
     );
+}
+
+/// The division line crossing the centre circle where the circle, seen low
+/// or obliquely, is a flat ellipse whose tip lies on the line (card
+/// t_6f054248 review round 2: placed 4.11 px off on seed 54001's pan frame
+/// 59, 3.68 px on 56003's sweep frame 39, and 2.73 px on 91002's tight
+/// frame 10, at the clicks the sweeps drew). The circle's cross-sections
+/// nearest the line are lost to it, and its fits, extended over the tip,
+/// met the line (or each other: the circle's two halves in a V) off the
+/// crossing. Each click refuses or lands within the truth limit, and so
+/// does every position one simulated annotation places on those frames.
+#[test]
+fn centre_circle_tip_on_the_division_line_refuses() {
+    let shots: [ClickShot; 3] = [
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 54001 --motion pan --focal 2500 --frames 60 --occluders 0",
+            59,
+            vec![((605.575, 644.650), "division_line", "centre_circle")],
+        ),
+        (
+            "bb-nba",
+            "--preset bb-nba --seed 56003 --motion sweep --steps 5 --focal-range 1800:6000 --aim -8.535,0 --frames 102 --occluders 0",
+            39,
+            vec![((685.182, 750.230), "division_line", "centre_circle")],
+        ),
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 91002 --motion static --focal 4200 --aim 8.535,0 --frames 30 --occluders 4",
+            10,
+            vec![((540.89, 290.12), "division_line", "centre_circle")],
+        ),
+    ];
+    let bad = each_shot(&shots, |i, shot| {
+        crossing_clicks_within_truth(shot, 1, &format!("t6f-tip-{i}"))
+    });
+    assert!(
+        bad.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// A crossing click: (click, marking, marking).
+type Click = ((f64, f64), &'static str, &'static str);
+/// A rendered shot frame with crossing clicks on it: (preset, `synth`
+/// arguments, frame, clicks).
+type ClickShot = (&'static str, &'static str, u32, Vec<Click>);
+
+/// `check` run on every shot, each in its own thread, and the failures it
+/// returns. A rendered frame and one simulated annotation of it take about
+/// a minute each in the debug build; one after another they took the CI
+/// job past its timeout (card t_6f054248 review round 2).
+fn each_shot<S: Sync>(shots: &[S], check: impl Fn(usize, &S) -> Vec<String> + Sync) -> Vec<String> {
+    std::thread::scope(|sc| {
+        let check = &check;
+        let threads: Vec<_> = shots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sc.spawn(move || check(i, s)))
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+/// Renders the shot frame, then snaps each click as a crossing and runs
+/// one simulated annotation of the frame (`draw`): every click placed and
+/// every position simulated must be within the truth limit (a refusal is
+/// allowed). The failures, one line each.
+fn crossing_clicks_within_truth(shot: &ClickShot, draw: u64, tmp: &str) -> Vec<String> {
+    let (preset, args, frame, clicks) = shot;
+    let (sport, idx) = bb(preset);
+    let dir = temp_dir(tmp);
+    let (t, c, luma) = rendered_shot_frame(&sport, preset, args, *frame, &dir);
+    let mut bad = Vec::new();
+    for &(click, a, b) in clicks {
+        let curved = [a, b]
+            .iter()
+            .any(|id| idx.get(id).is_some_and(|m| m.arc.is_some()));
+        match snap::snap_crossing(&luma, click, curved) {
+            Ok(s) => {
+                let e = idx
+                    .crossing_candidates(a, b)
+                    .unwrap()
+                    .iter()
+                    .filter_map(|xy| t.project_xy(0, *xy))
+                    .map(|p| (p.u - s.u).hypot(p.v - s.v))
+                    .fold(f64::INFINITY, f64::min);
+                println!(
+                    "{} frame {frame}: {a} x {b} at {click:?}: {e:.3} px ({})",
+                    c.rel, s.detail
+                );
+                if e > TRUTH_LIMIT_PX {
+                    bad.push(format!(
+                        "{} frame {frame}: {a} x {b} at {click:?} is {e:.3} px off",
+                        c.rel
+                    ));
+                }
+            }
+            Err(e) => println!(
+                "{} frame {frame}: {a} x {b} at {click:?}: refused ({e})",
+                c.rel
+            ),
+        }
+    }
+    let base = empty_annotations(&c, sport_ref(&sport, preset, &[]).unwrap(), None);
+    let (an, _) = simulate::simulate(
+        &c,
+        &t,
+        &idx,
+        base,
+        &[0],
+        std::slice::from_ref(&luma),
+        3.0,
+        draw,
+    );
+    let (misses, errors) = t.compare(&an, &idx);
+    assert!(errors.is_empty(), "{errors:?}");
+    for m in misses.iter().filter(|m| m.error_px > TRUTH_LIMIT_PX) {
+        bad.push(format!(
+            "{} frame {frame} draw {draw}: {} is {:.3} px off",
+            c.rel, m.what, m.error_px
+        ));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    bad
 }
 
 // ---------------------------------------------------------------------------
