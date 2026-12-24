@@ -35,8 +35,19 @@ pub const MARGIN_M: f64 = 0.5;
 pub const PATCH_M: f64 = 0.10;
 pub const MAX_PATCHES: usize = 16;
 pub const MIN_PATCHES: usize = 4;
-/// D-060: candidate stations on the sensor-patch ring (4 per chosen patch).
+/// D-060: candidate stations on each sensor-patch ring.
 pub const PATCH_STATIONS: usize = 64;
+/// D-063 (a): ring 1, the outermost ring whose squares lie wholly inside the
+/// plate region (0.45 m outside the graphic).
+pub const RING1_OFFSET_M: f64 = MARGIN_M - PATCH_M / 2.0;
+/// D-063 (a): ring 2, outside the plate region; its texels are station tiles.
+pub const RING2_OFFSET_M: f64 = 2.5;
+/// D-063 (c): at most this many patches per ring; no slot passes between rings.
+pub const PATCHES_PER_RING: usize = MAX_PATCHES / 2;
+/// D-063 (d): texels per side of a ring-2 station tile (`PATCH_M / TEXEL_M`).
+pub const TILE_TEXELS: usize = 20;
+/// Texels in one station tile.
+pub const TILE_LEN: usize = TILE_TEXELS * TILE_TEXELS;
 /// D-060: a station is lighting evidence only if the plate's own texture
 /// (MAD of its texels) is at most this many codes in every channel.
 pub const PATCH_TEXTURE_MAD_CODES: f64 = 6.0;
@@ -131,6 +142,11 @@ fn inside(r: [f64; 4], p: [f64; 2]) -> bool {
 pub struct SensorPatch {
     pub centre: [f64; 2],
     pub size_m: f64,
+    /// D-063: 1 (inside the region, drawn from its texels) or 2 (outside,
+    /// drawn from the station tile `station`).
+    pub ring: u8,
+    /// Station index on its ring, `0..PATCH_STATIONS`.
+    pub station: usize,
 }
 impl SensorPatch {
     fn contains(&self, p: [f64; 2]) -> bool {
@@ -155,6 +171,9 @@ pub struct Plate {
     cb: Vec<f32>,
     cr: Vec<f32>,
     valid: Vec<u8>,
+    /// D-063 (d): ring-2 station tiles, lighting evidence only (never the
+    /// key, the region or the colour support).
+    tiles: StationTiles,
     patches: Vec<SensorPatch>,
     source: PlateSource,
     /// Derived from the valid texels at capture/load; `None` if the hull
@@ -195,11 +214,30 @@ impl Plate {
     pub fn support(&self) -> Option<&Arc<PlateSupport>> {
         self.support.as_ref()
     }
-    /// D-060 station summary (admitted, textured, invalid) for the capture
-    /// report; recomputed from the texels on each call.
-    pub fn station_report(&self) -> StationReport {
+    pub fn tiles(&self) -> &StationTiles {
+        &self.tiles
+    }
+    /// D-060/D-063 station summary per ring (admitted, textured, invalid)
+    /// for the capture report; recomputed from the texels on each call.
+    pub fn station_report(&self) -> [StationReport; 2] {
         station_report(self)
     }
+}
+
+/// D-063 (d): the texels of every ring-2 station square, captured from the
+/// same frames with the same camera and per-texel rule as the region.
+/// Tile `k` is station `k`; texel `(i, j)` of a tile has centre
+/// `centre - PATCH_M / 2 + (i + 0.5, j + 0.5) * TEXEL_M`, stored row-major.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StationTiles {
+    pub y: Vec<f32>,
+    pub cb: Vec<f32>,
+    pub cr: Vec<f32>,
+    pub valid: Vec<u8>,
+}
+impl StationTiles {
+    /// Texels over all tiles.
+    pub const LEN: usize = PATCH_STATIONS * TILE_LEN;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +339,10 @@ pub struct PlateView {
     pub cb: Vec<f32>,
     pub cr: Vec<f32>,
     pub valid: Vec<u8>,
+    /// Sensor-patch label (index + 1) where that patch's plate colour is
+    /// drawn, else 0. D-063: ring-2 pixels lie outside the region, so they
+    /// carry a label and their tile colour with `valid` 0: the fit reads
+    /// them, the key, the drawn colour range and the colour support do not.
     pub patch: Vec<u8>,
     /// The colour support of the plate this view was drawn from (`draw`
     /// attaches it). The checked fit refuses without one, or when the drawn

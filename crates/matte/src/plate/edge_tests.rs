@@ -468,8 +468,8 @@ fn plate_file_unsigned_limits_nested_unknowns_and_bad_types() {
         ("[source]", "[source]\nextra = 1", "source.extra"),
         ("[[patch]]", "[[patch]]\nextra = 1", "patch[0].extra"),
         (
-            "schema_version = 1",
-            "schema_version = 1.0",
+            "schema_version = 2",
+            "schema_version = 2.0",
             "schema_version",
         ),
         ("height = 320", "height = \"320\"", "height"),
@@ -499,8 +499,11 @@ fn plate_file_unsigned_limits_nested_unknowns_and_bad_types() {
         "texel_m",
         "width",
         "height",
+        "ring_offsets_m",
+        "tile_texels",
         "data",
         "data_sha256",
+        "station",
     ] {
         let stripped = header
             .lines()

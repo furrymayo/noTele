@@ -253,7 +253,9 @@ pub(super) fn fit(
     let mut samples: Vec<Samples> = (0..count).map(|_| Samples::default()).collect();
     for (region, view) in views.iter().enumerate() {
         for (i, raw) in colour_raw.iter().enumerate() {
-            if view.valid[i] != 1 || view.patch[i] == 0 {
+            // Patch labels mark drawn sensor-patch colour (D-063: ring-2
+            // tile pixels have valid 0; the key never reads them).
+            if view.patch[i] == 0 {
                 continue;
             }
             let sample = &mut samples[region * MAX_PATCHES + usize::from(view.patch[i] - 1)];

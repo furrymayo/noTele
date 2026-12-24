@@ -362,7 +362,7 @@ fn diagnostic_rows(flicker: bool) {
             }
             let mut patch_report:Vec<_>=detail.patches.iter().map(|p|{
                 let view=views[p.region];let mut players=0u64;let mut reflections=0u64;
-                for (i,id) in view.patch.iter().enumerate(){if usize::from(*id)==p.patch&&view.valid[i]==1{players+=u64::from(m[i]>0);reflections+=u64::from(r[i]>0);}}
+                for (i,id) in view.patch.iter().enumerate(){if usize::from(*id)==p.patch{players+=u64::from(m[i]>0);reflections+=u64::from(r[i]>0);}}
                 json!({"graphic_id":session.regions[p.region].plate.region().graphic_id,"patch":p.patch,"pixels":p.pixels,"colour_paintable_pixels":p.paintable_pixels,"reason":p.reason,"initial_patch_median_residual_codes":p.residual_codes,"plate_median":p.plate_median,"plate_mad":p.plate_mad,"frame_median":p.frame_median,"difference_mad":p.difference_mad,"spread_limit_codes":p.spread_limit_codes,"truth_player_pixels":players,"truth_reflection_pixels":reflections})
             }).collect();
             for (value, patch) in patch_report.iter_mut().zip(&detail.patches) {

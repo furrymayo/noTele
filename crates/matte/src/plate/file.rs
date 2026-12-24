@@ -65,27 +65,54 @@ impl Plate {
         if self.patches.len() > MAX_PATCHES {
             return Err(error("patch", "too many patches"));
         }
+        let t = &self.tiles;
+        for (key, plane) in [("tile.y", &t.y), ("tile.cb", &t.cb), ("tile.cr", &t.cr)] {
+            if plane.len() != StationTiles::LEN {
+                return Err(error(key, "plane length differs from station tiles"));
+            }
+            if plane.iter().any(|v| !v.is_finite()) {
+                return Err(error(key, "non-finite sample"));
+            }
+        }
+        if t.valid.len() != StationTiles::LEN || t.valid.iter().any(|v| *v > 1) {
+            return Err(error(
+                "tile.valid",
+                "expected one byte 0 or 1 per tile texel",
+            ));
+        }
         for p in &self.patches {
             if !p.centre.iter().all(|v| v.is_finite()) {
                 return Err(error("patch.centre", "must be finite"));
             }
             if !p.size_m.is_finite() || p.size_m != PATCH_M {
-                return Err(error("patch.size_m", "must equal PATCH_M in schema 1"));
+                return Err(error("patch.size_m", "must equal PATCH_M in schema 2"));
             }
-            if !inside(self.region.region, p.centre) {
-                return Err(error("patch.centre", "outside region"));
+            if !(1..=2).contains(&p.ring) || p.station >= PATCH_STATIONS {
+                return Err(error("patch", "ring must be 1 or 2 and station < 64"));
+            }
+            if p.ring == 1 && !inside(self.region.region, p.centre) {
+                return Err(error("patch.centre", "ring-1 patch outside region"));
             }
         }
         Ok(())
     }
+    /// Region planes and valid bytes exactly as schema 1 wrote them, then
+    /// (D-063 (d)) the station tiles' Y', Cb, Cr planes and valid bytes, so
+    /// the data hash covers the tiles.
     pub fn data_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.valid.len() * 13);
+        let mut out = Vec::with_capacity((self.valid.len() + StationTiles::LEN) * 13);
         for p in [&self.y, &self.cb, &self.cr] {
             for v in p {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
         out.extend_from_slice(&self.valid);
+        for p in [&self.tiles.y, &self.tiles.cb, &self.tiles.cr] {
+            for v in p {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.tiles.valid);
         out
     }
     /// Caller computes/checks SHA-256 over the exact binary bytes (D-047 c).
@@ -95,7 +122,7 @@ impl Plate {
         hash(sha256, "data_sha256")?;
         let q = crate::preset::toml_string;
         let mut out = format!(
-            "format = \"notele-plate\"\nschema_version = 1\nrevision = {}\ngraphic_id = {}\ngraphic = {:?}\nregion = {:?}\ntexel_m = {:?}\nwidth = {}\nheight = {}\ndata = {}\ndata_sha256 = {}\n",
+            "format = \"notele-plate\"\nschema_version = 2\nrevision = {}\ngraphic_id = {}\ngraphic = {:?}\nregion = {:?}\ntexel_m = {:?}\nwidth = {}\nheight = {}\nring_offsets_m = {:?}\ntile_texels = {}\ndata = {}\ndata_sha256 = {}\n",
             self.revision,
             self.region.graphic_id,
             self.region.graphic,
@@ -103,6 +130,8 @@ impl Plate {
             TEXEL_M,
             self.width,
             self.height,
+            [RING1_OFFSET_M, RING2_OFFSET_M],
+            TILE_TEXELS,
             q(name),
             q(sha256)
         );
@@ -118,8 +147,8 @@ impl Plate {
         ));
         for p in &self.patches {
             out.push_str(&format!(
-                "\n[[patch]]\ncentre = {:?}\nsize_m = {:?}\n",
-                p.centre, p.size_m
+                "\n[[patch]]\ncentre = {:?}\nsize_m = {:?}\nring = {}\nstation = {}\n",
+                p.centre, p.size_m, p.ring, p.station
             ));
         }
         Ok(out)
@@ -133,8 +162,17 @@ impl Plate {
         if r.text("format")? != "notele-plate" {
             return Err(error("format", "expected notele-plate"));
         }
-        if r.uint("schema_version")? != 1 {
-            return Err(error("schema_version", "expected 1"));
+        match r.uint("schema_version")? {
+            2 => {}
+            // D-063 (d): schema 1 has no station tiles; its patch choice
+            // cannot be re-derived under D-063.
+            1 => {
+                return Err(error(
+                    "schema_version",
+                    "1 has no D-063 station tiles: stale plate, re-capture it",
+                ));
+            }
+            _ => return Err(error("schema_version", "expected 2")),
         }
         let revision = r.uint("revision")?;
         let graphic_id = r.u32("graphic_id")?;
@@ -155,9 +193,19 @@ impl Plate {
         if height != h {
             return Err(error("height", "does not match region texel grid"));
         }
+        if r.numbers::<2>("ring_offsets_m")? != [RING1_OFFSET_M, RING2_OFFSET_M] {
+            return Err(error("ring_offsets_m", "must equal the D-063 ring offsets"));
+        }
+        if r.uint("tile_texels")? != TILE_TEXELS as u64 {
+            return Err(error("tile_texels", "must equal TILE_TEXELS in schema 2"));
+        }
         let n = w as usize * h as usize;
-        if data.len() != n * 13 {
-            return Err(error("data", "wrong data length for texel grid"));
+        let tiles_at = n * 13;
+        if data.len() != tiles_at + StationTiles::LEN * 13 {
+            return Err(error(
+                "data",
+                "wrong data length for texel grid and station tiles",
+            ));
         }
         let name = r.text("data")?;
         data_name(&name)?;
@@ -189,45 +237,64 @@ impl Plate {
                 return Err(error(&path, "expected table"));
             };
             let mut p = Reader::new(t, &path);
+            let centre = p.numbers("centre")?;
+            let size_m = p.number("size_m")?;
+            let ring = u8::try_from(p.uint("ring")?)
+                .map_err(|_| error(&format!("{path}.ring"), "must be 1 or 2"))?;
+            let station = usize::try_from(p.uint("station")?)
+                .map_err(|_| error(&format!("{path}.station"), "integer exceeds usize"))?;
             patches.push(SensorPatch {
-                centre: p.numbers("centre")?,
-                size_m: p.number("size_m")?,
+                centre,
+                size_m,
+                ring,
+                station,
             });
             p.finish()?;
         }
         r.finish()?;
-        let planes: Vec<Vec<f32>> = data[..n * 12]
-            .chunks_exact(n * 4)
-            .map(|plane| {
-                plane
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect()
-            })
-            .collect();
-        let mut planes = planes.into_iter();
+        let planes = |bytes: &[u8], len: usize| -> Vec<Vec<f32>> {
+            bytes[..len * 12]
+                .chunks_exact(len * 4)
+                .map(|plane| {
+                    plane
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect()
+                })
+                .collect()
+        };
+        let mut region_planes = planes(data, n).into_iter();
+        let tile_bytes = &data[tiles_at..];
+        let mut tile_planes = planes(tile_bytes, StationTiles::LEN).into_iter();
         let mut plate = Self {
             revision,
             region,
             width,
             height,
-            y: planes.next().unwrap_or_default(),
-            cb: planes.next().unwrap_or_default(),
-            cr: planes.next().unwrap_or_default(),
-            valid: data[n * 12..].to_vec(),
+            y: region_planes.next().unwrap_or_default(),
+            cb: region_planes.next().unwrap_or_default(),
+            cr: region_planes.next().unwrap_or_default(),
+            valid: data[n * 12..tiles_at].to_vec(),
+            tiles: StationTiles {
+                y: tile_planes.next().unwrap_or_default(),
+                cb: tile_planes.next().unwrap_or_default(),
+                cr: tile_planes.next().unwrap_or_default(),
+                valid: tile_bytes[StationTiles::LEN * 12..].to_vec(),
+            },
             patches,
             source,
             support: None,
         };
         plate.check()?;
-        // D-060 (e): the sensor-patch choice is re-derived from the hashed
-        // texels; a plate stored under another rule must be re-captured.
+        // D-060 (e), D-063 (d): the sensor-patch choice is re-derived from
+        // the hashed texels and tiles; a plate stored under another rule
+        // must be re-captured.
         if choose_patches(&plate) != plate.patches {
             return Err(error(
                 "patch",
-                "stale selection: differs from the D-060 choice recomputed from the texels (re-capture the plate)",
+                "stale selection: differs from the D-063 choice recomputed from the texels and tiles (re-capture the plate)",
             ));
         }
         // Derived from the hashed texels just read, never stored separately.

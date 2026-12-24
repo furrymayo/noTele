@@ -3,6 +3,8 @@ use super::*;
 mod diagnostic_tests;
 #[path = "edge_tests.rs"]
 mod edge_tests;
+#[path = "ring_tests.rs"]
+mod ring_tests;
 #[path = "robust_tests.rs"]
 mod robust_tests;
 #[path = "station_tests.rs"]
@@ -230,8 +232,11 @@ fn capture_bilinear_pixel_centres_and_valid_only_gaussian() {
 #[test]
 fn patches_are_ordered_deterministic_and_invalid_candidates_drop() {
     let mut p = captured();
-    assert_eq!(p.patches.len(), MAX_PATCHES);
-    assert_eq!(p.patches[0].centre, [-0.65, -0.55]);
+    // D-063 (c): the fixture camera sees ring 1 only, so 8 patches; ring 1
+    // starts at the region corner (graphic - 0.45 m).
+    assert_eq!(p.patches.len(), PATCHES_PER_RING);
+    assert!((p.patches[0].centre[0] + 0.85).abs() < 1e-12);
+    assert!((p.patches[0].centre[1] + 0.75).abs() < 1e-12);
     assert!(p.patches[1].centre[0] > p.patches[0].centre[0]);
     assert_eq!(p.patches, captured().patches);
     let first = p.patches[0];
@@ -591,7 +596,15 @@ fn plate_file_exact_round_trip_and_strict_errors() {
             .unwrap()
     );
     for (from, to, key) in [
-        ("schema_version = 1", "schema_version = 2", "schema_version"),
+        ("schema_version = 2", "schema_version = 3", "schema_version"),
+        ("schema_version = 2", "schema_version = 1", "stale"),
+        ("tile_texels = 20", "tile_texels = 10", "tile_texels"),
+        (
+            "ring_offsets_m = [0.45, 2.5]",
+            "ring_offsets_m = [0.25, 2.5]",
+            "ring_offsets_m",
+        ),
+        ("ring = 1", "ring = 3", "ring"),
         ("texel_m = 0.005", "texel_m = 0.01", "texel_m"),
         ("format = \"notele-plate\"", "format = \"wrong\"", "format"),
         ("revision = 1", "revision = 0", "revision"),

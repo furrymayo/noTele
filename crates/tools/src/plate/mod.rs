@@ -272,19 +272,30 @@ fn publish(out: &Path, plates: Vec<Plate>) -> Result<Vec<PathBuf>, String> {
     for plate in seen {
         let (graphic, region) = valid_fractions(&plate);
         let path = save(out, &plate)?;
-        let stations = plate.station_report();
+        let rings = plate.station_report();
+        let per_ring = |r: u8| plate.patches().iter().filter(|p| p.ring == r).count();
         println!(
-            "plate capture: {} revision {}: graphic_valid={graphic:.6} region_valid={region:.6} patches={} stations={} admitted={} textured={} invalid={} max_textured_mad={:.2} (D-060, tau {})",
+            "plate capture: {} revision {}: graphic_valid={graphic:.6} region_valid={region:.6} patches={} (ring1 {} ring2 {}) (D-060/D-063, tau {})",
             path.display(),
             plate.revision(),
             plate.patches().len(),
-            stations.stations,
-            stations.admitted,
-            stations.textured,
-            stations.invalid,
-            stations.max_textured_mad,
+            per_ring(1),
+            per_ring(2),
             notele_matte::plate::PATCH_TEXTURE_MAD_CODES
         );
+        for s in rings {
+            println!(
+                "plate capture: {}: ring {} at {:.2} m: stations={} admitted={} textured={} invalid={} max_textured_mad={:.2}",
+                path.display(),
+                s.ring,
+                s.offset_m,
+                s.stations,
+                s.admitted,
+                s.textured,
+                s.invalid,
+                s.max_textured_mad
+            );
+        }
         if plate.patches().len() < notele_matte::plate::MIN_PATCHES {
             println!(
                 "plate capture: {}: fewer than {} flat sensor patches; every frame will refuse fewer_than_four_usable_patches",
