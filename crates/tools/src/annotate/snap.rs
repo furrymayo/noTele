@@ -147,10 +147,13 @@ const PAINTED_AREA_PX: f64 = 12.0;
 /// oblique view its cross-sections nearest the line are lost to the other
 /// stripe and the fits were extended 5 to 13 px around a tip of 20 to
 /// 45 px radius: card t_6f054248 round 3, division line by centre circle
-/// placed 2.1 to 5.0 px off (seeds 54001, 56003, 61005, 91002), often as
-/// the circle's two halves meeting in a V off the line. On that card's
-/// crossing sweeps every one of those bent 0.52 px or more, and no curved
-/// crossing placed right was extended at all. Half the truth limit.
+/// placed 1.3 to 5.0 px off (seeds 54001, 56003, 61005, 91002, 93105),
+/// often as the circle's two halves meeting in a V off the line. On that
+/// card's crossing sweeps of every shot plan frame of the 61xxx and 91xxx
+/// families (8,697 crossings placed), each of the 16 curved crossings
+/// placed over 0.5 px off had been extended, all but one bending 0.52 px
+/// or more; of 3,410 placed right 12 had been extended, two bending over
+/// 0.25 px (0.34 and 0.44 px off; now refused). Half the truth limit.
 const MAX_BEND_PX: f64 = 0.25;
 /// Widest stripe accepted at scan radius `r`, as a fraction of `r`
 /// (wider ones are measured at a larger radius, with background to spare).
