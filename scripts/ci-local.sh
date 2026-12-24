@@ -251,6 +251,9 @@ cargo test -p notele-render --features process --locked -- --include-ignored
 fi # --- end of part gpu ---
 
 if want unit; then # --- part unit: the rest of step 5 ---
+# The operator dry run's checks before it starts anything (card t_6b752483):
+# no tool, cargo or NDI runtime missing ends in bash's bare "line N".
+bash scripts/hil/first-use-dryrun-selftest.sh
 # The synth end-to-end test runs the T-FILEIO checks through the FFmpeg CLI,
 # a bootstrap tier-2 package that CI installs through `bootstrap.sh --ci`
 # (D-025). It runs wherever ffprobe and ffmpeg are installed and is reported

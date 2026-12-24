@@ -122,11 +122,32 @@ ldd ~/ndi/libndi.so.6 | grep 'not found'
 ```
 Discovery needs `avahi-daemon` running (`systemctl is-active avahi-daemon`), which a desktop install has. A systemd unit does not read `~/.profile`: the engine's units (M6-03) set `NDI_RUNTIME_DIR_V6` themselves.
 
+A shell that has not read `~/.profile` since the line was added has no `NDI_RUNTIME_DIR_V6`. That includes every terminal window of a desktop session that started before it: they keep the session's old environment until you log out and back in. On the first-use workstation the operator's terminal was such a window (card t_6b752483). Check from the shell you will work in (expect the `ndi` directory):
+```sh
+echo "$NDI_RUNTIME_DIR_V6"
+```
+`scripts/hil/first-use-dryrun.sh` sets it itself when it is unset and `~/ndi` holds the runtime (§6).
+
 #### 2.6 Rust and the engine (service account, no root)
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
 ```
+rustup puts `cargo` in `~/.cargo/bin` and puts that directory on PATH only through `~/.cargo/env`, so every shell of the account must read that file: logins (SSH, the desktop session, `bash -l`) read `~/.profile`, terminal windows read `~/.bashrc`. The installer normally adds the line to both, but check: on the first-use workstation neither had it, and the operator's shell had no cargo (card t_6b752483). Add it where it is missing (each command adds it only once):
+```sh
+grep -qxF '. "$HOME/.cargo/env"' ~/.profile || echo '. "$HOME/.cargo/env"' >> ~/.profile
+```
+```sh
+grep -qxF '. "$HOME/.cargo/env"' ~/.bashrc || echo '. "$HOME/.cargo/env"' >> ~/.bashrc
+```
+Check from clean shells that inherit nothing from the one you installed from (that one already has cargo, and a child of it would inherit its PATH and pass whatever the profile says). Each must print a path ending in `.cargo/bin/cargo`; the second starts a terminal window's kind of shell and may also print a note about job control:
+```sh
+env -i HOME="$HOME" bash -lc 'command -v cargo'
+```
+```sh
+env -i HOME="$HOME" bash -ic 'command -v cargo'
+```
+As with `NDI_RUNTIME_DIR_V6` (2.5), terminal windows of a desktop session that started before the line was added keep the old PATH until you log out and back in. In the shell you are in now:
 ```sh
 . ~/.cargo/env
 ```
@@ -549,11 +570,20 @@ Run each on the target with two senders on the network (a camera or converter, a
 One command brings up the whole first-use chain the way the operator meets it: the GPU keep-alive, a picture source, the video core (NDI in, NDI out `MACHINE (noTele dryrun)`), the control process (the M5-10 API with the `[gpu]` watch of D-058), the render (fixed pose on the synthetic venue), then the go-live gate and its verdict, the settle window, and the API check. It prints one line per step and then a status line every 5 s: memory clock, whether TAKE is ready or why not, the logo's own state (`ON AIR`, `taken, held (<gate word>)` or `out`), clean or normal, the share of frames missed over the last 10 s, and the alarms. At the end it prints the session's numbers. It sets no pose and changes no gate. It is bench evidence of developer class, not an on-air claim: the hardwood keyer (M2-15) is not merged, so nothing keys under players, and there is no supervisor (M4-05), so a crash does not recover.
 
 Setup (once, service account, no root):
-- The release binaries (`notele-control`, `notele-render --features process`, `notele-video --features ndi`, `notele-tools`), built by the script unless `--no-build` is given.
+- `cargo` on PATH in a clean login (§2.6, with its check). The script builds the release binaries (`notele-control`, `notele-render --features process`, `notele-video --features ndi`, `notele-tools`) unless `--no-build` is given; when cargo takes seconds it is because nothing changed.
 - The synthetic venue under `$NOTELE_DATA/synvenue`: `venue/venue.toml` (the M3-07 fixed-focal synthetic venue), `keyer.toml` (its keyer preset) and `<shot>/clip.mov` (its clip, `med-a` by default; `NOTELE_DRYRUN_SHOT` picks another).
-- `jq`, and GStreamer's Python bindings for the test sender.
+- `curl`, `jq`, `git`, and `python3` with GStreamer's Python bindings for the test sender.
+- The NDI runtime (§2.5) and GStreamer's NDI plugin (§2.7).
 - The API token is made on first use in `~/.config/notele/control.token` (mode 600; `NOTELE_TOKEN_FILE` overrides). Companion needs it once (docs/control/COMPANION.md §2).
 
+**Before it starts anything** (keep-alive, sender, engine), the script checks the host and stops at the first gap with its own exit code and a line naming what is missing and the fix, never with bash's bare `line N: command not found` (card t_6b752483; `scripts/hil/first-use-dryrun-selftest.sh` proves each case and runs in `ci-local.sh`):
+- every tool it calls (exit 3, naming each one missing);
+- cargo: when it is not on PATH the script reads rustup's `~/.cargo/env` itself and says so. With still no cargo it runs the binaries already built only if they were built from this checkout (cargo's dep-info file beside each names it) and no file the build reads (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `crates/`, `data/`) is newer than them; otherwise exit 3, naming the newer file or the missing binary, the install command, and `--no-build`. A failed build is exit 2 and names `--no-build`;
+- the NDI runtime: when `NDI_RUNTIME_DIR_V6` is unset and `~/ndi` holds the runtime, the script sets it and says so; then `notele-video --ndi-list` must find the runtime (exit 3 otherwise, naming §2.5).
+
+Why the operator's first run stopped although all four binaries were built and current: the build step ran `cargo` unconditionally, and the shell had no cargo on PATH, so bash stopped on `cargo: command not found` with nothing of the script's own. `--no-build` would have run. The next run in that terminal stopped at the NDI step for the same reason, the terminal's environment (§2.5), after the keep-alive and the test sender had started, and left the sender running: it was blocked inside GStreamer, where TERM was never acted on. The script now finds both before anything starts, stops what it started with SIGKILL when TERM has not worked within 3 s, and the sender itself exits on a pipeline error.
+
+Run it from the checkout, in a clean login shell (an SSH login, or a terminal window opened after §2.5 and §2.6 were done). This was verified that way, over SSH as the service account with `bash -lc` and with a shell that has no cargo on PATH and no `NDI_RUNTIME_DIR_V6` (docs/STATUS.md, section "Operator dry run, rehearsed over SSH"):
 ```sh
 bash scripts/hil/first-use-dryrun.sh --lan                              # the show: keep-alive on, 10 min
 bash scripts/hil/first-use-dryrun.sh --lan --no-keepalive --minutes 2   # the refusal
@@ -562,12 +592,24 @@ bash scripts/hil/first-use-dryrun.sh --lan --minutes 2 --source '<camera NDI nam
 bash scripts/hil/first-use-dryrun.sh --stop                             # end a session early
 ```
 
+**Take the logo first, without Companion** (card t_6b752483). The operator's first full session ran ten minutes clean with nothing taken, because the only way given was Companion and Companion was not set up yet. Once the session prints `TAKE is ready`, from a second terminal in the same checkout:
+```sh
+bash scripts/hil/notele-api.sh take
+```
+```sh
+bash scripts/hil/notele-api.sh health
+```
+`take`, `out`, `clean`, `normal` and `seen` send the same requests as Companion's keys 8, 16, 32, 31 and 24 and print what control answered (`take: accepted`, or `take: REFUSED clean_on: ...` for TAKE while CLEAN is on), then the state in one line. `health` prints that line alone (output mode, the logo `ON AIR` / `taken, held (<gate word>)` / `out`, TAKE ready or held and why, memory clock, render up or DOWN, alarm codes); `alarms` lists the alarms. Add `--port <n>` when the session was given one. It reads the token from the file control uses at each call and never prints it or puts it in a process's arguments. Exit 0 accepted, 1 refused, 2 usage or no token, 3 control not answering. If nothing is taken 30 s after TAKE is ready, the session says so once. Set up Companion afterwards (docs/control/COMPANION.md §2).
+
+**What shows the picture.** The output is NDI only: an NDI monitor on another machine (NDI Studio Monitor or any NDI receiver) shows the logo. Without one, the status line every 5 s and `notele-api.sh health` are the only view of what the output carries.
+
 - **Source.** The default is a test sender on the same machine (`scripts/hil/ndi-test-sender.py`). It sends the synthetic venue's clip at 1080p59.94, 8-bit UYVY, looping, with a frame counter burned into its top-left corner, so a receiver can time latency frame by frame. **It is the only picture on which the logo can be drawn**, because the fixed-pose gate passes only the picture its venue describes. A real camera named with `--source` is accepted by control (TAKE answers 200) and refused by the render's gate. The logo stays off, the status line shows `taken, held (cut: camera moved)` (the gate's word exactly as the API's `gate.word` gives it), the key's tally is `held`, and the amber alarm `graphic_held` is raised. The court venue of D-054 would likewise show nothing. Any sender must be 1080p59.94; an 8-bit sender is labelled `8-bit source` in the summary (D-017).
 - **`--lan`** binds the API on every interface so Companion on another machine can reach it. Without it the API listens on 127.0.0.1 only. The host firewall must allow the port; on the first-use workstation it is off.
 - **What each session shows.**
   - *With the keep-alive:* the gate says PASS, and TAKE is held (`gpu_settling`) until the clock has held for `settle_ms`, about 24 s after the command.
   - *Without it (`--no-keepalive`):* the gate says REFUSED and names the clock. The session goes on so the refusal can be seen: TAKE answers 409 `gpu_settling` in the driver's first fast seconds, then 409 `gpu_slow` with the red alarm. With the keep-alive running, a REFUSED stops everything (exit 4).
   - *Render restart:* the gate re-arms. A new TAKE is held (`gpu_settling`) for about 10 s, then accepted. A graphic that was already on air stays on through the restart, so press OUT first to see the hold.
+  - *Alarms on a press:* an ordinary TAKE, OUT, CLEAN or NORMAL raises none. The render reports the new scene up to about 0.13 s after a press (its 100 ms report beat), and control waits 0.5 s before it calls that lag `scene_not_applied` (amber): seen, it means the render has stopped applying presses. Before card t_6b752483 it was raised for that ordinary lag on every press.
 - **Ending.** A session ends by itself after `--minutes` (default 10). Ctrl-C or `--stop` ends it early. Either way everything the script started is stopped, the keep-alive included. The video core and the render write their numbers only at a normal end, and a render stopped by `--restart-render` writes none.
 - **Numbers at the end**, all in `$NOTELE_DATA/dryrun/<run>/`:
   - The core's `frames_in` / `frames_output`, input dropped, clock slips (`device_slipped`), late, no-signal and wrong-format ticks, and layer used / missed, with the missed share over the whole session including start-up.
@@ -578,8 +620,8 @@ bash scripts/hil/first-use-dryrun.sh --stop                             # end a 
   - The worst missed share control reported, per part of the session. Each value covers the 10 s before it, so the parts are: start-up (from the command to 10 s after TAKE was first ready), the run after it, and for every render restart its own start-up (from the restart to 10 s after TAKE was ready again) and the run after that. A restarted render's start-up is never reported as part of a run.
   - The end-to-end latency, sender to output, when the source is the test sender (`--no-latency` turns it off; a camera carries no counter). `scripts/hil/ndi-counter-latency.py` receives the session's own NDI output from the moment discovery shows it to the end of the session, reads the burned-in counter and joins it with the sender's log. The report states the window: when the video core started and when the first frame was received, both counted from the command, then p50 / p99 / max for the whole window, for its first 3 s and for the rest. Nothing is left out silently. It is NDI send, the core's fixed delay and NDI receive on one host, not glass to glass, and the receiver is one more NDI receiver on the host.
   - Also kept: `health.log` (`/health` every second), `health.tsv` (the same, one line per second), `restarts.txt`, `events.json` (control's event log), `send.csv` and `recv.csv` (the counter logs) and `latency.txt`.
-- **Rehearsing without an operator.** `scripts/hil/first-use-dryrun-keys.sh refuse|show|restart [--port <n>]` presses Companion's keys with `curl` against a running session, from a second terminal, at the times an operator would, and logs each answer. `restart` ends with OUT, `--restart-render`, a TAKE 3 s later (held) and a TAKE once TAKE is ready again.
-- Exit: 0 the session ran to its end; 2 usage, build or start error; 3 NOT RUN (no NDI runtime or plugin, no sender, no synthetic venue, no `nvidia-smi`); 4 REFUSED (the gate refused with the keep-alive running, or the clock could not be read); 130 stopped early.
+- **Rehearsing without an operator.** `scripts/hil/first-use-dryrun-keys.sh refuse|show|restart [--port <n>]` presses Companion's keys with `curl` against a running session, from a second terminal, at the times an operator would, and logs each answer. `restart` ends with OUT, `--restart-render`, a TAKE 3 s later (held) and a TAKE once TAKE is ready again. `scripts/hil/notele-api.sh` (above) is the operator's own single key press.
+- Exit: 0 the session ran to its end; 2 usage, build or start error; 3 NOT RUN (a tool it calls not on PATH, no cargo and no binaries that can run without a build, no NDI runtime or plugin, no sender, no synthetic venue, no `nvidia-smi`); 4 REFUSED (the gate refused with the keep-alive running, or the clock could not be read); 130 stopped early.
 
 ## 7. Diagnostics
 
