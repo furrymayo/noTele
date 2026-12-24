@@ -25,8 +25,9 @@ use capture::{low_pass, sample_frame};
 pub use file::PlateHeaderInfo;
 pub use lighting::{
     Fit, FitDiagnostics, LightingHold, LightingState, PatchFitDiagnostic, PlateRangeDiagnostic,
-    fit_correction, fit_correction_regions, fit_correction_regions_checked,
-    fit_correction_regions_checked_diagnostic, fit_correction_regions_diagnostic,
+    SubsetDistanceDiagnostic, fit_correction, fit_correction_regions,
+    fit_correction_regions_checked, fit_correction_regions_checked_diagnostic,
+    fit_correction_regions_checked_subset_diagnostic, fit_correction_regions_diagnostic,
 };
 pub use support::{PlateSupport, SUPPORT_MARGIN_CODES};
 

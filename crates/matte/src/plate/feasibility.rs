@@ -572,3 +572,67 @@ pub(super) fn correction_distance_over(
         })
         .fold(0.0, f64::max)
 }
+
+/// Offline mechanism of a plate-range refusal (R24, rayleigh's R23 item 1):
+/// for every admitted four-patch subset with a joint in-family explanation,
+/// the explanation and support colour where that subset's weighted distance
+/// from the proposal peaks, with its per-channel terms. Mirrors
+/// `prediction_over` (same subsets in the same order, same work bound, same
+/// candidate gains, same margin) but evaluates every colour without the
+/// pruning, so the largest entry equals the decision's distance. Never read
+/// by a decision.
+pub(super) fn subset_distances(
+    summaries: &[Summary],
+    admitted: &[bool],
+    candidate: Correction,
+    colours: &[[f64; 3]],
+    margin: f64,
+    w_c: f64,
+) -> Vec<crate::plate::SubsetDistanceDiagnostic> {
+    let indices: Vec<_> = admitted
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.then_some(i))
+        .collect();
+    let n = indices.len();
+    let mut out = Vec::new();
+    let mut examined = 0;
+    for a in 0..n {
+        for b in a + 1..n {
+            for c in b + 1..n {
+                for d in c + 1..n {
+                    if examined == MAX_SUBSETS {
+                        return out;
+                    }
+                    examined += 1;
+                    let subset = [indices[a], indices[b], indices[c], indices[d]];
+                    let Some(gain) = joint_gain(summaries, subset) else {
+                        continue;
+                    };
+                    let mut best = crate::plate::SubsetDistanceDiagnostic {
+                        patch_indices: subset,
+                        gain_interval: gain,
+                        ..Default::default()
+                    };
+                    for g in candidate_gains(summaries, subset, gain) {
+                        let e = Explanation::new(summaries, subset, g, candidate, margin);
+                        for colour in colours {
+                            let distance = e.distance(*colour, w_c);
+                            if distance > best.distance {
+                                best.distance = distance;
+                                best.gain = g;
+                                best.colour = *colour;
+                                best.channel_codes =
+                                    std::array::from_fn(|ch| e.channel(ch, colour[ch]));
+                                best.slope = e.slope;
+                                best.half_width_codes = e.half;
+                            }
+                        }
+                    }
+                    out.push(best);
+                }
+            }
+        }
+    }
+    out
+}

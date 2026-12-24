@@ -206,6 +206,8 @@ fn plate_range_split(
             SUPPORT_PROBES,
         ),
         support_colours: colours.len(),
+        proposal: Some(c),
+        subsets: Vec::new(),
     }
 }
 
@@ -512,6 +514,16 @@ pub(super) fn fit(
             &support,
             &prediction,
         );
+        if d.collect_subsets {
+            split.subsets = feasibility::subset_distances(
+                &summaries,
+                &admitted,
+                c,
+                &support,
+                SUPPORT_MARGIN_CODES,
+                f64::from(params.w_c),
+            );
+        }
         if let Some(alternative) = conflict {
             split.alternative_distance_codes = Some(feasibility::correction_distance_over(
                 c,

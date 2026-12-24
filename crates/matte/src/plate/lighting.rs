@@ -69,6 +69,10 @@ pub struct FitDiagnostics {
     /// Offline mechanism split of a plate-range or ambiguity refusal (R15
     /// review F2). Never read by a decision.
     pub plate_range: Option<PlateRangeDiagnostic>,
+    /// Input (R24): also rank every admitted four-patch subset by its
+    /// distance in `plate_range.subsets`. Slow; set only by
+    /// `fit_correction_regions_checked_subset_diagnostic`.
+    pub collect_subsets: bool,
 }
 
 /// Where a checked fit's plate-range distance comes from. Offline only.
@@ -99,6 +103,31 @@ pub struct PlateRangeDiagnostic {
     pub support_distance_bounds_codes: Option<(f64, f64)>,
     /// Distinct plate colours behind those bounds.
     pub support_colours: usize,
+    /// The proposal the check measured explanations against.
+    pub proposal: Option<Correction>,
+    /// Per admitted four-patch subset with a joint in-family explanation,
+    /// where its distance peaks (R24). The largest `distance_codes` here is
+    /// the decision's distance. Offline only.
+    pub subsets: Vec<SubsetDistanceDiagnostic>,
+}
+
+/// One four-patch subset's explanation farthest from the proposal over the
+/// plate colour support (R24 attribution). Offline only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubsetDistanceDiagnostic {
+    /// Indices into `FitDiagnostics::patches`.
+    pub patch_indices: [usize; 4],
+    /// The subset's joint shared-gain interval.
+    pub gain_interval: [f64; 2],
+    /// The shared gain, support colour and weighted distance at the peak.
+    pub gain: f64,
+    pub colour: [f64; 3],
+    pub distance: f64,
+    /// Per channel at the peak: |difference| bound, explanation gain minus
+    /// proposal gain, and the half width of the admitted shift interval.
+    pub channel_codes: [f64; 3],
+    pub slope: [f64; 3],
+    pub half_width_codes: [f64; 3],
 }
 
 /// Independent per-frame fit. Patch membership is fixed at capture/draw;
@@ -156,6 +185,23 @@ pub fn fit_correction_regions_checked_diagnostic(
 ) -> Result<(Fit, FitDiagnostics), PlateError> {
     params.check()?;
     let mut detail = FitDiagnostics::default();
+    let fit = fit_regions(frame, views, colour_raw, Some(&mut detail), Some(params))?;
+    Ok((fit, detail))
+}
+
+/// As `fit_correction_regions_checked_diagnostic`, plus the R24 per-subset
+/// distances (offline attribution only; observes the identical decision).
+pub fn fit_correction_regions_checked_subset_diagnostic(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+    params: &DifferenceParams,
+) -> Result<(Fit, FitDiagnostics), PlateError> {
+    params.check()?;
+    let mut detail = FitDiagnostics {
+        collect_subsets: true,
+        ..FitDiagnostics::default()
+    };
     let fit = fit_regions(frame, views, colour_raw, Some(&mut detail), Some(params))?;
     Ok((fit, detail))
 }
