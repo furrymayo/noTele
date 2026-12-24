@@ -241,12 +241,71 @@ fn sensor_ranges(summaries: &[Summary], admitted: &[bool]) -> [[f64; 2]; 3] {
     ranges
 }
 
+/// D-065: the fit reads ring 1 first and adds ring 2 only when ring 1 alone
+/// ends with fewer than four usable, consensus or final-inlier patches. Any
+/// other ring-1 outcome, applied or refused, is final. Ring-1 labels lie only
+/// where `valid` is 1 and ring-2 labels only where it is 0 (D-063 (e)), so a
+/// view without ring-2 pixels runs the single stage exactly as before.
 pub(super) fn fit(
+    frame: &FrameView<'_>,
+    views: &[&PlateView],
+    colour_raw: &[f32],
+    detail: Option<&mut FitDiagnostics>,
+    params: Option<&DifferenceParams>,
+) -> Result<Fit, PlateError> {
+    let ring2 = views.iter().any(|view| {
+        view.patch
+            .iter()
+            .zip(&view.valid)
+            .any(|(label, valid)| *label != 0 && *valid == 0)
+    });
+    if !ring2 {
+        return fit_stage(frame, views, colour_raw, detail, params, Rings::All);
+    }
+    let mut inner_detail = detail.as_ref().map(|d| FitDiagnostics {
+        collect_subsets: d.collect_subsets,
+        ..FitDiagnostics::default()
+    });
+    let inner = fit_stage(
+        frame,
+        views,
+        colour_raw,
+        inner_detail.as_mut(),
+        params,
+        Rings::One,
+    )?;
+    if !matches!(
+        inner.no_fit_reason,
+        "fewer_than_four_usable_patches"
+            | "fewer_than_four_consensus_patches"
+            | "fewer_than_four_final_inliers"
+    ) {
+        if let (Some(d), Some(inner_detail)) = (detail, inner_detail) {
+            *d = inner_detail;
+        }
+        return Ok(inner);
+    }
+    let mut both = fit_stage(frame, views, colour_raw, detail, params, Rings::All)?;
+    both.ring2_evidence = true;
+    Ok(both)
+}
+
+/// Which drawn patch labels a stage reads (D-065).
+#[derive(Clone, Copy, PartialEq)]
+enum Rings {
+    /// Ring 1 only: labels on valid plate pixels.
+    One,
+    /// Every drawn label, ring 2's tile pixels included.
+    All,
+}
+
+fn fit_stage(
     frame: &FrameView<'_>,
     views: &[&PlateView],
     colour_raw: &[f32],
     mut detail: Option<&mut FitDiagnostics>,
     params: Option<&DifferenceParams>,
+    rings: Rings,
 ) -> Result<Fit, PlateError> {
     let count = views
         .len()
@@ -257,7 +316,7 @@ pub(super) fn fit(
         for (i, raw) in colour_raw.iter().enumerate() {
             // Patch labels mark drawn sensor-patch colour (D-063: ring-2
             // tile pixels have valid 0; the key never reads them).
-            if view.patch[i] == 0 {
+            if view.patch[i] == 0 || (rings == Rings::One && view.valid[i] == 0) {
                 continue;
             }
             let sample = &mut samples[region * MAX_PATCHES + usize::from(view.patch[i] - 1)];

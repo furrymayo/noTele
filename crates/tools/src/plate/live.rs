@@ -66,6 +66,9 @@ pub struct PlateStats {
     pub fewer_than_four_consensus_patches_frames: u64,
     pub fewer_than_four_final_inliers_frames: u64,
     pub other_no_fit_frames: u64,
+    /// D-065: frames whose fit read ring 2 because ring 1 alone had fewer
+    /// than four patches (`Fit::ring2_evidence`). Diagnostic only.
+    pub ring2_evidence_frames: u64,
     /// Extent of verified (applied) corrections: gain [min, max] and the
     /// largest |shift| about the D-055 pivots per channel.
     pub applied_gain: Option<[f64; 2]>,
@@ -109,6 +112,7 @@ impl PlateStats {
             "fewer_than_four_consensus_patches_frames": self.fewer_than_four_consensus_patches_frames,
             "fewer_than_four_final_inliers_frames": self.fewer_than_four_final_inliers_frames,
             "other_no_fit_frames": self.other_no_fit_frames,
+            "ring2_evidence_frames": self.ring2_evidence_frames,
             "applied_gain_min_max": self.applied_gain,
             "applied_shift_max_abs_y_cb_cr": self.applied_shift_max_abs,
             "refused_gain_min_max": self.refused_gain,
@@ -388,6 +392,7 @@ impl Session {
         self.stats.plate_support_stale_frames +=
             u64::from(fit.unsupported_reason == "plate_support_stale");
         self.stats.immaterial_ambiguity_frames += u64::from(fit.immaterial_ambiguity);
+        self.stats.ring2_evidence_frames += u64::from(fit.ring2_evidence);
         match fit.no_fit_reason {
             "" => {}
             "fewer_than_four_usable_patches" => {

@@ -297,3 +297,234 @@ fn d063_crowd_over_graphic_and_ring_one_still_fits_from_ring_two() {
     assert!(fit.correction.is_none(), "{fit:?}");
     assert!(fit.no_fit_reason.starts_with("fewer_than_four"), "{fit:?}");
 }
+
+// ---------------------------------------------------------------------------
+// D-065 (R24): the fit reads ring 1 first and adds ring 2 only when ring 1
+// alone has fewer than four patches. Synthetic fixture for the mechanism
+// measured on the regression empty twins, never built from them: ring-2
+// stations at five of the eight targets sit on one uniform paint outside the
+// region, and the graphic carries bright and dark logo paint. Four patches of
+// one colour cannot fix the gain, so those subsets' in-family explanations
+// reach far from the proposal over the plate's colour support. Everything
+// above the head-only marker uses the D-063 API only, so it compiles on
+// 5956846 and fails there on its assertions (RED).
+
+const PAINT: [f64; 3] = [169.0, 598.0, 487.0];
+const PAINTED_TARGETS: usize = 5;
+const LOGO_BRIGHT: [f64; 3] = [700.0, 470.0, 560.0];
+const LOGO_DARK: [f64; 3] = [200.0, 540.0, 500.0];
+const D065_GAIN: f64 = 1.06;
+
+/// Wood (`truth`), bright and dark logo paint on the graphic, and a 0.5 m
+/// square of uniform paint around ring-2 targets `0..PAINTED_TARGETS`.
+fn painted_floor(x: f64, y: f64) -> [f64; 3] {
+    if x.abs() <= 0.4 && y.abs() <= 0.3 {
+        return if x >= 0.0 { LOGO_BRIGHT } else { LOGO_DARK };
+    }
+    for j in 0..PAINTED_TARGETS {
+        let c = ring_station(RING2_M, 8 * j);
+        if (x - c[0]).abs() <= 0.25 && (y - c[1]).abs() <= 0.25 {
+            return PAINT;
+        }
+    }
+    truth(x, y)
+}
+
+/// One in-family lighting change (D-055): a gain about the pivots plus
+/// chroma offsets.
+fn lit(t: [f64; 3], gain: f64) -> [f64; 3] {
+    [
+        64.0 + gain * (t[0] - 64.0),
+        512.0 + gain * (t[1] - 512.0) + 6.0,
+        512.0 + gain * (t[2] - 512.0) - 4.0,
+    ]
+}
+
+/// The wide shot moved by `dx` metres, so part of the plate leaves the frame.
+fn wide_at(dx: f64) -> CameraModel {
+    let mut c = wide();
+    c.mount.rotation_centre = FieldPoint::new(dx, 0.0, 10.0);
+    c
+}
+
+/// Rev3 NCAA's checked-fit pair (the s2404 twin's).
+fn ncaa_rev3() -> DifferenceParams {
+    DifferenceParams {
+        d_lo: 32.0,
+        d_hi: 64.0,
+        w_c: 0.5,
+        ..DifferenceParams::default()
+    }
+}
+
+/// The same view with the labels of every other ring removed.
+fn ring_only(view: &PlateView, plate: &Plate, keep: u8) -> PlateView {
+    let mut out = view.clone();
+    for label in &mut out.patch {
+        if *label != 0 && plate.patches[usize::from(*label) - 1].ring != keep {
+            *label = 0;
+        }
+    }
+    out
+}
+
+fn labels_drawn(view: &PlateView, ring: std::ops::RangeInclusive<u8>) -> usize {
+    let mut seen = [false; 17];
+    for label in &view.patch {
+        if ring.contains(label) {
+            seen[usize::from(*label)] = true;
+        }
+    }
+    seen.iter().filter(|s| **s).count()
+}
+
+struct PaintCase {
+    cam: CameraModel,
+    view: PlateView,
+    frame: [Vec<u16>; 3],
+}
+fn paint_case(plate: &Plate, dx: f64) -> PaintCase {
+    let cam = wide_at(dx);
+    let view = draw(plate, &cam, &SurfaceModel::Flat, 2);
+    let frame = render(&cam, 11, &|x, y| lit(painted_floor(x, y), D065_GAIN));
+    PaintCase { cam, view, frame }
+}
+
+#[test]
+fn d065_paint_under_ring_two_applies_from_ring_one() {
+    let plate = capture_with(&wide(), &painted_floor);
+    let region_texels = draw(&plate, &wide(), &SurfaceModel::Flat, 2)
+        .valid
+        .iter()
+        .filter(|v| **v != 0)
+        .count();
+    let raw = vec![1.0; 1920 * 1080];
+    let params = ncaa_rev3();
+    // (dx, ring-1 and ring-2 patches drawn, least share of region texels)
+    for (dx, drawn, share) in [(0.0, 8, 0.99), (7.0, 5, 0.75)] {
+        let case = paint_case(&plate, dx);
+        let in_view = case.view.valid.iter().filter(|v| **v != 0).count();
+        assert!(
+            in_view as f64 >= share * region_texels as f64,
+            "dx {dx}: {in_view}/{region_texels}"
+        );
+        assert_eq!(labels_drawn(&case.view, 1..=8), drawn, "dx {dx}");
+        assert_eq!(labels_drawn(&case.view, 9..=16), drawn, "dx {dx}");
+        let frame = fv(&case.frame, &case.cam);
+        let fit = fit_correction_regions_checked(&frame, &[&case.view], &raw, &params).unwrap();
+        let only = ring_only(&case.view, &plate, 1);
+        let ring1 = fit_correction_regions_checked(&frame, &[&only], &raw, &params).unwrap();
+        eprintln!("dx {dx}: fit {fit:?}\n  ring 1 only {ring1:?}");
+        let c = fit
+            .correction
+            .unwrap_or_else(|| panic!("dx {dx}: refused, ring 1 alone applies: {fit:?}"));
+        assert!((f64::from(c.gain[0]) - D065_GAIN).abs() < 0.01, "{c:?}");
+        // Ring 1 decided alone: the identical fit to the ring-1-only view.
+        assert_eq!(fit, ring1, "dx {dx}");
+    }
+}
+
+#[test]
+fn d065_far_out_of_view_plate_falls_back_to_both_rings() {
+    // Control (passes before and after D-065): about 44 % of the region's
+    // texels in view, 3 ring-1 patches, so ring 1 alone cannot fit and both
+    // rings decide, as under D-063.
+    let plate = capture_with(&wide(), &painted_floor);
+    let raw = vec![1.0; 1920 * 1080];
+    let params = ncaa_rev3();
+    let case = paint_case(&plate, 7.6);
+    assert_eq!(labels_drawn(&case.view, 1..=8), 3);
+    let frame = fv(&case.frame, &case.cam);
+    let only = ring_only(&case.view, &plate, 1);
+    let ring1 = fit_correction_regions_checked(&frame, &[&only], &raw, &params).unwrap();
+    assert_eq!(
+        ring1.no_fit_reason, "fewer_than_four_usable_patches",
+        "{ring1:?}"
+    );
+    let fit = fit_correction_regions_checked(&frame, &[&case.view], &raw, &params).unwrap();
+    let c = fit
+        .correction
+        .unwrap_or_else(|| panic!("no fit from both rings: {fit:?}"));
+    assert!((f64::from(c.gain[0]) - D065_GAIN).abs() < 0.01, "{c:?}");
+    assert_eq!(fit.patches_used, 6, "{fit:?}");
+}
+
+#[test]
+fn d065_a_ring_one_refusal_is_final() {
+    // Ring 1's neighbourhood lit outside the family (gain 1.25) while ring 2
+    // sees an in-family change: ring 2 alone would apply, but the refusal of
+    // the nearer evidence stands (no fallback on a refusal).
+    let plate = capture_with(&wide(), &|x, y| truth(x, y));
+    let cam = wide();
+    let view = draw(&plate, &cam, &SurfaceModel::Flat, 2);
+    let frame = render(&cam, 13, &|x, y| {
+        let g = if (0.3..0.6).contains(&outside(x, y)) {
+            1.25
+        } else {
+            D065_GAIN
+        };
+        lit(truth(x, y), g)
+    });
+    let raw = vec![1.0; 1920 * 1080];
+    let params = DifferenceParams::default();
+    let frame = fv(&frame, &cam);
+    let ring2 = ring_only(&view, &plate, 2);
+    let alone = fit_correction_regions_checked(&frame, &[&ring2], &raw, &params).unwrap();
+    assert!(alone.correction.is_some(), "ring 2 alone: {alone:?}");
+    let fit = fit_correction_regions_checked(&frame, &[&view], &raw, &params).unwrap();
+    eprintln!("ring-1 out of family: {fit:?}");
+    assert!(fit.correction.is_none(), "{fit:?}");
+    assert_eq!(fit.unsupported_reason, "outside_lighting_family", "{fit:?}");
+    let refused = fit.refused_proposal.unwrap();
+    assert!(
+        (f64::from(refused.gain[0]) - 1.25).abs() < 0.02,
+        "{refused:?}"
+    );
+}
+
+// --- head-only (D-065 API) --------------------------------------------------
+
+#[test]
+fn d065_ring2_evidence_marks_only_the_fallback() {
+    let plate = capture_with(&wide(), &painted_floor);
+    let raw = vec![1.0; 1920 * 1080];
+    let params = ncaa_rev3();
+    for (dx, want) in [(0.0, false), (7.0, false), (7.6, true)] {
+        let case = paint_case(&plate, dx);
+        let frame = fv(&case.frame, &case.cam);
+        let fit = fit_correction_regions_checked(&frame, &[&case.view], &raw, &params).unwrap();
+        assert_eq!(fit.ring2_evidence, want, "dx {dx}: {fit:?}");
+        let (seen, d) =
+            fit_correction_regions_checked_diagnostic(&frame, &[&case.view], &raw, &params)
+                .unwrap();
+        // The diagnostic observes the identical staged decision.
+        assert_eq!(seen, fit, "dx {dx}");
+        let used = d.patches.iter().filter(|p| p.reason == "used");
+        assert!(
+            used.clone().all(|p| want || p.patch <= PER_RING),
+            "dx {dx}: {:?}",
+            used.map(|p| p.patch).collect::<Vec<_>>()
+        );
+    }
+    // The D-063 crowd case reads ring 2 because ring 1 is covered.
+    let truth_plate = capture_with(&wide(), &|x, y| truth(x, y));
+    let cam = wide();
+    let view = draw(&truth_plate, &cam, &SurfaceModel::Flat, 2);
+    let frame = crowd_frame(0.56, PER_RING);
+    let fit = fit_correction_regions_checked(
+        &fv(&frame, &cam),
+        &[&view],
+        &raw,
+        &DifferenceParams::default(),
+    )
+    .unwrap();
+    assert!(fit.correction.is_some() && fit.ring2_evidence, "{fit:?}");
+    // The narrow fixture camera draws no ring 2: one stage, never marked.
+    let narrow = captured();
+    let cam = camera();
+    let view = draw(&narrow, &cam, &SurfaceModel::Flat, 1);
+    let pic = picture(&cam, 5);
+    let raw = vec![1.0; 320 * 180];
+    let fit = fit_correction_regions_checked(&fv(&pic, &cam), &[&view], &raw, &params).unwrap();
+    assert!(!fit.ring2_evidence, "{fit:?}");
+}

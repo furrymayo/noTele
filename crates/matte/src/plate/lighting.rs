@@ -28,6 +28,9 @@ pub struct Fit {
     /// `gain_bounds_or_nonfinite`), so callers count it instead of
     /// inferring it (R20 review item 4). Empty when a proposal was formed.
     pub no_fit_reason: &'static str,
+    /// D-065: the decision read ring 2, because ring 1 alone had fewer than
+    /// four patches. Diagnostic only; no decision reads it.
+    pub ring2_evidence: bool,
 }
 
 /// Optional, transient observation of the same fit used by the live caller.
