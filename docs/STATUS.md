@@ -1994,6 +1994,13 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
 
+## M2-15 D-063 rings + D-061 selection + (j) regression re-run (R23) — candidate selected, regression FAILS; NOT ACCEPTED (2026-12-24)
+
+- **Basis: 14 of 36 tuning rows** (22 calibration failures, M2-03 diagnosis t_6f054248); no NCAA gloss 0.6/0.8 tuning row, so the selection could not by itself claim the GLOSS P fix.
+- **D-063** (two capture-time sensor rings, 0.45 m and 2.5 m, 8 + 8): rev5 tuning plates region-byte identical to R22; crowd-row lighting holds 29 → 3, 23 → 5, 14 → 0; every NCAA/NFHS empty twin applies every frame.
+- **D-061 selected** Difference 64/128/1.0 for NCAA and NFHS (group-B availability 93.0 / 96.7 %, on-air P ≤ 0.053 %); written as preset revision 4.
+- **D-061 (j) regression re-run fails rule (a):** OCCL NFHS availability 47.6 % (R20 97.9 %), GLOSS on-air P 0.772 % (R20 0.507 %). An attribution run with the rev3 presets puts the availability loss on D-063: two empty twins (`bb-nfhs-mixed`, `bb-ncaa-static-g100`) refuse on `unbounded_plate_prediction`. The GLOSS P rise is on the rev4 tuple. Reported, not re-selected; hold-out not spent; nothing frozen. Detail: `docs/M2-15-RESET-STATUS.md`.
+
 ## M2-15 tuning-row selection (R21/R22, D-061/D-062) — stopped, no candidate; NOT ACCEPTED (2026-12-23)
 
 - **Basis: 14 of 36 tuning rows.** 22 per-seed calibrations failed in the unchanged M2-03 shots (simulated clicks snapped off truth, pan coverage, short click yield, one distortion check); ineligible under D-061 (b), not replaced. This is an M2-03 harness finding that needs its own diagnosis.

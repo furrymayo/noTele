@@ -1,11 +1,113 @@
-# M2-15 reset status: D-061 tuning-row selection stopped (R22): no NCAA/NFHS tuple reaches 90 % availability at the logo end with players over it; GLOSS on-air P still fails on the regression set
+# M2-15 reset status: D-061 selected a candidate on the D-063 tuning rows (R23); the D-061 (j) regression re-run fails, so it is reported and not re-selected, and the hold-out stays sealed
 
-2026-12-23. **NOT ACCEPTED** (GLOSS on-air P on the regression set; no
-tuning-row candidate). This supplements the unchanged predeclared
+2026-12-24. **NOT ACCEPTED** (D-061 (j) regression re-run fails rule (a)
+on both sub-suites). This supplements the unchanged predeclared
 `M2-15-RESET.md` and `data/keyer/m2-15-reset-protocol.json`. No threshold,
-preset, residual budget, hold length, denominator, seed or hold-out rule
-changed. The 36 tuning rows are spent as declared (D-061, D-062); the 36
-hold-out rows are unopened and sealed (D-062 amendment).
+residual budget, hold length, denominator, seed or hold-out rule changed.
+The 36 tuning rows are spent as declared (D-061, D-062, D-063); the 36
+hold-out rows are unopened and sealed (D-062 amendment; rayleigh R22: until
+t_6f054248 lands; D-061 (j): a regression failure means it is not spent).
+The NCAA/NFHS presets are revision 4 (the D-061 (j) candidates, commit
+`1876aa6`), not frozen.
+
+## R23: D-063 two-ring sensor stations, D-061 selection, D-061 (j) regression re-run
+
+**Basis: 14 of 36 tuning rows**, 12 of them support-eligible, as in R22 (22
+calibration failures, D-061 (b); the M2-03 diagnosis is t_6f054248). NCAA
+group A rests on one row (ncaa-A-r1). **No NCAA tuning row has gloss 0.6 or
+0.8** (r2/r4 failed calibration), and the clip that fails GLOSS P on the
+regression set is `bb-ncaa-static-g60`; so the selection below cannot by
+itself claim the GLOSS P fix. D-061 (j) decides it, and it does not.
+
+**D-063 on the tuning rows did what it was declared to do.** rev5 plates:
+14/14 region bytes identical to R22, each with 8 + 8 patches. Every
+NCAA/NFHS empty twin applies on every frame with 16 patches (NBA twins hold
+6/6, fail-closed, reported only). Lighting holds on the played rows at the
+rev3 presets, R22 → R23 (48 frames each): ncaa-B-r1 29 → 3, nfhs-B-r1
+23 → 5, nfhs-B-r3 14 → 0, ncaa-A-r1 1 → 0, nfhs-A-r5 2 → 0, nfhs-B-r4
+1 → 0; **ncaa-B-r3 1 → 4** (`fewer_than_four_consensus_patches`).
+
+**D-061 selection: candidates selected for both gated courts**, the same
+tuple: **Difference, `d_lo` 64, `d_hi` 128, `w_c` 1.0** (58 of 192 NCAA
+and 46 of 192 NFHS tuples eligible; Min ties Difference and loses on tuple
+order). The `eval matte` CLI cross-check matches on all 12 rows.
+
+| Court | Group | On-air P % | On-air H % | Availability % |
+|---|---|---:|---:|---:|
+| NCAA | A | 0.026 | 0.383 | 100.0 |
+| NCAA | B | 0.040 | 0.077 | 93.0 |
+| NFHS | A | 0.051 | 0.078 | 100.0 |
+| NFHS | B | 0.053 | 0.208 | 96.7 |
+
+Caveats: the tuple is the top corner of the grid in `d_lo` and `d_hi` for
+both courts; NCAA group-B availability clears 90 % by 3 points (row
+ncaa-B-r3 91.7 %); nfhs-B-r1 is at 89.6 % as a row (the gate is per group).
+
+**D-061 (j) regression re-run: FAIL, reported, not re-selected.** rev4
+presets (`syn-bb-ncaa` `[difference]` 32/64/0.5 → 64/128/1.0; `syn-bb-nfhs`
+`w_c` 2.0 → 1.0; NBA unchanged at rev3) on the already-opened OCCL/GLOSS
+set, played and empty twins, moving framings included, with rev5 plates
+(re-captured by the R20 command; 20/20 region bytes identical to rev4).
+
+| Sub-suite | Run | On-air P % | On-air H % | Availability NCAA / NFHS % | Rule (a) |
+|---|---|---:|---:|---:|---|
+| OCCL | R20 (rev3 preset, rev4 plates) | 0.097 | 1.477 | 100.00 / 97.88 | PASS |
+| OCCL | R23 (j) (rev4 preset, rev5 plates) | 0.231 | 0.700 | 100.00 / **47.59** | FAIL (availability) |
+| OCCL | attribution (rev3 preset, rev5 plates) | 0.104 | 1.484 | 100.00 / **44.33** | FAIL (availability) |
+| GLOSS | R20 | 0.507 | 0.894 | 97.11 / 100.00 | FAIL (on-air P) |
+| GLOSS | R23 (j) | **0.772** | 0.350 | 100.00 / 100.00 | FAIL (on-air P) |
+| GLOSS | attribution | 0.495 | 0.873 | **89.24** / 98.33 | FAIL (availability) |
+
+Empty-twin control at R23 (j): OCCL NFHS 45.33 % (R20 100 %), GLOSS NCAA
+67.53 % (R20 100 %). The attribution run (head binary, rev3 presets from a
+detached worktree at `5956846`; report only, not selection) gives nearly the
+same empty-twin availability (OCCL NFHS 44.33 %, GLOSS NCAA 67.53 %).
+
+Two separate failures:
+
+1. **D-063 breaks two regression framings, with no players at all.** The
+   empty twins of `bb-nfhs-mixed-s2302` (moving) and
+   `bb-ncaa-static-g100-s2404` (gloss 1.0) refuse on
+   `unbounded_plate_prediction` (49/90 and 45/45 frames at rev4; 50/90 and
+   45/45 at rev3), where both applied every frame with the rev4 plates.
+   The plate-range distance on the g100 twin rose from 21.8–23.6 codes to
+   52.7–53.9 at rev3, above `d_lo` 32, and to 64.8–66.1 at rev4, just above
+   `d_lo` 64. The preset is not the cause. Both clips have one plate that
+   is only about 40 % in view (region_valid 0.38 and 0.40). My inference,
+   not measured: ring-2 stations at 2.5 m on those plates predict out of
+   range. This is the failure mode R23's single outer ring showed on the
+   tuning rows from 1.5 m out (`reset-r23/FINDINGS-R23.md`). The tuning rows
+   did not show it for the two-ring layout, and the regression set was not
+   run before D-063 was built, because D-061 keeps it out of design and
+   selection.
+2. **The rev4 tuple makes GLOSS on-air P worse.** With the plates held at
+   rev5, rev3 → rev4 moves GLOSS on-air P from 0.495 % to 0.772 %:
+   `bb-ncaa-static-g60` 2.44 → 3.29 %, `-g100` 0.26 → 0.69 %, and
+   `bb-nfhs-static-g80` 0.011 → 0.083 %. On-air H falls from 0.873 to
+   0.350 %. A higher `d_lo`/`d_hi` keys less of the difference as occluder:
+   the trade the tuning rows (no NCAA gloss 0.6/0.8 row) could not see.
+
+**Per D-061 (j): reported, not re-selected; the hold-out is not spent.**
+Nothing is frozen.
+
+**Changed in R23.** D-063 (declared `7d5ea15`, code `5956846`; RED on
+`e7c2dc0`, GREEN at head) and the rev4 presets (`1876aa6`, D-061 (j)).
+Disclosed: D-063's code also changes one line in `robust.rs` (the fit reads
+patch labels without the `valid` filter, so ring-2 pixels count) and adds a
+ring-2 counter in `diagnostic_run.rs`. Neither is in D-063's "what it
+changes" list. In the ring-2-only crowd fixture the plate-range distance
+is 22.8 codes against `d_lo` 24, a thin margin.
+
+**Not changed.** Seeds, recipes, calibrations, support thresholds, grid,
+eligibility, objective, tie-break and stop rules, budgets, family, hold,
+guard tests, the NBA preset.
+
+**Open (needs a decision, not taken here).** Whether D-063 stays and is
+fixed for partly visible plates and the gloss-1.0 framing, which would be a
+new layout rule declared before code. The alternatives are reverting D-063
+and stating the crowd-at-the-logo limit, or another layout. Separately:
+whether the rev4 presets stay on the branch as the D-061 (j) record or are
+reverted to rev3, given (j) failed (`git revert 1876aa6`).
 
 ## R21/R22: D-061 selection on the tuning rows (D-062 re-render)
 
