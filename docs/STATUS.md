@@ -1994,6 +1994,13 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
 
+## M2-15 D-065 ring 1 first (R24) — D-063's empty-twin refusals fixed; rev4 reverted; selection waits for t_6f054248; NOT ACCEPTED (2026-12-24)
+
+- **Measured first:** the D-063 refusals on `bb-ncaa-static-g100` / `bb-nfhs-mixed` empty twins come from four-patch subsets of ring-2 stations on one paint (one colour cannot fix the gain; 52.7–53.9 codes vs `d_lo` 32), not from a partly visible plate (s2404 sees all 32 patches). Ring 1 alone applies on every frame.
+- **D-065** (declared `dcc275f` before code `ff28859`): the lighting fit runs on ring 1 first; ring 2 is added only when ring 1 has fewer than four patches. Fail-closed, cap, bound, hold, gates, presets, plate bytes unchanged. RED on `5956846`, GREEN at head.
+- **Controls at rev3 presets:** every NCAA/NFHS empty twin (regression and tuning) applies at the R20 level; OCCL played back to rule (a) PASS (NFHS 98.9 %); tuning crowd holds 3/4/5 → 0/0/5. **GLOSS on-air P still 0.503 % (limit 0.5 %)** — the preset question for the recalibrated D-061 selection.
+- rev4 presets reverted (`8e0997c`); presets are rev3; hold-out sealed; nothing frozen. CI `gate unit` split (D-064). Detail: `docs/M2-15-RESET-STATUS.md`.
+
 ## M2-15 D-063 rings + D-061 selection + (j) regression re-run (R23) — candidate selected, regression FAILS; NOT ACCEPTED (2026-12-24)
 
 - **Basis: 14 of 36 tuning rows** (22 calibration failures, M2-03 diagnosis t_6f054248); no NCAA gloss 0.6/0.8 tuning row, so the selection could not by itself claim the GLOSS P fix.

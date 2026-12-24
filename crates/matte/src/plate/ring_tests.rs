@@ -347,8 +347,8 @@ fn wide_at(dx: f64) -> CameraModel {
     c
 }
 
-/// Rev3 NCAA's checked-fit pair (the s2404 twin's).
-fn ncaa_rev3() -> DifferenceParams {
+/// d_lo 32, w_c 0.5: the checked-fit pair of the measured s2404 twin's preset.
+fn tight_pair() -> DifferenceParams {
     DifferenceParams {
         d_lo: 32.0,
         d_hi: 64.0,
@@ -399,7 +399,7 @@ fn d065_paint_under_ring_two_applies_from_ring_one() {
         .filter(|v| **v != 0)
         .count();
     let raw = vec![1.0; 1920 * 1080];
-    let params = ncaa_rev3();
+    let params = tight_pair();
     // (dx, ring-1 and ring-2 patches drawn, least share of region texels)
     for (dx, drawn, share) in [(0.0, 8, 0.99), (7.0, 5, 0.75)] {
         let case = paint_case(&plate, dx);
@@ -431,7 +431,7 @@ fn d065_far_out_of_view_plate_falls_back_to_both_rings() {
     // rings decide, as under D-063.
     let plate = capture_with(&wide(), &painted_floor);
     let raw = vec![1.0; 1920 * 1080];
-    let params = ncaa_rev3();
+    let params = tight_pair();
     let case = paint_case(&plate, 7.6);
     assert_eq!(labels_drawn(&case.view, 1..=8), 3);
     let frame = fv(&case.frame, &case.cam);
@@ -488,7 +488,7 @@ fn d065_a_ring_one_refusal_is_final() {
 fn d065_ring2_evidence_marks_only_the_fallback() {
     let plate = capture_with(&wide(), &painted_floor);
     let raw = vec![1.0; 1920 * 1080];
-    let params = ncaa_rev3();
+    let params = tight_pair();
     for (dx, want) in [(0.0, false), (7.0, false), (7.6, true)] {
         let case = paint_case(&plate, dx);
         let frame = fv(&case.frame, &case.cam);

@@ -1,14 +1,64 @@
-# M2-15 reset status: D-061 selected a candidate on the D-063 tuning rows (R23); the D-061 (j) regression re-run fails, so it is reported and not re-selected, and the hold-out stays sealed
+# M2-15 reset status: D-065 (R24) fixes the D-063 empty-twin refusals; the presets are back at rev3 and selection waits for the recalibrated rows (t_6f054248)
 
-2026-12-24. **NOT ACCEPTED** (D-061 (j) regression re-run fails rule (a)
-on both sub-suites). This supplements the unchanged predeclared
+2026-12-24. **NOT ACCEPTED.** No candidate is selected or frozen: the R23
+candidate (rev4) was reverted (`8e0997c`, rayleigh R23 ruling 1) and D-061
+selection is not re-run on the 14-row basis (rayleigh R23 item 4). This
+supplements the unchanged predeclared
 `M2-15-RESET.md` and `data/keyer/m2-15-reset-protocol.json`. No threshold,
 residual budget, hold length, denominator, seed or hold-out rule changed.
 The 36 tuning rows are spent as declared (D-061, D-062, D-063); the 36
 hold-out rows are unopened and sealed (D-062 amendment; rayleigh R22: until
 t_6f054248 lands; D-061 (j): a regression failure means it is not spent).
-The NCAA/NFHS presets are revision 4 (the D-061 (j) candidates, commit
-`1876aa6`), not frozen.
+The NCAA/NFHS/NBA presets are revision 3, not frozen.
+
+## R24: ring-2 attribution, D-065 (ring 1 first), controls
+
+**Measured first** (ignored test `r24_attribution_tests`, head binary, rev3
+presets, rev5 plates; the regression empty twins are a control here, never
+selection input). It reproduces R23 exactly. **R23's "plate about 40 % in
+view" inference is wrong for s2404:** all 32 patches are in view and
+admitted on every frame. The refusals come from four-patch subsets made only
+of ring-2 stations on one paint near the court centre (s2404: stations 2, 3
+of graphic 1001 and 13, 14 of 1002, plate colour about 169/598/487). One
+colour cannot fix the gain, so the whole family interval stays feasible and
+the explanation reaches 52.7–53.9 codes over the plate's colour support
+against `d_lo` 32. Every subset with fewer than four ring-2 members stays at
+or below 25.9. s2302 (19–29 patches in view as the camera moves) is the same
+mechanism, up to 128 codes against `d_lo` 64. Ring 1 alone applies on every
+frame of all four twins measured. Evidence: `reset-r24/ATTR-R24.txt`,
+`CLAIMS-R24.txt`.
+
+**D-065, declared before code (`dcc275f`), code `ff28859`:** the fit runs
+on ring 1 first and runs again on both rings only when ring 1 ends with
+fewer than four usable, consensus or final-inlier patches; every other ring-1
+outcome is final. Fail-closed below four, the 16 cap, the subset bound, the
+hold, the gates, the presets and every plate byte are unchanged. RED on
+`5956846` (2 of the 8 D-065-era ring tests fail on assertions), GREEN at
+head (9/9). The fixture deviates from the requested "40 % visible on gloss
+1.0" because R24 refuted that premise; D-065 (f) says so.
+
+**Controls (rev3 presets, rev5 plates, head binary; report only):**
+
+| Set | R20 | R23 (D-063) | R24 (D-065) |
+|---|---|---|---|
+| Regression OCCL empty twins, NCAA / NFHS avail % | 100 / 100 | 100 / 44.33 | **100 / 100** |
+| Regression GLOSS empty twins, NCAA / NFHS avail % | 100 / 100 | 67.53 / 100 | **100 / 100** |
+| Regression OCCL played, NCAA / NFHS avail % | 100 / 97.88 | 100 / 44.33 | 100 / 98.92 |
+| Regression GLOSS played, NCAA / NFHS avail % | 97.11 / 100 | 89.24 / 98.33 | 100 / 100 |
+| Regression GLOSS played, on-air P % | 0.507 | 0.495 | **0.503 (limit 0.5, FAIL)** |
+
+Every NCAA/NFHS empty twin, regression and tuning, applies at the R20 level
+or better (tuning twins: 12/12 rows, every frame, 8 patches from ring 1).
+Played lighting holds on the tuning rows, R23 → R24 (48 frames each):
+ncaa-B-r1 3 → 0, ncaa-B-r3 4 → 0, nfhs-B-r1 5 → 5, all others 0 → 0. The
+crowd frames that need ring 2 still get it (`ring2_evidence` 26 frames on
+ncaa-B-r1, 31 on nfhs-B-r1). OCCL played passes rule (a) at rev3 again;
+**GLOSS on-air P still fails at rev3**: that is the preset question the
+recalibrated selection has to answer (rayleigh's stop rule applies after
+it). Evidence: `reset-r24/SUMMARY-R24.txt`, `lightstats-{played,empty}-r24.txt`.
+
+**Next (not done):** wait for t_6f054248, recalibrate the 22 failed rows,
+run D-061 selection on the larger basis, then (j). The hold-out stays sealed.
 
 ## R23: D-063 two-ring sensor stations, D-061 selection, D-061 (j) regression re-run
 
