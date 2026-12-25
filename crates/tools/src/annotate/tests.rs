@@ -3000,13 +3000,25 @@ fn each_shot<S: Sync>(shots: &[S], check: impl Fn(usize, &S) -> Vec<String> + Sy
     })
 }
 
-/// Frame `frame` of the shot `synth <args>`, its full shading only (no
-/// matte, no visibility: enough to snap clicks on it), with its camera.
+/// Margin rendered around each click, pixels. The snap reads within about
+/// this of a click (its widest window, `RADII`, is 128 px); at 160 and at
+/// 288 px every snap of the tests below reads the same as on the full
+/// frame (card t_6f054248 round 3).
+const CLICK_RENDER_MARGIN_PX: u32 = 160;
+
+/// Frame `frame` of the shot `synth <args>`, its full shading only, and
+/// only within `CLICK_RENDER_MARGIN_PX` of each of `around` (black
+/// elsewhere): enough to snap those clicks, a few times cheaper than the
+/// whole frame. A window renders the same pixels as the full frame
+/// (synth's `rendering_is_deterministic_across_reruns_and_threads`), and the
+/// sensor noise is keyed on the absolute pixel, so the snapped pixels are
+/// those of the full render. With its camera.
 fn rendered_shot_luma(
     sport: &SportDefinition,
     preset: &str,
     args: &str,
     frame: u32,
+    around: &[(f64, f64)],
 ) -> (SynthTruth, Luma) {
     let mut raw: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
     raw.extend(["--out".to_owned(), "unused".to_owned()]);
@@ -3014,13 +3026,28 @@ fn rendered_shot_luma(
     let (mut spec, field) = prepare(sport, a.seed, a.frames, &a.options);
     spec.apply_calibration(&edits).unwrap();
     let scene = Scene::new(&spec, &field);
-    let full = render_frame(&scene, frame, Shading::Full, Window::full(spec.raster), 0).unwrap();
-    let planar = colour::to_planar(
-        &full.rgb,
-        spec.raster.width,
-        spec.raster.height,
-        Some((spec.seed, frame, &spec.noise)),
-    );
+    let (w, h) = (spec.raster.width, spec.raster.height);
+    let mut rgb = vec![[0.0; 3]; w as usize * h as usize];
+    for &(u, v) in around {
+        let span = |c: f64, n: u32| {
+            let lo = (c.floor().max(0.0) as u32).saturating_sub(CLICK_RENDER_MARGIN_PX);
+            let hi = (c.ceil().max(0.0) as u32 + CLICK_RENDER_MARGIN_PX).min(n);
+            (lo, hi - lo)
+        };
+        let ((x0, width), (y0, height)) = (span(u, w), span(v, h));
+        let win = Window {
+            x0,
+            y0,
+            width,
+            height,
+        };
+        let out = render_frame(&scene, frame, Shading::Full, win, 0).unwrap();
+        for (j, row) in out.rgb.chunks(width as usize).enumerate() {
+            let at = (y0 as usize + j) * w as usize + x0 as usize;
+            rgb[at..at + width as usize].copy_from_slice(row);
+        }
+    }
+    let planar = colour::to_planar(&rgb, w, h, Some((spec.seed, frame, &spec.noise)));
     let cam = spec.camera_at(frame_time_s(frame));
     let t = SynthTruth::from_parts(
         preset,
@@ -3040,7 +3067,8 @@ fn rendered_shot_luma(
 fn crossing_clicks_within_truth(shot: &ClickShot) -> Vec<String> {
     let (preset, args, frame, clicks) = shot;
     let (sport, idx) = bb(preset);
-    let (t, luma) = rendered_shot_luma(&sport, preset, args, *frame);
+    let around: Vec<(f64, f64)> = clicks.iter().map(|c| c.0).collect();
+    let (t, luma) = rendered_shot_luma(&sport, preset, args, *frame, &around);
     let rel = format!("{preset} {args} frame {frame}");
     let mut bad = Vec::new();
     for &(click, a, b) in clicks {
