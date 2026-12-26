@@ -25,6 +25,9 @@ mod r23_layout_experiment_tests;
 #[path = "r24_attribution_tests.rs"]
 mod r24_attribution_tests;
 #[cfg(test)]
+#[path = "r25_twin_patch_tests.rs"]
+mod r25_twin_patch_tests;
+#[cfg(test)]
 #[path = "reset_diagnostic_tests.rs"]
 mod reset_diagnostic_tests;
 #[cfg(test)]

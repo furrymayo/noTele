@@ -2005,6 +2005,14 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
 
+## M2-15 R25: recalibrated 21-row basis, D-061 selection, (j) regression re-run FAILS; stop rule, to Caleb; NOT ACCEPTED (2026-12-26)
+
+- **Basis: 21 of 36 tuning rows**: the 14 R21-ok rows plus 7 calibrated by t_6f054248's approved snap fix (PR #50 `199d972`, merged into this branch at `a33c784`). No NCAA gloss 0.6/0.8 row calibrates.
+- **D-061 selected** NCAA Difference 64/128/1.0, NFHS 64/128/0.5 (NBA reported only).
+- **New row nfhs-A-r0 holds on every frame.** Its end-B rig sits about 29 m from the graphic at a grazing view, so each 0.1 m patch draws 9–11 px, under the 16 px minimum. The fit fails closed. Under D-061's objective that row is infinite for every NFHS tuple, so the NFHS pick fell to the tie-break. Reported, not acted on.
+- **(j), report only, candidates not committed:** GLOSS on-air P 0.904 % (rev3 0.503 %, limit 0.5 %) and OCCL on-air P 0.580 % (rev3 0.096 %). Every empty twin is at the R20 level. Rayleigh's stop rule applies.
+- Presets rev3; hold-out sealed and unspent; nothing frozen. Detail: `docs/M2-15-RESET-STATUS.md`.
+
 ## M2-15 D-065 ring 1 first (R24) — D-063's empty-twin refusals fixed; rev4 reverted; selection waits for t_6f054248; NOT ACCEPTED (2026-12-24)
 
 - **Measured first:** the D-063 refusals on `bb-ncaa-static-g100` / `bb-nfhs-mixed` empty twins come from four-patch subsets of ring-2 stations on one paint (one colour cannot fix the gain; 52.7–53.9 codes vs `d_lo` 32), not from a partly visible plate (s2404 sees all 32 patches). Ring 1 alone applies on every frame.

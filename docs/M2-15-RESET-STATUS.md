@@ -1,6 +1,97 @@
-# M2-15 reset status: D-065 (R24) fixes the D-063 empty-twin refusals; the presets are back at rev3 and selection waits for the recalibrated rows (t_6f054248)
+# M2-15 reset status: R25 selection on the recalibrated 21-row basis picks a candidate, the D-061 (j) regression re-run FAILS, and rayleigh's stop rule fires (to Caleb)
 
-2026-12-24. **NOT ACCEPTED.** No candidate is selected or frozen: the R23
+2026-12-26. **NOT ACCEPTED.** The R25 candidates are not committed and nothing
+is frozen. The presets stay at rev3, and the hold-out is sealed and unspent
+(D-061 (j): a regression failure means it is not spent). The R24 header
+below still describes the state of the rules: no threshold, residual budget,
+hold length, denominator, seed or hold-out rule changed.
+
+## R25: recalibrated basis (t_6f054248), D-061 selection, D-061 (j)
+
+**Basis: 21 of 36 tuning rows.** These are the 14 R21-ok rows (calibrations
+kept, eval and sweep re-run at D-065 code) plus 7 rows that t_6f054248's
+approved snap fix (PR #50 head `199d972`, merged into this branch at
+`a33c784`) now calibrates: nfhs-A-r0 and nba-A-r0/r1/r4, nba-B-r0/r3/r5.
+They were recalibrated here with the head binary. Control: all 7 venue files
+equal t_6f054248's r3 run except for the sport-file path. 15 rows still fail
+calibration. Among them are the NCAA gloss 0.6/0.8 rows
+(61003/61005/61103/61105), so no NCAA row in the basis has gloss 0.6 or 0.8.
+
+**Selection (D-061, unchanged script):**
+
+| Court | Selected | Eligible | Group A / B on-air P % | H % | Avail % |
+|---|---|---|---|---|---|
+| NCAA | Difference 64/128/1.0 | 72/192 | 0.025 / 0.040 | 0.385 / 0.079 | 100 / 100 |
+| NFHS | Difference 64/128/0.5 | 46/192 | 0.083 / 0.104 | 0.057 / 0.159 | 97.5 / 96.7 |
+
+NBA is reported only and stays at rev3.
+
+**New row nfhs-A-r0 (seed 62001) holds on every frame.** Empty twin 6/6 and
+played 48/48 frames hold, all `fewer_than_four_usable_patches`. The ignored
+test `r25_twin_patch_tests` (`reset-r25/twin.json`) shows the cause:
+- Every ring-1 patch draws 9–11 px, under the 16 px minimum.
+- Ring-2 patches draw 0–22 px, and two of them are usable.
+- The control row nfhs-A-r2 draws 96–216 px per patch.
+
+This seed's calibrated rig is behind end B (rotation centre x +18.3 m,
+3.2 m high), about 29 m from the graphic at a grazing view. That is the
+fixed 0.1 m patch at long range. The fit fails closed, so it is not a D-065
+defect.
+
+**Consequence for the NFHS objective (a selection-rule finding, reported, not
+acted on).** D-061's objective gives a row with no on-air footprint a
+worst-row value of infinity. That makes the NFHS worst row infinite for every
+tuple, so the tie-break (lowest aggregate R) picked w_c 0.5. A diagnostic
+ranking without that row picks 64/128/1.0 (`reset-r25/nfhs-worst-diag.txt`).
+This is not a selection: (j) forbids re-selecting after a failure, and
+NCAA fails GLOSS on its own (below).
+
+**D-061 (j), report only.** Setup:
+- Candidates written as revision 5, because rev4 was used and reverted.
+  Only `[difference]` and `revision` change.
+- Detached worktree at `a33c784`, head binary, rev5 regression plates;
+  played clips and empty twins.
+- **Not committed**, so a failure needs no revert.
+
+Results (`reset-r25/SUMMARY-R25J.txt`, `perclip-j.txt`):
+
+| Sub-suite | Run | On-air P % | On-air H % | Avail NCAA / NFHS % | Rule (a) |
+|---|---|---:|---:|---|---|
+| OCCL played | R24 rev3 | 0.096 | 1.469 | 100 / 98.92 | PASS |
+| OCCL played | R25 (j) | **0.580** | 0.614 | 100 / 98.92 | **FAIL** |
+| GLOSS played | R24 rev3 | 0.503 | 0.912 | 100 / 100 | FAIL |
+| GLOSS played | R23 (j) rev4 | 0.772 | 0.350 | 100 / 100 | FAIL |
+| GLOSS played | R25 (j) | **0.904** | 0.344 | 100 / 100 | **FAIL** |
+| OCCL empty twins | R25 (j) | 0 | 0.140 | 100 / 100 | PASS |
+| GLOSS empty twins | R25 (j) | 0 | 0.043 | 100 / 100 | PASS |
+
+Per clip, on-air P % going from R24 rev3 to R25 (j):
+
+| Clip | R24 rev3 | R25 (j) |
+|---|---:|---:|
+| ncaa-static-g60 | 2.48 | 3.29 |
+| ncaa-static-g100 | 0.26 | 0.69 |
+| nfhs-static-g80 | 0.011 | 0.823 |
+| nfhs-mixed (OCCL) | 0.066 | 1.000 |
+| ncaa-static (OCCL) | 0.22 | 0.50 |
+
+Every empty twin applies at the R20 level or better.
+
+**What it means.** Each candidate the tuning rows choose lowers H and raises
+P on the regression set, mostly on glossy floors. The tuning rows don't
+predict that trade:
+- NFHS tuning group P is ≤ 0.104 %, while the regression NFHS clips reach
+  0.82–1.00 %.
+- NCAA has no gloss 0.6/0.8 tuning row at all.
+- rev3 is the best preset measured (GLOSS on-air P 0.503 % against the
+  0.5 % limit, driven by ncaa-static-g60 at 2.5 %).
+
+**Rayleigh's R23 stop rule applies:** GLOSS P still fails after item 4, so
+this stops and goes to Caleb. The hold-out stays sealed and nothing is frozen.
+
+## State after R24 (2026-12-24, kept)
+
+No candidate is selected or frozen: the R23
 candidate (rev4) was reverted (`8e0997c`, rayleigh R23 ruling 1) and D-061
 selection is not re-run on the 14-row basis (rayleigh R23 item 4). This
 supplements the unchanged predeclared
