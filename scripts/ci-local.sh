@@ -32,14 +32,19 @@
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
 #      `not-run` report fails too.
 #
-# Parts (D-048): by default (--part all) one run does every step above, in
-# order. CI runs the same steps as three parallel jobs, one part each, so no
-# job carries the whole gate against its timeout; together the parts run
-# every step and every test of --part all, nothing more and nothing less:
+# Parts (D-048, D-064): by default (--part all) one run does every step
+# above, in order. CI runs the same steps as four parallel jobs, one part
+# each, so no job carries the whole gate against its timeout; together the
+# parts run every step and every test of --part all, nothing more and
+# nothing less:
 #   --part unit         steps 3 and 4, step 5 without the notele-tools unit
 #                       tests (cargo test --workspace --exclude notele-tools),
-#                       and the rest of step 5 (GPU tests, synth end-to-end,
-#                       file backend, NDI, video core features)
+#                       and the rest of step 5 except the GPU tests (synth
+#                       end-to-end, file backend, NDI, video core features)
+#   --part gpu          step 5's GPU + process tests (cargo test -p
+#                       notele-render --features process --include-ignored),
+#                       its own cargo run, so the split changes no other
+#                       run's artifacts (D-064)
 #   --part tools-tests  step 5's notele-tools unit tests (cargo test -p
 #                       notele-tools), the longest single test binary
 #   --part gates        steps 6 and 7 (every report is written and verified
@@ -48,7 +53,7 @@
 # from the workspace run builds the same artifacts, features included, and
 # lists the same tests as the two runs together (checked for D-048).
 #
-# Usage: scripts/ci-local.sh [--part all|unit|tools-tests|gates]
+# Usage: scripts/ci-local.sh [--part all|unit|gpu|tools-tests|gates]
 #                            [--require-swrast] [--require-ffmpeg] [--require-gstreamer]
 #   --require-swrast  fail if the lavapipe Vulkan driver is not installed
 #                     (CI passes this; on a dev box it is a warning).
@@ -93,8 +98,8 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$part" in
-  all|unit|tools-tests|gates) ;;
-  *) echo "ci-local: unknown part: $part (all, unit, tools-tests or gates)" >&2; exit 64 ;;
+  all|unit|gpu|tools-tests|gates) ;;
+  *) echo "ci-local: unknown part: $part (all, unit, gpu, tools-tests or gates)" >&2; exit 64 ;;
 esac
 # want <part>...: true when this run includes one of the named parts.
 want() {
@@ -235,10 +240,7 @@ case "$part" in
 esac
 fi # --- end of parts unit and tools-tests: step 5 ---
 
-if want unit; then # --- part unit: the rest of step 5 ---
-# The operator dry run's checks before it starts anything (card t_6b752483):
-# no tool, cargo or NDI runtime missing ends in bash's bare "line N".
-bash scripts/hil/first-use-dryrun-selftest.sh
+if want gpu; then # --- part gpu: step 5's GPU tests (D-064) ---
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 # --include-ignored: the process feature's plain tests (degraded state,
@@ -246,6 +248,12 @@ bash scripts/hil/first-use-dryrun-selftest.sh
 # notele-tools, the only crate that turns the feature on.
 echo "--- GPU tests + process tests (notele-render --features process, --include-ignored)"
 cargo test -p notele-render --features process --locked -- --include-ignored
+fi # --- end of part gpu ---
+
+if want unit; then # --- part unit: the rest of step 5 ---
+# The operator dry run's checks before it starts anything (card t_6b752483):
+# no tool, cargo or NDI runtime missing ends in bash's bare "line N".
+bash scripts/hil/first-use-dryrun-selftest.sh
 # The synth end-to-end test runs the T-FILEIO checks through the FFmpeg CLI,
 # a bootstrap tier-2 package that CI installs through `bootstrap.sh --ci`
 # (D-025). It runs wherever ffprobe and ffmpeg are installed and is reported
@@ -392,13 +400,13 @@ rm -rf "$syn_dir"
 # clips' image logos through the clips' own cameras. Reports are one file
 # per test and run, so the court set's T-SYNLINE and T-LOGO are filed under
 # the sub-run "$NOTELE_RUN.bb" (verified in step 7 with --only) instead of
-# overwriting the turf set's. `eval matte` on the court set is run and
-# reported (the reflection-as-occluder number, D-038 d) under
-# "$NOTELE_RUN.bb-matte", which no step verifies: the colour keyer has no
-# hardwood preset until M2-15, so its field_holes line fails by design here.
+# overwriting the turf set's. M2-15 captures immutable empty-floor twins,
+# then gates T-MATTE P/H and integrity (R reported ungated, D-050) with the sampled
+# hardwood presets under "$NOTELE_RUN.bb-matte", verified in step 7.
 echo "--- SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite) (synth suite SYN-BB --set ci, synth verify, eval synline, eval logo --suite; release build; sub-run $NOTELE_RUN.bb)"
 bb_dir="${NOTELE_DATA:-${CARGO_TARGET_DIR:-$PWD/target}}/synth/SYN-BB-ci-$NOTELE_RUN"
-rm -rf "$bb_dir"
+bb_plates="${bb_dir}-plates"
+rm -rf "$bb_dir" "$bb_plates"
 bb_t0=$(date +%s)
 cargo build -q -p notele-tools --release --locked
 if tools_release synth suite SYN-BB --set ci --out "$bb_dir" \
@@ -406,18 +414,20 @@ if tools_release synth suite SYN-BB --set ci --out "$bb_dir" \
   && tools_release synth verify "$bb_dir/MANIFEST.json" --regenerate --clip SYN-BB-STATIC/bb-ncaa-static-s3101; then
   NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval synline "$bb_dir" || gates_rc=1
   NOTELE_RUN="$NOTELE_RUN.bb" tools_release eval logo --suite "$bb_dir" || gates_rc=1
-  echo "--- T-MATTE on SYN-BB (reported under $NOTELE_RUN.bb-matte, not a gate until M2-15)"
-  if NOTELE_RUN="$NOTELE_RUN.bb-matte" tools_release eval matte "$bb_dir"; then
-    echo "T-MATTE SYN-BB: passed"
-  else
-    echo "T-MATTE SYN-BB: failed as expected before M2-15 (no hardwood keyer preset); not a gate"
-  fi
+  echo "--- T-MATTE on SYN-BB (empty twins + explicit capture + keyed eval; verified sub-run $NOTELE_RUN.bb-matte)"
+  bb_matte_t0=$(date +%s)
+  tools_release synth plates "$bb_dir" --out "$bb_plates/clips" \
+    && tools_release plate capture --truth --clips "$bb_plates/clips" \
+      --graphics data/graphics/bb-test.toml --out "$bb_plates/plates" \
+    && NOTELE_RUN="$NOTELE_RUN.bb-matte" tools_release eval matte "$bb_dir" \
+      --plates "$bb_plates/plates" --out "$bb_plates/eval-matte.json" || gates_rc=1
+  echo "SYN-BB plate generation + capture + T-MATTE: $(( $(date +%s) - bb_matte_t0 )) s"
 else
   echo "SYN-BB reduced set: generation or verification failed; T-SYNLINE (court) and T-LOGO (suite) not run" >&2
   gates_rc=1
 fi
-echo "SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite): $(( $(date +%s) - bb_t0 )) s"
-rm -rf "$bb_dir"
+echo "SYN-BB reduced set + T-SYNLINE (court) + T-LOGO (suite) + plate T-MATTE: $(( $(date +%s) - bb_t0 )) s"
+rm -rf "$bb_dir" "$bb_plates"
 # T-LOGO (card M2-12): the image floor graphic. The committed test graphics
 # file names images that are never committed (SPEC §9.5, D-036 c); regenerate
 # them from their seeds with testimage (the file's hashes are those of exactly
@@ -515,6 +525,7 @@ fi
 tools report verify "${verify_args[@]}" || gates_rc=1
 # The court set's sub-run (M2-14): exactly T-SYNLINE and T-LOGO, same strictness.
 tools report verify "${verify_args[@]}" --run "$NOTELE_RUN.bb" --only T-SYNLINE,T-LOGO || gates_rc=1
+tools report verify "${verify_args[@]}" --run "$NOTELE_RUN.bb-matte" --only T-MATTE || gates_rc=1
 
 if [ "$gates_rc" -ne 0 ]; then
   echo "ci-local: FAIL (workspace gates or reports; see above)" >&2

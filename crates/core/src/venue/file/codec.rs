@@ -42,6 +42,13 @@ pub(super) trait Decode: Sized {
 
 impl Table {
     pub fn root(text: &str, format: &str) -> Result<Self, FileError> {
+        Self::root_versions(text, format, &[1]).map(|(table, _)| table)
+    }
+    pub fn root_versions(
+        text: &str,
+        format: &str,
+        versions: &[u64],
+    ) -> Result<(Self, u64), FileError> {
         let t = DeTable::parse(text).map_err(|e| FileError::new("toml", e.to_string()))?;
         let mut t = Self {
             path: String::new(),
@@ -55,13 +62,13 @@ impl Table {
             ));
         }
         let version: u64 = t.get("schema_version")?;
-        if version != 1 {
+        if !versions.contains(&version) {
             return Err(FileError::new(
                 "schema_version",
-                format!("unsupported {version}; this build reads 1"),
+                format!("unsupported {version}; this build reads {versions:?}"),
             ));
         }
-        Ok(t)
+        Ok((t, version))
     }
     pub fn key(&self, key: &str) -> String {
         if self.path.is_empty() {
@@ -268,7 +275,13 @@ pub(super) fn quote(value: &str) -> String {
 pub(super) struct Writer(pub String);
 impl Writer {
     pub fn new(format: &str) -> Self {
-        Self(format!("format = {}\nschema_version = 1\n", quote(format)))
+        Self::version(format, 1)
+    }
+    pub fn version(format: &str, version: u64) -> Self {
+        Self(format!(
+            "format = {}\nschema_version = {version}\n",
+            quote(format)
+        ))
     }
     pub fn table(&mut self, key: &str) {
         self.0.push_str(&format!("\n[{key}]\n"));

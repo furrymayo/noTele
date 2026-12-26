@@ -18,6 +18,7 @@ pub mod clip;
 pub mod contact;
 pub mod eval;
 pub mod footprint;
+pub mod regions;
 pub mod sheet;
 
 use crate::synth::colour::Planar;
@@ -59,11 +60,24 @@ pub fn load_preset(path: &Path) -> Result<KeyerPreset, String> {
 
 /// One keyed frame.
 pub struct Keyed {
+    /// Raw spatial key, retained for quality and GPU recount diagnostics.
     pub matte: Vec<u16>,
+    pub lighting_confidence: f32,
     pub stats: MatteStats,
     pub counts: Counts,
     /// Wall time of the keyer submission, ms (rough cost).
     pub gpu_ms: f64,
+}
+
+impl Keyed {
+    /// Key used by actual compositing, distinct from raw-key diagnostics.
+    pub fn output_matte(&self) -> std::borrow::Cow<'_, [u16]> {
+        if self.lighting_confidence == 1.0 {
+            std::borrow::Cow::Borrowed(&self.matte)
+        } else {
+            std::borrow::Cow::Owned(vec![0; self.matte.len()])
+        }
+    }
 }
 
 /// The GPU keyer with one preset, re-created when the raster changes.
@@ -80,6 +94,15 @@ impl GpuKeyer {
             preset,
             keyer: None,
         }
+    }
+
+    pub fn set_preset(&mut self, preset: KeyerPreset) -> Result<(), String> {
+        preset.check().map_err(|e| e.to_string())?;
+        if self.preset != preset {
+            self.preset = preset;
+            self.keyer = None;
+        }
+        Ok(())
     }
 
     /// Keys `planar` with the optional footprint mask (one byte per pixel).
@@ -101,6 +124,34 @@ impl GpuKeyer {
         let matte = m.read_back(&self.gpu).map_err(|e| e.to_string())?;
         Ok(Keyed {
             matte,
+            lighting_confidence: 1.0,
+            stats,
+            counts,
+            gpu_ms,
+        })
+    }
+
+    pub fn key_with_plate(
+        &mut self,
+        planar: &Planar,
+        footprint: Option<&[u8]>,
+        frame: u64,
+        plate: &notele_matte::plate::PlateView,
+        params: &notele_matte::plate::DifferenceParams,
+    ) -> Result<Keyed, String> {
+        params.check().map_err(|e| e.to_string())?;
+        let view = FrameView::Planar16(PlanarFrame {
+            width: planar.width,
+            height: planar.height,
+            y: &planar.y,
+            cb: &planar.cb,
+            cr: &planar.cr,
+        });
+        let f = Frame::upload(&self.gpu, &view, footprint).map_err(|e| e.to_string())?;
+        let (m, stats, counts, gpu_ms) = self.compute(&f, frame, Some((plate, params)))?;
+        Ok(Keyed {
+            matte: m.read_back(&self.gpu).map_err(|e| e.to_string())?,
+            lighting_confidence: 1.0,
             stats,
             counts,
             gpu_ms,
@@ -115,6 +166,24 @@ impl GpuKeyer {
         f: &Frame,
         frame: u64,
     ) -> Result<(Matte, MatteStats, Counts, f64), String> {
+        if self.preset.difference.is_some() {
+            return Err(
+                "difference preset requires hash-checked plates; colour-only fallback refused"
+                    .into(),
+            );
+        }
+        self.compute(f, frame, None)
+    }
+
+    fn compute(
+        &mut self,
+        f: &Frame,
+        frame: u64,
+        plate: Option<(
+            &notele_matte::plate::PlateView,
+            &notele_matte::plate::DifferenceParams,
+        )>,
+    ) -> Result<(Matte, MatteStats, Counts, f64), String> {
         let raster = ImageSize {
             width: f.width,
             height: f.height,
@@ -127,6 +196,20 @@ impl GpuKeyer {
         let Some(keyer) = self.keyer.as_mut() else {
             return Err("keyer unavailable".into());
         };
+        match plate {
+            Some((view, params)) => {
+                keyer
+                    .set_plate(&self.gpu, Some(view))
+                    .map_err(|e| format!("plate integrity: {e}"))?;
+                keyer.set_difference(Some(params), notele_matte::plate::Correction::IDENTITY);
+            }
+            None => {
+                keyer
+                    .set_plate(&self.gpu, None)
+                    .map_err(|e| e.to_string())?;
+                keyer.set_difference(None, notele_matte::plate::Correction::IDENTITY);
+            }
+        }
         let mut m = Matte::new(&self.gpu, raster).map_err(|e| e.to_string())?;
         let ctx = MatteContext {
             frame: notele_core::time::FrameId(frame),
@@ -323,6 +406,7 @@ fn sample(args: &[String]) -> Result<bool, String> {
             include: Vec::new(),
             exclude: Vec::new(),
             blend: Vec::new(),
+            difference: None,
         }
     };
     if a.into_exclude {
@@ -636,6 +720,7 @@ mod tests {
             }],
             exclude: vec![],
             blend: Vec::new(),
+            difference: None,
         };
         preset::write_atomic(&file, &p).unwrap();
         let f = file.to_string_lossy().into_owned();

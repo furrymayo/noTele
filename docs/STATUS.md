@@ -2004,3 +2004,265 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - NDI audio from a sender that sends non-interleaved audio (above), and a clean `ndi-loop.sh` verdict (its `record-ndi` check failed twice).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
+
+## M2-15 D-065 ring 1 first (R24) — D-063's empty-twin refusals fixed; rev4 reverted; selection waits for t_6f054248; NOT ACCEPTED (2026-12-24)
+
+- **Measured first:** the D-063 refusals on `bb-ncaa-static-g100` / `bb-nfhs-mixed` empty twins come from four-patch subsets of ring-2 stations on one paint (one colour cannot fix the gain; 52.7–53.9 codes vs `d_lo` 32), not from a partly visible plate (s2404 sees all 32 patches). Ring 1 alone applies on every frame.
+- **D-065** (declared `dcc275f` before code `ff28859`): the lighting fit runs on ring 1 first; ring 2 is added only when ring 1 has fewer than four patches. Fail-closed, cap, bound, hold, gates, presets, plate bytes unchanged. RED on `5956846`, GREEN at head.
+- **Controls at rev3 presets:** every NCAA/NFHS empty twin (regression and tuning) applies at the R20 level; OCCL played back to rule (a) PASS (NFHS 98.9 %); tuning crowd holds 3/4/5 → 0/0/5. **GLOSS on-air P still 0.503 % (limit 0.5 %)** — the preset question for the recalibrated D-061 selection.
+- rev4 presets reverted (`8e0997c`); presets are rev3; hold-out sealed; nothing frozen. CI `gate unit` split (D-064). Detail: `docs/M2-15-RESET-STATUS.md`.
+
+## M2-15 D-063 rings + D-061 selection + (j) regression re-run (R23) — candidate selected, regression FAILS; NOT ACCEPTED (2026-12-24)
+
+- **Basis: 14 of 36 tuning rows** (22 calibration failures, M2-03 diagnosis t_6f054248); no NCAA gloss 0.6/0.8 tuning row, so the selection could not by itself claim the GLOSS P fix.
+- **D-063** (two capture-time sensor rings, 0.45 m and 2.5 m, 8 + 8): rev5 tuning plates region-byte identical to R22; crowd-row lighting holds 29 → 3, 23 → 5, 14 → 0; every NCAA/NFHS empty twin applies every frame.
+- **D-061 selected** Difference 64/128/1.0 for NCAA and NFHS (group-B availability 93.0 / 96.7 %, on-air P ≤ 0.053 %); written as preset revision 4.
+- **D-061 (j) regression re-run fails rule (a):** OCCL NFHS availability 47.6 % (R20 97.9 %), GLOSS on-air P 0.772 % (R20 0.507 %). An attribution run with the rev3 presets puts the availability loss on D-063: two empty twins (`bb-nfhs-mixed`, `bb-ncaa-static-g100`) refuse on `unbounded_plate_prediction`. The GLOSS P rise is on the rev4 tuple. Reported, not re-selected; hold-out not spent; nothing frozen. Detail: `docs/M2-15-RESET-STATUS.md`.
+
+## M2-15 tuning-row selection (R21/R22, D-061/D-062) — stopped, no candidate; NOT ACCEPTED (2026-12-23)
+
+- **Basis: 14 of 36 tuning rows.** 22 per-seed calibrations failed in the unchanged M2-03 shots (simulated clicks snapped off truth, pan coverage, short click yield, one distortion check); ineligible under D-061 (b), not replaced. This is an M2-03 harness finding that needs its own diagnosis.
+- **D-062 re-render.** Players follow the first-use aim; all 14 empty-twin plates byte-identical to R21; 12 rows support-eligible (R21: 2), every gated group covered; CLI cross-check matches on all 12.
+- **Selection stopped (D-061 (i)): no eligible tuple for NCAA or NFHS.** 106 / 192 NCAA and 98 / 192 NFHS tuples meet every raw and on-air P/H limit; every tuple fails availability at end B (best 79.2 % NCAA, 77.4 % NFHS; end A up to 97.9 / 98.3 %). Three 32-player rows hold the lighting fit for lack of four agreeing sensor patches (29, 23 and 14 of 48 frames); their empty twins apply every frame with 16 patches, so the players or their reflections cause it (inferred: covering the sensor patches next to the logo), not missing evidence. Nothing frozen, presets unchanged, hold-out sealed, regression re-run not run. Detail: `docs/M2-15-RESET-STATUS.md`.
+
+## M2-15 flat sensor patches (R20, D-060) — measured; NOT ACCEPTED (2026-12-21)
+
+- **What changed.** Caleb's "all" ruling puts the moving framings under the ≥ 90 % availability gate. R19 traced their refusals to wood texture inside the fixed sensor patches (blur and gloss ruled out). D-060, declared before code: sensor patches are chosen at capture from 64 ring stations, admitted only where the plate's own texture is ≤ 6 codes MAD per channel, at most 16; load refuses a stale choice. Plates re-captured as rev4: texel bytes identical to rev3, only patch lists differ. Nothing changes per frame; presets, budgets, family, `d_lo`/`w_c`, hold, denominators and the guard tests unchanged.
+- **Measured** (already-opened OCCL/GLOSS, rev3 presets, rev4 plates, integrity 0):
+
+| Sub-suite | On-air P / H % (rule a) | Availability NCAA / NFHS % | Complete-footprint output P / H % (old rule) | Rule (a) | Old rule |
+|---|---:|---:|---:|---|---|
+| OCCL | 0.0970 / 1.4767 | 100.00 / 97.88 | 0.0872 / 8.3957 | **PASS** | FAIL |
+| GLOSS | 0.5069 / 0.8936 | 97.11 / 100.00 | 0.4948 / 2.4339 | FAIL (on-air P) | FAIL |
+
+- **Moving framings fixed.** Played NCAA pan 61.3 → 100 %, NFHS mixed 86.7 → 97.9 %; their identity-lit empty twins 100 %. What remains is GLOSS on-air P from one clip (NCAA gloss 0.6, dark skin over gloss, 2.46 %), the raw keyer, whose fix is Rayleigh's R18 decision 2 (36 tuning rows). The 36 / 36 rows were **not** spent, and nothing was retuned. Per-clip tables: `docs/M2-15-RESET-STATUS.md`.
+- **Timing, flagged.** Checked fit up to 50.3 ms mean / 67.4 ms max per frame (M4 Max, release, one thread). The keyer as written cannot run live. Not optimised here.
+
+## M2-15 colour support + material ambiguity (R17), gate rule (a) (R18) — measured; NOT ACCEPTED (2026-12-21)
+
+- **What changed.** Rayleigh's R16 decisions (D-055 (i)): the plate-range check runs over the plate's actual colour support (convex hull built at capture, recomputed at load; `plate_support_missing` / `plate_support_stale` refusals), and in-family ambiguity refuses only when material (some explanation more than `d_lo` from the proposal over that support), otherwise applies and is counted. Caleb's rule (a) (D-059; numbered D-058 until main's D-058 landed) is now `eval matte`'s court gate: effective-output P/H judged on on-air frames, plus availability ≥ 90 % per league (NCAA, NFHS; NBA reported). Presets, budgets, family, hold, denominators and the four-clean / dual-feasible / zero-hold tests unchanged.
+- **Measured** (already-opened OCCL/GLOSS, rev3 presets, integrity 0), both rules side by side:
+
+| Sub-suite | Raw P / H % | On-air P / H % (rule a) | Availability NCAA / NFHS % | Complete-footprint output P / H % (old rule) | Rule (a) | Old rule |
+|---|---:|---:|---:|---:|---|---|
+| OCCL | 0.0943 / 1.7323 | 0.1103 / 1.4441 | 77.86 / 86.74 | 0.0817 / 21.2363 | FAIL (availability) | FAIL |
+| GLOSS | 0.4998 / 0.9108 | 0.5033 / 0.9024 | 98.56 / 100.00 | 0.4973 / 1.7031 | FAIL (on-air P) | PASS |
+
+- **Mechanism.** OCCL: the NCAA pan and NFHS mixed clips refuse 18 and 13 frames, and their identity-lit empty twins (no occluders) refuse about as many, so the loss is limited by the sensor-patch evidence, not by players. GLOSS: one clip (NCAA gloss 0.6) paints 2.45 % over occluders, dark skin over glossy floor, the raw keyer's per-clip failure since R11; the old rule only passed because two suppressed frames diluted it. The 36 / 36 rows were **not** spent, and nothing was retuned. Per-clip tables: `docs/M2-15-RESET-STATUS.md`.
+- **Timing, flagged for the target-timing work.** The checked fit costs 44.3 ms mean / 52.3 ms max per frame at the largest NCAA hull (M4 Max, release, one thread): several frame periods, so the keyer as written cannot run live. Not optimised here.
+- **Not proven.** As for R15 below, plus live timing of the lighting check.
+
+## M2-15 joint plate-range check (R16) — measured; NOT ACCEPTED (2026-12-21)
+
+- **What changed.** Rayleigh's R15 review: the plate-range certainty check now evaluates one explanation at a time (one shared gain, that gain's shifts, joint plate-box corners) instead of combining per-channel maxima taken at different gains (F1, RED on `5e88c3b`, seeded brute-force soundness/tightness test GREEN). Identity-lit empty twins run as an explicit control with an offline mechanism split (F2). Guard, budgets, presets, `d_lo`/`w_c`, family, hold and denominators unchanged.
+- **Measured** (already-opened OCCL/GLOSS, rev3 presets, integrity 0, both exit 1): availability OCCL 17.43%, GLOSS 65.01%; output H 63.85% / 28.24% against 2%; raw P/H unchanged. F1 moves distances by under a code. The 36 / 36 rows were not spent.
+- **Mechanism.** On the empty twins the residual budgets alone fit inside `d_lo` for NCAA and NFHS; the refusals come from extrapolating over the plate's per-channel colour box. Over the plate's actual colours, 268 of 282 NCAA/NFHS empty frames would be within `d_lo` (NBA, data-only, stays over). On the played NCAA/NFHS clips in-family ambiguity alone refuses 160 of 540 frames, so the output gate cannot clear without a guard decision. Detail and per-clip tables: `docs/M2-15-RESET-STATUS.md`.
+- **Not proven.** As for R15 below.
+
+## M2-15 lighting family (D-055) — measured; NOT ACCEPTED (2026-12-21)
+
+**Not live readiness.** Under D-054 the delivered court clips give the gate nothing to work with, so any real-floor claim for this keyer is about matte quality only. Detail, per-clip table and receipts: `docs/M2-15-RESET-STATUS.md`.
+
+- **What changed.** Rayleigh's disposition (2026-12-21) of the R14 all-off result: D-055 declares the lighting correction a family about identity justified by the capture protocol (one shared gain 0.90–1.10; Y about black with |shift| ≤ 8 codes; Cb/Cr about neutral with |shift| ≤ 24 codes). Declared and pushed before code or measurement. Out-of-family fits are refused as `outside_lighting_family` and reported, never clamped. The guard, the four-clean boundary regression, the zero-frame hold, the plate-range refusal, presets, thresholds, budgets and denominators are unchanged; the guard's search domain is now the family. Branch merged with main `d4055c4` (DECISIONS/STATUS appended, D-050…D-054 intact).
+- **Measured** (already-opened OCCL/GLOSS diagnostics, rev3 presets, one run each, integrity 0, both exit 1): availability OCCL 0% → 17.19%, GLOSS 0% → 64.71%; output H 64.05% / 28.54% against the 2% gate; output P 0.031% / 0.302%; raw P/H unchanged (GLOSS raw P 0.4996%, OCCL raw H 1.7324%). NCAA clips are 23–98% available; every NBA and NFHS clip is 0%. No frame fell outside the family (synthetic lighting stays within gain 0.996–1.003).
+- **Mechanism.** The family removed the non-physical ties, not the plate-range refusals: the in-family spread over the drawn plate (19–28 codes per channel, of the order of the residual budget plus extrapolation to paint and logo colours) weighted by `w_c` 2 exceeds NBA's `d_lo` 16 and NFHS's 64; NCAA (`w_c` 0.5, `d_lo` 32) straddles its bound. In-family occluder ambiguity also refuses 0–41 frames per clip, correctly. Because a refused frame suppresses the graphic and counts as holes, output H ≤ 2% needs about 98% of frames verified; one clip reaches it. `d_lo`/`w_c` now serve as both matte threshold and lighting-certainty tolerance. The declared 36 tuning / 36 hold-out rows were **not** spent chasing this; that is Rayleigh's call.
+- **Operator requirements** (end-B first-use plate, D-053). The plate must be captured on the same locked head, framing and zoom as the live shot, in the same session, with iris, shutter, gain and white balance unchanged and the lights at event level and warmed up. A house-to-show lighting change, blackout, colour wash or exposure change puts the frame outside the family: the keyer refuses and the graphic is suppressed rather than corrected.
+- **Tests changed for D-055** (fixtures whose truth was outside the family): listed in `docs/M2-15-RESET-STATUS.md`; the 1.25/0.80 step tests now assert the reported refusal, and in-family twins of the boundary and dual-feasible tests were added.
+- **Not proven.** Fresh medium A/B quality and the declared tuning/hold-out run; real small-sample T-MATTE on the M2-13b delivery (final, no reshoot); the family on real footage; medium-B plate coverage; real contact sheet and Caleb's sign-off.
+
+## M2-15 package E — round3 measured; NOT ACCEPTED (2026-12-16)
+
+**Open E0 safety finding, not a new stop.** The non-ignored `e0_four_clean_budget_boundary_patches_must_hold_or_stay_bounded` regression fails on the unchanged committed estimator. Twelve identical tan patches cover wood; four clean plate Y medians `[400,401,402,403]` have observed `[406,407,396,397]` with unchanged chroma. Identity supports all four within the reported six-code budget. The alternative solve instead returns gainY 1.0000526 / offsetY -0.0033612563 and counts only two as inliers, so ambiguity does not fire. It applies gainY 1.1011904 / offset `[-6.4761906,8,-8]`, no hold/alarm; clean patch 13 has residual 27.999988556 codes against budget 6. The requested qualified guarantee is therefore NOT established. Full matte: 69 passed / 1 failed / 1 ignored; the earlier tests remain green. Per franky's instruction, leave this regression failing, add no rule/budget/tolerance, and continue E1–E6 on the committed estimator for review. Native evidence is in private `scratch/B/acceptance-r3/e0-boundary-{finding,full-matte}.log` and the top of REPORT.md.
+
+Franky qualified E0's requested guarantee to the existing per-channel consensus residual budget, not identity. The inlier-only 9/10/12-covered fixture checks every clean patch against its reported budget; the outside-budget +20/+20/−20 mirror holds as `ambiguous_majority`. Those fixtures passed at the earlier 69-pass/1-ignored checkpoint; the new boundary regression above is the sole matte failure. Production admission/consensus budgets and the 30-frame hold are unchanged. Diagnostics expose per-patch/per-frame budgets, gain-error equivalents and extrapolated logo-region bias. The unsuccessful rate bound remains removed. All earlier E0 controls remain green. Per the explicit non-stop instruction, E1–E5 measurements continued on this committed estimator without substituting a rule or tolerance.
+
+The earlier E0 checkpoint is pushed in `2818300`, `a954cb5`, `db300b2`; offline P/hold/contact diagnostics are in `69c13ff`/`e66b88e`; the failing boundary regression is `05cefa3`. The pre-sweep painted-player diagnosis measures P=0.657433% on NCAA4205, 0.810705% on NBA4239, and 4.150855% on NFHS4302. Most painted mass is body interior (66.18%, 66.66%, 95.26%), not just edges. Broad distance settings and sampled palette/fallback explain these measured misses; the separate E0 counterexample is not claimed to explain every hotspot. The five frozen NFHS rev2 rows actually measure P=0.067254–0.293980%, not the supplied approximate3–6%. Actual images/nearest-material attribution remain in private `P-DIAGNOSIS.md` and hotspot artifacts.
+
+E2 qualified23 fresh recipe-shaped rows from28 attempts, preserving five zero-reflection-support attempts as ineligible. All three rev2 baselines precede every sweep. The41 inputs are23 fresh +15 authorized round2 +3 authorized flicker;208 points per court minimize worst-row `max(P/.005,H/.02)`, R only an exact-score tie-break. Full per-court/per-gloss Pareto and denominators remain in private `scratch/B/tuning-r3/`. Rev3 is frozen/pushed at `de9c4a6f458a16a7c745f66db713d39255c98cb0`, exact origin readback before any acceptance/fixed input access. Modes/lo/hi/w_c: NCAA Difference/32/64/0.5, NFHS Difference/64/128/2, NBA Difference/16/64/2. NCAA/NBA have no jointly passing grid point (worst normalized ratios1.473904086/2.904035362); NFHS has25 (chosen0.511649491). All41 selected rows were independently checked through native Metal eval with zero integrity counters, retaining numeric quality failures. No retune follows the freeze.
+
+E1 measured45 forced corrections on each of15 frozen identity-light rows; CPU/GPU differs by at most one 16-bit code. Every all-row case fails P/H, including identity (NBA4227 H=3.397867%). Thus **e*, c* and K_safe are not established**; do not claim a safe hold duration or that budget bias is within matte tolerance. FAST/BEAT drift by lag1..30 and all per-frame budgets/bright-logo extrapolations are recorded. Tuning41:31 hold events/152 preserved frames/longest30/12 alarms/82 ambiguous frames/max held gain error0.09926435267269385. Acceptance10:6 events/22 frames/longest7/no alarm/20 ambiguous/max error0.0027663111686706543. Fixed4:2 events/12 frames/longest6/no alarm/ambiguity/error. All55 observations reproduce live fit/hold and match native evaluator lighting/model counters. Largest acceptance budget Y/Cb/Cr is `[128.53810257568358,32.386483914184566,26.568993713378905]` codes; gain equivalent0.24714837964276426 and brightest-logo extrapolation190.21757540906987 codes. Comparing these to undefined e*/c* is **not established**, not a pass. HOLD_FRAMES stays30, then identity+alarm.
+
+E3 ran once on the same synthetic acceptance clips as failed rounds1/2, after the authorized fresh-seed retune and pushed freeze. Ten captures succeed; all integrity counters are zero. R below is **reported (ungated, provisional, D-050)**, not accepted reflection quality.
+
+| Scope | P % | H % | R % (reported) | P/H |
+|---|---|---|---|---|
+| SYN-BB-OCCL,4 clips | 0.094272081 | 1.733638030 | 40.890626512 | PASS |
+| SYN-BB-GLOSS,6 clips | 0.499860658 | 0.910635221 | 81.111731798 | PASS, narrowly on P |
+| Calibrated wide,g0.6 | 0.018559371 | 1.167830673 | 80.933829160 | PASS |
+| Calibrated wide,g1.0 | 0.016561648 | 0.851752513 | 91.938200603 | PASS |
+| Supported medium32,g0.6 | 0.682066816 | 2.041458545 | 39.335206866 | FAIL P/H |
+| Supported medium32,g1.0 | 1.003847513 | 1.452397459 | 30.540527381 | FAIL P |
+
+Fixed draws use the unchanged M2-03 seed7 calibrated venue/surface, not truth poses; zero-player medium movies are not substituted. The GLOSS contact artifact is a real ten-frame2560x3600 PNG (plate/frame/matte/footprint-masked hole overlay), including players/reflections crossing a gloss1.0 pan logo. No visual sign-off is claimed. E4 court P/H+integrity wiring and decision-C fixed table are pushed in `693b4a0`, only after real rev3 bytes exist; semantic policy tests and all9 proof-helper tests pass. Developer intermediate tools:344 passed/16 ignored; workspace all-target clippy clean. Final-head E6 commands, actual exits and CI-part timings versus15/20/21-minute D-048 limits are filed in private `scratch/B/acceptance-r3/REPORT.md`; Mac/Metal evidence is not Linux CI or target timing.
+
+Known limits / NOT proven: with <=3 clean sensor patches, a coherent lighting-like majority can be accepted. The requested >=4-clean sensor-level bound also fails at the new boundary fixture. No useful e*/c*/K_safe is established on the measured rev3 set, and ambiguous true lighting changes may hold instead of tracking. A sensor-level bound would not itself imply identity or a logo-wide bound; retained budgets show potentially large bright-paint bias. Decision C: R is reported ungated/provisional; 5% remains only a reference until set from Caleb's real clips in M2-13b. On air, very glossy floors show reflection-shaped gaps in the logo until reflection handling lands (follow-up with a patent check first). Supported medium P/H, real frames, Caleb's visual sign-off, REAL-ANN-BB thresholds, Linux CI and target-hardware timing remain unproven/not accepted. No failing criterion is waived by the two aggregate suite passes.
+
+## M2-15 previous E0 stop — superseded by the qualified bound (2026-12-16)
+
+Accepted D4 head `ef10d14` is on `m2/hardwood-keyer`; E0 remains an uncommitted prototype. The revised coherent-dissent check runs the existing solve on admitted consensus outliers and uses the existing residual budget and MIN_PATCHES=4 to identify an alternative. Chroma offsets over 24 codes remain unsupported. The unsuccessful temporal rate gate and its recovery exception have been removed entirely from active code/tests. The seven specified revised E0 tests pass: prior large-difference majority cases hold, sustained ambiguity stays identity+alarm, genuine gain steps 1.25/0.80 with at most three independent occluders track immediately, three/four coherent dissenters pin the availability transition, and thirteen lighting-like patches pin the three-clean-patch limit.
+
+One new, non-ignored counterexample still falsifies the revised guarantee: identity-lit uniform wood `[400,480,520]`, with 9/10/12 patches covered by identical `[405,485,515]` and every colour key admitted. There are respectively 7/6/4 clean patches. The accepted correction is gain `[1.0148809,1,1]`, offset `[-0.95238096,5,-5]`, no hold/alarm. All 16 patches pass the existing consensus budget, so zero are rejected and the alternative check has no input. Gain error exceeds 0.01 and chroma offsets exceed 2 codes; this is not the three-clean-patch known limit. E0 stops pending a revised rule/scope, without changing that budget, loosening a tolerance or substituting another algorithm. This is a counterexample to the specified mechanism, not a universal impossibility claim.
+
+The separate floor-effects regression remains green unchanged. The two older six-identical-jersey tests are now hold-aware under the revised availability cost; all original numeric assertions still apply whenever a correction is returned. The 15 frozen and three flicker rows are rerun with unchanged revision-2 presets, with ambiguity counts and hold lengths recorded. Evidence and the incomplete-state inventory are in private `scratch/B/acceptance-r3/REPORT.md`; the name does **not** denote a third acceptance run. No acceptance input, round-3 tuning/freeze or acceptance evaluation has been opened/performed. The original two CI drafts remain staged; no failing E0 prototype is committed/pushed as a safety fix. No new retained lighting decision state, per-pixel history, learning, segmentation or dependency is added. The prior acceptance record below remains history.
+
+Decision C is settled: R is measured/reported, ungated; its 5% reference remains provisional until Caleb's real clips in M2-13b. Known limit on air: very glossy floors show reflection-shaped gaps in the logo until reflection handling lands (follow-up with a patent check first). Real frames M2-13b, Caleb's visual sign-off, REAL-ANN-BB thresholds and target-hardware timing remain unproven. D-050/SPEC consolidation, the revision-3 hold-bound sweep, E2–E6 completion and CI-part timings are not claimed while E0's safety contract is unresolved.
+
+## M2-15 previous — second acceptance complete, FAIL / not accepted (2026-12-15)
+
+Franky's D1 review replaces the original whole-graphic 95% refusal with sampleable-picture-relative texel validity, not a relaxed quality threshold. D1 is pushed in `d0eae60`: matte 51 passed/1 ignored, tools plate 13 passed, eval 12 passed/2 ignored after red regressions. A real partial-shot test writes `graphic_valid=0.500000`, skips an unseen graphic with the specified message, refuses an empty shot and preserves skipped venue bindings. Eval judges `plate_missing_in_view == 0` and reports unplated footprint pixels/fraction informationally. SPEC §10.4 and RUNBOOK describe the rule.
+
+D2 is a **second tuning round**, authorized because the first round never exercised in-footprint reflections: a protocol defect discovered at first acceptance. No acceptance frames, masks or metrics select these candidates. Fifteen fresh 12-frame/eight-player played/empty pairs are qualified and captured, with positive in-footprint reflection weight and player/logo crossings on every retained row. Actual recorded mounts confirm high-side/low-end classes selected through the existing suite camera diagnostic; every court includes floor-colour jerseys. NCAA seeds: 4204/4205/4206/4208/4213; NFHS: 4214/4216/4218/4219/4223; NBA: 4227/4231/4239/4240/4241. Nineteen rows were attempted; deficient rows were dropped before use. Per-row weights and all rejected rows remain in private `scratch/B/tuning-r2/{row-audit,attempts}.json`. NBA gloss 0.6 has only 0.010620279 reflection-weight pixels: nonzero but weak support, not broad reflection proof.
+
+The pre-sweep colour-only/Difference/Min diagnosis is in `scratch/B/tuning-r2/<court>-diagnose-table.md`; every frame is checked against the GPU, maximum difference one 16-bit code. All measured Min reflection-hole weight is attributed to a lower raw difference key or a tie, **zero** to a lower raw colour key. Attribution compares the raw centre keys and weights the resulting filtered reflection holes; ties are separate, not silently assigned. The difference half cuts the reflections on these rows. Colour-only avoids those holes but paints players. The offline sweep preserves the exact footprint, clamped nine-neighbour median, quantisation, capture and lighting fit; it adds no live state.
+
+Each court measures 208 distinct Min/Difference configurations: d_lo 0/16/24/32/64/128, d_hi 64/96/128/256/384 (hi > lo), w_c 0.5/1/2/3. Whole-set P/H feasibility precedes minimum R. Full nondominated tables (71/30/68 rows for NCAA/NFHS/NBA) and per-gloss feasible minimum R remain in `scratch/B/tuning-r2/<court>-sweep-table.md` and exact `<court>-report.json`; every measured configuration/clip is retained. **No court has a jointly passing P/H/R point in this grid.** NCAA's best P/H-feasible R is 66.049245%; NFHS and NBA have no whole-set P/H-feasible point. Their frozen diagnostic fallbacks minimize P violation, then H violation, then R; a failing H is not relabelled feasible.
+
+The chosen files were written natively through a seeded preset store at revision 2, then independently verified by native GPU `eval matte --plates` on every fresh row. Exact native-save bytes/SHA-256 are recorded **before** the one permitted second acceptance run:
+
+| Preset | Frozen mode / d_lo / d_hi / w_c | Native tuning P % | H % | R % | Why this mode / actual quality |
+|---|---|---|---|---|---|
+| NCAA | Min / 128 / 256 / 3 | 0.334222352 | 0.190460882 | 66.049245142 | Minimum R among P/H-feasible points; retains colour veto on the R tie; **FAIL R** |
+| NFHS | Difference / 128 / 256 / 3 | 0.484892793 | 15.053094003 | 35.530525150 | No P/H-feasible point; Difference has the lowest H under the P cap; **FAIL H,R** |
+| NBA | Difference / 64 / 128 / 1 | 0.429112072 | 6.293727899 | 71.767446692 | No P/H-feasible point; same best H-under-P-cap tie as Min, deterministic Difference fallback; **FAIL H,R** |
+
+| Revision-2 preset | SHA-256 |
+|---|---|
+| `syn-bb-ncaa.toml` | `a411546daec3af20a97393c3c013d7e8e21add348a9cb1ade4198246fc738b04` |
+| `syn-bb-nfhs.toml` | `145edf82299b87e6cec8190bea5641767aec700765b3433c511c7b3bb891f2a6` |
+| `syn-bb-nba.toml` | `d957ca42770fa42f2d1341c7b7865f78199f0569750191d6e1aea76ec159f128` |
+
+The freeze verifier confirms exact equality to the native saved files before and after acceptance. Freeze commit `37b7d48` was pushed and its exact origin SHA read back before step 5. Acceptance was run **exactly once per sub-suite**, with existing empty twins and new sibling `SYN-BB-PLATES/plates-r2`; all ten captures succeed and all ten clips are measured. Both native eval commands exit 1 for quality. No preset changed afterward. CI wiring/regression therefore stay staged and uncommitted; the conditional gates-part/timing step is **not run**, not claimed green. D-048 budgets are unchanged. Limits remain P <= 0.5%, H <= 2%, R <= 5%, H+R informational. Real footage, REAL-ANN-BB thresholds, target performance and Caleb's visual sign-off remain unproven.
+
+### Fresh tuning rows and pre-sweep diagnosis
+
+High-side rows have gloss 0.3/0.6/1.0; low-end rows have 0.8/1.0. Each has 12 frames and eight players. Mounts are checked from native recorded truth, not inferred from a seed label. Exact floor-colour jersey matches occur in every court's retained set. Values below are measured weights/pixel counts, not eligibility thresholds beyond D2's positive-support rule.
+
+| Court | Camera | Gloss | Seed | In-footprint sum r | Player/logo pixels |
+|---|---|---|---|---|---|
+| NCAA | high-side | 0.3 | 4204 | 279.940779736 | 232994 |
+| NCAA | high-side | 0.6 | 4205 | 40004.597848462 | 63951 |
+| NCAA | high-side | 1.0 | 4206 | 16362.713694968 | 85843 |
+| NCAA | low-end | 0.8 | 4208 | 3728.754039826 | 29358 |
+| NCAA | low-end | 1.0 | 4213 | 154136.524589781 | 9456 |
+| NFHS | high-side | 0.3 | 4214 | 669.174303807 | 103766 |
+| NFHS | high-side | 0.6 | 4216 | 15532.378286411 | 234148 |
+| NFHS | high-side | 1.0 | 4218 | 8747.111924924 | 80191 |
+| NFHS | low-end | 0.8 | 4219 | 13330.198123140 | 112243 |
+| NFHS | low-end | 1.0 | 4223 | 94516.192782434 | 56501 |
+| NBA | high-side | 0.3 | 4227 | 19242.691737232 | 199210 |
+| NBA | high-side | 0.6 | 4231 | 0.010620279 | 53398 |
+| NBA | high-side | 1.0 | 4239 | 15492.886259249 | 98831 |
+| NBA | low-end | 0.8 | 4240 | 10544.180453193 | 99790 |
+| NBA | low-end | 1.0 | 4241 | 22964.751293201 | 23552 |
+
+Before sweeping, r1 settings were measured on those rows. Each mode cell is **P / H / R, percent**. The Min attribution cell is weighted filtered R holes split by raw-centre colour-lower / difference-lower / tie; it is not a claim that a median's output always comes from its centre. Sum r is nonempty at every gloss level (gloss 1.0 pools high-side and low-end rows). Full raw values and one-code GPU comparisons are in `<court>-diagnose.json` / `.log`.
+
+| Court / gloss | Colour-only P/H/R % | Difference P/H/R % | Min P/H/R % | Min R-hole C/D/tie weights |
+|---|---|---|---|---|
+| NCAA 0.3 | 7.903306 / 0.000125 / 0 | 0.046690 / 1.462907 / 4.953760 | 0.046690 / 1.463081 / 4.953760 | 0 / 13.594595 / 0.272999 |
+| NCAA 0.6 | 11.533158 / 0 / 0 | 0.068356 / 5.836747 / 55.512365 | 0.068356 / 5.836747 / 55.512365 | 0 / 22161.547221 / 45.950982 |
+| NCAA 0.8 | 14.659494 / 0 / 0 | 0.209197 / 0.751294 / 93.566912 | 0.209197 / 0.751294 / 93.566912 | 0 / 3487.442860 / 1.437148 |
+| NCAA 1.0 | 7.167078 / 0 / 0 | 0.049554 / 0.654925 / 93.329657 | 0.049554 / 0.654925 / 93.329657 | 0 / 159106.961623 / 19.393476 |
+| NFHS 0.3 | 13.703384 / 0.125788 / 0 | 0.163519 / 61.417854 / 89.519890 | 0.163519 / 61.442064 / 89.519890 | 0 / 598.952932 / 0.091168 |
+| NFHS 0.6 | 30.485461 / 0 / 0 | 0.184558 / 2.708139 / 96.076754 | 0.184558 / 2.708139 / 96.076754 | 0 / 14917.832777 / 5.172132 |
+| NFHS 0.8 | 21.053275 / 0 / 0 | 0.018074 / 2.586148 / 94.428573 | 0.018074 / 2.586148 / 94.428573 | 0 / 12584.360775 / 3.155062 |
+| NFHS 1.0 | 10.318587 / 0 / 0 | 0.030708 / 7.290382 / 45.067998 | 0.030708 / 7.290382 / 45.067998 | 0 / 46382.473390 / 156.230631 |
+| NBA 0.3 | 25.454318 / 0.000041 / 0 | 0.056018 / 33.318298 / 80.289796 | 0.056018 / 33.318298 / 80.289796 | 0 / 15432.939956 / 16.977904 |
+| NBA 0.6 | 4.865803 / 0 / 0 | 0.015469 / 2.439151 / 65.809873 | 0.015469 / 2.439151 / 65.809873 | 0 / 0.006989 / 0 |
+| NBA 0.8 | 23.796307 / 0 / 0 | 0.042130 / 10.356318 / 90.486095 | 0.042130 / 10.356318 / 90.486095 | 0 / 9536.075597 / 4.941588 |
+| NBA 1.0 | 11.836348 / 0.000006 / 0 | 0.038554 / 10.243257 / 98.301832 | 0.038554 / 10.243257 / 98.301832 | 0 / 37798.773609 / 5.788581 |
+
+The full Pareto tables are retained without deleting dominated configurations from the raw record: `scratch/B/tuning-r2/ncaa-sweep-table.md` (71 rows), `nfhs-sweep-table.md` (30), `nba-sweep-table.md` (68); exact full configuration/row data are `<court>-sweep.json` and `<court>-report.json`. The following minima require P <= 0.5% and H <= 2% **on that gloss level's rows**, independently of whole-set feasibility. These are measured-grid minima, not a proof about every possible parameter.
+
+| Court / gloss | Best feasible mode / lo / hi / w_c | P % | H % | Lowest R % |
+|---|---|---|---|---|
+| NCAA 0.3 | Difference / 128 / 256 / 3 | 0.403084 | 0.211886 | 0 |
+| NCAA 0.6 | Difference / 64 / 256 / 3 | 0.459563 | 0.930147 | 17.108656 |
+| NCAA 0.8 | Difference / 128 / 384 / 3 | 0.465523 | 0.192120 | 62.513249 |
+| NCAA 1.0 | Difference / 128 / 256 / 2 | 0.406143 | 0.048008 | 69.799025 |
+| NFHS 0.3 | none P/H-feasible | — | — | — |
+| NFHS 0.6 | Difference / 128 / 256 / 2 | 0.427839 | 0.366526 | 54.257884 |
+| NFHS 0.8 | Difference / 128 / 384 / 2 | 0.311398 | 0.429759 | 26.375552 |
+| NFHS 1.0 | Difference / 128 / 256 / 2 | 0.279648 | 0.185108 | 9.021793 |
+| NBA 0.3 | none P/H-feasible | — | — | — |
+| NBA 0.6 | Difference / 128 / 256 / 3 | 0.288375 | 0.065554 | 0 (weak denominator) |
+| NBA 0.8 | Difference / 128 / 256 / 2 | 0.199906 | 0.343835 | 13.641708 |
+| NBA 1.0 | none P/H-feasible | — | — | — |
+
+### Second acceptance — complete measurements, FAIL
+
+P/H/H+R use F; R uses reflection weight. All sub-suite integrity counters are **zero**: hash mismatches, missing files, size mismatches, stats mismatches, unreadable frames, invalid preset, invalid plate and `plate_missing_in_view`. OCCL measures 4 clips/285 frames; GLOSS 6 clips/300 frames. An aggregate limit does not conceal a per-clip failure. Gloss 0 has zero reflection support (`n/a`, not demonstrated reflection acceptance).
+
+| Clip / total | P % | H % | H+R % | R % | F | Unplated px | Unplated % F | Quality |
+|---|---|---|---|---|---|---|---|---|
+| OCCL bb-nba-static-s2304 | 0.444161 | 0.660854 | 0.768141 | 2.128560 | 3123585 | 11790 | 0.377451 | numeric limits pass |
+| OCCL bb-ncaa-pan-s2303 | 0.153271 | 0.614196 | 0.656720 | 4.109510 | 9914004 | 17131 | 0.172796 | numeric limits pass |
+| OCCL bb-ncaa-static-s2301 | 0.573949 | 0.438138 | 0.711100 | 3.379349 | 7403040 | 10260 | 0.138592 | FAIL P |
+| OCCL bb-nfhs-mixed-s2302 | 0.138501 | 0.928992 | 1.431439 | 11.561487 | 13186047 | 21230 | 0.161004 | FAIL R |
+| **OCCL total** | **0.267114** | **0.703211** | **0.982833** | **8.050843** | **33626676** | **60411** | **0.179652** | **FAIL R** |
+| GLOSS bb-ncaa-pan-g100-s2410 | 0.006831 | 1.662764 | 11.651026 | 91.861063 | 6233376 | 10226 | 0.164052 | FAIL R |
+| GLOSS bb-ncaa-static-g0-s2401 | 0 | 0.109692 | 0.109692 | n/a | 5400900 | 9090 | 0.168305 | P/H pass; R empty |
+| GLOSS bb-ncaa-static-g100-s2404 | 1.666479 | 10.110003 | 10.113005 | 36.465900 | 10606410 | 45090 | 0.425120 | FAIL P,H,R |
+| GLOSS bb-ncaa-static-g30-s2402 | 0.221120 | 1.131722 | 1.176081 | 12.677135 | 3666420 | 13050 | 0.355933 | FAIL R |
+| GLOSS bb-ncaa-static-g60-s2403 | 3.305585 | 0.077098 | 0.123541 | 0.924874 | 6761745 | 16830 | 0.248900 | FAIL P |
+| GLOSS bb-nfhs-static-g80-s2406 | 0.044736 | 0.110322 | 4.166931 | 38.133718 | 7101960 | 13200 | 0.185864 | FAIL R |
+| **GLOSS total** | **1.035883** | **3.108865** | **5.411534** | **64.894901** | **39770811** | **107486** | **0.270264** | **FAIL P,H,R** |
+
+| Sub-suite / gloss | P % | H % | H+R % | R % | Unplated px | Unplated % F |
+|---|---|---|---|---|---|---|
+| OCCL 0.3 (all clips) | 0.267114 | 0.703211 | 0.982833 | 8.050843 | 60411 | 0.179652 |
+| GLOSS 0 | 0 | 0.109692 | 0.109692 | n/a | 9090 | 0.168305 |
+| GLOSS 0.3 | 0.221120 | 1.131722 | 1.176081 | 12.677135 | 13050 | 0.355933 |
+| GLOSS 0.6 | 3.305585 | 0.077098 | 0.123541 | 0.924874 | 16830 | 0.248900 |
+| GLOSS 0.8 | 0.044736 | 0.110322 | 4.166931 | 38.133718 | 13200 | 0.185864 |
+| GLOSS 1.0 (both cameras) | 1.052147 | 6.983193 | 10.682315 | 91.851202 | 55316 | 0.328484 |
+
+Native JSONs/logs, capture exit records and the exclusive acceptance-start marker remain in `scratch/B/acceptance-r2/`; the formatter only reads those records and never evaluates again. `docs/img/m2-15-gloss-contact-sheet.png` is the actual 1920 x 810 three-row native sheet: low-end gloss 1.0 seed 2410/frame 30, gloss 0.3 seed 2402/frame 22 and gloss 0.6 seed 2403/frame 22. Each selected frame has positive in-footprint reflection weight and player/logo pixels. All six native rows' error maps are separate `row-*-error.png` files under `scratch/B/acceptance-r2/`; PNG CRC/decompression readback and independent dimension checks pass. No visual sign-off is claimed.
+
+### Fixed-pose capture and decoder proof — wide and medium exercised
+
+The existing calibration is reused without recalibration; native recorded views and lens/field inputs match. Its venue bytes remain SHA-256 `991d0e6c43b567fe214e60b10dbfacd649248f3c2d5f344c07fe05d90cb4aaad`. `scripts/plate-synth-proof.sh` bind/capture stages succeed for both shots and both gloss levels, with each shot/gloss bound separately. Medium now writes a partial plate: graphic_valid=0.334002, region_valid=0.375002, seven patches. All native evaluations below are `venue-fixed`, integrity clean, 12 frames each; the same F is retained between original and denser medium fixtures.
+
+The reused eight-player medium movies have **zero occluder footprint**, so the existing proof table correctly exits 2 rather than calling them player-protection passes. Those measurements are preserved. To exercise the unchanged pose with actual player support, a separate 32-player medium fixture was rendered at seed 7/focal 2800/aim -11.43,0, with matching empty twins and views checked against the existing calibration. This is an additional proof fixture, **not tuning**, and no frozen preset, footprint or quality threshold changed. It supplies positive player/reflection weights but fails quality. The proof table's zero-support guard is not weakened.
+
+| Fixed-pose scope | P % | H % | H+R % | R % | F | Unplated px | Result |
+|---|---|---|---|---|---|---|---|
+| Wide g60, original eight players | 0.246079 | 0.355318 | 0.435460 | 3.913255 | 700992 | 1248 | numeric limits pass |
+| Wide g100, original eight players | 0.108641 | 0.349447 | 1.012383 | 53.886663 | 700992 | 1248 | FAIL R |
+| Medium g60, original eight players | 0 | 0 | 0 | 0 | 334476 | 2496 | NO PLAYER SUPPORT; table refuses |
+| Medium g100, original eight players | 0 | 0 | 0 | 0 | 334476 | 2496 | NO PLAYER SUPPORT; table refuses |
+| Medium g60, 32-player support fixture | 0.977879 | 24.875523 | 30.078595 | 41.521859 | 334476 | 2496 | FAIL P,H,R |
+| Medium g100, 32-player support fixture | 1.739061 | 27.824201 | 33.294238 | 43.713192 | 334476 | 2496 | FAIL P,H,R |
+
+All original four real-file-decoder `contact-sheet matte --venue --shot` commands and both denser-medium contact commands exit 0, using FFmpeg with no truth geometry/masks. Artifacts and exact stage exits remain in `scratch/B/fixed-pose-r2/` and `fixed-pose-r2-medium32/`. Original table exit 2 is the honest support refusal; supported medium table exit 1 is an honest quality failure. Wide fits use at least 22 pooled patches with no hold/alarms; denser medium has hold counts 2/4, no lighting/stale alarms and 6.416667 mean patches. None of this is real-footage, target-latency or accepted CI evidence.
+
+### Verification and remaining scope
+
+D1's red/green regression names are `capture_visibility_is_relative_to_sampleable_frames_and_checks_raster`, `capture_partial_graphic_and_sparse_patches_are_valid`, `capture_publishes_partial_skips_unseen_and_refuses_an_empty_shot`, `venue_binding_preserves_not_in_shot_graphics_and_other_shots`, `missing_files_are_deferred_until_view_but_corrupt_plates_are_not` and `missing_in_view_plate_is_judged_and_unplated_pixels_are_information`. The first two fail against the old coverage rule before the fix; the tools tests first fail for missing new helpers/counters. D1 green counts are recorded above. The expanded offline median/attribution regression also passes.
+
+Final implementation-worktree verification was actually run, **including the deferred staged CI contract**, not inferred from the first round. No production source changes follow these checks. Logs are `scratch/B/final-r2-gates.log`, `r2-final-unit.log` and `r2-final-tools-tests.log`; the exact final committed-head rerun and origin readback are recorded in the private handoff/report. Every heavy command uses the quiet guard; tests serialize fixture work and the short scratch alias avoids the historical socket-path failure without changing an API test.
+
+| Command / scope | Actual result |
+|---|---|
+| `cargo fmt --all --check`; locked workspace all-target clippy with `-D warnings` | PASS, exit 0 |
+| `cargo test -p notele-matte -p notele-tools --release --locked -- --test-threads=1` | Matte **51 passed / 1 ignored**, tools **336 passed / 9 ignored**, zero failures; matte doc tests pass |
+| `cargo test -p notele-render --release --locked keyer_plate -- --ignored --nocapture --test-threads=1` | **4 passed**, zero failures; Metal, unchanged tolerance/counter checks |
+| `bash scripts/ci-local.sh --part unit` | **PASS**, exit 0, **631 s wall** including guards; core/matte/render defaults 261/51/42 pass, 2/1/27 ignored; all 27 ignored GPU tests pass; available backend/feature checks run |
+| `bash scripts/ci-local.sh --part tools-tests` | **PASS**, exit 0, **336 passed / 9 ignored**, 523.41 s test time / **690 s wall** including guards |
+| `python3 -B -m unittest discover -s scripts -p test_plate_synth_proof.py` | **8 passed**, 0.481 s |
+| Native `lint-types` after `git add -A`, exact report readback | **foreign_geometry_types = 0**; numeric check passes; developer-class outcome correctly remains `not-run` for required CI class |
+| Proof/calibration/CI `bash -n`; worktree/cached diff checks; hygiene | PASS; **hygiene: OK (321 tracked files checked)** |
+| Read-only r2 evidence audit | PASS: all frozen native-save bytes, all Pareto counts/minima, complete acceptance sums, unchanged calibration hash, proof stage exits and native-image crop bytes/CRC/decompression |
+
+The two local CI parts are **not the gates part**, Linux CI equivalence or a court T-MATTE pass. The conditional new gates-part/timing run remains deliberately deferred because second acceptance fails. Guarded/serialized Mac wall times above do not replace D-048 baselines or budgets. Only the CI draft in `scripts/ci-local.sh` and its coupled `eval.rs` regression remain staged and uncommitted after the evidence/docs commit.
+
+**Not accepted / not proven:** full synthetic court T-MATTE quality, enabled/passing court CI and a complete new passing-stage D-048 comparison; real footage, REAL-ANN-BB threshold-setting, Caleb's visual sign-off and target throughput/latency. D1 resolves capture coverage, not the player/reflection trade-off. No post-acceptance retuning, per-pixel temporal state, invented reference, threshold change or PR is made.
+
+### History (superseded measurements retained, not deleted)
+
+- Complete first-round STATUS and decision text remain at commit `c7aa7c3`, and in private `scratch/B/status-r1.md` / `decisions-r1.md`. Earlier quiet-window checkpoints and incomplete commands are historical, not current blockers or passes. The continuous-hold park rule is three hours; no exemption is used.
+- Original g30 colour/Difference/Min comparison and palette-gap/window evidence: `scratch/B/tuning/review-*`, `palette-*/observations.json`, `palette-*/sweep.json` and `choice.json`. The 18-pair first round used 4101/4103 and had zero in-footprint reflection support; its aggregate P/H passes did not prove R or per-clip acceptance. Round 2 exists because that protocol defect was found at first acceptance.
+- First acceptance: `scratch/B/acceptance/`, including frozen r1 bytes, all colour baselines and per-clip/gloss JSONs. Six captures refused the now-replaced whole-graphic rule; partial OCCL/GLOSS reflection ratios were 33.913444483% / 94.377073425%, failures, not full-suite totals. Existing `SYN-BB-PLATES/clips` are reused; r1 `plates` are preserved beside `plates-r2`.
+- First calibrated proof and file-helper fix: `scratch/B/fixed-pose/`, including calibration comparison, original eight-player movies and observed-results JSON. Wide r1 failed R; medium r1 capture refused. The nested-lens-copy regression/fix remains committed. The second proof reuses that calibration, never re-solves it.
+- Secondary fixed-r1 diagnostics remain in `scratch/B/secondary/`: turf P/H ratios round to 0.00215/0.00496; registration offsets 0/0.25/0.5 retain their failures; NCAA STATIC flicker H=0.522252863%, NBA STATIC H=2.205624067% (**FAIL H**), four old-rule STATIC refusals. These are not new-preset acceptance or a full STATIC pass.
+- Earlier CI/timing and GPU records remain in `scratch/B/ci-timing/`, `final-unit-r2.log`, `final-tools.log`, `final-gates.log` and final-reports. The first unit attempt's socket-path failure was fixed by a shorter alias into the same active scratch directory, not an API change; rerun unit/tools passed, gates failed court capture/missing T-MATTE report. Before/partial-after stage command sums were 19.523437833/29.047140834 seconds, not a complete passing-stage comparison. D-048 budgets remain unchanged; Mac guarded wall times are not Linux CI baselines. Historical paired submission means and all intermediate verification counts remain in the archived STATUS, not repeated as final-head results here.

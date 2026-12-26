@@ -489,7 +489,13 @@ pub fn render_frame(
         *m = m.clamp(0.0, 1.0);
     }
     for r in &mut reflection {
-        *r = r.clamp(0.0, 1.0);
+        // Empty-floor plates retain fixed light highlights in the picture,
+        // but have no foreground/reflection truth support (M2-15 C1).
+        *r = if spec.empty_floor {
+            0.0
+        } else {
+            r.clamp(0.0, 1.0)
+        };
     }
     out.reflection_px = reflection.iter().filter(|&&r| r > 0.0).count() as u64;
     out.rgb = rgb;

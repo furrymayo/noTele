@@ -136,6 +136,8 @@ fn fixture() -> TestFiles {
         },
         survey_corrections: vec![],
         not_verifiable: vec![],
+        keyer: None,
+        plates: vec![],
         lenses: vec![LensReference {
             id: "optic1".into(),
             file: "lens.toml".into(),
