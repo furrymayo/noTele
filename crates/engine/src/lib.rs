@@ -1,4 +1,4 @@
-//! `notele-engine`: the video core and, later, the supervisor (SPEC §3).
+//! `notele-engine`: the video core and the supervisor (SPEC §3).
 //!
 //! The video core ([`video`], card M4-02) is the one process that touches
 //! video: it captures frames, publishes them to the frame ring, holds them
@@ -9,10 +9,17 @@
 //! one; its real-time threads never allocate, lock or do I/O once running
 //! (SPEC §3.4).
 //!
-//! The supervisor (SPEC §3.3, §15) is card M4-05 and is not in this crate
-//! yet. This crate never depends on `notele-vision`, `notele-matte` or
+//! The supervisor ([`supervisor`], card M4-05, D-067) spawns control and
+//! one render per channel, restarts them when they exit or hang (SPEC
+//! §3.3), and watches each video core through its status block without
+//! ever touching it: the core runs in its own systemd unit, so a supervisor
+//! crash or restart leaves the output ticking (§15 row S1). It has no GPU
+//! crate: it runs the render as a program, never links it.
+//!
+//! This crate never depends on `notele-vision`, `notele-matte` or
 //! `notele-render` (SPEC §16): the `lint-crates` gate checks it.
 
+pub mod supervisor;
 pub mod video;
 
 #[cfg(test)]
