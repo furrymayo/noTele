@@ -395,6 +395,7 @@ mod e2e {
                 token: Some(TOKEN.to_owned()),
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
+                state_file: None,
             },
             hub,
         )
@@ -722,6 +723,7 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
             },
             hub,
         )
@@ -757,6 +759,85 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
+    /// D-067 i, SPEC §15 C1: with `[state] file`, every TAKE and CLEAN is on
+    /// disk when its reply arrives, and a control started again on the same
+    /// show gets the take back, not held by the GPU watch.
+    #[test]
+    fn the_live_state_is_saved_before_the_reply_and_restored_at_start() {
+        let fx = Fixture::new("state");
+        let state = fx.p("state.json");
+        let start = |restore: bool| {
+            let mut control = Control::new(0);
+            let show = notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap();
+            control.load_show(0, show, None).unwrap();
+            let mut track = None;
+            if restore {
+                let r = notele_api::live::restore(&mut control, &state, 1);
+                assert!(matches!(r, notele_api::live::Restore::Restored(_)), "{r:?}");
+                let mut t = notele_api::live::LiveTrack::default();
+                t.settle(&control);
+                track = Some(t);
+            }
+            let mut hub = Hub::new(control, None, None, Some(fx.p("shows")));
+            hub.live = track;
+            Server::start(
+                ServerConfig {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    token: Some(TOKEN.to_owned()),
+                    cors_origins: Vec::new(),
+                    shm_prefix: None,
+                    state_file: Some(state.clone()),
+                },
+                hub,
+            )
+            .unwrap()
+        };
+        let read = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap()
+        };
+        let mut server = start(false);
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        // The state control starts in is written at once (nothing taken).
+        wait_until(|| state.is_file(), "the first state file");
+        assert_eq!(read()["taken"], serde_json::json!([]));
+        assert_eq!(read()["show"], "E2E");
+        // TAKE: on disk when the reply is.
+        let (s, v) = http.post("/api/v1/graphics/logo/take", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(read()["taken"], serde_json::json!([1001]));
+        assert_eq!(read()["output"], "normal");
+        server.stop();
+        drop(server);
+        // A restarted control on the same show: the logo is still taken.
+        let mut server = start(true);
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let (_, v) = http.get("/api/v1/graphics");
+        assert_eq!(v[0]["taken"], true, "{v}");
+        let (_, alarms) = http.get("/api/v1/alarms");
+        assert!(
+            !alarms.to_string().contains("state_not_restored"),
+            "{alarms}"
+        );
+        // CLEAN (no core here: noted, never refused) is saved too.
+        let (s, v) = http.post("/api/v1/output/clean", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(read()["output"], "clean");
+        assert_eq!(read()["taken"], serde_json::json!([]));
+        // No partial or temporary file is left beside it.
+        let names: Vec<String> = std::fs::read_dir(fx.dir.clone())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("state"))
+            .collect();
+        assert_eq!(names, ["state.json"]);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
     /// Review round 1 F1: on the default token-less loopback bind, a web
     /// page open in a browser on the control host must not be able to drive
     /// the API or read the event socket. Browsers send `Origin` on every
@@ -774,6 +855,7 @@ mod e2e {
                 token: None,
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
+                state_file: None,
             },
             hub,
         )
@@ -972,6 +1054,7 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
             },
             hub,
         )
@@ -1106,6 +1189,7 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
             },
             hub,
         )
@@ -1190,6 +1274,7 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
             },
             hub,
         )

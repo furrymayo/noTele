@@ -535,6 +535,9 @@ pub struct Hub {
     pub turns: Arc<CoreTurns>,
     /// Event socket subscribers.
     pub subscribers: Vec<mpsc::Sender<String>>,
+    /// The live take state's change tracker when it is saved (`[state]
+    /// file`, D-067 i).
+    pub live: Option<crate::live::LiveTrack>,
     /// Last published views, to push only on change.
     last_state: Option<Value>,
     last_alarms: Option<Value>,
@@ -555,10 +558,19 @@ impl Hub {
             shows_dir,
             turns: Arc::new(CoreTurns::default()),
             subscribers: Vec::new(),
+            live: None,
             last_state: None,
             last_alarms: None,
             last_event_seq: 0,
         }
+    }
+
+    /// The live state to save if it changed since the last call, with its
+    /// generation (D-067 i). Call under the hub lock after a request or a
+    /// poll; write it after releasing the lock ([`crate::live::StateSaver`]).
+    pub fn live_change(&mut self) -> Option<(u64, crate::live::LiveState)> {
+        let track = self.live.as_mut()?;
+        track.change(&self.control)
     }
 
     /// Sends the current scene to the render(s); called after any change.

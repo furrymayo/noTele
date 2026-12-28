@@ -119,6 +119,46 @@ pub struct LoadedShow {
     pub graphics: Vec<ShowGraphic>,
     pub images: Vec<SceneImage>,
     pub thresholds: GateThresholds,
+    /// SHA-256 over everything the show was loaded from: the show file's,
+    /// the sport file's and each graphics file's text, in order, and each
+    /// image's SHA-256 ([`ShowDigest`]). Control's live state is restored
+    /// only onto a show with the same digest (D-067 i).
+    pub digest: [u8; 32],
+}
+
+/// Builds [`LoadedShow::digest`]: each piece is fed with a label and its
+/// length, so moving bytes between pieces changes the digest.
+#[derive(Clone, Debug)]
+pub struct ShowDigest(hash::Sha256);
+
+impl Default for ShowDigest {
+    fn default() -> Self {
+        ShowDigest::new()
+    }
+}
+
+impl ShowDigest {
+    pub fn new() -> ShowDigest {
+        let mut h = hash::Sha256::new();
+        h.update(b"notele-show-digest/1");
+        ShowDigest(h)
+    }
+
+    pub fn piece(&mut self, label: &str, bytes: &[u8]) {
+        self.0.update(&(label.len() as u64).to_le_bytes());
+        self.0.update(label.as_bytes());
+        self.0.update(&(bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> [u8; 32] {
+        self.0.finish()
+    }
+}
+
+/// Lower-case hex of a digest.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn line_col(text: &str, offset: usize) -> (u32, u32) {
@@ -333,12 +373,20 @@ pub fn load_show(show_path: &Path) -> Result<LoadedShow, ShowErrors> {
     let text = read_text(show_path, "show file")?;
     let file = ShowFile::from_toml_str(&origin, &text)?;
     let dir = show_path.parent().unwrap_or(Path::new("."));
-    load_show_from(show_path, dir, &file)
+    load_show_from(show_path, dir, &file, &text)
 }
 
-fn load_show_from(show_path: &Path, dir: &Path, file: &ShowFile) -> Result<LoadedShow, ShowErrors> {
+fn load_show_from(
+    show_path: &Path,
+    dir: &Path,
+    file: &ShowFile,
+    show_text: &str,
+) -> Result<LoadedShow, ShowErrors> {
+    let mut digest = ShowDigest::new();
+    digest.piece("show", show_text.as_bytes());
     let sport_path = dir.join(&file.sport);
     let sport_text = read_text(&sport_path, "sport file")?;
+    digest.piece("sport", sport_text.as_bytes());
     let options = LoadOptions {
         preset: file.preset.clone(),
         overrides: Vec::new(),
@@ -371,6 +419,7 @@ fn load_show_from(show_path: &Path, dir: &Path, file: &ShowFile) -> Result<Loade
                 continue;
             }
         };
+        digest.piece("graphics", gtext.as_bytes());
         let gfile = match GraphicsFile::from_toml_str(&full.display().to_string(), &gtext, &sport) {
             Ok(g) => g,
             Err(e) => {
@@ -461,6 +510,9 @@ fn load_show_from(show_path: &Path, dir: &Path, file: &ShowFile) -> Result<Loade
     if !problems.is_empty() {
         return Err(ShowErrors { problems });
     }
+    for im in &images {
+        digest.piece("image", &im.sha256);
+    }
     let thresholds = sport.gate_thresholds();
     Ok(LoadedShow {
         name: file.name.clone(),
@@ -470,6 +522,7 @@ fn load_show_from(show_path: &Path, dir: &Path, file: &ShowFile) -> Result<Loade
         graphics,
         images,
         thresholds,
+        digest: digest.finish(),
     })
 }
 

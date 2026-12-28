@@ -297,6 +297,12 @@ pub struct Control {
     /// while the render is caught up. `scene_not_applied` is raised when
     /// the oldest is older than [`SCENE_APPLY_GRACE`].
     unapplied: VecDeque<(u64, u64)>,
+    /// Why the live state was not restored at start (D-067 i; alarm
+    /// `state_not_restored` until the next change of the scene).
+    state_not_restored: Option<String>,
+    /// Why the last live-state write failed (alarm `state_not_saved` until
+    /// a write succeeds).
+    state_not_saved: Option<String>,
 }
 
 impl Control {
@@ -315,6 +321,8 @@ impl Control {
             started_ms: now_ms,
             gpu: GpuView::default(),
             unapplied: VecDeque::new(),
+            state_not_restored: None,
+            state_not_saved: None,
         }
     }
 
@@ -322,6 +330,9 @@ impl Control {
     /// has until [`SCENE_APPLY_GRACE`] from now to report it.
     fn bump_revision(&mut self, now_ms: u64) {
         self.revision += 1;
+        // The operator has acted since a refused restore: what is taken now
+        // is theirs, and the next save records it.
+        self.state_not_restored = None;
         if !self.render.connected {
             return;
         }
@@ -680,6 +691,103 @@ impl Control {
         self.normal(now_ms, None)
     }
 
+    /// Restores a saved live state at start (D-067 i), after the autoload
+    /// show: only onto the same show (name and digest), only graphics the
+    /// show has, and graphics taken only with the output normal. A restored
+    /// take is not a new TAKE: it was on air before the restart, so the GPU
+    /// watch (`gpu_slow`, `gpu_settling`) does not hold it; nothing else is
+    /// bypassed. Returns what was restored, or why not (the caller raises
+    /// `state_not_restored` with [`Control::note_not_restored`]).
+    pub fn restore_live(
+        &mut self,
+        now_ms: u64,
+        saved: &crate::live::LiveState,
+    ) -> Result<String, String> {
+        let Some(show) = self.show.as_ref() else {
+            return Err(format!(
+                "no show is loaded, the saved state is for show `{}`",
+                saved.show
+            ));
+        };
+        if show.name != saved.show {
+            return Err(format!(
+                "the saved state is for show `{}`, the loaded show is `{}`",
+                saved.show, show.name
+            ));
+        }
+        if show.digest != saved.show_digest {
+            return Err(format!(
+                "show `{}` changed since the state was saved (digest {} now, {} saved)",
+                show.name,
+                crate::show::hex(&show.digest[..4]),
+                crate::show::hex(&saved.show_digest[..4])
+            ));
+        }
+        let ids: BTreeSet<GraphicId> = saved.taken.iter().map(|&n| GraphicId(n)).collect();
+        if let Some(missing) = ids
+            .iter()
+            .find(|id| !show.graphics.iter().any(|g| g.graphic.id == **id))
+        {
+            return Err(format!(
+                "the saved state takes graphic {}, which show `{}` does not have",
+                missing.0, show.name
+            ));
+        }
+        if saved.output == OutputMode::Clean && !ids.is_empty() {
+            return Err("the saved state is clean with graphics taken".to_owned());
+        }
+        self.output = saved.output;
+        self.taken = ids;
+        self.bump_revision(now_ms);
+        let what = format!(
+            "restored the live state: output {}, taken {}",
+            self.output.as_str(),
+            if self.taken.is_empty() {
+                "none".to_owned()
+            } else {
+                self.taken
+                    .iter()
+                    .map(|id| format!("{} ({})", id.0, self.graphic_name(*id)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        self.log(now_ms, "state", what.clone());
+        Ok(what)
+    }
+
+    /// The saved live state was not restored at start, and why.
+    pub fn note_not_restored(&mut self, now_ms: u64, why: String) {
+        self.log(
+            now_ms,
+            "state",
+            format!("live state not restored: {why}; every graphic starts out"),
+        );
+        self.state_not_restored = Some(why);
+    }
+
+    /// The result of a live-state write.
+    pub fn note_state_saved(&mut self, now_ms: u64, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                if self.state_not_saved.take().is_some() {
+                    self.log(now_ms, "state", "live state saved again".to_owned());
+                }
+            }
+            Err(e) => {
+                if self.state_not_saved.as_deref() != Some(e.as_str()) {
+                    self.log(now_ms, "state", format!("live state not saved: {e}"));
+                }
+                self.state_not_saved = Some(e);
+            }
+        }
+    }
+
+    /// Why the last live-state write failed, if it did.
+    pub fn state_not_saved(&self) -> Option<&str> {
+        self.state_not_saved.as_deref()
+    }
+
     /// Records a video-core reply or push.
     pub fn note_vcore(&mut self, now_ms: u64, status: Option<VcoreStatus>) {
         let was = self.vcore.connected;
@@ -1017,6 +1125,24 @@ impl Control {
                     } else {
                         "TAKE is allowed (refuse_take = false)".to_owned()
                     },
+                ),
+            });
+        }
+        if let Some(why) = &self.state_not_restored {
+            out.push(Alarm {
+                code: "state_not_restored",
+                severity: "amber",
+                message: format!(
+                    "the live state was not restored at start ({why}): every graphic started out; TAKE what should be on air"
+                ),
+            });
+        }
+        if let Some(e) = &self.state_not_saved {
+            out.push(Alarm {
+                code: "state_not_saved",
+                severity: "amber",
+                message: format!(
+                    "the live state could not be saved ({e}): a control restart would not restore what is taken"
                 ),
             });
         }
@@ -1529,6 +1655,7 @@ pub(crate) mod tests {
                 },
             ],
             images: Vec::new(),
+            digest: [7; 32],
         }
     }
 

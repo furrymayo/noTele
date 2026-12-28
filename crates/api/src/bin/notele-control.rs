@@ -9,19 +9,26 @@
 //! `--check` loads the config, the token file and the autoload show (if
 //! any), prints what it found and exits without binding anything.
 //!
+//! With `[state] file` (D-067 i) it restores the live take state after the
+//! autoload show, when the show's name and digest match the saved ones;
+//! otherwise it says why, raises `state_not_restored` and starts with every
+//! graphic out. A restored CLEAN is sent to the video core again
+//! (MIX_DISABLE) once the server runs.
+//!
 //! Exit 0 when the run ended normally; 2 on a configuration or start error.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use notele_api::api::Hub;
+use notele_api::api::{CoreTurns, Hub, Pending, Turn, run_core};
 use notele_api::config::{ControlConfig, read_token};
 use notele_api::gpu::{GpuSampler, read_nvidia_smi};
+use notele_api::live::{LiveTrack, Restore, restore};
 use notele_api::render_link::RenderLink;
 use notele_api::server::{Server, ServerConfig, log};
 use notele_api::show::load_show;
-use notele_api::state::Control;
+use notele_api::state::{Control, OutputMode};
 use notele_api::vcore::VcoreClient;
 
 struct Args {
@@ -86,6 +93,24 @@ fn run() -> Result<(), String> {
             // A refused show is not a start failure: the process serves the
             // API with no show and the alarm `no_show` (SPEC §15 S4).
             Err(e) => log(&format!("autoload: show `{name}` refused:\n{e}")),
+        }
+    }
+    // The live take state (D-067 i), after the autoload show. `--check`
+    // only reports what a start would do.
+    let mut restored = false;
+    if let Some(p) = &cfg.state_file {
+        match restore(&mut control, p, now) {
+            Restore::NoFile => log(&format!(
+                "live state: no file at {} yet; every graphic starts out",
+                p.display()
+            )),
+            Restore::Restored(what) => {
+                restored = true;
+                log(&format!("live state: {what} (from {})", p.display()));
+            }
+            Restore::Refused(why) => log(&format!(
+                "live state NOT restored ({why}); every graphic starts out (alarm state_not_restored)"
+            )),
         }
     }
     if args.check {
@@ -154,16 +179,28 @@ fn run() -> Result<(), String> {
         }
         None => None,
     };
-    let hub = Hub::new(control, vcore, render, cfg.shows_dir.clone());
+    let restored_clean = restored && control.output() == OutputMode::Clean;
+    let mut hub = Hub::new(control, vcore, render, cfg.shows_dir.clone());
+    if cfg.state_file.is_some() && restored {
+        // The file already holds this state: nothing to write until it
+        // changes.
+        let mut track = LiveTrack::default();
+        track.settle(&hub.control);
+        hub.live = Some(track);
+    }
     let mut server = Server::start(
         ServerConfig {
             bind: cfg.bind,
             token,
             cors_origins: cfg.cors_origins.clone(),
             shm_prefix: cfg.shm_prefix.clone(),
+            state_file: cfg.state_file.clone(),
         },
         hub,
     )?;
+    if restored_clean {
+        reassert_clean(&server);
+    }
     log(&format!(
         "listening on http://{}/api/v1 (openapi: /api/v1/openapi.json)",
         server.local_addr
@@ -179,6 +216,32 @@ fn run() -> Result<(), String> {
         None => server.wait(),
     }
     Ok(())
+}
+
+/// A restored CLEAN: the video core is the authority for the mix and may
+/// have been restarted meanwhile, so MIX_DISABLE is sent again, in the
+/// requests' turn order and outside the hub lock like a CLEAN press.
+fn reassert_clean(server: &Server) {
+    let (ticket, vcore) = match server.hub.lock() {
+        Ok(h) => (CoreTurns::draw(&h.turns), h.vcore.clone()),
+        Err(_) => return,
+    };
+    let pending = Pending::MixDisable { changed: false };
+    let result = {
+        let _turn = Turn::take(ticket);
+        run_core(vcore.as_ref(), &pending)
+    };
+    match &result {
+        Ok(_) => log("live state: CLEAN restored and sent to the video core again (mix disabled)"),
+        Err(e) => log(&format!(
+            "live state: CLEAN restored but the video core did not confirm the mix disable: {e}"
+        )),
+    }
+    if let Ok(mut h) = server.hub.lock() {
+        let now = notele_api::now_ms();
+        let _ = h.finish(pending, result, now);
+        h.push_events(now);
+    }
 }
 
 fn main() -> ExitCode {

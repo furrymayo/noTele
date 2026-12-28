@@ -7,6 +7,7 @@
 
 use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -19,6 +20,7 @@ use notele_ipc::{ProcessRole, StatusWriter};
 use crate::api::{Hub, Step, Turn, api_path, run_core};
 use crate::gpu::Sampler;
 use crate::http::{Request, Response, read_request, write_response};
+use crate::live::{LiveState, LiveTrack, StateSaver};
 use crate::ws::{
     Incoming, MessageReader, WsError, handshake_response, write_close, write_pong, write_text,
 };
@@ -35,6 +37,8 @@ pub const VCORE_PERIOD: Duration = Duration::from_millis(100);
 pub const RENDER_PERIOD: Duration = Duration::from_millis(10);
 /// Event socket `metrics` period.
 pub const METRICS_PERIOD: Duration = Duration::from_secs(1);
+/// How often a failed live-state write is tried again (D-067 i).
+pub const STATE_RETRY: Duration = Duration::from_secs(1);
 
 /// What the server needs to run.
 pub struct ServerConfig {
@@ -49,6 +53,10 @@ pub struct ServerConfig {
     /// no browser page may call the API.
     pub cors_origins: Vec<String>,
     pub shm_prefix: Option<String>,
+    /// The live take state file (`[state] file`, D-067 i): written after
+    /// every request that changes what is taken or the output mode, before
+    /// the reply and off the hub lock. `None`: not saved.
+    pub state_file: Option<PathBuf>,
 }
 
 /// A running server.
@@ -66,12 +74,14 @@ struct Shared {
     cors_origins: Vec<String>,
     stop: Arc<AtomicBool>,
     connections: AtomicUsize,
+    /// The live-state writer, behind its own lock (never the hub's).
+    saver: Option<Arc<Mutex<StateSaver>>>,
 }
 
 impl Server {
     /// Binds and starts the threads. Fails if the port or the status block
     /// cannot be had.
-    pub fn start(cfg: ServerConfig, hub: Hub) -> Result<Server, String> {
+    pub fn start(cfg: ServerConfig, mut hub: Hub) -> Result<Server, String> {
         let listener =
             TcpListener::bind(cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
         let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -91,6 +101,14 @@ impl Server {
             }
             None => None,
         };
+        let saver = cfg
+            .state_file
+            .map(|p| Arc::new(Mutex::new(StateSaver::new(p))));
+        if saver.is_some() && hub.live.is_none() {
+            // Nothing restored: the first poll writes the state control
+            // starts in over whatever the file held (crate::live).
+            hub.live = Some(LiveTrack::default());
+        }
         let hub = Arc::new(Mutex::new(hub));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
@@ -99,6 +117,7 @@ impl Server {
             cors_origins: cfg.cors_origins,
             stop: stop.clone(),
             connections: AtomicUsize::new(0),
+            saver: saver.clone(),
         });
         let accept_shared = shared.clone();
         let accept_thread = std::thread::Builder::new()
@@ -109,7 +128,7 @@ impl Server {
         let poll_stop = stop.clone();
         let poll_thread = std::thread::Builder::new()
             .name("notele-poll".into())
-            .spawn(move || poll_loop(poll_hub, poll_stop, status))
+            .spawn(move || poll_loop(poll_hub, poll_stop, status, saver))
             .map_err(|e| e.to_string())?;
         Ok(Server {
             local_addr,
@@ -377,16 +396,18 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
         // it (a stalled core must not hold up /health or the next CLEAN's
         // render publish), in request order; then the reply step.
         let now = crate::now_ms();
-        let step = {
+        let (step, mut save) = {
             let Some(mut hub) = lock_hub(shared, &mut writer) else {
                 return;
             };
             let step = hub.begin(&req, path, now);
             hub.push_events(now);
-            match step {
+            let save = hub.live_change();
+            let step = match step {
                 Step::Done(r, o) => Ok((r, o)),
                 Step::Core { pending, ticket } => Err((pending, ticket, hub.vcore.clone())),
-            }
+            };
+            (step, save)
         };
         let mut t_core = None;
         let (resp, outcome) = match step {
@@ -404,9 +425,17 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
                 };
                 let out = hub.finish(pending, result, now);
                 hub.push_events(now);
+                if let Some(s) = hub.live_change() {
+                    save = Some(s);
+                }
                 out
             }
         };
+        // The live state is on disk before the reply says the request was
+        // done (D-067 i), written outside the hub lock.
+        if let (Some(saver), Some((generation, state))) = (&shared.saver, &save) {
+            persist(saver, &shared.hub, *generation, state);
+        }
         let t_handled = Instant::now();
         let resp = with_cors(resp, origin.as_deref(), false);
         let written = write_response(&mut writer, &resp, close);
@@ -525,7 +554,29 @@ fn serve_events(mut reader: BufReader<TcpStream>, mut writer: TcpStream, shared:
     }
 }
 
-fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<StatusWriter>) {
+/// Writes one live state (newest generation only) and tells control how it
+/// went; the hub is locked again only to report a failure or a recovery.
+fn persist(saver: &Mutex<StateSaver>, hub: &Mutex<Hub>, generation: u64, state: &LiveState) {
+    let r = match saver.lock() {
+        Ok(mut s) => s.save(generation, state).map(|_| ()),
+        Err(_) => Err("the state writer's lock is poisoned".to_owned()),
+    };
+    if let Ok(mut h) = hub.lock()
+        && (r.is_err() || h.control.state_not_saved().is_some())
+    {
+        let now = crate::now_ms();
+        h.control.note_state_saved(now, r);
+        h.push_events(now);
+    }
+}
+
+fn poll_loop(
+    hub: Arc<Mutex<Hub>>,
+    stop: Arc<AtomicBool>,
+    mut status: Option<StatusWriter>,
+    saver: Option<Arc<Mutex<StateSaver>>>,
+) {
+    let mut last_state_try = Instant::now();
     let mut last_vcore = Instant::now() - VCORE_PERIOD;
     let mut last_metrics = Instant::now();
     let mut last_status = Instant::now() - Duration::from_millis(100);
@@ -558,7 +609,7 @@ fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<Sta
                 let _ = vc.poll();
             }
         }
-        {
+        let save = {
             let Ok(mut h) = hub.lock() else {
                 return;
             };
@@ -621,6 +672,17 @@ fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<Sta
                     .map_or(0, |s| u64::from(s.mem_clock_mhz));
                 let _ = w.beat(run, 1, None, &counters);
             }
+            // The first state after start, and a failed write once a second.
+            if h.control.state_not_saved().is_some() && last_state_try.elapsed() >= STATE_RETRY {
+                last_state_try = Instant::now();
+                if let Some(t) = h.live.as_mut() {
+                    t.forget();
+                }
+            }
+            h.live_change()
+        };
+        if let (Some(saver), Some((generation, state))) = (&saver, &save) {
+            persist(saver, &hub, *generation, state);
         }
         std::thread::sleep(RENDER_PERIOD);
     }

@@ -27,6 +27,9 @@
 //! [status]
 //! shm_prefix = "ntl"             # optional: write the control status block (SPEC §13.3)
 //!
+//! [state]                        # optional: the live take state (D-067 i)
+//! file = "/var/lib/notele/control-state.json"   # saved after every TAKE/OUT/CLEAN/NORMAL/load, restored at start
+//!
 //! [gpu]                          # optional: the GPU clock watch (card t_18ac951a, D-058)
 //! sampler = "nvidia-smi"         # or "none"
 //! min_mem_clock_mhz = 6000       # below this: alarm gpu_slow (red); justify it in a comment
@@ -65,6 +68,9 @@ pub struct ControlConfig {
     pub shm_prefix: Option<String>,
     /// The GPU clock watch (`[gpu]`); `None` = no watch.
     pub gpu: Option<GpuWatch>,
+    /// The live take state file (`[state] file`, D-067 i); `None` = not
+    /// saved, nothing restored (every graphic starts out).
+    pub state_file: Option<PathBuf>,
 }
 
 /// `[gpu] period_ms` default: one reading every 2 s.
@@ -92,6 +98,7 @@ impl Default for ControlConfig {
             autoload: None,
             shm_prefix: None,
             gpu: None,
+            state_file: None,
         }
     }
 }
@@ -368,6 +375,18 @@ impl ControlConfig {
                         cfg.gpu = gpu_table(t, k.span(), &mut sink);
                     }
                 }
+                "state" => {
+                    if let Some(t) = table(v, "state", &mut sink) {
+                        for (k2, v2) in t.iter() {
+                            match k2.get_ref().as_ref() {
+                                "file" => {
+                                    cfg.state_file = string(v2, "state.file", &mut sink).map(rel);
+                                }
+                                other => sink.at(k2.span(), format!("unknown key `state.{other}`")),
+                            }
+                        }
+                    }
+                }
                 other => sink.at(k.span(), format!("unknown key `{other}`")),
             }
         }
@@ -566,6 +585,29 @@ mod tests {
         assert_eq!(c.shows_dir, Some(PathBuf::from("/etc/notele/shows")));
         assert_eq!(c.autoload.as_deref(), Some("court-a"));
         assert_eq!(c.shm_prefix.as_deref(), Some("ntl"));
+        assert_eq!(c.state_file, None);
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"run/state.json\"\n",
+            Path::new("/etc/notele"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.state_file,
+            Some(PathBuf::from("/etc/notele/run/state.json"))
+        );
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"\"\npath = 1\n",
+            Path::new("/x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("c.toml:4:8: state.file: expected a non-empty string"),
+            "{e}"
+        );
+        assert!(e.contains("c.toml:5:1: unknown key `state.path`"), "{e}");
         // Defaults.
         let c = ControlConfig::from_toml_str(
             "c.toml",

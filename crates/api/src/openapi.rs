@@ -246,7 +246,7 @@ fn schemas() -> Value {
             "properties": {
                 "count": { "type": "integer" }, "unseen": { "type": "integer" },
                 "alarms": { "type": "array", "items": { "type": "object", "properties": {
-                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held", "image_refused", "render_degraded", "gpu_slow", "gpu_unread"] },
+                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held", "image_refused", "render_degraded", "gpu_slow", "gpu_unread", "state_not_restored", "state_not_saved"] },
                     "severity": { "type": "string", "enum": ["red", "amber"] },
                     "message": { "type": "string" }, "seen": { "type": "boolean" } } } }
             }
