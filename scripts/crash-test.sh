@@ -1,0 +1,522 @@
+#!/usr/bin/env bash
+# scripts/crash-test.sh: T-CRASH on file I/O under the systemd units
+# (docs/ACCEPTANCE.md T-CRASH, docs/SPEC.md §3.3, §15 rows R1, C1, S1;
+# D-067 j), and with --only vcore the T-VCORE file probe of D-067 h.
+#
+# Linux with a user systemd manager only. It never builds: the release
+# binaries must be in --bin-dir. It refuses to start while any notele-*
+# process of this user runs or any notele unit is installed or active.
+#
+# What it does:
+#   1. makes a scratch installation in --out: configs (video core in
+#      RealTime on a file input, control with its own port, token, [state]
+#      file and the first-use [gpu] watch, the synthetic venue's floor logo
+#      as the autoload show, the supervisor with the render argv of the
+#      first-use dry run), the units rendered by install-units.sh into
+#      --out/units and linked into the user manager (unlinked on exit);
+#   2. the input: the clip transcoded once to ProRes 422 HQ and looped with
+#      `ffmpeg -stream_loop K -i clip -c copy` to the longest case (the
+#      synthetic clips are 30 frames of v210, 5.5 MB a frame; a v210 loop
+#      of a whole case would be hundreds of GB), deleted on exit;
+#   3. a baseline: 60 s with no event and the output a ProRes HQ file in
+#      --out. Zero late or missed output frames: every case writes its
+#      output to a file (deleted after the case); otherwise the output is
+#      `null` and summary.txt says why;
+#   4. every case: `systemctl --user start notele.target` (the GPU
+#      keep-alive and the go-live gate come up as units, never by hand),
+#      wait until control would accept TAKE, TAKE the logo through the
+#      API, wait until it is fully visible (render status counter 9
+#      advancing), `notele-supervisor sample` for the whole case, then
+#      --rounds events, each stamped with `notele-supervisor clock` just
+#      before the signal, each after the previous one has recovered plus a
+#      random 2 to 4 s, and (render and control cases) only once the child
+#      has run 11 s, so each event meets the SPEC §3.3 back-off reset and
+#      measures recovery, not the back-off; then the core runs to the end
+#      of its frame budget and writes frames.csv, and the target is
+#      stopped;
+#   5. scripts/crash-test-report.py writes rounds.csv (one row per round,
+#      failures included) and summary.txt, and gives the exit code.
+#
+# Cases (--only picks a group; default: every group but vcore):
+#   render      render-kill (SIGKILL), render-stop (SIGSTOP)
+#   control     control-kill, control-stop
+#   supervisor  supervisor-kill (SIGKILL of its main process),
+#               supervisor-stop (SIGSTOP: the systemd watchdog kills it)
+#   systemd     systemctl-restart (`systemctl --user restart
+#               notele-supervisor`), systemctl-stop-start (stop, start 5 s
+#               later), systemctl-kill-main (`systemctl --user kill -s KILL
+#               --kill-whom=main notele-supervisor`)
+#   vcore       vcore-kill (SIGKILL of the core's main process), vcore-stop
+#               (SIGSTOP for 1 s, then SIGCONT): reported values (D-067 h)
+#
+# Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
+#          [--input file] [--bin-dir <dir>] [--clip <clip.mov>] [--out <dir>]
+#          [--port <n>] [--prefix <p>]
+#   --bin-dir  release binaries (default target/release): notele-video
+#              (built with --features file), notele-supervisor,
+#              notele-control, notele-render (--features process)
+#   --clip     the input clip (default $NOTELE_DATA/synvenue/med-a/clip.mov,
+#              NOTELE_DATA default ~/notele-data); the venue, keyer and shot
+#              are the synthetic venue's, as in first-use-dryrun.sh
+#   --out      the run directory (default target/crash-test/<UTC time>)
+#   --port     the control API port (default 8790)
+#   --prefix   the shared-memory prefix (default crash)
+# Exit: 0 every round passed; 1 a threshold failed (rounds.csv says which);
+# 2 usage; 3 NOT RUN (not Linux, no user systemd, a binary, tool or data
+# file missing, another notele process or unit present, too little disk);
+# 4 infrastructure failure (the engine did not come up, TAKE was never
+# ready, the report could not be made); 130/143 interrupted.
+set -euo pipefail
+
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rounds) rounds="$2"; shift 2 ;;
+    --systemd) systemd=1; shift ;;
+    --only) only="$2"; shift 2 ;;
+    --input) input="$2"; shift 2 ;;
+    --bin-dir) bin_dir="$2"; shift 2 ;;
+    --clip) clip="$2"; shift 2 ;;
+    --out) out="$2"; shift 2 ;;
+    --port) port="$2"; shift 2 ;;
+    --prefix) prefix="$2"; shift 2 ;;
+    -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
+    *) echo "crash-test: unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+if [ "$(uname -s)" != Linux ]; then
+  echo "crash-test: NOT RUN: needs Linux with a user systemd manager (this host is $(uname -s)); nothing was started"
+  exit 3
+fi
+[[ "$rounds" =~ ^[1-9][0-9]*$ ]] || { echo "crash-test: --rounds needs a whole number above 0" >&2; exit 2; }
+[ "$systemd" -eq 1 ] || { echo "crash-test: --systemd is required: the test runs under the SPEC §3.3 units only (D-067 j)" >&2; exit 2; }
+[[ "$port" =~ ^[0-9]+$ ]] || { echo "crash-test: --port needs a number" >&2; exit 2; }
+[[ "$prefix" =~ ^[a-z0-9]{1,8}$ ]] || { echo "crash-test: --prefix: 1 to 8 of [a-z0-9]" >&2; exit 2; }
+if [ "$input" != file ]; then
+  echo "crash-test: NOT RUN: --input $input: only file input is built here (NDI input is card M4-12's)"
+  exit 3
+fi
+case "${only:-default}" in
+  default) cases="render-kill render-stop control-kill control-stop supervisor-kill supervisor-stop systemctl-restart systemctl-stop-start systemctl-kill-main" ;;
+  render) cases="render-kill render-stop" ;;
+  control) cases="control-kill control-stop" ;;
+  supervisor) cases="supervisor-kill supervisor-stop" ;;
+  systemd) cases="systemctl-restart systemctl-stop-start systemctl-kill-main" ;;
+  vcore) cases="vcore-kill vcore-stop" ;;
+  *) echo "crash-test: --only: render, control, supervisor, systemd or vcore" >&2; exit 2 ;;
+esac
+
+cd "$(dirname "$0")/.."
+repo=$(pwd -P)
+bin_dir=$(cd "${bin_dir:-target/release}" 2> /dev/null && pwd -P) || { echo "crash-test: NOT RUN: no binary directory ${bin_dir:-target/release} (build the release binaries first; this script never builds)"; exit 3; }
+data="${NOTELE_DATA:-$HOME/notele-data}"
+syn="$data/synvenue"
+shot=med-a
+venue="$syn/venue/venue.toml"
+keyer="$syn/keyer.toml"
+clip="${clip:-$syn/$shot/clip.mov}"
+run_id=$(date -u +%Y%m%dT%H%M%SZ)
+out="${out:-$repo/target/crash-test/$run_id}"
+uid=$(id -u)
+not_run() { echo "crash-test: NOT RUN: $1"; exit 3; }
+
+# --- before anything starts ----------------------------------------------------
+for t in systemctl ffmpeg ffprobe python3 curl awk pgrep ps df; do
+  command -v "$t" > /dev/null 2>&1 || not_run "$t is not on PATH"
+done
+systemctl --user show-environment > /dev/null 2>&1 || not_run "no user systemd manager for this account (systemctl --user does not answer)"
+for b in notele-video notele-supervisor notele-control notele-render; do
+  [ -x "$bin_dir/$b" ] || not_run "$bin_dir/$b missing (build: cargo build --release -p notele-engine --features file --bin notele-video --bin notele-supervisor; -p notele-render --features process --bin notele-render; -p notele-api --bin notele-control)"
+done
+for f in "$venue" "$keyer" "$clip" "$repo/data/sports/basketball.toml"; do
+  [ -r "$f" ] || not_run "missing data file $f"
+done
+if pgrep -u "$uid" '^notele-' > /dev/null; then
+  not_run "notele processes of this user are running: $(pgrep -u "$uid" -a '^notele-' | tr '\n' ';')"
+fi
+if [ -n "$(systemctl --user list-units 'notele*' --all --no-legend --plain --state=active,activating,deactivating,reloading 2> /dev/null)" ]; then
+  not_run "notele units are active for this user: stop them first (systemctl --user list-units 'notele*')"
+fi
+if [ -n "$(systemctl --user list-unit-files 'notele*' --no-legend 2> /dev/null)" ]; then
+  not_run "notele unit files are installed for this user; uninstall them first (scripts/install-units.sh --uninstall)"
+fi
+if curl -s -m 1 -o /dev/null "http://127.0.0.1:$port/health"; then
+  not_run "something answers on port $port: choose another --port"
+fi
+clip_frames=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$clip" | head -n 1)
+[[ "$clip_frames" =~ ^[0-9]+$ ]] && [ "$clip_frames" -gt 0 ] || not_run "ffprobe cannot count the frames of $clip"
+nr_cases=$(echo "$cases" | wc -w)
+per_round=25    # s: recovery, spacing and the 11 s minimum run, with room
+budget_s() { echo $(( $1 + rounds * per_round + 30 )); }  # preroll
+longest=$(budget_s 150)
+loop_frames=$(( longest * 60000 / 1001 + 600 ))
+loop_gb=$(( loop_frames / 1000 + 1 ))     # ProRes HQ, about 1 MB a frame
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+free_gb=$(df -Pk "$out" | awk 'NR == 2 { print int($4 / 1048576) }')
+need_gb=$(( loop_gb * 3 + 10 ))
+[ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (the looped input and one case's output file)"
+
+# --- the run directory -------------------------------------------------------------
+mkdir -p "$out/config" "$out/units" "$out/sock" "$out/gfx" "$out/shows" "$out/cases"
+log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$out/crash-test.log"; }
+log "crash-test: run $run_id, $(git -C "$repo" rev-parse --short=12 HEAD 2> /dev/null || echo "revision unknown"), $rounds rounds of: $cases"
+log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
+token="$out/control.token"
+(umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$token"; echo >> "$token")
+auth="Authorization: Bearer $(head -n 1 "$token")"
+base="http://127.0.0.1:$port"
+api() { curl -s -m 2 -H "$auth" "$@"; }
+stamp() { "$bin_dir/notele-supervisor" clock; }
+
+python3 "$repo/scripts/crash-test-report.py" png "$out/gfx/logo.png"
+sha=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$out/gfx/logo.png")
+cat > "$out/gfx/crash-graphics.toml" <<EOF
+# written by scripts/crash-test.sh: one image on the floor, inside the
+# synthetic $shot shot's evidenced region (as first-use-dryrun.sh).
+format = "notele-graphics"
+schema_version = 1
+sport = "basketball"
+
+[[image]]
+id = "logo"
+path = "logo.png"
+sha256 = "$sha"
+
+[[graphic]]
+id = 1301
+name = "crash_logo"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 12
+shape = "area"
+vertices = [
+  { x = "-court_half_length_inside + 8 ft", y = "-7 ft" },
+  { x = "-court_half_length_inside + 14 ft", y = "-7 ft" },
+  { x = "-court_half_length_inside + 14 ft", y = "-2 ft" },
+  { x = "-court_half_length_inside + 8 ft", y = "-2 ft" },
+]
+image = { id = "logo", x_min = "-court_half_length_inside + 8 ft", x_max = "-court_half_length_inside + 14 ft", y_min = "-7 ft", y_max = "-2 ft" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0.2
+edge_px = 1.5
+EOF
+cat > "$out/shows/crash.toml" <<EOF
+format = "notele-show"
+schema_version = 1
+name = "Crash test (synthetic venue)"
+sport = "$repo/data/sports/basketball.toml"
+preset = "ncaa"
+graphics = ["$out/gfx/crash-graphics.toml"]
+images = "$out/gfx"
+EOF
+
+# write_configs <case dir> <frames> <output kind>
+write_configs() {
+  local cdir=$1 frames=$2 kind=$3 output
+  if [ "$kind" = file ]; then
+    output="kind = \"file\"
+path = \"$cdir/output.mov\"
+codec = \"prores-hq\""
+  else
+    output='kind = "null"'
+  fi
+  cat > "$out/config/video-1.toml" <<EOF
+channel = 1
+mode = "realtime"
+latency_frames = 4
+frames = $frames
+shm_prefix = "$prefix"
+
+[input]
+kind = "file"
+path = "$out/loop.mov"
+
+[output]
+$output
+
+[layers]
+source = "ring"
+
+[control]
+socket = "$out/sock/video.sock"
+
+[report]
+dir = "$cdir/report"
+EOF
+  cat > "$out/config/control.toml" <<EOF
+format = "notele-control"
+schema_version = 1
+
+[api]
+bind = "127.0.0.1:$port"
+token_file = "$token"
+
+[video_core]
+socket = "$out/sock/video.sock"
+
+[render]
+socket = "$out/sock/render.sock"
+
+[shows]
+dir = "$out/shows"
+autoload = "crash"
+
+[status]
+shm_prefix = "$prefix"
+
+[state]
+file = "$out/control-state.json"
+
+# D-058: the first-use workstation goes live only at the top memory-clock step.
+[gpu]
+sampler = "nvidia-smi"
+min_mem_clock_mhz = 6000
+refuse_take = true
+settle_ms = 10000
+EOF
+  cat > "$out/config/supervisor.toml" <<EOF
+format = "notele-supervisor"
+schema_version = 1
+shm_prefix = "$prefix"
+channels = [1]
+start_grace_ms = 20000
+events_file = "$cdir/supervisor-events.jsonl"
+
+[control]
+argv = ["$bin_dir/notele-control", "--config", "$out/config/control.toml"]
+
+[render]
+argv = ["$bin_dir/notele-render", "--venue", "$venue", "--shot", "$shot", "--keyer", "$keyer", "--control", "$out/sock/render.sock", "--graphics", "$out/gfx/crash-graphics.toml", "--prefix", "{prefix}", "--channel", "{channel}"]
+EOF
+}
+
+# --- everything is undone on the way out --------------------------------------
+sampler_pid=""
+installed=0
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [ "$installed" -eq 1 ]; then
+    systemctl --user stop notele.target 'notele-*' > /dev/null 2>&1 || true
+  fi
+  [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
+  # A process left frozen by a failed round.
+  for p in $(pgrep -u "$uid" '^notele-' 2> /dev/null || true); do
+    kill -CONT "$p" 2> /dev/null || true
+    kill -KILL "$p" 2> /dev/null || true
+  done
+  if [ "$installed" -eq 1 ]; then
+    bash "$repo/scripts/install-units.sh" --uninstall --unit-dir "$out/units" > /dev/null 2>&1 || true
+    systemctl --user reset-failed 'notele*' > /dev/null 2>&1 || true
+  fi
+  rm -f "$out/loop.mov" "$out/clip-prores.mov" "$out"/cases/*/output.mov
+  log "crash-test: ended (exit $rc); units unlinked, input and output files removed"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# --- input -------------------------------------------------------------------------
+log "input: transcoding the clip to ProRes 422 HQ, then a ${loop_frames}-frame loop (about $loop_gb GB)"
+ffmpeg -hide_banner -loglevel error -nostdin -y -i "$clip" -an -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le "$out/clip-prores.mov"
+ffmpeg -hide_banner -loglevel error -nostdin -y -stream_loop $(( loop_frames / clip_frames + 1 )) -i "$out/clip-prores.mov" -c copy "$out/loop.mov"
+
+# --- units ---------------------------------------------------------------------------
+write_configs "$out/cases/baseline" 1 null
+installed=1
+bash scripts/install-units.sh --bin-dir "$bin_dir" --config-dir "$out/config" --unit-dir "$out/units" --link | tee -a "$out/crash-test.log"
+
+# --- helpers over the sampler's CSV (mono_ns,role,pid,run,state,count,last_frame,at,c0..c15)
+# The newest row of <role>: "pid run c9 c10 mono_ns" (empty when none).
+last_row() { tail -n 2000 "$1" 2> /dev/null | awk -F, -v r="$2" '$2 == r && $3 != "" { l = $3 " " $4 " " $18 " " $19 " " $1 } END { print l }'; }
+unit_pid() { systemctl --user show -p MainPID --value "$1"; }
+unit_restarts() { systemctl --user show -p NRestarts --value "$1"; }
+etimes() { ps -o etimes= -p "$1" 2> /dev/null | tr -d ' '; }
+
+# up <case dir>: start the target and wait until TAKE is accepted and the
+# logo is fully on air. Echoes the seconds that took.
+take_ready_s=""
+up() {
+  local cdir=$1 t0=$SECONDS h blk rc code
+  systemctl --user start --no-block notele.target
+  for _ in $(seq 1 300); do
+    h=$(api "$base/health" 2> /dev/null || true)
+    if [ -n "$h" ]; then
+      blk=$(python3 -c 'import json,sys; h=json.load(sys.stdin); print("ready" if h.get("gpu_take_block") is None and h.get("render_connected") else (h.get("gpu_take_block") or "render down"))' <<< "$h" 2> /dev/null || echo "?")
+      [ "$blk" = ready ] && break
+    fi
+    sleep 0.5
+  done
+  [ "${blk:-}" = ready ] || { log "  engine not TAKE-ready after $((SECONDS - t0)) s (last: ${blk:-no answer})"; return 1; }
+  take_ready_s=$((SECONDS - t0))
+  "$bin_dir/notele-supervisor" sample --prefix "$prefix" --channel 1 --period-ms 10 --out "$cdir/sample.csv" &
+  sampler_pid=$!
+  code=$(curl -s -m 5 -o "$cdir/take.json" -w '%{http_code}' -H "$auth" -X POST "$base/api/v1/take" || true)
+  [ "$code" = 200 ] || { log "  TAKE answered $code: $(head -c 300 "$cdir/take.json")"; return 1; }
+  # Fully visible: counter 9 advancing over a second.
+  for _ in $(seq 1 60); do
+    sleep 0.5
+    a=$(last_row "$cdir/sample.csv" ren | cut -d' ' -f3)
+    sleep 1
+    b=$(last_row "$cdir/sample.csv" ren | cut -d' ' -f3)
+    if [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] && [ $((b - a)) -ge 45 ]; then
+      log "  up: TAKE ready after $take_ready_s s, logo fully on air after $((SECONDS - t0)) s"
+      rc=0
+      return 0
+    fi
+  done
+  log "  the logo never became fully visible (render counter 9 not advancing)"
+  return 1
+}
+
+# recovered <case dir> <group> <old render pid> <old control pid> <timeout s>:
+# the logo fully on air again from a new render (or, control cases, a new
+# control beating).
+recovered() {
+  local cdir=$1 group=$2 oldr=$3 oldc=$4 limit=$5 t0=$SECONDS row pid c9
+  while [ $((SECONDS - t0)) -lt "$limit" ]; do
+    if [ "$group" = control ]; then
+      row=$(last_row "$cdir/sample.csv" ctl)
+      pid=${row%% *}
+      if [ -n "$pid" ] && [ "$pid" != "$oldc" ] && [ -n "$(pgrep -u "$uid" -x notele-control)" ]; then
+        sleep 0.5
+        return 0
+      fi
+    else
+      row=$(last_row "$cdir/sample.csv" ren)
+      pid=${row%% *}
+      c9=$(echo "$row" | cut -d' ' -f3)
+      if [ -n "$pid" ] && [ "$pid" != "$oldr" ] && [ "${c9:-0}" -ge 30 ]; then
+        return 0
+      fi
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# one_round <case> <round> <case dir>
+one_round() {
+  local name=$1 k=$2 cdir=$3 group t_ev t_ref target="" oldr oldc vp0 vr0 vp1 vr1 ok note=""
+  group=${name%%-*}
+  [ "$group" = systemctl ] && group=systemd
+  oldr=$(pgrep -u "$uid" -x notele-render | head -n 1 || true)
+  oldc=$(pgrep -u "$uid" -x notele-control | head -n 1 || true)
+  vp0=$(unit_pid notele-video@1.service)
+  vr0=$(unit_restarts notele-video@1.service)
+  case "$name" in
+    render-kill) target=$oldr; t_ev=$(stamp); kill -KILL "$target" ;;
+    render-stop) target=$oldr; t_ev=$(stamp); kill -STOP "$target" ;;
+    control-kill) target=$oldc; t_ev=$(stamp); kill -KILL "$target" ;;
+    control-stop) target=$oldc; t_ev=$(stamp); kill -STOP "$target" ;;
+    supervisor-kill) target=$(unit_pid notele-supervisor.service); t_ev=$(stamp); kill -KILL "$target" ;;
+    supervisor-stop) target=$(unit_pid notele-supervisor.service); t_ev=$(stamp); kill -STOP "$target" ;;
+    systemctl-restart) t_ev=$(stamp); systemctl --user restart notele-supervisor.service ;;
+    systemctl-stop-start)
+      t_ev=$(stamp); systemctl --user stop notele-supervisor.service
+      sleep 5
+      t_ref=$(stamp); systemctl --user start notele-supervisor.service ;;
+    systemctl-kill-main) target=$(unit_pid notele-supervisor.service); t_ev=$(stamp); systemctl --user kill -s KILL --kill-whom=main notele-supervisor.service ;;
+    vcore-kill) target=$vp0; t_ev=$(stamp); systemctl --user kill -s KILL --kill-whom=main notele-video@1.service ;;
+    vcore-stop)
+      target=$vp0; t_ev=$(stamp); kill -STOP "$target"
+      sleep 1
+      t_ref=$(stamp); kill -CONT "$target" ;;
+  esac
+  t_ref=${t_ref:-$t_ev}
+  ok=1
+  if ! recovered "$cdir" "$group" "$oldr" "$oldc" 20; then
+    ok=0
+    note="not recovered within 20 s"
+  fi
+  # A frozen target the supervisor did not kill is released, so the next
+  # round starts from a running engine (and the round fails on its numbers).
+  if [ -n "$target" ] && [ "$(ps -o stat= -p "$target" 2> /dev/null | cut -c1)" = T ]; then
+    kill -CONT "$target" 2> /dev/null || true
+    note="${note:+$note; }pid $target still stopped after recovery wait"
+  fi
+  sleep 6   # the analysis window runs to 5 s after the event
+  vp1=$(unit_pid notele-video@1.service)
+  vr1=$(unit_restarts notele-video@1.service)
+  echo "$name,$k,$t_ev,$t_ref,${target:-},${oldr:-},${oldc:-},$vp0,$vr0,$vp1,$vr1,$ok,${note:-}" >> "$cdir/rounds-raw.csv"
+  log "  $name round $k: recovered $([ "$ok" -eq 1 ] && echo yes || echo NO)${note:+ ($note)}; core pid $vp0 -> $vp1, restarts $vr0 -> $vr1"
+}
+
+# run_case <name> <frames> <output kind>: one bring-up, the rounds, the end.
+run_case() {
+  local name=$1 frames=$2 kind=$3 cdir="$out/cases/$1" t_start t_end k s gap group
+  mkdir -p "$cdir/report"
+  echo "case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,note" > "$cdir/rounds-raw.csv"
+  write_configs "$cdir" "$frames" "$kind"
+  rm -f "$out/control-state.json"
+  log "case $name: $frames frames ($(( frames * 1001 / 60000 )) s), output $kind"
+  t_start=$SECONDS
+  t_end=$(( SECONDS + frames * 1001 / 60000 ))
+  echo "$name $frames $kind $(stamp)" > "$cdir/case.txt"
+  if ! up "$cdir"; then
+    echo "up_failed" >> "$cdir/case.txt"
+    return 1
+  fi
+  group=${name%%-*}
+  if [ "$name" != baseline ]; then
+    for k in $(seq 1 "$rounds"); do
+      # Random 2 to 4 s after recovery; render and control only once the
+      # child has run 11 s (SPEC §3.3: a run of 10 s resets the back-off).
+      s=$(( 2000 + RANDOM % 2001 ))
+      sleep "$(printf '%d.%03d' $((s / 1000)) $((s % 1000)))"
+      if [ "$group" = render ] || [ "$group" = control ]; then
+        p=$(pgrep -u "$uid" -x "notele-$group" | head -n 1 || true)
+        while [ -n "$p" ] && [ "$(etimes "$p")" -lt 11 ] 2> /dev/null; do sleep 0.2; done
+      fi
+      if [ $(( t_end - SECONDS )) -lt "$per_round" ]; then
+        log "  case $name: the core's frame budget is nearly used up; rounds $k to $rounds NOT RUN"
+        echo "rounds_not_run $k" >> "$cdir/case.txt"
+        break
+      fi
+      one_round "$name" "$k" "$cdir"
+    done
+  fi
+  # The core runs to the end of its budget and writes frames.csv.
+  log "  case $name: waiting for the core to end its run ($(( t_end - SECONDS )) s) and write frames.csv"
+  while [ ! -s "$cdir/report/frames.csv" ] && [ $SECONDS -lt $(( t_end + 90 )) ]; do sleep 1; done
+  sleep 2
+  systemctl --user stop notele.target > /dev/null 2>&1 || true
+  [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
+  wait "$sampler_pid" 2> /dev/null || true
+  sampler_pid=""
+  rm -f "$cdir/output.mov"
+  journalctl --user --since "@$(( $(date +%s) - SECONDS + t_start ))" -u notele-supervisor.service -u notele-video@1.service \
+    -u notele-gpu-preflight.service -u notele-gpu-keepalive.service --no-pager > "$cdir/journal.txt" 2>&1 || true
+  [ -s "$cdir/report/frames.csv" ] || log "  case $name: no frames.csv (the analysis falls back to the sampler)"
+  echo "take_ready_s ${take_ready_s:-}" >> "$cdir/case.txt"
+  # Wait until nothing of ours runs before the next case.
+  for _ in $(seq 1 50); do pgrep -u "$uid" '^notele-' > /dev/null || break; sleep 0.2; done
+  return 0
+}
+
+# --- baseline: decides the output kind -------------------------------------------------
+baseline_frames=$(( 90 * 60000 / 1001 ))
+run_case baseline "$baseline_frames" file || { log "crash-test: the baseline did not come up; see $out/cases/baseline"; exit 4; }
+kind=$(python3 "$repo/scripts/crash-test-report.py" baseline "$out/cases/baseline" || true)
+case "$kind" in
+  file*) out_kind=file ;;
+  *) out_kind=null ;;
+esac
+log "baseline: $kind -> every case's output is $out_kind"
+echo "$kind" > "$out/output-kind.txt"
+preroll=$(( ${take_ready_s:-60} + 45 ))
+[ "$preroll" -le 150 ] || preroll=150
+
+infra=0
+for c in $cases; do
+  run_case "$c" $(( $(budget_s "$preroll") * 60000 / 1001 )) "$out_kind" || { log "  case $c did not come up"; infra=1; }
+done
+
+rc=0
+python3 "$repo/scripts/crash-test-report.py" analyse "$out" || rc=$?
+cat "$out/summary.txt" 2> /dev/null | tee -a "$out/crash-test.log" || true
+if [ "$rc" -eq 0 ] && [ "$infra" -eq 1 ]; then rc=4; fi
+exit "$rc"
