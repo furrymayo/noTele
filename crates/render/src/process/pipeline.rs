@@ -54,6 +54,11 @@ pub struct Rendered {
     pub drawn: u32,
     /// Graphics whose image fill was not loaded (left undrawn).
     pub image_waits: u32,
+    /// At least one graphic is taken and every taken graphic was drawn at
+    /// full gain: its gate's alpha and its take/out fade both at 1, so no
+    /// fade in progress and not gated off (render status counters 9 and
+    /// 10, D-067 j; [`all_taken_at_full_gain`]).
+    pub full: bool,
     /// Sub-stage times of this frame (ns): picture upload, matte, gate,
     /// draw (graphics, layer build and read-back); `0` for a stage that did
     /// not run.
@@ -491,6 +496,7 @@ impl Pipeline {
                     layer: TileLayer::empty(raster).map_err(|e| e.to_string())?,
                     drawn: 0,
                     image_waits,
+                    full: false,
                     upload_ns: times[0],
                     matte_ns: times[1],
                     gate_ns: times[2],
@@ -543,6 +549,7 @@ impl Pipeline {
             input_lost,
         };
         let mut gains = Vec::with_capacity(self.graphics.len());
+        let mut taken_gains = Vec::with_capacity(self.graphics.len());
         let mut image_waits = 0u32;
         // Stillness and verifier once per frame: every graphic's gate comes
         // from this pose and measures alike (checked, never assumed).
@@ -574,12 +581,16 @@ impl Pipeline {
                 }
                 gain = 0.0;
             }
+            if s.graphic.taken {
+                taken_gains.push(gain);
+            }
             if self.frame_marking {
                 gain *= frame_mark(frame);
             }
             gains.push(gain);
         }
         let gate_ns = nanos(t);
+        let full = all_taken_at_full_gain(&taken_gains);
         let t = Instant::now();
         let items: Vec<DrawItem<'_>> = self
             .graphics
@@ -616,6 +627,7 @@ impl Pipeline {
             layer,
             drawn,
             image_waits,
+            full,
             upload_ns,
             matte_ns,
             gate_ns,
@@ -629,9 +641,53 @@ impl Pipeline {
     }
 }
 
+/// Whether a frame showed every taken graphic fully (render status counter
+/// 9, D-067 j): `taken_gains` are the draw gains of the frame's taken
+/// graphics (gate alpha times take/out fade, before the bench's frame
+/// marking; 0 for one not drawn: gated off, image not loaded, not a field
+/// graphic). True when there is at least one and each is exactly 1: the
+/// gain is clamped to `0..=1`, and both factors reach 1 exactly (the gate's
+/// alpha at `On`, the fade by `min(target)`). The graphic's own style
+/// opacity is what "fully" looks like; it is not a fade.
+pub fn all_taken_at_full_gain(taken_gains: &[f32]) -> bool {
+    !taken_gains.is_empty() && taken_gains.iter().all(|g| *g >= 1.0)
+}
+
 /// Whether two versions of a graphic sit at the same place with the same
 /// shape (the gate's `e95_m` depends only on that); style, take and fade
 /// changes keep the gate running.
 fn same_placement(a: &Graphic, b: &Graphic) -> bool {
     a.anchor == b.anchor && a.shape == b.shape && a.plane == b.plane
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_gain_needs_a_taken_graphic_and_every_one_at_one() {
+        assert!(
+            !all_taken_at_full_gain(&[]),
+            "nothing taken is not fully shown"
+        );
+        assert!(all_taken_at_full_gain(&[1.0]));
+        assert!(all_taken_at_full_gain(&[1.0, 1.0]));
+        // Fading in, fading out, gated off, image still loading.
+        assert!(!all_taken_at_full_gain(&[0.99]));
+        assert!(!all_taken_at_full_gain(&[1.0, 0.5]));
+        assert!(!all_taken_at_full_gain(&[0.0, 1.0]));
+        // The fade and gate factors reach 1 exactly.
+        let mut fade = 0.0f64;
+        let n = 12.0;
+        for _ in 0..12 {
+            fade = (fade + 1.0 / n).min(1.0);
+        }
+        assert_eq!(fade, 1.0);
+        let out = notele_core::gate::GateOutput {
+            state: GateState::On,
+            decision: notele_core::gate::GateDecision::Good,
+            alpha: 1.0,
+        };
+        assert_eq!(item_gain(&out, fade), 1.0);
+    }
 }
