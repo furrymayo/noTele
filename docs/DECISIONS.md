@@ -929,3 +929,61 @@ Caleb decision C: R (reflection holes) is measured and reported, NOT gating; the
 - Not proven: real floors and reflections (M2-13b); a crowd that leaves ring 1 with four or more patches that are all reflection-covered and consistent (then ring 1 decides alone, as D-060 did); a crowd frame on a plate whose ring 2 sits on paint (then stage 2 can refuse, as D-063 does today); the GLOSS P fix (the regression re-run decides it, after the larger tuning basis).
 - What it changes: `crates/matte/src/plate/robust.rs` (the two stages), `crates/matte/src/plate/lighting.rs` (`Fit::ring2_evidence`), `crates/tools/src/plate/live.rs` (the stats counter), the tests, and `docs/SPEC.md` §10.4 (lighting correction). No plate, preset, evaluator rule or synth change.
 - Number: no open branch claims D-065.
+
+## D-066: The M2-15 repair adds 30 fresh-seed tuning rows shaped like the regression OCCL/GLOSS rows, as their own selection groups, and ranks tuples first by how many rows they hold off air, so a row held at every tuple no longer decides the tie (card M2-15, R26, Caleb's option 2)
+
+- Date: 2026-12-28. **Declared before any repair row is generated, rendered or evaluated, and submitted to rayleigh for review before any is.** Decider: franky (card M2-15 / t_55b72da9), on Caleb's choice of R25 HANDOFF option 2, relayed by rayleigh on 2026-12-28: repair tuning representativeness and the objective, reselect, run (j), then spend the hold-out once if a candidate passes. Caleb's "all framings" availability scope stays binding. GLOSS is not deferred to real floors, and there is no reflection-aware redesign. Machine-readable form: `data/keyer/m2-15-repair-protocol.json`.
+- The problem (R25, `reset-r25/HANDOFF-R25.md`):
+  - **Representativeness.** The first-use rows are a locked medium shot at the lane, end-court graphic, solved fixed pose. The regression rows that (j) gates are different: static, mixed and pan framings, high-side and low-end cameras, and the suite's test graphics (`bb-test.toml`). NFHS tuning on-air P is ≤ 0.104 % at the R25 pick, while regression NFHS gloss reaches 0.82–1.00 %. So the tuning rows do not predict the gloss trade-off.
+  - **NCAA gloss coverage.** NCAA has three support-eligible rows: A-r1 and B-r1 (gloss 0.6, 32 players, static) and B-r3 (gloss 1.0, 32 players). It has no gloss-0.8 row and no FAST-lighting row. The missing gloss rows fail calibration on coverage, and the failure is identical in R21, e8eb201 and t_6f054248 r3:
+    - 61003, A-r2, gloss 0.8: venue solve refused, 27 scalar residuals for 17 parameters.
+    - 61103, B-r2, gloss 0.8: 8 of 10 tight clicks placed.
+    - 61005, A-r4, gloss 0.6 FAST: 9 of 10 wide clicks placed.
+    - 61105, B-r4, gloss 0.6 FAST: locked stop focal 1799.4 px is outside the lens profile.
+    - A-r3, B-r5 and B-r0 also fail calibration (too few clicks, or venue solve refused).
+    - A-r0 calibrates but is support-ineligible (player fraction 0), and so is A-r5 (ordinary floor 0.0996 < 0.10).
+    - The regression clip that drives the failure, `bb-ncaa-static-g60-s2403`, is a high-side static shot on the suite's test graphics. No tuning row has that shape.
+  - **Objective.** Under D-061 (g), a row with no on-air footprint scores +∞. nfhs-A-r0 is held on every frame at every tuple, so every NFHS tuple scored +∞ and aggregate R chose w_c 0.5. With that row set aside, the pick is 64/128/1.0.
+- Decisions:
+  - (a) **Records kept.** Nothing is reseeded, replaced or dropped. The 36 first-use tuning rows keep their seeds, recipes, R21/r3 calibrations, R25 status and eligibility. Their R25 renders, plates, probes, evals and sweeps are reused, not re-run. The directories `tuning`, `tuning-r22`, `tuning-r23` and `tuning-r25` are not written. Calibration-failed rows stay ineligible, and their failure is reported next to them.
+  - (b) **Regression-shaped rows.** These are new rows, not the opened regression clips. `synth suite SYN-BB --set m2-15-repair-tuning` takes every `SYN-BB-OCCL` and `SYN-BB-GLOSS` row of the full court set (4 + 6 shapes) three times, giving 30 rows.
+    - Only the seed changes, along with the `-s<seed>` in the name. Preset, params, frames, motion, players, gloss, kind and graphics are the regression row's.
+    - Seed rule: shape *i* tries 640000 + 1000 *i* + *k* for *k* = 0, 1, …, and keeps the first three whose court camera is the same kind as the regression row's. Camera kind (high side or low end) is the court draw's first value, `ShotSpec::court_camera_high_side`.
+    - The seeds are pinned in the test `repair_tuning_seeds_are_pinned`. Nothing rendered or measured picks one: the rule reads only the RNG's first draw. Every seed lies in 640000–649999: the test checks that no suite seed (full or CI, turf or court) is reused, and the range lies above the 61xxx–63xxx tuning, 71xxx–73xxx hold-out and t_6f054248 (≤ 93xxx) families.
+    - Each row is drawn as the regression rows are: `synth plates` for the empty twin, then `plate capture`, then `eval matte <sub-suite> --plates` with the truth camera (`plate_draw_view` truth). These rows have **no calibration and no fixed pose**. That is a stated deviation from D-061 (b)/(c), and it is what "framings match regression" means here: the regression rows that (j) gates are drawn the same way.
+    - The first-use rows and the hold-out keep the M2-03 fixed pose.
+    - Support eligibility per row is D-061 (d) unchanged. Rows are `<court>-<occl|gloss>-<seed>`.
+  - (c) **Groups.** Each court's regression-shaped rows form groups by sub-suite: NCAA `occl` and `gloss`, NFHS `occl` and `gloss`, NBA `occl`. These join that court's first-use groups A and B under D-061 (f) **unchanged**. Every group must have a support-eligible row, and each group's pooled raw P/H, on-air P/H and availability must pass the D-061 limits (0.5 %, 2 %, 90 %).
+    - This only adds constraints. A tuple must now also hold on regression-shaped static, mixed and pan rows on both camera kinds.
+    - NBA stays reported only (D-061 (h)).
+  - (d) **Objective.** Among eligible tuples, rank by:
+    1. the number of support-eligible rows with no on-air footprint, fewest first;
+    2. the worst row's `max(P_on/0.005, H_on/0.02)` over the rows that have a footprint;
+    3. D-061's tie-breaks (aggregate R, then higher minimum group availability, then stable order).
+    - A row held at every tuple adds the same count to each tuple, so it drops out of the ranking. Its held footprint still counts against its group's availability (D-061 (f)), so a hold cannot win a tie or hide a failure.
+    - A tuple that holds a row the others keep on air ranks after them.
+    - Without the repair protocol, `m2-15-reset-select.py` is D-061 exactly. A replay of R25's recorded sweeps reproduces R25's `select.out`.
+  - (e) **Unchanged.** P_max 0.005, H_max 0.02, availability ≥ 0.90 per group, the support thresholds, the search grid, one preset per court, NBA reported only, the stop on no eligible tuple (D-061 (i)), (j) report-only, the freeze list, and every T-MATTE gate.
+    - The hold-out is unchanged: 36 rows, base 71001, first-use framing with fixed pose, sealed until a tuning candidate passes rule (a), run once, no retune.
+  - (f) **Order.**
+    1. rayleigh reviews this declaration.
+    2. Render, capture, probe, eval and sweep the 30 rows only (quiet window, `disk-guard 60 20`).
+    3. Selection over the first-use rows plus the 30.
+    4. (j) on the regression OCCL/GLOSS clips, report only.
+    5. Only if a candidate passes rule (a) on tuning and on (j): freeze, then spend the hold-out once.
+    - The report gives per-row calibration and support status and the tuning and regression numbers side by side.
+    - If NCAA or NFHS has no eligible tuple, stop under D-061 (i) and report.
+- Disclosure:
+  - Declared after R25 and after all earlier (j) results. The regression clips' shapes define the new rows, so (j) is no longer independent of the tuning shapes. It still checks generalization to unseen seeds, and the sealed hold-out stays the independent proof.
+  - The R25 re-score is the only selection run so far (`reset-r26/rescore-selection.json`). It was a scratch copy of R25's recorded sweeps under (d) with no new rows, and it picks NCAA and NFHS 64/128/1.0. R23 (j) showed that tuple raises GLOSS P to 0.772 %, so **the objective fix alone does not fix the outcome**. The new gloss groups are what can.
+  - At rev3 the regression NCAA g60 shape is 2.48 % on-air P. If no tuple holds the NCAA gloss group, (d) stops under D-061 (i), and that result goes back to Caleb.
+- Not proven: any repair result. Also outside this decision: real floors (M2-13b), the calibration yield on NCAA gloss rows (an M2-03 coverage question, not taken up here), and live/Linux timing.
+- What it changes:
+  - `crates/tools/src/synth/suite.rs`: `Set::RepairTuning`, the row generator and its tests.
+  - `crates/tools/src/synth/shot.rs`: `court_camera_high_side` and the named 0.6 fraction. The court draw is unchanged and byte-identical.
+  - `scripts/m2-15-reset-select.py`: the optional `REPAIR` argument, groups and objective.
+  - `scripts/test_m2_15_repair_select.py`.
+  - `data/keyer/m2-15-repair-protocol.json`.
+  - No preset, keyer, plate, evaluator or gate change.
+  - The row driver for the 30 rows is written after review, before any render.
+- Number: no open branch claims D-066.
