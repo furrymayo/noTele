@@ -294,6 +294,8 @@ pub fn save(
         crown_fit: fit.crown.clone(),
         survey_corrections: vec![],
         not_verifiable: vec![],
+        keyer: None,
+        plates: vec![],
         lenses: vec![],
         cameras: vec![CameraEntry {
             id: plan.camera.clone(),

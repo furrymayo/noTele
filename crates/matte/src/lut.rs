@@ -142,6 +142,7 @@ pub(crate) mod tests {
                 outer: [24.0; 3],
             }],
             blend: Vec::new(),
+            difference: None,
         }
     }
 

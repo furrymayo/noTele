@@ -162,6 +162,7 @@ mod tests {
             }],
             exclude: vec![],
             blend: Vec::new(),
+            difference: None,
         })
     }
 

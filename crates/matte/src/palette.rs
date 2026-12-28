@@ -80,6 +80,8 @@ pub enum PaletteError {
     BlendPairs { count: usize },
     /// No include entry: nothing could ever be painted.
     NoInclude,
+    /// Invalid optional floor difference parameters.
+    Difference(String),
 }
 
 /// Most include-entry pairs the blends of one preset may imply.
@@ -129,6 +131,7 @@ impl fmt::Display for PaletteError {
                 f,
                 "blend: {count} entry pairs implied; the limit is {MAX_BLEND_PAIRS}"
             ),
+            PaletteError::Difference(e) => write!(f, "difference.{e}"),
             PaletteError::NoInclude => f.write_str("include: at least one entry is needed"),
         }
     }
@@ -184,6 +187,10 @@ impl KeyerPreset {
     /// Every entry valid (D-027 item 1), `camera` and `lighting` slugs, at
     /// least one include entry.
     pub fn check(&self) -> Result<(), PaletteError> {
+        if let Some(d) = &self.difference {
+            d.check()
+                .map_err(|e| PaletteError::Difference(e.to_string()))?;
+        }
         if !is_slug(&self.camera) {
             return Err(PaletteError::Slug {
                 field: "camera",
@@ -427,6 +434,7 @@ mod tests {
             include: vec![entry([500, 512, 512], [50.0; 3], [100.0; 3])],
             exclude: vec![entry([500, 512, 512], [5.0; 3], [10.0; 3])],
             blend: vec![],
+            difference: None,
         };
         assert_eq!(key_score([500.0, 512.0, 512.0], &p), 0.0);
         assert_eq!(key_score([520.0, 512.0, 512.0], &p), 1.0);
@@ -489,6 +497,7 @@ mod tests {
             include: vec![good.clone()],
             exclude: vec![],
             blend: vec![],
+            difference: None,
         };
         assert!(matches!(
             p.check(),
@@ -543,6 +552,7 @@ mod tests {
             include: vec![turf_lit, turf_shadow, paint],
             exclude: vec![],
             blend,
+            difference: None,
         }
     }
 

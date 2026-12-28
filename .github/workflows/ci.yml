@@ -2,7 +2,7 @@
 # software rasterizer (Mesa lavapipe), then the workspace gates and the
 # test-report check (docs/SPEC.md §16, docs/ACCEPTANCE.md §1; card M1-01). The
 # steps live in scripts/ci-local.sh so the identical gate runs on any Linux host
-# without Actions; here it runs as three parallel parts (job gate, D-048).
+# without Actions; here it runs as four parallel parts (job gate, D-048, D-064).
 # System packages come from scripts/bootstrap.sh (the --ci
 # set: tier 1 plus the FFmpeg CLI and the file backend's GStreamer, D-025,
 # D-026), the one dependency list.
@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The gate runs as three parallel jobs, one ci-local.sh part each (D-048):
+  # The gate runs as four parallel jobs, one ci-local.sh part each (D-048, D-064):
   # together they run every step and test of `ci-local.sh` (--part all, what
   # a Linux host runs off Actions). One job holding the whole gate took 20 to
   # 29 min against its 30 min timeout after M2-14 and was cancelled on slow
@@ -51,9 +51,13 @@ jobs:
       matrix:
         include:
           - part: unit
-            name: "gate unit: fmt + clippy + test (lavapipe) + file/NDI backends"
-            timeout: 15
-            warn_s: 600 # slowest ci-local wall 556 s; job 603 s
+            name: "gate unit: fmt + clippy + test + file/NDI backends"
+            timeout: 20 # D-064 (c): expected about 12.5 min, re-measured in M2-15
+            warn_s: 760
+          - part: gpu
+            name: "gate gpu: GPU + process tests (lavapipe)"
+            timeout: 10 # D-064 (c): expected about 5 min, re-measured in M2-15
+            warn_s: 330
           - part: tools-tests
             name: "gate tools-tests: notele-tools unit tests"
             timeout: 20

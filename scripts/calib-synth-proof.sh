@@ -8,6 +8,17 @@
 # the repository.
 #
 # usage: scripts/calib-synth-proof.sh <out dir> [render|annotate|calibrate|all]
+# Optional NOTELE_CALIB_PRESET=bb-ncaa|bb-nfhs selects one case;
+# NOTELE_CALIB_SHOT selects one render (render stage only), for bounded
+# foreground proof commands. Unset preserves the original complete proof.
+# NOTELE_CALIB_CASE="<preset> <seed> <lane x> <free-throw x>" replaces the
+# two built-in cases with one (the M2-15 reset protocol's per-seed
+# calibration, D-061 (b)). NOTELE_CALIB_FIRST_USE=1 renders the first-use
+# locked pair medium-a (aim at the lane x) and medium-b (its mirror) instead
+# of medium, skips the extender sweep and its optic, and skips the refusal
+# checks (D-061 (b) deviations). The medium pair has 48 frames so it can be
+# the truth-view reference of a 48-frame first-use row. Both unset: the
+# original proof, unchanged.
 #
 # The operator's rough camera position in the plan is simulated as the true
 # rotation centre plus a fixed (+1.5, -2.0, +1.0) m offset.
@@ -20,6 +31,25 @@ BIN=${NOTELE_TOOLS:-$ROOT/target/release/notele-tools}
 mkdir -p "$OUT"
 LOG="$OUT/proof.log"
 
+case ${NOTELE_CALIB_PRESET:-all} in all|bb-ncaa|bb-nfhs|bb-nba) ;; *) exit 64 ;; esac
+case ${NOTELE_CALIB_SHOT:-all} in all|sweep|sweep-x2|stop|wide|medium|medium-a|medium-b|tight|pan) ;; *) exit 64 ;; esac
+case ${NOTELE_CALIB_FIRST_USE:-0} in 0|1) ;; *) exit 64 ;; esac
+FIRST_USE=${NOTELE_CALIB_FIRST_USE:-0}
+if [[ $FIRST_USE == 1 ]]; then
+  SWEEPS=(sweep)
+  LOCKED=(wide medium-a medium-b tight stop)
+else
+  SWEEPS=(sweep sweep-x2)
+  LOCKED=(wide medium tight stop)
+fi
+if [[ ${NOTELE_CALIB_SHOT:-all} != all && $STAGE != render ]]; then
+  printf 'NOTELE_CALIB_SHOT requires the render stage\n' >&2
+  exit 64
+fi
+quiet() {
+  if [[ -n ${NOTELE_QUIET_GUARD:-} ]]; then "$NOTELE_QUIET_GUARD" wait; fi
+}
+
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG"; }
 
 # preset seed lane-centre-x free-throw-centre-x (metres, field frame; the
@@ -29,15 +59,20 @@ CASES=(
   "bb-ncaa 7 -11.43 8.535"
   "bb-nfhs 11 -9.90 7.01"
 )
+if [[ -n ${NOTELE_CALIB_CASE:-} ]]; then
+  CASES=("$NOTELE_CALIB_CASE")
+fi
 
 render_one() { # dir args...
   local dir=$1
   shift
+  [[ ${NOTELE_CALIB_SHOT:-all} == all || ${dir##*/} == "$NOTELE_CALIB_SHOT" ]] || return 0
   if [[ -f "$dir/clip.json" ]]; then
     say "  have $(basename "$dir")"
     return
   fi
   say "  synth $(basename "$dir"): $*"
+  quiet || return $?
   "$BIN" synth --out "$dir" "$@" >> "$LOG" 2>&1
 }
 
@@ -51,16 +86,25 @@ render_case() { # preset seed lane ft
   # where Bash disables errexit inside the function.
   render_one "$d/sweep" --preset "$p" --seed "$s" --motion sweep --steps 5 \
     --focal-range 1800:6000 --aim "-$ft,0" --frames 102 --occluders 0 || return 1
-  render_one "$d/sweep-x2" --preset "$p" --seed "$s" --motion sweep --steps 5 \
-    --focal-range 1800:4500 --aim "-$ft,0" --frames 102 --occluders 0 --extender 2 || return 1
+  if [[ $FIRST_USE == 0 ]]; then
+    render_one "$d/sweep-x2" --preset "$p" --seed "$s" --motion sweep --steps 5 \
+      --focal-range 1800:4500 --aim "-$ft,0" --frames 102 --occluders 0 --extender 2 || return 1
+  fi
   # A locked shot at the mechanical wide stop must calibrate (D-049),
   # even when fitted sweep and locked focals differ by estimation noise.
   render_one "$d/stop" --preset "$p" --seed "$s" --motion static --focal 1800 \
     --aim 0,0 --frames 30 --occluders 4 || return 1
   render_one "$d/wide" --preset "$p" --seed "$s" --motion static --focal 1900 \
     --aim 0,0 --frames 30 --occluders 4 || return 1
-  render_one "$d/medium" --preset "$p" --seed "$s" --motion static --focal 2800 \
-    --aim "$lane,0" --frames 30 --occluders 4 || return 1
+  if [[ $FIRST_USE == 1 ]]; then
+    render_one "$d/medium-a" --preset "$p" --seed "$s" --motion static --focal 2800 \
+      --aim "$lane,0" --frames 48 --occluders 4 || return 1
+    render_one "$d/medium-b" --preset "$p" --seed "$s" --motion static --focal 2800 \
+      --aim "${lane#-},0" --frames 48 --occluders 4 || return 1
+  else
+    render_one "$d/medium" --preset "$p" --seed "$s" --motion static --focal 2800 \
+      --aim "$lane,0" --frames 30 --occluders 4 || return 1
+  fi
   # The tight shot stays inside the sweep's USABLE range: at 3 px click error
   # the 6000 px step snaps too few features to be fitted, so the measured
   # profile ends at the 4443 px step (an operator must sweep past the
@@ -80,6 +124,7 @@ simulate() { # clip name split shot frames seed
     return
   fi
   say "  simulate $name $split frames $frames"
+  quiet || return $?
   "$BIN" annotate simulate "$clip" --frames "$frames" --seed "$seed" \
     --split "$split" --shot "$shot" --out "$ann" >> "$LOG" 2>&1
 }
@@ -91,13 +136,13 @@ holds() { # clip [offset]: the sweep's hold-centre frames, comma-separated
 annotate_case() { # preset seed
   local d="$OUT/$1-s$2" frames
   mkdir -p "$d/ann" || return 1
-  for sw in sweep sweep-x2; do
+  for sw in "${SWEEPS[@]}"; do
     frames=$(holds "$d/$sw") || return 1
     simulate "$d/$sw" "$sw" tuning moving "$frames" 1 || return 1
     frames=$(holds "$d/$sw" -2) || return 1
     simulate "$d/$sw" "$sw" held-out moving "$frames" 2 || return 1
   done
-  for sh in wide medium tight stop; do
+  for sh in "${LOCKED[@]}"; do
     simulate "$d/$sh" "$sh" tuning locked 0,10,20 1 || return 1
     simulate "$d/$sh" "$sh" held-out locked 5,15,25 2 || return 1
   done
@@ -114,12 +159,16 @@ plan_case() { # case dir: write ann/calibration.toml
     echo 'camera = "cam1"'
     echo "approx_centre = $c"
     echo
-    printf '[[optic]]\nid = "lens1"\nextender_factor = 1.0\n\n'
-    printf '[[optic]]\nid = "lens1-x2"\nextender_factor = 2.0\n'
+    printf '[[optic]]\nid = "lens1"\nextender_factor = 1.0\n'
+    if [[ $FIRST_USE == 0 ]]; then
+      printf '\n[[optic]]\nid = "lens1-x2"\nextender_factor = 2.0\n'
+    fi
     for split in tuning held-out; do
       printf '\n[[file]]\nannotations = "sweep-%s.json"\nrole = "sweep"\noptic = "lens1"\n' "$split"
-      printf '\n[[file]]\nannotations = "sweep-x2-%s.json"\nrole = "sweep"\noptic = "lens1-x2"\n' "$split"
-      for sh in wide medium tight stop; do
+      if [[ $FIRST_USE == 0 ]]; then
+        printf '\n[[file]]\nannotations = "sweep-x2-%s.json"\nrole = "sweep"\noptic = "lens1-x2"\n' "$split"
+      fi
+      for sh in "${LOCKED[@]}"; do
         printf '\n[[file]]\nannotations = "%s-%s.json"\nrole = "locked"\noptic = "lens1"\nshot = "%s"\n' "$sh" "$split" "$sh"
       done
     done
@@ -132,6 +181,7 @@ calibration_step() { # label command...
   local label=$1 rc=0
   shift
   say "  $label"
+  quiet || return $?
   "$@" >> "$LOG" 2>&1 || rc=$?
   say "  $label: exit $rc"
   return "$rc"
@@ -141,6 +191,7 @@ expect_refusal() { # label expected-reason output command...
   local label=$1 expected=$2 output=$3 rc=0 matched=0 line
   shift 3
   say "  refusal $label (expected exit 1 and reason: $expected)"
+  quiet || return $?
   "$@" > "$output" 2>&1 || rc=$?
   while IFS= read -r line || [[ -n $line ]]; do
     printf '%s\n' "$line" >> "$LOG"
@@ -180,7 +231,9 @@ calibrate_case() { # preset seed
   else
     failed=1
   fi
-  for mode in single-step short-zoom three-points two-sweep-clips; do
+  local modes=(single-step short-zoom three-points two-sweep-clips)
+  if [[ $FIRST_USE == 1 ]]; then modes=(); fi
+  for mode in ${modes[@]+"${modes[@]}"}; do
     dest="$d/refusal-$mode"
     mkdir -p "$dest" || return 1
     cp "$ann/calibration.toml" "$dest/calibration.toml" || return 1
@@ -229,6 +282,7 @@ calibrate_case() { # preset seed
 [[ -x "$BIN" ]] || { echo "missing $BIN: cargo build --release -p notele-tools" >&2; exit 2; }
 for c in "${CASES[@]}"; do
   read -r p s lane ft <<< "$c"
+  [[ ${NOTELE_CALIB_PRESET:-all} == all || $p == "$NOTELE_CALIB_PRESET" ]] || continue
   say "case $p seed $s"
   case "$STAGE" in
     render) render_case "$p" "$s" "$lane" "$ft" ;;

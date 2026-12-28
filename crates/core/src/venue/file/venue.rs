@@ -4,7 +4,7 @@ use crate::field::CrownProfile;
 
 impl VenueFile {
     pub fn parse(text: &str) -> Result<Self, FileError> {
-        let mut t = Table::root(text, "notele-venue")?;
+        let (mut t, schema) = Table::root_versions(text, "notele-venue", &[1, 2])?;
         let revision = t.get("revision")?;
         require(revision >= 1, "revision", "expected revision >= 1")?;
         let written_by = t.get("written_by")?;
@@ -22,6 +22,23 @@ impl VenueFile {
         let cameras = t.get::<Vec<CameraEntry>>("camera")?;
         let fixed_poses = t.get::<Vec<FixedPoseEntry>>("fixed_pose")?;
         let calibration = parse_calibration(t.get("calibration")?)?;
+        let (keyer, plates) = if schema == 2 {
+            let keyer = t.optional::<KeyerReference>("keyer")?;
+            let plates = t
+                .optional::<Vec<PlateReference>>("plate")?
+                .unwrap_or_default();
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, p) in plates.iter().enumerate() {
+                require(
+                    seen.insert((p.graphic_id, &p.shot)),
+                    &format!("plate[{i}]"),
+                    "duplicate graphic_id and shot",
+                )?;
+            }
+            (keyer, plates)
+        } else {
+            (None, Vec::new())
+        };
         t.finish()?;
         Ok(Self {
             revision,
@@ -36,6 +53,8 @@ impl VenueFile {
             cameras,
             fixed_poses,
             calibration,
+            keyer,
+            plates,
         })
     }
 
@@ -45,7 +64,12 @@ impl VenueFile {
             "surface.crown_fit",
             "fit surface must equal the adopted surface",
         )?;
-        let mut w = Writer::new("notele-venue");
+        let schema = if self.keyer.is_some() || !self.plates.is_empty() {
+            2
+        } else {
+            1
+        };
+        let mut w = Writer::version("notele-venue", schema);
         w.raw("revision", self.revision);
         w.string("written_by", &self.written_by);
         w.string("reference_sideline", &self.reference_sideline);
@@ -144,10 +168,63 @@ impl VenueFile {
                 w.string("shot", shot);
             }
         }
+        if let Some(k) = &self.keyer {
+            w.table("keyer");
+            w.string("preset", &k.preset);
+            w.string("sha256", &k.sha256);
+        }
+        for p in &self.plates {
+            w.entry("plate");
+            w.raw("graphic_id", p.graphic_id);
+            w.string("shot", &p.shot);
+            w.string("file", &p.file);
+            w.string("sha256", &p.sha256);
+            w.raw("revision", p.revision);
+        }
         // Refuse malformed in-memory entries too, including every non-finite
         // scalar/array element, before any bytes are returned to the caller.
         Self::parse(&w.0)?;
         Ok(w.0)
+    }
+}
+
+impl Decode for KeyerReference {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let out = Self {
+            preset: t.get("preset")?,
+            sha256: t.get("sha256")?,
+        };
+        relative(&out.preset, &t.key("preset"))?;
+        hash(&out.sha256, &t.key("sha256"))?;
+        t.finish()?;
+        Ok(out)
+    }
+}
+impl Decode for PlateReference {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let out = Self {
+            graphic_id: t.get("graphic_id")?,
+            shot: t.get("shot")?,
+            file: t.get("file")?,
+            sha256: t.get("sha256")?,
+            revision: t.get("revision")?,
+        };
+        relative(&out.file, &t.key("file"))?;
+        hash(&out.sha256, &t.key("sha256"))?;
+        require(
+            !out.shot.is_empty(),
+            &t.key("shot"),
+            "expected non-empty shot",
+        )?;
+        require(
+            out.revision >= 1,
+            &t.key("revision"),
+            "expected revision >= 1",
+        )?;
+        t.finish()?;
+        Ok(out)
     }
 }
 

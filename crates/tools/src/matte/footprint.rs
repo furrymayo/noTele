@@ -30,6 +30,18 @@ pub fn footprint(
     extent: &FieldExtent,
     threads: usize,
 ) -> Footprint {
+    footprint_regions(cam, surface, extent, None, threads)
+}
+
+/// The existing field footprint intersected with the union of `regions`.
+/// `None` preserves the whole-field footprint; `Some(&[])` is empty.
+pub fn footprint_regions(
+    cam: &CameraModel,
+    surface: &SurfaceModel,
+    extent: &FieldExtent,
+    regions: Option<&[super::regions::RegionRect]>,
+    threads: usize,
+) -> Footprint {
     let (w, h) = (cam.raster.width as usize, cam.raster.height as usize);
     let mut mask = vec![0u8; w * h];
     let mut field_xy = vec![[f32::NAN; 2]; w * h];
@@ -57,7 +69,14 @@ pub fn footprint(
                     {
                         let sp = hit.surface_point();
                         *f = [sp.x as f32, sp.y as f32];
-                        if extent.contains(sp) {
+                        if extent.contains(sp)
+                            && regions.is_none_or(|rs| {
+                                rs.iter().any(|r| {
+                                    let [x0, x1, y0, y1] = r.region;
+                                    (x0..=x1).contains(&sp.x) && (y0..=y1).contains(&sp.y)
+                                })
+                            })
+                        {
                             *m = 1;
                         }
                     }
@@ -117,6 +136,45 @@ mod tests {
                 distortion: RadialDistortion::NONE,
             },
         }
+    }
+
+    #[test]
+    fn region_filter_is_a_union_intersected_with_the_field() {
+        let c = cam();
+        let extent = FieldExtent {
+            x_min_m: -55.0,
+            x_max_m: 55.0,
+            y_min_m: -25.0,
+            y_max_m: 25.0,
+        };
+        let regions = [super::super::regions::RegionRect {
+            graphic_id: 1,
+            graphic: [-2.0, 2.0, -2.0, 2.0],
+            region: [-2.5, 2.5, -2.5, 2.5],
+        }];
+        let all = footprint(&c, &SurfaceModel::Flat, &extent, 1);
+        let filtered = footprint_regions(&c, &SurfaceModel::Flat, &extent, Some(&regions), 2);
+        assert!(filtered.count > 0 && filtered.count < all.count);
+        for (i, m) in filtered.mask.iter().enumerate() {
+            let [x, y] = all.field_xy[i];
+            assert_eq!(
+                *m != 0,
+                all.mask[i] != 0 && (-2.5..=2.5).contains(&x) && (-2.5..=2.5).contains(&y)
+            );
+        }
+        assert_eq!(
+            footprint_regions(&c, &SurfaceModel::Flat, &extent, Some(&[]), 1).count,
+            0
+        );
+        assert_eq!(
+            footprint_regions(&c, &SurfaceModel::Flat, &extent, None, 2).mask,
+            all.mask
+        );
+        let duplicate = [regions[0].clone(), regions[0].clone()];
+        assert_eq!(
+            footprint_regions(&c, &SurfaceModel::Flat, &extent, Some(&duplicate), 1).mask,
+            filtered.mask
+        );
     }
 
     #[test]

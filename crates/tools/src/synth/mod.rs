@@ -21,10 +21,12 @@
 pub mod colour;
 pub mod court;
 pub mod coverage;
+mod empty;
 pub mod fileio;
 pub mod hash;
 pub mod measure;
 pub mod mov;
+mod plates;
 pub mod raster;
 pub mod sheet;
 pub mod shot;
@@ -49,7 +51,8 @@ synth --out <dir> [--preset ncaa|nfl|nfhs|toy|bb-ncaa|bb-nfhs|bb-nba|<file.toml>
       [--param <name>=<value>]... [--seed <n>] [--frames <n>]
       [--motion static|pan|zoom|whip|mixed|sweep] [--occluders <n>] [--surface flat|crown[:<height_m>]]
       [--steps <n>] [--focal-range <LO:HI>] [--focal <px>] [--aim <X,Y>] [--extender <factor>]
-      [--floor turf|hardwood] [--gloss <0..1>]
+      [--occluders-follow-aim]
+      [--floor turf|hardwood] [--gloss <0..1>] [--empty-floor] [--light-flicker fast]
       [--noise <sigma_y_codes>] [--no-blur] [--no-shadows] [--threads <n>]
       [--contact-sheet <file.ppm>]";
 
@@ -74,9 +77,17 @@ pub fn parse_calibration(args: &[String]) -> Result<(Args, shot::ShotEdits), Str
     let mut it = args.iter();
     let mut sweep_flags = false;
     while let Some(flag) = it.next() {
+        if flag == "--empty-floor" {
+            edits.empty_floor = true;
+            continue;
+        }
+        if flag == "--occluders-follow-aim" {
+            edits.occluders_follow_aim = true;
+            continue;
+        }
         if !matches!(
             flag.as_str(),
-            "--steps" | "--focal-range" | "--focal" | "--aim" | "--extender"
+            "--steps" | "--focal-range" | "--focal" | "--aim" | "--extender" | "--light-flicker"
         ) {
             legacy.push(flag.clone());
             // Preserve option values even when they look like a new flag.
@@ -116,10 +127,26 @@ pub fn parse_calibration(args: &[String]) -> Result<(Args, shot::ShotEdits), Str
                 edits.aim = Some(coverage::Xy::new(number(a)?, number(b)?));
             }
             "--extender" => edits.extender = Some(number(value)?),
+            "--light-flicker" => {
+                if value != "fast" {
+                    return Err("synth: --light-flicker requires fast".into());
+                }
+                let (amp, hz) = suite::FLICKER_FAST;
+                edits.light_flicker = Some(shot::LightFlicker {
+                    amp,
+                    hz,
+                    phase_rad: 0.0,
+                });
+            }
             _ => return Err(format!("synth: unexpected calibration option {flag}")),
         }
     }
     let a = parse(&legacy)?;
+    if edits.light_flicker.is_some()
+        && (a.options.floor != FloorKind::Hardwood || edits.empty_floor)
+    {
+        return Err("synth: --light-flicker needs a played hardwood clip; render its empty twin without flicker".into());
+    }
     if sweep_flags && a.options.motion != Motion::Sweep {
         return Err("synth: --steps and --focal-range need --motion sweep".into());
     }
@@ -541,6 +568,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     }
     match args[0].as_str() {
         "suite" => return suite::main_suite(&args[1..]),
+        "plates" => return plates::main(&args[1..]),
         "verify" => return suite::main_verify(&args[1..]),
         _ => {}
     }
@@ -618,6 +646,16 @@ pub fn run_spec(
     if let Some(sweep) = spec.sweep_json() {
         clip["sweep"] = sweep;
     }
+    if let Some(shift) = spec.occluder_shift() {
+        // D-062: the players were moved with the camera's --aim shift.
+        clip["occluders_follow_aim"] = json!({ "shift_m": [shift.x, shift.y] });
+    }
+    if spec.empty_floor {
+        clip["empty_floor"] = json!(true);
+        clip["sensor_noise_seed"] = json!(spec.sensor_noise_seed());
+        clip["occluders"] = json!([]);
+        clip["shot"]["occluders"] = json!([]);
+    }
     let with_reflection = spec.court.is_some();
     if with_reflection {
         std::fs::create_dir_all(a.out.join("reflection")).map_err(|e| io(e, "reflection"))?;
@@ -626,6 +664,11 @@ pub fn run_spec(
             "format": "binary PGM P5, maxval 65535, big-endian u16",
             "definition": "the reflection mask (D-038 d): (1/K) sum over subframes of w * (share of mirrored rays meeting a player + the lights' highlight), times (1 - occluder weight); floor in the matte, quantised once: round(r * 65535)",
         });
+        if spec.empty_floor {
+            clip["reflection"]["definition"] = json!(
+                "empty-floor plate: zero mask; fixed arena and light highlights remain in the picture, with no player reflection"
+            );
+        }
     }
     write_json(&a.out.join("clip.json"), &clip)?;
 
@@ -655,7 +698,7 @@ pub fn run_spec(
             &full.rgb,
             raster.width,
             raster.height,
-            Some((spec.seed, n, &spec.noise)),
+            Some((spec.sensor_noise_seed(), n, &spec.noise)),
         );
         let t1 = Instant::now();
         timing.render_s += (t1 - t0).as_secs_f64();
@@ -813,7 +856,18 @@ pub fn run_spec(
         timing,
         mov_bytes,
     };
-    let summary = summary_json(a, &result, probe.as_ref(), decode.as_ref(), &sizes(&a.out)?);
+    let mut summary = summary_json(a, &result, probe.as_ref(), decode.as_ref(), &sizes(&a.out)?);
+    if spec.empty_floor {
+        // Plate artifacts are byte reproducible, including the summary. Real
+        // wall timings still go to the log, never fabricated as zero timings.
+        if let Some(object) = summary.as_object_mut() {
+            object.remove("timing");
+            object.remove("threads");
+        }
+        if let Some(object) = summary["fileio"]["ffprobe"]["format"].as_object_mut() {
+            object.insert("filename".into(), json!("clip.mov"));
+        }
+    }
     write_json(&a.out.join("summary.json"), &summary)?;
     report(log, &result, probe.as_ref().zip(decode.as_ref()));
     Ok(result)

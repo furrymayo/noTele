@@ -1,0 +1,73 @@
+{
+  "format": "notele-m2-15-reset-protocol",
+  "version": 1,
+  "declared_date": "2026-12-19",
+  "status": "declared-before-generation-not-a-proof-result",
+  "design": "docs/M2-15-RESET.md",
+  "court_order": ["ncaa", "nfhs", "nba"],
+  "end_order": ["A", "B"],
+  "split_seed_bases": {"tuning": 61001, "holdout": 71001},
+  "seed_formula": "base[split] + 1000*court_index + 100*end_index + recipe_index",
+  "holdout_access": "not-generated-rendered-inspected-or-opened-before-candidate-freeze",
+  "graphics": "data/graphics/bb-first-use.toml",
+  "graphic_by_end": {"A": 1201, "B": 1202},
+  "footprint_margin_m": 0.5,
+  "geometry": {
+    "motion": "static",
+    "focal_px": 2800,
+    "aim_y_m": 0,
+    "aim_x": "negative resolved lane centre for A; positive for B",
+    "view_source": "per-seed M2-03 calibration with both locked end shots",
+    "evaluation_view": "solved-venue-fixed-pose-not-truth",
+    "empty_twin_frames": 6,
+    "played_frames": 48
+  },
+  "recipes": [
+    {"gloss": 0.3, "players": 8, "lighting": "static"},
+    {"gloss": 0.6, "players": 32, "lighting": "static"},
+    {"gloss": 0.8, "players": 16, "lighting": "static"},
+    {"gloss": 1.0, "players": 32, "lighting": "static"},
+    {"gloss": 0.6, "players": 16, "lighting": "FAST"},
+    {"gloss": 1.0, "players": 32, "lighting": "FAST"}
+  ],
+  "FAST": {"amplitude": 0.05, "hz": 7.5, "empty_twin": "no-flicker-reference"},
+  "eligibility": {
+    "visible_graphic_plate_required": true,
+    "positive_footprint_required": true,
+    "min_ordinary_non_reflection_floor_weight_over_footprint": 0.10,
+    "min_occluder_weight_over_footprint": 0.005,
+    "min_occluder_weight_pixels": 1000,
+    "reflection_weight_required_gloss_at_least": 0.6,
+    "min_reflection_weight_pixels": 1000,
+    "ineligible": "retain-and-report-no-automatic-replacement",
+    "ineligible_holdout": "proof-coverage-incomplete-not-a-pass"
+  },
+  "search": {
+    "colour_entries": "unchanged",
+    "mode": ["Difference", "Min"],
+    "d_lo_codes": [8, 16, 24, 32, 48, 64],
+    "d_hi_codes": [32, 48, 64, 96, 128],
+    "d_hi_rule": "strictly-greater-than-d_lo",
+    "w_c": [0.5, 1, 2, 4],
+    "preset_scope": "one-per-court",
+    "objective": "minimum worst-row max(P/0.005,H/0.02)",
+    "tie_break": ["lower-aggregate-R", "mode", "d_lo", "d_hi", "w_c"]
+  },
+  "freeze_before_holdout": [
+    "source-sha", "preset-bytes-and-hashes", "calibration-hashes", "graphics-hash",
+    "renderer-and-evaluator-identities", "manifest-hashes", "protocol-hash"
+  ],
+  "gates": {
+    "P_max": 0.005,
+    "H_max": 0.02,
+    "R": "measured-reported-ungated-provisional",
+    "first_use_groups": "each-court-and-end",
+    "native_sub_suites": ["SYN-BB-OCCL", "SYN-BB-GLOSS"],
+    "native_suite_status": "already-opened-regression-not-fresh-holdout",
+    "suppression": "raw-and-effective-P/H-both-gate-with-the-same-complete-footprint-denominator-no-dropped-suppressed-frames",
+    "holdout_runs": 1,
+    "post_holdout_retune": false
+  },
+  "safe_hold_frames": 0,
+  "real_evidence": "existing-final-delivery-small-sample-no-reshoot-no-fabricated-signoff"
+}

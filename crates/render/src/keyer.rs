@@ -22,10 +22,14 @@ use notele_core::video::PixelLayout;
 use notele_matte::frame::{FrameView, v210_row_bytes};
 use notele_matte::lut::LUT_LEN;
 use notele_matte::palette::blend_pairs;
+use notele_matte::plate::{Combine, Correction, DifferenceParams, PlateView};
 use notele_matte::reference::Counts;
 use notele_matte::{KeyerPreset, MatteContext, MatteError, MatteStage, MatteStats};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
+
+#[cfg(test)]
+mod plate_tests;
 
 /// The WGSL source of the keyer's three compute passes.
 /// Shared frame fetch (`frame_fetch.wgsl`) plus the keyer's own passes.
@@ -299,6 +303,9 @@ pub struct ColourKeyer {
     stats: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     bake_params: wgpu::Buffer,
+    plate: Option<wgpu::Buffer>,
+    no_plate: wgpu::Buffer,
+    difference_buf: wgpu::Buffer,
     /// Bound as the footprint when a frame has none (never read then).
     no_footprint: wgpu::Buffer,
     bake_layout: wgpu::BindGroupLayout,
@@ -360,6 +367,12 @@ impl ColourKeyer {
         };
         let params_buf = uniform("keyer params", PARAMS_BYTES);
         let bake_params = uniform("keyer bake params", 16);
+        let no_plate = storage("keyer no plate", 16, wgpu::BufferUsages::empty());
+        let difference_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("keyer difference"),
+            contents: &f32_bytes(&[1.0, 1.0, 1.0, 24.0, 0.0, 0.0, 0.0, 64.0, 2.0, 0.0, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("keyer.wgsl"),
@@ -384,7 +397,14 @@ impl ColourKeyer {
         });
         let key_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keyer key"),
-            entries: &[entry(0, uni), entry(1, ro), entry(2, ro), entry(3, rw)],
+            entries: &[
+                entry(0, uni),
+                entry(1, ro),
+                entry(2, ro),
+                entry(3, rw),
+                entry(4, ro),
+                entry(5, uni),
+            ],
         });
         let filter_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("keyer filter"),
@@ -423,6 +443,9 @@ impl ColourKeyer {
             stats,
             params_buf,
             bake_params,
+            plate: None,
+            no_plate,
+            difference_buf,
             no_footprint,
             bake_layout,
             key_layout,
@@ -435,6 +458,80 @@ impl ColourKeyer {
             last_submission_ms: None,
             last_counts: Counts::default(),
         })
+    }
+
+    /// Explicitly uploads an immutable drawn plate; `None` releases it. A
+    /// failed upload leaves the previous view in force. Use this keyer's GPU.
+    pub fn set_plate(
+        &mut self,
+        gpu: &GpuContext,
+        view: Option<&PlateView>,
+    ) -> Result<(), GpuError> {
+        let Some(view) = view else {
+            self.plate = None;
+            return Ok(());
+        };
+        view.check()
+            .map_err(|e| GpuError::TooLarge(format!("plate: {e}")))?;
+        if view.width != self.raster.width || view.height != self.raster.height {
+            return Err(GpuError::TooLarge(
+                "plate view raster differs from keyer".into(),
+            ));
+        }
+        let n = view.valid.len();
+        if n as u64 * 16 > self.device.limits().max_storage_buffer_binding_size {
+            return Err(GpuError::TooLarge(
+                "plate view exceeds storage binding limit".into(),
+            ));
+        }
+        let mut data = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            data.extend_from_slice(&[view.y[i], view.cb[i], view.cr[i], f32::from(view.valid[i])]);
+        }
+        self.plate = Some(
+            gpu.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("keyer plate view"),
+                    contents: &f32_bytes(&data),
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+        );
+        Ok(())
+    }
+
+    /// Cheap per-frame uniform update. `None` or invalid parameters disable
+    /// the difference path (validate presets with `check` before publishing).
+    pub fn set_difference(&mut self, params: Option<&DifferenceParams>, correction: Correction) {
+        let params = params.filter(|p| p.check().is_ok() && correction.check().is_ok());
+        let enabled = params.is_some();
+        let p = params.copied().unwrap_or_default();
+        let c = if enabled {
+            correction
+        } else {
+            Correction::IDENTITY
+        };
+        self.queue.write_buffer(
+            &self.difference_buf,
+            0,
+            &f32_bytes(&[
+                c.gain[0],
+                c.gain[1],
+                c.gain[2],
+                p.d_lo,
+                c.offset[0],
+                c.offset[1],
+                c.offset[2],
+                p.d_hi,
+                p.w_c,
+                if p.mode == Combine::Difference {
+                    1.0
+                } else {
+                    0.0
+                },
+                if enabled { 1.0 } else { 0.0 },
+                0.0,
+            ]),
+        );
     }
 
     pub fn raster(&self) -> ImageSize {
@@ -592,7 +689,8 @@ impl ColourKeyer {
     }
 
     fn run(&mut self, frame: &Frame, out: &Matte) -> Result<Counts, GpuError> {
-        let p = params(frame);
+        let mut p = params(frame);
+        p[7] = u32::from(self.plate.is_some());
         self.queue.write_buffer(&self.params_buf, 0, &u32_bytes(&p));
         self.queue
             .write_buffer(&self.stats, 0, &[0u8; STATS_BYTES as usize]);
@@ -615,6 +713,18 @@ impl ColourKeyer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: self.raw.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self
+                        .plate
+                        .as_ref()
+                        .unwrap_or(&self.no_plate)
+                        .as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.difference_buf.as_entire_binding(),
                 },
             ],
         });

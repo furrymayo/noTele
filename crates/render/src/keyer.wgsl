@@ -144,7 +144,8 @@ struct Params {
     pixel_count: u32,
     // ceil(pixel_count / 2): u32 words of the matte.
     word_count: u32,
-    pad: u32,
+    // 1 when a captured plate view is bound.
+    has_plate: u32,
 };
 
 // ---- key -------------------------------------------------------------------
@@ -153,6 +154,14 @@ struct Params {
 @group(0) @binding(1) var<storage, read> frame_words: array<u32>;
 @group(0) @binding(2) var<storage, read> lut_in: array<f32>;
 @group(0) @binding(3) var<storage, read_write> raw_out: array<f32>;
+// Per pixel: Y', Cb, Cr, valid (0 or 1). Immutable between explicit uploads.
+@group(0) @binding(4) var<storage, read> plate_view: array<vec4<f32>>;
+struct Difference {
+    gain_lo: vec4<f32>,    // xyz gain, w d_lo
+    offset_hi: vec4<f32>,  // xyz offset, w d_hi
+    options: vec4<f32>,    // w_c, difference-only (1), enabled (1), padding
+};
+@group(0) @binding(5) var<uniform> difference: Difference;
 
 // frame::pixel_chroma: even x uses sample x / 2; odd x the mean of x / 2 and
 // x / 2 + 1, or x / 2 alone for the last odd pixel of the row.
@@ -203,7 +212,25 @@ fn cs_key(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (x >= kp.width || y >= kp.height) {
         return;
     }
-    raw_out[y * kp.width + x] = lut_lookup(pixel_colour(x, y));
+    let index = y * kp.width + x;
+    let colour = pixel_colour(x, y);
+    var key = lut_lookup(colour);
+    if (kp.has_plate == 1u && difference.options.z == 1.0) {
+        let plate = plate_view[index];
+        if (plate.w == 1.0) {
+            let corrected = difference.gain_lo.xyz * plate.xyz + difference.offset_hi.xyz;
+            let delta = (colour - corrected) * vec3<f32>(1.0, difference.options.x, difference.options.x);
+            let d = sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+            let lo = difference.gain_lo.w;
+            let hi = difference.offset_hi.w;
+            var diff = 0.0;
+            if (d <= lo) { diff = 1.0; }
+            else if (d < hi) { diff = (hi - d) / (hi - lo); }
+            if (difference.options.y == 1.0) { key = diff; }
+            else { key = min(key, diff); }
+        }
+    }
+    raw_out[index] = key;
 }
 
 // ---- filter, pack and stats ------------------------------------------------

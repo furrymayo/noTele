@@ -1,6 +1,6 @@
 //! Offline venue calibration and held-out evidence (M2-03).
 
-mod evidence;
+pub(crate) mod evidence;
 #[cfg(test)]
 mod evidence_tests;
 #[cfg(test)]

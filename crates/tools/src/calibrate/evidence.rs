@@ -162,8 +162,22 @@ impl EvidenceSet {
             })
     }
 
+    pub fn fixed_camera_for_shot(&self, shot: &str) -> Result<CameraModel, String> {
+        let mut poses = self.venue.fixed_poses.iter().filter(|p| p.shot == shot);
+        let p = poses
+            .next()
+            .ok_or_else(|| format!("no fixed pose for shot {shot}"))?;
+        if poses.next().is_some() {
+            return Err(format!("ambiguous fixed pose for shot {shot}"));
+        }
+        self.fixed_view(p)
+    }
+
     pub fn fixed_camera(&self, source: &SourceEntry) -> Result<CameraModel, String> {
-        let p = self.fixed(source)?;
+        self.fixed_view(self.fixed(source)?)
+    }
+
+    fn fixed_view(&self, p: &FixedPoseEntry) -> Result<CameraModel, String> {
         let mount = self
             .venue
             .camera_mount(&p.camera)

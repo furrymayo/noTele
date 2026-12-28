@@ -57,6 +57,23 @@ pub struct VenueFile {
     pub cameras: Vec<CameraEntry>,
     pub fixed_poses: Vec<FixedPoseEntry>,
     pub calibration: CalibrationSummary,
+    pub keyer: Option<KeyerReference>,
+    pub plates: Vec<PlateReference>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyerReference {
+    pub preset: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlateReference {
+    pub graphic_id: u32,
+    pub shot: String,
+    pub file: String,
+    pub sha256: String,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,6 +378,8 @@ mod tests {
             half_width_m: 7.62,
         });
         VenueFile {
+            keyer: None,
+            plates: vec![],
             revision: 1,
             written_by: "test\n\"\\\t\u{0001} λ".into(),
             sport: SportEntry {
@@ -456,6 +475,101 @@ mod tests {
                 }],
             },
         }
+    }
+
+    #[test]
+    fn venue_schema_two_show_data_and_schema_one_bytes() {
+        let mut v = venue();
+        let legacy = v.to_toml().unwrap();
+        assert!(legacy.contains("schema_version = 1\n"));
+        assert_eq!(
+            VenueFile::parse(&legacy).unwrap().to_toml().unwrap(),
+            legacy
+        );
+        v.keyer = Some(KeyerReference {
+            preset: "keyer/floor.toml".into(),
+            sha256: "12".repeat(32),
+        });
+        v.plates.push(PlateReference {
+            graphic_id: 1001,
+            shot: "wide".into(),
+            file: "plates/plate-1001.toml".into(),
+            sha256: "34".repeat(32),
+            revision: 1,
+        });
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("schema_version = 2\n"));
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        assert_eq!(VenueFile::parse(&text).unwrap().to_toml().unwrap(), text);
+        assert!(
+            VenueFile::parse(&text.replace("schema_version = 2", "schema_version = 1")).is_err()
+        );
+        v.keyer = None;
+        assert!(v.to_toml().unwrap().contains("schema_version = 2\n"));
+        v.plates.clear();
+        v.keyer = Some(KeyerReference {
+            preset: "floor.toml".into(),
+            sha256: "56".repeat(32),
+        });
+        assert!(v.to_toml().unwrap().contains("schema_version = 2\n"));
+    }
+
+    #[test]
+    fn venue_schema_two_strict_show_fields() {
+        let mut v = venue();
+        v.keyer = Some(KeyerReference {
+            preset: "floor.toml".into(),
+            sha256: "12".repeat(32),
+        });
+        v.plates = vec![PlateReference {
+            graphic_id: u32::MAX,
+            shot: "wide".into(),
+            file: "plates/floor.toml".into(),
+            sha256: "34".repeat(32),
+            revision: u64::MAX,
+        }];
+        let text = v.to_toml().unwrap();
+        for (from, to, key) in [
+            ("[keyer]", "[keyer]\ntypo = 1", "keyer.typo"),
+            ("[[plate]]", "[[plate]]\ntypo = 1", "plate[0].typo"),
+            ("preset = \"floor.toml\"", "preset = true", "keyer.preset"),
+            ("preset = \"floor.toml\"\n", "", "keyer.preset"),
+            (
+                "preset = \"floor.toml\"",
+                "preset = \"/floor.toml\"",
+                "keyer.preset",
+            ),
+            (
+                "file = \"plates/floor.toml\"",
+                "file = \"/floor.toml\"",
+                "plate[0].file",
+            ),
+            (
+                "graphic_id = 4294967295\nshot = \"wide\"",
+                "graphic_id = 4294967295\nshot = \"\"",
+                "plate[0].shot",
+            ),
+            (
+                "graphic_id = 4294967295",
+                "graphic_id = -1",
+                "plate[0].graphic_id",
+            ),
+            (
+                "revision = 18446744073709551615",
+                "revision = 0",
+                "plate[0].revision",
+            ),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let changed = text.replacen(from, to, 1);
+            assert_eq!(VenueFile::parse(&changed).unwrap_err().key, key);
+        }
+        for hash in ["12".repeat(32), "34".repeat(32)] {
+            assert!(VenueFile::parse(&text.replace(&hash, "invalid")).is_err());
+        }
+        let duplicate = v.plates[0].clone();
+        v.plates.push(duplicate);
+        assert!(v.to_toml().unwrap_err().key.contains("plate[1]"));
     }
 
     #[test]
@@ -640,7 +754,7 @@ mod tests {
             VenueFile::parse as fn(&str) -> Result<VenueFile, FileError>,
         )] {
             for (from, to, key) in [
-                ("schema_version = 1", "schema_version = 2", "schema_version"),
+                ("schema_version = 1", "schema_version = 3", "schema_version"),
                 ("format = \"notele-venue\"", "format = \"other\"", "format"),
                 ("revision = 1", "revision = \"1\"", "revision"),
                 ("revision = 1\n", "", "revision"),

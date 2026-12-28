@@ -2670,6 +2670,456 @@ fn snap_crossing_refuses_shallow_stepped_or_mixed_crossings() {
 }
 
 // ---------------------------------------------------------------------------
+// Card t_6f054248: snap on court paint seen from fresh seeds (the D-061
+// tuning rows of card M2-15)
+// ---------------------------------------------------------------------------
+
+/// A lane fill seen end-on is a wide dark band; the free-throw line at its
+/// edge can be far thinner than a pixel. A click at the band's edge is
+/// refused, not moved to the band's middle (main moved such clicks 14 to
+/// 20 px on seeds 61106 and 63003); a click in the band's middle still
+/// snaps, and so does an outer-quarter click on a line on plain ground.
+#[test]
+fn snap_line_refuses_a_click_at_the_edge_of_a_wide_band() {
+    let (top, bottom) = (181.3, 215.7);
+    let mid = 0.5 * (top + bottom);
+    let img = render_with(400, 400, 4.0, |_, v| {
+        if v < top {
+            560.0
+        } else if v <= bottom {
+            160.0
+        } else {
+            620.0
+        }
+    });
+    for click_v in [bottom + 0.6, bottom - 0.8, top + 1.0] {
+        let r = snap::snap_line(&img, (200.0, click_v), None, false);
+        match r {
+            Err(e) => assert!(e.contains("nearer its edge than its middle"), "{e}"),
+            Ok(s) => panic!(
+                "click at v {click_v}: moved {:.1} px to v {:.2} ({})",
+                (s.v - click_v).abs(),
+                s.v,
+                s.detail
+            ),
+        }
+    }
+    for click_v in [mid + 0.4, mid - 6.0] {
+        let s = snap::snap_line(&img, (200.0, click_v), None, false)
+            .unwrap_or_else(|e| panic!("click at v {click_v}: {e}"));
+        assert!((s.v - mid).abs() < 0.2, "{} ({})", s.v, s.detail);
+    }
+    // On plain ground a line keeps the M2-03 reach: an 8 px line snaps from
+    // a click in its outer quarter, a 3 px line from one 3 px off centre.
+    let img = render(200, 160, 4.0, |_, v| (v - 80.3).abs() <= 4.0);
+    for click_v in [82.1, 82.9, 84.9] {
+        let s = snap::snap_line(&img, (100.0, click_v), None, false).unwrap();
+        assert!((s.v - 80.3).abs() < LINE_TOL_PX, "{} ({})", s.v, s.detail);
+    }
+    let img = render(200, 160, 4.0, |_, v| (v - 80.3).abs() <= 1.5);
+    let s = snap::snap_line(&img, (100.0, 83.3), None, false).unwrap();
+    assert!((s.v - 80.3).abs() < LINE_TOL_PX, "{} ({})", s.v, s.detail);
+}
+
+/// Frame `frame` of the shot `synth <args>` renders, as a one-frame clip
+/// with its truth (frame 0 of the clip is `frame` of the shot).
+fn rendered_shot_frame(
+    sport: &SportDefinition,
+    preset: &str,
+    args: &str,
+    frame: u32,
+    dir: &std::path::Path,
+) -> (SynthTruth, ClipSource, Luma) {
+    let mut raw: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+    raw.extend(["--out".to_owned(), dir.display().to_string()]);
+    let (a, edits) = crate::synth::parse_calibration(&raw).unwrap();
+    let (mut spec, field) = prepare(sport, a.seed, a.frames, &a.options);
+    spec.apply_calibration(&edits).unwrap();
+    let scene = Scene::new(&spec, &field);
+    let window = Window::full(spec.raster);
+    let full = render_frame(&scene, frame, Shading::Full, window, 0).unwrap();
+    let clean = render_frame(&scene, frame, Shading::Clean, window, 0).unwrap();
+    let planar = colour::to_planar(
+        &full.rgb,
+        spec.raster.width,
+        spec.raster.height,
+        Some((spec.seed, frame, &spec.noise)),
+    );
+    std::fs::create_dir_all(dir.join("matte")).unwrap();
+    crate::synth::write_matte_pgm(
+        &dir.join("matte/000000.pgm"),
+        &full.matte,
+        spec.raster.width,
+        spec.raster.height,
+    )
+    .unwrap();
+    let vis: BTreeMap<String, f64> = truth::visibility(&scene, &clean, &full.matte)
+        .into_iter()
+        .map(|v| {
+            let f = if v.coverage_px > 0.0 {
+                v.visible_px / v.coverage_px
+            } else {
+                0.0
+            };
+            (v.id, f)
+        })
+        .collect();
+    let cam = spec.camera_at(frame_time_s(frame));
+    let t = SynthTruth::from_parts(preset, spec.surface.clone(), vec![cam], vec![vis]);
+    let c = ClipSource {
+        video: dir.join("clip.mov"),
+        synth_dir: Some(dir.to_path_buf()),
+        root: dir.to_path_buf(),
+        rel: format!("{preset}-s{}-f{frame}", a.seed),
+        width: spec.raster.width,
+        height: spec.raster.height,
+        frames: 1,
+        rate_num: 60000,
+        rate_den: 1001,
+        sha256: "0".repeat(64),
+        notes: Vec::new(),
+    };
+    (t, c, clip::luma_of(&planar))
+}
+
+/// Frames of the M2-15 D-061 tuning seeds (card t_55b72da9 round 21) where
+/// the snap placed paint other than the one clicked, with the shots'
+/// `synth` arguments from `scripts/calib-synth-proof.sh`: an inner centre
+/// circle on the centre-disc fill crossed at 62 and 76 degrees (63005,
+/// 63104: 1.6 and 2.5 px), a lane fill's edge taken for its middle (61106:
+/// the free-throw line moved 18 to 20 px), the apron strip behind a far end
+/// line taken for the line (61101: 3.0 px). Simulated clicks at the default
+/// click error (one draw, each shot in its own thread): every position placed is within the
+/// truth limit (a refusal is allowed; a wrong snap is not).
+///
+/// The free-throw circle and the restricted-area arc on 61106, and the
+/// restricted-area arc on 61005's pan, are team colour on the team-colour
+/// lane fill: invisible there, so clicks on them land on the fill's 33 to
+/// 37 px band. The snap took the band (1.7 to 6.2 px off) until card
+/// t_6f054248 round 2 made it refuse a wide stepped band
+/// (`PAINTED_AREA_PX`); now they refuse like the rest.
+#[test]
+fn fresh_court_seeds_snap_within_truth_or_refuse() {
+    const SHOTS: [(&str, &str); 5] = [
+        (
+            "bb-nba",
+            "--preset bb-nba --seed 63104 --motion pan --focal 2500 --frames 60 --occluders 0",
+        ),
+        (
+            "bb-nba",
+            "--preset bb-nba --seed 63005 --motion pan --focal 2500 --frames 60 --occluders 0",
+        ),
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 61106 --motion static --focal 2800 --aim -11.43,0 --frames 48 --occluders 4",
+        ),
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 61101 --motion static --focal 1800 --aim 0,0 --frames 30 --occluders 4",
+        ),
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 61005 --motion pan --focal 2500 --frames 60 --occluders 0",
+        ),
+    ];
+    let bad = each_shot(&SHOTS, |i, &(preset, args)| {
+        let mut bad = Vec::new();
+        let frame = 0;
+        let (sport, idx) = bb(preset);
+        let dir = temp_dir(&format!("t6f-{i}"));
+        let (t, c, luma) = rendered_shot_frame(&sport, preset, args, frame, &dir);
+        // One draw: every defect this pins failed on draw 1 (main, e8eb201).
+        for draw in 1..=1u64 {
+            let base = empty_annotations(&c, sport_ref(&sport, preset, &[]).unwrap(), None);
+            let (a, counts) = simulate::simulate(
+                &c,
+                &t,
+                &idx,
+                base,
+                &[0],
+                std::slice::from_ref(&luma),
+                3.0,
+                draw,
+            );
+            let (misses, errors) = t.compare(&a, &idx);
+            assert!(errors.is_empty(), "{errors:?}");
+            println!(
+                "{} draw {draw}: {} features, {} refused, {} positions, max {:.3} px",
+                c.rel,
+                counts.features,
+                counts.snap_failures.len(),
+                misses.len(),
+                misses.iter().map(|m| m.error_px).fold(0.0, f64::max)
+            );
+            for m in misses.iter().filter(|m| m.error_px > TRUTH_LIMIT_PX) {
+                bad.push(format!(
+                    "{} draw {draw}: {} is {:.3} px off",
+                    c.rel, m.what, m.error_px
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        bad
+    });
+    assert!(
+        bad.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// An end line crossing a lane line beside the lane fill (seed 63003, the
+/// pan's frame 20; card t_6f054248 round 2): the lane line and the fill
+/// edge beside it read as one 10 px band, and a click 2.9 px from the
+/// crossing, 5.8 px from the band's middle, was placed 6.95 px off at the
+/// band's crossing with the end line. That snap must refuse (or land
+/// within the limit), and so must clicks 2 px from the crossing.
+#[test]
+fn crossing_click_at_the_edge_of_a_wide_band_refuses() {
+    let shot: ClickShot = (
+        "bb-nba",
+        "--preset bb-nba --seed 63003 --motion pan --focal 2500 --frames 60 --occluders 0",
+        20,
+        vec![((994.02, 450.89), "end_line#1", "lane_line#1.0")],
+    );
+    let bad = crossing_clicks_within_truth(&shot);
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Crossings where e8eb201 placed the point 0.5 to 0.9 px off (card
+/// t_6f054248 review round 1): the free-throw line and the free-throw
+/// circle on seed 83003, at 61 to 64 degrees, with the lane fill beyond the
+/// line (the out-of-sample sweep's three misses, at the clicks it drew),
+/// and the free-throw line and a lane line on seed 63001 at 45 degrees
+/// (0.548 px). Each line's cross-sections nearest the crossing took their
+/// background from the far side of the other stripe, so they read a step
+/// from the lane fill that is not under them and sat 0.2 to 0.4 px off.
+/// Each click either refuses or lands within the truth limit, and so do
+/// clicks 2 px from each crossing.
+#[test]
+fn crossings_beside_a_lane_fill_snap_within_truth_or_refuse() {
+    const WIDE: &str = "--preset bb-nba --seed 83003 --motion static --focal 1900 --aim 0,0 --frames 30 --occluders 4";
+    const SWEEP: &str = "--preset bb-nba --seed 83003 --motion sweep --steps 5 --focal-range 1800:6000 --aim -8.535,0 --frames 102 --occluders 0";
+    const MEDIUM: &str = "--preset bb-nba --seed 63001 --motion static --focal 2800 --aim -11.43,0 --frames 48 --occluders 4";
+    let shots: [ClickShot; 4] = [
+        (
+            "bb-nba",
+            WIDE,
+            0,
+            vec![((219.71, 502.71), "free_throw_line#0", "free_throw_circle#0")],
+        ),
+        (
+            "bb-nba",
+            WIDE,
+            5,
+            vec![((219.62, 506.45), "free_throw_line#0", "free_throw_circle#0")],
+        ),
+        (
+            "bb-nba",
+            SWEEP,
+            3,
+            vec![((912.09, 601.43), "free_throw_line#0", "free_throw_circle#0")],
+        ),
+        (
+            "bb-nba",
+            MEDIUM,
+            15,
+            vec![
+                ((1469.55, 563.99), "free_throw_line#0", "lane_line#0.1"),
+                ((993.38, 787.09), "free_throw_line#0", "lane_line#0.0"),
+            ],
+        ),
+    ];
+    let bad = each_shot(&shots, |_, shot| crossing_clicks_within_truth(shot));
+    assert!(
+        bad.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// The division line crossing the centre circle where the circle, seen low
+/// or obliquely, is a flat ellipse whose tip lies on the line (card
+/// t_6f054248 review round 2: placed 4.11 px off on seed 54001's pan frame
+/// 59, 3.68 px on 56003's sweep frame 39, and 2.73 px on 91002's tight
+/// frame 10, at the clicks the sweeps drew). The circle's cross-sections
+/// nearest the line are lost to it, and its fits, extended over the tip,
+/// met the line (or each other: the circle's two halves in a V) off the
+/// crossing. Each click refuses or lands within the truth limit, and so do
+/// clicks 2 px from each crossing.
+#[test]
+fn centre_circle_tip_on_the_division_line_refuses() {
+    let shots: [ClickShot; 3] = [
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 54001 --motion pan --focal 2500 --frames 60 --occluders 0",
+            59,
+            vec![((605.575, 644.650), "division_line", "centre_circle")],
+        ),
+        (
+            "bb-nba",
+            "--preset bb-nba --seed 56003 --motion sweep --steps 5 --focal-range 1800:6000 --aim -8.535,0 --frames 102 --occluders 0",
+            39,
+            vec![((685.182, 750.230), "division_line", "centre_circle")],
+        ),
+        (
+            "bb-ncaa",
+            "--preset bb-ncaa --seed 91002 --motion static --focal 4200 --aim 8.535,0 --frames 30 --occluders 4",
+            10,
+            vec![((540.89, 290.12), "division_line", "centre_circle")],
+        ),
+    ];
+    let bad = each_shot(&shots, |_, shot| crossing_clicks_within_truth(shot));
+    assert!(
+        bad.is_empty(),
+        "over {TRUTH_LIMIT_PX} px:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// A crossing click: (click, marking, marking).
+type Click = ((f64, f64), &'static str, &'static str);
+/// A rendered shot frame with crossing clicks on it: (preset, `synth`
+/// arguments, frame, clicks).
+type ClickShot = (&'static str, &'static str, u32, Vec<Click>);
+
+/// `check` run on every shot, each in its own thread, and the failures it
+/// returns.
+fn each_shot<S: Sync>(shots: &[S], check: impl Fn(usize, &S) -> Vec<String> + Sync) -> Vec<String> {
+    std::thread::scope(|sc| {
+        let check = &check;
+        let threads: Vec<_> = shots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sc.spawn(move || check(i, s)))
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+/// Margin rendered around each click, pixels. The snap reads within about
+/// this of a click (its widest window, `RADII`, is 128 px); at 160 and at
+/// 288 px every snap of the tests below reads the same as on the full
+/// frame (card t_6f054248 round 3).
+const CLICK_RENDER_MARGIN_PX: u32 = 160;
+
+/// Frame `frame` of the shot `synth <args>`, its full shading only, and
+/// only within `CLICK_RENDER_MARGIN_PX` of each of `around` (black
+/// elsewhere): enough to snap those clicks, a few times cheaper than the
+/// whole frame. A window renders the same pixels as the full frame
+/// (synth's `rendering_is_deterministic_across_reruns_and_threads`), and the
+/// sensor noise is keyed on the absolute pixel, so the snapped pixels are
+/// those of the full render. With its camera.
+fn rendered_shot_luma(
+    sport: &SportDefinition,
+    preset: &str,
+    args: &str,
+    frame: u32,
+    around: &[(f64, f64)],
+) -> (SynthTruth, Luma) {
+    let mut raw: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+    raw.extend(["--out".to_owned(), "unused".to_owned()]);
+    let (a, edits) = crate::synth::parse_calibration(&raw).unwrap();
+    let (mut spec, field) = prepare(sport, a.seed, a.frames, &a.options);
+    spec.apply_calibration(&edits).unwrap();
+    let scene = Scene::new(&spec, &field);
+    let (w, h) = (spec.raster.width, spec.raster.height);
+    let mut rgb = vec![[0.0; 3]; w as usize * h as usize];
+    for &(u, v) in around {
+        let span = |c: f64, n: u32| {
+            let lo = (c.floor().max(0.0) as u32).saturating_sub(CLICK_RENDER_MARGIN_PX);
+            let hi = (c.ceil().max(0.0) as u32 + CLICK_RENDER_MARGIN_PX).min(n);
+            (lo, hi - lo)
+        };
+        let ((x0, width), (y0, height)) = (span(u, w), span(v, h));
+        let win = Window {
+            x0,
+            y0,
+            width,
+            height,
+        };
+        let out = render_frame(&scene, frame, Shading::Full, win, 0).unwrap();
+        for (j, row) in out.rgb.chunks(width as usize).enumerate() {
+            let at = (y0 as usize + j) * w as usize + x0 as usize;
+            rgb[at..at + width as usize].copy_from_slice(row);
+        }
+    }
+    let planar = colour::to_planar(&rgb, w, h, Some((spec.seed, frame, &spec.noise)));
+    let cam = spec.camera_at(frame_time_s(frame));
+    let t = SynthTruth::from_parts(
+        preset,
+        spec.surface.clone(),
+        vec![cam],
+        vec![BTreeMap::new()],
+    );
+    (t, clip::luma_of(&planar))
+}
+
+/// Renders the shot frame and snaps each click as a crossing, and four
+/// more 2 px from the crossing (left, right, above, below): every one
+/// placed must be within the truth limit (a refusal is allowed). The
+/// failures, one line each. Clicks only: a simulated annotation of the
+/// whole frame costs about a minute in the debug build, and with one per
+/// frame the CI job ran past its timeout (card t_6f054248 review round 2).
+fn crossing_clicks_within_truth(shot: &ClickShot) -> Vec<String> {
+    let (preset, args, frame, clicks) = shot;
+    let (sport, idx) = bb(preset);
+    let around: Vec<(f64, f64)> = clicks.iter().map(|c| c.0).collect();
+    let (t, luma) = rendered_shot_luma(&sport, preset, args, *frame, &around);
+    let rel = format!("{preset} {args} frame {frame}");
+    let mut bad = Vec::new();
+    for &(click, a, b) in clicks {
+        let curved = [a, b]
+            .iter()
+            .any(|id| idx.get(id).is_some_and(|m| m.arc.is_some()));
+        let truth: Vec<(f64, f64)> = idx
+            .crossing_candidates(a, b)
+            .unwrap()
+            .iter()
+            .filter_map(|xy| t.project_xy(0, *xy))
+            .map(|p| (p.u, p.v))
+            .collect();
+        let off = |u: f64, v: f64| {
+            truth
+                .iter()
+                .map(|p| (p.0 - u).hypot(p.1 - v))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let near = truth
+            .iter()
+            .copied()
+            .min_by(|p, q| {
+                (p.0 - click.0)
+                    .hypot(p.1 - click.1)
+                    .total_cmp(&(q.0 - click.0).hypot(q.1 - click.1))
+            })
+            .unwrap();
+        assert!(
+            off(click.0, click.1) < 3.0,
+            "{rel}: {click:?} is not on {a} x {b}"
+        );
+        let around = [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)]
+            .map(|(du, dv)| (near.0 + du, near.1 + dv));
+        for k in std::iter::once(click).chain(around) {
+            match snap::snap_crossing(&luma, k, curved) {
+                Ok(s) => {
+                    let e = off(s.u, s.v);
+                    println!("{rel}: {a} x {b} at {k:?}: {e:.3} px ({})", s.detail);
+                    if e > TRUTH_LIMIT_PX {
+                        bad.push(format!("{rel}: {a} x {b} at {k:?} is {e:.3} px off"));
+                    }
+                }
+                Err(e) => println!("{rel}: {a} x {b} at {k:?}: refused ({e})"),
+            }
+        }
+    }
+    bad
+}
+
+// ---------------------------------------------------------------------------
 // Audit A8 (annotation side, card M2-13a round 2): a video file is judged
 // by the camera-file classifier before it opens
 // ---------------------------------------------------------------------------

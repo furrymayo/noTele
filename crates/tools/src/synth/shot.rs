@@ -122,21 +122,30 @@ pub const RAMP_FRAMES: u32 = 6;
 /// their RNG streams are unchanged, including occluder placement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShotEdits {
+    pub empty_floor: bool,
+    /// Explicit tools-only tuning override, applied after seeded recipe draws.
+    pub light_flicker: Option<LightFlicker>,
     pub steps: u32,
     pub focal_range_px: (f64, f64),
     pub focal_px: Option<f64>,
     pub aim: Option<Xy>,
     pub extender: Option<f64>,
+    /// Move the players with the camera path's `--aim` shift (D-062):
+    /// a post-draw edit that adds no RNG draw. Needs `--aim` and a court.
+    pub occluders_follow_aim: bool,
 }
 
 impl Default for ShotEdits {
     fn default() -> Self {
         Self {
+            empty_floor: false,
             steps: 5,
+            light_flicker: None,
             focal_range_px: (1800.0, 7200.0),
             focal_px: None,
             aim: None,
             extender: None,
+            occluders_follow_aim: false,
         }
     }
 }
@@ -180,6 +189,9 @@ impl ShotEdits {
             .is_some_and(|a| !a.x.is_finite() || !a.y.is_finite())
         {
             return Err("synth: --aim needs finite X,Y metres".into());
+        }
+        if self.occluders_follow_aim && self.aim.is_none() {
+            return Err("synth: --occluders-follow-aim needs --aim".into());
         }
         if self
             .extender
@@ -595,6 +607,9 @@ pub struct CrowdSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShotSpec {
     pub seed: u64,
+    /// Suppress actors after recipe generation, retaining them solely for
+    /// identical shutter sample scheduling in the played/plate twins.
+    pub empty_floor: bool,
     pub frames: u32,
     pub motion: Motion,
     pub raster: ImageSize,
@@ -624,7 +639,16 @@ pub struct ShotSpec {
     /// Exact requested sweep recipe; ln/exp is not bit-invertible, so the
     /// metadata must not be reconstructed from rounded path focals.
     sweep: Option<ShotEdits>,
+    /// The box the player draw clamps to (`|x| <= .0`, `|y| <= .1`);
+    /// `Some` on a court only (D-062).
+    occluder_clamp_m: Option<(f64, f64)>,
+    /// The shift `--occluders-follow-aim` applied to every player key.
+    occluder_shift_m: Option<Xy>,
 }
+
+/// Independent sensor draw for an operator's later empty-floor exposure.
+/// Only noise uses this XOR; material and all recipe RNG streams keep seed.
+pub const EMPTY_FLOOR_NOISE_XOR: u64 = 0x504c_4154_455f_4e4f;
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
 
@@ -747,10 +771,49 @@ impl ShotSpec {
                 }
             }
         }
+        if edits.occluders_follow_aim {
+            self.follow_aim(first.aim, edits)?;
+        }
         if let Some(factor) = edits.extender {
             self.extender = Some(Extender { t_s: 0.0, factor });
         }
+        self.empty_floor = edits.empty_floor;
+        if let Some(flicker) = edits.light_flicker {
+            if self.court.is_none() || edits.empty_floor {
+                return Err("synth: flicker needs a played court clip".into());
+            }
+            self.light_flicker = Some(flicker);
+        }
         Ok(())
+    }
+
+    /// D-062: shift every player key by the camera path's aim shift
+    /// (`aim - drawn first aim`), then clamp it to the draw's court box.
+    /// Uses no RNG, so every other draw is unchanged.
+    fn follow_aim(&mut self, drawn_aim: Xy, edits: &ShotEdits) -> Result<(), String> {
+        let aim = edits
+            .aim
+            .ok_or("synth: --occluders-follow-aim needs --aim")?;
+        let (cx, cy) = match (self.court.as_ref(), self.occluder_clamp_m) {
+            (Some(_), Some(c)) => c,
+            _ => return Err("synth: --occluders-follow-aim needs a hardwood court".into()),
+        };
+        let shift = Xy::new(aim.x - drawn_aim.x, aim.y - drawn_aim.y);
+        for o in &mut self.occluders {
+            for (_, p) in &mut o.keys {
+                *p = Xy::new(
+                    (p.x + shift.x).clamp(-cx, cx),
+                    (p.y + shift.y).clamp(-cy, cy),
+                );
+            }
+        }
+        self.occluder_shift_m = Some(shift);
+        Ok(())
+    }
+
+    /// The shift `--occluders-follow-aim` applied to the players, if any.
+    pub fn occluder_shift(&self) -> Option<Xy> {
+        self.occluder_shift_m
     }
 
     /// The validated sweep recipe, preserving requested numbers exactly.
@@ -885,6 +948,7 @@ impl ShotSpec {
 
         ShotSpec {
             seed,
+            empty_floor: false,
             frames,
             motion: opts.motion,
             raster: optics.raster,
@@ -906,6 +970,8 @@ impl ShotSpec {
             mount_shake: None,
             light_flicker: None,
             sweep: None,
+            occluder_clamp_m: None,
+            occluder_shift_m: None,
         }
     }
 
@@ -993,13 +1059,8 @@ impl ShotSpec {
         } else {
             BODY_PALETTE.to_vec()
         };
-        let occluders = generate_occluders(
-            &mut rng,
-            opts.occluders,
-            &path,
-            duration_s,
-            &OccluderDraw::court(hl, hw, jerseys),
-        );
+        let draw = OccluderDraw::court(hl, hw, jerseys);
+        let occluders = generate_occluders(&mut rng, opts.occluders, &path, duration_s, &draw);
 
         let shadow = ShadowSpec {
             enabled: opts.shadows,
@@ -1038,6 +1099,7 @@ impl ShotSpec {
 
         ShotSpec {
             seed,
+            empty_floor: false,
             frames,
             motion: opts.motion,
             raster: optics.raster,
@@ -1059,6 +1121,8 @@ impl ShotSpec {
             mount_shake: None,
             light_flicker: None,
             sweep: None,
+            occluder_clamp_m: Some(draw.clamp_m),
+            occluder_shift_m: None,
         }
     }
 
@@ -1197,7 +1261,18 @@ impl ShotSpec {
             .collect()
     }
 
+    pub fn sensor_noise_seed(&self) -> u64 {
+        if self.empty_floor {
+            self.seed ^ EMPTY_FLOOR_NOISE_XOR
+        } else {
+            self.seed
+        }
+    }
+
     pub fn occluder_states_at(&self, t_s: f64) -> Vec<OccluderState> {
+        if self.empty_floor {
+            return Vec::new();
+        }
         self.occluders
             .iter()
             .map(|o| o.state_at(t_s, &self.surface))
@@ -1598,6 +1673,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// D-062: `--occluders-follow-aim` moves every player key by exactly
+    /// the camera path's aim shift (clamped to the draw's court box) and
+    /// changes nothing else; a plain `--aim` leaves the players alone.
+    #[test]
+    fn occluders_follow_aim_moves_players_by_the_camera_shift_only() {
+        for motion in [Motion::Static, Motion::Mixed] {
+            let plain = ShotSpec::generate(
+                61006,
+                48,
+                dims(),
+                &Options {
+                    floor: FloorKind::Hardwood,
+                    motion,
+                    occluders: 32,
+                    ..Options::default()
+                },
+            );
+            let aim = Xy::new(-11.43, 0.0);
+            let mut camera_only = plain.clone();
+            camera_only
+                .apply_calibration(&ShotEdits {
+                    aim: Some(aim),
+                    ..ShotEdits::default()
+                })
+                .unwrap();
+            let mut follow = plain.clone();
+            follow
+                .apply_calibration(&ShotEdits {
+                    aim: Some(aim),
+                    occluders_follow_aim: true,
+                    ..ShotEdits::default()
+                })
+                .unwrap();
+            let drawn = plain.path.keys[0].aim;
+            let shift = Xy::new(aim.x - drawn.x, aim.y - drawn.y);
+            assert!(shift.x.abs() > 1.0, "the test needs a real shift");
+            assert_eq!(camera_only.occluders, plain.occluders);
+            assert_eq!(camera_only.occluder_shift(), None);
+            assert_eq!(follow.occluder_shift(), Some(shift));
+            assert_eq!(follow.path, camera_only.path);
+            let (cx, cy) = follow.occluder_clamp_m.unwrap();
+            assert_eq!(follow.occluders.len(), 32);
+            let mut clamped = 0;
+            for (a, b) in plain.occluders.iter().zip(&follow.occluders) {
+                let mut moved = b.clone();
+                moved.keys = a.keys.clone();
+                assert_eq!(&moved, a, "only the keys change");
+                assert_eq!(a.keys.len(), b.keys.len());
+                for ((ta, pa), (tb, pb)) in a.keys.iter().zip(&b.keys) {
+                    assert_eq!(ta, tb);
+                    assert_eq!(pb.x, (pa.x + shift.x).clamp(-cx, cx));
+                    assert_eq!(pb.y, (pa.y + shift.y).clamp(-cy, cy));
+                    clamped += usize::from(pb.x.abs() == cx || pb.y.abs() == cy);
+                }
+            }
+            assert!(clamped < follow.occluders.len() * follow.occluders[0].keys.len());
+            let mut rest = follow.clone();
+            rest.occluders = camera_only.occluders.clone();
+            rest.occluder_shift_m = None;
+            assert_eq!(rest, camera_only, "nothing but the players moves");
+        }
+    }
+
+    #[test]
+    fn occluders_follow_aim_needs_aim_and_a_court() {
+        let edits = ShotEdits {
+            occluders_follow_aim: true,
+            ..ShotEdits::default()
+        };
+        assert!(
+            edits
+                .validate(Motion::Static, 12)
+                .unwrap_err()
+                .contains("needs --aim")
+        );
+        let mut turf = ShotSpec::generate(
+            7,
+            12,
+            dims(),
+            &Options {
+                floor: FloorKind::Turf,
+                ..Options::default()
+            },
+        );
+        let err = turf
+            .apply_calibration(&ShotEdits {
+                aim: Some(Xy::new(1.0, 0.0)),
+                ..edits
+            })
+            .unwrap_err();
+        assert!(err.contains("hardwood court"), "{err}");
+        let args: Vec<String> = [
+            "--out",
+            "x",
+            "--preset",
+            "bb-ncaa",
+            "--aim",
+            "-11.43,0",
+            "--occluders-follow-aim",
+            "--occluders",
+            "8",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (a, e) = super::super::parse_calibration(&args).unwrap();
+        assert!(e.occluders_follow_aim);
+        assert_eq!(a.options.occluders, 8);
+        assert_eq!(e.aim, Some(Xy::new(-11.43, 0.0)));
     }
 
     #[test]

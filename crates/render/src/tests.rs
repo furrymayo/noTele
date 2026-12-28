@@ -736,6 +736,7 @@ mod keyer_tests {
                 entry("skin", [600, 440, 620], [40.0, 16.0, 16.0]),
             ],
             blend: Vec::new(),
+            difference: None,
         }
     }
 

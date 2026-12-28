@@ -1312,7 +1312,7 @@ fn parse_suite(args: &[String]) -> Result<SuiteArgs, String> {
     })
 }
 
-fn clip_args(d: &ClipDef, out: PathBuf, threads: usize) -> Args {
+pub(super) fn clip_args(d: &ClipDef, out: PathBuf, threads: usize) -> Args {
     Args {
         out,
         preset: d.preset.to_owned(),
@@ -1329,7 +1329,7 @@ fn stats_json(s: &super::measure::Stats) -> Value {
     json!({ "n": s.count, "max_px": s.max, "rms_px": s.rms() })
 }
 
-fn options_json(o: &Options) -> Value {
+pub(super) fn options_json(o: &Options) -> Value {
     json!({
         "motion": o.motion.as_str(),
         "occluders": o.occluders,
@@ -1346,6 +1346,21 @@ fn options_json(o: &Options) -> Value {
             FloorKind::Hardwood => "hardwood",
         },
         "gloss": o.gloss,
+    })
+}
+
+pub(super) fn recipe_json(d: &ClipDef, b: &Built) -> Value {
+    json!({
+        "kind": d.kind.as_str(),
+        "options": options_json(&d.options),
+        "mount_shift": b.spec.mount_shift.map(|s| json!({"t_s": s.t_s, "d_roll_rad": s.d_roll_rad, "d_pitch_rad": s.d_pitch_rad})),
+        "extender": b.spec.extender.map(|x| json!({"t_s": x.t_s, "factor": x.factor})),
+        "mount_drift": b.spec.mount_drift.map(|x| json!({"t_s": x.t_s, "roll_rate_rad_s": x.roll_rate_rad_s, "pitch_rate_rad_s": x.pitch_rate_rad_s})),
+        "mount_shake": b.spec.mount_shake.map(|x| json!({"t_s": x.t_s, "amp_rad": x.amp_rad, "hz": x.hz, "roll_share": x.roll_share})),
+        "light_flicker": b.spec.light_flicker.map(|f| json!({"amp": f.amp, "hz": f.hz, "phase_rad": f.phase_rad})),
+        "crowd": b.spec.crowd.is_some(),
+        "gloss_level": b.spec.court.as_ref().map(|c| c.gloss.gloss),
+        "image_logos": b.spec.image_logos().iter().map(|(s, w, h)| json!({"seed": s, "width": w, "height": h})).collect::<Vec<_>>(),
     })
 }
 
@@ -1426,18 +1441,7 @@ fn render_clip(
         "sport": sport.id(),
         "seed": d.seed,
         "frames": d.frames,
-        "recipe": {
-            "kind": d.kind.as_str(),
-            "options": options_json(&d.options),
-            "mount_shift": b.spec.mount_shift.map(|s| json!({"t_s": s.t_s, "d_roll_rad": s.d_roll_rad, "d_pitch_rad": s.d_pitch_rad})),
-            "extender": b.spec.extender.map(|x| json!({"t_s": x.t_s, "factor": x.factor})),
-            "mount_drift": b.spec.mount_drift.map(|x| json!({"t_s": x.t_s, "roll_rate_rad_s": x.roll_rate_rad_s, "pitch_rate_rad_s": x.pitch_rate_rad_s})),
-            "mount_shake": b.spec.mount_shake.map(|x| json!({"t_s": x.t_s, "amp_rad": x.amp_rad, "hz": x.hz, "roll_share": x.roll_share})),
-            "light_flicker": b.spec.light_flicker.map(|f| json!({"amp": f.amp, "hz": f.hz, "phase_rad": f.phase_rad})),
-            "crowd": b.spec.crowd.is_some(),
-            "gloss_level": b.spec.court.as_ref().map(|c| c.gloss.gloss),
-            "image_logos": b.spec.image_logos().iter().map(|(s, w, h)| json!({"seed": s, "width": w, "height": h})).collect::<Vec<_>>(),
-        },
+        "recipe": recipe_json(d, &b),
         "expect": {
             "gate_off": b.expect.gate_off.iter().map(|(s, e, why)| json!({"from_frame": s, "to_frame": e, "reason": why})).collect::<Vec<_>>(),
             "gate_off_frames": b.expect.gate_off.iter().map(|(s, e, _)| u64::from(e - s)).sum::<u64>(),
@@ -2247,6 +2251,37 @@ mod tests {
                     ""
                 }
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic"]
+    fn diag_matte_tuning_mounts() {
+        let options = Options {
+            floor: FloorKind::Hardwood,
+            ..Options::default()
+        };
+        // Fresh candidates, outside the full/CI ranges. Recipe metadata only:
+        // mount class is not rendered evidence or a substitute for T-MATTE.
+        let start = std::env::var("NOTELE_TUNING_SEED_START")
+            .map(|s| s.parse::<u64>().unwrap())
+            .unwrap_or(4101);
+        assert!(start >= 4101);
+        for preset in ["bb-ncaa", "bb-nfhs", "bb-nba"] {
+            let tuning = sport(preset);
+            for seed in start..start + 60 {
+                let (spec, field) = prepare(&tuning, seed, 8, &options);
+                let dims = coverage::field_dims(&field);
+                let c = spec.mount.rotation_centre;
+                eprintln!(
+                    "tuning {preset} seed {seed}: mount {c:?} {}",
+                    if c.x.abs() > dims.half_length_m && c.z <= 3.5 {
+                        "LOW END"
+                    } else {
+                        "HIGH SIDE"
+                    }
+                );
+            }
         }
     }
 
