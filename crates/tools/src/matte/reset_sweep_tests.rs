@@ -13,16 +13,94 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
 }
 
+/// The seeds these tools may open before the freeze: the D-061 first-use
+/// tuning rows and the D-066 (b) regression-shaped tuning rows, whose seeds
+/// all lie in 640000-649999. D-061 (k): anything else (the hold-out, seed
+/// base 71001, among them) needs the freeze.
+fn reset_seed_open(seed: u64, holdout_frozen: bool) -> bool {
+    let first_use = (61001..=63106).contains(&seed);
+    let repair = (suite::REPAIR_TUNING_BASE..suite::REPAIR_TUNING_BASE + 10_000).contains(&seed);
+    first_use || repair || holdout_frozen
+}
+
 fn hold_out_guard(clip: &SynthClip) {
-    // D-061 (k): the hold-out (seed base 71001) is never opened by these
-    // tools before the freeze; the run script sets this only after it.
+    // The run script sets the variable only after the freeze.
     let seed = clip.clip["seed"].as_u64().unwrap_or(0);
-    let tuning = (61001..=63106).contains(&seed);
     let holdout_open = std::env::var("NOTELE_RESET_HOLDOUT_FROZEN").is_ok_and(|v| v == "1");
     assert!(
-        tuning || holdout_open,
+        reset_seed_open(seed, holdout_open),
         "seed {seed}: not a tuning row and the hold-out is not frozen"
     );
+}
+
+#[test]
+fn reset_tools_open_tuning_and_repair_seeds_only_before_the_freeze() {
+    for seed in [61001, 61105, 63106, 640_000, 649_999] {
+        assert!(reset_seed_open(seed, false), "{seed}");
+    }
+    // The hold-out, the regression clips' own seeds and the neighbours of
+    // each range stay closed.
+    for seed in [0, 2403, 61000, 63107, 71001, 72105, 73106, 639_999, 650_000] {
+        assert!(!reset_seed_open(seed, false), "{seed}");
+    }
+    assert!(reset_seed_open(71001, true));
+    let repair = suite::clip_defs(suite::Suite::Court, suite::Set::RepairTuning);
+    assert_eq!(repair.len(), 30);
+    assert!(repair.iter().all(|d| reset_seed_open(d.seed, false)));
+}
+
+/// The `eval matte` arguments for one sweep manifest row. A first-use row is
+/// drawn from its venue's fixed pose (D-061); a D-066 (b) regression-shaped
+/// row names a plate directory instead and is drawn with the truth camera on
+/// the CLI's default graphics, exactly as `eval matte <sub-suite> --plates`
+/// draws a regression row.
+fn sweep_row_args(row: &Value, root: &Path) -> Vec<String> {
+    let clip = row["clip"].as_str().unwrap().to_owned();
+    let s = |k: &str| row[k].as_str().unwrap().to_owned();
+    match row.get("plates").and_then(Value::as_str) {
+        Some(plates) => vec![
+            clip,
+            "--plates".into(),
+            plates.to_owned(),
+            "--graphics".into(),
+            root.join(regions::DEFAULT_GRAPHICS)
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        None => vec![
+            clip,
+            "--venue".into(),
+            s("venue"),
+            "--shot".into(),
+            s("shot"),
+            "--graphics".into(),
+            s("graphics"),
+        ],
+    }
+}
+
+#[test]
+fn sweep_rows_draw_first_use_rows_from_the_venue_and_repair_rows_from_plates() {
+    let root = Path::new("/repo");
+    let first = json!({"id": "ncaa-A-r1", "clip": "o/played/ncaa-A-r1",
+        "venue": "o/venues/ncaa-A-r1/court.toml", "shot": "medium-a",
+        "graphics": "o/graphics/ncaa-A-r1.toml"});
+    let a = parse(&sweep_row_args(&first, root)).unwrap();
+    assert_eq!(
+        a.venue,
+        Some(PathBuf::from("o/venues/ncaa-A-r1/court.toml"))
+    );
+    assert_eq!(a.shot.as_deref(), Some("medium-a"));
+    assert_eq!(a.plates, None);
+    assert_eq!(a.graphics, Some(PathBuf::from("o/graphics/ncaa-A-r1.toml")));
+    let repair = json!({"id": "ncaa-gloss-646001", "clip": "o/played/ncaa-gloss-646001",
+        "plates": "o/plates"});
+    let a = parse(&sweep_row_args(&repair, root)).unwrap();
+    assert_eq!(a.plates, Some(PathBuf::from("o/plates")));
+    assert_eq!(a.venue, None);
+    assert_eq!(a.shot, None);
+    assert_eq!(a.graphics, Some(root.join(regions::DEFAULT_GRAPHICS)));
+    assert_eq!(a.path, PathBuf::from("o/played/ncaa-gloss-646001"));
 }
 
 #[test]
@@ -228,17 +306,7 @@ fn reset_tuning_sweep() {
         }
         let start = std::time::Instant::now();
         let dir = PathBuf::from(row["clip"].as_str().unwrap());
-        let s = |k: &str| row[k].as_str().unwrap().to_owned();
-        let args = parse(&[
-            dir.to_string_lossy().into_owned(),
-            "--venue".into(),
-            s("venue"),
-            "--shot".into(),
-            s("shot"),
-            "--graphics".into(),
-            s("graphics"),
-        ])
-        .unwrap();
+        let args = parse(&sweep_row_args(row, &root)).unwrap();
         let mut clip = SynthClip::open(&dir).unwrap();
         hold_out_guard(&clip);
         let regions = clip_regions(&clip.clip, args.graphics.as_ref().unwrap())
@@ -338,8 +406,9 @@ fn reset_tuning_sweep() {
         let result = json!({
             "id": id,
             "clip": dir,
-            "venue": s("venue"),
-            "shot": s("shot"),
+            "venue": row.get("venue"),
+            "shot": row.get("shot"),
+            "plates": row.get("plates"),
             "seed": clip.clip["seed"],
             "court": court_league(&clip.clip),
             "frames": clip.frames,
