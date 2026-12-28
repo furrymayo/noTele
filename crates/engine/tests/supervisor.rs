@@ -259,12 +259,14 @@ mod supervisor_processes {
             == 1));
         let ev = events(&s);
         let kill = of(&ev, "hung_kill", "render")[0];
-        // 250 ms limit, beats every 10 ms, one 5 ms poll: killed within
-        // 250 to about 300 ms of the freeze (slack for a loaded host).
+        // The rule is the beat's age: over 250 ms. The last beat came up to
+        // one beat period (10 ms, plus the host's sleep jitter) before the
+        // freeze, so the kill lands 200 to about 300 ms after it (slack for
+        // a loaded host above).
         let t_kill: u64 = kill[8..kill.find(',').unwrap()].parse().unwrap();
         let after_ms = (t_kill - t_stop) as f64 / 1e6;
         assert!(
-            (240.0..800.0).contains(&after_ms),
+            (200.0..800.0).contains(&after_ms),
             "killed {after_ms} ms after SIGSTOP: {kill}"
         );
         assert!(ms_field(kill, "age_ms") > 250.0, "{kill}");

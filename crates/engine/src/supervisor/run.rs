@@ -576,10 +576,7 @@ impl Supervisor {
                 waiting_logged: false,
             },
         );
-        let SlotRun::Running {
-            mut child, watch, ..
-        } = old
-        else {
+        let SlotRun::Running { child, watch, .. } = old else {
             return;
         };
         let run_ns = t.saturating_sub(watch.spawned);
@@ -589,9 +586,11 @@ impl Supervisor {
         }
         let storm = s.storm.restart(t);
         let in_window = s.storm.count(t) as u64;
-        match child.try_wait() {
-            Ok(Some(_)) => {}
-            _ => self.reaping.push((child, role, channel)),
+        // A child that exited was reaped by `try_wait`; one this supervisor
+        // killed is reaped on a later turn, never waited for here (one stuck
+        // in the kernel must not stop the loop), and logged as `reaped`.
+        if reason != "exited" {
+            self.reaping.push((child, role, channel));
         }
         self.counters[match role {
             ChildRole::Control => counter::RESTARTS_CONTROL,
