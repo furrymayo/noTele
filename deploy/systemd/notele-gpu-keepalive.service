@@ -1,0 +1,18 @@
+# noTele GPU keep-alive: one tiny NVENC session that holds the memory clock
+# up (scripts/hil/gpu-keepalive.sh, D-058, docs/RUNBOOK.md §2.8a; D-067 f).
+# Template: scripts/install-units.sh renders the @...@ placeholders; never
+# install this file as it is. Lint: scripts/check-units.sh.
+#
+# A host without an NVIDIA GPU or ffmpeg's h264_nvenc makes the script exit
+# 3 at once; the unit then retries every second, visibly failing.
+[Unit]
+Description=noTele GPU keep-alive (one NVENC session, D-058)
+PartOf=notele.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash @REPO_DIR@/scripts/hil/gpu-keepalive.sh
+Restart=always
+RestartSec=1

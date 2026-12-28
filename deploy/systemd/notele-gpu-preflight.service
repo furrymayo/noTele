@@ -1,0 +1,21 @@
+# noTele go-live gate: the GPU memory clock checked against the control
+# config's [gpu] threshold (scripts/hil/gpu-preflight.sh, D-058 b; D-067 f).
+# Template: scripts/install-units.sh renders the @...@ placeholders; never
+# install this file as it is. Lint: scripts/check-units.sh.
+#
+# A refusal (exit 4), an unreadable clock (5) or no [gpu] watch (3) leaves
+# this unit failed: `systemctl --user status notele.target` shows it. The
+# supervisor only wants it, so the engine runs either way and control's
+# own watch refuses TAKE at a slow clock.
+[Unit]
+Description=noTele go-live gate: GPU memory clock (D-058)
+PartOf=notele.target
+Wants=notele-gpu-keepalive.service
+After=notele-gpu-keepalive.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash @REPO_DIR@/scripts/hil/gpu-preflight.sh --config @CONFIG_DIR@/control.toml

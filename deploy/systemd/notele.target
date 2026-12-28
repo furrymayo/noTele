@@ -1,0 +1,10 @@
+# noTele engine: every unit of one installation (docs/SPEC.md §3.3, D-067 f).
+# Template: scripts/install-units.sh renders the @...@ placeholders; never
+# install this file as it is. Lint: scripts/check-units.sh.
+[Unit]
+Description=noTele engine: video cores, supervisor, GPU keep-alive and go-live gate
+Wants=notele-gpu-keepalive.service notele-gpu-preflight.service notele-supervisor.service @VIDEO_UNITS@
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=default.target
