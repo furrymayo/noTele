@@ -652,6 +652,10 @@ pub const EMPTY_FLOOR_NOISE_XOR: u64 = 0x504c_4154_455f_4e4f;
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
 
+/// The share of court seeds whose camera is on the high side; the rest are
+/// at the low end (D-038 g). The court draw's first value decides it.
+const COURT_HIGH_SIDE_FRACTION: f64 = 0.6;
+
 /// The synthetic zoom optics of D9: barrel at the wide end falling toward
 /// zero at the tele end.
 pub fn synthetic_optics(rng: &mut SplitMix64) -> LensProfile {
@@ -975,6 +979,15 @@ impl ShotSpec {
         }
     }
 
+    /// Whether [`generate_court`](Self::generate_court) puts this seed's
+    /// camera on the high side (`true`) or at the low end (`false`). It is
+    /// the draw's first value, read without building the shot (D-066: the
+    /// repair's regression-shaped rows take seeds whose camera is of the
+    /// same kind as their regression row's).
+    pub fn court_camera_high_side(seed: u64) -> bool {
+        SplitMix64::new(seed).unit() < COURT_HIGH_SIDE_FRACTION
+    }
+
     /// The court shot (card M2-11, D-038): a camera from a high side or a
     /// low end position, a flat floor, the court's lights, paint and gloss,
     /// players in jerseys that on some seeds come from the floor paint, the
@@ -987,7 +1000,7 @@ impl ShotSpec {
         let hl = dims.half_length_m;
         let hw = dims.half_width_m;
 
-        let high_side = rng.unit() < 0.6;
+        let high_side = rng.unit() < COURT_HIGH_SIDE_FRACTION;
         let rotation_centre = if high_side {
             FieldPoint::new(
                 rng.range(-0.25, 0.25) * hl,

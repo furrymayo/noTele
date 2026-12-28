@@ -2,10 +2,15 @@
 """D-061 selection for the M2-15 reset tuning rows. Stdlib only.
 
 usage:
-  m2-15-reset-select.py eligibility OUT PROTOCOL   support eligibility per row (D-061 (d))
-  m2-15-reset-select.py manifest OUT PROTOCOL      sweep manifest: support-eligible rows
-  m2-15-reset-select.py select OUT PROTOCOL        cross-check (e), eligibility (f),
-                                                   objective/tie-break (g), NBA (h), stop (i)
+  m2-15-reset-select.py eligibility OUT PROTOCOL [REPAIR]  support eligibility per row (D-061 (d))
+  m2-15-reset-select.py manifest OUT PROTOCOL              sweep manifest: support-eligible rows
+  m2-15-reset-select.py select OUT PROTOCOL [REPAIR]       cross-check (e), eligibility (f),
+                                                           objective/tie-break (g), NBA (h), stop (i)
+
+REPAIR is `data/keyer/m2-15-repair-protocol.json` (D-066). Without it every rule
+is D-061's as run in R21 to R25. With it: the regression-shaped rows
+(`<court>-<occl|gloss>-<seed>`) join the basis as their own groups (D-066 (c)),
+and the objective first counts the rows with no on-air footprint (D-066 (d)).
 
 Writes OUT/eligibility.json and OUT/selection.json. Never edits presets.
 """
@@ -17,6 +22,7 @@ from pathlib import Path
 
 P_MAX, H_MAX, AVAIL_MIN = 0.005, 0.02, 0.90
 GATED = ("ncaa", "nfhs")
+REPAIR_SUBS = ("occl", "gloss")
 
 
 def load(path):
@@ -40,17 +46,40 @@ def rows(out):
     return sorted(p.stem for p in (Path(out) / "status").glob("*.json"))
 
 
-def recipe_of(protocol, row_id):
+def recipe_of(protocol, row_id, repair=None):
+    if repair is not None and is_repair_row(row_id):
+        return repair_rows(repair)[row_id]
     return protocol["recipes"][int(row_id.rsplit("-r", 1)[1])]
 
 
-def eligibility(out, protocol):
+def is_repair_row(row_id):
+    """`<court>-<occl|gloss>-<seed>` (D-066 (b)); first-use rows are `<court>-<A|B>-r<n>`."""
+    parts = row_id.split("-")
+    return len(parts) == 3 and parts[1] in REPAIR_SUBS
+
+
+def repair_rows(repair):
+    return {r["id"]: r for r in repair["rows"]}
+
+
+def group_of(row_id):
+    """The row's group within its court: its end (D-061 (f)) or its sub-suite (D-066 (c))."""
+    return row_id.split("-")[1]
+
+
+def eligibility(out, protocol, repair=None):
     e = protocol["eligibility"]
     result = {}
     for row in rows(out):
         st = load(Path(out) / "status" / f"{row}.json")
         reasons = []
-        for key in ("calibration", "render", "views", "capture"):
+        if is_repair_row(row) and repair is None:
+            reasons.append("regression-shaped row without the repair protocol (D-066)")
+        # Regression-shaped rows have no calibration and no view check: they
+        # are drawn with the truth camera, as the regression rows are (D-066 (b)).
+        keys = ("render", "capture") if is_repair_row(row) else (
+            "calibration", "render", "views", "capture")
+        for key in keys:
             if st.get(key) != "ok":
                 reasons.append(f"{key}: {st.get(key, 'missing')}")
         probe_path = Path(out) / "probe" / f"{row}.json"
@@ -71,7 +100,10 @@ def eligibility(out, protocol):
             if probe["player_weight"] < e["min_occluder_weight_pixels"]:
                 reasons.append("player weight %.0f < %d px" % (
                     probe["player_weight"], e["min_occluder_weight_pixels"]))
-            gloss = recipe_of(protocol, row)["gloss"]
+            if is_repair_row(row) and repair is None:
+                gloss = 0.0  # already ineligible above
+            else:
+                gloss = recipe_of(protocol, row, repair)["gloss"]
             if gloss >= e["reflection_weight_required_gloss_at_least"] and \
                     probe["reflection_weight"] < e["min_reflection_weight_pixels"]:
                 reasons.append("reflection weight %.0f < %d px at gloss %.1f" % (
@@ -92,6 +124,15 @@ def manifest(out, protocol):
     for row in rows(out):
         st = load(Path(out) / "status" / f"{row}.json")
         if st.get("eligible") != "yes":
+            continue
+        if is_repair_row(row):
+            # Drawn with the truth camera from the captured plate directory,
+            # exactly as `eval matte <sub-suite> --plates` draws a regression row.
+            entries.append({
+                "id": row,
+                "clip": str(Path(out) / "played" / row),
+                "plates": str(Path(out) / "plates"),
+            })
             continue
         entries.append({
             "id": row,
@@ -184,10 +225,39 @@ def preset_tuple(root, court):
             "d_lo": float(d["d_lo"]), "d_hi": float(d["d_hi"]), "w_c": float(d["w_c"])}
 
 
-def select(out, protocol):
+def objective_key(t, repair):
+    """Rank of an eligible tuple, lower first.
+
+    D-061 (g): worst-row max(P_on/0.005, H_on/0.02), a row with no on-air
+    footprint scoring +inf, then aggregate R, higher minimum group availability,
+    stable order. One row held on every frame scores +inf at every tuple, so
+    every tuple ties and the tie-break picks (R25, nfhs-A-r0).
+
+    D-066 (d): first the number of support-eligible rows with no on-air
+    footprint (fewer wins), then the worst row over the rows that have one, then
+    D-061's tie-breaks. A row held at every tuple adds the same count to each
+    and drops out of the ranking (it still counts in its group's availability,
+    D-061 (f)); a tuple that holds a row the others keep on air ranks after them.
+    """
+    if repair is None:
+        return (t["worst_row"], t["aggregate_R"], -t["min_group_availability"], t["index"])
+    return (len(t["zero_on_air_rows"]), t["worst_row_on_air"], t["aggregate_R"],
+            -t["min_group_availability"], t["index"])
+
+
+def court_groups(court, eligible_rows, protocol, repair):
+    """Declared groups of a court and their support-eligible rows."""
+    names = list(protocol["end_order"])
+    if repair is not None:
+        names += [g for g in REPAIR_SUBS if g in repair["groups"].get(court, [])]
+    return {g: [r for r in eligible_rows if group_of(r) == g] for g in names}
+
+
+def select(out, protocol, repair=None):
     root = Path(__file__).resolve().parent.parent
     elig = load(Path(out) / "eligibility.json")
-    report = {"rule": "D-061", "courts": {}, "cross_check": {}, "stopped": None}
+    report = {"rule": "D-061" if repair is None else "D-061 as amended by D-066",
+              "courts": {}, "cross_check": {}, "stopped": None}
     sweeps = {}
     for row, e in elig.items():
         if e["eligible"]:
@@ -216,9 +286,10 @@ def select(out, protocol):
     tuples = None
     for court in protocol["court_order"]:
         court_rows = [r for r in elig if r.startswith(court + "-")]
+        if repair is None:
+            court_rows = [r for r in court_rows if not is_repair_row(r)]
         eligible_rows = [r for r in court_rows if elig[r]["eligible"]]
-        groups = {end: [r for r in eligible_rows if r.split("-")[1] == end]
-                  for end in protocol["end_order"]}
+        groups = court_groups(court, eligible_rows, protocol, repair)
         entry = {
             "rows": len(court_rows),
             "support_eligible_rows": eligible_rows,
@@ -243,10 +314,11 @@ def select(out, protocol):
                 if rs:
                     per_group[end] = metrics(merge(sweeps[r]["tuples"][i]["sums"] for r in rs))
             all_rows = metrics(merge(sweeps[r]["tuples"][i]["sums"] for r in eligible_rows))
-            coverage = all(groups[e] for e in protocol["end_order"])
+            coverage = all(groups.values())
             fails = []
             if not coverage:
-                fails.append("a first-use group has no support-eligible row")
+                fails.append("a first-use group has no support-eligible row" if repair is None
+                             else "a declared group has no support-eligible row")
             for end, g in per_group.items():
                 for key, lim in (("P_raw", P_MAX), ("H_raw", H_MAX), ("P_on", P_MAX), ("H_on", H_MAX)):
                     if g[key] > lim:
@@ -256,6 +328,8 @@ def select(out, protocol):
             worst = max(
                 (math.inf if m["on_air_footprint"] == 0 else max(m["P_on"] / P_MAX, m["H_on"] / H_MAX))
                 for m in per_row.values())
+            on_air = [max(m["P_on"] / P_MAX, m["H_on"] / H_MAX)
+                      for m in per_row.values() if m["on_air_footprint"] > 0]
             violation = max(
                 max(g["P_raw"] / P_MAX, g["H_raw"] / H_MAX, g["P_on"] / P_MAX, g["H_on"] / H_MAX,
                     (AVAIL_MIN / g["availability"]) if g["availability"] > 0 else math.inf)
@@ -263,6 +337,8 @@ def select(out, protocol):
             table.append({
                 "index": i, "tuple": tup, "eligible": not fails, "fails": fails,
                 "worst_row": worst, "aggregate_R": all_rows["R"],
+                "zero_on_air_rows": sorted(r for r, m in per_row.items() if m["on_air_footprint"] == 0),
+                "worst_row_on_air": max(on_air) if on_air else math.inf,
                 "min_group_availability": min(g["availability"] for g in per_group.values()),
                 "violation": violation,
                 "groups": per_group, "rows": per_row,
@@ -279,9 +355,11 @@ def select(out, protocol):
             entry["reason"] = "no eligible tuple (D-061 (i))"
             entry["smallest_violation"] = {k: best[k] for k in ("tuple", "violation", "fails")}
             continue
-        best = min(ok, key=lambda t: (t["worst_row"], t["aggregate_R"], -t["min_group_availability"], t["index"]))
+        best = min(ok, key=lambda t: objective_key(t, repair))
         entry["selected"] = best["tuple"]
-        entry["selected_summary"] = {k: best[k] for k in ("worst_row", "aggregate_R", "min_group_availability", "groups")}
+        entry["selected_summary"] = {k: best[k] for k in (
+            "worst_row", "worst_row_on_air", "zero_on_air_rows", "aggregate_R",
+            "min_group_availability", "groups")}
         entry["eligible_tuples"] = len(ok)
     gated_ok = all(report["courts"].get(c, {}).get("selected") for c in GATED)
     report["outcome"] = "candidates selected" if gated_ok else "stopped: no eligible tuple for a gated court (D-061 (i))"
@@ -294,12 +372,15 @@ def select(out, protocol):
 
 def main():
     cmd, out, protocol = sys.argv[1], sys.argv[2], load(sys.argv[3])
+    repair = load(sys.argv[4]) if len(sys.argv) > 4 else None
+    if repair is not None and repair.get("format") != "notele-m2-15-repair-protocol":
+        sys.exit("not a repair protocol: " + sys.argv[4])
     if cmd == "eligibility":
-        eligibility(out, protocol)
+        eligibility(out, protocol, repair)
     elif cmd == "manifest":
         manifest(out, protocol)
     elif cmd == "select":
-        sys.exit(select(out, protocol))
+        sys.exit(select(out, protocol, repair))
     else:
         sys.exit(64)
 

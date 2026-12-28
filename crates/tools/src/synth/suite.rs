@@ -83,7 +83,7 @@ pub const WHIP_PX_PER_FRAME: f64 = 30.0;
 pub const LOCKED_MOVED_PX: f64 = 0.75;
 
 pub const SUITE_USAGE: &str = "\
-synth suite SYN-P1|SYN-BB --out <dir> [--set full|ci] [--only <sub-suite>] [--threads <n>]
+synth suite SYN-P1|SYN-BB --out <dir> [--set full|ci|m2-15-repair-tuning] [--only <sub-suite>] [--threads <n>]
 synth verify <dir>/MANIFEST.json [--regenerate] [--clip <sub-suite/name>]... [--threads <n>]";
 
 /// Which suite: the turf suite of card M1-05 or the court suite of M2-14.
@@ -122,11 +122,13 @@ impl Suite {
     }
 }
 
-/// Which clips: the full suite or the reduced CI set.
+/// Which clips: the full suite, the reduced CI set, or (court suite only)
+/// the M2-15 repair's regression-shaped tuning rows (D-066).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Set {
     Full,
     Ci,
+    RepairTuning,
 }
 
 impl Set {
@@ -134,16 +136,27 @@ impl Set {
         match self {
             Set::Full => "full",
             Set::Ci => "ci",
+            Set::RepairTuning => REPAIR_TUNING_SET,
         }
     }
     pub fn parse(s: &str) -> Option<Set> {
         match s {
             "full" => Some(Set::Full),
             "ci" => Some(Set::Ci),
+            REPAIR_TUNING_SET => Some(Set::RepairTuning),
             _ => None,
         }
     }
 }
+
+/// The name of [`Set::RepairTuning`] on the command line and in manifests.
+pub const REPAIR_TUNING_SET: &str = "m2-15-repair-tuning";
+/// First seed of the repair's regression-shaped tuning rows (D-066 (b)),
+/// clear of every other seed family (suites 101..3601, D-061 tuning
+/// 61001..63106 and hold-out 71001..73106, t_6f054248's 54xxx..93xxx).
+pub const REPAIR_TUNING_BASE: u64 = 640_000;
+/// Rows per regression shape (D-066 (b)).
+pub const REPAIR_REPLICAS: usize = 3;
 
 /// What a clip is built to exercise, beyond its [`Options`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +377,42 @@ pub fn clip_defs(suite: Suite, set: Set) -> Vec<ClipDef> {
     }
 }
 
+/// The M2-15 repair's regression-shaped tuning rows (D-066 (b)): every
+/// `SYN-BB-OCCL` and `SYN-BB-GLOSS` row of the full court set, in manifest
+/// order, [`REPAIR_REPLICAS`] times, with fresh seeds. Shape `i` (its index
+/// among those rows) tries seeds `base + 1000 i + k`, k = 0, 1, ..., and keeps
+/// the first ones whose court camera is of the same kind (high side or low
+/// end, [`ShotSpec::court_camera_high_side`]) as the regression row's. Only
+/// the seed and the name's `-s<seed>` differ from the regression row: preset,
+/// params, frames, motion, players, gloss, kind and graphics are the same.
+/// Nothing rendered or measured picks a seed.
+fn repair_tuning_defs(base: u64) -> Vec<ClipDef> {
+    let shapes: Vec<ClipDef> = court_clip_defs(Set::Full)
+        .into_iter()
+        .filter(|d| Suite::Court.matte_sub_suites().contains(&d.sub_suite))
+        .collect();
+    let mut out = Vec::new();
+    for (i, shape) in shapes.iter().enumerate() {
+        let want = ShotSpec::court_camera_high_side(shape.seed);
+        let stem = shape
+            .name
+            .strip_suffix(&format!("-s{}", shape.seed))
+            .unwrap_or(&shape.name)
+            .to_owned();
+        let first = base + 1000 * i as u64;
+        let seeds = (first..first + 1000)
+            .filter(|s| ShotSpec::court_camera_high_side(*s) == want)
+            .take(REPAIR_REPLICAS);
+        for seed in seeds {
+            let mut d = shape.clone();
+            d.seed = seed;
+            d.name = format!("{stem}-s{seed}");
+            out.push(d);
+        }
+    }
+    out
+}
+
 /// The court suite (card M2-14, ACCEPTANCE §10.1): `bb-ncaa` and
 /// `bb-nfhs` in every sub-suite, `bb-nfhs` also at the 90 and 94 ft ends of
 /// its length range and once with a 16 ft lane, `bb-nba` as data rows.
@@ -459,6 +508,7 @@ fn court_clip_defs(set: Set) -> Vec<ClipDef> {
             court(go, "bb-ncaa", &[], 3501, 4, Static, 0, None, SmallBump),
             court(am, "bb-nba", &[], 3601, 2, Static, 0, None, MirrorAmbig),
         ],
+        Set::RepairTuning => repair_tuning_defs(REPAIR_TUNING_BASE),
     }
 }
 
@@ -515,6 +565,8 @@ fn p1_clip_defs(set: Set) -> Vec<ClipDef> {
             def("SYN-GATEOFF", "ncaa", 1402, 2, Static, 0, crown, NoMarking),
             def("SYN-AMBIG", "nfl", 1501, 2, Static, 0, crown, Ambig),
         ],
+        // The repair set is court-only (D-066); `synth suite` refuses it here.
+        Set::RepairTuning => Vec::new(),
     }
 }
 
@@ -1277,8 +1329,9 @@ fn parse_suite(args: &[String]) -> Result<SuiteArgs, String> {
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--set" => {
                 let v = value("--set")?;
-                set = Set::parse(v)
-                    .ok_or_else(|| format!("synth suite: --set: '{v}' is not full|ci"))?;
+                set = Set::parse(v).ok_or_else(|| {
+                    format!("synth suite: --set: '{v}' is not full|ci|{REPAIR_TUNING_SET}")
+                })?;
             }
             "--only" => {
                 let v = value("--only")?;
@@ -1303,6 +1356,11 @@ fn parse_suite(args: &[String]) -> Result<SuiteArgs, String> {
         }
     }
     let out = out.ok_or_else(|| format!("synth suite: --out <dir> is required\n{SUITE_USAGE}"))?;
+    if set == Set::RepairTuning && suite != Suite::Court {
+        return Err(format!(
+            "synth suite: --set {REPAIR_TUNING_SET} is a {COURT_SUITE} set (D-066)"
+        ));
+    }
     Ok(SuiteArgs {
         suite,
         out,
@@ -2332,5 +2390,200 @@ mod tests {
         let mut other = sums.clone();
         other[0].fnv1a64 ^= 1;
         assert_eq!(compare_sums("x", "t", &sums, Ok(other.as_slice())).len(), 1);
+    }
+
+    /// The court camera's kind as the built shot shows it (D-038 g): low end
+    /// is beyond an end line and at most 3.5 m up, as
+    /// `gloss_low_end_rows_use_low_end_cameras` checks.
+    fn built_high_side(d: &ClipDef) -> bool {
+        let b = build(d, &sport_of(d)).unwrap();
+        let dims = coverage::field_dims(&b.field);
+        let c = b.spec.mount.rotation_centre;
+        let low_end = c.x.abs() > dims.half_length_m && c.z <= 3.5;
+        let high_side = c.y < -dims.half_width_m && c.z >= 4.5;
+        assert!(
+            low_end != high_side,
+            "{}: mount {c:?} is neither kind",
+            d.id()
+        );
+        high_side
+    }
+
+    fn regression_shapes() -> Vec<ClipDef> {
+        clip_defs(Suite::Court, Set::Full)
+            .into_iter()
+            .filter(|d| Suite::Court.matte_sub_suites().contains(&d.sub_suite))
+            .collect()
+    }
+
+    /// D-066 (b): every regression OCCL/GLOSS row three times, nothing but
+    /// the seed (and the name's seed) changed, seeds fresh and distinct.
+    #[test]
+    fn repair_tuning_rows_are_the_regression_rows_with_fresh_seeds() {
+        let shapes = regression_shapes();
+        assert_eq!(shapes.len(), 10);
+        let rows = clip_defs(Suite::Court, Set::RepairTuning);
+        assert_eq!(rows.len(), shapes.len() * REPAIR_REPLICAS);
+        let mut taken: BTreeSet<u64> = BTreeSet::new();
+        for set in [Set::Full, Set::Ci] {
+            for suite in [Suite::P1, Suite::Court] {
+                taken.extend(clip_defs(suite, set).iter().map(|d| d.seed));
+            }
+        }
+        for (i, shape) in shapes.iter().enumerate() {
+            let mine = &rows[i * REPAIR_REPLICAS..(i + 1) * REPAIR_REPLICAS];
+            for d in mine {
+                let mut same = d.clone();
+                same.seed = shape.seed;
+                same.name = shape.name.clone();
+                assert_eq!(&same, shape, "{} differs beyond its seed", d.id());
+                let first = REPAIR_TUNING_BASE + 1000 * i as u64;
+                assert!((first..first + 1000).contains(&d.seed), "{}", d.id());
+                assert!(d.name.ends_with(&format!("-s{}", d.seed)), "{}", d.name);
+                assert!(taken.insert(d.seed), "{}: seed reused", d.id());
+            }
+        }
+        // Clear of the D-061 tuning and hold-out families.
+        assert!(rows.iter().all(|d| d.seed >= 640_000 && d.seed < 650_000));
+        let ids: BTreeSet<String> = rows.iter().map(ClipDef::id).collect();
+        assert_eq!(ids.len(), rows.len());
+        assert!(clip_defs(Suite::P1, Set::RepairTuning).is_empty());
+    }
+
+    /// D-066 (b): each row's camera is of the same kind as its regression
+    /// row's, read from the built shot, and the seed rule's shortcut
+    /// (`court_camera_high_side`) agrees with the built shot on every seed it
+    /// looked at, kept or skipped.
+    #[test]
+    fn repair_tuning_cameras_match_their_regression_rows() {
+        let shapes = regression_shapes();
+        let rows = clip_defs(Suite::Court, Set::RepairTuning);
+        let mut kinds = Vec::new();
+        for (i, shape) in shapes.iter().enumerate() {
+            let want = built_high_side(shape);
+            assert_eq!(ShotSpec::court_camera_high_side(shape.seed), want);
+            kinds.push(want);
+            let mine = &rows[i * REPAIR_REPLICAS..(i + 1) * REPAIR_REPLICAS];
+            let first = REPAIR_TUNING_BASE + 1000 * i as u64;
+            for seed in first..=mine[REPAIR_REPLICAS - 1].seed {
+                let mut d = shape.clone();
+                d.seed = seed;
+                let kept = mine.iter().any(|m| m.seed == seed);
+                assert_eq!(ShotSpec::court_camera_high_side(seed), built_high_side(&d));
+                assert_eq!(kept, built_high_side(&d) == want, "seed {seed}");
+            }
+        }
+        // The regression rows' kinds: the GLOSS low-end rows are the two
+        // LOW_END_SEEDS rows; every other OCCL/GLOSS row is high side.
+        let low: Vec<u64> = shapes
+            .iter()
+            .zip(&kinds)
+            .filter(|(_, h)| !**h)
+            .map(|(d, _)| d.seed)
+            .collect();
+        assert_eq!(low, REPAIR_EXPECTED_LOW_END);
+    }
+
+    /// The regression OCCL/GLOSS rows whose camera is at the low end.
+    const REPAIR_EXPECTED_LOW_END: [u64; 2] = [2406, 2410];
+
+    /// The seeds, pinned so the declaration shows them before any render.
+    #[test]
+    fn repair_tuning_seeds_are_pinned() {
+        let got: Vec<(String, u64)> = clip_defs(Suite::Court, Set::RepairTuning)
+            .iter()
+            .map(|d| (d.id(), d.seed))
+            .collect();
+        let want: Vec<(String, u64)> = REPAIR_PINNED
+            .iter()
+            .map(|(id, s)| ((*id).to_owned(), *s))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    const REPAIR_PINNED: [(&str, u64); 30] = [
+        ("SYN-BB-OCCL/bb-ncaa-static-s640000", 640000),
+        ("SYN-BB-OCCL/bb-ncaa-static-s640002", 640002),
+        ("SYN-BB-OCCL/bb-ncaa-static-s640003", 640003),
+        ("SYN-BB-OCCL/bb-nfhs-mixed-s641000", 641000),
+        ("SYN-BB-OCCL/bb-nfhs-mixed-s641002", 641002),
+        ("SYN-BB-OCCL/bb-nfhs-mixed-s641003", 641003),
+        ("SYN-BB-OCCL/bb-ncaa-pan-s642001", 642001),
+        ("SYN-BB-OCCL/bb-ncaa-pan-s642005", 642005),
+        ("SYN-BB-OCCL/bb-ncaa-pan-s642006", 642006),
+        ("SYN-BB-OCCL/bb-nba-static-s643000", 643000),
+        ("SYN-BB-OCCL/bb-nba-static-s643002", 643002),
+        ("SYN-BB-OCCL/bb-nba-static-s643009", 643009),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g0-s644002", 644002),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g0-s644003", 644003),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g0-s644007", 644007),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g30-s645002", 645002),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g30-s645004", 645004),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g30-s645005", 645005),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g60-s646001", 646001),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g60-s646002", 646002),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g60-s646003", 646003),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g100-s647001", 647001),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g100-s647004", 647004),
+        ("SYN-BB-GLOSS/bb-ncaa-static-g100-s647005", 647005),
+        ("SYN-BB-GLOSS/bb-nfhs-static-g80-s648000", 648000),
+        ("SYN-BB-GLOSS/bb-nfhs-static-g80-s648004", 648004),
+        ("SYN-BB-GLOSS/bb-nfhs-static-g80-s648008", 648008),
+        ("SYN-BB-GLOSS/bb-ncaa-pan-g100-s649000", 649000),
+        ("SYN-BB-GLOSS/bb-ncaa-pan-g100-s649001", 649001),
+        ("SYN-BB-GLOSS/bb-ncaa-pan-g100-s649002", 649002),
+    ];
+
+    /// The declared repair protocol lists exactly the generator's rows: id
+    /// `<court>-<sub>-<seed>`, clip, shape and gloss (D-066 (b)).
+    #[test]
+    fn repair_protocol_rows_match_the_generator() {
+        let p: Value = serde_json::from_str(include_str!(
+            "../../../../data/keyer/m2-15-repair-protocol.json"
+        ))
+        .unwrap();
+        assert_eq!(p["format"], "notele-m2-15-repair-protocol");
+        assert_eq!(p["regression_shaped_rows"]["set"], REPAIR_TUNING_SET);
+        assert_eq!(
+            p["regression_shaped_rows"]["replicas_per_shape"],
+            REPAIR_REPLICAS as u64
+        );
+        let shapes = regression_shapes();
+        let rows = clip_defs(Suite::Court, Set::RepairTuning);
+        let listed = p["rows"].as_array().unwrap();
+        assert_eq!(listed.len(), rows.len());
+        for (i, (d, r)) in rows.iter().zip(listed).enumerate() {
+            let shape = &shapes[i / REPAIR_REPLICAS];
+            let court = d.preset.strip_prefix("bb-").unwrap();
+            let sub = d.sub_suite.strip_prefix("SYN-BB-").unwrap().to_lowercase();
+            assert_eq!(r["id"], format!("{court}-{sub}-{}", d.seed));
+            assert_eq!(r["clip"], d.id());
+            assert_eq!(r["shape"], shape.id());
+            let built = build(d, &sport_of(d)).unwrap();
+            let gloss = built.spec.court.as_ref().unwrap().gloss.gloss;
+            assert!(
+                (r["gloss"].as_f64().unwrap() - gloss).abs() < 1e-9,
+                "{}",
+                d.id()
+            );
+            let groups = p["groups"][court].as_array().unwrap();
+            assert!(groups.iter().any(|g| g == sub.as_str()), "{}", d.id());
+        }
+    }
+
+    #[test]
+    fn repair_tuning_set_parses_for_the_court_suite_only() {
+        let a = |v: &[&str]| parse_suite(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let ok = a(&["SYN-BB", "--out", "o", "--set", "m2-15-repair-tuning"]).unwrap();
+        assert_eq!(ok.set, Set::RepairTuning);
+        assert_eq!(
+            Set::parse(Set::RepairTuning.as_str()),
+            Some(Set::RepairTuning)
+        );
+        let e = match a(&["SYN-P1", "--out", "o", "--set", "m2-15-repair-tuning"]) {
+            Ok(_) => panic!("SYN-P1 accepted the repair set"),
+            Err(e) => e,
+        };
+        assert!(e.contains("SYN-BB set"), "{e}");
     }
 }
