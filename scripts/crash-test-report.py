@@ -109,12 +109,14 @@ def baseline(cdir):
         return 0
     gaps, flagged, latency = bad_frames(recs)
     late = sum(1 for r in recs if r["flags"] & FLAG_PRESENT_LATE)
+    used = sum(1 for r in recs if r["layer_result"] == LAYER_USED)
+    layers = f"; the render's layer was used on {used} of them"
     if gaps == 0 and flagged == 0 and len(latency) == 1:
-        print(f"file: the 60 s baseline with a ProRes HQ file output had 0 late or missed of {len(recs)} output frames")
+        print(f"file: the 60 s baseline with a ProRes HQ file output had 0 late or missed of {len(recs)} output frames{layers}")
     else:
         print(
             f"null: the baseline with a ProRes HQ file output had {gaps} missing ticks and {flagged} flagged frames "
-            f"({late} present late) of {len(recs)}, latency values {latency}; a file output would be measured, not the crash"
+            f"({late} present late) of {len(recs)}, latency values {latency}{layers}; a file output would be measured, not the crash"
         )
     return 0
 
@@ -245,11 +247,17 @@ def missed_in(case, w0, w1):
     return missed, "sampler", f"{d(V_OUTPUT)} frames out of {expected} expected, {bad} flagged, {len(runs)} core runs"
 
 
-def graphics_back(case, old_render, t_ref):
+def graphics_back(case, old_render, t_ref, same_render=False):
     """(ms after t_ref, source) of the first fully shown frame from a render
-    other than `old_render` that the core used."""
+    other than `old_render` that the core used; with `same_render` (a frozen
+    core), from any render, a frame newer than the last fully shown one at
+    t_ref."""
+    before = [r for r in case.rows("ren", None, t_ref) if r["c"][R_LAST_FULL]]
+    floor = before[-1]["c"][R_LAST_FULL] if (same_render and before) else 0
     for r in case.rows("ren", t_ref - PERIOD_NS):
-        if str(r["pid"]) == str(old_render) or (r["c"][R_FULL] or 0) <= 0 or (r["c"][R_LAST_FULL] or 0) <= 0:
+        if (r["c"][R_FULL] or 0) <= 0 or (r["c"][R_LAST_FULL] or 0) <= 0:
+            continue
+        if str(r["pid"]) == str(old_render) and not (same_render and r["c"][R_LAST_FULL] > floor):
             continue
         f = r["c"][R_LAST_FULL] - 1
         t, used, src = case.output_time(f)
@@ -363,7 +371,7 @@ def analyse_round(case, raw):
         if not ok:
             why.append(f"graphics changed: {detail}")
     else:
-        ms, src = graphics_back(case, raw["render_pid"], t_ref)
+        ms, src = graphics_back(case, raw["render_pid"], t_ref, same_render=name == "vcore-stop")
         row["graphics_back_ms"] = ms
         row["graphics_source"] = src
         if not vcore:

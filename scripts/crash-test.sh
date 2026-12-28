@@ -164,9 +164,9 @@ log "crash-test: run $run_id, $(git -C "$repo" rev-parse --short=12 HEAD 2> /dev
 log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
 token="$out/control.token"
 (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$token"; echo >> "$token")
-auth="Authorization: Bearer $(head -n 1 "$token")"
 base="http://127.0.0.1:$port"
-api() { curl -s -m 2 -H "$auth" "$@"; }
+# The token goes to curl as a config line on stdin, never on its command line.
+api() { printf 'header = "Authorization: Bearer %s"\n' "$(head -n 1 "$token")" | curl -s -m 5 --config - "$@"; }
 stamp() { "$bin_dir/notele-supervisor" clock; }
 
 python3 "$repo/scripts/crash-test-report.py" png "$out/gfx/logo.png"
@@ -336,11 +336,12 @@ unit_pid() { systemctl --user show -p MainPID --value "$1"; }
 unit_restarts() { systemctl --user show -p NRestarts --value "$1"; }
 etimes() { ps -o etimes= -p "$1" 2> /dev/null | tr -d ' '; }
 
-# up <case dir>: start the target and wait until TAKE is accepted and the
-# logo is fully on air. Echoes the seconds that took.
+# up <case dir> [need_full]: start the target and wait until TAKE is
+# accepted and (unless need_full is 0: the baseline) the logo is fully on
+# air.
 take_ready_s=""
 up() {
-  local cdir=$1 t0=$SECONDS h blk rc code
+  local cdir=$1 need_full=${2:-1} t0=$SECONDS h blk code a b
   systemctl --user start --no-block notele.target
   for _ in $(seq 1 300); do
     h=$(api "$base/health" 2> /dev/null || true)
@@ -354,8 +355,12 @@ up() {
   take_ready_s=$((SECONDS - t0))
   "$bin_dir/notele-supervisor" sample --prefix "$prefix" --channel 1 --period-ms 10 --out "$cdir/sample.csv" &
   sampler_pid=$!
-  code=$(curl -s -m 5 -o "$cdir/take.json" -w '%{http_code}' -H "$auth" -X POST "$base/api/v1/take" || true)
+  code=$(api -o "$cdir/take.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/v1/take" || true)
   [ "$code" = 200 ] || { log "  TAKE answered $code: $(head -c 300 "$cdir/take.json")"; return 1; }
+  if [ "$need_full" -eq 0 ]; then
+    log "  up: TAKE ready after $take_ready_s s and taken (the baseline does not wait for the logo)"
+    return 0
+  fi
   # Fully visible: counter 9 advancing over a second.
   for _ in $(seq 1 60); do
     sleep 0.5
@@ -364,7 +369,6 @@ up() {
     b=$(last_row "$cdir/sample.csv" ren | cut -d' ' -f3)
     if [ -n "$a" ] && [ -n "$b" ] && [ "$b" -gt "$a" ] && [ $((b - a)) -ge 45 ]; then
       log "  up: TAKE ready after $take_ready_s s, logo fully on air after $((SECONDS - t0)) s"
-      rc=0
       return 0
     fi
   done
@@ -372,13 +376,23 @@ up() {
   return 1
 }
 
-# recovered <case dir> <group> <old render pid> <old control pid> <timeout s>:
-# the logo fully on air again from a new render (or, control cases, a new
-# control beating).
+# recovered <case dir> <group> <old render pid> <old control pid> <timeout s>
+# [<counter 9 at the event>]: the logo fully on air again from a new render
+# (control cases: a new control beating; a frozen core, group vcore-stop:
+# from any render, 30 fully shown frames past the event).
 recovered() {
-  local cdir=$1 group=$2 oldr=$3 oldc=$4 limit=$5 t0=$SECONDS row pid c9
+  local cdir=$1 group=$2 oldr=$3 oldc=$4 limit=$5 c9ev=${6:-0} t0=$SECONDS row pid c9
   while [ $((SECONDS - t0)) -lt "$limit" ]; do
-    if [ "$group" = control ]; then
+    if [ "$group" = vcore-stop ]; then
+      row=$(last_row "$cdir/sample.csv" ren)
+      pid=${row%% *}
+      c9=$(echo "$row" | cut -d' ' -f3)
+      if [ -n "$pid" ] && [ "$pid" != "$oldr" ] && [ "${c9:-0}" -ge 30 ]; then
+        return 0
+      elif [ -n "$pid" ] && [ "$pid" = "$oldr" ] && [ "${c9:-0}" -ge $((c9ev + 30)) ]; then
+        return 0
+      fi
+    elif [ "$group" = control ]; then
       row=$(last_row "$cdir/sample.csv" ctl)
       pid=${row%% *}
       if [ -n "$pid" ] && [ "$pid" != "$oldc" ] && [ -n "$(pgrep -u "$uid" -x notele-control)" ]; then
@@ -405,6 +419,8 @@ one_round() {
   [ "$group" = systemctl ] && group=systemd
   oldr=$(pgrep -u "$uid" -x notele-render | head -n 1 || true)
   oldc=$(pgrep -u "$uid" -x notele-control | head -n 1 || true)
+  c9ev=$(last_row "$cdir/sample.csv" ren | cut -d' ' -f3)
+  [ "$name" = vcore-stop ] && group=vcore-stop
   vp0=$(unit_pid notele-video@1.service)
   vr0=$(unit_restarts notele-video@1.service)
   case "$name" in
@@ -428,7 +444,7 @@ one_round() {
   esac
   t_ref=${t_ref:-$t_ev}
   ok=1
-  if ! recovered "$cdir" "$group" "$oldr" "$oldc" 20; then
+  if ! recovered "$cdir" "$group" "$oldr" "$oldc" 20 "${c9ev:-0}"; then
     ok=0
     note="not recovered within 20 s"
   fi
@@ -456,8 +472,11 @@ run_case() {
   t_start=$SECONDS
   t_end=$(( SECONDS + frames * 1001 / 60000 ))
   echo "$name $frames $kind $(stamp)" > "$cdir/case.txt"
-  if ! up "$cdir"; then
+  if ! up "$cdir" "$([ "$name" = baseline ] && echo 0 || echo 1)"; then
     echo "up_failed" >> "$cdir/case.txt"
+    systemctl --user stop notele.target > /dev/null 2>&1 || true
+    [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
+    sampler_pid=""
     return 1
   fi
   group=${name%%-*}
@@ -479,9 +498,15 @@ run_case() {
       one_round "$name" "$k" "$cdir"
     done
   fi
-  # The core runs to the end of its budget and writes frames.csv.
-  log "  case $name: waiting for the core to end its run ($(( t_end - SECONDS )) s) and write frames.csv"
-  while [ ! -s "$cdir/report/frames.csv" ] && [ $SECONDS -lt $(( t_end + 90 )) ]; do sleep 1; done
+  # The core runs to the end of its budget and writes frames.csv. A killed
+  # core's records are lost with it, and the restarted one would run a
+  # whole budget more: vcore-kill uses the sampler alone.
+  if [ "$name" = vcore-kill ]; then
+    log "  case $name: the killed cores wrote no frames.csv; the sampler has the output times"
+  else
+    log "  case $name: waiting for the core to end its run ($(( t_end - SECONDS )) s) and write frames.csv"
+    while [ ! -s "$cdir/report/frames.csv" ] && [ $SECONDS -lt $(( t_end + 90 )) ]; do sleep 1; done
+  fi
   sleep 2
   systemctl --user stop notele.target > /dev/null 2>&1 || true
   [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
