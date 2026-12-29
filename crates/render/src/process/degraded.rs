@@ -9,6 +9,14 @@
 //! the render never took it because it was still busy with an earlier frame
 //! or stalled ([`Gaps`], review r2 F6). A frame the render took but could
 //! not read, and a GPU failure, are not counted.
+//!
+//! Misses before the render's first frame committed by its deadline do not
+//! count (D-068 k): a new render misses its first two or three frames (its
+//! first use of the GPU pipeline; measured on the first-use workstation),
+//! and holding graphics off a second for that delayed every restart's
+//! graphics from 0.8–1.1 s to 1.8–2.3 s. Those frames still go out clean and
+//! are still counted everywhere else (late, not taken, the records, the
+//! health report); only the entry decision ignores them.
 
 /// Late frames within [`WINDOW_NS`] that enter degraded.
 pub const MISSES: usize = 3;
@@ -26,6 +34,9 @@ pub struct Degraded {
     until: Option<u64>,
     /// Times degraded was entered.
     pub entries: u64,
+    /// The render has committed a frame by its deadline in this run; until
+    /// then misses are not counted (D-068 k).
+    armed: bool,
 }
 
 impl Degraded {
@@ -35,12 +46,19 @@ impl Degraded {
         self.until.is_some_and(|u| t < u)
     }
 
+    /// The render committed a frame by its deadline: from now on misses
+    /// count (D-068 k). Later calls change nothing.
+    pub fn committed(&mut self) {
+        self.armed = true;
+    }
+
     /// Records a late frame captured at `t`. Returns `true` when this miss
     /// enters degraded (the caller turns graphics off from the next frame
-    /// on). Misses inside a hold are not counted; entering clears the
-    /// count, so the next entry needs three fresh misses.
+    /// on). Misses inside a hold, and before the first commit
+    /// ([`Degraded::committed`]), are not counted; entering clears the count,
+    /// so the next entry needs three fresh misses.
     pub fn miss(&mut self, t: u64) -> bool {
-        if self.holds(t) {
+        if !self.armed || self.holds(t) {
             return false;
         }
         self.misses
@@ -175,6 +193,7 @@ mod tests {
         // Three seconds without a frame taken at 59.94 Hz.
         let mut g = Gaps::default();
         let mut d = Degraded::default();
+        d.committed();
         let t0 = 3_000 * MS;
         assert!(misses(&mut g, 124, t0).is_empty());
         g.not_taken(125, 303);
@@ -199,6 +218,7 @@ mod tests {
     #[test]
     fn three_misses_within_one_second_enter_for_one_second() {
         let mut d = Degraded::default();
+        d.committed();
         let t0 = 5_000 * MS;
         assert!(!d.miss(t0));
         assert!(!d.miss(t0 + 400 * MS));
@@ -223,15 +243,55 @@ mod tests {
         assert_eq!(d.entries, 2);
     }
 
+    /// D-068 k: a new render's own start-up misses (before its first frame
+    /// committed by its deadline) never enter degraded; from the first commit
+    /// on, R2 is unchanged, and misses from before it do not carry over.
+    #[test]
+    fn misses_before_the_first_commit_never_enter() {
+        let mut d = Degraded::default();
+        let t0 = 2_000 * MS;
+        // A new render's first frames, all late: three within a second.
+        for k in 0..3u64 {
+            assert!(!d.miss(t0 + k * PERIOD), "start-up miss {k}");
+        }
+        assert_eq!(d.entries, 0, "start-up misses entered degraded");
+        assert!(
+            !d.holds(t0 + 3 * PERIOD),
+            "start-up misses hold graphics off"
+        );
+        // Two more before the first commit: still not counted.
+        assert!(!d.miss(t0 + 4 * PERIOD));
+        assert!(!d.miss(t0 + 5 * PERIOD));
+        d.committed();
+        // One miss after the commit: the earlier ones do not carry over.
+        assert!(!d.miss(t0 + 7 * PERIOD));
+        assert!(!d.miss(t0 + 8 * PERIOD));
+        assert_eq!(d.entries, 0);
+        // The third miss after the commit, within a second: R2 as before.
+        assert!(d.miss(t0 + 9 * PERIOD));
+        assert_eq!(d.entries, 1);
+        assert!(d.holds(t0 + 9 * PERIOD + HOLD_NS - 1));
+        assert!(!d.holds(t0 + 9 * PERIOD + HOLD_NS));
+        // Later commits change nothing.
+        d.committed();
+        let after = t0 + 9 * PERIOD + HOLD_NS;
+        assert!(!d.miss(after));
+        assert!(!d.miss(after + MS));
+        assert!(d.miss(after + 2 * MS));
+        assert_eq!(d.entries, 2);
+    }
+
     #[test]
     fn misses_spread_over_more_than_one_second_never_enter() {
         let mut d = Degraded::default();
+        d.committed();
         // One miss every 500 ms: any three span a full second.
         for k in 0..20u64 {
             assert!(!d.miss(k * 500 * MS), "miss {k}");
         }
         // Exactly one second between the first and third: outside.
         let mut e = Degraded::default();
+        e.committed();
         assert!(!e.miss(0));
         assert!(!e.miss(500 * MS));
         assert!(!e.miss(WINDOW_NS));

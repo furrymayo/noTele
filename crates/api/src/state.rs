@@ -297,6 +297,27 @@ pub struct Control {
     /// while the render is caught up. `scene_not_applied` is raised when
     /// the oldest is older than [`SCENE_APPLY_GRACE`].
     unapplied: VecDeque<(u64, u64)>,
+    /// Why the live state was not restored at start (D-068 i; alarm
+    /// `state_not_restored` until the next change of the scene).
+    state_not_restored: Option<String>,
+    /// The generation whose live-state save failed, and why (alarm
+    /// `state_not_saved` until a generation at least as new is committed;
+    /// review r6 N1).
+    state_not_saved: Option<(u64, String)>,
+    /// The generation whose commit-token unlink failed, and why (alarm
+    /// `state_token_not_cleared`, red: an older state may be restorable,
+    /// until a later unlink succeeds or a generation at least as new is
+    /// committed).
+    state_token_not_cleared: Option<(u64, String)>,
+    /// The newest generation committed to the token this run (`None`:
+    /// none yet).
+    state_committed: Option<u64>,
+    /// The newest generation whose save outcome, of any kind, has been
+    /// applied (round 7: a retry waits for a save in flight).
+    state_reported: Option<u64>,
+    /// Why restoring is disabled for this run (alarm
+    /// `state_restore_disabled`; R4).
+    state_restore_disabled: Option<String>,
 }
 
 impl Control {
@@ -315,6 +336,12 @@ impl Control {
             started_ms: now_ms,
             gpu: GpuView::default(),
             unapplied: VecDeque::new(),
+            state_not_restored: None,
+            state_not_saved: None,
+            state_token_not_cleared: None,
+            state_committed: None,
+            state_reported: None,
+            state_restore_disabled: None,
         }
     }
 
@@ -322,6 +349,9 @@ impl Control {
     /// has until [`SCENE_APPLY_GRACE`] from now to report it.
     fn bump_revision(&mut self, now_ms: u64) {
         self.revision += 1;
+        // The operator has acted since a refused restore: what is taken now
+        // is theirs, and the next save records it.
+        self.state_not_restored = None;
         if !self.render.connected {
             return;
         }
@@ -680,6 +710,224 @@ impl Control {
         self.normal(now_ms, None)
     }
 
+    /// Restores a saved live state at start (D-068 i), after the autoload
+    /// show: only onto the same show (name and digest), only graphics the
+    /// show has, and graphics taken only with the output normal. A restored
+    /// take is not a new TAKE: it was on air before the restart, so the GPU
+    /// watch (`gpu_slow`, `gpu_settling`) does not hold it; nothing else is
+    /// bypassed. Returns what was restored, or why not (the caller raises
+    /// `state_not_restored` with [`Control::note_not_restored`]).
+    pub fn restore_live(
+        &mut self,
+        now_ms: u64,
+        saved: &crate::live::LiveState,
+    ) -> Result<String, String> {
+        // A tombstone (no show was loaded when it was saved, review r3 F9):
+        // only the output mode comes back, whatever show is loaded now.
+        let Some(saved_show) = saved.show.as_ref() else {
+            if !saved.taken.is_empty() {
+                return Err("the saved state has no show but graphics taken".to_owned());
+            }
+            self.output = saved.output;
+            self.bump_revision(now_ms);
+            let what = format!(
+                "restored the output mode {} (no show was loaded when it was saved; nothing taken)",
+                self.output.as_str()
+            );
+            self.log(now_ms, "state", what.clone());
+            return Ok(what);
+        };
+        let Some(show) = self.show.as_ref() else {
+            return Err(format!(
+                "no show is loaded, the saved state is for show `{}`",
+                saved_show.name
+            ));
+        };
+        if show.name != saved_show.name {
+            return Err(format!(
+                "the saved state is for show `{}`, the loaded show is `{}`",
+                saved_show.name, show.name
+            ));
+        }
+        if show.digest != saved_show.digest {
+            return Err(format!(
+                "show `{}` changed since the state was saved (digest {} now, {} saved)",
+                show.name,
+                crate::show::hex(&show.digest[..4]),
+                crate::show::hex(&saved_show.digest[..4])
+            ));
+        }
+        let ids: BTreeSet<GraphicId> = saved.taken.iter().map(|&n| GraphicId(n)).collect();
+        if let Some(missing) = ids
+            .iter()
+            .find(|id| !show.graphics.iter().any(|g| g.graphic.id == **id))
+        {
+            return Err(format!(
+                "the saved state takes graphic {}, which show `{}` does not have",
+                missing.0, show.name
+            ));
+        }
+        if saved.output == OutputMode::Clean && !ids.is_empty() {
+            return Err("the saved state is clean with graphics taken".to_owned());
+        }
+        self.output = saved.output;
+        self.taken = ids;
+        self.bump_revision(now_ms);
+        let what = format!(
+            "restored the live state: output {}, taken {}",
+            self.output.as_str(),
+            if self.taken.is_empty() {
+                "none".to_owned()
+            } else {
+                self.taken
+                    .iter()
+                    .map(|id| format!("{} ({})", id.0, self.graphic_name(*id)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        self.log(now_ms, "state", what.clone());
+        Ok(what)
+    }
+
+    /// The saved live state was not restored at start, and why.
+    pub fn note_not_restored(&mut self, now_ms: u64, why: String) {
+        self.log(
+            now_ms,
+            "state",
+            format!("live state not restored: {why}; every graphic starts out"),
+        );
+        self.state_not_restored = Some(why);
+    }
+
+    /// Generation `generation` was saved and committed. Clears
+    /// `state_not_saved` and `state_token_not_cleared` only when they are
+    /// about this generation or an older one: a commit that finishes late
+    /// never clears a newer failure (review r6 N1).
+    pub fn note_committed(&mut self, now_ms: u64, generation: u64) {
+        self.state_committed = Some(
+            self.state_committed
+                .map_or(generation, |c| c.max(generation)),
+        );
+        if self
+            .state_not_saved
+            .as_ref()
+            .is_some_and(|(g, _)| *g <= generation)
+        {
+            self.state_not_saved = None;
+            self.log(now_ms, "state", "live state saved again".to_owned());
+        }
+        if self
+            .state_token_not_cleared
+            .as_ref()
+            .is_some_and(|(g, _)| *g <= generation)
+        {
+            self.state_token_not_cleared = None;
+            self.log(
+                now_ms,
+                "state",
+                "commit token replaced by a valid one".to_owned(),
+            );
+        }
+    }
+
+    /// The save of `generation` failed. Raised (or kept, if it is about a
+    /// newer generation) only when nothing as new is committed: an older
+    /// failure never overwrites a newer confirmed commit.
+    pub fn note_save_failed(&mut self, now_ms: u64, generation: u64, error: String) {
+        if self.state_committed.is_some_and(|c| c >= generation) {
+            return;
+        }
+        if self
+            .state_not_saved
+            .as_ref()
+            .is_some_and(|(g, _)| *g > generation)
+        {
+            return;
+        }
+        if self.state_not_saved.as_ref().map(|(_, e)| e.as_str()) != Some(error.as_str()) {
+            self.log(now_ms, "state", format!("live state not saved: {error}"));
+        }
+        self.state_not_saved = Some((generation, error));
+    }
+
+    /// The token's unlink before change `generation`. A failure raises the
+    /// red alarm for that generation; a success clears an alarm about this
+    /// generation or an older one (the token is gone, so nothing older is
+    /// vouched for any more).
+    pub fn note_unlink(&mut self, now_ms: u64, generation: u64, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                if self
+                    .state_token_not_cleared
+                    .as_ref()
+                    .is_some_and(|(g, _)| *g <= generation)
+                {
+                    self.state_token_not_cleared = None;
+                    self.log(now_ms, "state", "commit token cleared again".to_owned());
+                }
+            }
+            Err(e) => {
+                if self.state_committed.is_some_and(|c| c >= generation)
+                    || self
+                        .state_token_not_cleared
+                        .as_ref()
+                        .is_some_and(|(g, _)| *g > generation)
+                {
+                    return;
+                }
+                if self
+                    .state_token_not_cleared
+                    .as_ref()
+                    .map(|(_, m)| m.as_str())
+                    != Some(e.as_str())
+                {
+                    self.log(now_ms, "state", format!("commit token not cleared: {e}"));
+                }
+                self.state_token_not_cleared = Some((generation, e));
+            }
+        }
+    }
+
+    /// Why the newest uncommitted save failed, if it did.
+    pub fn state_not_saved(&self) -> Option<&str> {
+        self.state_not_saved.as_ref().map(|(_, e)| e.as_str())
+    }
+
+    pub fn state_token_not_cleared(&self) -> Option<&str> {
+        self.state_token_not_cleared
+            .as_ref()
+            .map(|(_, e)| e.as_str())
+    }
+
+    /// The newest generation committed this run.
+    pub fn state_committed(&self) -> Option<u64> {
+        self.state_committed
+    }
+
+    /// A save outcome of `generation` (whatever it was) has been applied.
+    pub fn note_save_reported(&mut self, generation: u64) {
+        self.state_reported = Some(
+            self.state_reported
+                .map_or(generation, |r| r.max(generation)),
+        );
+    }
+
+    /// The newest generation whose save outcome has been applied.
+    pub fn state_reported(&self) -> Option<u64> {
+        self.state_reported
+    }
+
+    /// Restoring is disabled for this run, and why (R4).
+    pub fn note_restore_disabled(&mut self, now_ms: u64, why: String) {
+        self.log(
+            now_ms,
+            "state",
+            format!("live state restore disabled: {why}; saving goes on"),
+        );
+        self.state_restore_disabled = Some(why);
+    }
+
     /// Records a video-core reply or push.
     pub fn note_vcore(&mut self, now_ms: u64, status: Option<VcoreStatus>) {
         let was = self.vcore.connected;
@@ -1017,6 +1265,42 @@ impl Control {
                     } else {
                         "TAKE is allowed (refuse_take = false)".to_owned()
                     },
+                ),
+            });
+        }
+        if let Some(why) = &self.state_not_restored {
+            out.push(Alarm {
+                code: "state_not_restored",
+                severity: "amber",
+                message: format!(
+                    "the live state was not restored at start ({why}): every graphic started out; TAKE what should be on air"
+                ),
+            });
+        }
+        if let Some((_, e)) = &self.state_not_saved {
+            out.push(Alarm {
+                code: "state_not_saved",
+                severity: "amber",
+                message: format!(
+                    "the live state could not be saved ({e}): a control restart would not restore what is taken"
+                ),
+            });
+        }
+        if let Some((_, e)) = &self.state_token_not_cleared {
+            out.push(Alarm {
+                code: "state_token_not_cleared",
+                severity: "red",
+                message: format!(
+                    "the live state's commit token could not be removed before a change ({e}): a control restart could restore an older state; check the token's directory (RUNBOOK)"
+                ),
+            });
+        }
+        if let Some(why) = &self.state_restore_disabled {
+            out.push(Alarm {
+                code: "state_restore_disabled",
+                severity: "amber",
+                message: format!(
+                    "the live state will not be restored at a control restart ({why}): fix [state] token; saving goes on"
                 ),
             });
         }
@@ -1529,6 +1813,7 @@ pub(crate) mod tests {
                 },
             ],
             images: Vec::new(),
+            digest: [7; 32],
         }
     }
 

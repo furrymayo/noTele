@@ -286,6 +286,53 @@ fn gpu_a_still_calibrated_view_draws_after_the_gate_and_not_before() {
     assert!((c.e95_m - p.graphic_e95(&colour_area())).abs() < 1e-12);
 }
 
+/// Render status counter 9 (D-068 j): a frame counts as fully shown only
+/// once the gate is on and the take fade has finished; never while fading
+/// in or out, never with nothing taken.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_full_gain_only_after_the_gate_and_the_take_fade() {
+    let f = Frames::new();
+    let mut p = pipeline(Some(map(0.005)), ImageLoader::new(None).unwrap());
+    let fading = Graphic {
+        take_fade_frames: 6,
+        ..colour_area()
+    };
+    p.apply_scene(scene(1, vec![fading.clone()], Vec::new()));
+    let mut first_full = None;
+    for n in 0..80u64 {
+        let r = p
+            .render(FrameId(n), &f.view(), &f.y, false, Some(&f.matte))
+            .unwrap();
+        let alpha = p.last_step(fading.id).expect("gate stepped").output.alpha;
+        if r.full {
+            assert_eq!(alpha, 1.0, "frame {n}: full with gate alpha {alpha}");
+            assert_eq!(r.drawn, 1, "frame {n}");
+            first_full.get_or_insert(n);
+        } else if let Some(k) = first_full {
+            panic!("frame {n}: no longer full after frame {k} with nothing changed");
+        }
+    }
+    let k = first_full.expect("never fully shown");
+    // The fade runs alongside the gate's pre-roll; full needs both done.
+    assert!(k >= 10, "full at frame {k}, before the gate's windows");
+    // Taken out: fading out is not full, and nothing taken is never full.
+    p.apply_scene(scene(
+        2,
+        vec![Graphic {
+            taken: false,
+            ..fading.clone()
+        }],
+        Vec::new(),
+    ));
+    for n in 80..100u64 {
+        let r = p
+            .render(FrameId(n), &f.view(), &f.y, false, Some(&f.matte))
+            .unwrap();
+        assert!(!r.full, "frame {n}: drawn {}", r.drawn);
+    }
+}
+
 /// D-054: where the calibration cannot establish confidence (no floor e95
 /// map, or e95 over the limit) the gate never comes on and nothing is drawn,
 /// however still and verified the picture is.

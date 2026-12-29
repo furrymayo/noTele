@@ -27,6 +27,10 @@
 //! [status]
 //! shm_prefix = "ntl"             # optional: write the control status block (SPEC §13.3)
 //!
+//! [state]                        # optional: the live take state (D-068 i)
+//! file = "/var/lib/notele/control-state.json"   # saved after every TAKE/OUT/CLEAN/NORMAL/load, restored at start
+//! token = "/run/user/1000/notele-control-state.commit"   # optional: the commit token, on tmpfs (default $XDG_RUNTIME_DIR, else /dev/shm)
+//!
 //! [gpu]                          # optional: the GPU clock watch (card t_18ac951a, D-058)
 //! sampler = "nvidia-smi"         # or "none"
 //! min_mem_clock_mhz = 6000       # below this: alarm gpu_slow (red); justify it in a comment
@@ -65,6 +69,12 @@ pub struct ControlConfig {
     pub shm_prefix: Option<String>,
     /// The GPU clock watch (`[gpu]`); `None` = no watch.
     pub gpu: Option<GpuWatch>,
+    /// The live take state file (`[state] file`, D-068 i); `None` = not
+    /// saved, nothing restored (every graphic starts out).
+    pub state_file: Option<PathBuf>,
+    /// The commit token (`[state] token`, review r5); `None` = the default
+    /// under `$XDG_RUNTIME_DIR` ([`crate::live::default_token`]).
+    pub state_token: Option<PathBuf>,
 }
 
 /// `[gpu] period_ms` default: one reading every 2 s.
@@ -92,6 +102,8 @@ impl Default for ControlConfig {
             autoload: None,
             shm_prefix: None,
             gpu: None,
+            state_file: None,
+            state_token: None,
         }
     }
 }
@@ -368,6 +380,21 @@ impl ControlConfig {
                         cfg.gpu = gpu_table(t, k.span(), &mut sink);
                     }
                 }
+                "state" => {
+                    if let Some(t) = table(v, "state", &mut sink) {
+                        for (k2, v2) in t.iter() {
+                            match k2.get_ref().as_ref() {
+                                "file" => {
+                                    cfg.state_file = string(v2, "state.file", &mut sink).map(rel);
+                                }
+                                "token" => {
+                                    cfg.state_token = string(v2, "state.token", &mut sink).map(rel);
+                                }
+                                other => sink.at(k2.span(), format!("unknown key `state.{other}`")),
+                            }
+                        }
+                    }
+                }
                 other => sink.at(k.span(), format!("unknown key `{other}`")),
             }
         }
@@ -387,6 +414,17 @@ impl ControlConfig {
                 "shows.autoload `{name}`: a show name is 1 to 64 of [A-Za-z0-9._-], not starting with a dot"
             ));
         }
+        if cfg.state_token.is_some() && cfg.state_file.is_none() {
+            sink.top("state.token needs state.file");
+        }
+        if let (Some(f), Some(t)) = (&cfg.state_file, &cfg.state_token)
+            && same_path(f, t)
+        {
+            sink.top(format!(
+                "state.token {} is the state file itself; it must be another file, on tmpfs",
+                t.display()
+            ));
+        }
         if !cfg.bind.ip().is_loopback() && cfg.token_file.is_none() && !cfg.allow_insecure_bind {
             sink.top(format!(
                 "api.bind {} is not loopback and no api.token_file is set; set one, or api.allow_insecure_bind = true on a bench",
@@ -400,6 +438,16 @@ impl ControlConfig {
                 problems: sink.problems,
             })
         }
+    }
+
+    /// The commit token of the state file, if there is one.
+    pub fn token(&self) -> Option<PathBuf> {
+        let file = self.state_file.as_ref()?;
+        Some(
+            self.state_token
+                .clone()
+                .unwrap_or_else(|| crate::live::default_token(file)),
+        )
     }
 
     pub fn load(path: &Path) -> Result<ControlConfig, ConfigError> {
@@ -524,6 +572,32 @@ pub fn web_origin(s: &str) -> Result<String, String> {
     Ok(lower)
 }
 
+/// Two paths name the same file: equal once made absolute and lexically
+/// normalised (`.` and `..` folded), or both resolving to one file.
+fn same_path(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> PathBuf {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut out = PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+    if norm(a) == norm(b) {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(x), Ok(y)) if x == y
+    )
+}
+
 /// Reads the bearer token: the file's first line, trimmed. The value is
 /// never logged or echoed; only its length is checked (8 to 256 bytes).
 pub fn read_token(path: &Path) -> Result<String, String> {
@@ -566,6 +640,71 @@ mod tests {
         assert_eq!(c.shows_dir, Some(PathBuf::from("/etc/notele/shows")));
         assert_eq!(c.autoload.as_deref(), Some("court-a"));
         assert_eq!(c.shm_prefix.as_deref(), Some("ntl"));
+        assert_eq!(c.state_file, None);
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"run/state.json\"\n",
+            Path::new("/etc/notele"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.state_file,
+            Some(PathBuf::from("/etc/notele/run/state.json"))
+        );
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"\"\npath = 1\n",
+            Path::new("/x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("c.toml:4:8: state.file: expected a non-empty string"),
+            "{e}"
+        );
+        assert!(e.contains("c.toml:5:1: unknown key `state.path`"), "{e}");
+        // The commit token (review r5): explicit, defaulted, refused
+        // without a state file, refused as the state file itself (R4).
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"s.json\"\ntoken = \"/run/t.commit\"\n",
+            Path::new("/etc/notele"),
+        )
+        .unwrap();
+        assert_eq!(c.token(), Some(PathBuf::from("/run/t.commit")));
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"s.json\"\n",
+            Path::new("/etc/notele"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.token(),
+            Some(crate::live::default_token(Path::new("/etc/notele/s.json")))
+        );
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\ntoken = \"/run/t\"\n",
+            Path::new("/x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("state.token needs state.file"), "{e}");
+        for token in ["/x/s.json", "s.json", "/x/./s.json", "/x/y/../s.json"] {
+            let e = ControlConfig::from_toml_str(
+                "c.toml",
+                &format!(
+                    "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"/x/s.json\"\ntoken = \"{token}\"\n"
+                ),
+                Path::new("/x"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains("is the state file itself"),
+                "R4: token {token} equal to the state file accepted: {e}"
+            );
+        }
         // Defaults.
         let c = ControlConfig::from_toml_str(
             "c.toml",

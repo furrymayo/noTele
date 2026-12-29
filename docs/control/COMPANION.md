@@ -47,6 +47,14 @@ socket = "/run/notele/control-1.sock" # the render connects here (absent until M
 dir = "/var/lib/notele/shows"
 autoload = "floor"                    # loads <dir>/floor.toml at start
 
+# The live take state (docs/DECISIONS.md D-068 i): what is taken and the
+# output mode, written atomically after every TAKE, OUT, CLEAN, NORMAL and show
+# load (before the reply), and restored at start onto the same show. Without
+# it a restarted control starts with every graphic out.
+[state]
+file = "/var/lib/notele/control-state.json"
+# token = "/run/user/1000/notele-control-state.commit"   # the commit token, on tmpfs; default: $XDG_RUNTIME_DIR, else /dev/shm
+
 # The GPU clock watch (docs/DECISIONS.md D-058). On the first-use workstation
 # (Quadro RTX 4000) the render misses its deadline on about half of all
 # frames when the GPU memory clock sits at 810 MHz and on 0-2 % at 6500 MHz
@@ -91,6 +99,36 @@ images = "/path/to/images"              # PNGs the graphics file names, outside 
 A show with a missing image, or a graphics file for another sport, is refused
 with a located error (`file:line:col`, in the `--check` output and in the
 `POST /shows/{name}/load` response), and the previous show stays loaded.
+
+With `[state] file`, a control process restarted by the supervisor (after a
+crash or a hang) restores what was taken and the output mode, so the logo
+stays on air; a restored take is not a new TAKE and is not held by
+`gpu_settling`, and a restored CLEAN is sent to the video core again. The
+state is restored only when the autoload show has the same name and contents
+(its digest) as when it was saved; otherwise control starts with every
+graphic out, writes an empty state (no show, nothing taken, the output mode)
+over the old one and raises the amber alarm `state_not_restored` until the
+next TAKE, OUT, CLEAN, NORMAL or show load. With no show loaded the file holds
+that empty state, CLEAN and NORMAL included; restoring it restores only the
+output mode.
+
+A restart restores only what it has positive proof of. Beside the file,
+control keeps a **commit token** on tmpfs (`[state] token`; default under
+`$XDG_RUNTIME_DIR`, else `/dev/shm`, named after the state file): the state
+file's path and the SHA-256 of what it holds. The token is removed before
+any TAKE, OUT, CLEAN, NORMAL or show load reaches the render or the core,
+and written again only once that change is saved. So a control that stopped
+anywhere between a change and its save restores nothing
+(`state_not_restored`, every graphic out), and **after a machine restart
+nothing is restored**: tmpfs is empty, and the video core restarted too, so
+nothing was on air. A failed write raises the amber alarm `state_not_saved`
+(retried every second; the request itself still succeeds) until the newest
+state is saved and its token written. If the token cannot be removed before
+a change, the change still happens and the red alarm
+`state_token_not_cleared` says a restart could restore an older state until
+the next save clears it. A token on the state file's own file system, or not
+on tmpfs, is not trusted: restoring is off for that run (amber
+`state_restore_disabled`, naming why); saving goes on.
 
 ## 2. Companion connection
 

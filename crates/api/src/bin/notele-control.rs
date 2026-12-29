@@ -9,6 +9,15 @@
 //! `--check` loads the config, the token file and the autoload show (if
 //! any), prints what it found and exits without binding anything.
 //!
+//! With `[state] file` (D-068 i) it restores the live take state after the
+//! autoload show, only when the commit token (`[state] token`, on tmpfs)
+//! vouches for the file and the show's name and digest match the saved
+//! ones; otherwise it says why, raises `state_not_restored` and starts with
+//! every graphic out. A token on the state file's file system or off tmpfs
+//! disables restoring for the run (`state_restore_disabled`). A restored CLEAN is sent to the video core again
+//! (MIX_DISABLE), in a core turn reserved before the server takes any
+//! request (review r3 F2).
+//!
 //! Exit 0 when the run ended normally; 2 on a configuration or start error.
 
 use std::path::PathBuf;
@@ -18,10 +27,11 @@ use std::time::{Duration, Instant};
 use notele_api::api::Hub;
 use notele_api::config::{ControlConfig, read_token};
 use notele_api::gpu::{GpuSampler, read_nvidia_smi};
+use notele_api::live::{CommitGuard, LiveState, LiveTrack, Restore, StateSaver, restore_at_start};
 use notele_api::render_link::RenderLink;
 use notele_api::server::{Server, ServerConfig, log};
 use notele_api::show::load_show;
-use notele_api::state::Control;
+use notele_api::state::{Control, OutputMode};
 use notele_api::vcore::VcoreClient;
 
 struct Args {
@@ -88,6 +98,36 @@ fn run() -> Result<(), String> {
             Err(e) => log(&format!("autoload: show `{name}` refused:\n{e}")),
         }
     }
+    // The live take state (D-068 i), after the autoload show. `--check`
+    // only reports what a start would do.
+    let mut restored = false;
+    let mut refused = false;
+    let mut write_tokens = true;
+    if let (Some(p), Some(token)) = (&cfg.state_file, cfg.token()) {
+        match restore_at_start(&mut control, p, &token, now) {
+            Restore::NoFile => log(&format!(
+                "live state: no file at {} yet; every graphic starts out",
+                p.display()
+            )),
+            Restore::Restored(what) => {
+                restored = true;
+                log(&format!("live state: {what} (from {})", p.display()));
+            }
+            Restore::Refused(why) => {
+                refused = true;
+                log(&format!(
+                    "live state NOT restored ({why}); every graphic starts out (alarm state_not_restored)"
+                ));
+            }
+            Restore::Disabled(why) => {
+                refused = true;
+                write_tokens = false;
+                log(&format!(
+                    "live state restore DISABLED for this run ({why}); every graphic starts out (alarm state_restore_disabled)"
+                ));
+            }
+        }
+    }
     if args.check {
         println!(
             "config ok: bind {}, token {}, video core socket {}, render socket {}, shows dir {}, show {}",
@@ -147,6 +187,27 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+    // A refused restore is written over at once with a tombstone (no show,
+    // nothing taken, the output mode), committed to the token, so the
+    // refused state can never come back at a later start (review r3 F9).
+    if let (true, Some(p), Some(token)) = (refused, &cfg.state_file, cfg.token()) {
+        let tomb = LiveState::tombstone(control.output());
+        let guard = std::sync::Arc::new(CommitGuard::new(p, token, write_tokens));
+        match StateSaver::new(p.clone(), Some(guard)).save_now(&tomb) {
+            Ok(()) => log(&format!(
+                "live state: the refused state was replaced by an empty one in {}",
+                p.display()
+            )),
+            Err(e) => {
+                log(&format!(
+                    "live state: the refused state could not be replaced: {e}"
+                ));
+                // Generation 0: before anything is published this run, so
+                // the run's first commit clears it.
+                control.note_save_failed(now, 0, e);
+            }
+        }
+    }
     let vcore = cfg.video_core_socket.as_deref().map(VcoreClient::new);
     let render = match &cfg.render_socket {
         Some(p) => {
@@ -154,13 +215,25 @@ fn run() -> Result<(), String> {
         }
         None => None,
     };
-    let hub = Hub::new(control, vcore, render, cfg.shows_dir.clone());
+    let restored_clean = restored && control.output() == OutputMode::Clean;
+    let mut hub = Hub::new(control, vcore, render, cfg.shows_dir.clone());
+    if cfg.state_file.is_some() && restored {
+        // The file already holds this state: nothing to write until it
+        // changes.
+        let mut track = LiveTrack::default();
+        track.settle(&hub.control);
+        hub.live = Some(track);
+    }
     let mut server = Server::start(
         ServerConfig {
             bind: cfg.bind,
             token,
             cors_origins: cfg.cors_origins.clone(),
             shm_prefix: cfg.shm_prefix.clone(),
+            state_file: cfg.state_file.clone(),
+            state_token: cfg.token(),
+            state_write_tokens: write_tokens,
+            reassert_clean: restored_clean,
         },
         hub,
     )?;

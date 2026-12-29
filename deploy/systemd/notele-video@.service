@@ -1,0 +1,24 @@
+# noTele video core of channel %i (docs/SPEC.md §3.2, §3.3, D-068 f, g).
+# Template: scripts/install-units.sh renders the @...@ placeholders; never
+# install this file as it is. Lint: scripts/check-units.sh.
+#
+# The core is the program path, so this unit has no dependency on the
+# supervisor of any kind: stopping, restarting or crashing the supervisor
+# never touches it (SPEC §3.3). systemd restarts it at once when it exits,
+# and never gives up (StartLimitIntervalSec=0). No PrivateDevices=,
+# RemoveIPC= or DynamicUser=: the rings and status blocks in /dev/shm must
+# outlive the process.
+[Unit]
+Description=noTele video core, channel %i
+PartOf=notele.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# The environment comes from this file only, never from a shell profile
+# (D-068 g). The NDI line is rendered only with install-units.sh --ndi-dir.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=NDI_RUNTIME_DIR_V6=@NDI_DIR@
+ExecStart=@BIN_DIR@/notele-video --config @CONFIG_DIR@/video-%i.toml
+Restart=always
+RestartSec=0

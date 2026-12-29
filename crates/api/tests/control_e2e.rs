@@ -395,6 +395,10 @@ mod e2e {
                 token: Some(TOKEN.to_owned()),
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
+                state_file: None,
+                state_token: None,
+                state_write_tokens: true,
+                reassert_clean: false,
             },
             hub,
         )
@@ -722,6 +726,10 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
+                state_token: None,
+                state_write_tokens: true,
+                reassert_clean: false,
             },
             hub,
         )
@@ -757,6 +765,325 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
+    /// Review r6 N4: no commit token exists while NORMAL's MIX_ENABLE is
+    /// still in flight, even after another request's change (a show load)
+    /// was saved meanwhile; once the core has answered, the resulting state
+    /// is handed out, saved and committed.
+    #[test]
+    fn no_token_vouches_while_an_output_change_is_pending() {
+        use notele_api::api::Step;
+        use notele_api::live::{CommitGuard, LiveTrack, Saved, StateSaver, committed_state};
+        use notele_api::state::OutputMode;
+        let fx = Fixture::new("pending-normal");
+        std::fs::create_dir_all(fx.p("tok")).unwrap();
+        let (p, t) = (fx.p("state.json"), fx.p("tok/state.commit"));
+        let g = std::sync::Arc::new(CommitGuard::new(&p, t.clone(), true));
+        let mut sv = StateSaver::new(p.clone(), Some(g.clone()));
+        let req = |path: &str| notele_api::http::Request {
+            method: "POST".into(),
+            path: format!("/api/v1{path}"),
+            query: vec![],
+            headers: vec![],
+            body: b"{}".to_vec(),
+        };
+        let mut c = Control::new(0);
+        c.clean(1);
+        let mut h = Hub::new(c, None, None, Some(fx.p("shows")));
+        h.live = Some(LiveTrack::with_guard(g.clone()));
+        let (g1, s) = h.live_change(1).unwrap();
+        assert_eq!(sv.save(g1, &s), Ok(Saved::Committed));
+        assert_eq!(
+            committed_state(&p, &t).unwrap().unwrap().output,
+            OutputMode::Clean
+        );
+        // NORMAL: its state step, then (held) its core turn.
+        let Step::Core { pending, ticket } = h.begin(&req("/output/normal"), "/output/normal", 2)
+        else {
+            panic!("NORMAL has a core step");
+        };
+        let held = h.live_change(2).unwrap();
+        assert!(!t.exists(), "NORMAL's begin unlinks the token");
+        assert_eq!(g.pending_ops(), 1);
+        // Another request meanwhile: a show load, handed out and saved.
+        let load = h.begin(&req("/shows/test/load"), "/shows/test/load", 3);
+        assert!(matches!(load, Step::Done(ref r, _) if r.status == 200));
+        let (g3, s) = h.live_change(3).unwrap();
+        assert!(g3 > held.0);
+        assert_eq!(
+            sv.save(g3, &s),
+            Ok(Saved::Deferred),
+            "N4: committed while MIX_ENABLE is in flight"
+        );
+        assert!(
+            !t.exists(),
+            "N4: a token exists before the held MIX_ENABLE reached the core"
+        );
+        // The core answers; the completion is announced and handed out.
+        drop(ticket);
+        let (r, _) = h.finish(pending, Ok(notele_ipc::vcore::Reply::new(1, 0)), 4);
+        assert_eq!(r.status, 200);
+        assert_eq!(g.pending_ops(), 0);
+        let (g4, s) = h
+            .live_change(4)
+            .expect("the completion hands its state out");
+        assert!(g4 > g3);
+        assert_eq!(sv.save(g4, &s), Ok(Saved::Committed));
+        let saved = committed_state(&p, &t).unwrap().unwrap();
+        assert_eq!(saved.output, OutputMode::Normal);
+        assert_eq!(saved.show.map(|s| s.name).as_deref(), Some("E2E"));
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// D-068 i, SPEC §15 C1: with `[state] file`, every TAKE and CLEAN is on
+    /// disk when its reply arrives, and a control started again on the same
+    /// show gets the take back, not held by the GPU watch.
+    #[test]
+    fn the_live_state_is_saved_before_the_reply_and_restored_at_start() {
+        let fx = Fixture::new("state");
+        let state = fx.p("state.json");
+        std::fs::create_dir_all(fx.p("tok")).unwrap();
+        let token = fx.p("tok/state.commit");
+        let start = |restore: bool| {
+            let mut control = Control::new(0);
+            let show = notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap();
+            control.load_show(0, show, None).unwrap();
+            let mut track = None;
+            if restore {
+                let r = notele_api::live::restore(&mut control, &state, &token, 1);
+                assert!(matches!(r, notele_api::live::Restore::Restored(_)), "{r:?}");
+                let mut t = notele_api::live::LiveTrack::default();
+                t.settle(&control);
+                track = Some(t);
+            }
+            let mut hub = Hub::new(control, None, None, Some(fx.p("shows")));
+            hub.live = track;
+            Server::start(
+                ServerConfig {
+                    bind: "127.0.0.1:0".parse().unwrap(),
+                    token: Some(TOKEN.to_owned()),
+                    cors_origins: Vec::new(),
+                    shm_prefix: None,
+                    state_file: Some(state.clone()),
+                    state_token: Some(token.clone()),
+                    state_write_tokens: true,
+                    reassert_clean: false,
+                },
+                hub,
+            )
+            .unwrap()
+        };
+        let read = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap()
+        };
+        let mut server = start(false);
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        // The state control starts in is written at once (nothing taken).
+        wait_until(|| state.is_file(), "the first state file");
+        assert_eq!(read()["taken"], serde_json::json!([]));
+        assert_eq!(read()["show"], "E2E");
+        // TAKE: on disk when the reply is.
+        let (s, v) = http.post("/api/v1/graphics/logo/take", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(read()["taken"], serde_json::json!([1001]));
+        assert_eq!(read()["output"], "normal");
+        // And committed: the token vouches for exactly that file.
+        let committed = notele_api::live::committed_state(&state, &token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.taken, [1001]);
+        server.stop();
+        drop(server);
+        // A restarted control on the same show: the logo is still taken.
+        let mut server = start(true);
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let (_, v) = http.get("/api/v1/graphics");
+        assert_eq!(v[0]["taken"], true, "{v}");
+        let (_, alarms) = http.get("/api/v1/alarms");
+        assert!(
+            !alarms.to_string().contains("state_not_restored"),
+            "{alarms}"
+        );
+        // CLEAN (no core here: noted, never refused) is saved too.
+        let (s, v) = http.post("/api/v1/output/clean", None);
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(read()["output"], "clean");
+        assert_eq!(read()["taken"], serde_json::json!([]));
+        let committed = notele_api::live::committed_state(&state, &token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.output, notele_api::state::OutputMode::Clean);
+        // No partial or temporary file is left beside it.
+        let names: Vec<String> = std::fs::read_dir(fx.dir.clone())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("state"))
+            .collect();
+        assert_eq!(names, ["state.json"]);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Round 7 (found on the first-use workstation, clean-restore round 2):
+    /// a control that restored a CLEAN and reasserted it to the core, then
+    /// had NORMAL and CLEAN pressed (the rig's sequence), must leave a
+    /// commit token vouching for CLEAN, so the next restart restores it.
+    #[test]
+    fn a_clean_pressed_after_a_restored_clean_is_committed() {
+        use notele_api::live::{
+            CommitGuard, LiveState, LiveTrack, Restore, StateSaver, committed_state, restore,
+        };
+        use notele_api::state::OutputMode;
+        let fx = Fixture::new("restored-clean");
+        std::fs::create_dir_all(fx.p("tok")).unwrap();
+        let (state, token) = (fx.p("state.json"), fx.p("tok/state.commit"));
+        let vsock = fx.p("sock/video.sock");
+        let core = fake_core(
+            Listener::bind(&vsock).unwrap(),
+            3,
+            Duration::from_millis(20),
+        );
+        let load = || {
+            let mut c = Control::new(0);
+            c.load_show(
+                0,
+                notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap(),
+                None,
+            )
+            .unwrap();
+            c
+        };
+        // The previous run committed CLEAN.
+        {
+            let mut c = load();
+            c.clean(0);
+            let g = std::sync::Arc::new(CommitGuard::new(&state, token.clone(), true));
+            g.publish(1).unwrap();
+            StateSaver::new(state.clone(), Some(g))
+                .save(1, &LiveState::of(&c))
+                .unwrap();
+        }
+        // This run restores it, as notele-control does.
+        let mut control = load();
+        assert!(matches!(
+            restore(&mut control, &state, &token, 1),
+            Restore::Restored(_)
+        ));
+        assert_eq!(control.output(), OutputMode::Clean);
+        let mut track = LiveTrack::default();
+        track.settle(&control);
+        let mut hub = Hub::new(
+            control,
+            Some(VcoreClient::new(&vsock)),
+            None,
+            Some(fx.p("shows")),
+        );
+        hub.live = Some(track);
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: Some(TOKEN.to_owned()),
+                cors_origins: Vec::new(),
+                shm_prefix: None,
+                state_file: Some(state.clone()),
+                state_token: Some(token.clone()),
+                state_write_tokens: true,
+                reassert_clean: true,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        // The reassertion's state is committed by the poll loop's retry.
+        wait_until(
+            || committed_state(&state, &token).is_ok_and(|s| s.is_some()),
+            "the reasserted CLEAN committed",
+        );
+        let (s, v) = http.post("/api/v1/output/normal", None);
+        assert_eq!(s, 200, "{v}");
+        let committed = committed_state(&state, &token);
+        assert!(
+            matches!(committed, Ok(Some(ref s)) if s.output == OutputMode::Normal),
+            "NORMAL after a restored CLEAN left no valid commit token: {committed:?}"
+        );
+        let (s, v) = http.post("/api/v1/output/clean", None);
+        assert_eq!(s, 200, "{v}");
+        let committed = committed_state(&state, &token);
+        assert!(
+            matches!(committed, Ok(Some(ref s)) if s.output == OutputMode::Clean),
+            "a CLEAN pressed after a restored CLEAN left no valid commit token: {committed:?}"
+        );
+        let _ = core.join();
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    /// Review r3 F2: a restored CLEAN is sent to the core again before any
+    /// request's core command. A NORMAL pressed while that MIX_DISABLE is
+    /// still in flight (the core answers slowly) is served after it: the core
+    /// ends with the mix enabled and control in NORMAL.
+    #[test]
+    fn a_normal_pressed_during_start_up_comes_after_the_restored_clean() {
+        let fx = Fixture::new("f2");
+        let vsock = fx.p("sock/video.sock");
+        let core = fake_core(
+            Listener::bind(&vsock).unwrap(),
+            2,
+            Duration::from_millis(200),
+        );
+        let mut control = Control::new(0);
+        let show = notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap();
+        control.load_show(0, show, None).unwrap();
+        // What a restored CLEAN leaves.
+        control.clean(0);
+        let hub = Hub::new(
+            control,
+            Some(VcoreClient::new(&vsock)),
+            None,
+            Some(fx.p("shows")),
+        );
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: Some(TOKEN.to_owned()),
+                cors_origins: Vec::new(),
+                shm_prefix: None,
+                state_file: None,
+                state_token: None,
+                state_write_tokens: true,
+                reassert_clean: true,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let (s, v) = http.post("/api/v1/output/normal", None);
+        assert_eq!(s, 200, "{v}");
+        let seen = core.join().unwrap();
+        let cmds: Vec<u8> = seen
+            .iter()
+            .map(|(c, _)| *c)
+            .filter(|c| *c != command::STATUS)
+            .collect();
+        assert_eq!(
+            cmds,
+            [command::MIX_DISABLE, command::MIX_ENABLE],
+            "F2: the restored CLEAN's disable must reach the core before the NORMAL's enable"
+        );
+        let (_, o) = http.get("/api/v1/output");
+        assert_eq!(o["mode"], "normal", "{o}");
+        assert_eq!(o["mix_enabled"], true, "{o}");
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
     /// Review round 1 F1: on the default token-less loopback bind, a web
     /// page open in a browser on the control host must not be able to drive
     /// the API or read the event socket. Browsers send `Origin` on every
@@ -774,6 +1101,10 @@ mod e2e {
                 token: None,
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
+                state_file: None,
+                state_token: None,
+                state_write_tokens: true,
+                reassert_clean: false,
             },
             hub,
         )
@@ -972,6 +1303,10 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
+                state_token: None,
+                state_write_tokens: true,
+                reassert_clean: false,
             },
             hub,
         )
@@ -1106,6 +1441,10 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
+                state_token: None,
+                state_write_tokens: true,
+                reassert_clean: false,
             },
             hub,
         )
@@ -1190,6 +1529,10 @@ mod e2e {
                 token: None,
                 cors_origins: Vec::new(),
                 shm_prefix: None,
+                state_file: None,
+                state_token: None,
+                state_write_tokens: true,
+                reassert_clean: false,
             },
             hub,
         )

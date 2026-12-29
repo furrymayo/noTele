@@ -28,5 +28,11 @@ toml.workspace = true
 name = "notele-video"
 path = "src/bin/notele-video.rs"
 
+# The supervisor (SPEC §3.3, card M4-05, D-068): std processes, the status
+# blocks and a std UnixDatagram for sd_notify; no new dependency.
+[[bin]]
+name = "notele-supervisor"
+path = "src/bin/notele-supervisor.rs"
+
 [lints]
 workspace = true

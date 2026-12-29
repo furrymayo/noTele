@@ -535,6 +535,9 @@ pub struct Hub {
     pub turns: Arc<CoreTurns>,
     /// Event socket subscribers.
     pub subscribers: Vec<mpsc::Sender<String>>,
+    /// The live take state's change tracker when it is saved (`[state]
+    /// file`, D-068 i).
+    pub live: Option<crate::live::LiveTrack>,
     /// Last published views, to push only on change.
     last_state: Option<Value>,
     last_alarms: Option<Value>,
@@ -555,9 +558,73 @@ impl Hub {
             shows_dir,
             turns: Arc::new(CoreTurns::default()),
             subscribers: Vec::new(),
+            live: None,
             last_state: None,
             last_alarms: None,
             last_event_seq: 0,
+        }
+    }
+
+    /// The live state to save if it changed or a change was announced
+    /// since the last call, with its generation (D-068 i). Call under the
+    /// hub lock after a request or a poll; write it after releasing the
+    /// lock ([`crate::live::StateSaver`]).
+    pub fn live_change(&mut self, now_ms: u64) -> Option<(u64, crate::live::LiveState)> {
+        let track = self.live.as_mut()?;
+        if let Some((g, r)) = track.announce_if_changed(&self.control) {
+            // A change that was not announced before it was published (no
+            // path should make one): the token goes now.
+            self.control.note_unlink(now_ms, g, r);
+        }
+        self.live.as_mut()?.change(&self.control)
+    }
+
+    /// Whether the poll loop should hand the current state out again: the
+    /// newest announced generation is not committed (review r6 N1: retries
+    /// follow the newest uncommitted generation, not the alarms), and no
+    /// save is in flight, i.e. the newest generation handed out has had its
+    /// outcome reported (round 7: a retry that announced over a request's
+    /// save in flight superseded it, so the request's reply went out before
+    /// any token vouched for its state).
+    pub fn state_retry_due(&self) -> bool {
+        self.live.as_ref().is_some_and(|t| {
+            t.generation() > self.control.state_committed().unwrap_or(0)
+                && self.control.state_reported().unwrap_or(0) >= t.handed()
+        })
+    }
+
+    /// Before a change of what is taken or the output mode is published
+    /// (the render, the core, the event subscribers): a new generation and
+    /// the commit token unlinked (review r5), if the state changed. A
+    /// failed unlink raises `state_token_not_cleared` for that generation;
+    /// the change goes on.
+    fn announce(&mut self, now_ms: u64) {
+        let Some(track) = self.live.as_mut() else {
+            return;
+        };
+        if let Some((g, r)) = track.announce_if_changed(&self.control) {
+            self.control.note_unlink(now_ms, g, r);
+        }
+    }
+
+    /// An output-changing core operation (CLEAN's MIX_DISABLE, NORMAL's
+    /// MIX_ENABLE) is about to take its core turn: announced (forced) and
+    /// counted in flight, so no commit can vouch for a state the core may
+    /// still change (review r6 N4, N5). [`Hub::finish`] ends it.
+    pub fn output_op_started(&mut self, now_ms: u64) {
+        if let Some(track) = self.live.as_mut() {
+            let (g, r) = track.announce_with(1);
+            self.control.note_unlink(now_ms, g, r);
+        }
+    }
+
+    /// The operation's completion (success or failure): announced again
+    /// and no longer in flight, in one critical section of the guard, so
+    /// the state that results is handed out and committed.
+    fn output_op_ended(&mut self, now_ms: u64) {
+        if let Some(track) = self.live.as_mut() {
+            let (g, r) = track.announce_with(-1);
+            self.control.note_unlink(now_ms, g, r);
         }
     }
 
@@ -720,6 +787,10 @@ impl Hub {
         result: Result<Reply, VcoreError>,
         now_ms: u64,
     ) -> (Response, Outcome) {
+        let output_op = matches!(
+            pending,
+            Pending::MixDisable { .. } | Pending::MixEnable { .. }
+        );
         let mut sources = None;
         let core = match result {
             Ok(reply) => {
@@ -734,6 +805,20 @@ impl Hub {
                 Err(e)
             }
         };
+        let out = self.finish_step(pending, core, sources, now_ms);
+        if output_op {
+            self.output_op_ended(now_ms);
+        }
+        out
+    }
+
+    fn finish_step(
+        &mut self,
+        pending: Pending,
+        core: Result<(), VcoreError>,
+        sources: Option<Vec<(String, String)>>,
+        now_ms: u64,
+    ) -> (Response, Outcome) {
         match pending {
             Pending::MixDisable { changed } => {
                 // The state and the render were handled in `begin`; a core
@@ -865,7 +950,11 @@ impl Hub {
                 // unreachable or stalled; then the core, which is the
                 // authority for the mix, outside the hub lock. The scene is
                 // sent even when nothing changed: CLEAN re-asserts.
+                // CLEAN always reasserts to the render and the core, so it
+                // always announces (review r6 N5), and its MIX_DISABLE is
+                // an output operation in flight until `finish` (N4).
                 let changed = self.control.clean(now_ms);
+                self.output_op_started(now_ms);
                 self.publish_scene();
                 self.core_step(Pending::MixDisable { changed })
             }
@@ -883,7 +972,9 @@ impl Hub {
                 }
                 // The core first: the mode only reads normal once the mix
                 // is back, and only if no CLEAN came in meanwhile
-                // (`finish`).
+                // (`finish`). The token goes before the core enables it,
+                // and no commit vouches for anything until it is done (N4).
+                self.output_op_started(now_ms);
                 self.core_step(Pending::MixEnable {
                     cleans: self.control.cleans(),
                 })
@@ -939,6 +1030,7 @@ impl Hub {
         match result {
             Ok(changed) => {
                 if changed {
+                    self.announce(now_ms);
                     self.publish_scene();
                 }
                 self.reply(changed, vcore_note, now_ms)

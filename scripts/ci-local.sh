@@ -239,6 +239,17 @@ if want unit; then # --- part unit: the rest of step 5 ---
 # The operator dry run's checks before it starts anything (card t_6b752483):
 # no tool, cargo or NDI runtime missing ends in bash's bare "line N".
 bash scripts/hil/first-use-dryrun-selftest.sh
+# The static part of T-CRASH (card M4-05, D-068 f, g): the shipped systemd
+# units against the SPEC §3.3 rules (systemd-analyze verify where the host
+# has it), then the lint's and the installer's own selftest.
+bash scripts/check-units.sh
+bash scripts/check-units-selftest.sh
+# The T-CRASH report's own selftest (review r3: missing evidence is never a
+# pass, the run's manifest is required, the frozen supervisor's outage rule).
+python3 scripts/crash-test-report-selftest.py
+# The crash rig's eviction sidecar against a mock /proc (review r5 R9; on
+# Linux also the real /proc reader and the exit with its parent).
+python3 scripts/crash-test-sys-selftest.py
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 # --include-ignored: the process feature's plain tests (degraded state,

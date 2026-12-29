@@ -7,6 +7,7 @@
 
 use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -16,9 +17,11 @@ use notele_core::time::RunId;
 use notele_ipc::status::STATUS_COUNTERS;
 use notele_ipc::{ProcessRole, StatusWriter};
 
-use crate::api::{Hub, Step, Turn, api_path, run_core};
+use crate::api::{CoreTurns, Hub, Pending, Step, Ticket, Turn, api_path, run_core};
 use crate::gpu::Sampler;
 use crate::http::{Request, Response, read_request, write_response};
+use crate::live::{CommitGuard, LiveState, LiveTrack, Saved, StateSaver, default_token};
+use crate::vcore::VcoreClient;
 use crate::ws::{
     Incoming, MessageReader, WsError, handshake_response, write_close, write_pong, write_text,
 };
@@ -35,6 +38,8 @@ pub const VCORE_PERIOD: Duration = Duration::from_millis(100);
 pub const RENDER_PERIOD: Duration = Duration::from_millis(10);
 /// Event socket `metrics` period.
 pub const METRICS_PERIOD: Duration = Duration::from_secs(1);
+/// How often a failed live-state write is tried again (D-068 i).
+pub const STATE_RETRY: Duration = Duration::from_secs(1);
 
 /// What the server needs to run.
 pub struct ServerConfig {
@@ -49,6 +54,19 @@ pub struct ServerConfig {
     /// no browser page may call the API.
     pub cors_origins: Vec<String>,
     pub shm_prefix: Option<String>,
+    /// The live take state file (`[state] file`, D-068 i): written after
+    /// every request that changes what is taken or the output mode, before
+    /// the reply and off the hub lock. `None`: not saved.
+    pub state_file: Option<PathBuf>,
+    /// The commit token of `state_file` (review r5); `None` = the default
+    /// ([`default_token`]).
+    pub state_token: Option<PathBuf>,
+    /// Write commit tokens (`false` when restoring is disabled for the run,
+    /// [`crate::live::check_token_location`]; publishes still unlink).
+    pub state_write_tokens: bool,
+    /// A CLEAN was restored at start: send MIX_DISABLE to the core again,
+    /// ordered before every request's core command (review r3 F2).
+    pub reassert_clean: bool,
 }
 
 /// A running server.
@@ -66,12 +84,14 @@ struct Shared {
     cors_origins: Vec<String>,
     stop: Arc<AtomicBool>,
     connections: AtomicUsize,
+    /// The live-state writer, behind its own lock (never the hub's).
+    saver: Option<Arc<Mutex<StateSaver>>>,
 }
 
 impl Server {
     /// Binds and starts the threads. Fails if the port or the status block
     /// cannot be had.
-    pub fn start(cfg: ServerConfig, hub: Hub) -> Result<Server, String> {
+    pub fn start(cfg: ServerConfig, mut hub: Hub) -> Result<Server, String> {
         let listener =
             TcpListener::bind(cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
         let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -91,6 +111,33 @@ impl Server {
             }
             None => None,
         };
+        let guard = cfg.state_file.as_ref().map(|p| {
+            let token = cfg.state_token.clone().unwrap_or_else(|| default_token(p));
+            Arc::new(CommitGuard::new(p, token, cfg.state_write_tokens))
+        });
+        let saver = cfg
+            .state_file
+            .map(|p| Arc::new(Mutex::new(StateSaver::new(p, guard.clone()))));
+        // The restored CLEAN's core turn is drawn before any request thread
+        // exists, so every request's core command is served after it (the
+        // turns are FIFO): a NORMAL pressed during start-up enables the mix
+        // after this disable, never before it (review r3 F2).
+        let reassert = cfg
+            .reassert_clean
+            .then(|| (CoreTurns::draw(&hub.turns), hub.vcore.clone()));
+        if saver.is_some() && hub.live.is_none() {
+            // Nothing restored: the first poll writes the state control
+            // starts in over whatever the file held (crate::live).
+            hub.live = Some(LiveTrack::default());
+        }
+        if let (Some(g), Some(t)) = (&guard, hub.live.as_mut()) {
+            t.set_guard(g.clone());
+        }
+        if reassert.is_some() {
+            // The restored CLEAN's MIX_DISABLE is an output operation in
+            // flight until its reply (review r6 N4).
+            hub.output_op_started(crate::now_ms());
+        }
         let hub = Arc::new(Mutex::new(hub));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
@@ -99,7 +146,15 @@ impl Server {
             cors_origins: cfg.cors_origins,
             stop: stop.clone(),
             connections: AtomicUsize::new(0),
+            saver: saver.clone(),
         });
+        if let Some((ticket, vcore)) = reassert {
+            let h = hub.clone();
+            std::thread::Builder::new()
+                .name("notele-reassert".into())
+                .spawn(move || reassert_clean(&h, ticket, vcore.as_ref()))
+                .map_err(|e| e.to_string())?;
+        }
         let accept_shared = shared.clone();
         let accept_thread = std::thread::Builder::new()
             .name("notele-http".into())
@@ -109,7 +164,7 @@ impl Server {
         let poll_stop = stop.clone();
         let poll_thread = std::thread::Builder::new()
             .name("notele-poll".into())
-            .spawn(move || poll_loop(poll_hub, poll_stop, status))
+            .spawn(move || poll_loop(poll_hub, poll_stop, status, saver))
             .map_err(|e| e.to_string())?;
         Ok(Server {
             local_addr,
@@ -377,16 +432,18 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
         // it (a stalled core must not hold up /health or the next CLEAN's
         // render publish), in request order; then the reply step.
         let now = crate::now_ms();
-        let step = {
+        let (step, mut save) = {
             let Some(mut hub) = lock_hub(shared, &mut writer) else {
                 return;
             };
             let step = hub.begin(&req, path, now);
             hub.push_events(now);
-            match step {
+            let save = hub.live_change(now);
+            let step = match step {
                 Step::Done(r, o) => Ok((r, o)),
                 Step::Core { pending, ticket } => Err((pending, ticket, hub.vcore.clone())),
-            }
+            };
+            (step, save)
         };
         let mut t_core = None;
         let (resp, outcome) = match step {
@@ -404,9 +461,17 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
                 };
                 let out = hub.finish(pending, result, now);
                 hub.push_events(now);
+                if let Some(s) = hub.live_change(now) {
+                    save = Some(s);
+                }
                 out
             }
         };
+        // The live state is on disk before the reply says the request was
+        // done (D-068 i), written outside the hub lock.
+        if let (Some(saver), Some((generation, state))) = (&shared.saver, &save) {
+            persist(saver, &shared.hub, *generation, state);
+        }
         let t_handled = Instant::now();
         let resp = with_cors(resp, origin.as_deref(), false);
         let written = write_response(&mut writer, &resp, close);
@@ -525,7 +590,72 @@ fn serve_events(mut reader: BufReader<TcpStream>, mut writer: TcpStream, shared:
     }
 }
 
-fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<StatusWriter>) {
+/// Sends the restored CLEAN to the core again in its reserved turn, then
+/// records the reply like a CLEAN press's.
+fn reassert_clean(hub: &Mutex<Hub>, ticket: Ticket, vcore: Option<&Arc<Mutex<VcoreClient>>>) {
+    let pending = Pending::MixDisable { changed: false };
+    let result = {
+        let _turn = Turn::take(ticket);
+        run_core(vcore, &pending)
+    };
+    match &result {
+        Ok(_) => log("live state: CLEAN restored and sent to the video core again (mix disabled)"),
+        Err(e) => log(&format!(
+            "live state: CLEAN restored but the video core did not confirm the mix disable: {e}"
+        )),
+    }
+    if let Ok(mut h) = hub.lock() {
+        let now = crate::now_ms();
+        let _ = h.finish(pending, result, now);
+        h.push_events(now);
+    }
+}
+
+/// Writes one live state (newest generation only) and tells control how it
+/// went. The outcome is applied under the hub lock with its generation
+/// (review r6 N1): the saver's lock is released first, so a completion can
+/// arrive after a newer one, and a late commit must not clear a newer
+/// failure, nor a late failure a newer commit. A skipped, superseded or
+/// deferred save says nothing about the newest state (R8, N4).
+fn persist(saver: &Mutex<StateSaver>, hub: &Mutex<Hub>, generation: u64, state: &LiveState) {
+    let (r, _path) = match saver.lock() {
+        Ok(mut s) => (s.save(generation, state), s.path.clone()),
+        Err(_) => (
+            Err("the state writer's lock is poisoned".to_owned()),
+            PathBuf::new(),
+        ),
+    };
+    #[cfg(test)]
+    tests::persist_pause(&_path, generation);
+    let Ok(mut h) = hub.lock() else {
+        return;
+    };
+    let now = crate::now_ms();
+    let alarms = |h: &Hub| {
+        (
+            h.control.state_not_saved().is_some(),
+            h.control.state_token_not_cleared().is_some(),
+        )
+    };
+    let before = alarms(&h);
+    h.control.note_save_reported(generation);
+    match r {
+        Ok(Saved::Committed) => h.control.note_committed(now, generation),
+        Ok(Saved::Superseded | Saved::Skipped | Saved::Deferred) => {}
+        Err(e) => h.control.note_save_failed(now, generation, e),
+    }
+    if alarms(&h) != before {
+        h.push_events(now);
+    }
+}
+
+fn poll_loop(
+    hub: Arc<Mutex<Hub>>,
+    stop: Arc<AtomicBool>,
+    mut status: Option<StatusWriter>,
+    saver: Option<Arc<Mutex<StateSaver>>>,
+) {
+    let mut last_state_try = Instant::now();
     let mut last_vcore = Instant::now() - VCORE_PERIOD;
     let mut last_metrics = Instant::now();
     let mut last_status = Instant::now() - Duration::from_millis(100);
@@ -558,7 +688,7 @@ fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<Sta
                 let _ = vc.poll();
             }
         }
-        {
+        let save = {
             let Ok(mut h) = hub.lock() else {
                 return;
             };
@@ -621,6 +751,20 @@ fn poll_loop(hub: Arc<Mutex<Hub>>, stop: Arc<AtomicBool>, mut status: Option<Sta
                     .map_or(0, |s| u64::from(s.mem_clock_mhz));
                 let _ = w.beat(run, 1, None, &counters);
             }
+            // Once a second while the newest announced generation is not
+            // committed (a failed save, a token that could not be written
+            // or unlinked, a deferred commit): the current state is
+            // published, saved and committed again (review r6 N1).
+            if h.state_retry_due() && last_state_try.elapsed() >= STATE_RETRY {
+                last_state_try = Instant::now();
+                if let Some(t) = h.live.as_mut() {
+                    t.forget();
+                }
+            }
+            h.live_change(now)
+        };
+        if let (Some(saver), Some((generation, state))) = (&saver, &save) {
+            persist(saver, &hub, *generation, state);
         }
         std::thread::sleep(RENDER_PERIOD);
     }
@@ -635,6 +779,555 @@ pub fn log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R8 (review r5): three changes handed out as generations 1 to 3;
+    /// 2 is saved (superseded by 3), 3 fails, then the older 1 finishes
+    /// (skipped). Through `persist` the alarm stays and nothing is
+    /// committed; the poll's retry saves and commits the newest, and only
+    /// then the alarm clears and the token vouches for it.
+    #[test]
+    fn a_skipped_older_save_never_clears_the_alarm() {
+        use crate::live::test_fs::FaultFs;
+        use crate::live::{CommitGuard, LiveTrack, committed_state};
+        use crate::state::{Control, tests::show};
+        use notele_core::scene::GraphicId;
+        let d = std::env::temp_dir().join(format!("notele-r8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("tok")).unwrap();
+        let (p, t) = (d.join("state.json"), d.join("tok/state.commit"));
+        let fs = FaultFs::default();
+        let guard = Arc::new(CommitGuard::with_fs(
+            &p,
+            t.clone(),
+            true,
+            Box::new(fs.clone()),
+        ));
+        let saver = Mutex::new(StateSaver::with_fs(
+            p.clone(),
+            Some(guard.clone()),
+            Box::new(fs.clone()),
+        ));
+        let mut control = Control::new(0);
+        control.load_show(1, show(), None).unwrap();
+        let mut hub = Hub::new(control, None, None, None);
+        hub.live = Some(LiveTrack::with_guard(guard));
+        let hub = Mutex::new(hub);
+        let mut handed = Vec::new();
+        for step in 0..3 {
+            let mut h = hub.lock().unwrap();
+            match step {
+                0 => h.control.take(2, Some(GraphicId(1001)), None).unwrap(),
+                1 => h.control.take(3, Some(GraphicId(1002)), None).unwrap(),
+                _ => h.control.out(4, None, None).unwrap(),
+            };
+            let h = &mut *h;
+            h.live
+                .as_mut()
+                .unwrap()
+                .announce_if_changed(&h.control)
+                .unwrap()
+                .1
+                .unwrap();
+            handed.push(h.live_change(5).unwrap());
+        }
+        assert_eq!(
+            handed.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        let alarm = |hub: &Mutex<Hub>| hub.lock().unwrap().control.state_not_saved().is_some();
+        persist(&saver, &hub, handed[1].0, &handed[1].1);
+        assert!(!alarm(&hub));
+        assert!(!t.exists(), "a superseded save wrote a token");
+        fs.fail_replace.lock().unwrap().push(p.clone());
+        persist(&saver, &hub, handed[2].0, &handed[2].1);
+        assert!(alarm(&hub));
+        fs.fail_replace.lock().unwrap().clear();
+        persist(&saver, &hub, handed[0].0, &handed[0].1);
+        assert!(
+            alarm(&hub),
+            "R8: a skipped older save cleared state_not_saved"
+        );
+        assert!(!t.exists(), "R8: a token without the newest state saved");
+        // The poll's retry (STATE_RETRY): the newest state again.
+        let retry = {
+            let mut h = hub.lock().unwrap();
+            h.live.as_mut().unwrap().forget();
+            h.live_change(6).unwrap()
+        };
+        assert_eq!(retry.0, 4);
+        persist(&saver, &hub, retry.0, &retry.1);
+        assert!(!alarm(&hub), "the committed retry clears the alarm");
+        let saved = committed_state(&p, &t).unwrap().unwrap();
+        assert_eq!(
+            saved.taken,
+            Vec::<u32>::new(),
+            "the token vouches for the newest"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The test-only seam in [`persist`]: run after the save, with the
+    /// saver's lock released and before the hub's, for the state file
+    /// `path`. Keyed by path so other tests' saves never stop in it.
+    type PauseHook = Arc<dyn Fn(&std::path::Path, u64) + Send + Sync>;
+    static PAUSE: Mutex<Option<PauseHook>> = Mutex::new(None);
+    /// The tests that set [`PAUSE`] run one at a time.
+    static PAUSE_TESTS: Mutex<()> = Mutex::new(());
+
+    pub(super) fn persist_pause(path: &std::path::Path, generation: u64) {
+        let hook = PAUSE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            h(path, generation);
+        }
+    }
+
+    /// One state file, its token, a fault-injecting file system, a hub on
+    /// a show with its track and guard, and a saver, as the server makes
+    /// them.
+    struct Rig {
+        dir: PathBuf,
+        p: PathBuf,
+        t: PathBuf,
+        fs: crate::live::test_fs::FaultFs,
+        saver: Arc<Mutex<StateSaver>>,
+        hub: Arc<Mutex<Hub>>,
+    }
+
+    impl Rig {
+        fn new(tag: &str) -> Rig {
+            use crate::live::{CommitGuard, LiveTrack};
+            use crate::state::{Control, tests::show};
+            let dir = std::env::temp_dir().join(format!("notele-srv-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("tok")).unwrap();
+            let (p, t) = (dir.join("state.json"), dir.join("tok/state.commit"));
+            let fs = crate::live::test_fs::FaultFs::default();
+            let guard = Arc::new(CommitGuard::with_fs(
+                &p,
+                t.clone(),
+                true,
+                Box::new(fs.clone()),
+            ));
+            let saver = Arc::new(Mutex::new(StateSaver::with_fs(
+                p.clone(),
+                Some(guard.clone()),
+                Box::new(fs.clone()),
+            )));
+            let mut control = Control::new(0);
+            control.load_show(1, show(), None).unwrap();
+            let mut hub = Hub::new(control, None, None, None);
+            hub.live = Some(LiveTrack::with_guard(guard));
+            Rig {
+                dir,
+                p,
+                t,
+                fs,
+                saver,
+                hub: Arc::new(Mutex::new(hub)),
+            }
+        }
+
+        /// What a restart on the same show would put on air: `Some(taken)`
+        /// when it restores.
+        fn restart(&self) -> Option<Vec<u32>> {
+            use crate::live::{Restore, restore};
+            let mut c = crate::state::Control::new(0);
+            c.load_show(1, crate::state::tests::show(), None).unwrap();
+            match restore(&mut c, &self.p, &self.t, 9) {
+                Restore::Restored(_) => Some(c.taken().iter().map(|g| g.0).collect()),
+                _ => None,
+            }
+        }
+
+        /// One request through the hub (`begin`, then `finish` with the
+        /// core's reply when it has a core step), then `persist` of what it
+        /// handed out, as `handle_connection` does.
+        fn request(&self, path: &str, core: Result<(), crate::vcore::VcoreError>, now: u64) {
+            let req = Request {
+                method: "POST".into(),
+                path: format!("/api/v1{path}"),
+                query: vec![],
+                headers: vec![],
+                body: b"{}".to_vec(),
+            };
+            let save = {
+                let mut h = self.hub.lock().unwrap();
+                let step = h.begin(&req, path, now);
+                let mut save = h.live_change(now);
+                if let crate::api::Step::Core { pending, ticket } = step {
+                    drop(ticket);
+                    let reply = core.map(|()| notele_ipc::vcore::Reply::new(1, 0));
+                    let _ = h.finish(pending, reply, now);
+                    if let Some(s) = h.live_change(now) {
+                        save = Some(s);
+                    }
+                }
+                save
+            };
+            if let Some((g, s)) = save {
+                persist(&self.saver, &self.hub, g, &s);
+            }
+        }
+
+        /// What the hub hands out now, persisted (a change made directly on
+        /// the control, as a request would).
+        fn save(&self, now: u64) {
+            let save = self.hub.lock().unwrap().live_change(now);
+            if let Some((g, s)) = save {
+                persist(&self.saver, &self.hub, g, &s);
+            }
+        }
+
+        /// The poll loop's retry, if due: what it hands out, persisted.
+        fn retry(&self, now: u64) -> bool {
+            let save = {
+                let mut h = self.hub.lock().unwrap();
+                if !h.state_retry_due() {
+                    return false;
+                }
+                if let Some(t) = h.live.as_mut() {
+                    t.forget();
+                }
+                h.live_change(now)
+            };
+            if let Some((g, s)) = save {
+                persist(&self.saver, &self.hub, g, &s);
+            }
+            true
+        }
+
+        fn alarms(&self) -> (bool, bool) {
+            let h = self.hub.lock().unwrap();
+            (
+                h.control.state_not_saved().is_some(),
+                h.control.state_token_not_cleared().is_some(),
+            )
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// N1 (review r6): generation 1 (a TAKE) is committed but its persist
+    /// pauses before the hub lock; generation 2 (an OUT) fails and reports;
+    /// then 1's success is applied. It must not clear 2's alarms, the retry
+    /// must stay due, and once the fault is gone the retry commits the OUT.
+    /// `fault`: "save" (the state write fails), "unlink" (the unlink before
+    /// the OUT and the state write fail), "token" (the token write fails).
+    fn older_commit_after_newer_failure(fault: &str) {
+        use notele_core::scene::GraphicId;
+        use std::sync::Condvar;
+        let _one = PAUSE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rig = Rig::new(&format!("n1-{fault}"));
+        let first = {
+            let mut h = rig.hub.lock().unwrap();
+            h.control.take(2, Some(GraphicId(1001)), None).unwrap();
+            h.live_change(2).unwrap()
+        };
+        assert_eq!(first.0, 1);
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        {
+            let (gate, p) = (gate.clone(), rig.p.clone());
+            *PAUSE.lock().unwrap() = Some(Arc::new(move |path: &std::path::Path, g: u64| {
+                if path != p || g != 1 {
+                    return;
+                }
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                st.0 = true;
+                cv.notify_all();
+                while !st.1 {
+                    st = cv.wait(st).unwrap();
+                }
+            }));
+        }
+        let paused = {
+            let (s, h, f) = (rig.saver.clone(), rig.hub.clone(), first.clone());
+            std::thread::spawn(move || persist(&s, &h, f.0, &f.1))
+        };
+        {
+            let (m, cv) = &*gate;
+            let mut st = m.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        // Generation 1 is committed on disk, not yet reported.
+        assert_eq!(rig.restart(), Some(vec![1001]));
+        match fault {
+            "unlink" => {
+                rig.fs.fail_remove.lock().unwrap().push(rig.t.clone());
+                rig.fs.fail_replace.lock().unwrap().push(rig.p.clone());
+            }
+            "token" => rig.fs.fail_replace.lock().unwrap().push(rig.t.clone()),
+            _ => rig.fs.fail_replace.lock().unwrap().push(rig.p.clone()),
+        }
+        rig.request("/graphics/1001/out", Ok(()), 3);
+        assert_eq!(
+            rig.alarms(),
+            (true, fault == "unlink"),
+            "{fault}: generation 2's failure reported"
+        );
+        {
+            let (m, cv) = &*gate;
+            m.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        paused.join().unwrap();
+        *PAUSE.lock().unwrap() = None;
+        // The late success of generation 1 is applied now.
+        assert_eq!(
+            rig.alarms(),
+            (true, fault == "unlink"),
+            "N1 ({fault}): an older Committed cleared the newer alarms"
+        );
+        assert!(
+            rig.hub.lock().unwrap().state_retry_due(),
+            "N1 ({fault}): no retry is due"
+        );
+        if fault == "unlink" {
+            // The allowed case (an OUT is never refused): the old TAKE is
+            // restorable while the red alarm says so.
+            assert_eq!(rig.restart(), Some(vec![1001]));
+        } else {
+            assert_eq!(rig.restart(), None, "N1 ({fault}): the old TAKE restorable");
+        }
+        // Still failing: the retry runs, nothing changes.
+        assert!(rig.retry(4));
+        assert!(rig.alarms().0);
+        // The fault is gone: the next retry commits the OUT.
+        rig.fs.fail_replace.lock().unwrap().clear();
+        rig.fs.fail_remove.lock().unwrap().clear();
+        assert!(rig.retry(5));
+        assert_eq!(
+            rig.alarms(),
+            (false, false),
+            "N1 ({fault}): the committed retry clears both alarms"
+        );
+        assert!(!rig.hub.lock().unwrap().state_retry_due());
+        assert_eq!(
+            rig.restart(),
+            Some(vec![]),
+            "N1 ({fault}): the newest committed state is the OUT"
+        );
+    }
+
+    #[test]
+    fn an_older_commit_never_clears_a_newer_save_failure() {
+        older_commit_after_newer_failure("save");
+    }
+
+    #[test]
+    fn an_older_commit_never_clears_a_newer_unlink_failure() {
+        older_commit_after_newer_failure("unlink");
+    }
+
+    #[test]
+    fn an_older_commit_never_clears_a_newer_token_write_failure() {
+        older_commit_after_newer_failure("token");
+    }
+
+    /// Round 7 (the first-use workstation's clean-restore round 2): while
+    /// a request's save is in flight (saved, its outcome not yet reported)
+    /// the poll loop's retry is not due, so it cannot announce over it and
+    /// leave the request's reply without a commit token. Once the commit is
+    /// reported nothing is due; a failed save makes the retry due.
+    #[test]
+    fn no_retry_is_due_while_a_save_is_in_flight() {
+        use notele_core::scene::GraphicId;
+        use std::sync::Condvar;
+        let _one = PAUSE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rig = Rig::new("in-flight");
+        let handed = {
+            let mut h = rig.hub.lock().unwrap();
+            h.control.take(2, Some(GraphicId(1001)), None).unwrap();
+            h.live_change(2).unwrap()
+        };
+        assert!(
+            !rig.hub.lock().unwrap().state_retry_due(),
+            "handed out, not yet saved: no retry"
+        );
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        {
+            let (gate, p) = (gate.clone(), rig.p.clone());
+            *PAUSE.lock().unwrap() = Some(Arc::new(move |path: &std::path::Path, _g: u64| {
+                if path != p {
+                    return;
+                }
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                st.0 = true;
+                cv.notify_all();
+                while !st.1 {
+                    st = cv.wait(st).unwrap();
+                }
+            }));
+        }
+        let saving = {
+            let (s, h, g) = (rig.saver.clone(), rig.hub.clone(), handed.clone());
+            std::thread::spawn(move || persist(&s, &h, g.0, &g.1))
+        };
+        {
+            let (m, cv) = &*gate;
+            let mut st = m.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        // Saved and committed on disk, its outcome not reported yet.
+        assert_eq!(rig.restart(), Some(vec![1001]));
+        assert!(
+            !rig.hub.lock().unwrap().state_retry_due(),
+            "a retry was due while the request's save was in flight"
+        );
+        {
+            let (m, cv) = &*gate;
+            m.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        saving.join().unwrap();
+        *PAUSE.lock().unwrap() = None;
+        assert!(
+            !rig.hub.lock().unwrap().state_retry_due(),
+            "committed: nothing due"
+        );
+        assert_eq!(
+            rig.restart(),
+            Some(vec![1001]),
+            "the request's own commit stands"
+        );
+        rig.fs.fail_replace.lock().unwrap().push(rig.p.clone());
+        rig.request("/graphics/1001/out", Ok(()), 3);
+        assert!(
+            rig.hub.lock().unwrap().state_retry_due(),
+            "a failed save makes the retry due"
+        );
+    }
+
+    /// The other direction: a failure that finishes after a newer commit
+    /// never raises the alarm again.
+    #[test]
+    fn a_late_failure_never_overwrites_a_newer_commit() {
+        let mut c = crate::state::Control::new(0);
+        c.note_committed(1, 5);
+        c.note_save_failed(2, 4, "late".into());
+        c.note_unlink(2, 5, Err("late".into()));
+        assert!(c.state_not_saved().is_none() && c.state_token_not_cleared().is_none());
+        c.note_save_failed(3, 6, "newer".into());
+        c.note_committed(4, 5);
+        assert!(
+            c.state_not_saved().is_some(),
+            "a commit of 5 cleared the failure of 6"
+        );
+        c.note_committed(5, 6);
+        assert!(c.state_not_saved().is_none());
+        c.note_unlink(6, 7, Err("stuck".into()));
+        c.note_unlink(7, 6, Ok(()));
+        assert!(
+            c.state_token_not_cleared().is_some(),
+            "an older unlink cleared a newer failure"
+        );
+        c.note_unlink(8, 8, Ok(()));
+        assert!(c.state_token_not_cleared().is_none());
+    }
+
+    /// N5 (review r6): a TAKE committed; CLEAN's unlink fails and its save
+    /// does not happen (the state write fails too), so the old TAKE's token
+    /// stays (red alarm); the file system recovers; a repeated CLEAN,
+    /// though nothing changes, unlinks before it reaches the render and the
+    /// core, clears the alarm, and is saved and committed.
+    #[test]
+    fn a_repeated_clean_unlinks_again_after_a_failed_unlink() {
+        use notele_core::scene::GraphicId;
+        let rig = Rig::new("n5-unlink");
+        rig.hub
+            .lock()
+            .unwrap()
+            .control
+            .take(2, Some(GraphicId(1001)), None)
+            .unwrap();
+        rig.save(2);
+        assert_eq!(rig.restart(), Some(vec![1001]));
+        rig.fs.fail_remove.lock().unwrap().push(rig.t.clone());
+        rig.fs.fail_replace.lock().unwrap().push(rig.p.clone());
+        rig.request("/output/clean", Ok(()), 3);
+        assert_eq!(
+            rig.alarms(),
+            (true, true),
+            "the failed unlink raises the red alarm"
+        );
+        assert_eq!(
+            rig.restart(),
+            Some(vec![1001]),
+            "the allowed case: the stale token stays"
+        );
+        rig.fs.fail_remove.lock().unwrap().clear();
+        rig.fs.fail_replace.lock().unwrap().clear();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        {
+            let (seen, t) = (seen.clone(), rig.t.clone());
+            *rig.fs.after.lock().unwrap() = Some(Box::new(move |op, path| {
+                if path == t {
+                    seen.lock().unwrap().push(op.to_owned());
+                }
+            }));
+        }
+        rig.request("/output/clean", Ok(()), 4);
+        let ops = seen.lock().unwrap().clone();
+        assert_eq!(
+            ops.first().map(String::as_str),
+            Some("remove"),
+            "N5: the repeated CLEAN did not unlink first: {ops:?}"
+        );
+        assert_eq!(rig.alarms(), (false, false));
+        assert_eq!(
+            rig.restart(),
+            Some(vec![]),
+            "the repeated CLEAN is committed"
+        );
+        assert!(!rig.hub.lock().unwrap().state_retry_due());
+    }
+
+    /// N5: CLEAN whose MIX_DISABLE fails, then CLEAN again: each unlinks
+    /// before reaching the core, the old TAKE is never restorable, and the
+    /// second is committed.
+    #[test]
+    fn a_repeated_clean_after_a_failed_mix_disable_is_committed() {
+        use notele_core::scene::GraphicId;
+        let rig = Rig::new("n5-core");
+        rig.hub
+            .lock()
+            .unwrap()
+            .control
+            .take(2, Some(GraphicId(1001)), None)
+            .unwrap();
+        rig.save(2);
+        rig.request("/output/clean", Err(crate::vcore::VcoreError::Timeout), 3);
+        assert_eq!(
+            rig.restart(),
+            Some(vec![]),
+            "CLEAN is committed whether the core confirmed it or not"
+        );
+        let removes: Arc<Mutex<u32>> = Arc::default();
+        {
+            let (removes, t) = (removes.clone(), rig.t.clone());
+            *rig.fs.after.lock().unwrap() = Some(Box::new(move |op, path| {
+                if path == t && op == "remove" {
+                    *removes.lock().unwrap() += 1;
+                }
+            }));
+        }
+        rig.request("/output/clean", Ok(()), 4);
+        assert!(
+            *removes.lock().unwrap() >= 1,
+            "N5: the repeated CLEAN never unlinked"
+        );
+        assert_eq!(rig.restart(), Some(vec![]));
+        assert_eq!(rig.alarms(), (false, false));
+    }
 
     #[test]
     fn token_comparison() {

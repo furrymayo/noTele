@@ -18,7 +18,8 @@
 //! misses within one second (late frames, and frames never taken because
 //! the render was busy or stalled) the render is degraded for one second
 //! (SPEC §5.4, R2; [`degraded`]): graphics off, then back through the normal
-//! gate pre-roll and fade-in.
+//! gate pre-roll and fade-in. Misses before the run's first frame committed
+//! by its deadline do not count toward that (D-068 k).
 //!
 //! Thresholds: the render gates at the venue sport's limit
 //! ([`fixed::FixedShot::limit`]); thresholds from control can make the gate
@@ -242,6 +243,12 @@ pub struct RunSummary {
     /// Taken frames that went out clean because the render was degraded
     /// (outcome `degraded`; card t_18ac951a).
     pub frames_degraded: u64,
+    /// Frames committed by their deadline that showed every taken graphic
+    /// at full gain ([`pipeline::all_taken_at_full_gain`]; status counter
+    /// 9, D-068 j).
+    pub frames_full: u64,
+    /// The newest of those (status counter 10).
+    pub last_full: Option<FrameId>,
     pub why_stopped: String,
 }
 
@@ -390,6 +397,14 @@ fn attach(
     }
 }
 
+/// The status block's counters (SPEC §13.3, §17.2): 0 frames taken, 1
+/// committed by their deadline, 2 late (skipped or committed late), 3 not
+/// taken, 4 images loaded, 5 images refused, 6 scene revisions applied, 7
+/// degraded entries, 8 frames degraded, 9 frames committed by their
+/// deadline with every taken graphic at full gain (at least one taken, no
+/// fade in progress, none gated off; D-068 j), 10 the newest such frame's
+/// `FrameId + 1` (0 = none yet). The crash test reads 9 and 10 to tell when
+/// graphics are back.
 fn status_counters(s: &RunSummary, committed: u64, late: u64) -> [u64; STATUS_COUNTERS] {
     let mut c = [0u64; STATUS_COUNTERS];
     c[0] = s.frames_taken;
@@ -401,6 +416,8 @@ fn status_counters(s: &RunSummary, committed: u64, late: u64) -> [u64; STATUS_CO
     c[6] = s.counters.scene_revisions;
     c[7] = s.degraded_entries;
     c[8] = s.frames_degraded;
+    c[9] = s.frames_full;
+    c[10] = s.last_full.map_or(0, |f| f.0.saturating_add(1));
     c
 }
 
@@ -660,6 +677,12 @@ pub fn run(
             rec.outcome = outcome::COMMITTED;
             committed += 1;
             last_committed = Some(f);
+            // R2 counts misses only from the first commit on (D-068 k).
+            degraded.committed();
+            if rendered.full {
+                summary.frames_full += 1;
+                summary.last_full = Some(f);
+            }
         }
         push(&mut summary, &mut opts, rec);
     }
@@ -734,6 +757,24 @@ mod tests {
         assert!(d.iter().any(|d| *d > Duration::from_millis(30)));
         assert_eq!(f.delay_for(12_345), f.delay_for(12_345));
         assert!((0..1000).all(|n| Faults::NONE.delay_for(n).is_zero()));
+    }
+
+    #[test]
+    fn status_counters_9_and_10_carry_the_fully_shown_frames() {
+        let mut s = RunSummary {
+            frames_taken: 5,
+            frames_degraded: 1,
+            ..RunSummary::default()
+        };
+        let c = status_counters(&s, 3, 1);
+        assert_eq!((c[0], c[1], c[2], c[8]), (5, 3, 1, 1));
+        assert_eq!((c[9], c[10]), (0, 0), "none yet: 0, not frame 0");
+        s.frames_full = 2;
+        s.last_full = Some(FrameId(0));
+        assert_eq!(status_counters(&s, 3, 1)[9..11], [2, 1]);
+        s.last_full = Some(FrameId(41));
+        assert_eq!(status_counters(&s, 3, 1)[10], 42);
+        assert!(status_counters(&s, 3, 1)[11..].iter().all(|c| *c == 0));
     }
 
     #[test]

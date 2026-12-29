@@ -1,0 +1,31 @@
+# noTele supervisor: control and one render per channel as its children
+# (docs/SPEC.md §3.3, D-068 a to g).
+# Template: scripts/install-units.sh renders the @...@ placeholders; never
+# install this file as it is. Lint: scripts/check-units.sh.
+#
+# Ordered after the video cores and the GPU keep-alive, and wanting them,
+# never requiring them. It does not name the go-live gate at all: the gate
+# is pulled in by notele.target alone and watches the clock while the engine
+# runs (D-058 a), so nothing waits for it, and a supervisor restart never
+# re-runs a failed gate (D-068 f). It names the video units only in Wants=
+# and After=, so nothing it does carries over to a core. KillMode stays
+# control-group (the default): a stop or restart ends every child with it,
+# hung ones included. The watchdog kills a frozen supervisor (SIGSTOP, a wedged loop)
+# and systemd restarts it with its children; it pings every 500 ms.
+[Unit]
+Description=noTele supervisor (control and renders)
+PartOf=notele.target
+Wants=notele-gpu-keepalive.service @VIDEO_UNITS@
+After=notele-gpu-keepalive.service @VIDEO_UNITS@
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=3
+WatchdogSignal=SIGKILL
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=NDI_RUNTIME_DIR_V6=@NDI_DIR@
+ExecStart=@BIN_DIR@/notele-supervisor --config @CONFIG_DIR@/supervisor.toml
+Restart=always
+RestartSec=100ms
