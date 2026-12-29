@@ -52,8 +52,8 @@ jobs:
         include:
           - part: unit
             name: "gate unit: fmt + clippy + test (lavapipe) + file/NDI backends"
-            timeout: 15
-            warn_s: 600 # slowest ci-local wall 556 s; job 603 s
+            timeout: 21
+            warn_s: 800 # slowest ci-local wall 786 s; job 820 s (M4-05, 2026-12-28); a 15 min timeout cancelled one at 916 s
           - part: tools-tests
             name: "gate tools-tests: notele-tools unit tests"
             timeout: 20
