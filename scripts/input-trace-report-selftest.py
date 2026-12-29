@@ -15,6 +15,8 @@ Cases:
   ndi    an NDI trace whose sink arrivals stop for 120 ms with the receiver
          thread asleep on a futex: one sink gap, first stopped `recv`.
   clean  no stall: no event, every p99 one period.
+  two    two core runs appended in one file (a restarted core): both
+         read, no inter-arrival across them, the restart its own event.
   bad    a file that is not a trace exits 2; a killed core's trace (no
          footer, a torn last line) is read and says so.
 """
@@ -210,6 +212,24 @@ def main():
         # Without frames.csv: the gap only.
         rc, out2, j2 = run(tp)
         check(rc == 0 and j2 and [e["kind"] for e in j2["events"]] == ["gap"], "file without frames.csv: the gap event only")
+
+        # --- two core runs in one file (systemd restarted a core that ended
+        # its budget): kept apart, no inter-arrival across them.
+        a_lines, a_frames = file_case(100_000_000_000, 0, seconds=5)
+        global T0
+        t_saved = T0
+        T0 = T0 + 5_300_000_000
+        b_lines, _ = file_case(100_000_000_000, 0, seconds=2, footer=False)
+        T0 = t_saved
+        b_lines[0] = b_lines[0].replace("(D-069);", "(D-069); pid 2;")
+        tp, fp = write(d, "two.csv", a_lines + b_lines, a_frames)
+        rc, out, j = run(tp, fp)
+        check(rc == 0 and j and len(j["runs"]) == 2 and j["runs"][0]["footer"] and not j["runs"][1]["footer"],
+              f"two runs: both read, the first with its footer ({j and j.get('runs')})")
+        check(j and all(j["stages"][p]["gaps_over_50ms"] == 0 for p in ("read", "conv", "pull")),
+              "two runs: no gap counted across the restart")
+        check(j and [e["kind"] for e in j["events"]] == ["restart"], f"two runs: the restart is its own event ({j and [e['kind'] for e in j['events']]})")
+        check("2 core runs in this file" in out, "two runs: the text says so")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)

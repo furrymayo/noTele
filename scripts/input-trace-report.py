@@ -11,7 +11,9 @@ records `mono_ns,tid,point,seq,a,b` at every stage of the input pipeline
 pull), `sched` rows with the scheduling state of every thread that wrote a
 record (state, minflt, majflt, utime, stime, cpu_ns, wait_ns, slices, wait
 channel), `thread`, `gone` and `drops` rows, and `#` lines (header, notes,
-footer). frames.csv is the core's own record of every output tick, on the
+footer). A core that restarts on the same path appends a run of its own
+(its own header, its pid in the first line); runs are kept apart: no
+inter-arrival is taken across two runs. frames.csv is the core's own record of every output tick, on the
 same CLOCK_MONOTONIC.
 
 What it prints:
@@ -72,7 +74,7 @@ def flag_names(f):
 class Trace:
     def __init__(self, path):
         self.notes = []
-        self.footer = None
+        self.runs = []       # per run: {"head": first header line, "footer": text or None}
         self.stage = {}      # point -> list of (t, tid, seq, a, b), in file order
         self.sched = {}      # tid -> list of dict, in time order
         self.names = {}      # tid -> name
@@ -89,9 +91,12 @@ class Trace:
                 line = line.rstrip("\n")
                 if line.startswith("#"):
                     text = line[1:].strip()
+                    if text.startswith("notele input trace"):
+                        self.runs.append({"head": text, "footer": None})
                     if text.startswith("end:"):
-                        self.footer = text
-                    else:
+                        if self.runs:
+                            self.runs[-1]["footer"] = text
+                    elif len(self.runs) <= 1:
                         self.notes.append(text)
                     continue
                 if not head_seen:
@@ -99,6 +104,8 @@ class Trace:
                         raise Bad(f"{path}:{n}: not an input trace (header {line[:80]!r})")
                     head_seen = True
                     continue
+                if line == TRACE_HEAD:
+                    continue  # the next run's header
                 c = line.split(",")
                 if len(c) != 15:
                     self.bad_lines += 1
@@ -107,7 +114,7 @@ class Trace:
                     t, tid, point = int(c[0]), int(c[1]), c[2]
                     if point in STAGES:
                         a = int(c[4]) if c[4] else None
-                        self.stage.setdefault(point, []).append((t, tid, int(c[3]), a, int(c[5])))
+                        self.stage.setdefault(point, []).append((t, tid, int(c[3]), a, int(c[5]), len(self.runs)))
                     elif point == "sched":
                         self.sched.setdefault(tid, []).append({
                             "t": t, "state": c[6], "minflt": int(c[7]), "majflt": int(c[8]),
@@ -128,6 +135,7 @@ class Trace:
         for v in self.stage.values():
             v.sort(key=lambda r: r[0])
         self.times = {p: [r[0] for r in v] for p, v in self.stage.items()}
+        self.footer = self.runs[-1]["footer"] if self.runs else None
         for v in self.sched.values():
             v.sort(key=lambda r: r["t"])
         self.sched_t = {tid: [r["t"] for r in v] for tid, v in self.sched.items()}
@@ -281,7 +289,7 @@ def analyse_window(tr, w0, w1, limit):
         t0 = min(s["last_before"] for s in stopped)
         first = next(s for s in sorted(stopped, key=lambda s: tr.order.index(s["stage"])) if s["last_before"] - t0 <= 1_000_000)
     pulls = []
-    for (t, tid, seq, a, b) in tr.stage.get("pull", []):
+    for (t, tid, seq, a, b, _run) in tr.stage.get("pull", []):
         if w0 <= t <= w1:
             pulls.append((t, a, b))
     return stages, first, pulls
@@ -298,6 +306,11 @@ def report(tr, frames, args):
     out.append(f"  {tr.kind} input; arrival stage {tr.arrival}; span {ms(t_hi - t_lo)}; "
                f"{sum(len(v) for v in tr.stage.values())} records, {tr.dropped} dropped (queue full), "
                f"{sum(len(v) for v in tr.sched.values())} sched rows, {tr.bad_lines} unreadable lines")
+    if len(tr.runs) > 1:
+        out.append(f"  {len(tr.runs)} core runs in this file (a core restarted on the same path):")
+        for k, r in enumerate(tr.runs, 1):
+            out.append(f"    run {k}: {r['head']}; {'footer: ' + r['footer'] if r['footer'] else 'no footer (killed, or stopped by a signal)'}")
+    j["runs"] = [{"head": r["head"], "footer": r["footer"]} for r in tr.runs]
     if tr.footer:
         out.append(f"  footer: {tr.footer}")
     else:
@@ -312,7 +325,9 @@ def report(tr, frames, args):
     out.append(f"  {'stage':8} {'records':>8} {'p50':>9} {'p99':>9} {'max':>10} {'gaps>50ms':>10}  threads")
     for p in tr.order:
         ts = tr.times.get(p, [])
-        d = sorted(b - a for a, b in zip(ts, ts[1:]))
+        rs = tr.stage.get(p, [])
+        # Within one core run only.
+        d = sorted(b[0] - a[0] for a, b in zip(rs, rs[1:]) if a[5] == b[5])
         tids = sorted({r[1] for r in tr.stage.get(p, [])})
         g50 = sum(1 for x in d if x > GAP_50_MS)
         row = {"records": len(ts), "p50_ns": pct(d, 0.5), "p99_ns": pct(d, 0.99), "max_ns": d[-1] if d else None,
@@ -354,9 +369,14 @@ def report(tr, frames, args):
                        "what": f"{len(run)} non-valid frames (ticks {run[0]['tick']}..{run[-1]['tick']}, frames "
                                f"{run[0]['frame']}..{run[-1]['frame']}; {', '.join(sigs)}; flags {flag_names(fl)})",
                        "frames": len(run)})
-    ts = tr.times.get(tr.arrival, [])
-    for a, b in zip(ts, ts[1:]):
+    arr = tr.stage.get(tr.arrival, [])
+    for ra, rb in zip(arr, arr[1:]):
+        a, b = ra[0], rb[0]
         if b - a > gap_limit:
+            if ra[5] != rb[5]:
+                events.append({"kind": "restart", "w0": a, "w1": b,
+                               "what": f"{tr.arrival} gap of {ms(b - a)} across a core restart (run {ra[5]} to run {rb[5]})", "frames": 0})
+                continue
             events.append({"kind": "gap", "w0": a, "w1": b,
                            "what": f"{tr.arrival} arrival gap of {ms(b - a)} ({(b - a) / period:.1f} periods)", "frames": 0})
     events.sort(key=lambda e: (e["w0"], e["kind"]))

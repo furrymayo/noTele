@@ -26,7 +26,11 @@
 //! On Linux the id is the kernel's thread id (`/proc/thread-self`); on other
 //! hosts it is a registration number and the file's header says so.
 //!
-//! **The file** ([`Trace::start_writer`]). `notele-trace` drains the queue
+//! **The file** ([`Trace::start_writer`]) is appended to, never truncated:
+//! a core that restarts with the same configuration (systemd restarts one
+//! that finished its frame budget, or was killed) adds a run of its own,
+//! which starts with its own header (the process id in its first line), so
+//! the run before it survives. `notele-trace` drains the queue
 //! every [`DRAIN_EVERY`] and writes and flushes the rows, so a `SIGKILL`
 //! loses at most the last interval; a clean [`TraceWriter::finish`] drains
 //! the rest and writes a footer. Every [`SAMPLE_EVERY`] it also reads
@@ -499,21 +503,24 @@ impl Trace {
         n
     }
 
-    /// Creates `path` (truncating it), writes the header and starts the
-    /// `notele-trace` thread. Call it after the input is open, so the
+    /// Opens `path` for appending (created if missing; an earlier run's rows
+    /// stay), writes this run's header and starts the `notele-trace`
+    /// thread. Call it after the input is open, so the
     /// header carries the probe notes; later notes follow as `#` lines.
     pub fn start_writer(&self, path: &Path) -> Result<TraceWriter, IoError> {
-        let file = File::create(path).map_err(|e| {
-            IoError::Device(format!(
-                "input trace {}: cannot create: {e}",
-                path.display()
-            ))
-        })?;
+        let file = File::options()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| {
+                IoError::Device(format!("input trace {}: cannot open: {e}", path.display()))
+            })?;
         let mut w = BufWriter::with_capacity(1 << 20, file);
         let header = (|| -> io::Result<()> {
             writeln!(
                 w,
-                "# notele input trace (D-069); clock CLOCK_MONOTONIC ns; queue {} records",
+                "# notele input trace (D-069); pid {}; clock CLOCK_MONOTONIC ns; queue {} records",
+                std::process::id(),
                 self.capacity()
             )?;
             writeln!(w, "# tid: {TID_KIND}")?;
@@ -1147,6 +1154,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("notele-trace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.csv");
+        let _ = std::fs::remove_file(&path);
         let t = Trace::new(1024, tick);
         t.note("probe read on filesrc0:src");
         // The writer paces itself on its own clock, whatever stamps the
@@ -1193,6 +1201,14 @@ mod tests {
             assert!(s.contains("# sampler: off"));
             assert!(!s.contains(",sched,"));
         }
+        // A second run on the same path (a restarted core) appends its own
+        // header and rows; the first run's rows stay.
+        let t2 = Trace::new(16, tick);
+        t2.start_writer(&path).unwrap().finish().unwrap();
+        let s2 = std::fs::read_to_string(&path).unwrap();
+        assert!(s2.starts_with(&s), "the first run is kept");
+        assert_eq!(s2.matches("# notele input trace (D-069); pid ").count(), 2);
+        assert_eq!(s2.matches(&format!("\n{CSV_HEADER}\n")).count(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

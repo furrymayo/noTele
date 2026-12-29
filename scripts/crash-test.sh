@@ -108,8 +108,9 @@
 #              core config, <case>/input-trace.csv, and the trace read by
 #              scripts/input-trace-report.py against the case's frames.csv
 #              into <case>/input-trace-report.txt (and .json). A core that
-#              restarts (the vcore cases) starts the file again: the trace
-#              holds its last run only. Measurement only: the report's rules
+#              restarts (the vcore cases, and systemd's restart of a core
+#              that ended its frame budget) appends a run of its own; the
+#              report keeps runs apart. Measurement only: the report's rules
 #              and verdict are the same with or without it.
 # The run directory must be empty for a new run. It holds manifest.json
 # (the cases and rounds asked for, a unique attempt id, the commit, the
@@ -492,7 +493,10 @@ fi
 t_loop=$SECONDS
 if [ "$input" = file ]; then
   ffmpeg -hide_banner -loglevel error -nostdin -y -stream_loop $(( loop_frames / clip_frames + 1 )) -i "$src" -an -c copy "$out/loop.mov"
-  log "input: $(( $(wc -c < "$out/loop.mov") / 1048576 )) MB written in $((SECONDS - t_loop)) s"
+  # The size from stat, not `wc -c`: uutils' wc (Ubuntu 26.04) reads the
+  # whole file, about 15 minutes for a 360 GB loop, filling the page cache
+  # with it before the eviction below (t_863c40bd, measured).
+  log "input: $(( $(stat -c %s "$out/loop.mov") / 1048576 )) MB written in $((SECONDS - t_loop)) s"
 fi
 # The loop is far larger than memory and read once front to back. Left to
 # the kernel, its pages fill the page cache and every other process's memory
