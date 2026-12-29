@@ -499,6 +499,48 @@ def main():
         r, rc = sample_edit("n9ok", lambda x: None)
         check("N9 the healthy control passes", r["result"] == "pass" and rc == 0, (r["result"], rc))
 
+        # N12 (re-review 5): a row whose role is empty, missing or not one
+        # of the sampler's is an error of unknown role, so it makes every
+        # window it overlaps incomplete, whatever role the window reads.
+        def at_event(edit):
+            def f(x):
+                if len(x) > 1 and x[1] == "vid" and int(x[0]) == EV:
+                    edit(x)
+            return f
+
+        def truncated_unknown(x):
+            del x[2:]
+            x[1] = ""
+
+        def short_empty(x):
+            x[1] = ""
+            del x[-1]
+
+        def short_empty_transient(x):
+            x[1] = ""
+            x[8 + m.V_SLIPPED] = "1"
+            del x[-1]
+
+        def short_unknown(x):
+            x[1] = "vi"
+            del x[-1]
+
+        def full_unknown(x):
+            x[1] = "vi"
+        for tag, edit in (("truncated-unknown-role", truncated_unknown), ("short-empty-role", short_empty),
+                          ("short-empty-role-transient", short_empty_transient), ("short-unknown-role", short_unknown),
+                          ("full-width-unknown-role", full_unknown)):
+            r, rc = sample_edit(f"n12{tag}", at_event(edit))
+            check(f"N12 {tag} at the event is incomplete", r["result"] == "incomplete" and "not readable" in r["why_failed"] and rc != 0,
+                  (r["result"], r.get("why_failed"), rc))
+
+        def drop_row(rows):
+            return [x for x in rows if not (len(x) > 1 and x[1] == "vid" and x[0] == str(EV))]
+        r, rc = sample_edit("n12absent", None, header=drop_row)
+        check("N12 control: one genuinely absent core sample (a small gap) passes", r["result"] == "pass" and rc == 0, (r["result"], r.get("why_failed"), rc))
+        r, rc = sample_edit("n12healthy", lambda x: None)
+        check("N12 control: the healthy run passes", r["result"] == "pass" and rc == 0, (r["result"], rc))
+
         # R6 (review r5): a frozen supervisor without the journal's kill is
         # incomplete, with or without a supervisor_start event.
         for tag, start in (("r6start", True), ("r6none", False)):

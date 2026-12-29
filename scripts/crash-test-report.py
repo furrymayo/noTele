@@ -153,6 +153,8 @@ def baseline(cdir):
 
 
 SAMPLE_HEAD = ["mono_ns", "role", "pid", "run", "state", "count", "last_frame", "at"] + [f"c{k}" for k in range(16)]
+# The roles `notele-supervisor sample` writes (crates/engine/src/supervisor/sample.rs).
+SAMPLE_ROLES = ("vid", "ren", "ctl", "sup")
 
 
 def read_sample(path):
@@ -165,8 +167,11 @@ def read_sample_checked(path):
     or too many fields, a field that is not a number) is not dropped
     silently: it is kept in `errors` as (role, mono_ns, why), role or time
     None when they cannot be read, and so is a header that is not the
-    sampler's (role and time None: the whole file). A window whose
-    bracketing samples overlap an error is not covered (review r6 N9)."""
+    sampler's (role and time None: the whole file). A role that is empty,
+    missing or not one of the sampler's is unknown (None), so its error
+    stands against a window of any role, and it is an error even on a row
+    of full width (re-review 5 N12). A window whose bracketing samples
+    overlap an error is not covered (review r6 N9)."""
     by, errors = {}, []
     if not os.path.isfile(path):
         return by, errors
@@ -183,11 +188,15 @@ def read_sample_checked(path):
             return int(s) if s != "" else None
 
         for line, row in enumerate(rd, start=2):
-            role = row[1] if len(row) > 1 else None
+            role = row[1] if len(row) > 1 and row[1] in SAMPLE_ROLES else None
             try:
                 mono = int(row[0]) if row else None
             except ValueError:
                 mono = None
+            if role is None:
+                given = repr(row[1]) if len(row) > 1 else "none"
+                errors.append((None, mono, f"sample.csv line {line}: role {given} is not one of the sampler's ({', '.join(SAMPLE_ROLES)})"))
+                continue
             if len(row) != len(SAMPLE_HEAD):
                 errors.append((role, mono, f"sample.csv line {line}: {len(row)} fields, not {len(SAMPLE_HEAD)}"))
                 continue
