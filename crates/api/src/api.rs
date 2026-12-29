@@ -565,12 +565,37 @@ impl Hub {
         }
     }
 
-    /// The live state to save if it changed since the last call, with its
-    /// generation (D-068 i). Call under the hub lock after a request or a
-    /// poll; write it after releasing the lock ([`crate::live::StateSaver`]).
-    pub fn live_change(&mut self) -> Option<(u64, crate::live::LiveState)> {
+    /// The live state to save if it changed or a change was announced
+    /// since the last call, with its generation (D-068 i). Call under the
+    /// hub lock after a request or a poll; write it after releasing the
+    /// lock ([`crate::live::StateSaver`]).
+    pub fn live_change(&mut self, now_ms: u64) -> Option<(u64, crate::live::LiveState)> {
         let track = self.live.as_mut()?;
-        track.change(&self.control)
+        if let Some(r) = track.announce_if_changed(&self.control) {
+            // A change that was not announced before it was published (no
+            // path should make one): the token goes now.
+            self.control.note_token_cleared(now_ms, r);
+        }
+        self.live.as_mut()?.change(&self.control)
+    }
+
+    /// Before a change of what is taken or the output mode is published
+    /// (the render, the core, the event subscribers): a new generation and
+    /// the commit token unlinked (review r5). `force`: even though the
+    /// state has not changed yet (NORMAL: the core enables the mix first).
+    /// A failed unlink raises `state_token_not_cleared`; the change goes on.
+    fn announce(&mut self, now_ms: u64, force: bool) {
+        let Some(track) = self.live.as_mut() else {
+            return;
+        };
+        let r = if force {
+            Some(track.announce())
+        } else {
+            track.announce_if_changed(&self.control)
+        };
+        if let Some(r) = r {
+            self.control.note_token_cleared(now_ms, r);
+        }
     }
 
     /// Sends the current scene to the render(s); called after any change.
@@ -878,6 +903,7 @@ impl Hub {
                 // authority for the mix, outside the hub lock. The scene is
                 // sent even when nothing changed: CLEAN re-asserts.
                 let changed = self.control.clean(now_ms);
+                self.announce(now_ms, false);
                 self.publish_scene();
                 self.core_step(Pending::MixDisable { changed })
             }
@@ -895,7 +921,8 @@ impl Hub {
                 }
                 // The core first: the mode only reads normal once the mix
                 // is back, and only if no CLEAN came in meanwhile
-                // (`finish`).
+                // (`finish`). The token goes before the core enables it.
+                self.announce(now_ms, true);
                 self.core_step(Pending::MixEnable {
                     cleans: self.control.cleans(),
                 })
@@ -951,6 +978,7 @@ impl Hub {
         match result {
             Ok(changed) => {
                 if changed {
+                    self.announce(now_ms, false);
                     self.publish_scene();
                 }
                 self.reply(changed, vcore_note, now_ms)

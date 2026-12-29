@@ -396,7 +396,8 @@ mod e2e {
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
                 state_file: None,
-                state_latch: None,
+                state_token: None,
+                state_write_tokens: true,
                 reassert_clean: false,
             },
             hub,
@@ -726,7 +727,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
-                state_latch: None,
+                state_token: None,
+                state_write_tokens: true,
                 reassert_clean: false,
             },
             hub,
@@ -770,13 +772,15 @@ mod e2e {
     fn the_live_state_is_saved_before_the_reply_and_restored_at_start() {
         let fx = Fixture::new("state");
         let state = fx.p("state.json");
+        std::fs::create_dir_all(fx.p("tok")).unwrap();
+        let token = fx.p("tok/state.commit");
         let start = |restore: bool| {
             let mut control = Control::new(0);
             let show = notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap();
             control.load_show(0, show, None).unwrap();
             let mut track = None;
             if restore {
-                let r = notele_api::live::restore(&mut control, &state, &fx.p("state.unsafe"), 1);
+                let r = notele_api::live::restore(&mut control, &state, &token, 1);
                 assert!(matches!(r, notele_api::live::Restore::Restored(_)), "{r:?}");
                 let mut t = notele_api::live::LiveTrack::default();
                 t.settle(&control);
@@ -791,7 +795,8 @@ mod e2e {
                     cors_origins: Vec::new(),
                     shm_prefix: None,
                     state_file: Some(state.clone()),
-                    state_latch: Some(fx.p("state.unsafe")),
+                    state_token: Some(token.clone()),
+                    state_write_tokens: true,
                     reassert_clean: false,
                 },
                 hub,
@@ -814,6 +819,11 @@ mod e2e {
         assert_eq!(s, 200, "{v}");
         assert_eq!(read()["taken"], serde_json::json!([1001]));
         assert_eq!(read()["output"], "normal");
+        // And committed: the token vouches for exactly that file.
+        let committed = notele_api::live::committed_state(&state, &token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.taken, [1001]);
         server.stop();
         drop(server);
         // A restarted control on the same show: the logo is still taken.
@@ -833,6 +843,10 @@ mod e2e {
         assert_eq!(s, 200, "{v}");
         assert_eq!(read()["output"], "clean");
         assert_eq!(read()["taken"], serde_json::json!([]));
+        let committed = notele_api::live::committed_state(&state, &token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.output, notele_api::state::OutputMode::Clean);
         // No partial or temporary file is left beside it.
         let names: Vec<String> = std::fs::read_dir(fx.dir.clone())
             .unwrap()
@@ -875,7 +889,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
-                state_latch: None,
+                state_token: None,
+                state_write_tokens: true,
                 reassert_clean: true,
             },
             hub,
@@ -922,7 +937,8 @@ mod e2e {
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
                 state_file: None,
-                state_latch: None,
+                state_token: None,
+                state_write_tokens: true,
                 reassert_clean: false,
             },
             hub,
@@ -1123,7 +1139,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
-                state_latch: None,
+                state_token: None,
+                state_write_tokens: true,
                 reassert_clean: false,
             },
             hub,
@@ -1260,7 +1277,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
-                state_latch: None,
+                state_token: None,
+                state_write_tokens: true,
                 reassert_clean: false,
             },
             hub,
@@ -1347,7 +1365,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
-                state_latch: None,
+                state_token: None,
+                state_write_tokens: true,
                 reassert_clean: false,
             },
             hub,

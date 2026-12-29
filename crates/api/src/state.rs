@@ -301,8 +301,15 @@ pub struct Control {
     /// `state_not_restored` until the next change of the scene).
     state_not_restored: Option<String>,
     /// Why the last live-state write failed (alarm `state_not_saved` until
-    /// a write succeeds).
+    /// the newest change is saved and committed).
     state_not_saved: Option<String>,
+    /// Why the commit token could not be unlinked before a change (alarm
+    /// `state_token_not_cleared`, red: an older state may be restorable,
+    /// until a later unlink or commit succeeds; review r5).
+    state_token_not_cleared: Option<String>,
+    /// Why restoring is disabled for this run (alarm
+    /// `state_restore_disabled`; R4).
+    state_restore_disabled: Option<String>,
 }
 
 impl Control {
@@ -323,6 +330,8 @@ impl Control {
             unapplied: VecDeque::new(),
             state_not_restored: None,
             state_not_saved: None,
+            state_token_not_cleared: None,
+            state_restore_disabled: None,
         }
     }
 
@@ -803,6 +812,38 @@ impl Control {
         self.state_not_saved.as_deref()
     }
 
+    /// The result of unlinking the commit token before a change, or of a
+    /// commit (which replaces any stale token).
+    pub fn note_token_cleared(&mut self, now_ms: u64, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                if self.state_token_not_cleared.take().is_some() {
+                    self.log(now_ms, "state", "commit token cleared again".to_owned());
+                }
+            }
+            Err(e) => {
+                if self.state_token_not_cleared.as_deref() != Some(e.as_str()) {
+                    self.log(now_ms, "state", format!("commit token not cleared: {e}"));
+                }
+                self.state_token_not_cleared = Some(e);
+            }
+        }
+    }
+
+    pub fn state_token_not_cleared(&self) -> Option<&str> {
+        self.state_token_not_cleared.as_deref()
+    }
+
+    /// Restoring is disabled for this run, and why (R4).
+    pub fn note_restore_disabled(&mut self, now_ms: u64, why: String) {
+        self.log(
+            now_ms,
+            "state",
+            format!("live state restore disabled: {why}; saving goes on"),
+        );
+        self.state_restore_disabled = Some(why);
+    }
+
     /// Records a video-core reply or push.
     pub fn note_vcore(&mut self, now_ms: u64, status: Option<VcoreStatus>) {
         let was = self.vcore.connected;
@@ -1158,6 +1199,24 @@ impl Control {
                 severity: "amber",
                 message: format!(
                     "the live state could not be saved ({e}): a control restart would not restore what is taken"
+                ),
+            });
+        }
+        if let Some(e) = &self.state_token_not_cleared {
+            out.push(Alarm {
+                code: "state_token_not_cleared",
+                severity: "red",
+                message: format!(
+                    "the live state's commit token could not be removed before a change ({e}): a control restart could restore an older state; check the token's directory (RUNBOOK)"
+                ),
+            });
+        }
+        if let Some(why) = &self.state_restore_disabled {
+            out.push(Alarm {
+                code: "state_restore_disabled",
+                severity: "amber",
+                message: format!(
+                    "the live state will not be restored at a control restart ({why}): fix [state] token; saving goes on"
                 ),
             });
         }

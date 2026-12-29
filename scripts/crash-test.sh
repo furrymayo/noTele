@@ -180,6 +180,9 @@ clip="${clip:-$syn/$shot/clip.mov}"
 run_id=$(date -u +%Y%m%dT%H%M%SZ)
 out="${out:-$repo/target/crash-test/$run_id}"
 uid=$(id -u)
+# Control's commit token (D-068 i): on tmpfs, off the run directory's file
+# system, removed with every case's state file and on exit.
+state_token="${XDG_RUNTIME_DIR:-/dev/shm}/notele-crash-$prefix.commit"
 not_run() { echo "crash-test: NOT RUN: $1"; exit 3; }
 
 # --- before anything starts ----------------------------------------------------
@@ -339,6 +342,7 @@ shm_prefix = "$prefix"
 
 [state]
 file = "$out/control-state.json"
+token = "$state_token"
 
 # D-058: the first-use workstation goes live only at the top memory-clock step.
 [gpu]
@@ -384,7 +388,7 @@ cleanup() {
     bash "$repo/scripts/install-units.sh" --uninstall --unit-dir "$out/units" > /dev/null 2>&1 || true
     systemctl --user reset-failed 'notele*' > /dev/null 2>&1 || true
   fi
-  rm -f "$out/loop.mov" "$out/clip-prores.mov" "$out"/cases/*/output.mov
+  rm -f "$out/loop.mov" "$out/clip-prores.mov" "$out"/cases/*/output.mov "$state_token"
   log "crash-test: ended (exit $rc); units unlinked, input and output files removed"
   exit "$rc"
 }
@@ -605,7 +609,7 @@ run_case() {
   mkdir -p "$cdir/report"
   echo "case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,note" > "$cdir/rounds-raw.csv"
   write_configs "$cdir" "$frames" "$kind"
-  rm -f "$out/control-state.json"
+  rm -f "$out/control-state.json" "$state_token"
   log "case $name: $frames frames ($(( frames * 1001 / 60000 )) s), output $kind"
   t_start=$SECONDS
   t_end=$(( SECONDS + frames * 1001 / 60000 ))

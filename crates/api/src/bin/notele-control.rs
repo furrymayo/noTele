@@ -10,9 +10,11 @@
 //! any), prints what it found and exits without binding anything.
 //!
 //! With `[state] file` (D-068 i) it restores the live take state after the
-//! autoload show, when the show's name and digest match the saved ones;
-//! otherwise it says why, raises `state_not_restored` and starts with every
-//! graphic out. A restored CLEAN is sent to the video core again
+//! autoload show, only when the commit token (`[state] token`, on tmpfs)
+//! vouches for the file and the show's name and digest match the saved
+//! ones; otherwise it says why, raises `state_not_restored` and starts with
+//! every graphic out. A token on the state file's file system or off tmpfs
+//! disables restoring for the run (`state_restore_disabled`). A restored CLEAN is sent to the video core again
 //! (MIX_DISABLE), in a core turn reserved before the server takes any
 //! request (review r3 F2).
 //!
@@ -25,7 +27,7 @@ use std::time::{Duration, Instant};
 use notele_api::api::Hub;
 use notele_api::config::{ControlConfig, read_token};
 use notele_api::gpu::{GpuSampler, read_nvidia_smi};
-use notele_api::live::{LiveState, LiveTrack, Restore, StateSaver, restore};
+use notele_api::live::{CommitGuard, LiveState, LiveTrack, Restore, StateSaver, restore_at_start};
 use notele_api::render_link::RenderLink;
 use notele_api::server::{Server, ServerConfig, log};
 use notele_api::show::load_show;
@@ -100,8 +102,9 @@ fn run() -> Result<(), String> {
     // only reports what a start would do.
     let mut restored = false;
     let mut refused = false;
-    if let (Some(p), Some(latch)) = (&cfg.state_file, cfg.latch()) {
-        match restore(&mut control, p, &latch, now) {
+    let mut write_tokens = true;
+    if let (Some(p), Some(token)) = (&cfg.state_file, cfg.token()) {
+        match restore_at_start(&mut control, p, &token, now) {
             Restore::NoFile => log(&format!(
                 "live state: no file at {} yet; every graphic starts out",
                 p.display()
@@ -114,6 +117,13 @@ fn run() -> Result<(), String> {
                 refused = true;
                 log(&format!(
                     "live state NOT restored ({why}); every graphic starts out (alarm state_not_restored)"
+                ));
+            }
+            Restore::Disabled(why) => {
+                refused = true;
+                write_tokens = false;
+                log(&format!(
+                    "live state restore DISABLED for this run ({why}); every graphic starts out (alarm state_restore_disabled)"
                 ));
             }
         }
@@ -178,12 +188,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     // A refused restore is written over at once with a tombstone (no show,
-    // nothing taken, the output mode), so the refused state can never come
-    // back at a later start (review r3 F9); success also clears a restore
-    // latch (F1).
-    if let (true, Some(p), Some(latch)) = (refused, &cfg.state_file, cfg.latch()) {
+    // nothing taken, the output mode), committed to the token, so the
+    // refused state can never come back at a later start (review r3 F9).
+    if let (true, Some(p), Some(token)) = (refused, &cfg.state_file, cfg.token()) {
         let tomb = LiveState::tombstone(control.output());
-        match StateSaver::new(p.clone(), latch).save_now(&tomb) {
+        let guard = std::sync::Arc::new(CommitGuard::new(p, token, write_tokens));
+        match StateSaver::new(p.clone(), Some(guard)).save_now(&tomb) {
             Ok(()) => log(&format!(
                 "live state: the refused state was replaced by an empty one in {}",
                 p.display()
@@ -219,7 +229,8 @@ fn run() -> Result<(), String> {
             cors_origins: cfg.cors_origins.clone(),
             shm_prefix: cfg.shm_prefix.clone(),
             state_file: cfg.state_file.clone(),
-            state_latch: cfg.latch(),
+            state_token: cfg.token(),
+            state_write_tokens: write_tokens,
             reassert_clean: restored_clean,
         },
         hub,
