@@ -396,6 +396,8 @@ mod e2e {
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
                 state_file: None,
+                state_latch: None,
+                reassert_clean: false,
             },
             hub,
         )
@@ -724,6 +726,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
+                state_latch: None,
+                reassert_clean: false,
             },
             hub,
         )
@@ -772,7 +776,7 @@ mod e2e {
             control.load_show(0, show, None).unwrap();
             let mut track = None;
             if restore {
-                let r = notele_api::live::restore(&mut control, &state, 1);
+                let r = notele_api::live::restore(&mut control, &state, &fx.p("state.unsafe"), 1);
                 assert!(matches!(r, notele_api::live::Restore::Restored(_)), "{r:?}");
                 let mut t = notele_api::live::LiveTrack::default();
                 t.settle(&control);
@@ -787,6 +791,8 @@ mod e2e {
                     cors_origins: Vec::new(),
                     shm_prefix: None,
                     state_file: Some(state.clone()),
+                    state_latch: Some(fx.p("state.unsafe")),
+                    reassert_clean: false,
                 },
                 hub,
             )
@@ -838,6 +844,66 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
+    /// Review r3 F2: a restored CLEAN is sent to the core again before any
+    /// request's core command. A NORMAL pressed while that MIX_DISABLE is
+    /// still in flight (the core answers slowly) is served after it: the core
+    /// ends with the mix enabled and control in NORMAL.
+    #[test]
+    fn a_normal_pressed_during_start_up_comes_after_the_restored_clean() {
+        let fx = Fixture::new("f2");
+        let vsock = fx.p("sock/video.sock");
+        let core = fake_core(
+            Listener::bind(&vsock).unwrap(),
+            2,
+            Duration::from_millis(200),
+        );
+        let mut control = Control::new(0);
+        let show = notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap();
+        control.load_show(0, show, None).unwrap();
+        // What a restored CLEAN leaves.
+        control.clean(0);
+        let hub = Hub::new(
+            control,
+            Some(VcoreClient::new(&vsock)),
+            None,
+            Some(fx.p("shows")),
+        );
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: Some(TOKEN.to_owned()),
+                cors_origins: Vec::new(),
+                shm_prefix: None,
+                state_file: None,
+                state_latch: None,
+                reassert_clean: true,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        let (s, v) = http.post("/api/v1/output/normal", None);
+        assert_eq!(s, 200, "{v}");
+        let seen = core.join().unwrap();
+        let cmds: Vec<u8> = seen
+            .iter()
+            .map(|(c, _)| *c)
+            .filter(|c| *c != command::STATUS)
+            .collect();
+        assert_eq!(
+            cmds,
+            [command::MIX_DISABLE, command::MIX_ENABLE],
+            "F2: the restored CLEAN's disable must reach the core before the NORMAL's enable"
+        );
+        let (_, o) = http.get("/api/v1/output");
+        assert_eq!(o["mode"], "normal", "{o}");
+        assert_eq!(o["mix_enabled"], true, "{o}");
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
     /// Review round 1 F1: on the default token-less loopback bind, a web
     /// page open in a browser on the control host must not be able to drive
     /// the API or read the event socket. Browsers send `Origin` on every
@@ -856,6 +922,8 @@ mod e2e {
                 cors_origins: vec!["http://localhost:8000".to_owned()],
                 shm_prefix: None,
                 state_file: None,
+                state_latch: None,
+                reassert_clean: false,
             },
             hub,
         )
@@ -1055,6 +1123,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
+                state_latch: None,
+                reassert_clean: false,
             },
             hub,
         )
@@ -1190,6 +1260,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
+                state_latch: None,
+                reassert_clean: false,
             },
             hub,
         )
@@ -1275,6 +1347,8 @@ mod e2e {
                 cors_origins: Vec::new(),
                 shm_prefix: None,
                 state_file: None,
+                state_latch: None,
+                reassert_clean: false,
             },
             hub,
         )

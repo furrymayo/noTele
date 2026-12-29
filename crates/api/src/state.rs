@@ -703,24 +703,39 @@ impl Control {
         now_ms: u64,
         saved: &crate::live::LiveState,
     ) -> Result<String, String> {
+        // A tombstone (no show was loaded when it was saved, review r3 F9):
+        // only the output mode comes back, whatever show is loaded now.
+        let Some(saved_show) = saved.show.as_ref() else {
+            if !saved.taken.is_empty() {
+                return Err("the saved state has no show but graphics taken".to_owned());
+            }
+            self.output = saved.output;
+            self.bump_revision(now_ms);
+            let what = format!(
+                "restored the output mode {} (no show was loaded when it was saved; nothing taken)",
+                self.output.as_str()
+            );
+            self.log(now_ms, "state", what.clone());
+            return Ok(what);
+        };
         let Some(show) = self.show.as_ref() else {
             return Err(format!(
                 "no show is loaded, the saved state is for show `{}`",
-                saved.show
+                saved_show.name
             ));
         };
-        if show.name != saved.show {
+        if show.name != saved_show.name {
             return Err(format!(
                 "the saved state is for show `{}`, the loaded show is `{}`",
-                saved.show, show.name
+                saved_show.name, show.name
             ));
         }
-        if show.digest != saved.show_digest {
+        if show.digest != saved_show.digest {
             return Err(format!(
                 "show `{}` changed since the state was saved (digest {} now, {} saved)",
                 show.name,
                 crate::show::hex(&show.digest[..4]),
-                crate::show::hex(&saved.show_digest[..4])
+                crate::show::hex(&saved_show.digest[..4])
             ));
         }
         let ids: BTreeSet<GraphicId> = saved.taken.iter().map(|&n| GraphicId(n)).collect();

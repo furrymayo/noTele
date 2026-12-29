@@ -17,10 +17,11 @@ use notele_core::time::RunId;
 use notele_ipc::status::STATUS_COUNTERS;
 use notele_ipc::{ProcessRole, StatusWriter};
 
-use crate::api::{Hub, Step, Turn, api_path, run_core};
+use crate::api::{CoreTurns, Hub, Pending, Step, Ticket, Turn, api_path, run_core};
 use crate::gpu::Sampler;
 use crate::http::{Request, Response, read_request, write_response};
-use crate::live::{LiveState, LiveTrack, StateSaver};
+use crate::live::{LiveState, LiveTrack, StateSaver, default_latch};
+use crate::vcore::VcoreClient;
 use crate::ws::{
     Incoming, MessageReader, WsError, handshake_response, write_close, write_pong, write_text,
 };
@@ -57,6 +58,12 @@ pub struct ServerConfig {
     /// every request that changes what is taken or the output mode, before
     /// the reply and off the hub lock. `None`: not saved.
     pub state_file: Option<PathBuf>,
+    /// The restore latch of `state_file` (review r3 F1); `None` = the
+    /// default ([`default_latch`]).
+    pub state_latch: Option<PathBuf>,
+    /// A CLEAN was restored at start: send MIX_DISABLE to the core again,
+    /// ordered before every request's core command (review r3 F2).
+    pub reassert_clean: bool,
 }
 
 /// A running server.
@@ -101,9 +108,17 @@ impl Server {
             }
             None => None,
         };
-        let saver = cfg
-            .state_file
-            .map(|p| Arc::new(Mutex::new(StateSaver::new(p))));
+        let saver = cfg.state_file.map(|p| {
+            let latch = cfg.state_latch.unwrap_or_else(|| default_latch(&p));
+            Arc::new(Mutex::new(StateSaver::new(p, latch)))
+        });
+        // The restored CLEAN's core turn is drawn before any request thread
+        // exists, so every request's core command is served after it (the
+        // turns are FIFO): a NORMAL pressed during start-up enables the mix
+        // after this disable, never before it (review r3 F2).
+        let reassert = cfg
+            .reassert_clean
+            .then(|| (CoreTurns::draw(&hub.turns), hub.vcore.clone()));
         if saver.is_some() && hub.live.is_none() {
             // Nothing restored: the first poll writes the state control
             // starts in over whatever the file held (crate::live).
@@ -119,6 +134,13 @@ impl Server {
             connections: AtomicUsize::new(0),
             saver: saver.clone(),
         });
+        if let Some((ticket, vcore)) = reassert {
+            let h = hub.clone();
+            std::thread::Builder::new()
+                .name("notele-reassert".into())
+                .spawn(move || reassert_clean(&h, ticket, vcore.as_ref()))
+                .map_err(|e| e.to_string())?;
+        }
         let accept_shared = shared.clone();
         let accept_thread = std::thread::Builder::new()
             .name("notele-http".into())
@@ -551,6 +573,27 @@ fn serve_events(mut reader: BufReader<TcpStream>, mut writer: TcpStream, shared:
             }
             Err(_) => return,
         }
+    }
+}
+
+/// Sends the restored CLEAN to the core again in its reserved turn, then
+/// records the reply like a CLEAN press's.
+fn reassert_clean(hub: &Mutex<Hub>, ticket: Ticket, vcore: Option<&Arc<Mutex<VcoreClient>>>) {
+    let pending = Pending::MixDisable { changed: false };
+    let result = {
+        let _turn = Turn::take(ticket);
+        run_core(vcore, &pending)
+    };
+    match &result {
+        Ok(_) => log("live state: CLEAN restored and sent to the video core again (mix disabled)"),
+        Err(e) => log(&format!(
+            "live state: CLEAN restored but the video core did not confirm the mix disable: {e}"
+        )),
+    }
+    if let Ok(mut h) = hub.lock() {
+        let now = crate::now_ms();
+        let _ = h.finish(pending, result, now);
+        h.push_events(now);
     }
 }
 

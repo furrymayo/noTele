@@ -29,6 +29,7 @@
 //!
 //! [state]                        # optional: the live take state (D-068 i)
 //! file = "/var/lib/notele/control-state.json"   # saved after every TAKE/OUT/CLEAN/NORMAL/load, restored at start
+//! latch = "/run/user/1000/notele-control-state.unsafe"   # optional: the restore latch (default $XDG_RUNTIME_DIR, else /dev/shm)
 //!
 //! [gpu]                          # optional: the GPU clock watch (card t_18ac951a, D-058)
 //! sampler = "nvidia-smi"         # or "none"
@@ -71,6 +72,9 @@ pub struct ControlConfig {
     /// The live take state file (`[state] file`, D-068 i); `None` = not
     /// saved, nothing restored (every graphic starts out).
     pub state_file: Option<PathBuf>,
+    /// The restore latch (`[state] latch`, review r3 F1); `None` = the
+    /// default beside `$XDG_RUNTIME_DIR` ([`crate::live::default_latch`]).
+    pub state_latch: Option<PathBuf>,
 }
 
 /// `[gpu] period_ms` default: one reading every 2 s.
@@ -99,6 +103,7 @@ impl Default for ControlConfig {
             shm_prefix: None,
             gpu: None,
             state_file: None,
+            state_latch: None,
         }
     }
 }
@@ -382,6 +387,9 @@ impl ControlConfig {
                                 "file" => {
                                     cfg.state_file = string(v2, "state.file", &mut sink).map(rel);
                                 }
+                                "latch" => {
+                                    cfg.state_latch = string(v2, "state.latch", &mut sink).map(rel);
+                                }
                                 other => sink.at(k2.span(), format!("unknown key `state.{other}`")),
                             }
                         }
@@ -406,6 +414,9 @@ impl ControlConfig {
                 "shows.autoload `{name}`: a show name is 1 to 64 of [A-Za-z0-9._-], not starting with a dot"
             ));
         }
+        if cfg.state_latch.is_some() && cfg.state_file.is_none() {
+            sink.top("state.latch needs state.file");
+        }
         if !cfg.bind.ip().is_loopback() && cfg.token_file.is_none() && !cfg.allow_insecure_bind {
             sink.top(format!(
                 "api.bind {} is not loopback and no api.token_file is set; set one, or api.allow_insecure_bind = true on a bench",
@@ -419,6 +430,16 @@ impl ControlConfig {
                 problems: sink.problems,
             })
         }
+    }
+
+    /// The restore latch of the state file, if there is one.
+    pub fn latch(&self) -> Option<PathBuf> {
+        let file = self.state_file.as_ref()?;
+        Some(
+            self.state_latch
+                .clone()
+                .unwrap_or_else(|| crate::live::default_latch(file)),
+        )
     }
 
     pub fn load(path: &Path) -> Result<ControlConfig, ConfigError> {
@@ -608,6 +629,33 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("c.toml:5:1: unknown key `state.path`"), "{e}");
+        // The restore latch (review r3 F1): explicit, defaulted, or refused
+        // without a state file.
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"s.json\"\nlatch = \"/run/l.unsafe\"\n",
+            Path::new("/etc/notele"),
+        )
+        .unwrap();
+        assert_eq!(c.latch(), Some(PathBuf::from("/run/l.unsafe")));
+        let c = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nfile = \"s.json\"\n",
+            Path::new("/etc/notele"),
+        )
+        .unwrap();
+        assert_eq!(
+            c.latch(),
+            Some(crate::live::default_latch(Path::new("/etc/notele/s.json")))
+        );
+        let e = ControlConfig::from_toml_str(
+            "c.toml",
+            "format = \"notele-control\"\nschema_version = 1\n[state]\nlatch = \"/run/l\"\n",
+            Path::new("/x"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("state.latch needs state.file"), "{e}");
         // Defaults.
         let c = ControlConfig::from_toml_str(
             "c.toml",

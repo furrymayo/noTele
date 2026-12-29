@@ -13,7 +13,8 @@
 //! autoload show, when the show's name and digest match the saved ones;
 //! otherwise it says why, raises `state_not_restored` and starts with every
 //! graphic out. A restored CLEAN is sent to the video core again
-//! (MIX_DISABLE) once the server runs.
+//! (MIX_DISABLE), in a core turn reserved before the server takes any
+//! request (review r3 F2).
 //!
 //! Exit 0 when the run ended normally; 2 on a configuration or start error.
 
@@ -21,10 +22,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use notele_api::api::{CoreTurns, Hub, Pending, Turn, run_core};
+use notele_api::api::Hub;
 use notele_api::config::{ControlConfig, read_token};
 use notele_api::gpu::{GpuSampler, read_nvidia_smi};
-use notele_api::live::{LiveTrack, Restore, restore};
+use notele_api::live::{LiveState, LiveTrack, Restore, StateSaver, restore};
 use notele_api::render_link::RenderLink;
 use notele_api::server::{Server, ServerConfig, log};
 use notele_api::show::load_show;
@@ -98,8 +99,9 @@ fn run() -> Result<(), String> {
     // The live take state (D-068 i), after the autoload show. `--check`
     // only reports what a start would do.
     let mut restored = false;
-    if let Some(p) = &cfg.state_file {
-        match restore(&mut control, p, now) {
+    let mut refused = false;
+    if let (Some(p), Some(latch)) = (&cfg.state_file, cfg.latch()) {
+        match restore(&mut control, p, &latch, now) {
             Restore::NoFile => log(&format!(
                 "live state: no file at {} yet; every graphic starts out",
                 p.display()
@@ -108,9 +110,12 @@ fn run() -> Result<(), String> {
                 restored = true;
                 log(&format!("live state: {what} (from {})", p.display()));
             }
-            Restore::Refused(why) => log(&format!(
-                "live state NOT restored ({why}); every graphic starts out (alarm state_not_restored)"
-            )),
+            Restore::Refused(why) => {
+                refused = true;
+                log(&format!(
+                    "live state NOT restored ({why}); every graphic starts out (alarm state_not_restored)"
+                ));
+            }
         }
     }
     if args.check {
@@ -172,6 +177,25 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+    // A refused restore is written over at once with a tombstone (no show,
+    // nothing taken, the output mode), so the refused state can never come
+    // back at a later start (review r3 F9); success also clears a restore
+    // latch (F1).
+    if let (true, Some(p), Some(latch)) = (refused, &cfg.state_file, cfg.latch()) {
+        let tomb = LiveState::tombstone(control.output());
+        match StateSaver::new(p.clone(), latch).save_now(&tomb) {
+            Ok(()) => log(&format!(
+                "live state: the refused state was replaced by an empty one in {}",
+                p.display()
+            )),
+            Err(e) => {
+                log(&format!(
+                    "live state: the refused state could not be replaced: {e}"
+                ));
+                control.note_state_saved(now, Err(e));
+            }
+        }
+    }
     let vcore = cfg.video_core_socket.as_deref().map(VcoreClient::new);
     let render = match &cfg.render_socket {
         Some(p) => {
@@ -195,12 +219,11 @@ fn run() -> Result<(), String> {
             cors_origins: cfg.cors_origins.clone(),
             shm_prefix: cfg.shm_prefix.clone(),
             state_file: cfg.state_file.clone(),
+            state_latch: cfg.latch(),
+            reassert_clean: restored_clean,
         },
         hub,
     )?;
-    if restored_clean {
-        reassert_clean(&server);
-    }
     log(&format!(
         "listening on http://{}/api/v1 (openapi: /api/v1/openapi.json)",
         server.local_addr
@@ -216,32 +239,6 @@ fn run() -> Result<(), String> {
         None => server.wait(),
     }
     Ok(())
-}
-
-/// A restored CLEAN: the video core is the authority for the mix and may
-/// have been restarted meanwhile, so MIX_DISABLE is sent again, in the
-/// requests' turn order and outside the hub lock like a CLEAN press.
-fn reassert_clean(server: &Server) {
-    let (ticket, vcore) = match server.hub.lock() {
-        Ok(h) => (CoreTurns::draw(&h.turns), h.vcore.clone()),
-        Err(_) => return,
-    };
-    let pending = Pending::MixDisable { changed: false };
-    let result = {
-        let _turn = Turn::take(ticket);
-        run_core(vcore.as_ref(), &pending)
-    };
-    match &result {
-        Ok(_) => log("live state: CLEAN restored and sent to the video core again (mix disabled)"),
-        Err(e) => log(&format!(
-            "live state: CLEAN restored but the video core did not confirm the mix disable: {e}"
-        )),
-    }
-    if let Ok(mut h) = server.hub.lock() {
-        let now = notele_api::now_ms();
-        let _ = h.finish(pending, result, now);
-        h.push_events(now);
-    }
 }
 
 fn main() -> ExitCode {
