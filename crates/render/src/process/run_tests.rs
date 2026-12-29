@@ -436,8 +436,10 @@ fn gpu_run_two_misses_are_two_clean_frames_and_no_degrade() {
 }
 
 /// F3 (SPEC §5.3) on the real clock: every frame finishing past its layer
-/// deadline is never published, so every frame goes out clean; the third
-/// miss degrades the render for a second.
+/// deadline is never published, so every frame goes out clean. Late from the
+/// first frame, the render never committed, so its misses do not degrade it
+/// (D-068 k: start-up misses do not count); late from frame 20, after it has
+/// committed, the third miss degrades it for a second (R2 unchanged).
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn gpu_run_every_frame_past_its_deadline_goes_out_clean() {
@@ -449,31 +451,42 @@ fn gpu_run_every_frame_past_its_deadline_goes_out_clean() {
     );
     assert_core_mixes_only_on_time_commits(&o);
     assert!(o.frames.iter().all(|s| s.core.is_err()));
-    assert_eq!(
-        count(&o, outcome::COMMITTED) + count(&o, outcome::COMMITTED_LATE),
-        0
+    assert_eq!(count(&o, outcome::SKIPPED_LATE), o.frames.len());
+    assert_eq!(o.summary.degraded_entries, 0, "start-up misses degraded");
+    // Late from frame 20, after on-time commits (no graphics: fast on any GPU).
+    const FROM: u64 = 20;
+    let o = drive(
+        Clock::Real,
+        90,
+        None,
+        Faults::every(FaultKind::PastDeadline, (FROM, u64::MAX)),
     );
-    assert_eq!(
-        count(&o, outcome::SKIPPED_LATE) + count(&o, outcome::DEGRADED),
-        o.frames.len()
+    assert_core_mixes_only_on_time_commits(&o);
+    assert!(
+        o.frames[..FROM as usize]
+            .iter()
+            .any(|s| s.rec.outcome == outcome::COMMITTED),
+        "nothing committed on time before the faults"
     );
-    // Late from the start; degraded once three misses fall within a second
-    // (the first frame may wait for the render's start-up), then every
-    // frame captured within the hold is degraded.
+    let late = &o.frames[FROM as usize..];
+    assert!(late.iter().all(|s| s.core.is_err()));
+    assert_eq!(
+        late.iter()
+            .filter(|s| s.rec.outcome == outcome::SKIPPED_LATE || s.rec.outcome == outcome::DEGRADED)
+            .count(),
+        late.len()
+    );
+    // Degraded once three misses fall within a second, then every frame
+    // captured within the hold is degraded.
     let first_held = o
         .frames
         .iter()
         .position(|s| s.rec.outcome == outcome::DEGRADED)
         .expect("never degraded");
-    assert!(first_held >= 3, "degraded at frame {first_held}");
-    for s in &o.frames[..first_held] {
-        assert_eq!(
-            s.rec.outcome,
-            outcome::SKIPPED_LATE,
-            "frame {}",
-            s.rec.frame
-        );
-    }
+    assert!(
+        first_held >= FROM as usize + 3,
+        "degraded at frame {first_held}"
+    );
     let entry_at = o.frames[first_held - 1].rec.captured_at;
     assert!(entry_at - o.frames[first_held - 3].rec.captured_at < WINDOW_NS);
     for s in &o.frames[first_held..] {
@@ -506,7 +519,17 @@ fn gpu_run_a_layer_committed_after_its_deadline_is_refused_by_the_core() {
             assert!(s.rec.publish_done > s.rec.captured_at);
         }
     }
-    assert!(o.summary.degraded_entries >= 1);
+    // Never committed on time: its misses are start-up misses (D-068 k).
+    assert_eq!(o.summary.degraded_entries, 0);
+    // Committed late from frame 20, after on-time commits: R2 degrades.
+    let d = drive(
+        Clock::Real,
+        60,
+        None,
+        Faults::every(FaultKind::AtCommit, (20, u64::MAX)),
+    );
+    assert_core_mixes_only_on_time_commits(&d);
+    assert!(d.summary.degraded_entries >= 1);
     // Control: no fault, no graphics (fast on any GPU) - on-time commits.
     let c = drive(Clock::Real, 40, None, Faults::NONE);
     assert_core_mixes_only_on_time_commits(&c);

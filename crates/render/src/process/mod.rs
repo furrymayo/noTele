@@ -18,7 +18,8 @@
 //! misses within one second (late frames, and frames never taken because
 //! the render was busy or stalled) the render is degraded for one second
 //! (SPEC §5.4, R2; [`degraded`]): graphics off, then back through the normal
-//! gate pre-roll and fade-in.
+//! gate pre-roll and fade-in. Misses before the run's first frame committed
+//! by its deadline do not count toward that (D-068 k).
 //!
 //! Thresholds: the render gates at the venue sport's limit
 //! ([`fixed::FixedShot::limit`]); thresholds from control can make the gate
@@ -676,6 +677,8 @@ pub fn run(
             rec.outcome = outcome::COMMITTED;
             committed += 1;
             last_committed = Some(f);
+            // R2 counts misses only from the first commit on (D-068 k).
+            degraded.committed();
             if rendered.full {
                 summary.frames_full += 1;
                 summary.last_full = Some(f);
