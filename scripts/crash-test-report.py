@@ -335,7 +335,7 @@ def analyse_round(case, raw):
             row["t_ref_ns"] = t_ref
             row["watchdog_kill_ms"] = (t_ref - t_ev) / 1e6
     # Restart time: the event to the new child's first heartbeat.
-    role = {"render": "render", "control": "control"}.get(group, "render")
+    role = {"render": "render", "control": "control", "clean": "control"}.get(group, "render")
     ready = first_event(case.events, t_ref, lambda e: e.get("event") == "ready" and e.get("role") == role)
     row["restart_ms"] = (ready["t_ns"] - t_ref) / 1e6 if ready else None
     if group in ("supervisor", "systemctl"):
@@ -392,7 +392,11 @@ def analyse_round(case, raw):
         row["core_ok"] = core_ok
         if not core_ok:
             why.append(f"core changed: pid {raw['core_pid_before']}->{raw['core_pid_after']}, NRestarts {raw['core_nrestarts_before']}->{raw['core_nrestarts_after']}, runs {sorted(runs)}")
-    if group == "control":
+    if group == "clean":
+        # Nothing is taken in CLEAN: the checks are the shell's (the core's
+        # mix disabled again by the restarted control, NORMAL working).
+        row["graphics_detail"] = "CLEAN restored and sent to the core again" if raw.get("recovered") == "1" else raw.get("note", "")
+    elif group == "control":
         ok, detail = graphics_unchanged(case, w0, w1)
         row["graphics_ok"] = ok
         row["graphics_detail"] = detail

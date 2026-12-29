@@ -38,7 +38,8 @@
 #   5. scripts/crash-test-report.py writes rounds.csv (one row per round,
 #      failures included) and summary.txt, and gives the exit code.
 #
-# Cases (--only picks a group; default: every group but vcore):
+# Cases (--only picks a group, or several comma separated; default: every
+# group but vcore and clean):
 #   render      render-kill (SIGKILL), render-stop (SIGSTOP)
 #   control     control-kill, control-stop
 #   supervisor  supervisor-kill (SIGKILL of its main process),
@@ -49,6 +50,12 @@
 #               --kill-whom=main notele-supervisor`)
 #   vcore       vcore-kill (SIGKILL of the core's main process), vcore-stop
 #               (SIGSTOP for 1 s, then SIGCONT): reported values (D-068 h)
+#   clean       clean-restore (not in the default set): CLEAN through the
+#               API, the core's mix turned back on by hand over its control
+#               socket (a core that lost the disable), SIGKILL of control;
+#               the restarted control must restore CLEAN and send it to the
+#               core again (mix disabled), then NORMAL must answer 200 and
+#               enable the mix (D-068 i)
 #
 # Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
 #          [--input file] [--bin-dir <dir>] [--clip <clip.mov>] [--out <dir>]
@@ -103,15 +110,20 @@ if [ "$input" != file ]; then
   echo "crash-test: NOT RUN: --input $input: only file input is built here (NDI input is card M4-12's)"
   exit 3
 fi
-case "${only:-default}" in
-  default) cases="render-kill render-stop control-kill control-stop supervisor-kill supervisor-stop systemctl-restart systemctl-stop-start systemctl-kill-main" ;;
-  render) cases="render-kill render-stop" ;;
-  control) cases="control-kill control-stop" ;;
-  supervisor) cases="supervisor-kill supervisor-stop" ;;
-  systemd) cases="systemctl-restart systemctl-stop-start systemctl-kill-main" ;;
-  vcore) cases="vcore-kill vcore-stop" ;;
-  *) echo "crash-test: --only: render, control, supervisor, systemd or vcore" >&2; exit 2 ;;
-esac
+cases=""
+for g in $(echo "${only:-default}" | tr ',' ' '); do
+  case "$g" in
+    default) c="render-kill render-stop control-kill control-stop supervisor-kill supervisor-stop systemctl-restart systemctl-stop-start systemctl-kill-main" ;;
+    render) c="render-kill render-stop" ;;
+    control) c="control-kill control-stop" ;;
+    supervisor) c="supervisor-kill supervisor-stop" ;;
+    systemd) c="systemctl-restart systemctl-stop-start systemctl-kill-main" ;;
+    vcore) c="vcore-kill vcore-stop" ;;
+    clean) c="clean-restore" ;;
+    *) echo "crash-test: --only: render, control, supervisor, systemd, vcore or clean, or several comma separated" >&2; exit 2 ;;
+  esac
+  cases="${cases:+$cases }$c"
+done
 
 cd "$(dirname "$0")/.."
 repo=$(pwd -P)
@@ -356,6 +368,12 @@ last_row() { tail -n 2000 "$1" 2> /dev/null | awk -F, -v r="$2" '$2 == r && $3 !
 unit_pid() { systemctl --user show -p MainPID --value "$1"; }
 unit_restarts() { systemctl --user show -p NRestarts --value "$1"; }
 etimes() { ps -o etimes= -p "$1" 2> /dev/null | tr -d ' '; }
+# The core's mix as its own control socket reports it: true or false.
+core_mix() { "$bin_dir/notele-video" --control "$out/sock/video.sock" status 2> /dev/null | awk -F= '$1 == "mix_enabled" { print $2 }'; }
+# POST to the API: echoes the HTTP status.
+post() { api -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/v1$1" || true; }
+# control's output mode (GET /api/v1/output).
+output_mode() { api "$base/api/v1/output" 2> /dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("mode", ""))' 2> /dev/null || true; }
 
 # up <case dir> [need_full]: start the target and wait until TAKE is
 # accepted and (unless need_full is 0: the baseline) the logo is fully on
@@ -435,7 +453,7 @@ recovered() {
 
 # one_round <case> <round> <case dir>
 one_round() {
-  local name=$1 k=$2 cdir=$3 group t_ev t_ref target="" oldr oldc vp0 vr0 vp1 vr1 ok note=""
+  local name=$1 k=$2 cdir=$3 group t_ev t_ref target="" oldr oldc vp0 vr0 vp1 vr1 ok note="" ck="" c m v np
   group=${name%%-*}
   [ "$group" = systemctl ] && group=systemd
   oldr=$(pgrep -u "$uid" -x notele-render | head -n 1 || true)
@@ -462,12 +480,36 @@ one_round() {
       target=$vp0; t_ev=$(stamp); kill -STOP "$target"
       sleep 1
       t_ref=$(stamp); kill -CONT "$target" ;;
+    clean-restore)
+      target=$oldc
+      c=$(post /output/clean); [ "$c" = 200 ] || ck="$ck CLEAN answered $c;"
+      [ "$(core_mix)" = false ] || ck="$ck the core's mix was not disabled by CLEAN;"
+      "$bin_dir/notele-video" --control "$out/sock/video.sock" mix-on > /dev/null 2>&1 || ck="$ck the core refused mix-on;"
+      [ "$(core_mix)" = true ] || ck="$ck the core's mix did not come back on by hand;"
+      t_ev=$(stamp); kill -KILL "$target"
+      # The new control answering, then a moment for its re-sent MIX_DISABLE.
+      for _ in $(seq 1 100); do
+        np=$(pgrep -u "$uid" -x notele-control | head -n 1 || true)
+        if [ -n "$np" ] && [ "$np" != "$target" ] && [ -n "$(output_mode)" ]; then break; fi
+        sleep 0.1
+      done
+      sleep 0.5
+      m=$(output_mode); [ "$m" = clean ] || ck="$ck the restarted control's output is '$m', not clean;"
+      v=$(core_mix); [ "$v" = false ] || ck="$ck the core's mix is '$v' after control's restart: the restored CLEAN was not sent again;"
+      c=$(post /output/normal); [ "$c" = 200 ] || ck="$ck NORMAL answered $c;"
+      v=$(core_mix); [ "$v" = true ] || ck="$ck the core's mix is '$v' after NORMAL;"
+      m=$(output_mode); [ "$m" = normal ] || ck="$ck the output is '$m' after NORMAL;"
+      group=control ;;
   esac
   t_ref=${t_ref:-$t_ev}
   ok=1
+  if [ -n "$ck" ]; then
+    ok=0
+    note="${ck# }"
+  fi
   if ! recovered "$cdir" "$group" "$oldr" "$oldc" 20 "${c9ev:-0}"; then
     ok=0
-    note="not recovered within 20 s"
+    note="${note:+$note; }not recovered within 20 s"
   fi
   # A frozen target the supervisor did not kill is released, so the next
   # round starts from a running engine (and the round fails on its numbers).
@@ -507,8 +549,8 @@ run_case() {
       # child has run 11 s (SPEC §3.3: a run of 10 s resets the back-off).
       s=$(( 2000 + RANDOM % 2001 ))
       sleep "$(printf '%d.%03d' $((s / 1000)) $((s % 1000)))"
-      if [ "$group" = render ] || [ "$group" = control ]; then
-        p=$(pgrep -u "$uid" -x "notele-$group" | head -n 1 || true)
+      if [ "$group" = render ] || [ "$group" = control ] || [ "$group" = clean ]; then
+        p=$(pgrep -u "$uid" -x "notele-$([ "$group" = clean ] && echo control || echo "$group")" | head -n 1 || true)
         while [ -n "$p" ] && [ "$(etimes "$p")" -lt 11 ] 2> /dev/null; do sleep 0.2; done
       fi
       if [ $(( t_end - SECONDS )) -lt "$per_round" ]; then
