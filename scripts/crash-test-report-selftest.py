@@ -368,6 +368,86 @@ def main():
         r = edited("r5ok", "control-kill")
         check("R5 every tick present and the counters flat passes", r["result"] == "pass" and r["missed_frames"] == 0, r)
 
+        # N2 (review r6): one time convention. Output ticks a little late
+        # (+2, +8 ms) or early (-2, -8 ms, a synthetic stress); the healthy
+        # window passes, and losing the first or last tick of the window,
+        # whichever convention places it there, is a missed frame.
+        def jittered(tag, jitter, drop_pick=None):
+            d = run_dir(tmp, tag, ["control-kill"], 1)
+            cdir = os.path.join(d, "cases", "control-kill")
+            Run(ev_k + 1000, ren1, always, always).write(cdir, "control-kill", [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            fp = os.path.join(cdir, "report", "frames.csv")
+            rows = list(csv.DictReader(open(fp)))
+            for x in rows:
+                for k in ("tick_actual", "present_end"):
+                    x[k] = str(int(x[k]) + jitter)
+            dropped = None
+            if drop_pick:
+                dropped = drop_pick(rows)
+                rows = [x for x in rows if x["tick"] != dropped["tick"]]
+            with open(fp, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=rows[0].keys())
+                w.writeheader()
+                w.writerows(rows)
+            case = m.Case(cdir)
+            return m.analyse_round(case, case.raw[0]), dropped
+
+        W0, W1 = EV - S, EV + 5 * S
+        picks = {
+            "first by actual time": lambda rows: next(x for x in rows if int(x["tick_actual"]) >= W0),
+            "first by ideal time": lambda rows: next(x for x in rows if int(x["tick_ideal"]) >= W0),
+            "last by actual time": lambda rows: [x for x in rows if int(x["tick_actual"]) <= W1][-1],
+            "last by ideal time": lambda rows: [x for x in rows if int(x["tick_ideal"]) <= W1][-1],
+        }
+        for jitter in (2_000_000, -2_000_000, 8_000_000, -8_000_000):
+            r, _ = jittered(f"n2ok{jitter}", jitter)
+            check(f"N2 healthy window with {jitter / 1e6:+.0f} ms jitter passes", r["result"] == "pass" and r["missed_frames"] == 0, r)
+            for what, pick in picks.items():
+                r, gone = jittered(f"n2-{jitter}-{what.replace(' ', '')}", jitter, pick)
+                check(f"N2 {jitter / 1e6:+.0f} ms jitter, the {what} tick lost ({gone['tick']}): fails",
+                      r["result"] == "fail" and r["missed_frames"] >= 1, (r["result"], r.get("missed_detail")))
+
+        # N3 (review r6): counters are evidence only when they never go
+        # back and are all there; one counter's fall never offsets
+        # another's rise.
+        def counters(tag, edit):
+            d = run_dir(tmp, tag, ["control-kill"], 1)
+            cdir = os.path.join(d, "cases", "control-kill")
+            Run(ev_k + 1000, ren1, always, always).write(cdir, "control-kill", [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            sp = os.path.join(cdir, "sample.csv")
+            rows = list(csv.reader(open(sp)))
+            for x in rows[1:]:
+                if x[1] == "vid":
+                    edit(x, int(x[0]) >= EV)
+            with open(sp, "w", newline="") as f:
+                csv.writer(f).writerows(rows)
+            case = m.Case(cdir)
+            r = m.analyse_round(case, case.raw[0])
+            return r, m.analyse(d)
+
+        def cancel(x, after):
+            x[8 + m.V_SLIPPED] = "1" if after else "0"
+            x[8 + m.V_RING_MISS] = "0" if after else "1"
+        r, rc = counters("n3cancel", cancel)
+        check("N3 a slip rise with a ring-miss fall never passes", r["result"] == "incomplete" and "went back" in r["why_failed"] and rc != 0, (r, rc))
+
+        def falls(x, after):
+            x[8 + m.V_SLIPPED] = "0" if after else "2"
+        r, rc = counters("n3fall", falls)
+        check("N3 a decreasing counter is incomplete", r["result"] == "incomplete" and "went back" in r["why_failed"] and rc != 0, (r, rc))
+
+        def gone(x, after):
+            if after:
+                x[8 + m.V_RING_MISS] = ""
+        r, rc = counters("n3gone", gone)
+        check("N3 a missing counter value is incomplete, never zero", r["result"] == "incomplete" and "missing" in r["why_failed"] and rc != 0, (r, rc))
+
+        def two(x, after):
+            x[8 + m.V_SLIPPED] = "1" if after else "0"
+            x[8 + m.V_RING_MISS] = "2" if after else "1"
+        r, rc = counters("n3both", two)
+        check("N3 two counters rising count on their own", r["result"] == "fail" and "rose by 2" in r["missed_detail"], r)
+
         # R6 (review r5): a frozen supervisor without the journal's kill is
         # incomplete, with or without a supervisor_start event.
         for tag, start in (("r6start", True), ("r6none", False)):

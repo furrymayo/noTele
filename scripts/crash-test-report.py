@@ -21,11 +21,16 @@ Every time is CLOCK_MONOTONIC ns.
 Per round, thresholds exactly as ACCEPTANCE T-CRASH (D-068 j):
   missed   zero missed output frames in [event - 1 s, event + 5 s] (the stop
            and start case: to start + 5 s): every expected tick of the
-           window present (frames.csv must reach past both edges, so a lost
-           first or last tick counts), no frame flagged ring miss, output
-           error or present late, latency (tick - frame) constant, and no
-           rise of the core's own present-late, slipped, ring-miss or
-           output-error counters in the sampler rows bracketing the window;
+           window present, by tick (a record counts when its ideal or
+           actual time is in the window; a missing tick counts when its
+           ideal time is within one period of the window, so a lost first
+           or last tick is never discarded; frames.csv must reach past
+           both), no frame flagged ring miss, output error or present late,
+           latency (tick - frame) constant, and no rise of the core's own
+           present-late, slipped, ring-miss or output-error counters, each
+           on its own; the counters must first be valid evidence, all
+           present and never going back in the sampler rows bracketing the
+           window, or the round is incomplete;
   core     the core's pid, RunId and NRestarts unchanged, from the samples
            bracketing the window and the unit's MainPID and NRestarts;
   graphics render, supervisor and systemd cases: every graphics outage (from
@@ -390,16 +395,27 @@ def rec_time(r):
     return r["tick_actual"] or r["tick_ideal"]
 
 
+def rec_ideal(r):
+    return r["tick_ideal"] or rec_time(r)
+
+
+# How far a tick's actual output time can be from its ideal one and still
+# be output: the core flags PRESENT_LATE past one period (review r6 N2).
+EDGE_SLACK_NS = PERIOD_NS
+
+
 def frames_bracket(case, w0, w1):
-    """(before, records, after, why): frames.csv's records in the window
-    and the records just outside both edges. Coverage needs both outside
-    records (review r5 R5: a missing first or last tick is then a gap, not
-    a shorter window) and the window's core run to be frames.csv's."""
+    """(before, records, after, why). One time convention, by tick (review
+    r6 N2): a record is in the window when its ideal or its actual output
+    time is; coverage needs a record whose ideal time is more than one
+    period before `w0` and one more than one period after `w1` (so a lost
+    tick near either edge shows as a gap), and the window's core run to be
+    frames.csv's."""
     if not case.frames:
         return None, None, None, "no frames.csv"
-    recs = [r for r in case.frames if w0 <= rec_time(r) <= w1]
-    before = [r for r in case.frames if rec_time(r) < w0]
-    after = [r for r in case.frames if rec_time(r) > w1]
+    recs = [r for r in case.frames if w0 <= rec_ideal(r) <= w1 or w0 <= rec_time(r) <= w1]
+    before = [r for r in case.frames if rec_ideal(r) < w0 - EDGE_SLACK_NS]
+    after = [r for r in case.frames if rec_ideal(r) > w1 + EDGE_SLACK_NS]
     if not recs:
         return None, None, None, "frames.csv has no record in the window"
     if not before or not after:
@@ -417,67 +433,85 @@ def frames_cover(case, w0, w1):
     return recs, why
 
 
-def window_gaps(before, recs, after, w0, w1):
-    """Missing ticks whose ideal output time falls in [w0, w1], across the
-    records bracketing the window, so a lost first or last tick counts."""
-    seq = [before] + recs + [after]
+def window_gaps(case, before, after, w0, w1):
+    """Missing ticks of the window: across every record from `before` to
+    `after`, each tick absent from frames.csv whose ideal time is within
+    one period of the window (its actual time could fall inside), so a gap
+    touching either edge is counted, never discarded (review r6 N2)."""
+    seq = [r for r in case.frames if before["tick"] <= r["tick"] <= after["tick"]]
     missing = 0
     for a, b in zip(seq, seq[1:]):
         n = b["tick"] - a["tick"]
         if n <= 1:
             continue
-        ta, tb = a["tick_ideal"] or rec_time(a), b["tick_ideal"] or rec_time(b)
+        ta, tb = rec_ideal(a), rec_ideal(b)
         for k in range(1, n):
             t = ta + (tb - ta) * k / n
-            if w0 <= t <= w1:
+            if w0 - EDGE_SLACK_NS <= t <= w1 + EDGE_SLACK_NS:
                 missing += 1
     return missing
 
 
-def core_bad(vs):
-    """The core's own count of bad output frames across sampler rows `vs`
-    (present late, slipped, ring miss, output errors)."""
-    a, b = vs[0], vs[-1]
-    return sum((b["c"][i] or 0) - (a["c"][i] or 0) for i in (V_PRESENT_LATE, V_RING_MISS, V_OUTPUT_ERRORS, V_SLIPPED))
+BAD_COUNTERS = {V_PRESENT_LATE: "present late", V_SLIPPED: "slipped", V_RING_MISS: "ring miss", V_OUTPUT_ERRORS: "output errors"}
+
+
+def core_counters(case, w0, w1):
+    """(rows, rises, why): the core's own counters over the window, checked
+    before either evidence branch (review r6 N3): the sampler rows
+    bracketing the window ([`Case.bracket`]), every one of the 16 counters
+    present in every row and never going back between adjacent rows of one
+    core run. `rises`: each bad-frame counter's rise on its own (no
+    counter's fall can offset another's rise). `why` non-empty: the
+    evidence is missing or invalid, so the round is incomplete."""
+    vs, why = case.bracket("vid", w0, w1)
+    if vs is None:
+        return None, None, why
+    for v in vs:
+        gone = [i for i in range(16) if v["c"][i] is None]
+        if gone:
+            return None, None, f"core counter {gone[0]} missing in the sample at {v['mono']}"
+    rises = dict.fromkeys(BAD_COUNTERS, 0)
+    for a, b in zip(vs, vs[1:]):
+        if (a["pid"], a["run"]) != (b["pid"], b["run"]):
+            continue    # a new core run counts from 0
+        for i in range(16):
+            if b["c"][i] < a["c"][i]:
+                return None, None, f"core counter {i} went back ({a['c'][i]} to {b['c'][i]})"
+        for i in BAD_COUNTERS:
+            rises[i] += b["c"][i] - a["c"][i]
+    return vs, rises, ""
 
 
 def missed_in(case, w0, w1):
     """(missed, source, detail); missed None = not covered (incomplete).
-    From frames.csv the whole expected tick sequence of the window (edges
-    included), and any rise of the core's own bad-frame counters in the
-    sampler rows bracketing it fails too (review r5 R5)."""
+    The core's counters must be valid evidence first ([`core_counters`]);
+    then from frames.csv the whole expected tick sequence of the window
+    (edges included), with any rise of a bad-frame counter failing too,
+    or, without frames.csv, from the counters alone."""
+    vs, rises, cwhy = core_counters(case, w0, w1)
+    if vs is None:
+        return None, "none", f"core counters not valid evidence: {cwhy}"
+    bad = sum(rises.values())
+    rose = ", ".join(f"{BAD_COUNTERS[i]} +{n}" for i, n in rises.items() if n)
     before, recs, after, why = frames_bracket(case, w0, w1)
     if recs is not None:
         _, flagged, latency = bad_frames(recs)
-        gaps = window_gaps(before, recs, after, w0, w1)
+        gaps = window_gaps(case, before, after, w0, w1)
         detail = f"{len(recs)} frames, {gaps} missing ticks, {flagged} flagged, latency {latency}"
         missed = gaps + flagged + (0 if len(latency) == 1 else 1)
-        vs, _ = case.bracket("vid", w0, w1)
-        if vs is not None and len({(v["pid"], v["run"]) for v in vs}) == 1:
-            bad = core_bad(vs)
-            if bad > 0:
-                detail += f"; the core's own counters rose by {bad} (present late, slipped, ring miss, output errors)"
-                missed = max(missed, bad)
+        if bad:
+            detail += f"; the core's own counters rose by {bad} ({rose})"
+            missed = max(missed, bad)
         return missed, "frames.csv", detail
-    vs, why2 = case.bracket("vid", w0, w1)
-    if vs is None:
-        return None, "none", f"{why}; {why2}"
     if len({(v["pid"], v["run"]) for v in vs}) != 1:
         return None, "none", f"{why}; the core's pid or run changed inside the window"
-    for i in range(16):
-        if any((b["c"][i] or 0) < (a["c"][i] or 0) for a, b in zip(vs, vs[1:])):
-            return None, "none", f"{why}; core counter {i} went back"
     a, b = vs[0], vs[-1]
-
-    def d(i):
-        return (b["c"][i] or 0) - (a["c"][i] or 0)
-
-    bad = d(V_PRESENT_LATE) + d(V_RING_MISS) + d(V_OUTPUT_ERRORS) + d(V_SLIPPED)
     expected = round((b["at"] - a["at"]) / PERIOD_NS)
-    short = max(0, expected - d(V_OUTPUT) - 1)
-    lat = {(v["c"][V_OUTPUT] or 0) - (v["last_frame"] or 0) for v in vs if v["last_frame"] is not None}
+    out = b["c"][V_OUTPUT] - a["c"][V_OUTPUT]
+    short = max(0, expected - out - 1)
+    lat = {v["c"][V_OUTPUT] - (v["last_frame"] or 0) for v in vs if v["last_frame"] is not None}
     missed = bad + short + (0 if len(lat) <= 1 else 1)
-    return missed, "sampler", f"{d(V_OUTPUT)} frames out of {expected} expected, {bad} flagged ({why})"
+    return missed, "sampler", f"{out} frames out of {expected} expected, {bad} flagged{' (' + rose + ')' if rose else ''} ({why})"
 
 
 def core_identity(case, raw, w0, w1):
@@ -546,7 +580,7 @@ def analyse_idle(case, raw):
         row["result"], row["why_failed"] = "incomplete", f"idle window not covered: {why}"
         return row
     _, flagged, latency = bad_frames(recs)
-    gaps = window_gaps(before, recs, after, w0, w1)
+    gaps = window_gaps(case, before, after, w0, w1)
     row["idle_frames"] = len(recs)
     row["ring_miss_frames"] = sum(1 for r in recs if r["flags"] & FLAG_RING_MISS)
     row["missed_frames"] = gaps + flagged + (0 if len(latency) == 1 else 1)
