@@ -14,10 +14,11 @@
 #      as the autoload show, the supervisor with the render argv of the
 #      first-use dry run), the units rendered by install-units.sh into
 #      --out/units and linked into the user manager (unlinked on exit);
-#   2. the input: the clip transcoded once to ProRes 422 HQ and looped with
-#      `ffmpeg -stream_loop K -i clip -c copy` to the longest case (the
-#      synthetic clips are 30 frames of v210, 5.5 MB a frame; a v210 loop
-#      of a whole case would be hundreds of GB), deleted on exit;
+#   2. the input: the clip looped with `ffmpeg -stream_loop K -i clip -c
+#      copy` to the longest case, deleted on exit. The synthetic clips are
+#      30 frames of v210 (5.5 MB a frame: about 75 GB for 2 rounds, 200 GB
+#      for 20); --loop-codec prores transcodes the clip once to ProRes 422
+#      HQ first (1 MB a frame), at the price of the core decoding it;
 #   3. a baseline: 60 s with no event and the output a ProRes HQ file in
 #      --out. Zero late or missed output frames: every case writes its
 #      output to a file (deleted after the case); otherwise the output is
@@ -51,7 +52,7 @@
 #
 # Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
 #          [--input file] [--bin-dir <dir>] [--clip <clip.mov>] [--out <dir>]
-#          [--port <n>] [--prefix <p>]
+#          [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
 #   --bin-dir  release binaries (default target/release): notele-video
 #              (built with --features file), notele-supervisor,
 #              notele-control, notele-render (--features process)
@@ -61,6 +62,10 @@
 #   --out      the run directory (default target/crash-test/<UTC time>)
 #   --port     the control API port (default 8790)
 #   --prefix   the shared-memory prefix (default crash)
+#   --loop-codec  copy (default): the clip's own frames, no decode in the
+#              core; prores: a ProRes HQ loop, a fifth of the disk, but on
+#              the first-use workstation its decode made the render late on
+#              about 1 % of frames (2026-12-28 development runs)
 # Exit: 0 every round passed; 1 a threshold failed (rounds.csv says which);
 # 2 usage; 3 NOT RUN (not Linux, no user systemd, a binary, tool or data
 # file missing, another notele process or unit present, too little disk);
@@ -68,7 +73,7 @@
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -80,6 +85,7 @@ while [ $# -gt 0 ]; do
     --out) out="$2"; shift 2 ;;
     --port) port="$2"; shift 2 ;;
     --prefix) prefix="$2"; shift 2 ;;
+    --loop-codec) loop_codec="$2"; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "crash-test: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -92,6 +98,7 @@ fi
 [ "$systemd" -eq 1 ] || { echo "crash-test: --systemd is required: the test runs under the SPEC §3.3 units only (D-067 j)" >&2; exit 2; }
 [[ "$port" =~ ^[0-9]+$ ]] || { echo "crash-test: --port needs a number" >&2; exit 2; }
 [[ "$prefix" =~ ^[a-z0-9]{1,8}$ ]] || { echo "crash-test: --prefix: 1 to 8 of [a-z0-9]" >&2; exit 2; }
+case "$loop_codec" in copy|prores) ;; *) echo "crash-test: --loop-codec: copy or prores" >&2; exit 2 ;; esac
 if [ "$input" != file ]; then
   echo "crash-test: NOT RUN: --input $input: only file input is built here (NDI input is card M4-12's)"
   exit 3
@@ -150,12 +157,18 @@ per_round=25    # s: recovery, spacing and the 11 s minimum run, with room
 budget_s() { echo $(( $1 + rounds * per_round + 30 )); }  # preroll
 longest=$(budget_s 150)
 loop_frames=$(( longest * 60000 / 1001 + 600 ))
-loop_gb=$(( loop_frames / 1000 + 1 ))     # ProRes HQ, about 1 MB a frame
+if [ "$loop_codec" = copy ]; then
+  frame_kb=$(( $(wc -c < "$clip") / clip_frames / 1024 + 1 ))
+else
+  frame_kb=1000   # ProRes HQ of the synthetic clips: about 1 MB a frame
+fi
+loop_gb=$(( loop_frames * frame_kb / 1048576 + 1 ))
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
 free_gb=$(df -Pk "$out" | awk 'NR == 2 { print int($4 / 1048576) }')
-need_gb=$(( loop_gb * 3 + 10 ))
-[ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (the looped input and one case's output file)"
+# The loop, one case's ProRes output file (about 60 MB/s while it runs) and room.
+need_gb=$(( loop_gb + $(budget_s 150) * 60 / 1024 + 20 ))
+[ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (the looped input and one case's output file); --loop-codec prores needs about a fifth"
 
 # --- the run directory -------------------------------------------------------------
 mkdir -p "$out/config" "$out/units" "$out/sock" "$out/gfx" "$out/shows" "$out/cases"
@@ -320,9 +333,17 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 
 # --- input -------------------------------------------------------------------------
-log "input: transcoding the clip to ProRes 422 HQ, then a ${loop_frames}-frame loop (about $loop_gb GB)"
-ffmpeg -hide_banner -loglevel error -nostdin -y -i "$clip" -an -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le "$out/clip-prores.mov"
-ffmpeg -hide_banner -loglevel error -nostdin -y -stream_loop $(( loop_frames / clip_frames + 1 )) -i "$out/clip-prores.mov" -c copy "$out/loop.mov"
+if [ "$loop_codec" = copy ]; then
+  log "input: the clip looped as it is (-c copy) to ${loop_frames} frames (about $loop_gb GB)"
+  src="$clip"
+else
+  log "input: the clip transcoded to ProRes 422 HQ, then looped to ${loop_frames} frames (about $loop_gb GB)"
+  ffmpeg -hide_banner -loglevel error -nostdin -y -i "$clip" -an -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le "$out/clip-prores.mov"
+  src="$out/clip-prores.mov"
+fi
+t_loop=$SECONDS
+ffmpeg -hide_banner -loglevel error -nostdin -y -stream_loop $(( loop_frames / clip_frames + 1 )) -i "$src" -an -c copy "$out/loop.mov"
+log "input: $(( $(wc -c < "$out/loop.mov") / 1048576 )) MB written in $((SECONDS - t_loop)) s"
 
 # --- units ---------------------------------------------------------------------------
 write_configs "$out/cases/baseline" 1 null

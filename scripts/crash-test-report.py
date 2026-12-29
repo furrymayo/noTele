@@ -49,7 +49,7 @@ BAD_FLAGS = FLAG_RING_MISS | FLAG_OUTPUT_ERROR | FLAG_PRESENT_LATE
 LAYER_USED = 0
 GRAPHICS_BACK_MS = 2000.0
 # Render status counters (crates/render/src/process/mod.rs status_counters).
-R_COMMITTED, R_FULL, R_LAST_FULL = 1, 9, 10
+R_COMMITTED, R_LATE, R_DEGRADED_ENTRIES, R_FULL, R_LAST_FULL = 1, 2, 7, 9, 10
 # Video-core counters (crates/engine/src/video/core.rs `counter`).
 V_OUTPUT, V_PRESENT_LATE, V_SLIPPED, V_RING_MISS, V_OUTPUT_ERRORS = 1, 8, 9, 14, 15
 
@@ -193,6 +193,14 @@ class Case:
         for r in self.frames:
             self.by_frame.setdefault(r["frame"], r)
         self.sample = read_sample(os.path.join(cdir, "sample.csv"))
+        # The core run that wrote frames.csv: the one whose heartbeat carried
+        # its last frame.
+        self.frames_run = None
+        if self.frames:
+            last = self.frames[-1]
+            for v in self.sample.get("vid", []):
+                if v["last_frame"] == last["frame"] and v["at"] and abs(v["at"] - last["present_end"]) < 5 * PERIOD_NS:
+                    self.frames_run = v["run"]
         self.events = read_events(os.path.join(cdir, "supervisor-events.jsonl"))
         self.raw = []
         p = os.path.join(cdir, "rounds-raw.csv")
@@ -209,14 +217,18 @@ class Case:
         rs = self.sample.get(role, [])
         return [r for r in rs if r["pid"] is not None and (t0 is None or r["mono"] >= t0) and (t1 is None or r["mono"] <= t1)]
 
-    def output_time(self, frame):
-        """When input frame `frame` went out, and whether the core used its
-        layer: frames.csv when it has the frame, else the core heartbeat."""
+    def output_time(self, frame, run=None, after=0):
+        """When input frame `frame` of core run `run` went out, and whether
+        the core used its layer: frames.csv when it has the frame (and the
+        frame went out after `after`), else the core heartbeat of that run.
+        Frame ids start again with every core run."""
         r = self.by_frame.get(frame)
-        if r is not None:
+        if r is not None and (r["present_end"] or r["tick_actual"]) >= after and (run is None or self.frames_run is None or run == self.frames_run):
             return r["present_end"] or r["tick_actual"], r["layer_result"] == LAYER_USED, "frames.csv"
         for v in self.sample.get("vid", []):
-            if v["last_frame"] is not None and v["last_frame"] >= frame:
+            if run is not None and v["run"] != run:
+                continue
+            if v["at"] and v["at"] >= after and v["last_frame"] is not None and v["last_frame"] >= frame:
                 return v["at"], None, "sampler"
         return None, None, None
 
@@ -260,7 +272,7 @@ def graphics_back(case, old_render, t_ref, same_render=False):
         if str(r["pid"]) == str(old_render) and not (same_render and r["c"][R_LAST_FULL] > floor):
             continue
         f = r["c"][R_LAST_FULL] - 1
-        t, used, src = case.output_time(f)
+        t, used, src = case.output_time(f, run=r["run"], after=t_ref)
         if t is None or used is False:
             continue
         return (t - t_ref) / 1e6, src
@@ -344,12 +356,24 @@ def analyse_round(case, raw):
         stale = first_event(case.events, t_ev, lambda e: e.get("event") == "alarm" and e.get("alarm") == "vcore_stale")
         row["vcore_stale_alarm_ms"] = (stale["t_ns"] - t_ev) / 1e6 if stale and stale["t_ns"] < w1 else None
         if name == "vcore-stop":
-            frozen = [v for v in case.rows("vid", t_ev, w1)]
+            # From the last beat before the freeze.
+            frozen = [v for v in case.rows("vid", t_ev - 200_000_000, w1)]
             if frozen:
                 ats = [v["at"] for v in frozen]
                 row["vcore_gap_ms"] = max((b - a for a, b in zip(ats, ats[1:])), default=0) / 1e6
             if row["vcore_stale_alarm_ms"] is None:
                 why.append("no vcore_stale alarm")
+    # The render's own R2 degrade (late frames, SPEC §5.4) inside the window
+    # is not caused by the event, but takes graphics off for 1 s: counted so
+    # a failure can be told apart.
+    ren = case.rows("ren", w0, w1)
+    by_pid = {}
+    for r in ren:
+        by_pid.setdefault(r["pid"], []).append(r)
+    row["render_degraded_in_window"] = sum(
+        (rs[-1]["c"][R_DEGRADED_ENTRIES] or 0) - (rs[0]["c"][R_DEGRADED_ENTRIES] or 0) for rs in by_pid.values()
+    )
+    row["render_late_in_window"] = sum((rs[-1]["c"][R_LATE] or 0) - (rs[0]["c"][R_LATE] or 0) for rs in by_pid.values())
     missed, src, detail = missed_in(case, w0, w1)
     row["missed_frames"], row["missed_source"], row["missed_detail"] = missed, src, detail
     if not vcore:
@@ -382,6 +406,11 @@ def analyse_round(case, raw):
                 why.append(f"graphics back after {ms:.0f} ms (> {GRAPHICS_BACK_MS:.0f})")
         elif ms is None:
             why.append("graphics never fully back")
+    if why and row["render_degraded_in_window"]:
+        why.append(
+            f"note: the render was late {row['render_late_in_window']} times and degraded "
+            f"{row['render_degraded_in_window']} times in the window (its own R2 path, SPEC §5.4)"
+        )
     row["result"] = "pass" if not why else "fail"
     if vcore and not why:
         row["result"] = "reported"
@@ -397,6 +426,7 @@ COLUMNS = [
     "restart_ms", "supervisor_start_ms", "watchdog_kill_ms",
     "graphics_back_ms", "graphics_ok", "graphics_source", "graphics_detail",
     "vcore_gap_ms", "render_reattach_ms", "vcore_stale_alarm_ms",
+    "render_late_in_window", "render_degraded_in_window",
     "why_failed",
 ]
 
