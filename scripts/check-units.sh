@@ -17,6 +17,19 @@
 #                            the supervisor to the keep-alive or the gate
 #   supervisor-no-gate       the supervisor does not name the go-live gate at
 #                            all (D-068 f: a supervisor restart never re-runs it)
+#   unit-dependency-allowlist
+#                            among Requires= Requisite= BindsTo= PartOf=
+#                            Upholds= PropagatesStopTo= StopPropagatedFrom=
+#                            PropagatesReloadTo= ReloadPropagatedFrom=
+#                            Conflicts= OnFailure= OnSuccess= JoinsNamespaceOf=
+#                            a unit has only PartOf=notele.target (the target
+#                            none of them)
+#   no-stop-path-to-video    no chain of stop-carrying edges (a unit stopped
+#                            by what it Requires/BindsTo/Requisite/PartOf or
+#                            StopPropagatedFrom, PropagatesStopTo, Conflicts,
+#                            OnFailure/OnSuccess) leads from the supervisor,
+#                            the keep-alive or the gate to a video unit, also
+#                            through notele.target (review r3 F7)
 #   start-limit-0            StartLimitIntervalSec=0 on every unit
 #   restart-always           Restart=always on the video unit and the
 #                            supervisor; RestartSec=0 on the video unit
@@ -124,6 +137,62 @@ report supervisor-no-requires-gate "$p"
 # --- supervisor-no-gate
 p=$(awk -F'|' '$3 ~ /notele-gpu-preflight/ { printf " %s=%s;", $2, $3 }' "$work/$S.kv")
 report supervisor-no-gate "$p"
+
+# --- unit-dependency-allowlist
+DEP_RE='^(Requires|Requisite|BindsTo|PartOf|Upholds|PropagatesStopTo|StopPropagatedFrom|PropagatesReloadTo|ReloadPropagatedFrom|Conflicts|OnFailure|OnSuccess|JoinsNamespaceOf)$'
+p=""
+for u in $ALL; do
+  [ -f "$dir/$u" ] || continue
+  p="$p$(awk -F'|' -v u="$u" -v re="$DEP_RE" -v t="$T" '
+    $1 == "Unit" && $2 ~ re {
+      n = split($3, vs, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (vs[i] == "") continue
+        if ($2 == "PartOf" && vs[i] == "notele.target" && u != t) continue
+        printf " %s %s=%s;", u, $2, vs[i]
+      }
+    }' "$work/$u.kv")"
+done
+report unit-dependency-allowlist "$p"
+
+# --- no-stop-path-to-video: edges "stopping X stops Y", then a search from
+# the supervisor, the keep-alive and the gate.
+edges="$work/edges"
+: > "$edges"
+for u in $ALL; do
+  [ -f "$dir/$u" ] || continue
+  awk -F'|' -v u="$u" '
+    function name(x) { if (x ~ /^notele-video@/ || x == "@VIDEO_UNITS@") return "VIDEO"; return x }
+    $1 == "Unit" {
+      n = split($3, vs, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (vs[i] == "") continue
+        v = name(vs[i]); me = name(u)
+        if ($2 ~ /^(Requires|Requisite|BindsTo|PartOf|StopPropagatedFrom)$/) print v, me
+        else if ($2 ~ /^(PropagatesStopTo|OnFailure|OnSuccess)$/) print me, v
+        else if ($2 == "Conflicts") { print me, v; print v, me }
+      }
+    }' "$work/$u.kv" >> "$edges"
+done
+p=$(awk -v srcs="$S $K $P" '
+  { adj[$1] = adj[$1] " " $2 }
+  END {
+    n = split(srcs, s, " ")
+    for (i = 1; i <= n; i++) {
+      delete seen; head = 1; tail = 1; q[1] = s[i]; via[s[i]] = s[i]; seen[s[i]] = 1
+      while (head <= tail) {
+        x = q[head++]
+        m = split(adj[x], ys, " ")
+        for (j = 1; j <= m; j++) {
+          y = ys[j]
+          if (y in seen) continue
+          seen[y] = 1; via[y] = via[x] " -> " y; q[++tail] = y
+          if (y == "VIDEO") { printf " stopping %s stops a video unit;", via[y]; break }
+        }
+      }
+    }
+  }' "$edges")
+report no-stop-path-to-video "$p"
 
 # --- start-limit-0
 p=""

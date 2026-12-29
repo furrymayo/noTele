@@ -103,6 +103,12 @@ mutate supervisor-no-requires-gate notele-supervisor.service "Requires=notele-gp
 mutate supervisor-no-requires-gate notele-supervisor.service "BindsTo=notele-gpu-keepalive.service" "$(add_unit 'BindsTo=notele-gpu-keepalive.service')"
 mutate supervisor-no-gate notele-supervisor.service "After=notele-gpu-preflight.service" "$(add_unit 'After=notele-gpu-preflight.service')"
 mutate supervisor-no-gate notele-supervisor.service "Wants=notele-gpu-preflight.service" "$(add_unit 'Wants=notele-gpu-preflight.service')"
+# Review r3 F7: stop paths through the shared target, and Conflicts=.
+mutate no-stop-path-to-video notele-supervisor.service "PropagatesStopTo=notele.target (supervisor -> target -> video)" "$(add_unit 'PropagatesStopTo=notele.target')"
+mutate unit-dependency-allowlist notele-supervisor.service "PropagatesStopTo=notele.target" "$(add_unit 'PropagatesStopTo=notele.target')"
+mutate no-stop-path-to-video notele-gpu-keepalive.service "Conflicts=notele-video@1.service" "$(add_unit 'Conflicts=notele-video@1.service')"
+mutate unit-dependency-allowlist notele-gpu-preflight.service "Conflicts=notele-gpu-keepalive.service" "$(add_unit 'Conflicts=notele-gpu-keepalive.service')"
+mutate no-stop-path-to-video notele-video@.service "StopPropagatedFrom=notele-gpu-preflight.service" "$(add_unit 'StopPropagatedFrom=notele-gpu-preflight.service')"
 mutate start-limit-0 notele-gpu-keepalive.service "no StartLimitIntervalSec=" "$(drop StartLimitIntervalSec)"
 mutate start-limit-0 notele.target "StartLimitIntervalSec=10" "$(swap 'StartLimitIntervalSec=0' 'StartLimitIntervalSec=10')"
 mutate restart-always notele-video@.service "Restart=on-failure on the video unit" "$(swap 'Restart=always' 'Restart=on-failure')"
