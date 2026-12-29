@@ -638,6 +638,7 @@ fn persist(saver: &Mutex<StateSaver>, hub: &Mutex<Hub>, generation: u64, state: 
         )
     };
     let before = alarms(&h);
+    h.control.note_save_reported(generation);
     match r {
         Ok(Saved::Committed) => h.control.note_committed(now, generation),
         Ok(Saved::Superseded | Saved::Skipped | Saved::Deferred) => {}
@@ -1127,6 +1128,83 @@ mod tests {
     #[test]
     fn an_older_commit_never_clears_a_newer_token_write_failure() {
         older_commit_after_newer_failure("token");
+    }
+
+    /// Round 7 (the first-use workstation's clean-restore round 2): while
+    /// a request's save is in flight (saved, its outcome not yet reported)
+    /// the poll loop's retry is not due, so it cannot announce over it and
+    /// leave the request's reply without a commit token. Once the commit is
+    /// reported nothing is due; a failed save makes the retry due.
+    #[test]
+    fn no_retry_is_due_while_a_save_is_in_flight() {
+        use notele_core::scene::GraphicId;
+        use std::sync::Condvar;
+        let _one = PAUSE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let rig = Rig::new("in-flight");
+        let handed = {
+            let mut h = rig.hub.lock().unwrap();
+            h.control.take(2, Some(GraphicId(1001)), None).unwrap();
+            h.live_change(2).unwrap()
+        };
+        assert!(
+            !rig.hub.lock().unwrap().state_retry_due(),
+            "handed out, not yet saved: no retry"
+        );
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        {
+            let (gate, p) = (gate.clone(), rig.p.clone());
+            *PAUSE.lock().unwrap() = Some(Arc::new(move |path: &std::path::Path, _g: u64| {
+                if path != p {
+                    return;
+                }
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                st.0 = true;
+                cv.notify_all();
+                while !st.1 {
+                    st = cv.wait(st).unwrap();
+                }
+            }));
+        }
+        let saving = {
+            let (s, h, g) = (rig.saver.clone(), rig.hub.clone(), handed.clone());
+            std::thread::spawn(move || persist(&s, &h, g.0, &g.1))
+        };
+        {
+            let (m, cv) = &*gate;
+            let mut st = m.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+        // Saved and committed on disk, its outcome not reported yet.
+        assert_eq!(rig.restart(), Some(vec![1001]));
+        assert!(
+            !rig.hub.lock().unwrap().state_retry_due(),
+            "a retry was due while the request's save was in flight"
+        );
+        {
+            let (m, cv) = &*gate;
+            m.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        saving.join().unwrap();
+        *PAUSE.lock().unwrap() = None;
+        assert!(
+            !rig.hub.lock().unwrap().state_retry_due(),
+            "committed: nothing due"
+        );
+        assert_eq!(
+            rig.restart(),
+            Some(vec![1001]),
+            "the request's own commit stands"
+        );
+        rig.fs.fail_replace.lock().unwrap().push(rig.p.clone());
+        rig.request("/graphics/1001/out", Ok(()), 3);
+        assert!(
+            rig.hub.lock().unwrap().state_retry_due(),
+            "a failed save makes the retry due"
+        );
     }
 
     /// The other direction: a failure that finishes after a newer commit

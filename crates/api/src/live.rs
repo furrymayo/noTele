@@ -700,6 +700,11 @@ impl LiveTrack {
         self.generation
     }
 
+    /// The newest generation handed out for saving.
+    pub fn handed(&self) -> u64 {
+        self.handed
+    }
+
     /// [`LiveTrack::announce`] if `control`'s state differs from the last
     /// one handed out and no announcement is pending for it. `None`:
     /// nothing to announce.

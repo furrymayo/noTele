@@ -927,6 +927,102 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
+    /// Round 7 (found on the first-use workstation, clean-restore round 2):
+    /// a control that restored a CLEAN and reasserted it to the core, then
+    /// had NORMAL and CLEAN pressed (the rig's sequence), must leave a
+    /// commit token vouching for CLEAN, so the next restart restores it.
+    #[test]
+    fn a_clean_pressed_after_a_restored_clean_is_committed() {
+        use notele_api::live::{
+            CommitGuard, LiveState, LiveTrack, Restore, StateSaver, committed_state, restore,
+        };
+        use notele_api::state::OutputMode;
+        let fx = Fixture::new("restored-clean");
+        std::fs::create_dir_all(fx.p("tok")).unwrap();
+        let (state, token) = (fx.p("state.json"), fx.p("tok/state.commit"));
+        let vsock = fx.p("sock/video.sock");
+        let core = fake_core(
+            Listener::bind(&vsock).unwrap(),
+            3,
+            Duration::from_millis(20),
+        );
+        let load = || {
+            let mut c = Control::new(0);
+            c.load_show(
+                0,
+                notele_api::show::load_show(&fx.p("shows/test.toml")).unwrap(),
+                None,
+            )
+            .unwrap();
+            c
+        };
+        // The previous run committed CLEAN.
+        {
+            let mut c = load();
+            c.clean(0);
+            let g = std::sync::Arc::new(CommitGuard::new(&state, token.clone(), true));
+            g.publish(1).unwrap();
+            StateSaver::new(state.clone(), Some(g))
+                .save(1, &LiveState::of(&c))
+                .unwrap();
+        }
+        // This run restores it, as notele-control does.
+        let mut control = load();
+        assert!(matches!(
+            restore(&mut control, &state, &token, 1),
+            Restore::Restored(_)
+        ));
+        assert_eq!(control.output(), OutputMode::Clean);
+        let mut track = LiveTrack::default();
+        track.settle(&control);
+        let mut hub = Hub::new(
+            control,
+            Some(VcoreClient::new(&vsock)),
+            None,
+            Some(fx.p("shows")),
+        );
+        hub.live = Some(track);
+        let mut server = Server::start(
+            ServerConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                token: Some(TOKEN.to_owned()),
+                cors_origins: Vec::new(),
+                shm_prefix: None,
+                state_file: Some(state.clone()),
+                state_token: Some(token.clone()),
+                state_write_tokens: true,
+                reassert_clean: true,
+            },
+            hub,
+        )
+        .unwrap();
+        let http = Http {
+            addr: server.local_addr.to_string(),
+        };
+        // The reassertion's state is committed by the poll loop's retry.
+        wait_until(
+            || committed_state(&state, &token).is_ok_and(|s| s.is_some()),
+            "the reasserted CLEAN committed",
+        );
+        let (s, v) = http.post("/api/v1/output/normal", None);
+        assert_eq!(s, 200, "{v}");
+        let committed = committed_state(&state, &token);
+        assert!(
+            matches!(committed, Ok(Some(ref s)) if s.output == OutputMode::Normal),
+            "NORMAL after a restored CLEAN left no valid commit token: {committed:?}"
+        );
+        let (s, v) = http.post("/api/v1/output/clean", None);
+        assert_eq!(s, 200, "{v}");
+        let committed = committed_state(&state, &token);
+        assert!(
+            matches!(committed, Ok(Some(ref s)) if s.output == OutputMode::Clean),
+            "a CLEAN pressed after a restored CLEAN left no valid commit token: {committed:?}"
+        );
+        let _ = core.join();
+        server.stop();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
     /// Review r3 F2: a restored CLEAN is sent to the core again before any
     /// request's core command. A NORMAL pressed while that MIX_DISABLE is
     /// still in flight (the core answers slowly) is served after it: the core

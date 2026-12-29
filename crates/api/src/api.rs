@@ -579,13 +579,18 @@ impl Hub {
         self.live.as_mut()?.change(&self.control)
     }
 
-    /// Whether the newest announced generation is not committed yet, so
-    /// the poll loop hands the current state out again (review r6 N1:
-    /// retries follow the newest uncommitted generation, not the alarms).
+    /// Whether the poll loop should hand the current state out again: the
+    /// newest announced generation is not committed (review r6 N1: retries
+    /// follow the newest uncommitted generation, not the alarms), and no
+    /// save is in flight, i.e. the newest generation handed out has had its
+    /// outcome reported (round 7: a retry that announced over a request's
+    /// save in flight superseded it, so the request's reply went out before
+    /// any token vouched for its state).
     pub fn state_retry_due(&self) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(|t| t.generation() > self.control.state_committed().unwrap_or(0))
+        self.live.as_ref().is_some_and(|t| {
+            t.generation() > self.control.state_committed().unwrap_or(0)
+                && self.control.state_reported().unwrap_or(0) >= t.handed()
+        })
     }
 
     /// Before a change of what is taken or the output mode is published

@@ -312,6 +312,9 @@ pub struct Control {
     /// The newest generation committed to the token this run (`None`:
     /// none yet).
     state_committed: Option<u64>,
+    /// The newest generation whose save outcome, of any kind, has been
+    /// applied (round 7: a retry waits for a save in flight).
+    state_reported: Option<u64>,
     /// Why restoring is disabled for this run (alarm
     /// `state_restore_disabled`; R4).
     state_restore_disabled: Option<String>,
@@ -337,6 +340,7 @@ impl Control {
             state_not_saved: None,
             state_token_not_cleared: None,
             state_committed: None,
+            state_reported: None,
             state_restore_disabled: None,
         }
     }
@@ -899,6 +903,19 @@ impl Control {
     /// The newest generation committed this run.
     pub fn state_committed(&self) -> Option<u64> {
         self.state_committed
+    }
+
+    /// A save outcome of `generation` (whatever it was) has been applied.
+    pub fn note_save_reported(&mut self, generation: u64) {
+        self.state_reported = Some(
+            self.state_reported
+                .map_or(generation, |r| r.max(generation)),
+        );
+    }
+
+    /// The newest generation whose save outcome has been applied.
+    pub fn state_reported(&self) -> Option<u64> {
+        self.state_reported
     }
 
     /// Restoring is disabled for this run, and why (R4).
