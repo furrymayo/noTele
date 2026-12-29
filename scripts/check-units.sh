@@ -33,6 +33,9 @@
 #   start-limit-0            StartLimitIntervalSec=0 on every unit
 #   restart-always           Restart=always on the video unit and the
 #                            supervisor; RestartSec=0 on the video unit
+#   keepalive-stop-ok        SuccessExitStatus= on the keep-alive names 255:
+#                            ffmpeg exits 255 on SIGTERM, so without it every
+#                            ordinary stop leaves the unit failed (D-069 h)
 #   no-private-ipc-dynamic   no PrivateDevices=, RemoveIPC=yes or DynamicUser=
 #   supervisor-killmode      the supervisor has no KillMode=process (or none)
 #   supervisor-watchdog      the supervisor has Type=notify and WatchdogSec=
@@ -216,6 +219,13 @@ done
 v=$(values "$V" Service RestartSec | tail -n 1)
 case "$v" in 0|0s) ;; *) p="$p $V RestartSec=${v:-(unset)};" ;; esac
 report restart-always "$p"
+
+# --- keepalive-stop-ok
+p=""
+if [ -f "$dir/$K" ] && ! values "$K" Service SuccessExitStatus | tr ' ' '\n' | grep -qx 255; then
+  p=" $K has no SuccessExitStatus=255 (ffmpeg's exit on SIGTERM);"
+fi
+report keepalive-stop-ok "$p"
 
 # --- no-private-ipc-dynamic
 p=""

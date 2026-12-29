@@ -16,3 +16,6 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart=/bin/bash @REPO_DIR@/scripts/hil/gpu-keepalive.sh
 Restart=always
 RestartSec=1
+# ffmpeg (exec'd by the script) exits 255 on SIGTERM: an ordinary stop is a
+# success, not a failed unit (D-069 h). Lint: check-units.sh keepalive-stop-ok.
+SuccessExitStatus=255

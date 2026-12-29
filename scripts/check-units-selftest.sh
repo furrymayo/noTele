@@ -114,6 +114,8 @@ mutate start-limit-0 notele.target "StartLimitIntervalSec=10" "$(swap 'StartLimi
 mutate restart-always notele-video@.service "Restart=on-failure on the video unit" "$(swap 'Restart=always' 'Restart=on-failure')"
 mutate restart-always notele-supervisor.service "Restart=on-failure on the supervisor" "$(swap 'Restart=always' 'Restart=on-failure')"
 mutate restart-always notele-video@.service "RestartSec=1 on the video unit" "$(swap 'RestartSec=0' 'RestartSec=1')"
+mutate keepalive-stop-ok notele-gpu-keepalive.service "no SuccessExitStatus=" "$(drop SuccessExitStatus)"
+mutate keepalive-stop-ok notele-gpu-keepalive.service "SuccessExitStatus=1" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=1')"
 mutate no-private-ipc-dynamic notele-video@.service "PrivateDevices=yes" "$(add_service 'PrivateDevices=yes')"
 mutate no-private-ipc-dynamic notele-supervisor.service "RemoveIPC=yes" "$(add_service 'RemoveIPC=yes')"
 mutate no-private-ipc-dynamic notele-gpu-keepalive.service "DynamicUser=yes" "$(add_service 'DynamicUser=yes')"
