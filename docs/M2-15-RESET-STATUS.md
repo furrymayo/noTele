@@ -1,6 +1,81 @@
-# M2-15 reset status: R25 selection on the recalibrated 21-row basis picks a candidate, the D-061 (j) regression re-run FAILS, and rayleigh's stop rule fires (to Caleb)
+# M2-15 reset status: R27 D-066 repair selection picks a candidate; the D-061 (j) regression re-run passes OCCL and FAILS GLOSS (0.532 % against 0.5 %); rayleigh's stop rule fires (to Caleb)
 
-2026-12-26. **NOT ACCEPTED.** The R25 candidates are not committed and nothing
+2026-12-29. **NOT ACCEPTED.** The revision 6 candidates are not committed and
+nothing is frozen. The presets stay at rev3, and the hold-out is sealed and
+unspent. No threshold, residual budget, hold length, denominator, seed,
+support rule, gate or hold-out rule changed in R26/R27.
+
+## R26/R27: D-066 repair rows, selection, D-061 (j)
+
+**Protocol.** D-066, declared before any repair row existed and approved by
+rayleigh (card comment 7493): 30 rows shaped like the 10 regression OCCL/GLOSS
+clips, three seeds each (640000+), drawn with the truth camera as (j) draws
+regression rows, no calibration or fixed pose. They form their own D-061
+groups (NCAA/NFHS occl and gloss, NBA occl). The objective counts rows with
+no on-air footprint first. These rows make no fixed-pose or production-camera
+claim.
+
+**Row support** (`reset-r27/rows-report.txt`): first-use basis unchanged from
+R25 (21 calibrated, 15 failed). Repair rows 30/30 rendered, twinned and
+captured; 26 support-eligible. Not eligible: `ncaa-occl-642005`, `-642006`
+(no player in view) and `ncaa-gloss-646003` (gloss 0.6), `-647001` (gloss
+1.0) (reflection weight 0). Per group: NBA occl 3/3, NCAA occl 4/6, NCAA
+gloss 13/15, NFHS occl 3/3, NFHS gloss 3/3.
+
+**Selection (D-061 as amended by D-066), on 21 first-use + 26 repair rows:**
+
+| Court | Selected | Eligible | Groups A / B / gloss / occl on-air P % | H % | Avail % |
+|---|---|---|---|---|---|
+| NCAA | Difference 48/64/1.0 | 26/192 | 0.018 / 0.022 / 0.074 / 0.088 | 1.24 / 0.29 / 1.30 / 1.51 | 100 / 100 / 96.8 / 99.4 |
+| NFHS | Difference 64/96/1.0 | 28/192 | 0.038 / 0.034 / 0.063 / 0.185 | 0.10 / 0.28 / 0.28 / 0.78 | 97.5 / 96.7 / 97.1 / 100 |
+
+NBA is reported only and stays at rev3. nfhs-A-r0 is still the one row with no
+on-air footprint (R25's grazing-view hold); the count-first objective kept it
+from deciding the tie. rev3's own tuples are eligible on this basis too.
+
+**D-061 (j), report only.** Revision 6 candidates (only `[difference]` and
+`revision` changed) in a detached worktree at `c7cc6ca`, never committed. A
+rev3 control at the same head ran first as the attribution baseline.
+
+| Sub-suite | Run | On-air P % | On-air H % | Avail NCAA / NFHS % | Rule (a) |
+|---|---|---:|---:|---|---|
+| OCCL played | R27 rev3 at head | 0.096 | 1.469 | 100 / 98.92 | PASS |
+| OCCL played | R27 (j) rev6 | 0.101 | 1.301 | 100 / 98.92 | PASS |
+| GLOSS played | R27 rev3 at head | 0.503 | 0.912 | 100 / 100 | FAIL |
+| GLOSS played | R27 (j) rev6 | **0.532** | 0.764 | 100 / 100 | **FAIL** |
+| OCCL empty twins | R27 (j) rev6 | 0 | 0.555 | 100 / 100 | PASS |
+| GLOSS empty twins | R27 (j) rev6 | 0 | 0.320 | 100 / 100 | PASS |
+
+The rev3 control at head equals R24 exactly, so nothing between `2e2902d` and
+`c7cc6ca` (PR #50's snap merge, D-066 tooling) moved a regression number.
+
+Per clip, GLOSS on-air P %, rev3 at head → rev6: ncaa-pan-g100 0.007 → 0.006,
+ncaa-static-g0 0 → 0, ncaa-static-g100 0.259 → 0.229, ncaa-static-g30 0.110 →
+0.093, **ncaa-static-g60 2.477 → 2.675**, nfhs-static-g80 0.011 → 0.037.
+
+**Where the GLOSS failure sits** (read from the (j) eval JSON; no new run):
+- `bb-ncaa-static-g60-s2403` is 85.5 % of the sub-suite's painted occluder
+  pixels at rev6 (83.6 % at rev3). Without it GLOSS on-air P is 0.093 %
+  (rev3 0.099 %), the footprint-weighted mean of the other five clips.
+- In that clip 99.9 % of the painted occluder is the `skin-dark` colour, and
+  29 % of the occluder pixels in the logo regions are painted (rev3 27 %).
+  Reflections keyed as occluder are 4 429 px, 0.07 % of its footprint.
+  So this is not a reflection failure: it is the dark-skin-over-gloss case
+  STATUS has named since R18.
+- The two eligible repair rows of the same shape (646001, 646002, seed only
+  changed) paint 0.11 / 0.14 % at the selected tuple (`reset-r27/gloss-rows.txt`).
+  Across every preset measured on s2403 (R20, R23 rev4, R25, rev3, rev6) it
+  stays at 2.46–3.29 %.
+- Not measured: the colour distance between that player and the plate under
+  it, or why this seed and not the repair seeds. That is a regression-clip
+  diagnostic and has not been run.
+
+**Rayleigh's R23 stop rule applies:** GLOSS P fails rule (a), so this stops
+and goes to Caleb. The hold-out stays sealed and nothing is frozen.
+
+## R25 (2026-12-26, kept)
+
+R25 was **NOT ACCEPTED**. The R25 candidates are not committed and nothing
 is frozen. The presets stay at rev3, and the hold-out is sealed and unspent
 (D-061 (j): a regression failure means it is not spent). The R24 header
 below still describes the state of the rules: no threshold, residual budget,

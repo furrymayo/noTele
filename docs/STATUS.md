@@ -2023,6 +2023,14 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
 
+## M2-15 R26/R27: D-066 repair rows, selection, (j) regression re-run: OCCL PASS, GLOSS FAILS by 0.03 points; stop rule, to Caleb; NOT ACCEPTED (2026-12-29)
+
+- **D-066 (approved, rayleigh):** 30 regression-shaped tuning rows (truth draw view, no calibration or fixed pose); 26 support-eligible. Basis 21 first-use rows + 26 repair rows. No limit, threshold, support rule or gate changed.
+- **Selection (D-061 as amended by D-066):** NCAA Difference 48/64/1.0 (26/192 eligible), NFHS Difference 64/96/1.0 (28/192). NBA reported only. rev3's tuples are also eligible on this basis.
+- **(j), report only, candidates (revision 6) not committed:** OCCL on-air P 0.101 %, H 1.30 %, availability NCAA/NFHS 100/98.92 %: **rule (a) PASS**. GLOSS on-air P **0.532 %** (limit 0.5 %; rev3 at the same head 0.503 %), H 0.76 %, availability 100/100 %: **rule (a) FAIL**. Every empty twin is at the R20 level or better.
+- **Where the GLOSS P comes from:** one clip, `bb-ncaa-static-g60-s2403`, is 85.5 % of the sub-suite's painted occluder pixels (2.68 % on its own); 99.9 % of that clip's painted occluder is the `skin-dark` colour, and reflections keyed as occluder are 0.07 % of its footprint. Without that clip GLOSS on-air P is 0.093 % (rev3 0.099 %). The two repair rows of the same shape (seed only changed) paint 0.11–0.14 % at the selected tuple. Cause inside the clip not measured.
+- Presets rev3; hold-out sealed and unspent; nothing frozen. Detail: `docs/M2-15-RESET-STATUS.md`.
+
 ## M2-15 R25: recalibrated 21-row basis, D-061 selection, (j) regression re-run FAILS; stop rule, to Caleb; NOT ACCEPTED (2026-12-26)
 
 - **Basis: 21 of 36 tuning rows**: the 14 R21-ok rows plus 7 calibrated by t_6f054248's approved snap fix (PR #50 `199d972`, merged into this branch at `a33c784`). No NCAA gloss 0.6/0.8 row calibrates.
