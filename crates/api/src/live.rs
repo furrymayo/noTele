@@ -1266,15 +1266,26 @@ mod tests {
         assert!(e.contains("file system"), "{e}");
         let e = check_token_location(&p, &d.join("missing/x.commit")).unwrap_err();
         assert!(e.contains("token directory"), "{e}");
-        // On Linux: a token in /dev/shm (tmpfs) for a state file elsewhere.
+        // On Linux: a token in /dev/shm (tmpfs) for a state file on a file
+        // system that is not tmpfs: the temporary directory, or the crate's
+        // own directory where /tmp is tmpfs too (the first-use workstation).
         let shm = Path::new("/dev/shm");
         if cfg!(target_os = "linux") && shm.is_dir() {
             let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-            let tmp = std::fs::canonicalize(&d).unwrap();
-            if mount_fstype(&info, Path::new("/dev/shm")).as_deref() == Some("tmpfs")
-                && mount_fstype(&info, &tmp).as_deref() != Some("tmpfs")
+            let not_tmpfs = [
+                std::fs::canonicalize(&d).unwrap(),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            ]
+            .into_iter()
+            .find(|dir| mount_fstype(&info, dir).as_deref() != Some("tmpfs"));
+            if mount_fstype(&info, shm).as_deref() == Some("tmpfs")
+                && let Some(dir) = not_tmpfs
             {
-                assert_eq!(check_token_location(&p, &shm.join("x.commit")), Ok(()));
+                assert_eq!(
+                    check_token_location(&dir.join("state.json"), &shm.join("x.commit")),
+                    Ok(())
+                );
+                eprintln!("tmpfs positive branch ran: state in {}", dir.display());
             }
         }
         let _ = std::fs::remove_dir_all(&d);

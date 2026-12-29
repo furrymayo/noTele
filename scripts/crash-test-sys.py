@@ -48,6 +48,7 @@ on the live path.
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -187,15 +188,26 @@ class Proc:
         """The unit's MainPID, or None (not running, or no answer within
         QUERY_TIMEOUT_S; the query is then killed and reaped)."""
         try:
+            # Its own session, so a timeout kills everything it started:
+            # a grandchild still holding the pipe would otherwise keep the
+            # read below waiting until it exits (seen on Linux, review r7).
             child = subprocess.Popen(self.query + [unit], stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True)
+                                     stderr=subprocess.DEVNULL, text=True, start_new_session=True)
         except OSError:
             return None
         try:
             out, _ = child.communicate(timeout=self.QUERY_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            child.kill()
-            child.communicate()
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                child.kill()
+            try:
+                child.communicate(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                if child.stdout:
+                    child.stdout.close()
+                child.wait()
             return None
         out = (out or "").strip()
         return int(out) if out.isdigit() and out != "0" else None
