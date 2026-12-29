@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""scripts/input-trace-report-selftest.py: input-trace-report.py on synthetic
+traces with known answers (D-069 e). Standard library only; run by
+scripts/ci-local.sh.
+
+Cases:
+  file   a file input at 59.94 Hz for 20 s whose demuxer thread blocks in
+         the disk (state D, wait channel folio_wait_bit_common, 3 major
+         faults, 40 ms runnable-waiting) for 400 ms; the multiqueue thread
+         and the capture thread run on, and frames.csv has 21 missing
+         frames. The report must find the run of missing frames and the
+         conv gap, name `read` on the demuxer's thread as the first stage to
+         stop, its state, wait channel and deltas, and the whole-run stage
+         statistics (one gap over 50 ms per stage of the demuxer).
+  ndi    an NDI trace whose sink arrivals stop for 120 ms with the receiver
+         thread asleep on a futex: one sink gap, first stopped `recv`.
+  clean  no stall: no event, every p99 one period.
+  bad    a file that is not a trace exits 2; a killed core's trace (no
+         footer, a torn last line) is read and says so.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPORT = os.path.join(HERE, "input-trace-report.py")
+P = 1001 * 1_000_000_000 // 60000
+HEAD = "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text"
+T0 = 1_000_000_000_000
+failures = 0
+
+
+def check(cond, what):
+    global failures
+    if cond:
+        print(f"input-trace-report-selftest: ok: {what}")
+    else:
+        failures += 1
+        print(f"input-trace-report-selftest: FAIL: {what}")
+
+
+def rec(t, tid, point, seq, a, b):
+    a = "" if a is None else a
+    return f"{t},{tid},{point},{seq},{a},{b},,,,,,,,,"
+
+
+def sched(t, tid, n, state, minflt, majflt, cpu, wait, slices, wchan):
+    return f"{t},{tid},sched,{n},,,{state},{minflt},{majflt},0,0,{cpu},{wait},{slices},{wchan}"
+
+
+def thread(t, tid, name):
+    return f"{t},{tid},thread,0,,,,,,,,,,,{name}"
+
+
+class Sched:
+    """Writes a thread's sched rows the way the sampler does: every 1 ms
+    sample, a row on a change, else every 50 ms."""
+
+    def __init__(self, tid):
+        self.tid, self.n, self.last, self.last_t = tid, 0, None, None
+        self.minflt = self.majflt = self.cpu = self.wait = self.slices = 0
+
+    def sample(self, t, state, wchan, out):
+        key = (state, wchan, self.minflt, self.majflt)
+        if key != self.last or t - self.last_t >= 50_000_000:
+            out.append(sched(t, self.tid, self.n, state, self.minflt, self.majflt, self.cpu, self.wait, self.slices, wchan))
+            self.n += 1
+            self.last, self.last_t = key, t
+
+
+def file_case(stall_at, stall_ns, seconds=20, footer=True):
+    """Lines of a file trace and frames.csv rows with one disk stall."""
+    lines = ["# notele input trace (D-069); clock CLOCK_MONOTONIC ns; queue 65536 records",
+             "# probe read: src:src (filesrc); the demuxer's thread (it pulls)",
+             HEAD,
+             thread(T0, 101, "qtdemux0:sink"), thread(T0, 102, "multiqueue0:src"), thread(T0, 103, "notele-cap")]
+    n_frames = int(seconds * 60000 / 1001)
+    stall0 = T0 + stall_at
+    stall1 = stall0 + stall_ns
+    sd, sm, sc = Sched(101), Sched(102), Sched(103)
+    read_t, seq = [], 0
+    # The demuxer: one read and one demux per frame, ahead of the frame's
+    # period by 50 ms, delayed by the stall.
+    t = T0
+    for k in range(n_frames):
+        want = T0 + k * P
+        t = max(t + 1_000_000, want - 50_000_000)
+        if stall0 <= t < stall1:
+            t = stall1
+        read_t.append(t)
+    conv_t = []
+    for k, t in enumerate(read_t):
+        lines.append(rec(t, 101, "read", k, k * 5_529_600 + 4096, 5_529_600))
+        lines.append(rec(t + 100_000, 101, "demux", k, k * P, 5_529_600))
+        lines.append(rec(t + 200_000, 102, "dec_out", k, k * P, 5_529_600))
+        c = t + 6_000_000
+        lines.append(rec(c, 102, "conv", k, k * P, 8_294_400))
+        conv_t.append(c)
+    # The capture thread: one pull per period; a frame is there when its
+    # conv came before the call, else a 33 ms timeout.
+    frames = []
+    D = 3
+    j = 0
+    for k in range(n_frames):
+        call = T0 + (k + 1) * P
+        if j < len(conv_t) and conv_t[j] <= call:
+            lines.append(rec(call + 50_000, 103, "pull", k, 50_000, 0))
+            ok = True
+            j += 1
+        else:
+            lines.append(rec(call + 33_000_000, 103, "pull", k, 33_000_000, 1))
+            ok = False
+        tick = k + D
+        frames.append({"frame": k, "tick": tick, "captured_at": call if ok else 0, "tick_ideal": T0 + tick * P,
+                       "flags": 0 if ok else 3, "signal": 0 if ok else 3})
+    # Sched rows, every ms.
+    t = T0
+    while t < T0 + seconds * 1_000_000_000:
+        if stall0 <= t < stall1:
+            if t - stall0 < 1_000_000:
+                sd.majflt += 3
+                sd.wait += 40_000_000
+            sd.sample(t, "D", "folio_wait_bit_common", lines)
+        else:
+            sd.cpu += 100_000
+            sd.sample(t, "S", "pipe_read" if (t // 7_000_000) % 2 else "0", lines)
+        sm.cpu += 300_000
+        sm.sample(t, "S" if (t // 4_000_000) % 4 else "R", "futex_wait_queue" if (t // 4_000_000) % 4 else "0", lines)
+        sc.sample(t, "S", "hrtimer_nanosleep", lines)
+        t += 1_000_000
+    if footer:
+        lines.append("# end: records, 0 dropped (queue full), sched rows, 3 threads")
+    return lines, frames
+
+
+def write(d, name, lines, frames=None):
+    p = os.path.join(d, name)
+    with open(p, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    fp = None
+    if frames is not None:
+        fp = p + ".frames.csv"
+        with open(fp, "w") as f:
+            f.write("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal\n")
+            for r in frames:
+                f.write(f"{r['frame']},{r['tick']},{r['captured_at']},0,0,0,0,{r['tick_ideal']},{r['tick_ideal']},{r['tick_ideal']},{r['flags']},{r['signal']}\n")
+    return p, fp
+
+
+def run(trace, frames=None):
+    j = trace + ".json"
+    args = [sys.executable, REPORT, trace, "--json", j]
+    if frames:
+        args += ["--frames", frames]
+    p = subprocess.run(args, capture_output=True, text=True)
+    data = None
+    if p.returncode == 0:
+        with open(j) as f:
+            data = json.load(f)
+    return p.returncode, p.stdout + p.stderr, data
+
+
+def main():
+    with tempfile.TemporaryDirectory() as d:
+        # --- file: a 400 ms disk stall at 8 s.
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        tp, fp = write(d, "file.csv", lines, frames)
+        rc, out, j = run(tp, fp)
+        check(rc == 0, f"file: exit 0 (got {rc})")
+        if j is None:
+            print(out)
+            return 1
+        missing = sum(1 for r in frames if r["signal"])
+        frame_ev = [e for e in j["events"] if e["kind"] == "frames"]
+        gap_ev = [e for e in j["events"] if e["kind"] == "gap"]
+        check(len(frame_ev) == 1 and frame_ev[0]["frames"] == missing and missing > 15,
+              f"file: one run of {missing} missing frames found ({[e['frames'] for e in frame_ev]})")
+        check(len(gap_ev) == 1 and 390e6 < gap_ev[0]["w1"] - gap_ev[0]["w0"] < 410e6,
+              f"file: one conv gap of about 400 ms ({[e['w1'] - e['w0'] for e in gap_ev]})")
+        for e in frame_ev + gap_ev:
+            fs = e["first_stopped"]
+            check(fs is not None and fs["stage"] == "read" and fs["tid"] == 101,
+                  f"file {e['kind']} event: read on the demuxer's thread stopped first ({fs and (fs['stage'], fs['tid'])})")
+            if fs and fs["state"]:
+                spans = {(s, w): v for s, w, v in fs["state"]["spans"]}
+                top = max(spans, key=spans.get)
+                check(top == ("D", "folio_wait_bit_common") and spans[top] > 0.95 * fs["gap_ns"],
+                      f"file {e['kind']} event: the thread spent the gap in D on folio_wait_bit_common ({top})")
+                dl = fs["state"]["delta"]
+                check(dl["majflt"] == 3 and dl["wait_ns"] == 40_000_000,
+                      f"file {e['kind']} event: +3 major faults, 40 ms runnable waiting ({dl['majflt']}, {dl['wait_ns']})")
+                check(fs["state"]["covered"], f"file {e['kind']} event: the sched rows cover the gap")
+            stages = {s["stage"]: s for s in e["stages"]}
+            check(stages.get("pull") and stages["pull"]["gap_ns"] < 3 * P,
+                  f"file {e['kind']} event: the capture thread kept calling (pull gap {stages.get('pull', {}).get('gap_ns')})")
+        st = j["stages"]
+        check(all(st[p]["gaps_over_50ms"] == 1 for p in ("read", "demux", "dec_out", "conv")),
+              f"file: one gap over 50 ms on read, demux, dec_out and conv ({[(p, st[p]['gaps_over_50ms']) for p in st]})")
+        check(st["pull"]["gaps_over_50ms"] == 0, "file: none on pull")
+        check(abs(st["conv"]["p50_ns"] - P) < 2_000_000 and st["conv"]["max_ns"] > 390e6,
+              f"file: conv p50 one period, max the stall ({st['conv']['p50_ns']}, {st['conv']['max_ns']})")
+        check(st["dec_in"]["records"] == 0, "file: no dec_in records (raw video) reported as none")
+        check(j["threads"]["101"]["majflt"] == 3, "file: the demuxer thread's run total of major faults")
+        check("stopped first: read on thread 101 qtdemux0:sink" in out and "# probe read: src:src (filesrc)" in out,
+              "file: the text names the stage, thread and probe")
+        excerpt_lines = [l for l in out.splitlines() if l.startswith("    ") and ".." in l]
+        check(0 < len(excerpt_lines) <= 2 * 40 + 1, f"file: a bounded sched excerpt ({len(excerpt_lines)} lines)")
+        # Without frames.csv: the gap only.
+        rc, out2, j2 = run(tp)
+        check(rc == 0 and j2 and [e["kind"] for e in j2["events"]] == ["gap"], "file without frames.csv: the gap event only")
+
+        # --- clean: no stall.
+        lines, frames = file_case(100_000_000_000, 0, seconds=5)
+        tp, fp = write(d, "clean.csv", lines, frames)
+        rc, out, j = run(tp, fp)
+        check(rc == 0 and j and j["events"] == [], f"clean: no event ({j and len(j['events'])})")
+        check(j and all(abs(j["stages"][p]["p99_ns"] - P) < 2_000_000 for p in ("conv", "pull")),
+              "clean: conv and pull p99 one period")
+
+        # --- ndi: the receiver's thread asleep, sink gap of 120 ms.
+        lines = ["# notele input trace (D-069)", HEAD, thread(T0, 201, "ndisrc:src"), thread(T0, 203, "notele-cap")]
+        sr = Sched(201)
+        t, k = T0, 0
+        gap0, gap1 = T0 + 2_000_000_000, T0 + 2_120_000_000
+        while t < T0 + 4_000_000_000:
+            if not (gap0 < t < gap1):
+                lines.append(rec(t, 201, "recv", k, k * P, 4_147_200))
+                lines.append(rec(t + 50_000, 201, "demux", k, k * P, 4_147_200))
+                lines.append(rec(t + 60_000, 201, "sink", k, k * P, 4_147_200))
+                k += 1
+            t += P
+        t = T0
+        n = 0
+        while t < T0 + 4_000_000_000:
+            depth = 0 if gap0 + 40_000_000 < t < gap1 + 30_000_000 else 2
+            lines.append(rec(t + 10_000, 203, "pull", n, depth | (1 << 32), 0 if depth else 5))
+            n += 1
+            t += P
+        t = T0
+        while t < T0 + 4_000_000_000:
+            sr.sample(t, "S", "futex_wait_queue" if gap0 < t < gap1 else "do_epoll_wait", lines)
+            t += 1_000_000
+        lines.append("# end: x")
+        tp, _ = write(d, "ndi.csv", lines)
+        rc, out, j = run(tp)
+        check(rc == 0 and j and j["kind"] == "ndi" and j["arrival_stage"] == "sink", "ndi: read as an NDI trace")
+        ev = j["events"] if j else []
+        check(len(ev) == 1 and ev[0]["first_stopped"] and ev[0]["first_stopped"]["stage"] == "recv",
+              f"ndi: one sink gap, recv stopped first ({[(e['what'], e['first_stopped'] and e['first_stopped']['stage']) for e in ev]})")
+        if ev and ev[0]["first_stopped"] and ev[0]["first_stopped"]["state"]:
+            top = max(ev[0]["first_stopped"]["state"]["spans"], key=lambda s: s[2])
+            check(top[0:2] == ["S", "futex_wait_queue"], f"ndi: the receiver thread asleep on a futex ({top})")
+        check("synchroniser depth 0..2" in out, "ndi: the capture calls' synchroniser depth in the window")
+
+        # --- bad input and a killed core.
+        p = os.path.join(d, "not-a-trace.csv")
+        with open(p, "w") as f:
+            f.write("frame,tick\n1,2\n")
+        rc, out, _ = run(p)
+        check(rc == 2 and "not an input trace" in out, f"bad: a file that is not a trace exits 2 ({rc})")
+        rc, out, _ = run(os.path.join(d, "absent.csv"))
+        check(rc == 2, f"bad: a missing file exits 2 ({rc})")
+        lines, frames = file_case(1_000_000_000, 200_000_000, seconds=3, footer=False)
+        lines.append("1234,101,rea")
+        tp, fp = write(d, "killed.csv", lines, frames)
+        rc, out, j = run(tp, fp)
+        check(rc == 0 and j and j["bad_lines"] == 1 and "no footer: the core did not end cleanly" in out,
+              "killed: a torn last line is counted, the missing footer said")
+    print(f"input-trace-report-selftest: {'PASS' if failures == 0 else f'FAIL ({failures})'}")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
