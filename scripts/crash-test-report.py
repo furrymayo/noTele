@@ -45,6 +45,9 @@ otherwise the verdict is INCOMPLETE (exit 4). A run made before
 manifest.json existed has one rebuilt from crash-test.log, flagged.
 vcore cases (D-068 h) are reported values: the output gap of the core's
 restart, the render's re-attach time, the time to `vcore_stale`.
+The idle case (round 4) is reported too: one window with no event, its
+output frames, ring-miss (black) frames, missed frames and seconds of host
+pressure (sys/sys.csv).
 """
 
 import csv
@@ -458,8 +461,47 @@ def outages(case, t_from, t_until):
     return out, ""
 
 
+def analyse_idle(case, raw):
+    """The idle case (round 4): no event, one window from t_event_ns to
+    t_ref_ns. Reported, never gated: output frames, ring-miss (black)
+    frames, missed frames, pressure seconds; incomplete when frames.csv
+    does not cover the window."""
+    w0, w1 = int(raw["t_event_ns"]), int(raw["t_ref_ns"])
+    row = {
+        "case": raw["case"],
+        "round": raw["round"],
+        "t_event_ns": w0,
+        "t_ref_ns": w1,
+        "core_pid_before": raw["core_pid_before"],
+        "core_pid_after": raw["core_pid_after"],
+        "core_nrestarts_before": raw["core_nrestarts_before"],
+        "core_nrestarts_after": raw["core_nrestarts_after"],
+        "idle_s": round((w1 - w0) / 1e9),
+    }
+    hot = pressured(case.sys, w0, w1)
+    row["pressure_seconds"] = len(hot) if case.sys else None
+    row["pressure_detail"] = " ".join(f"{(t - w0) / 1e9:+.0f}s:mem{m:.0f}/io{i:.0f}" for t, m, i in hot[:12])
+    recs, why = frames_cover(case, w0, w1)
+    if recs is None:
+        row["result"], row["why_failed"] = "incomplete", f"idle window not covered: {why}"
+        return row
+    gaps, flagged, latency = bad_frames(recs)
+    row["idle_frames"] = len(recs)
+    row["ring_miss_frames"] = sum(1 for r in recs if r["flags"] & FLAG_RING_MISS)
+    row["missed_frames"] = gaps + flagged + (0 if len(latency) == 1 else 1)
+    row["missed_source"] = "frames.csv"
+    row["missed_detail"] = f"{len(recs)} frames, {gaps} missing ticks, {flagged} flagged, latency {latency}"
+    ok, cdetail, rb, ra = core_identity(case, raw, w0, w1)
+    row["core_ok"], row["core_run_before"], row["core_run_after"] = ok, rb, ra
+    row["result"] = "reported"
+    row["why_failed"] = "" if ok else f"note: core identity {cdetail}"
+    return row
+
+
 def analyse_round(case, raw):
     name = raw["case"]
+    if name == "idle":
+        return analyse_idle(case, raw)
     group = name.split("-")[0]
     t_ev = int(raw["t_event_ns"])
     t_ref = int(raw["t_ref_ns"] or t_ev)
@@ -642,6 +684,7 @@ COLUMNS = [
     "vcore_gap_ms", "render_reattach_ms", "vcore_stale_alarm_ms",
     "render_late_in_window", "render_degraded_in_window",
     "pressure_seconds", "pressure_detail",
+    "idle_s", "idle_frames", "ring_miss_frames",
     "why_failed",
 ]
 
@@ -705,13 +748,14 @@ def analyse(run):
         seen = {}
         for raw in case.raw:
             seen[raw.get("round", "")] = seen.get(raw.get("round", ""), 0) + 1
-        for k in range(1, manifest["rounds"] + 1):
+        want = manifest.get("case_rounds", {}).get(name, manifest["rounds"])
+        for k in range(1, want + 1):
             n = seen.get(str(k), 0)
             if n == 0:
                 missing.append(f"{name}: round {k} missing")
             elif n > 1:
                 missing.append(f"{name}: round {k} recorded {n} times")
-        for k in sorted(set(seen) - {str(k) for k in range(1, manifest["rounds"] + 1)}):
+        for k in sorted(set(seen) - {str(k) for k in range(1, want + 1)}):
             missing.append(f"{name}: round {k!r} is not one the manifest asked for")
         # Each round's analysis stops at the next round's event.
         times = sorted(int(r["t_event_ns"]) for r in case.raw if r.get("t_event_ns", "").isdigit())
@@ -777,7 +821,11 @@ def analyse(run):
         if case is not None and case.frames:
             runs = ring_miss_runs(case.frames)
             n = sum(b - a + 1 for a, b, _, _ in runs)
-            lines.append(f"{'':22}   ring-miss (black) output frames in the whole frames.csv: {n} in {len(runs)} runs")
+            near = sum(1 for _, _, t0, t1 in runs if pressured(case.sys, t0 - 1_000_000_000, t1))
+            lines.append(
+                f"{'':22}   ring-miss (black) output frames in the whole frames.csv: {n} in {len(runs)} runs"
+                + (f", {near} of them within 1 s of a pressure second" if case.sys and runs else "")
+            )
             for a, b, t0, t1 in runs[:12]:
                 hot = pressured(case.sys, t0 - 1_000_000_000, t1)
                 lines.append(f"{'':22}     frames {a}-{b}: {'pressure ' + ' '.join(f'mem{m:.0f}/io{i:.0f}' for _, m, i in hot[:4]) if hot else 'no pressure second above ' + format(PRESSURE_PCT, '.0f') + ' %' if case.sys else 'no sys.csv'}")

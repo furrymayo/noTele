@@ -19,6 +19,12 @@
 #      30 frames of v210 (5.5 MB a frame: about 75 GB for 2 rounds, 200 GB
 #      for 20); --loop-codec prores transcodes the clip once to ProRes 422
 #      HQ first (1 MB a frame), at the price of the core decoding it;
+#      with --evict on (default) the loop is dropped from the page cache
+#      once written and an eviction sidecar (crash-test-sys.py evict) drops
+#      what the core has read, 2 s behind its read offset, so the loop
+#      cannot fill the page cache and push the engine's memory out; host
+#      evidence once a second in --out/sys (sys.csv: memory and io pressure,
+#      reclaim, disk rates; vmstat.log; evict.csv);
 #   3. a baseline: 60 s with no event and the output a ProRes HQ file in
 #      --out. Zero late or missed output frames: every case writes its
 #      output to a file (deleted after the case); otherwise the output is
@@ -39,7 +45,7 @@
 #      failures included) and summary.txt, and gives the exit code.
 #
 # Cases (--only picks a group, or several comma separated; default: every
-# group but vcore and clean):
+# group but vcore, clean and idle):
 #   render      render-kill (SIGKILL), render-stop (SIGSTOP)
 #   control     control-kill, control-stop
 #   supervisor  supervisor-kill (SIGKILL of its main process),
@@ -50,6 +56,12 @@
 #               --kill-whom=main notele-supervisor`)
 #   vcore       vcore-kill (SIGKILL of the core's main process), vcore-stop
 #               (SIGSTOP for 1 s, then SIGCONT): reported values (D-068 h)
+#   idle        idle (not in the default set): no event at all, --idle-s
+#               seconds (default 600) of the engine running with the logo
+#               taken and the sampler on; reported: output frames, ring-miss
+#               (black) frames, missed frames, host pressure seconds. One
+#               window, whatever --rounds says. It shows what the rig does on
+#               its own.
 #   clean       clean-restore (not in the default set): CLEAN through the
 #               API, the core's mix turned back on by hand over its control
 #               socket (a core that lost the disable), SIGKILL of control;
@@ -60,6 +72,7 @@
 # Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
 #          [--input file] [--bin-dir <dir>] [--clip <clip.mov>] [--out <dir>]
 #          [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
+#          [--evict on|off] [--idle-s <s>]
 #        scripts/crash-test.sh --reanalyse <run dir>
 #   --reanalyse  only the report again on a finished run directory (any
 #              host; starts nothing); a run made before manifest.json existed
@@ -77,6 +90,9 @@
 #              core; prores: a ProRes HQ loop, a fifth of the disk, but on
 #              the first-use workstation its decode made the render late on
 #              about 1 % of frames (2026-12-28 development runs)
+#   --evict    on (default) or off: the eviction sidecar (step 2); off is the
+#              rig as it was before M4-05 round 4
+#   --idle-s   the idle case's window in seconds (default 600)
 # The run directory holds manifest.json (the cases and rounds asked for, the
 # commit, the binaries' SHA-256, the start time), written before the first
 # case, and a `complete` marker in every case directory once the case is
@@ -90,7 +106,7 @@
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy reanalyse=""
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy reanalyse="" idle_s=600 evict=on
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -104,6 +120,8 @@ while [ $# -gt 0 ]; do
     --prefix) prefix="$2"; shift 2 ;;
     --loop-codec) loop_codec="$2"; shift 2 ;;
     --reanalyse) reanalyse="$2"; shift 2 ;;
+    --idle-s) idle_s="$2"; shift 2 ;;
+    --evict) evict="$2"; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "crash-test: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -124,6 +142,7 @@ fi
 [[ "$port" =~ ^[0-9]+$ ]] || { echo "crash-test: --port needs a number" >&2; exit 2; }
 [[ "$prefix" =~ ^[a-z0-9]{1,8}$ ]] || { echo "crash-test: --prefix: 1 to 8 of [a-z0-9]" >&2; exit 2; }
 case "$loop_codec" in copy|prores) ;; *) echo "crash-test: --loop-codec: copy or prores" >&2; exit 2 ;; esac
+case "$evict" in on|off) ;; *) echo "crash-test: --evict: on or off" >&2; exit 2 ;; esac
 if [ "$input" != file ]; then
   echo "crash-test: NOT RUN: --input $input: only file input is built here (NDI input is card M4-12's)"
   exit 3
@@ -138,7 +157,8 @@ for g in $(echo "${only:-default}" | tr ',' ' '); do
     systemd) c="systemctl-restart systemctl-stop-start systemctl-kill-main" ;;
     vcore) c="vcore-kill vcore-stop" ;;
     clean) c="clean-restore" ;;
-    *) echo "crash-test: --only: render, control, supervisor, systemd, vcore or clean, or several comma separated" >&2; exit 2 ;;
+    idle) c="idle" ;;
+    *) echo "crash-test: --only: render, control, supervisor, systemd, vcore, clean or idle, or several comma separated" >&2; exit 2 ;;
   esac
   cases="${cases:+$cases }$c"
 done
@@ -184,8 +204,11 @@ clip_frames=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries 
 [[ "$clip_frames" =~ ^[0-9]+$ ]] && [ "$clip_frames" -gt 0 ] || not_run "ffprobe cannot count the frames of $clip"
 nr_cases=$(echo "$cases" | wc -w)
 per_round=25    # s: recovery, spacing and the 11 s minimum run, with room
+[[ "$idle_s" =~ ^[0-9]+$ ]] || { echo "crash-test: --idle-s needs a number" >&2; exit 2; }
 budget_s() { echo $(( $1 + rounds * per_round + 30 )); }  # preroll
+idle_budget_s() { echo $(( $1 + idle_s + 30 )); }  # preroll
 longest=$(budget_s 150)
+case " $cases " in *" idle "*) [ "$(idle_budget_s 150)" -le "$longest" ] || longest=$(idle_budget_s 150) ;; esac
 loop_frames=$(( longest * 60000 / 1001 + 600 ))
 if [ "$loop_codec" = copy ]; then
   frame_kb=$(( $(wc -c < "$clip") / clip_frames / 1024 + 1 ))
@@ -197,7 +220,7 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
 free_gb=$(df -Pk "$out" | awk 'NR == 2 { print int($4 / 1048576) }')
 # The loop, one case's ProRes output file (about 60 MB/s while it runs) and room.
-need_gb=$(( loop_gb + $(budget_s 150) * 60 / 1024 + 20 ))
+need_gb=$(( loop_gb + longest * 60 / 1024 + 20 ))
 [ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (the looped input and one case's output file); --loop-codec prores needs about a fifth"
 
 # --- the run directory -------------------------------------------------------------
@@ -389,6 +412,20 @@ fi
 t_loop=$SECONDS
 ffmpeg -hide_banner -loglevel error -nostdin -y -stream_loop $(( loop_frames / clip_frames + 1 )) -i "$src" -an -c copy "$out/loop.mov"
 log "input: $(( $(wc -c < "$out/loop.mov") / 1048576 )) MB written in $((SECONDS - t_loop)) s"
+# The loop is far larger than memory and read once front to back. Left to
+# the kernel, its pages fill the page cache and every other process's memory
+# is reclaimed around them (M4-05 round 4). With --evict on (the default) the
+# written loop leaves the cache, and a sidecar drops the pages the core has
+# read, 2 s behind its read offset, every 250 ms (D-068 j).
+if [ "$evict" = on ]; then
+  python3 "$repo/scripts/crash-test-sys.py" drop --file "$out/loop.mov"
+  python3 "$repo/scripts/crash-test-sys.py" evict --file "$out/loop.mov" --unit notele-video@1.service \
+    --out "$out/sys/evict.csv" --frame-bytes $(( frame_kb * 1024 )) &
+  sys_pids="$sys_pids $!"
+  log "input: eviction sidecar on (pid $!): the core's read pages leave the cache 2 s behind it"
+else
+  log "input: eviction sidecar off: the loop's pages stay in the page cache as the kernel likes"
+fi
 
 # --- units ---------------------------------------------------------------------------
 write_configs "$out/cases/baseline" 1 null
@@ -577,7 +614,18 @@ run_case() {
     return 1
   fi
   group=${name%%-*}
-  if [ "$name" != baseline ]; then
+  if [ "$name" = idle ]; then
+    # No event: one window of idle_s seconds, recorded like a round.
+    vp0=$(unit_pid notele-video@1.service)
+    vr0=$(unit_restarts notele-video@1.service)
+    t0i=$(stamp)
+    log "  case idle: ${idle_s} s with nothing happening"
+    sleep "$idle_s"
+    t1i=$(stamp)
+    vp1=$(unit_pid notele-video@1.service)
+    vr1=$(unit_restarts notele-video@1.service)
+    echo "idle,1,$t0i,$t1i,,$(pgrep -u "$uid" -x notele-render | head -n 1 || true),$(pgrep -u "$uid" -x notele-control | head -n 1 || true),$vp0,$vr0,$vp1,$vr1,1," >> "$cdir/rounds-raw.csv"
+  elif [ "$name" != baseline ]; then
     for k in $(seq 1 "$rounds"); do
       # Random 2 to 4 s after recovery; render and control only once the
       # child has run 11 s (SPEC §3.3: a run of 10 s resets the back-off).
@@ -633,7 +681,7 @@ for b in ("notele-video", "notele-supervisor", "notele-control", "notele-render"
     with open(os.path.join(bins, b), "rb") as f:
         sha[b] = hashlib.sha256(f.read()).hexdigest()
 with open(path, "w") as f:
-    json.dump({"cases": cases, "rounds": rounds, "head": head, "binaries": sha,
+    json.dump({"cases": cases, "rounds": rounds, "case_rounds": {"idle": 1}, "head": head, "binaries": sha,
                "start": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=1)
 PYEOF
 log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["cases"]), "cases x", m["rounds"], "rounds at", m["head"][:12])' "$out/manifest.json")"
@@ -653,7 +701,9 @@ preroll=$(( ${take_ready_s:-60} + 45 ))
 
 infra=0
 for c in $cases; do
-  run_case "$c" $(( $(budget_s "$preroll") * 60000 / 1001 )) "$out_kind" || { log "  case $c did not come up"; infra=1; }
+  b=$(budget_s "$preroll")
+  [ "$c" != idle ] || b=$(idle_budget_s "$preroll")
+  run_case "$c" $(( b * 60000 / 1001 )) "$out_kind" || { log "  case $c did not come up"; infra=1; }
 done
 
 rc=0

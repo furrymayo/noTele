@@ -229,6 +229,39 @@ def main():
         text = open(os.path.join(d, "summary.txt")).read()
         check("round 4: the summary counts the run's pressure seconds", "1 with memory or io pressure above 10 %" in text, text[-500:])
 
+        # Round 4: the idle case, one window whatever --rounds says, five
+        # ring-miss frames in it, beside a second of io pressure.
+        d = run_dir(tmp, "idle", ["idle"], 20)
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            json.dump({"cases": ["idle"], "rounds": 20, "case_rounds": {"idle": 1}}, f)
+        cdir = os.path.join(d, "cases", "idle")
+        w0, w1 = t_of(100), t_of(1300)
+        Run(1400, ren1, always, always).write(cdir, "idle", [{"round": 1, "t_event_ns": w0, "t_ref_ns": w1, "render_pid": 200}])
+        p = os.path.join(cdir, "report", "frames.csv")
+        rows = list(csv.reader(open(p)))
+        for x in rows[1:]:
+            if 700 <= int(x[0]) < 705:
+                x[10] = str(m.FLAG_RING_MISS | 1)
+        with open(p, "w", newline="") as f:
+            csv.writer(f).writerows(rows)
+        os.makedirs(os.path.join(d, "sys"))
+        with open(os.path.join(d, "sys", "sys.csv"), "w") as f:
+            f.write("mono_ns,mem_some_pct,mem_full_pct,io_some_pct,io_full_pct,pgscan_direct_s,pgsteal_direct_s,pgscan_kswapd_s,pgsteal_kswapd_s,mem_free_mb,cached_mb,read_mb_s,write_mb_s\n")
+            for k in range(0, 25):
+                t = T0 + k * S
+                hot = 40.0 if t <= t_of(700) < t + S else 0.0
+                f.write(f"{t},0,0,{hot},0,0,0,0,0,500,27000,322,0\n")
+        case = m.Case(cdir)
+        r = m.analyse_round(case, case.raw[0])
+        check("round 4: idle is reported, not gated", r["result"] == "reported", r)
+        check("round 4: idle counts its output and ring-miss frames", r.get("idle_frames") == 1201 and r.get("ring_miss_frames") == 5 and r.get("missed_frames") == 5, r)
+        check("round 4: idle counts its pressure seconds", r.get("pressure_seconds") == 1 and "io40" in r.get("pressure_detail", ""), r)
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("round 4: one idle window satisfies a 20-round manifest", rc == 0 and "INCOMPLETE" not in text, text[-800:])
+        check("round 4: the summary gives the idle numbers", "1201 output frames, 5 ring-miss (black), 5 missed, 1 seconds of pressure" in text, text[-800:])
+        check("round 4: and puts the ring-miss run beside the pressure", "5 in 1 runs, 1 of them within 1 s of a pressure second" in text and "io40" in text, text[-800:])
+
         # F6: a frozen supervisor. SIGSTOP at the event, the watchdog's kill
         # 2.8 s later (the journal), the graphics back 1.2 s after the kill.
         kill_k = ev_k + 168
