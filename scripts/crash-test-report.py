@@ -217,14 +217,20 @@ class Case:
         self.name = os.path.basename(cdir)
         self.frames = read_frames(os.path.join(cdir, "report", "frames.csv"))
         self.sample = read_sample(os.path.join(cdir, "sample.csv"))
-        # The core run that wrote frames.csv: the one whose heartbeat carried
-        # its last frame.
+        # The core run that wrote frames.csv: the one with the most heartbeats
+        # inside frames.csv's span of output times (a core beats once per
+        # output frame; its last beat, at STOPPED, carries no frame, and the
+        # sampler may miss the beat of the last frame itself).
         self.frames_run = None
         if self.frames:
-            last = self.frames[-1]
+            t0 = self.frames[0]["present_end"] or self.frames[0]["tick_actual"]
+            t1 = (self.frames[-1]["present_end"] or self.frames[-1]["tick_actual"]) + 5 * PERIOD_NS
+            per = {}
             for v in self.sample.get("vid", []):
-                if v["last_frame"] == last["frame"] and v["at"] and abs(v["at"] - last["present_end"]) < 5 * PERIOD_NS:
-                    self.frames_run = v["run"]
+                if v["at"] and t0 <= v["at"] <= t1 and v["run"] is not None:
+                    per[v["run"]] = per.get(v["run"], 0) + 1
+            if per:
+                self.frames_run = max(per, key=per.get)
         self.events = read_events(os.path.join(cdir, "supervisor-events.jsonl"))
         self.watchdog_kills = read_watchdog(os.path.join(cdir, "journal.json"))
         self.raw = []
@@ -511,8 +517,13 @@ def analyse_round(case, raw):
                 why.append(f"graphics changed: {len(bad)} output frames not fully shown (frames {bad[:8]}{' ...' if len(bad) > 8 else ''})")
             row["graphics_detail"] = f"{len(recs)} output frames, {len(recs) - len(bad)} fully shown, render pids {sorted(pids)}"
     else:
-        # F4, F6: the graphics outage from frames.csv.
-        outs, owhy = outages(case, t_ev, t_ev + RECOVERY_SCAN_NS)
+        # F4, F6: the graphics outage from frames.csv, up to 10 s after the
+        # event or to 250 ms before the next round's event, whichever is
+        # first (the frames after the render's last beat before that kill
+        # cannot be proven fully shown: the proof's grain is that beat).
+        nxt = int(raw.get("_next_event_ns") or 0)
+        scan_end = t_ev + RECOVERY_SCAN_NS if not nxt else min(t_ev + RECOVERY_SCAN_NS, nxt - MAX_GAP_NS["ren"])
+        outs, owhy = outages(case, t_ev, scan_end)
         if outs is None:
             if vcore:
                 row["graphics_detail"] = f"not measured: {owhy} (a killed core's records die with it)"
@@ -533,7 +544,7 @@ def analyse_round(case, raw):
                 back = outs[-1][1]
                 if None in gating:
                     if not vcore:
-                        why.append("graphics not fully back within 10 s of the event")
+                        why.append(f"graphics not fully back within {(scan_end - t_ev) / 1e9:.1f} s of the event (before the next one)")
                 elif not vcore and row["outage_ms"] > GRAPHICS_BACK_MS:
                     why.append(f"graphics outage {row['outage_ms']:.0f} ms (> {GRAPHICS_BACK_MS:.0f})")
                 if name == "supervisor-stop" and row.get("watchdog_kill_ms") is not None:
@@ -649,6 +660,12 @@ def analyse(run):
                 missing.append(f"{name}: round {k} recorded {n} times")
         for k in sorted(set(seen) - {str(k) for k in range(1, manifest["rounds"] + 1)}):
             missing.append(f"{name}: round {k!r} is not one the manifest asked for")
+        # Each round's analysis stops at the next round's event.
+        times = sorted(int(r["t_event_ns"]) for r in case.raw if r.get("t_event_ns", "").isdigit())
+        for raw in case.raw:
+            t = int(raw["t_event_ns"]) if raw.get("t_event_ns", "").isdigit() else 0
+            later = [x for x in times if x > t]
+            raw["_next_event_ns"] = str(later[0]) if later else ""
         for raw in case.raw:
             if raw.get("case") != name:
                 missing.append(f"{name}: a row for case {raw.get('case')!r}")
