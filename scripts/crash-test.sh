@@ -96,14 +96,16 @@
 #              this many seconds ahead of the core (default 0: none; measured
 #              and not used, it slowed the reads: STATUS, M4-05 round 4)
 #   --idle-s   the idle case's window in seconds (default 600)
-# The run directory holds manifest.json (the cases and rounds asked for, the
-# commit, the binaries' SHA-256, the start time), written before the first
-# case, and a `complete` marker in every case directory once the case is
-# over; the report requires exactly that inventory.
+# The run directory must be empty for a new run. It holds manifest.json
+# (the cases and rounds asked for, a unique attempt id, the commit, the
+# binaries' SHA-256, the start time), written before the first case, and a
+# `complete` marker in every case directory once the case is over; the
+# markers and every rounds-raw.csv row carry the attempt id, and the report
+# requires exactly that inventory of that attempt (review r5 R7).
 # Exit: 0 every round passed; 1 a round failed a threshold or lacked
 # evidence (rounds.csv says which), or the run does not hold the manifest's
 # rounds (exit 4 from the report: INCOMPLETE);
-# 2 usage; 3 NOT RUN (not Linux, no user systemd, a binary, tool or data
+# 2 usage (a non-empty --out included); 3 NOT RUN (not Linux, no user systemd, a binary, tool or data
 # file missing, another notele process or unit present, too little disk);
 # 4 infrastructure failure (the engine did not come up, TAKE was never
 # ready, the report could not be made); 130/143 interrupted.
@@ -226,6 +228,13 @@ fi
 loop_gb=$(( loop_frames * frame_kb / 1048576 + 1 ))
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
+# A new run starts in an empty directory (review r5 R7): old evidence there
+# could pass for this attempt's. --reanalyse reads an old one.
+if [ -n "$(ls -A "$out")" ]; then
+  echo "crash-test: --out $out is not empty: a new run needs an empty directory (--reanalyse reports an old one again)" >&2
+  exit 2
+fi
+attempt="$run_id-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 free_gb=$(df -Pk "$out" | awk 'NR == 2 { print int($4 / 1048576) }')
 # The loop, one case's ProRes output file (about 60 MB/s while it runs) and room.
 need_gb=$(( loop_gb + longest * 60 / 1024 + 20 ))
@@ -234,7 +243,7 @@ need_gb=$(( loop_gb + longest * 60 / 1024 + 20 ))
 # --- the run directory -------------------------------------------------------------
 mkdir -p "$out/config" "$out/units" "$out/sock" "$out/gfx" "$out/shows" "$out/cases"
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$out/crash-test.log"; }
-log "crash-test: run $run_id, $(git -C "$repo" rev-parse --short=12 HEAD 2> /dev/null || echo "revision unknown"), $rounds rounds of: $cases"
+log "crash-test: run $run_id, attempt $attempt, $(git -C "$repo" rev-parse --short=12 HEAD 2> /dev/null || echo "revision unknown"), $rounds rounds of: $cases"
 log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
 token="$out/control.token"
 (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$token"; echo >> "$token")
@@ -599,7 +608,7 @@ one_round() {
   sleep 6   # the analysis window runs to 5 s after the event
   vp1=$(unit_pid notele-video@1.service)
   vr1=$(unit_restarts notele-video@1.service)
-  echo "$name,$k,$t_ev,$t_ref,${target:-},${oldr:-},${oldc:-},$vp0,$vr0,$vp1,$vr1,$ok,${note:-}" >> "$cdir/rounds-raw.csv"
+  echo "$name,$k,$t_ev,$t_ref,${target:-},${oldr:-},${oldc:-},$vp0,$vr0,$vp1,$vr1,$ok,$attempt,${note:-}" >> "$cdir/rounds-raw.csv"
   log "  $name round $k: recovered $([ "$ok" -eq 1 ] && echo yes || echo NO)${note:+ ($note)}; core pid $vp0 -> $vp1, restarts $vr0 -> $vr1"
 }
 
@@ -607,7 +616,7 @@ one_round() {
 run_case() {
   local name=$1 frames=$2 kind=$3 cdir="$out/cases/$1" t_start t_end k s gap group
   mkdir -p "$cdir/report"
-  echo "case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,note" > "$cdir/rounds-raw.csv"
+  echo "case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,attempt,note" > "$cdir/rounds-raw.csv"
   write_configs "$cdir" "$frames" "$kind"
   rm -f "$out/control-state.json" "$state_token"
   log "case $name: $frames frames ($(( frames * 1001 / 60000 )) s), output $kind"
@@ -616,7 +625,7 @@ run_case() {
   echo "$name $frames $kind $(stamp)" > "$cdir/case.txt"
   if ! up "$cdir" "$([ "$name" = baseline ] && echo 0 || echo 1)"; then
     echo "up_failed" >> "$cdir/case.txt"
-    echo "up_failed" > "$cdir/complete"
+    echo "up_failed $attempt" > "$cdir/complete"
     systemctl --user stop notele.target > /dev/null 2>&1 || true
     [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
     sampler_pid=""
@@ -633,7 +642,7 @@ run_case() {
     t1i=$(stamp)
     vp1=$(unit_pid notele-video@1.service)
     vr1=$(unit_restarts notele-video@1.service)
-    echo "idle,1,$t0i,$t1i,,$(pgrep -u "$uid" -x notele-render | head -n 1 || true),$(pgrep -u "$uid" -x notele-control | head -n 1 || true),$vp0,$vr0,$vp1,$vr1,1," >> "$cdir/rounds-raw.csv"
+    echo "idle,1,$t0i,$t1i,,$(pgrep -u "$uid" -x notele-render | head -n 1 || true),$(pgrep -u "$uid" -x notele-control | head -n 1 || true),$vp0,$vr0,$vp1,$vr1,1,$attempt," >> "$cdir/rounds-raw.csv"
   elif [ "$name" != baseline ]; then
     for k in $(seq 1 "$rounds"); do
       # Random 2 to 4 s after recovery; render and control only once the
@@ -675,22 +684,22 @@ run_case() {
     --no-pager > "$cdir/journal.json" 2> /dev/null || true
   [ -s "$cdir/report/frames.csv" ] || log "  case $name: no frames.csv (the analysis falls back to the sampler)"
   echo "take_ready_s ${take_ready_s:-}" >> "$cdir/case.txt"
-  echo "done" > "$cdir/complete"
+  echo "done $attempt" > "$cdir/complete"
   # Wait until nothing of ours runs before the next case.
   for _ in $(seq 1 50); do pgrep -u "$uid" '^notele-' > /dev/null || break; sleep 0.2; done
   return 0
 }
 
 # --- the run's inventory, before the first case (review r3 F8) ------------------------
-python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" $cases <<'PYEOF'
+python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" "$attempt" $cases <<'PYEOF'
 import datetime, hashlib, json, os, sys
-path, rounds, head, bins, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]
+path, rounds, head, bins, attempt, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]
 sha = {}
 for b in ("notele-video", "notele-supervisor", "notele-control", "notele-render"):
     with open(os.path.join(bins, b), "rb") as f:
         sha[b] = hashlib.sha256(f.read()).hexdigest()
 with open(path, "w") as f:
-    json.dump({"cases": cases, "rounds": rounds, "case_rounds": {"idle": 1}, "head": head, "binaries": sha,
+    json.dump({"cases": cases, "rounds": rounds, "attempt": attempt, "case_rounds": {"idle": 1}, "head": head, "binaries": sha,
                "start": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=1)
 PYEOF
 log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["cases"]), "cases x", m["rounds"], "rounds at", m["head"][:12])' "$out/manifest.json")"

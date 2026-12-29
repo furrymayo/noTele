@@ -37,6 +37,7 @@ P = m.PERIOD_NS
 S = 1_000_000_000
 T0 = 100 * S
 CORE, RUN = 100, 77
+ATTEMPT = "20261229T000000Z-selftest01"
 FAILS = []
 
 
@@ -101,18 +102,19 @@ class Run:
                     w.writerow([k, k + 3, t, t, 0 if used else 2, t, t, t, t, t, 0, 0])
         with open(os.path.join(cdir, "rounds-raw.csv"), "w", newline="") as f:
             cols = ["case", "round", "t_event_ns", "t_ref_ns", "target_pid", "render_pid", "control_pid",
-                    "core_pid_before", "core_nrestarts_before", "core_pid_after", "core_nrestarts_after", "recovered", "note"]
+                    "core_pid_before", "core_nrestarts_before", "core_pid_after", "core_nrestarts_after", "recovered", "attempt", "note"]
             w = csv.DictWriter(f, fieldnames=cols)
             w.writeheader()
             for r in raws:
                 w.writerow({"case": name, "target_pid": "", "control_pid": "300", "core_pid_before": CORE, "core_nrestarts_before": 0,
-                            "core_pid_after": CORE, "core_nrestarts_after": 0, "recovered": 1, "note": "", **r})
+                            "core_pid_after": CORE, "core_nrestarts_after": 0, "recovered": 1, "attempt": ATTEMPT, "note": "", **r})
         with open(os.path.join(cdir, "journal.json"), "w") as f:
             for k in journal_kills:
                 f.write(json.dumps({"MESSAGE": "notele-supervisor.service: Watchdog timeout (limit 3s)!", "USER_UNIT": "notele-supervisor.service",
                                     "__MONOTONIC_TIMESTAMP": str(k // 1000)}) + "\n")
         if complete:
-            open(os.path.join(cdir, "complete"), "w").close()
+            with open(os.path.join(cdir, "complete"), "w") as f:
+                f.write(f"done {ATTEMPT}\n")
 
 
 def run_dir(tmp, tag, cases, rounds, manifest=True):
@@ -120,7 +122,7 @@ def run_dir(tmp, tag, cases, rounds, manifest=True):
     os.makedirs(os.path.join(d, "cases"), exist_ok=True)
     if manifest:
         with open(os.path.join(d, "manifest.json"), "w") as f:
-            json.dump({"cases": cases, "rounds": rounds}, f)
+            json.dump({"cases": cases, "rounds": rounds, "attempt": ATTEMPT}, f)
     return d
 
 
@@ -233,7 +235,7 @@ def main():
         # ring-miss frames in it, beside a second of io pressure.
         d = run_dir(tmp, "idle", ["idle"], 20)
         with open(os.path.join(d, "manifest.json"), "w") as f:
-            json.dump({"cases": ["idle"], "rounds": 20, "case_rounds": {"idle": 1}}, f)
+            json.dump({"cases": ["idle"], "rounds": 20, "attempt": ATTEMPT, "case_rounds": {"idle": 1}}, f)
         cdir = os.path.join(d, "cases", "idle")
         w0, w1 = t_of(100), t_of(1300)
         Run(1400, ren1, always, always).write(cdir, "idle", [{"round": 1, "t_event_ns": w0, "t_ref_ns": w1, "render_pid": 200}])
@@ -330,6 +332,98 @@ def main():
         rc = m.analyse(d)
         text = open(os.path.join(d, "summary.txt")).read()
         check("F8 an old run's manifest is rebuilt from crash-test.log and flagged", rc == 0 and "reconstructed from crash-test.log" in text, (rc, text[-400:]))
+
+        # R5 (review r5): a lost first or last tick of the window is a
+        # missed frame, not a shorter window; the core's own counters count.
+        def edited(tag, name, drop=(), slipped_from=None, upto=None):
+            d = run_dir(tmp, tag, [name], 1)
+            cdir = os.path.join(d, "cases", name)
+            Run(upto or ev_k + 1000, ren1, always, always).write(cdir, name, [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            fp = os.path.join(cdir, "report", "frames.csv")
+            rows = list(csv.reader(open(fp)))
+            keep = [rows[0]] + [x for x in rows[1:] if int(x[0]) not in drop]
+            with open(fp, "w", newline="") as f:
+                csv.writer(f).writerows(keep)
+            if slipped_from is not None:
+                sp = os.path.join(cdir, "sample.csv")
+                srows = list(csv.reader(open(sp)))
+                for x in srows[1:]:
+                    if x[1] == "vid" and int(x[0]) >= t_of(slipped_from):
+                        x[8 + m.V_SLIPPED] = "1"
+                with open(sp, "w", newline="") as f:
+                    csv.writer(f).writerows(srows)
+            case = m.Case(cdir)
+            return m.analyse_round(case, case.raw[0])
+
+        w0_k = ev_k - 59    # the first tick at or after event - 1 s (59.94 Hz)
+        r = edited("r5first", "control-kill", drop={w0_k}, slipped_from=w0_k)
+        check("R5 a lost first tick of the window fails", r["result"] == "fail" and r["missed_frames"] >= 1, r)
+        w1_k = ev_k + 299   # the last tick at or before event + 5 s
+        r = edited("r5last", "control-kill", drop={w1_k})
+        check("R5 a lost last tick of the window fails", r["result"] == "fail" and r["missed_frames"] == 1 and "1 missing ticks" in r["missed_detail"], r)
+        r = edited("r5slip", "control-kill", slipped_from=ev_k + 100)
+        check("R5 the core's own slip counter rising fails a clean frames.csv", r["result"] == "fail" and "core's own counters rose by 1" in r["missed_detail"], r)
+        r = edited("r5trunc", "control-kill", upto=ev_k + 300)
+        check("R5 frames.csv ending before the window's edge is incomplete", r["result"] == "incomplete" and "past both edges" in r["why_failed"], r)
+        r = edited("r5ok", "control-kill")
+        check("R5 every tick present and the counters flat passes", r["result"] == "pass" and r["missed_frames"] == 0, r)
+
+        # R6 (review r5): a frozen supervisor without the journal's kill is
+        # incomplete, with or without a supervisor_start event.
+        for tag, start in (("r6start", True), ("r6none", False)):
+            d = run_dir(tmp, tag, ["supervisor-stop"], 1)
+            cdir = os.path.join(d, "cases", "supervisor-stop")
+            Run(1800, lambda k: 200 if k < ev_k + 270 else 201, always,
+                lambda k: k < ev_k + 156 or (ev_k + 210 <= k < ev_k + 270) or k >= ev_k + 300).write(
+                cdir, "supervisor-stop", [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            os.remove(os.path.join(cdir, "journal.json"))
+            if start:
+                with open(os.path.join(cdir, "supervisor-events.jsonl"), "w") as f:
+                    f.write(json.dumps({"t_ns": t_of(ev_k + 300), "event": "supervisor_start"}) + "\n")
+            case = m.Case(cdir)
+            r = m.analyse_round(case, case.raw[0])
+            check(f"R6 no watchdog kill in the journal ({'with' if start else 'no'} supervisor_start) is incomplete",
+                  r["result"] == "incomplete" and "graphics through the freeze not shown" in r["why_failed"], r)
+
+        # R7 (review r5): evidence of another attempt never counts.
+        d = run_dir(tmp, "r7old", [], 0, manifest=False)
+        cdir = os.path.join(d, "cases", "control-kill")
+        Run(ev_k + 400, ren1, always, always).write(cdir, "control-kill",
+                                                   [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}], complete=False)
+        with open(os.path.join(cdir, "case.txt"), "w") as f:
+            f.write("control-kill 1000 null 1\ntake_ready_s 15\n")
+        with open(os.path.join(d, "crash-test.log"), "w") as f:
+            f.write("03:00:00 crash-test: run old, b46d97c, 1 rounds of: control-kill\n"
+                    "04:00:00 crash-test: run second, b46d97c, 20 rounds of: control-kill render-kill\n")
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("R7 a pre-manifest directory with two run banners is INCOMPLETE (ambiguous attempts)", rc == 4 and "ambiguous attempts" in text, (rc, text[-300:]))
+        d = run_dir(tmp, "r7marker", ["control-kill"], 1)
+        cdir = os.path.join(d, "cases", "control-kill")
+        Run(ev_k + 400, ren1, always, always).write(cdir, "control-kill", [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+        with open(os.path.join(cdir, "complete"), "w") as f:
+            f.write("done 20261228T000000Z-older\n")
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("R7 a complete marker of another attempt is INCOMPLETE", rc == 4 and "not this attempt's" in text, (rc, text[-300:]))
+        d = run_dir(tmp, "r7rows", ["control-kill"], 1)
+        cdir = os.path.join(d, "cases", "control-kill")
+        Run(ev_k + 400, ren1, always, always).write(cdir, "control-kill", [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200, "attempt": "other"}])
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("R7 rounds-raw rows of another attempt are INCOMPLETE", rc == 4 and "rows of another attempt" in text, (rc, text[-300:]))
+        d = run_dir(tmp, "r7pre", ["control-kill"], 1)
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            json.dump({"cases": ["control-kill"], "rounds": 1}, f)
+        cdir = os.path.join(d, "cases", "control-kill")
+        Run(ev_k + 400, ren1, always, always).write(cdir, "control-kill", [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+        rc = m.analyse(d)
+        check("R7 a manifest without an attempt id and no crash-test.log is INCOMPLETE", rc == 4, rc)
+        with open(os.path.join(d, "crash-test.log"), "w") as f:
+            f.write("05:00:00 crash-test: run r4, 98dd3e7, 1 rounds of: control-kill\n")
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("R7 ... and with exactly one run banner it is accepted, flagged", rc == 0 and "no attempt id" in text, (rc, text[-300:]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if FAILS:
