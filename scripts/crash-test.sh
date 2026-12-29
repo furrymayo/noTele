@@ -72,7 +72,7 @@
 # Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
 #          [--input file] [--bin-dir <dir>] [--clip <clip.mov>] [--out <dir>]
 #          [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
-#          [--evict on|off] [--ahead-s <s>] [--idle-s <s>]
+#          [--evict on|off] [--idle-s <s>]
 #        scripts/crash-test.sh --reanalyse <run dir>
 #   --reanalyse  only the report again on a finished run directory (any
 #              host; starts nothing); a run made before manifest.json existed
@@ -92,9 +92,6 @@
 #              about 1 % of frames (2026-12-28 development runs)
 #   --evict    on (default) or off: the eviction sidecar (step 2); off is the
 #              rig as it was before M4-05 round 4
-#   --ahead-s  with --evict on: the sidecar also has the kernel read the loop
-#              this many seconds ahead of the core (default 0: none; measured
-#              and not used, it slowed the reads: STATUS, M4-05 round 4)
 #   --idle-s   the idle case's window in seconds (default 600)
 # The run directory must be empty for a new run. It holds manifest.json
 # (the cases and rounds asked for, a unique attempt id, the commit, the
@@ -111,7 +108,7 @@
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy reanalyse="" idle_s=600 evict=on ahead_s=0
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy reanalyse="" idle_s=600 evict=on
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -127,7 +124,6 @@ while [ $# -gt 0 ]; do
     --reanalyse) reanalyse="$2"; shift 2 ;;
     --idle-s) idle_s="$2"; shift 2 ;;
     --evict) evict="$2"; shift 2 ;;
-    --ahead-s) ahead_s="$2"; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "crash-test: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -149,7 +145,6 @@ fi
 [[ "$prefix" =~ ^[a-z0-9]{1,8}$ ]] || { echo "crash-test: --prefix: 1 to 8 of [a-z0-9]" >&2; exit 2; }
 case "$loop_codec" in copy|prores) ;; *) echo "crash-test: --loop-codec: copy or prores" >&2; exit 2 ;; esac
 case "$evict" in on|off) ;; *) echo "crash-test: --evict: on or off" >&2; exit 2 ;; esac
-[[ "$ahead_s" =~ ^[0-9]+$ ]] || { echo "crash-test: --ahead-s needs a whole number of seconds" >&2; exit 2; }
 if [ "$input" != file ]; then
   echo "crash-test: NOT RUN: --input $input: only file input is built here (NDI input is card M4-12's)"
   exit 3
@@ -411,7 +406,7 @@ trap 'exit 130' INT
 # "some" pressure above 10 % beside the rounds it overlaps), and vmstat's own
 # view (vmstat.log).
 mkdir -p "$out/sys"
-python3 "$repo/scripts/crash-test-sys.py" sample "$out/sys/sys.csv" &
+python3 "$repo/scripts/crash-test-sys.py" sample "$out/sys/sys.csv" --parent $$ &
 sys_pids="$sys_pids $!"
 if command -v vmstat > /dev/null 2>&1; then
   vmstat -t -w 1 > "$out/sys/vmstat.log" 2>&1 &
@@ -434,13 +429,14 @@ log "input: $(( $(wc -c < "$out/loop.mov") / 1048576 )) MB written in $((SECONDS
 # the kernel, its pages fill the page cache and every other process's memory
 # is reclaimed around them (M4-05 round 4). With --evict on (the default) the
 # written loop leaves the cache, and a sidecar drops the pages the core has
-# read, 2 s behind its read offset, every 250 ms (D-068 j).
+# read, 2 s behind the slowest of its descriptors that read steadily, every
+# 250 ms, and stops when this shell does (D-068 j, review r5 R9).
 if [ "$evict" = on ]; then
   python3 "$repo/scripts/crash-test-sys.py" drop --file "$out/loop.mov"
   python3 "$repo/scripts/crash-test-sys.py" evict --file "$out/loop.mov" --unit notele-video@1.service \
-    --out "$out/sys/evict.csv" --frame-bytes $(( frame_kb * 1024 )) --ahead-s "$ahead_s" &
+    --out "$out/sys/evict.csv" --frame-bytes $(( frame_kb * 1024 )) --parent $$ &
   sys_pids="$sys_pids $!"
-  log "input: eviction sidecar on (pid $!): the core's read pages leave the cache 2 s behind it; read ahead ${ahead_s} s"
+  log "input: eviction sidecar on (pid $!): the core's read pages leave the cache 2 s behind its slowest steady reader"
 else
   log "input: eviction sidecar off: the loop's pages stay in the page cache as the kernel likes"
 fi
