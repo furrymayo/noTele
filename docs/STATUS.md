@@ -2004,3 +2004,37 @@ The development GPUs are Blackwell (RTX 5070 and 5080, compute capability 12.0).
 - NDI audio from a sender that sends non-interleaved audio (above), and a clean `ndi-loop.sh` verdict (its `record-ndi` check failed twice).
 - Anything on air. **The hardwood keyer (M2-15) is not merged, so nothing keys under players. There is no supervisor (M4-05) yet, so a crash does not recover.** On Caleb's court footage the fixed-pose gate correctly shows nothing (D-054); only synthetic venues show a graphic, and the live camera above correctly showed none.
 - Target-class timings (SPEC §5.3), which are M4-06's.
+
+## M4-05: supervisor, systemd units, control live state, crash test (card M4-05, D-067, 2026-12-28)
+
+Built on branch `m4/supervisor` (design D-067, declared before the build):
+
+- **`notele-supervisor`** (`crates/engine/src/supervisor/`, binary `notele-supervisor`): spawns control and one render per channel; exit by `Child::try_wait` every 5 ms; hung by a heartbeat with the child's own pid older than 250 ms (render) or 1 s (control), or no heartbeat within `start_grace_ms` (default 20 s), then `SIGKILL` and reaped without waiting; back-off 0.5 / 1 / 2 / 5 s for quick exits, reset after a 10 s run; `restart_storm` at the third restart in 60 s; a render that exits after its core's `RunId` changed restarts without back-off once the core is live; renders start only on a live core; the cores watched read-only (`vcore_stale`, `vcore_restarted`, `vcore_absent`); `READY=1` and `WATCHDOG=1` (500 ms) to systemd; status block `/<prefix>-st-sup` (counters in `supervisor::run::counter`); one JSON line per event to the journal and the events file. Subcommands `clock`, `sample` (the crash test's heartbeat recorder) and `stand-in` (a GPU-free fake child for tests). The rules are pure functions tested on a virtual clock; `crates/engine/tests/supervisor.rs` runs real children (exit and restart with and without the back-off, `SIGSTOP` killed as hung in 250–300 ms, no first beat killed at the grace, renders waiting for a live core).
+- **Render status counters 9 and 10**: frames committed by their deadline with every taken graphic at full gain (gate alpha and take fade both 1) and the newest such `FrameId` + 1 (SPEC §17.2).
+- **Control live state** (`[state] file`, `crates/api/src/live.rs`): written atomically after every change of what is taken or the output mode, before the reply and outside the hub lock; restored at start only onto the same show name and digest (new: `LoadedShow::digest`), else `state_not_restored` and the file overwritten with the start state; a restored take is not held by `gpu_settling`; a restored CLEAN is sent to the core again; a failed write raises `state_not_saved`.
+- **Units** (`deploy/systemd/`), **`scripts/install-units.sh`**, **`scripts/check-units.sh`** (the static part of T-CRASH, with `systemd-analyze verify` where the host has it) and **`scripts/check-units-selftest.sh`** (one broken copy per rule, the installer's refusals), both in `ci-local.sh` part unit.
+- **`scripts/crash-test.sh`** with **`scripts/crash-test-report.py`** (T-CRASH on file I/O; `--only vcore` for the D-067 h probe). The input is the synthetic clip looped with `-c copy` (5.5 MB a frame of v210: about 75 GB for 2 rounds and 200 GB for 20, written at about 250 MB/s on the first-use workstation); `--loop-codec prores` (ProRes 422 HQ, 1 MB a frame) exists but its decode in the core made the render late on about 1 % of frames there (100 late frames in 124 s against 2 in 125 s with the `-c copy` loop), degrading it every 5 to 10 s.
+
+Results: **target-class T-CRASH results are pending franky's 20-round run on the first-use workstation** (`bash scripts/crash-test.sh --rounds 20 --systemd`, then `--only vcore`); franky fills the numbers here and the D-067 h decision in docs/DECISIONS.md.
+
+Development runs while building the test (developer evidence, first-use workstation, 2 rounds per case, output `null` because the baseline's ProRes file output was late; **not the proof**):
+
+| case | input | rounds passed | restart ms (to the new child's first beat) | graphics back ms |
+|---|---|---|---|---|
+| render-kill, render-stop | ProRes loop | 4 / 4 | 362–546 | 797–1986 |
+| control-kill, control-stop | `-c copy` loop | 4 / 4 | 15–18 (kill), 969–990 (stop: 1 s hung limit) | unchanged in every round |
+| supervisor-kill, supervisor-stop | `-c copy` loop | 2 / 4 | 668–800 (render); systemd restarted the supervisor 326 ms after a kill and its watchdog killed a frozen one 2825–2997 ms after `SIGSTOP` | 1088–1119 when the new render did not degrade, 2086–2218 when it did (the two failures) |
+| systemctl restart, stop and start, kill main | ProRes loop | 5 / 6 | 325–587 | 991–1778; 2341 (the failure) |
+| vcore-kill (reported) | ProRes loop | 2 reported | render re-attached 1133–1136 ms after the new core's first frame | 1812–2814; **output gap 237–240 ms** |
+| vcore-stop, 1 s (reported) | ProRes loop | 2 reported | — | 1809–1825; `vcore_stale` **245–247 ms** after `SIGSTOP` |
+
+In every non-vcore round: zero missed output frames in [event − 1 s, event + 5 s] (from `frames.csv`) and the core's pid, `RunId` and `NRestarts` unchanged.
+
+What decides the 2 s graphics threshold here: **a new render misses its first two or three frames** (its first use of the GPU pipeline); three misses within a second enter the render's degraded state (SPEC §5.4, R2), which holds graphics off for 1 s. Without that hold, graphics were back in 0.8–1.1 s; with it, in 1.8–2.3 s. The 20-round run will therefore fail some render, supervisor and systemd rounds on this host unless the render's start-up stops tripping R2 (a render card's change, proposed in the handoff; not made here). With the ProRes loop the render was also late on about 1 % of frames throughout (its decode in the core) and degraded every 5 to 10 s, which failed both control-kill rounds of a first run for a reason that was not the event; the `-c copy` loop removed that (2 late frames in 125 s).
+
+Not done here, on purpose or for later:
+
+- The supervisor's alarms go to its journal and events file only; control's API does not show them yet (SPEC §17.2 "alarms go to the control API and the logs": a follow-up card).
+- Analysis is not supervised yet (M4-03); its counter in the status block stays 0.
+- The supervisor unit is ordered `After=` the go-live gate (D-067 f), so bring-up waits for the gate's 10 s window; a failed gate unit is started again with every supervisor restart (systemd pulls a failed `Wants=` unit in again), which adds the gate's window to that restart.
+- On the bench box a user manager runs only while the account has a session, and logind's `RemoveIPC=yes` deletes the account's shared memory when its last session ends: keep a session open for a run (RUNBOOK §6).
