@@ -2116,6 +2116,8 @@ Round 6 (re-review 3, findings N1 to N8, franky's decisions):
 - **The sidecar** (N6, N7): every descriptor open on the input bounds what it evicts, paused or not; an unreadable start time suspends it; the seek rule is called a heuristic; its MainPID query is bounded at 0.5 s and reaped, and it exits within a second of its parent.
 - **D-048** has a dated amendment for the 21 min unit timeout (N8); D-068's amendment has further lines for (i) and (j).
 
+Round 7 (re-review 4, findings N9 to N11): a short or malformed sampler row no longer disappears (a window overlapping it is incomplete, and a counter that is not a number no longer crashes the report) (N9); a sidecar descriptor whose stat or fdinfo cannot be read suspends eviction instead of leaving the bound (N10); the hung-MainPID test now really hangs, is killed by the timeout and has a negative control (N11).
+
 Not done here, on purpose or for later:
 
 - The supervisor's alarms go to its journal and events file only; control's API does not show them yet (SPEC §17.2 "alarms go to the control API and the logs": a follow-up card).
