@@ -23,6 +23,7 @@ pub mod ndi;
 
 pub mod mov;
 pub mod sim;
+pub mod trace;
 pub mod v210;
 
 /// Most data bytes in one ancillary packet (SMPTE ST 291-1: the `len`

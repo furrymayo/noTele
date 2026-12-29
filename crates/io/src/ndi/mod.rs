@@ -674,6 +674,7 @@ pub(crate) fn open_receiver(
     opts: &OpenOptions,
     video: &gst_app::AppSink,
     tap: AudioTap,
+    trace: Option<&crate::trace::Trace>,
 ) -> Result<gst::Pipeline, IoError> {
     if let Availability::Unavailable(why) = availability() {
         return Err(IoError::Device(format!("NDI unavailable: {why}")));
@@ -703,6 +704,34 @@ pub(crate) fn open_receiver(
     }
     src.link(&demux)
         .map_err(|e| IoError::Device(format!("linking ndisrc: {e}")))?;
+    // The input trace (D-069 b): `recv` out of ndisrc, `demux` on the video
+    // pad below, `sink` at the video appsink. ndisrcdemux has no thread of
+    // its own, so all three run on ndisrc's streaming thread.
+    if let Some(t) = trace {
+        use crate::file::{ProbeA, add_trace_probe};
+        use crate::trace::TraceStage;
+        if let Some(p) = src.static_pad("src") {
+            add_trace_probe(
+                &p,
+                t,
+                TraceStage::Recv,
+                ProbeA::Pts,
+                None,
+                "ndisrc's streaming thread",
+            );
+        }
+        if let Some(p) = video.static_pad("sink") {
+            add_trace_probe(
+                &p,
+                t,
+                TraceStage::Sink,
+                ProbeA::Pts,
+                None,
+                "the video appsink's arrival",
+            );
+        }
+    }
+    let demux_trace = trace.cloned();
 
     // The video pad goes to the video appsink; the audio pad to the tap, so
     // the demuxer never stalls on an unlinked pad.
@@ -713,6 +742,16 @@ pub(crate) fn open_receiver(
             return;
         };
         if pad.name() == "video" {
+            if let Some(t) = &demux_trace {
+                crate::file::add_trace_probe(
+                    pad,
+                    t,
+                    crate::trace::TraceStage::Demux,
+                    crate::file::ProbeA::Pts,
+                    None,
+                    "",
+                );
+            }
             if let Some(sp) = sink.static_pad("sink")
                 && !sp.is_linked()
             {
@@ -764,7 +803,13 @@ impl NdiInput {
     pub fn open(sender: &SenderRef, opts: &OpenOptions) -> Result<NdiInput, IoError> {
         let sink = appsink();
         let audio = Arc::new(AudioCounter::default());
-        let pipeline = open_receiver(sender, opts, &sink, AudioTap::Count(Arc::clone(&audio)))?;
+        let pipeline = open_receiver(
+            sender,
+            opts,
+            &sink,
+            AudioTap::Count(Arc::clone(&audio)),
+            None,
+        )?;
         Ok(NdiInput {
             pipeline,
             sink,

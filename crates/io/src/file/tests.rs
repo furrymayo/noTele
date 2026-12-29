@@ -314,6 +314,91 @@ fn prores_round_trip_delivers_every_frame() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The input trace (D-069 b) on both codecs: every stage the file
+/// pipeline has records each frame once, the demuxer's records come from
+/// the thread that reads, the converter's from another (the multiqueue's),
+/// and every capture is one `pull` on the calling thread, the end of the
+/// stream included. The header names the element each probe sits on.
+#[test]
+fn traced_file_input_records_every_stage() {
+    use crate::trace::{Trace, TraceStage, pull};
+    use std::collections::HashMap;
+
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    fn mono() -> u64 {
+        T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+    let d = scratch("traced");
+    for (codec, name) in [(FileCodec::V210, "v210"), (FileCodec::ProresHq, "prores")] {
+        let path = d.join(format!("{name}.mov"));
+        write_frames(&path, codec, 31);
+        let trace = Trace::new(4096, mono);
+        let me = trace.register_current_thread("test");
+        let mut input = FileInput::open_traced(&path, Some(trace.clone())).unwrap();
+        assert_eq!(read_all(&mut input, |_, _| {}).unwrap(), 31);
+        drop(input);
+        let mut recs = Vec::new();
+        trace.drain(&mut recs);
+        assert_eq!(trace.dropped(), 0);
+        let mut by: HashMap<TraceStage, Vec<&crate::trace::TraceRecord>> = HashMap::new();
+        for r in &recs {
+            by.entry(r.stage).or_default().push(r);
+        }
+        let n = |s: TraceStage| by.get(&s).map_or(0, Vec::len);
+        let raw = input_is_raw(&path);
+        eprintln!(
+            "{name} (raw {raw}): {:?}",
+            TraceStage::ALL.map(|s| (s.name(), n(s)))
+        );
+        assert!(n(TraceStage::Read) >= 31, "{name}: every frame is read");
+        assert_eq!(n(TraceStage::Demux), 31, "{name}");
+        assert_eq!(n(TraceStage::DecOut), 31, "{name}");
+        assert_eq!(n(TraceStage::DecIn), if raw { 0 } else { 31 }, "{name}");
+        assert_eq!(n(TraceStage::Conv), 31, "{name}");
+        let pulls = &by[&TraceStage::Pull];
+        assert_eq!(pulls.len(), 32, "{name}: 31 frames and the end");
+        assert!(
+            pulls[..31]
+                .iter()
+                .all(|r| r.b == pull::TAKEN && r.tid == me)
+        );
+        assert_eq!(pulls[31].b, pull::END);
+        let tid = |s: TraceStage| by[&s][0].tid;
+        // The first reads are typefind's (its own thread, while decodebin
+        // autoplugs); the frames are read by the demuxer, which pulls.
+        let last_read = by[&TraceStage::Read].last().map(|r| r.tid);
+        assert_eq!(last_read, Some(tid(TraceStage::Demux)), "{name}");
+        assert_ne!(tid(TraceStage::Demux), tid(TraceStage::Conv), "{name}");
+        assert_eq!(tid(TraceStage::DecOut), tid(TraceStage::Conv), "{name}");
+        // PTS of frame k on every decoded stage, in order.
+        for s in [TraceStage::DecOut, TraceStage::Conv] {
+            for (k, r) in by[&s].iter().enumerate() {
+                assert_eq!(r.a, frame_pts_ns(k as u64, FORMAT.rate), "{name} {s:?} {k}");
+            }
+        }
+        let notes = trace_notes(&trace, &d.join(format!("{name}.csv")));
+        assert!(notes.contains("probe read: src:src (filesrc)"), "{notes}");
+        assert!(
+            notes.contains("probe conv: convert:src (videoconvert)"),
+            "{notes}"
+        );
+        assert!(notes.contains("probe demux: qtdemux"), "{notes}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Whether decodebin found no decoder for this file (raw video).
+fn input_is_raw(path: &std::path::Path) -> bool {
+    FileInput::open(path).unwrap().info().decoder == "none (raw video)"
+}
+
+/// The trace's notes as its writer's header has them.
+fn trace_notes(trace: &crate::trace::Trace, csv: &std::path::Path) -> String {
+    let w = trace.start_writer(csv).unwrap();
+    w.finish().unwrap();
+    std::fs::read_to_string(csv).unwrap()
+}
+
 /// Files that are not the house format are refused at open, never
 /// converted.
 #[test]

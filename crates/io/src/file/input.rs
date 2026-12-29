@@ -1,9 +1,10 @@
 //! [`FileInput`]: a file decoded through GStreamer into `Planar16` frames.
 
 use super::{
-    FORMAT, FRAME_BYTES, StreamFormat, clock, frame_index_at, init, is_hardware, klass, make,
-    mono_now, pending_error, plane_rows, wait_state,
+    FORMAT, FRAME_BYTES, ProbeA, StreamFormat, add_trace_probe, clock, frame_index_at, init,
+    is_hardware, klass, make, mono_now, pending_error, plane_rows, wait_state,
 };
+use crate::trace::{Trace, TraceStage, pull};
 use crate::{CaptureInfo, FrameBufMut, IoError, SignalStatus, VideoInput};
 use gstreamer as gst;
 use gstreamer::glib;
@@ -12,7 +13,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use notele_core::video::{AudioFormat, PixelLayout, VideoFormat};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +54,8 @@ pub struct FileInput {
     delivered: u64,
     first_pts: Option<u64>,
     finished: bool,
+    /// The input trace (D-069), when configured: `pull` records here.
+    trace: Option<Trace>,
 }
 
 impl FileInput {
@@ -62,6 +65,16 @@ impl FileInput {
     /// difference; nothing is converted except the memory layout (for
     /// example v210 to `Planar16`, which is lossless).
     pub fn open(path: &Path) -> Result<FileInput, IoError> {
+        FileInput::open_traced(path, None)
+    }
+
+    /// [`FileInput::open`] with the input trace of D-069 (b): read-only
+    /// probes on `filesrc` (`read`), the demuxer's video pad (`demux`), the
+    /// decoder's pads (`dec_in`, `dec_out`; for raw video, which has no
+    /// decoder, `dec_out` is `decodebin`'s output) and `videoconvert`'s
+    /// output (`conv`), and a `pull` record per [`VideoInput::capture`].
+    /// `None` attaches nothing and allocates nothing for a trace.
+    pub fn open_traced(path: &Path, trace: Option<Trace>) -> Result<FileInput, IoError> {
         init()?;
         if !path.is_file() {
             return Err(IoError::Device(format!("no such file: {}", path.display())));
@@ -98,6 +111,9 @@ impl FileInput {
         convert
             .link(&sink)
             .map_err(|e| IoError::Device(format!("linking videoconvert: {e}")))?;
+        if let Some(t) = &trace {
+            attach_file_probes(t, &src, &decode, &convert)?;
+        }
 
         // Software decoders only: skip any factory whose class says
         // Hardware, so a file decodes to the same samples on every host.
@@ -293,6 +309,7 @@ impl FileInput {
             delivered: 0,
             first_pts: None,
             finished: false,
+            trace,
         })
     }
 
@@ -325,6 +342,76 @@ impl FileInput {
         let _ = self.pipeline.set_state(gst::State::Null);
         e
     }
+}
+
+/// The file pipeline's trace probes (D-069 b). `filesrc` and
+/// `videoconvert` are ours; the demuxer and the decoder appear inside
+/// `decodebin` while it autoplugs and are found by their element class.
+fn attach_file_probes(
+    t: &Trace,
+    src: &gst::Element,
+    decode: &gst::Element,
+    convert: &gst::Element,
+) -> Result<(), IoError> {
+    let pad = |e: &gst::Element, name: &str| {
+        e.static_pad(name)
+            .ok_or_else(|| IoError::Device(format!("{} has no {name} pad", e.name())))
+    };
+    add_trace_probe(
+        &pad(src, "src")?,
+        t,
+        TraceStage::Read,
+        ProbeA::Offset,
+        None,
+        "the demuxer's thread (it pulls)",
+    );
+    // A decoder appears before any buffer reaches videoconvert; until one
+    // has, decodebin's output (videoconvert's input) stands for `dec_out`,
+    // which is what a raw stream (no decoder) keeps.
+    let has_decoder = Arc::new(AtomicBool::new(false));
+    add_trace_probe(
+        &pad(convert, "sink")?,
+        t,
+        TraceStage::DecOut,
+        ProbeA::Pts,
+        Some(Arc::clone(&has_decoder)),
+        "decodebin's output, recorded only while no decoder is in the pipeline (raw video)",
+    );
+    add_trace_probe(
+        &pad(convert, "src")?,
+        t,
+        TraceStage::Conv,
+        ProbeA::Pts,
+        None,
+        "the appsink's arrival",
+    );
+    let tc = t.clone();
+    decode
+        .downcast_ref::<gst::Bin>()
+        .ok_or_else(|| IoError::Device("decodebin is not a bin".into()))?
+        .connect_deep_element_added(move |_, _, element| {
+            let Some(f) = element.factory() else {
+                return;
+            };
+            let k = klass(&f);
+            if k.contains("Demuxer") {
+                let td = tc.clone();
+                element.connect_pad_added(move |_, pad| {
+                    if pad.name().starts_with("video") {
+                        add_trace_probe(pad, &td, TraceStage::Demux, ProbeA::Pts, None, "");
+                    }
+                });
+            } else if k.contains("Decoder") && !element.is::<gst::Bin>() {
+                has_decoder.store(true, Ordering::Relaxed);
+                if let Some(p) = element.static_pad("sink") {
+                    add_trace_probe(&p, &tc, TraceStage::DecIn, ProbeA::Pts, None, "");
+                }
+                if let Some(p) = element.static_pad("src") {
+                    add_trace_probe(&p, &tc, TraceStage::DecOut, ProbeA::Pts, None, "");
+                }
+            }
+        });
+    Ok(())
 }
 
 impl Drop for FileInput {
@@ -366,16 +453,30 @@ impl VideoInput for FileInput {
                 into.video.len()
             )));
         }
-        let Some(sample) = self.sink.try_pull_sample(clock(timeout)) else {
+        let t0 = self.trace.as_ref().map(Trace::now);
+        let pulled = self.sink.try_pull_sample(clock(timeout));
+        let pull_done = |outcome: u64| {
+            if let (Some(t), Some(t0)) = (&self.trace, t0) {
+                t.record(TraceStage::Pull, t.now().saturating_sub(t0), outcome);
+            }
+        };
+        let Some(sample) = pulled else {
             if self.sink.is_eos() {
+                pull_done(pull::END);
                 return Err(self.end_of_stream());
             }
             let bus_error = self.pipeline.bus().and_then(|b| pending_error(&b));
+            pull_done(if bus_error.is_some() {
+                pull::ERROR
+            } else {
+                pull::TIMEOUT
+            });
             return Err(match bus_error {
                 Some(e) => self.fail(e),
                 None => IoError::Timeout,
             });
         };
+        pull_done(pull::TAKEN);
         let caps = sample
             .caps()
             .ok_or_else(|| IoError::Device("decoded sample without caps".into()))?;
