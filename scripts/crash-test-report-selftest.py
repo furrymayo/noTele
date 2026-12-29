@@ -448,6 +448,57 @@ def main():
         r, rc = counters("n3both", two)
         check("N3 two counters rising count on their own", r["result"] == "fail" and "rose by 2" in r["missed_detail"], r)
 
+        # N9 (review r6, re-review 4): a sampler row that is not a whole
+        # sample is kept as an error, and a window overlapping it is
+        # incomplete, through the real reader and the full analyser.
+        def sample_edit(tag, edit, header=None):
+            d = run_dir(tmp, tag, ["control-kill"], 1)
+            cdir = os.path.join(d, "cases", "control-kill")
+            Run(ev_k + 1000, ren1, always, always).write(cdir, "control-kill", [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            sp = os.path.join(cdir, "sample.csv")
+            rows = list(csv.reader(open(sp)))
+            if header:
+                rows = header(rows)
+            else:
+                for x in rows[1:]:
+                    edit(x)
+            with open(sp, "w", newline="") as f:
+                csv.writer(f).writerows(rows)
+            case = m.Case(cdir)
+            return m.analyse_round(case, case.raw[0]), m.analyse(d)
+
+        def short(x):
+            if x[1] == "vid" and int(x[0]) == EV:
+                del x[-1]
+        r, rc = sample_edit("n9short", short)
+        check("N9 a short core sample at the event is incomplete", r["result"] == "incomplete" and "fields, not 24" in r["why_failed"] and rc != 0, (r["result"], r.get("why_failed"), rc))
+
+        def short_transient(x):
+            if x[1] == "vid" and int(x[0]) == EV:
+                x[8 + m.V_SLIPPED] = "1"
+                del x[-1]
+        r, rc = sample_edit("n9shorttr", short_transient)
+        check("N9 a short sample carrying a transient slip is incomplete", r["result"] == "incomplete" and "not readable" in r["why_failed"] and rc != 0, (r["result"], r.get("why_failed"), rc))
+
+        def no_c15(rows):
+            return [x[:-1] for x in rows]
+        r, rc = sample_edit("n9nocol", None, header=no_c15)
+        check("N9 a counter column missing from the whole file is incomplete", r["result"] == "incomplete" and "missing c15" in r["why_failed"] and rc != 0, (r["result"], r.get("why_failed"), rc))
+
+        def junk(x):
+            if x[1] == "vid" and int(x[0]) == EV:
+                x[8 + m.V_RING_MISS] = "x"
+        r, rc = sample_edit("n9junk", junk)
+        check("N9 a counter that is not a number is incomplete", r["result"] == "incomplete" and "not readable" in r["why_failed"] and rc != 0, (r["result"], r.get("why_failed"), rc))
+
+        def far(x):
+            if x[1] == "vid" and int(x[0]) == t_of(ev_k + 800):
+                del x[-1]
+        r, rc = sample_edit("n9far", far)
+        check("N9 a short sample far outside the window leaves it covered", r["result"] == "pass" and rc == 0, (r["result"], r.get("why_failed"), rc))
+        r, rc = sample_edit("n9ok", lambda x: None)
+        check("N9 the healthy control passes", r["result"] == "pass" and rc == 0, (r["result"], rc))
+
         # R6 (review r5): a frozen supervisor without the journal's kill is
         # incomplete, with or without a supervisor_start event.
         for tag, start in (("r6start", True), ("r6none", False)):

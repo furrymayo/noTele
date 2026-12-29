@@ -46,7 +46,8 @@ render's own counters (9, 10) prove that layer fully shown; the proof has
 the render's 100 ms beat as its grain, so outages err long.
 Evidence that does not cover a window (no frames.csv for it, sampler rows
 not bracketing both edges, a gap over 50 ms in the core's or 250 ms in the
-render's rows, a run change, a counter going back) makes the round
+render's rows, a run change, a counter going back, a sampler row that is
+not one whole sample or a header that is not the sampler's) makes the round
 `incomplete`, which fails it; it never passes.
 The run must hold exactly the manifest's cases and rounds (manifest.json,
 written before the first case; each case closed by its `complete` marker),
@@ -151,35 +152,61 @@ def baseline(cdir):
     return 0
 
 
+SAMPLE_HEAD = ["mono_ns", "role", "pid", "run", "state", "count", "last_frame", "at"] + [f"c{k}" for k in range(16)]
+
+
 def read_sample(path):
     """sample.csv rows by role: dicts with ints (None for empty cells)."""
-    by = {}
+    return read_sample_checked(path)[0]
+
+
+def read_sample_checked(path):
+    """(rows by role, errors). A row that is not one whole sample (too few
+    or too many fields, a field that is not a number) is not dropped
+    silently: it is kept in `errors` as (role, mono_ns, why), role or time
+    None when they cannot be read, and so is a header that is not the
+    sampler's (role and time None: the whole file). A window whose
+    bracketing samples overlap an error is not covered (review r6 N9)."""
+    by, errors = {}, []
     if not os.path.isfile(path):
-        return by
+        return by, errors
     with open(path, newline="") as f:
         rd = csv.reader(f)
         head = next(rd, None)
         if not head:
-            return by
-        for row in rd:
-            if len(row) < 8 + 16:
+            return by, errors
+        if head != SAMPLE_HEAD:
+            missing = [c for c in SAMPLE_HEAD if c not in head]
+            errors.append((None, None, f"sample.csv's header is not the sampler's ({'missing ' + ', '.join(missing) if missing else 'columns out of order or extra'})"))
+
+        def num(s):
+            return int(s) if s != "" else None
+
+        for line, row in enumerate(rd, start=2):
+            role = row[1] if len(row) > 1 else None
+            try:
+                mono = int(row[0]) if row else None
+            except ValueError:
+                mono = None
+            if len(row) != len(SAMPLE_HEAD):
+                errors.append((role, mono, f"sample.csv line {line}: {len(row)} fields, not {len(SAMPLE_HEAD)}"))
                 continue
-
-            def num(s):
-                return int(s) if s != "" else None
-
-            r = {
-                "mono": int(row[0]),
-                "pid": num(row[2]),
-                "run": num(row[3]),
-                "state": num(row[4]),
-                "count": num(row[5]),
-                "last_frame": num(row[6]),
-                "at": num(row[7]),
-                "c": [num(x) for x in row[8:24]],
-            }
+            try:
+                r = {
+                    "mono": int(row[0]),
+                    "pid": num(row[2]),
+                    "run": num(row[3]),
+                    "state": num(row[4]),
+                    "count": num(row[5]),
+                    "last_frame": num(row[6]),
+                    "at": num(row[7]),
+                    "c": [num(x) for x in row[8:24]],
+                }
+            except ValueError as e:
+                errors.append((role, mono, f"sample.csv line {line}: {e}"))
+                continue
             by.setdefault(row[1], []).append(r)
-    return by
+    return by, errors
 
 
 def read_events(path):
@@ -276,7 +303,7 @@ class Case:
         self.dir = cdir
         self.name = os.path.basename(cdir)
         self.frames = read_frames(os.path.join(cdir, "report", "frames.csv"))
-        self.sample = read_sample(os.path.join(cdir, "sample.csv"))
+        self.sample, self.sample_errors = read_sample_checked(os.path.join(cdir, "sample.csv"))
         # The core run that wrote frames.csv: the one with the most heartbeats
         # inside frames.csv's span of output times (a core beats once per
         # output frame; its last beat, at STOPPED, carries no frame, and the
@@ -320,6 +347,9 @@ class Case:
         before `w0` to the first one at or after `w1`, when they cover the
         window: both edges bracketed, no gap over MAX_GAP_NS, one pid and
         run, counters never going back. `why` says what is missing."""
+        for erole, emono, why in self.sample_errors:
+            if emono is None and erole in (None, role):
+                return None, f"{role} samples not readable ({why})"
         rs = self.rows(role)
         before = [r for r in rs if r["mono"] <= w0]
         after = [r for r in rs if r["mono"] >= w1]
@@ -327,7 +357,13 @@ class Case:
             return None, f"no {role} sample at or before the window's start"
         if not after:
             return None, f"no {role} sample at or after the window's end (the sampler stopped?)"
-        span = [r for r in rs if before[-1]["mono"] <= r["mono"] <= after[0]["mono"]]
+        lo, hi = before[-1]["mono"], after[0]["mono"]
+        for erole, emono, why in self.sample_errors:
+            if erole not in (None, role):
+                continue
+            if emono is None or lo <= emono <= hi:
+                return None, f"a {role} sample not readable in the window ({why})"
+        span = [r for r in rs if lo <= r["mono"] <= hi]
         gap = max((b["mono"] - a["mono"] for a, b in zip(span, span[1:])), default=0)
         if gap > MAX_GAP_NS[role]:
             return None, f"a {gap / 1e6:.0f} ms gap in the {role} samples"
