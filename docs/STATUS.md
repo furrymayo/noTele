@@ -2106,6 +2106,8 @@ Round 5 (re-review findings R1 to R10, franky's decisions):
 - **CI:** the unit part's timeout is 21 min (D-048: its slowest measured job is now 820 s; a 15 min timeout cancelled run 52510612190's at 916 s; the re-run passed in 646 s).
 - **D-068** is its declared text again, every later change in one dated amendment (R10).
 
+Round 5 check on the first-use workstation (developer evidence, not the proof; after franky's 98dd3e7 proof had finished): `crash-test.sh --rounds 2 --only control,clean` passed 6 of 6 and `--only supervisor` 4 of 4. Every restarted control restored through the commit token (TAKE 1301 after each control kill and stop and each supervisor kill and freeze, CLEAN in clean-restore; no refusal, restore never disabled), and no token was left in `$XDG_RUNTIME_DIR` after either run. Restart ms p50/max: control-kill 11/16, control-stop 932/984, clean-restore 17/17, supervisor-kill 484/548, supervisor-stop 3333/3616 (the watchdog's kill 2829–3032 ms after `SIGSTOP`, from the journal); graphics outage max 868 ms (supervisor-kill) and 984 ms (supervisor-stop); 0 ring-miss frames in every case's frames.csv. The reworked sidecar on the real `/proc`: 1443 ranges advised, 14 suspensions (6 new cores, 8 descriptor changes), page cache p50 4.3 GB and max 5.8 GB while it evicted (2 GB in round 4, which evicted behind the highest offset). The sidecar's Linux selftest (descriptors by inode, exit with a killed parent) passed there.
+
 Not done here, on purpose or for later:
 
 - The supervisor's alarms go to its journal and events file only; control's API does not show them yet (SPEC §17.2 "alarms go to the control API and the logs": a follow-up card).
