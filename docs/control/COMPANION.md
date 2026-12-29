@@ -53,6 +53,7 @@ autoload = "floor"                    # loads <dir>/floor.toml at start
 # it a restarted control starts with every graphic out.
 [state]
 file = "/var/lib/notele/control-state.json"
+# latch = "/run/user/1000/notele-control-state.unsafe"   # default: $XDG_RUNTIME_DIR, else /dev/shm
 
 # The GPU clock watch (docs/DECISIONS.md D-058). On the first-use workstation
 # (Quadro RTX 4000) the render misses its deadline on about half of all
@@ -105,10 +106,20 @@ stays on air; a restored take is not a new TAKE and is not held by
 `gpu_settling`, and a restored CLEAN is sent to the video core again. The
 state is restored only when the autoload show has the same name and contents
 (its digest) as when it was saved; otherwise control starts with every
-graphic out, writes that state over the old one and raises the amber alarm
-`state_not_restored` until the next TAKE, OUT, CLEAN, NORMAL or show load. A
-failed write raises the amber alarm `state_not_saved` (retried every second);
-the request itself still succeeds.
+graphic out, writes an empty state (no show, nothing taken, the output mode)
+over the old one and raises the amber alarm `state_not_restored` until the
+next TAKE, OUT, CLEAN, NORMAL or show load. With no show loaded the file holds
+that empty state, CLEAN and NORMAL included; restoring it restores only the
+output mode.
+
+A failed write raises the amber alarm `state_not_saved` (retried every
+second; the request itself still succeeds) and fails closed: control removes
+the old state file and sets the restore latch (`[state] latch`, on a file
+system that survives a control crash but not a reboot), so a restart never
+puts back something older than what was on air. While the latch exists no
+start restores anything (`state_not_restored` names it); the next save that
+fully succeeds removes it. The alarm's text says if the file could not be
+removed or the latch not set.
 
 ## 2. Companion connection
 

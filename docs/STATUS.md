@@ -2068,6 +2068,12 @@ Where a supervisor kill's 1.1 s goes (the three supervisor-kill rounds): systemd
 
 clean-restore (D-068 i, against the live core): CLEAN through the API (the core's mix disabled), the core's mix turned back on by hand over its control socket (a core that lost the disable), `SIGKILL` of control. In each of the three rounds the restarted control restored CLEAN ("live state: CLEAN restored and sent to the video core again (mix disabled)"), the core's own status read `mix_enabled=false`, `/api/v1/output` read `clean`, and NORMAL then answered 200 with the core's mix enabled and the output `normal`; zero missed output frames, the core untouched.
 
+Round 3 (cross-vendor review, findings F1 to F10, franky's decisions):
+
+- **Control live state fails closed** (F1, F10, F9, F2; D-068 i): a save that fails removes the state file and sets a restore latch off the state's file system (`[state] latch`, default `$XDG_RUNTIME_DIR`, else `/dev/shm`); no start restores while it exists; the next fully successful save (directory sync included, required on Linux) removes it. A refused restore, and running with no show, writes a tombstone (no show, nothing taken, the output mode), so a refused take cannot come back later and a CLEAN pressed with no show is kept. A restored CLEAN's MIX_DISABLE takes a core turn reserved inside `Server::start` before any request thread exists.
+- **The crash report never passes on missing evidence** (F3 to F6, F8; D-068 j): windows must be covered (`frames.csv`, or sampler rows bracketing both edges without gaps), graphics need the core's USED layer proven fully shown by the render's counters, control cases may lose no frame, every graphics outage gates at 2 s (stop-then-start from the start; a frozen supervisor must keep graphics on air until the watchdog's kill, timed from the journal), and a run must hold its `manifest.json`'s cases and rounds. `scripts/crash-test-report-selftest.py` holds the review's probes as tests; `--reanalyse DIR` re-reports a run, rebuilding the inventory of a pre-manifest run from `crash-test.log`.
+- **The unit lint covers the stop-propagation graph** (F7): a dependency allowlist and no stop path from the supervisor, keep-alive or gate to a video unit, also through `notele.target`.
+
 Not done here, on purpose or for later:
 
 - The supervisor's alarms go to its journal and events file only; control's API does not show them yet (SPEC §17.2 "alarms go to the control API and the logs": a follow-up card).
