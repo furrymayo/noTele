@@ -150,10 +150,11 @@ class Trace:
         ts = [v[0] for v in self.times.values() if v] + [v[-1] for v in self.times.values() if v]
         return (min(ts), max(ts)) if ts else (0, 0)
 
-    def stage_gap(self, point, w0, w1):
+    def stage_gap(self, point, w0, w1, across_runs=False):
         """The stage's longest gap between consecutive records that overlaps
         [w0, w1]: (last before, first after, tid of the last before), or
-        None when it has no record on both sides."""
+        None when it has no record on both sides. Both records of one core
+        run unless `across_runs` (an event at a restart)."""
         ts = self.times.get(point, [])
         if len(ts) < 2:
             return None
@@ -162,6 +163,8 @@ class Trace:
         best = None
         for i in range(lo, hi):
             a, b = ts[i], ts[i + 1]
+            if not across_runs and self.stage[point][i][5] != self.stage[point][i + 1][5]:
+                continue
             if a < w1 and b > w0 and (best is None or b - a > best[1] - best[0]):
                 best = (a, b, self.stage[point][i][1])
         return best
@@ -174,6 +177,30 @@ class Trace:
         lo = max(0, bisect.bisect_right(ts, g0) - 1)
         hi = min(len(ts), bisect.bisect_left(ts, g1) + 1)
         return rows[lo:hi]
+
+
+def in_flight(tr, t):
+    """Frames between the stages at time t, within the core run that is
+    running then: file `demux - dec_out` (in decodebin's multiqueue, and the
+    decoder) and `conv - taken pulls` (in the appsink); NDI `sink - taken
+    or repeated pulls` is not a depth (the synchroniser repeats), so only the
+    file's two are given. None before the first record."""
+    if tr.kind != "file":
+        return None
+    last = [tr.stage[p][bisect.bisect_right(tr.times[p], t) - 1]
+            for p in ("demux", "dec_out", "conv", "pull")
+            if p in tr.stage and bisect.bisect_right(tr.times[p], t) > 0]
+    if not last:
+        return None
+    run = max(last, key=lambda r: r[0])[5]
+
+    def count(point, pred=None):
+        rs = tr.stage.get(point, [])
+        i = bisect.bisect_right(tr.times.get(point, []), t)
+        return sum(1 for r in rs[:i] if r[5] == run and (pred is None or pred(r)))
+    d, o, c = count("demux"), count("dec_out"), count("conv")
+    p = count("pull", lambda r: r[4] == 0)
+    return {"multiqueue": d - o, "appsink": c - p}
 
 
 def thread_state(tr, tid, g0, g1):
@@ -274,12 +301,12 @@ def capture_time(r):
     return r["tick_ideal"] - (r["tick"] - r["frame"] - 1) * PERIOD_NS
 
 
-def analyse_window(tr, w0, w1, limit):
+def analyse_window(tr, w0, w1, limit, across_runs=False):
     """Every stage's gap across [w0, w1], the first to stop, and the
     threads' states."""
     stages = []
     for p in tr.order:
-        g = tr.stage_gap(p, w0, w1)
+        g = tr.stage_gap(p, w0, w1, across_runs)
         if g:
             stages.append({"stage": p, "last_before": g[0], "first_after": g[1], "gap_ns": g[1] - g[0], "tid": g[2]})
     stopped = [s for s in stages if s["gap_ns"] > 3 * PERIOD_NS]
@@ -389,7 +416,7 @@ def report(tr, frames, args):
         out.append(f"events: {len(runs)} runs of non-valid frames ({nv} frames) in {len(frames)} frames.csv records; "
                    f"{ng} {tr.arrival} gaps > {args.gap_periods} periods")
     for k, e in enumerate(events, 1):
-        stages, first, pulls = analyse_window(tr, e["w0"], e["w1"], args.excerpt)
+        stages, first, pulls = analyse_window(tr, e["w0"], e["w1"], args.excerpt, e["kind"] == "restart")
         out.append("")
         out.append(f"event {k}: {e['what']}")
         out.append(f"  window {e['w0']}..{e['w1']} ({ms(e['w1'] - e['w0'])})")
@@ -409,16 +436,29 @@ def report(tr, frames, args):
                                    "state": None if st is None else {"spans": [[s, w, v] for (s, w), v in st["spans"]],
                                                                      "delta": st["delta"], "covered": st["covered"]}}
             out.append(f"  stopped first: {first['stage']} on thread {tid} {tr.name(tid)}, for {ms(g1 - g0)}")
+            occ = [(lbl, in_flight(tr, t)) for lbl, t in (("at its stop", g0), ("mid-gap", (g0 + g1) // 2), ("at its restart", g1))]
+            if occ[0][1] is not None:
+                ev["in_flight"] = {lbl: o for lbl, o in occ}
+                out.append("  frames in flight (demux - dec_out = multiqueue and decoder; conv - taken pulls = appsink): "
+                           + "; ".join(f"{lbl} {o['multiqueue']} / {o['appsink']}" for lbl, o in occ))
             out.append(f"  its state through the gap: {state_line(st)}")
             if st:
                 for line in excerpt(st, args.excerpt):
                     out.append(f"    {line}")
             for other in sorted(tr.sched):
-                if other == tid:
+                ost = thread_state(tr, other, g0, g1)
+                if other == tid or ost is None or not ost["spans"]:
                     continue
-                out.append(f"  thread {other} {tr.name(other)}: {state_line(thread_state(tr, other, g0, g1))}")
+                out.append(f"  thread {other} {tr.name(other)}: {state_line(ost)}")
         else:
-            out.append("  no stage stopped for more than 3 periods across this window")
+            out.append("  no stage stopped for more than 3 periods across this window; the threads through it:")
+            ev["threads"] = {}
+            for tid in sorted(tr.sched):
+                st = thread_state(tr, tid, e["w0"], e["w1"])
+                if st is None or not st["spans"]:
+                    continue  # not sampled here (another core run's thread)
+                ev["threads"][str(tid)] = {"spans": [[s, w, v] for (s, w), v in st["spans"]], "delta": st["delta"]}
+                out.append(f"  thread {tid} {tr.name(tid)}: {state_line(st)}")
         if pulls:
             oc = {}
             for (_, a, b) in pulls:

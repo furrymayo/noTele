@@ -194,6 +194,9 @@ def main():
                 check(dl["majflt"] == 3 and dl["wait_ns"] == 40_000_000,
                       f"file {e['kind']} event: +3 major faults, 40 ms runnable waiting ({dl['majflt']}, {dl['wait_ns']})")
                 check(fs["state"]["covered"], f"file {e['kind']} event: the sched rows cover the gap")
+            fl = e.get("in_flight", {}).get("mid-gap")
+            check(fl is not None and fl["multiqueue"] == 0 and 0 <= fl["appsink"] <= 1,
+                  f"file {e['kind']} event: mid-gap the multiqueue is empty and the appsink run dry ({fl})")
             stages = {s["stage"]: s for s in e["stages"]}
             check(stages.get("pull") and stages["pull"]["gap_ns"] < 3 * P,
                   f"file {e['kind']} event: the capture thread kept calling (pull gap {stages.get('pull', {}).get('gap_ns')})")
