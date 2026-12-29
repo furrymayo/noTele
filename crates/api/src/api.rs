@@ -536,7 +536,7 @@ pub struct Hub {
     /// Event socket subscribers.
     pub subscribers: Vec<mpsc::Sender<String>>,
     /// The live take state's change tracker when it is saved (`[state]
-    /// file`, D-067 i).
+    /// file`, D-068 i).
     pub live: Option<crate::live::LiveTrack>,
     /// Last published views, to push only on change.
     last_state: Option<Value>,
@@ -566,7 +566,7 @@ impl Hub {
     }
 
     /// The live state to save if it changed since the last call, with its
-    /// generation (D-067 i). Call under the hub lock after a request or a
+    /// generation (D-068 i). Call under the hub lock after a request or a
     /// poll; write it after releasing the lock ([`crate::live::StateSaver`]).
     pub fn live_change(&mut self) -> Option<(u64, crate::live::LiveState)> {
         let track = self.live.as_mut()?;

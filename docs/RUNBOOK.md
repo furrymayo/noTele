@@ -598,7 +598,7 @@ bash scripts/hil/notele-api.sh health
 - **Rehearsing without an operator.** `scripts/hil/first-use-dryrun-keys.sh refuse|show|restart [--port <n>]` presses Companion's keys with `curl` against a running session, from a second terminal, at the times an operator would, and logs each answer. `restart` ends with OUT, `--restart-render`, a TAKE 3 s later (held) and a TAKE once TAKE is ready again. `scripts/hil/notele-api.sh` (above) is the operator's own single key press.
 - Exit: 0 the session ran to its end; 2 usage, build or start error; 3 NOT RUN (a tool it calls not on PATH, no cargo and no binaries that can run without a build, no NDI runtime or plugin, no sender, no synthetic venue, no `nvidia-smi`); 4 REFUSED (the gate refused with the keep-alive running, or the clock could not be read); 130 stopped early.
 
-### Bring-up under the systemd units (M4-05, D-067)
+### Bring-up under the systemd units (M4-05, D-068)
 
 The engine runs as user units on the bench box (system units on the production machine are M6-03's): `notele-video@<channel>` (the video core, restarted by systemd, never by the supervisor), `notele-supervisor` (control and the renders as its children, with a 3 s systemd watchdog), `notele-gpu-keepalive` and `notele-gpu-preflight` (the D-058 keep-alive and go-live gate), all wanted by `notele.target`. Nothing runs from a shell profile: each unit sets its own `PATH` and NDI directory.
 

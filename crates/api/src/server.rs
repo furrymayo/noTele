@@ -37,7 +37,7 @@ pub const VCORE_PERIOD: Duration = Duration::from_millis(100);
 pub const RENDER_PERIOD: Duration = Duration::from_millis(10);
 /// Event socket `metrics` period.
 pub const METRICS_PERIOD: Duration = Duration::from_secs(1);
-/// How often a failed live-state write is tried again (D-067 i).
+/// How often a failed live-state write is tried again (D-068 i).
 pub const STATE_RETRY: Duration = Duration::from_secs(1);
 
 /// What the server needs to run.
@@ -53,7 +53,7 @@ pub struct ServerConfig {
     /// no browser page may call the API.
     pub cors_origins: Vec<String>,
     pub shm_prefix: Option<String>,
-    /// The live take state file (`[state] file`, D-067 i): written after
+    /// The live take state file (`[state] file`, D-068 i): written after
     /// every request that changes what is taken or the output mode, before
     /// the reply and off the hub lock. `None`: not saved.
     pub state_file: Option<PathBuf>,
@@ -432,7 +432,7 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
             }
         };
         // The live state is on disk before the reply says the request was
-        // done (D-067 i), written outside the hub lock.
+        // done (D-068 i), written outside the hub lock.
         if let (Some(saver), Some((generation, state))) = (&shared.saver, &save) {
             persist(saver, &shared.hub, *generation, state);
         }

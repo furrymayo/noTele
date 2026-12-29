@@ -1,5 +1,5 @@
 # noTele GPU keep-alive: one tiny NVENC session that holds the memory clock
-# up (scripts/hil/gpu-keepalive.sh, D-058, docs/RUNBOOK.md §2.8a; D-067 f).
+# up (scripts/hil/gpu-keepalive.sh, D-058, docs/RUNBOOK.md §2.8a; D-068 f).
 # Template: scripts/install-units.sh renders the @...@ placeholders; never
 # install this file as it is. Lint: scripts/check-units.sh.
 #

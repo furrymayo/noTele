@@ -244,7 +244,7 @@ pub struct RunSummary {
     pub frames_degraded: u64,
     /// Frames committed by their deadline that showed every taken graphic
     /// at full gain ([`pipeline::all_taken_at_full_gain`]; status counter
-    /// 9, D-067 j).
+    /// 9, D-068 j).
     pub frames_full: u64,
     /// The newest of those (status counter 10).
     pub last_full: Option<FrameId>,
@@ -401,7 +401,7 @@ fn attach(
 /// taken, 4 images loaded, 5 images refused, 6 scene revisions applied, 7
 /// degraded entries, 8 frames degraded, 9 frames committed by their
 /// deadline with every taken graphic at full gain (at least one taken, no
-/// fade in progress, none gated off; D-067 j), 10 the newest such frame's
+/// fade in progress, none gated off; D-068 j), 10 the newest such frame's
 /// `FrameId + 1` (0 = none yet). The crash test reads 9 and 10 to tell when
 /// graphics are back.
 fn status_counters(s: &RunSummary, committed: u64, late: u64) -> [u64; STATUS_COUNTERS] {

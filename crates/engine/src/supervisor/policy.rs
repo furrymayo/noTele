@@ -1,4 +1,4 @@
-//! The supervisor's rules (SPEC §3.3, D-067 b to d) as pure functions of a
+//! The supervisor's rules (SPEC §3.3, D-068 b to d) as pure functions of a
 //! caller-supplied clock (`CLOCK_MONOTONIC` nanoseconds, `notele_ipc::now()`
 //! in the process, any number in the tests). No process, file or shared
 //! memory is touched here, so every rule is tested with a virtual clock.
@@ -9,7 +9,7 @@ use notele_core::time::RunId;
 use notele_ipc::ProcessRole;
 use notele_ipc::status::{HUNG_CONTROL_NS, HUNG_FRAME_PROCESS_NS};
 
-/// How often the main loop looks at its children (D-067 b): exit detection
+/// How often the main loop looks at its children (D-068 b): exit detection
 /// is at most this late.
 pub const POLL_NS: u64 = 5_000_000;
 /// A run shorter than this is a quick exit; one at least this long resets
@@ -24,14 +24,14 @@ pub const STORM_WINDOW_NS: u64 = 60_000_000_000;
 /// `restart_storm` (SPEC §3.3: after the third).
 pub const STORM_RESTARTS: usize = 3;
 /// A video core whose heartbeat is older than this is stale (SPEC §3.3,
-/// D-067 d).
+/// D-068 d).
 pub const CORE_STALE_NS: u64 = HUNG_FRAME_PROCESS_NS;
 /// How long a core's status block may be missing before `vcore_absent` is
 /// raised (the supervisor and the core start together).
 pub const CORE_ABSENT_GRACE_NS: u64 = 1_000_000_000;
-/// The supervisor's own heartbeat period (D-067 e).
+/// The supervisor's own heartbeat period (D-068 e).
 pub const SELF_BEAT_NS: u64 = 100_000_000;
-/// The systemd watchdog ping period (D-067 e; `WatchdogSec=3`).
+/// The systemd watchdog ping period (D-068 e; `WatchdogSec=3`).
 pub const WATCHDOG_PING_NS: u64 = 500_000_000;
 
 /// The children the supervisor runs (SPEC §3.1; analysis joins in M4-03).
@@ -65,7 +65,7 @@ impl ChildRole {
     }
 }
 
-/// The restart delay of one child (SPEC §3.3, D-067 c).
+/// The restart delay of one child (SPEC §3.3, D-068 c).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Backoff {
     /// Quick exits in a row after the first restart.
@@ -78,7 +78,7 @@ pub struct Backoff {
 impl Backoff {
     /// The delay before the next start of a child that ran `run_ns` before
     /// it exited. `core_restarted`: a render that exited because its video
-    /// core restarted, started again without back-off (D-067 c).
+    /// core restarted, started again without back-off (D-068 c).
     pub fn after_exit(&mut self, run_ns: u64, core_restarted: bool) -> u64 {
         let was_restarted = self.restarted;
         self.restarted = true;
@@ -153,7 +153,7 @@ pub enum BeatSeen {
     Old,
 }
 
-/// The heartbeat watch of one running child (D-067 b).
+/// The heartbeat watch of one running child (D-068 b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BeatWatch {
     pub pid: u32,
@@ -216,7 +216,7 @@ impl BeatWatch {
     }
 }
 
-/// What the supervisor knows of one channel's video core (D-067 d).
+/// What the supervisor knows of one channel's video core (D-068 d).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreState {
     /// Not looked at yet.

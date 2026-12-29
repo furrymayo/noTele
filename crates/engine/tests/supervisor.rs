@@ -1,4 +1,4 @@
-//! The supervisor over real child processes (card M4-05, D-067 b, c): GPU
+//! The supervisor over real child processes (card M4-05, D-068 b, c): GPU
 //! free, with `notele-supervisor stand-in` children that write the status
 //! block a render or control would, and a video-core status block beaten
 //! from the test. Proves: an exit is restarted (at once, then with the

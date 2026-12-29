@@ -1,5 +1,5 @@
 //! `notele-supervisor`: spawns, watches and restarts control and the
-//! renders; watches the video cores (SPEC §3.3, card M4-05, D-067).
+//! renders; watches the video cores (SPEC §3.3, card M4-05, D-068).
 //!
 //! ```text
 //! notele-supervisor --config <path> [--check] [--seconds <n>]

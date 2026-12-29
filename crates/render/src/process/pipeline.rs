@@ -57,7 +57,7 @@ pub struct Rendered {
     /// At least one graphic is taken and every taken graphic was drawn at
     /// full gain: its gate's alpha and its take/out fade both at 1, so no
     /// fade in progress and not gated off (render status counters 9 and
-    /// 10, D-067 j; [`all_taken_at_full_gain`]).
+    /// 10, D-068 j; [`all_taken_at_full_gain`]).
     pub full: bool,
     /// Sub-stage times of this frame (ns): picture upload, matte, gate,
     /// draw (graphics, layer build and read-back); `0` for a stage that did
@@ -642,7 +642,7 @@ impl Pipeline {
 }
 
 /// Whether a frame showed every taken graphic fully (render status counter
-/// 9, D-067 j): `taken_gains` are the draw gains of the frame's taken
+/// 9, D-068 j): `taken_gains` are the draw gains of the frame's taken
 /// graphics (gate alpha times take/out fade, before the bench's frame
 /// marking; 0 for one not drawn: gated off, image not loaded, not a field
 /// graphic). True when there is at least one and each is exactly 1: the

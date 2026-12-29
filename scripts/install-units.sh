@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/install-units.sh: render the systemd unit templates of
-# deploy/systemd/ (docs/SPEC.md §3.3, D-067 f, g) into concrete unit files
+# deploy/systemd/ (docs/SPEC.md §3.3, D-068 f, g) into concrete unit files
 # with absolute paths, and make systemd see them.
 #
 # It checks everything the units will run before writing anything: the

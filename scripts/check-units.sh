@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/check-units.sh: the static part of T-CRASH (docs/ACCEPTANCE.md):
 # the systemd units of docs/SPEC.md §3.3 checked against the rules that keep
-# video on air through a supervisor crash, stop or restart, plus D-067 f, g.
+# video on air through a supervisor crash, stop or restart, plus D-068 f, g.
 # One line per rule, OK or FAIL with what was found; exit 1 on any FAIL.
 #
 # Rules:

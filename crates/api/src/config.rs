@@ -27,7 +27,7 @@
 //! [status]
 //! shm_prefix = "ntl"             # optional: write the control status block (SPEC §13.3)
 //!
-//! [state]                        # optional: the live take state (D-067 i)
+//! [state]                        # optional: the live take state (D-068 i)
 //! file = "/var/lib/notele/control-state.json"   # saved after every TAKE/OUT/CLEAN/NORMAL/load, restored at start
 //!
 //! [gpu]                          # optional: the GPU clock watch (card t_18ac951a, D-058)
@@ -68,7 +68,7 @@ pub struct ControlConfig {
     pub shm_prefix: Option<String>,
     /// The GPU clock watch (`[gpu]`); `None` = no watch.
     pub gpu: Option<GpuWatch>,
-    /// The live take state file (`[state] file`, D-067 i); `None` = not
+    /// The live take state file (`[state] file`, D-068 i); `None` = not
     /// saved, nothing restored (every graphic starts out).
     pub state_file: Option<PathBuf>,
 }

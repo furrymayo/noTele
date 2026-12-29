@@ -239,7 +239,7 @@ if want unit; then # --- part unit: the rest of step 5 ---
 # The operator dry run's checks before it starts anything (card t_6b752483):
 # no tool, cargo or NDI runtime missing ends in bash's bare "line N".
 bash scripts/hil/first-use-dryrun-selftest.sh
-# The static part of T-CRASH (card M4-05, D-067 f, g): the shipped systemd
+# The static part of T-CRASH (card M4-05, D-068 f, g): the shipped systemd
 # units against the SPEC §3.3 rules (systemd-analyze verify where the host
 # has it), then the lint's and the installer's own selftest.
 bash scripts/check-units.sh

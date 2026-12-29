@@ -47,7 +47,7 @@ socket = "/run/notele/control-1.sock" # the render connects here (absent until M
 dir = "/var/lib/notele/shows"
 autoload = "floor"                    # loads <dir>/floor.toml at start
 
-# The live take state (docs/DECISIONS.md D-067 i): what is taken and the
+# The live take state (docs/DECISIONS.md D-068 i): what is taken and the
 # output mode, written atomically after every TAKE, OUT, CLEAN, NORMAL and show
 # load (before the reply), and restored at start onto the same show. Without
 # it a restarted control starts with every graphic out.

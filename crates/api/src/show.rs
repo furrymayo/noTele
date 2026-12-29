@@ -122,7 +122,7 @@ pub struct LoadedShow {
     /// SHA-256 over everything the show was loaded from: the show file's,
     /// the sport file's and each graphics file's text, in order, and each
     /// image's SHA-256 ([`ShowDigest`]). Control's live state is restored
-    /// only onto a show with the same digest (D-067 i).
+    /// only onto a show with the same digest (D-068 i).
     pub digest: [u8; 32],
 }
 

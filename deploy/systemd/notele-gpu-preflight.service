@@ -1,5 +1,5 @@
 # noTele go-live gate: the GPU memory clock checked against the control
-# config's [gpu] threshold (scripts/hil/gpu-preflight.sh, D-058 b; D-067 f).
+# config's [gpu] threshold (scripts/hil/gpu-preflight.sh, D-058 b; D-068 f).
 # Template: scripts/install-units.sh renders the @...@ placeholders; never
 # install this file as it is. Lint: scripts/check-units.sh.
 #

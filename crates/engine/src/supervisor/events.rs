@@ -1,4 +1,4 @@
-//! The supervisor's event log (D-067 e): one JSON object per line, to
+//! The supervisor's event log (D-068 e): one JSON object per line, to
 //! stderr (the unit's journal) and appended to the optional events file.
 //! Every line has `t_ns` (`CLOCK_MONOTONIC`, the clock of every heartbeat
 //! and of `notele-supervisor clock`) and `event`; the rest depends on the

@@ -9,7 +9,7 @@
 //! one; its real-time threads never allocate, lock or do I/O once running
 //! (SPEC §3.4).
 //!
-//! The supervisor ([`supervisor`], card M4-05, D-067) spawns control and
+//! The supervisor ([`supervisor`], card M4-05, D-068) spawns control and
 //! one render per channel, restarts them when they exit or hang (SPEC
 //! §3.3), and watches each video core through its status block without
 //! ever touching it: the core runs in its own systemd unit, so a supervisor

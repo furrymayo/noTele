@@ -23,7 +23,7 @@
 //! | [`http`], [`ws`], [`digest`] | hand-sized HTTP/1.1, WebSocket framing and the handshake digest |
 //! | [`config`] | the control process's own configuration file |
 //! | [`gpu`] | the GPU clock watch: `nvidia-smi` sampler thread, `gpu_slow` (card t_18ac951a) |
-//! | [`live`] | the live take state: saved atomically after every change, restored at start (D-067 i) |
+//! | [`live`] | the live take state: saved atomically after every change, restored at start (D-068 i) |
 //!
 //! Dependencies: `notele-core` and `notele-ipc` only (SPEC §16), plus
 //! `serde_json` for bodies and `toml` for files. The HTTP and WebSocket

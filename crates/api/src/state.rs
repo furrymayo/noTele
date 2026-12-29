@@ -297,7 +297,7 @@ pub struct Control {
     /// while the render is caught up. `scene_not_applied` is raised when
     /// the oldest is older than [`SCENE_APPLY_GRACE`].
     unapplied: VecDeque<(u64, u64)>,
-    /// Why the live state was not restored at start (D-067 i; alarm
+    /// Why the live state was not restored at start (D-068 i; alarm
     /// `state_not_restored` until the next change of the scene).
     state_not_restored: Option<String>,
     /// Why the last live-state write failed (alarm `state_not_saved` until
@@ -691,7 +691,7 @@ impl Control {
         self.normal(now_ms, None)
     }
 
-    /// Restores a saved live state at start (D-067 i), after the autoload
+    /// Restores a saved live state at start (D-068 i), after the autoload
     /// show: only onto the same show (name and digest), only graphics the
     /// show has, and graphics taken only with the output normal. A restored
     /// take is not a new TAKE: it was on air before the restart, so the GPU

@@ -759,7 +759,7 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
-    /// D-067 i, SPEC §15 C1: with `[state] file`, every TAKE and CLEAN is on
+    /// D-068 i, SPEC §15 C1: with `[state] file`, every TAKE and CLEAN is on
     /// disk when its reply arrives, and a control started again on the same
     /// show gets the take back, not held by the GPU watch.
     #[test]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """scripts/crash-test-report.py: the analysis of scripts/crash-test.sh
-(docs/ACCEPTANCE.md T-CRASH, D-067 j). Python standard library only; tooling,
+(docs/ACCEPTANCE.md T-CRASH, D-068 j). Python standard library only; tooling,
 never on the live path.
 
   crash-test-report.py png <file>          the test's floor logo (64x64 RGBA)
@@ -28,7 +28,7 @@ Per round, thresholds exactly as ACCEPTANCE T-CRASH:
            (of the start, for stop and start; of the watchdog's kill, for a
            frozen supervisor); control cases: unchanged throughout (render
            counter 9 advancing frame for frame with the committed frames).
-vcore cases (D-067 h) are reported values: the output gap of the core's
+vcore cases (D-068 h) are reported values: the output gap of the core's
 restart, the render's re-attach time, the time to `vcore_stale`.
 """
 
@@ -466,7 +466,7 @@ def analyse(run):
         with open(p) as f:
             kind = f.read().strip()
     lines = [
-        "T-CRASH on file I/O under the systemd units (scripts/crash-test.sh, D-067 j)",
+        "T-CRASH on file I/O under the systemd units (scripts/crash-test.sh, D-068 j)",
         f"host: {platform.system()} {platform.release()}, {os.cpu_count()} CPUs; evidence class: target only when run on the target machine",
         f"output: {kind or 'unknown'}",
         "stale or frozen layers: refused by the core's FrameId and RunId check on every layer (T-IPC), not measured here",

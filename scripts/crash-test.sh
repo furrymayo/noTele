@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/crash-test.sh: T-CRASH on file I/O under the systemd units
 # (docs/ACCEPTANCE.md T-CRASH, docs/SPEC.md §3.3, §15 rows R1, C1, S1;
-# D-067 j), and with --only vcore the T-VCORE file probe of D-067 h.
+# D-068 j), and with --only vcore the T-VCORE file probe of D-068 h.
 #
 # Linux with a user systemd manager only. It never builds: the release
 # binaries must be in --bin-dir. It refuses to start while any notele-*
@@ -48,7 +48,7 @@
 #               later), systemctl-kill-main (`systemctl --user kill -s KILL
 #               --kill-whom=main notele-supervisor`)
 #   vcore       vcore-kill (SIGKILL of the core's main process), vcore-stop
-#               (SIGSTOP for 1 s, then SIGCONT): reported values (D-067 h)
+#               (SIGSTOP for 1 s, then SIGCONT): reported values (D-068 h)
 #
 # Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
 #          [--input file] [--bin-dir <dir>] [--clip <clip.mov>] [--out <dir>]
@@ -95,7 +95,7 @@ if [ "$(uname -s)" != Linux ]; then
   exit 3
 fi
 [[ "$rounds" =~ ^[1-9][0-9]*$ ]] || { echo "crash-test: --rounds needs a whole number above 0" >&2; exit 2; }
-[ "$systemd" -eq 1 ] || { echo "crash-test: --systemd is required: the test runs under the SPEC §3.3 units only (D-067 j)" >&2; exit 2; }
+[ "$systemd" -eq 1 ] || { echo "crash-test: --systemd is required: the test runs under the SPEC §3.3 units only (D-068 j)" >&2; exit 2; }
 [[ "$port" =~ ^[0-9]+$ ]] || { echo "crash-test: --port needs a number" >&2; exit 2; }
 [[ "$prefix" =~ ^[a-z0-9]{1,8}$ ]] || { echo "crash-test: --prefix: 1 to 8 of [a-z0-9]" >&2; exit 2; }
 case "$loop_codec" in copy|prores) ;; *) echo "crash-test: --loop-codec: copy or prores" >&2; exit 2 ;; esac

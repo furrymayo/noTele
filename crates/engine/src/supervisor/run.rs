@@ -1,4 +1,4 @@
-//! The supervisor's main loop (SPEC §3.3, D-067 a to e): every 5 ms it
+//! The supervisor's main loop (SPEC §3.3, D-068 a to e): every 5 ms it
 //! looks at each child (`Child::try_wait`, then its heartbeat) and at each
 //! channel's video-core status block, restarts what exited or hung under
 //! the rules of [`super::policy`], beats its own status block every 100 ms
@@ -22,7 +22,7 @@ use super::policy::{
     StormWindow, WATCHDOG_PING_NS,
 };
 
-/// The supervisor status block's counters (`/<prefix>-st-sup`, D-067 e).
+/// The supervisor status block's counters (`/<prefix>-st-sup`, D-068 e).
 pub mod counter {
     pub const RESTARTS_CONTROL: usize = 0;
     pub const RESTARTS_RENDER: usize = 1;
@@ -266,7 +266,7 @@ impl Supervisor {
         Ok(sup)
     }
 
-    /// The supervisor's counters (the status block's, D-067 e).
+    /// The supervisor's counters (the status block's, D-068 e).
     pub fn counters(&self) -> [u64; STATUS_COUNTERS] {
         self.counters
     }

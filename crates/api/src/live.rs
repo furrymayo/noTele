@@ -1,4 +1,4 @@
-//! Control's live take state (D-067 i, SPEC §15 row C1): which graphics are
+//! Control's live take state (D-068 i, SPEC §15 row C1): which graphics are
 //! taken and the output mode, saved to the `[state] file` after every
 //! request that changes them and restored at start, so a control process
 //! that crashed or hung and was restarted by the supervisor leaves the

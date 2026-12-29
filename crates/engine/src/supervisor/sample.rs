@@ -1,4 +1,4 @@
-//! `notele-supervisor sample` (the crash test's recorder, D-067 j): reads
+//! `notele-supervisor sample` (the crash test's recorder, D-068 j): reads
 //! the status blocks of one channel's video core and render, of control and
 //! of the supervisor every `period`, and writes one CSV row each time a
 //! block's heartbeat changes (a new beat, a new pid, the block appearing or

@@ -1,5 +1,5 @@
 # noTele supervisor: control and one render per channel as its children
-# (docs/SPEC.md §3.3, D-067 a to g).
+# (docs/SPEC.md §3.3, D-068 a to g).
 # Template: scripts/install-units.sh renders the @...@ placeholders; never
 # install this file as it is. Lint: scripts/check-units.sh.
 #

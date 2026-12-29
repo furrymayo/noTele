@@ -1,4 +1,4 @@
-//! The supervisor's liveness to systemd (D-067 e): `READY=1` once control
+//! The supervisor's liveness to systemd (D-068 e): `READY=1` once control
 //! is spawned and `WATCHDOG=1` every 500 ms, sent as datagrams to
 //! `$NOTIFY_SOCKET` with a std `UnixDatagram` (no new crate). systemd gives
 //! either a path or an abstract name (`@...`, Linux only). With no

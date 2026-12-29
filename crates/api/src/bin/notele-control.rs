@@ -9,7 +9,7 @@
 //! `--check` loads the config, the token file and the autoload show (if
 //! any), prints what it found and exits without binding anything.
 //!
-//! With `[state] file` (D-067 i) it restores the live take state after the
+//! With `[state] file` (D-068 i) it restores the live take state after the
 //! autoload show, when the show's name and digest match the saved ones;
 //! otherwise it says why, raises `state_not_restored` and starts with every
 //! graphic out. A restored CLEAN is sent to the video core again
@@ -95,7 +95,7 @@ fn run() -> Result<(), String> {
             Err(e) => log(&format!("autoload: show `{name}` refused:\n{e}")),
         }
     }
-    // The live take state (D-067 i), after the autoload show. `--check`
+    // The live take state (D-068 i), after the autoload show. `--check`
     // only reports what a start would do.
     let mut restored = false;
     if let Some(p) = &cfg.state_file {

@@ -286,7 +286,7 @@ fn gpu_a_still_calibrated_view_draws_after_the_gate_and_not_before() {
     assert!((c.e95_m - p.graphic_e95(&colour_area())).abs() < 1e-12);
 }
 
-/// Render status counter 9 (D-067 j): a frame counts as fully shown only
+/// Render status counter 9 (D-068 j): a frame counts as fully shown only
 /// once the gate is on and the take fade has finished; never while fading
 /// in or out, never with nothing taken.
 #[test]

@@ -1,4 +1,4 @@
-//! The supervisor's configuration file (D-067 a): `format =
+//! The supervisor's configuration file (D-068 a): `format =
 //! "notele-supervisor"`, schema 1, read with `toml::de::DeTable` like the
 //! video core's and control's files (parse-only, no serde). Unknown keys are
 //! errors; every error names the file, line and column.
@@ -19,7 +19,7 @@
 //! ```
 //!
 //! An `argv` is executed directly, never through a shell: its first word
-//! must be an absolute path (D-067 g), and `{prefix}` and `{channel}` in any
+//! must be an absolute path (D-068 g), and `{prefix}` and `{channel}` in any
 //! word are replaced by the prefix and the channel number.
 
 use std::fmt;
@@ -34,7 +34,7 @@ pub const FORMAT: &str = "notele-supervisor";
 pub const SCHEMA_VERSION: i64 = 1;
 /// Largest configuration file, bytes.
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
-/// `start_grace_ms` default (D-067 b): the render opens the GPU and the
+/// `start_grace_ms` default (D-068 b): the render opens the GPU and the
 /// venue before it attaches and beats, seconds on the first-use workstation.
 pub const DEFAULT_START_GRACE_MS: u64 = 20_000;
 
@@ -355,7 +355,7 @@ fn argv_table(v: &Spanned<DeValue<'_>>, name: &str, sink: &mut Sink<'_>) -> Opti
                     Some(p) if !Path::new(p).is_absolute() => sink.at(
                         v2.span(),
                         format!(
-                            "{key}: the program `{p}` must be an absolute path (it is executed directly, never looked up on PATH; D-067 g)"
+                            "{key}: the program `{p}` must be an absolute path (it is executed directly, never looked up on PATH; D-068 g)"
                         ),
                     ),
                     _ => argv = Some(words),

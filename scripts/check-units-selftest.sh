@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/check-units-selftest.sh: proves scripts/check-units.sh (the static
-# part of T-CRASH, D-067 f, g) and scripts/install-units.sh on any host:
+# part of T-CRASH, D-068 f, g) and scripts/install-units.sh on any host:
 #   - the shipped templates PASS, and so do units rendered from them;
 #   - for every rule, a copy of the templates broken in that one way FAILs,
 #     on that rule;
