@@ -93,7 +93,8 @@
 #   --evict    on (default) or off: the eviction sidecar (step 2); off is the
 #              rig as it was before M4-05 round 4
 #   --ahead-s  with --evict on: the sidecar also has the kernel read the loop
-#              this many seconds ahead of the core (default 0: none)
+#              this many seconds ahead of the core (default 0: none; measured
+#              and not used, it slowed the reads: STATUS, M4-05 round 4)
 #   --idle-s   the idle case's window in seconds (default 600)
 # The run directory holds manifest.json (the cases and rounds asked for, the
 # commit, the binaries' SHA-256, the start time), written before the first
