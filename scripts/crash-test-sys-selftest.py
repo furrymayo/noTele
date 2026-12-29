@@ -313,11 +313,36 @@ def main():
         check(f"... logged as an ambiguous snapshot, not a closure",
               any(row[0] == "suspend" and "not readable" in row[5] for row in r.logged) and not any("closed [4]" in str(row[5]) for row in r.logged),
               [row[5] for row in r.logged if row[0] == "suspend"][-2:])
-        quiet = [t for t in r.at if 3.5 <= t < 7.0]
         r.until(10, paused_slow)
+        # Built after the recovery ran (re-review 5 N13): the fault from 3.5
+        # to 6 s and the whole second of steady progress after it.
+        quiet = [t for t in r.at if 3.5 <= t < 7.0]
         check(f"... no eviction while it is unreadable or in the second after", not quiet, quiet)
         check(f"... and still bounded by the slow reader once it reads again", not r.bad and r.evicted_to() <= 3 * RATE - BEHIND + 4096,
               (r.evicted_to(), r.bad[:2]))
+        held = r.evicted_to()
+
+        def resumed(t, r=r):
+            r.proc.t = t
+            r.proc.fd = {3: (INPUT, int(RATE * t)), 4: (INPUT, int(RATE * (3.0 + (t - 10.0))))}
+        r.until(14, resumed)
+        check(f"... and when the slow reader advances, eviction resumes behind it", not r.bad and r.evicted_to() > held,
+              (held, r.evicted_to(), r.bad[:2]))
+
+        # The same fault on a slow reader that keeps reading: only the hold
+        # after recovery keeps eviction off between 6 and 7 s, so this is
+        # where the quiet interval is tested (a paused reader's bound alone
+        # would forbid advice there anyway).
+        r = Run()
+        r.proc = r.e.proc = FaultyProcfs(fault)
+
+        def slow_reading(t, r=r):
+            r.proc.t = t
+            r.proc.fd = {3: (INPUT, int(RATE * t)), 4: (INPUT, int(RATE * t * 0.8))}
+        r.until(10, slow_reading)
+        quiet = [t for t in r.at if 3.5 <= t < 7.0]
+        check(f"a {fault} fault on a reading slow reader: no eviction during it or the second after", not quiet and not r.bad, (quiet, r.bad[:2]))
+        check(f"... and eviction resumes after that second", any(t >= 7.0 for t in r.at), r.at[-3:])
     # Positive control: ENOENT on its stat is a verified closure; the
     # slow reader has closed, so eviction goes on behind the other one.
     r = Run()
