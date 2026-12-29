@@ -826,6 +826,16 @@ def analyse(run):
                 f"{'':22}   ring-miss (black) output frames in the whole frames.csv: {n} in {len(runs)} runs"
                 + (f", {near} of them within 1 s of a pressure second" if case.sys and runs else "")
             )
+            span = [r for r in case.sys if case.frames[0]["tick_actual"] <= r["mono_ns"] <= case.frames[-1]["tick_actual"]]
+            if span and "disk_busy_pct" in span[0]:
+
+                def p3(key):
+                    return "/".join(f"{pct([r[key] for r in span], p):.1f}" for p in (50, 95, 100))
+
+                lines.append(
+                    f"{'':22}   host over frames.csv's span: read MB/s {p3('read_mb_s')}, disk busy % {p3('disk_busy_pct')}, "
+                    f"read await ms {p3('read_await_ms')}, io some % {p3('io_some_pct')} (p50/p95/max)"
+                )
             for a, b, t0, t1 in runs[:12]:
                 hot = pressured(case.sys, t0 - 1_000_000_000, t1)
                 lines.append(f"{'':22}     frames {a}-{b}: {'pressure ' + ' '.join(f'mem{m:.0f}/io{i:.0f}' for _, m, i in hot[:4]) if hot else 'no pressure second above ' + format(PRESSURE_PCT, '.0f') + ' %' if case.sys else 'no sys.csv'}")

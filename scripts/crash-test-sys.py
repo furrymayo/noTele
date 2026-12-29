@@ -11,18 +11,24 @@ on the live path.
       `total` microseconds), pgscan_direct_s, pgsteal_direct_s,
       pgscan_kswapd_s, pgsteal_kswapd_s (pages a second, /proc/vmstat),
       mem_free_mb, cached_mb (/proc/meminfo), read_mb_s, write_mb_s (whole
-      disks, /proc/diskstats). Flushed every line.
+      disks, /proc/diskstats), disk_busy_pct (the busiest disk's share of
+      the second with I/O in flight), read_await_ms (mean time a read
+      request took that second). Flushed every line.
 
   crash-test-sys.py evict --file <loop.mov> --unit <notele-video@1.service>
-                          --out <evict.csv> [--behind-s 2] [--fps 59.94]
-                          [--frame-bytes N] [--period-ms 250]
+                          --out <evict.csv> [--behind-s 2] [--ahead-s 0]
+                          [--fps 59.94] [--frame-bytes N] [--period-ms 250]
       the eviction sidecar: every period, the read offset of the video core
       (the unit's MainPID) on the input file, from /proc/<pid>/fdinfo, and
       posix_fadvise(DONTNEED) of the file from 0 to that offset minus
       behind-s seconds of frames, so the input's pages leave the page cache
       once the core has read them and the loop cannot crowd out every other
-      process's memory. One CSV line a second: mono_ns, pid, offset,
-      evicted_to (bytes). A core that restarts (a new MainPID) is found again.
+      process's memory. With --ahead-s above 0 it also asks the kernel to
+      read the file ahead of the core (posix_fadvise WILLNEED of [offset,
+      offset + ahead-s seconds of frames]), so the core's reads come from
+      memory and a slow moment of the disk is absorbed by that much read
+      ahead. One CSV line a second: mono_ns, pid, offset, evicted_to,
+      ahead_to (bytes). A core that restarts (a new MainPID) is found again.
 
   crash-test-sys.py drop --file <path>
       fdatasync and drop the whole file from the page cache (after the loop
@@ -89,24 +95,29 @@ def is_disk(name):
 
 
 def read_disks():
-    """(sectors read, sectors written) over the whole disks."""
-    r = w = 0
+    """(sectors read, sectors written, reads completed, ms reading,
+    {disk: ms with I/O in flight}) over the whole disks."""
+    r = w = n = ms = 0
+    busy = {}
     try:
         with open("/proc/diskstats") as f:
             for line in f:
                 p = line.split()
-                if len(p) > 9 and is_disk(p[2]):
+                if len(p) > 12 and is_disk(p[2]):
+                    n += int(p[3])
                     r += int(p[5])
+                    ms += int(p[6])
                     w += int(p[9])
+                    busy[p[2]] = int(p[12])
     except OSError:
         pass
-    return r, w
+    return r, w, n, ms, busy
 
 
 HEADER = (
     "mono_ns,mem_some_pct,mem_full_pct,io_some_pct,io_full_pct,"
     "pgscan_direct_s,pgsteal_direct_s,pgscan_kswapd_s,pgsteal_kswapd_s,"
-    "mem_free_mb,cached_mb,read_mb_s,write_mb_s"
+    "mem_free_mb,cached_mb,read_mb_s,write_mb_s,disk_busy_pct,read_await_ms"
 )
 
 
@@ -133,6 +144,10 @@ def sample(out):
                     pct.append(f"{100.0 * d / 1e6 / dt:.1f}")
             rates = [f"{(vm[k] - prev_vm[k]) / dt:.0f}" for k in ("pgscan_direct", "pgsteal_direct", "pgscan_kswapd", "pgsteal_kswapd")]
             io = [f"{(disk[i] - prev_disk[i]) * 512 / 1e6 / dt:.1f}" for i in (0, 1)]
+            busy = max((v - prev_disk[4].get(k, v) for k, v in disk[4].items()), default=0)
+            io.append(f"{100.0 * busy / 1000.0 / dt:.1f}")
+            reads = disk[2] - prev_disk[2]
+            io.append(f"{(disk[3] - prev_disk[3]) / reads:.2f}" if reads > 0 else "0")
             f.write(",".join([str(t)] + pct + rates + [str(mem["MemFree"] // 1024), str(mem["Cached"] // 1024)] + io) + "\n")
             f.flush()
             prev_t, prev_psi, prev_vm, prev_disk = t, psi, vm, disk
@@ -172,31 +187,43 @@ def read_offset(pid, path):
 
 
 def evict(args):
-    behind = int(args.behind_s * args.fps * args.frame_bytes)
+    per_s = args.fps * args.frame_bytes
+    behind, ahead = int(args.behind_s * per_s), int(args.ahead_s * per_s)
     fd = os.open(args.file, os.O_RDONLY)
     pid, last_log = None, 0
     with open(args.out, "w") as log:
-        log.write("mono_ns,pid,offset,evicted_to\n")
+        log.write("mono_ns,pid,offset,evicted_to,ahead_to\n")
         log.flush()
-        evicted = 0
+        evicted = ahead_to = 0
         while True:
             t = time.monotonic_ns()
             if pid is None or not os.path.exists(f"/proc/{pid}"):
                 pid = main_pid(args.unit)
-                evicted = 0
+                evicted = ahead_to = 0
             off = read_offset(pid, args.file) if pid else None
             if off is not None:
                 to = max(0, off - behind)
                 if to < evicted:
                     # The core started reading the file again (a new case
                     # or a restart): evict from the start again.
-                    evicted = 0
+                    evicted = ahead_to = 0
                 if to > evicted:
                     os.posix_fadvise(fd, 0, to, os.POSIX_FADV_DONTNEED)
                     evicted = to
+                if ahead:
+                    # Only what was not asked for yet: the kernel queues the
+                    # reads and returns; pages already cached are skipped.
+                    # At most half a second of frames a period (twice the
+                    # core's rate), so a fresh start does not queue seconds
+                    # of reads in front of the core's own.
+                    start = max(off, ahead_to)
+                    end = min(off + ahead, start + int(per_s / 2))
+                    if end > start:
+                        os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_WILLNEED)
+                        ahead_to = end
             if t - last_log >= 1_000_000_000:
                 last_log = t
-                log.write(f"{t},{pid or ''},{'' if off is None else off},{evicted}\n")
+                log.write(f"{t},{pid or ''},{'' if off is None else off},{evicted},{ahead_to}\n")
                 log.flush()
             time.sleep(args.period_ms / 1000.0)
 
@@ -221,6 +248,7 @@ def main(argv):
     e.add_argument("--unit", required=True)
     e.add_argument("--out", required=True)
     e.add_argument("--behind-s", type=float, default=2.0)
+    e.add_argument("--ahead-s", type=float, default=0.0)
     e.add_argument("--fps", type=float, default=60000 / 1001)
     e.add_argument("--frame-bytes", type=int, default=1920 * 1080 * 8 // 3)
     e.add_argument("--period-ms", type=int, default=250)

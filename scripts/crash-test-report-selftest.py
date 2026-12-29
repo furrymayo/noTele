@@ -246,11 +246,11 @@ def main():
             csv.writer(f).writerows(rows)
         os.makedirs(os.path.join(d, "sys"))
         with open(os.path.join(d, "sys", "sys.csv"), "w") as f:
-            f.write("mono_ns,mem_some_pct,mem_full_pct,io_some_pct,io_full_pct,pgscan_direct_s,pgsteal_direct_s,pgscan_kswapd_s,pgsteal_kswapd_s,mem_free_mb,cached_mb,read_mb_s,write_mb_s\n")
+            f.write("mono_ns,mem_some_pct,mem_full_pct,io_some_pct,io_full_pct,pgscan_direct_s,pgsteal_direct_s,pgscan_kswapd_s,pgsteal_kswapd_s,mem_free_mb,cached_mb,read_mb_s,write_mb_s,disk_busy_pct,read_await_ms\n")
             for k in range(0, 25):
                 t = T0 + k * S
                 hot = 40.0 if t <= t_of(700) < t + S else 0.0
-                f.write(f"{t},0,0,{hot},0,0,0,0,0,500,27000,322,0\n")
+                f.write(f"{t},0,0,{hot},0,0,0,0,0,500,27000,322,0,{90.0 if hot else 60.0},{9.0 if hot else 1.5}\n")
         case = m.Case(cdir)
         r = m.analyse_round(case, case.raw[0])
         check("round 4: idle is reported, not gated", r["result"] == "reported", r)
@@ -260,6 +260,8 @@ def main():
         text = open(os.path.join(d, "summary.txt")).read()
         check("round 4: one idle window satisfies a 20-round manifest", rc == 0 and "INCOMPLETE" not in text, text[-800:])
         check("round 4: the summary gives the idle numbers", "1201 output frames, 5 ring-miss (black), 5 missed, 1 seconds of pressure" in text, text[-800:])
+        check("round 4: the summary gives the disk's busy share and read await over the case",
+              "disk busy % 60.0/60.0/90.0" in text and "read await ms 1.5/1.5/9.0" in text, text[-800:])
         check("round 4: and puts the ring-miss run beside the pressure", "5 in 1 runs, 1 of them within 1 s of a pressure second" in text and "io40" in text, text[-800:])
 
         # F6: a frozen supervisor. SIGSTOP at the event, the watchdog's kill
