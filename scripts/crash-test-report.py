@@ -209,6 +209,51 @@ MAX_GAP_NS = {"vid": 50_000_000, "ren": 250_000_000}
 FREEZE_TOLERANCE_NS = 150_000_000
 # How far after the event the report looks for graphics to come back.
 RECOVERY_SCAN_NS = 10_000_000_000
+# A second of host pressure worth naming beside a round (round 4): memory
+# or io "some" stall above this share of the second (sys/sys.csv).
+PRESSURE_PCT = 10.0
+
+
+def read_sys(path):
+    """sys/sys.csv rows (crash-test-sys.py sample) as dicts of floats."""
+    out = []
+    if not os.path.isfile(path):
+        return out
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            try:
+                out.append({k: float(v) for k, v in r.items()})
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def pressured(sys_rows, t0, t1):
+    """The seconds in [t0, t1] with memory or io "some" pressure above
+    PRESSURE_PCT: [(mono_ns, mem_some, io_some), ...]."""
+    return [
+        (int(r["mono_ns"]), r["mem_some_pct"], r["io_some_pct"])
+        for r in sys_rows
+        if t0 <= r["mono_ns"] <= t1 + 1e9 and (r["mem_some_pct"] > PRESSURE_PCT or r["io_some_pct"] > PRESSURE_PCT)
+    ]
+
+
+def ring_miss_runs(frames):
+    """Runs of output frames flagged ring miss (black went out):
+    [(first frame, last frame, first tick time, last tick time), ...]."""
+    runs, cur = [], None
+    for r in frames:
+        if r["flags"] & FLAG_RING_MISS:
+            t = r["tick_actual"] or r["tick_ideal"]
+            if cur and r["tick"] == cur[4] + 1:
+                cur = (cur[0], r["frame"], cur[2], t, r["tick"])
+            else:
+                if cur:
+                    runs.append(cur[:4])
+                cur = (r["frame"], r["frame"], t, t, r["tick"])
+    if cur:
+        runs.append(cur[:4])
+    return runs
 
 
 class Case:
@@ -244,6 +289,7 @@ class Case:
             with open(p) as f:
                 self.notes = f.read().split("\n")
         self.closed = os.path.isfile(os.path.join(cdir, "complete"))
+        self.sys = read_sys(os.path.join(os.path.dirname(os.path.dirname(cdir)), "sys", "sys.csv"))
         self._full = None
 
     def rows(self, role, t0=None, t1=None):
@@ -480,6 +526,9 @@ def analyse_round(case, raw):
 
     row["render_degraded_in_window"] = grew(R_DEGRADED_ENTRIES)
     row["render_late_in_window"] = grew(R_LATE)
+    hot = pressured(case.sys, w0, w1)
+    row["pressure_seconds"] = len(hot) if case.sys else None
+    row["pressure_detail"] = " ".join(f"{(t - t_ev) / 1e9:+.0f}s:mem{m:.0f}/io{i:.0f}" for t, m, i in hot[:12])
     missed, src, detail = missed_in(case, w0, w1)
     row["missed_frames"], row["missed_source"], row["missed_detail"] = missed, src, detail
     if not vcore:
@@ -571,6 +620,8 @@ def analyse_round(case, raw):
         row["result"] = "fail"
     else:
         row["result"] = "reported" if vcore else "pass"
+    if why and hot:
+        why.append(f"note: {len(hot)} seconds of host memory/io pressure above {PRESSURE_PCT:.0f} % in the window ({row['pressure_detail']})")
     if why and row["render_degraded_in_window"]:
         why.append(
             f"note: the render was late {row['render_late_in_window']} times and degraded "
@@ -590,6 +641,7 @@ COLUMNS = [
     "graphics_ok", "graphics_source", "graphics_detail",
     "vcore_gap_ms", "render_reattach_ms", "vcore_stale_alarm_ms",
     "render_late_in_window", "render_degraded_in_window",
+    "pressure_seconds", "pressure_detail",
     "why_failed",
 ]
 
@@ -630,7 +682,7 @@ def read_manifest(run):
 def analyse(run):
     cases_dir = os.path.join(run, "cases")
     manifest, mnote = read_manifest(run)
-    rows, missing = [], []
+    rows, missing, cases = [], [], {}
     if manifest is None:
         missing.append(mnote)
     expected = [] if manifest is None else [c for c in manifest["cases"] if c != "baseline"]
@@ -644,6 +696,7 @@ def analyse(run):
             missing.append(f"{name}: no case directory")
             continue
         case = Case(cdir)
+        cases[name] = case
         closed = case.closed or (manifest.get("reconstructed") and any(n.startswith("take_ready_s") for n in case.notes))
         if not closed:
             missing.append(f"{name}: the case never closed (no complete marker)")
@@ -714,9 +767,27 @@ def analyse(run):
         if name == "supervisor-stop":
             src = sorted({str(r.get("watchdog_source")) for r in rs})
             lines.append(f"{'':22}   SIGSTOP to the watchdog's kill, ms {trio('watchdog_kill_ms')} ({', '.join(src)}); event to outage start ms {trio('event_to_outage_ms')}")
+        if name == "idle":
+            for r in rs:
+                lines.append(f"{'':22}   idle {r.get('idle_s')} s: {r.get('idle_frames')} output frames, {r.get('ring_miss_frames')} ring-miss (black), {r.get('missed_frames')} missed, {r.get('pressure_seconds')} seconds of pressure > {PRESSURE_PCT:.0f} %")
         for r in rs:
             if r.get("result") in ("fail", "incomplete"):
                 lines.append(f"{'':22}   round {r['round']} {r.get('result').upper()}: {r.get('why_failed')}")
+        case = cases.get(name)
+        if case is not None and case.frames:
+            runs = ring_miss_runs(case.frames)
+            n = sum(b - a + 1 for a, b, _, _ in runs)
+            lines.append(f"{'':22}   ring-miss (black) output frames in the whole frames.csv: {n} in {len(runs)} runs")
+            for a, b, t0, t1 in runs[:12]:
+                hot = pressured(case.sys, t0 - 1_000_000_000, t1)
+                lines.append(f"{'':22}     frames {a}-{b}: {'pressure ' + ' '.join(f'mem{m:.0f}/io{i:.0f}' for _, m, i in hot[:4]) if hot else 'no pressure second above ' + format(PRESSURE_PCT, '.0f') + ' %' if case.sys else 'no sys.csv'}")
+    if cases:
+        anyc = next(iter(cases.values()))
+        if anyc.sys:
+            hot = pressured(anyc.sys, 0, float("inf"))
+            lines.append(f"host: {len(anyc.sys)} seconds sampled, {len(hot)} with memory or io pressure above {PRESSURE_PCT:.0f} % (sys/sys.csv)")
+        else:
+            lines.append("host: no sys/sys.csv (a run before round 4)")
     failed = sum(1 for r in rows if r.get("result") in ("fail", "incomplete"))
     lines.append("")
     for m in missing:

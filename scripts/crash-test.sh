@@ -337,6 +337,7 @@ EOF
 
 # --- everything is undone on the way out --------------------------------------
 sampler_pid=""
+sys_pids=""
 installed=0
 cleanup() {
   local rc=$?
@@ -345,6 +346,7 @@ cleanup() {
     systemctl --user stop notele.target 'notele-*' > /dev/null 2>&1 || true
   fi
   [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
+  for p in $sys_pids; do kill "$p" 2> /dev/null || true; done
   # A process left frozen by a failed round.
   for p in $(pgrep -u "$uid" '^notele-' 2> /dev/null || true); do
     kill -CONT "$p" 2> /dev/null || true
@@ -361,6 +363,19 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+
+# --- per-second system evidence for the whole run (round 4) ---------------------
+# Memory and io pressure, reclaim and disk throughput each second on
+# CLOCK_MONOTONIC (sys.csv; the report marks any second with memory or io
+# "some" pressure above 10 % beside the rounds it overlaps), and vmstat's own
+# view (vmstat.log).
+mkdir -p "$out/sys"
+python3 "$repo/scripts/crash-test-sys.py" sample "$out/sys/sys.csv" &
+sys_pids="$sys_pids $!"
+if command -v vmstat > /dev/null 2>&1; then
+  vmstat -t -w 1 > "$out/sys/vmstat.log" 2>&1 &
+  sys_pids="$sys_pids $!"
+fi
 
 # --- input -------------------------------------------------------------------------
 if [ "$loop_codec" = copy ]; then

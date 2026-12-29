@@ -209,6 +209,26 @@ def main():
                          {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
         check("a control kill with every frame fully shown passes", r["result"] == "pass", r)
 
+        # Round 4: a second of host memory pressure inside a round's window
+        # is named beside it (sys/sys.csv).
+        d = run_dir(tmp, "psi", ["control-kill"], 1)
+        cdir = os.path.join(d, "cases", "control-kill")
+        Run(ev_k + 400, ren1, lambda k: k != miss_k, always).write(cdir, "control-kill",
+                                                                 [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+        os.makedirs(os.path.join(d, "sys"))
+        with open(os.path.join(d, "sys", "sys.csv"), "w") as f:
+            f.write("mono_ns,mem_some_pct,mem_full_pct,io_some_pct,io_full_pct,pgscan_direct_s,pgsteal_direct_s,pgscan_kswapd_s,pgsteal_kswapd_s,mem_free_mb,cached_mb,read_mb_s,write_mb_s\n")
+            for k in range(-3, 8):
+                hot = 35.0 if k == 1 else 0.0
+                f.write(f"{EV + k * S},{hot},0,0,0,400,300,0,0,500,27000,322,0\n")
+        case = m.Case(cdir)
+        r = m.analyse_round(case, case.raw[0])
+        check("round 4: a pressure second in the window is counted", r.get("pressure_seconds") == 1 and "+1s:mem35" in r.get("pressure_detail", ""), r)
+        check("round 4: and named beside the failure", "host memory/io pressure" in r["why_failed"], r["why_failed"])
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("round 4: the summary counts the run's pressure seconds", "1 with memory or io pressure above 10 %" in text, text[-500:])
+
         # F6: a frozen supervisor. SIGSTOP at the event, the watchdog's kill
         # 2.8 s later (the journal), the graphics back 1.2 s after the kill.
         kill_k = ev_k + 168
