@@ -60,6 +60,10 @@
 # Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
 #          [--input file] [--bin-dir <dir>] [--clip <clip.mov>] [--out <dir>]
 #          [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
+#        scripts/crash-test.sh --reanalyse <run dir>
+#   --reanalyse  only the report again on a finished run directory (any
+#              host; starts nothing); a run made before manifest.json existed
+#              gets its inventory rebuilt from crash-test.log, flagged
 #   --bin-dir  release binaries (default target/release): notele-video
 #              (built with --features file), notele-supervisor,
 #              notele-control, notele-render (--features process)
@@ -73,14 +77,20 @@
 #              core; prores: a ProRes HQ loop, a fifth of the disk, but on
 #              the first-use workstation its decode made the render late on
 #              about 1 % of frames (2026-12-28 development runs)
-# Exit: 0 every round passed; 1 a threshold failed (rounds.csv says which);
+# The run directory holds manifest.json (the cases and rounds asked for, the
+# commit, the binaries' SHA-256, the start time), written before the first
+# case, and a `complete` marker in every case directory once the case is
+# over; the report requires exactly that inventory.
+# Exit: 0 every round passed; 1 a round failed a threshold or lacked
+# evidence (rounds.csv says which), or the run does not hold the manifest's
+# rounds (exit 4 from the report: INCOMPLETE);
 # 2 usage; 3 NOT RUN (not Linux, no user systemd, a binary, tool or data
 # file missing, another notele process or unit present, too little disk);
 # 4 infrastructure failure (the engine did not come up, TAKE was never
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy reanalyse=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -93,10 +103,18 @@ while [ $# -gt 0 ]; do
     --port) port="$2"; shift 2 ;;
     --prefix) prefix="$2"; shift 2 ;;
     --loop-codec) loop_codec="$2"; shift 2 ;;
+    --reanalyse) reanalyse="$2"; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "crash-test: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+if [ -n "$reanalyse" ]; then
+  [ -d "$reanalyse" ] || { echo "crash-test: --reanalyse: no directory $reanalyse" >&2; exit 2; }
+  rc=0
+  python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-report.py" analyse "$reanalyse" || rc=$?
+  cat "$reanalyse/summary.txt" 2> /dev/null || true
+  exit "$rc"
+fi
 if [ "$(uname -s)" != Linux ]; then
   echo "crash-test: NOT RUN: needs Linux with a user systemd manager (this host is $(uname -s)); nothing was started"
   exit 3
@@ -537,6 +555,7 @@ run_case() {
   echo "$name $frames $kind $(stamp)" > "$cdir/case.txt"
   if ! up "$cdir" "$([ "$name" = baseline ] && echo 0 || echo 1)"; then
     echo "up_failed" >> "$cdir/case.txt"
+    echo "up_failed" > "$cdir/complete"
     systemctl --user stop notele.target > /dev/null 2>&1 || true
     [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
     sampler_pid=""
@@ -578,12 +597,31 @@ run_case() {
   rm -f "$cdir/output.mov"
   journalctl --user --since "@$(( $(date +%s) - SECONDS + t_start ))" -u notele-supervisor.service -u notele-video@1.service \
     -u notele-gpu-preflight.service -u notele-gpu-keepalive.service --no-pager > "$cdir/journal.txt" 2>&1 || true
+  # The same as JSON: its __MONOTONIC_TIMESTAMP is CLOCK_MONOTONIC, the
+  # clock of every event here (the watchdog's kill time, review r3 F6).
+  journalctl --user --since "@$(( $(date +%s) - SECONDS + t_start ))" -u notele-supervisor.service -o json \
+    --no-pager > "$cdir/journal.json" 2> /dev/null || true
   [ -s "$cdir/report/frames.csv" ] || log "  case $name: no frames.csv (the analysis falls back to the sampler)"
   echo "take_ready_s ${take_ready_s:-}" >> "$cdir/case.txt"
+  echo "done" > "$cdir/complete"
   # Wait until nothing of ours runs before the next case.
   for _ in $(seq 1 50); do pgrep -u "$uid" '^notele-' > /dev/null || break; sleep 0.2; done
   return 0
 }
+
+# --- the run's inventory, before the first case (review r3 F8) ------------------------
+python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" $cases <<'PYEOF'
+import datetime, hashlib, json, os, sys
+path, rounds, head, bins, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]
+sha = {}
+for b in ("notele-video", "notele-supervisor", "notele-control", "notele-render"):
+    with open(os.path.join(bins, b), "rb") as f:
+        sha[b] = hashlib.sha256(f.read()).hexdigest()
+with open(path, "w") as f:
+    json.dump({"cases": cases, "rounds": rounds, "head": head, "binaries": sha,
+               "start": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=1)
+PYEOF
+log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["cases"]), "cases x", m["rounds"], "rounds at", m["head"][:12])' "$out/manifest.json")"
 
 # --- baseline: decides the output kind -------------------------------------------------
 baseline_frames=$(( 90 * 60000 / 1001 ))

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""scripts/crash-test-report-selftest.py: proves scripts/crash-test-report.py
+(the T-CRASH analysis, D-068 j) on synthetic runs written to disk and read
+back through its own parsers. Python standard library only.
+
+The negative cases are the cross-vendor review's probes (round 3, F3 to F6
+and F8), each asserting the now-correct result: evidence that does not cover
+a window is `incomplete` (a failure), graphics back needs the core to have
+used a fully shown layer, a control case may not lose a single frame, a
+frozen supervisor's graphics must stay on air until the watchdog's kill, and
+a run that does not hold the manifest's rounds is INCOMPLETE. The positive
+cases show the same analysis passes what should pass.
+
+CRASH_REPORT=<path> tests another copy of the report (the RED run against
+an older commit). Exit 0 when every case gives the expected result, 1
+otherwise.
+"""
+
+import csv
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location(
+    "crash_report", os.environ.get("CRASH_REPORT", str(HERE / "crash-test-report.py"))
+)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+P = m.PERIOD_NS
+S = 1_000_000_000
+T0 = 100 * S
+CORE, RUN = 100, 77
+FAILS = []
+
+
+def check(what, ok, detail=""):
+    print(f"crash-test-report-selftest: {'ok' if ok else 'FAILED'}: {what}{'' if ok else ': ' + str(detail)}")
+    if not ok:
+        FAILS.append(what)
+
+
+def t_of(k):
+    return T0 + k * P
+
+
+class Run:
+    """A synthetic case: per frame k, whether the render (pid `pid(k)`, None
+    = no render) committed it by its deadline and fully shown."""
+
+    def __init__(self, n, pid, committed, full, core_rows=True, frames=True, beat_every=6, vid_until=None, ren_until=None):
+        self.n, self.pid, self.committed, self.full = n, pid, committed, full
+        self.core_rows, self.frames, self.beat_every = core_rows, frames, beat_every
+        self.vid_until = n if vid_until is None else vid_until
+        self.ren_until = n if ren_until is None else ren_until
+
+    def write(self, cdir, name, raws, journal_kills=(), complete=True):
+        os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
+        head = ["mono_ns", "role", "pid", "run", "state", "count", "last_frame", "at"] + [f"c{k}" for k in range(16)]
+        with open(os.path.join(cdir, "sample.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(head)
+            counts = {}
+            for k in range(self.n):
+                t = t_of(k)
+                if self.core_rows and k < self.vid_until:
+                    c = [0] * 16
+                    c[m.V_OUTPUT] = k + 1
+                    w.writerow([t, "vid", CORE, RUN, 2, k + 1, k, t] + c)
+                p = self.pid(k)
+                if p is None:
+                    continue
+                st = counts.setdefault(p, {"c": 0, "f": 0, "last": None, "lastfull": None, "beats": 0})
+                if self.committed(k):
+                    st["c"] += 1
+                    st["last"] = k
+                    if self.full(k):
+                        st["f"] += 1
+                        st["lastfull"] = k
+                if k % self.beat_every == 0 and k < self.ren_until:
+                    st["beats"] += 1
+                    c = [0] * 16
+                    c[m.R_COMMITTED] = st["c"]
+                    c[m.R_FULL] = st["f"]
+                    c[m.R_LAST_FULL] = 0 if st["lastfull"] is None else st["lastfull"] + 1
+                    last = "" if st["last"] is None else st["last"]
+                    w.writerow([t + 1, "ren", p, RUN, 0, st["beats"], last, t + 1] + c)
+        if self.frames:
+            with open(os.path.join(cdir, "report", "frames.csv"), "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal".split(","))
+                for k in range(self.n):
+                    t = t_of(k)
+                    used = self.pid(k) is not None and self.committed(k)
+                    w.writerow([k, k + 3, t, t, 0 if used else 2, t, t, t, t, t, 0, 0])
+        with open(os.path.join(cdir, "rounds-raw.csv"), "w", newline="") as f:
+            cols = ["case", "round", "t_event_ns", "t_ref_ns", "target_pid", "render_pid", "control_pid",
+                    "core_pid_before", "core_nrestarts_before", "core_pid_after", "core_nrestarts_after", "recovered", "note"]
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            for r in raws:
+                w.writerow({"case": name, "target_pid": "", "control_pid": "300", "core_pid_before": CORE, "core_nrestarts_before": 0,
+                            "core_pid_after": CORE, "core_nrestarts_after": 0, "recovered": 1, "note": "", **r})
+        with open(os.path.join(cdir, "journal.json"), "w") as f:
+            for k in journal_kills:
+                f.write(json.dumps({"MESSAGE": "notele-supervisor.service: Watchdog timeout (limit 3s)!", "USER_UNIT": "notele-supervisor.service",
+                                    "__MONOTONIC_TIMESTAMP": str(k // 1000)}) + "\n")
+        if complete:
+            open(os.path.join(cdir, "complete"), "w").close()
+
+
+def run_dir(tmp, tag, cases, rounds, manifest=True):
+    d = os.path.join(tmp, tag)
+    os.makedirs(os.path.join(d, "cases"), exist_ok=True)
+    if manifest:
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            json.dump({"cases": cases, "rounds": rounds}, f)
+    return d
+
+
+def one_round(tmp, tag, name, run, raw, kills=()):
+    d = run_dir(tmp, tag, [name], 1)
+    cdir = os.path.join(d, "cases", name)
+    run.write(cdir, name, [dict(raw, round=1)], kills)
+    case = m.Case(cdir)
+    return m.analyse_round(case, case.raw[0]), d
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="crash-report-selftest.")
+    try:
+        ev_k = 600
+        EV = t_of(ev_k)
+        always = lambda k: True  # noqa: E731
+        ren1 = lambda k: 200  # noqa: E731
+
+        # F3: the sampler stopped shortly after the event and there is no
+        # frames.csv: the window is not covered.
+        r, _ = one_round(tmp, "f3", "control-kill",
+                         Run(ev_k + 12, ren1, always, always, frames=False),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("F3 a truncated sampler is incomplete, not a pass", r["result"] == "incomplete", r)
+        check("F3 the reason names the missing edge", "window's end" in r["why_failed"], r["why_failed"])
+
+        # F3: a 200 ms hole in the core's rows inside the window.
+        hole = Run(ev_k + 400, ren1, always, always, frames=False)
+        orig = hole.write
+
+        def write_with_hole(cdir, name, raws, kills=(), complete=True):
+            orig(cdir, name, raws, kills, complete)
+            p = os.path.join(cdir, "sample.csv")
+            rows = list(csv.reader(open(p)))
+            keep = [rows[0]] + [x for x in rows[1:] if not (x[1] == "vid" and t_of(ev_k + 60) < int(x[0]) < t_of(ev_k + 72))]
+            with open(p, "w", newline="") as f:
+                csv.writer(f).writerows(keep)
+
+        hole.write = write_with_hole
+        r, _ = one_round(tmp, "f3gap", "clean-restore", hole, {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("F3 a gap in the core's samples is incomplete", r["result"] == "incomplete" and "gap" in r["why_failed"], r)
+
+        # F4: the core never used a layer; the new render reports fully shown
+        # commits, but there is no frames.csv: graphics back cannot be shown.
+        new_render = lambda k: 200 if k < ev_k else (201 if k >= ev_k + 30 else None)  # noqa: E731
+        r, _ = one_round(tmp, "f4", "render-kill",
+                         Run(ev_k + 400, new_render, always, always, frames=False),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("F4 no frames.csv: graphics back is incomplete", r["result"] == "incomplete" and "graphics not covered" in r["why_failed"], r)
+
+        # F4: frames.csv present but the core used no layer at all.
+        class NoUse(Run):
+            def write(self, cdir, name, raws, kills=(), complete=True):
+                Run.write(self, cdir, name, raws, kills, complete)
+                p = os.path.join(cdir, "report", "frames.csv")
+                rows = list(csv.reader(open(p)))
+                for x in rows[1:]:
+                    x[4] = "2"
+                with open(p, "w", newline="") as f:
+                    csv.writer(f).writerows(rows)
+
+        r, _ = one_round(tmp, "f4nouse", "render-kill", NoUse(ev_k + 1200, new_render, always, always),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("F4 a core that never uses a layer never passes", r["result"] in ("fail", "incomplete"), r)
+
+        # Positive: render kill, graphics back 1 s after the kill.
+        back_k = ev_k + 60
+        r, _ = one_round(tmp, "rk", "render-kill",
+                         Run(ev_k + 1200, lambda k: 200 if k < ev_k else (201 if k >= ev_k + 20 else None), always, lambda k: k < ev_k or k >= back_k),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("a render kill with graphics back in about 1 s passes", r["result"] == "pass", r)
+        check("its outage is about 1 s", r.get("outage_ms") is not None and 900 < r["outage_ms"] < 1150, r.get("outage_ms"))
+        r, _ = one_round(tmp, "rk-slow", "render-kill",
+                         Run(ev_k + 1200, lambda k: 200 if k < ev_k else (201 if k >= ev_k + 20 else None), always, lambda k: k < ev_k or k >= ev_k + 150),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("a 2.5 s outage fails", r["result"] == "fail" and "outage" in r["why_failed"], r)
+
+        # F5: one clean output frame during a control kill.
+        miss_k = ev_k + 90
+        r, _ = one_round(tmp, "f5", "control-kill", Run(ev_k + 400, ren1, lambda k: k != miss_k, always),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("F5 one frame without graphics in a control case fails", r["result"] == "fail", r)
+        check("F5 the failure names the frame", str(miss_k) in r["why_failed"], r["why_failed"])
+        r, _ = one_round(tmp, "f5ok", "control-kill", Run(ev_k + 400, ren1, always, always),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200})
+        check("a control kill with every frame fully shown passes", r["result"] == "pass", r)
+
+        # F6: a frozen supervisor. SIGSTOP at the event, the watchdog's kill
+        # 2.8 s later (the journal), the graphics back 1.2 s after the kill.
+        kill_k = ev_k + 168
+        sup = lambda k: 200 if k < kill_k else (201 if k >= kill_k + 30 else None)  # noqa: E731
+        r, _ = one_round(tmp, "f6", "supervisor-stop",
+                         Run(ev_k + 1200, sup, always, lambda k: k < kill_k or k >= kill_k + 72),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}, kills=[t_of(kill_k)])
+        check("F6 frozen supervisor: on air through the freeze, 1.2 s outage after the kill passes", r["result"] == "pass", r)
+        check("F6 the watchdog kill comes from the journal", r.get("watchdog_source") == "journal" and abs(r["watchdog_kill_ms"] - 168 * P / 1e6) < 1, r)
+        check("F6 event to outage start is reported", r.get("event_to_outage_ms") is not None and r["event_to_outage_ms"] > 2600, r.get("event_to_outage_ms"))
+        early = lambda k: k < ev_k + 30 or k >= kill_k + 72  # noqa: E731
+        r, _ = one_round(tmp, "f6early", "supervisor-stop", Run(ev_k + 1200, sup, always, early),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}, kills=[t_of(kill_k)])
+        check("F6 graphics lost during the freeze fail", r["result"] == "fail" and "before the watchdog" in r["why_failed"], r)
+        r, _ = one_round(tmp, "f6long", "supervisor-stop",
+                         Run(ev_k + 1200, sup, always, lambda k: k < kill_k or k >= kill_k + 140),
+                         {"t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}, kills=[t_of(kill_k)])
+        check("F6 a 2.3 s outage after the kill fails", r["result"] == "fail" and "outage" in r["why_failed"], r)
+
+        # Stop and start: the 5 s stop is intended; graphics count from the start.
+        start_k = ev_k + 300
+        ss = lambda k: 200 if k < ev_k + 5 else (201 if k >= start_k + 20 else None)  # noqa: E731
+        r, _ = one_round(tmp, "ss", "systemctl-stop-start", Run(ev_k + 1200, ss, always, lambda k: k < ev_k + 5 or k >= start_k + 60),
+                         {"t_event_ns": EV, "t_ref_ns": t_of(start_k), "render_pid": 200})
+        check("stop and start: back 1 s after the start passes", r["result"] == "pass", r)
+
+        # F8: an inventory-free partial run.
+        d = os.path.join(tmp, "f8")
+        os.makedirs(os.path.join(d, "cases", "control-kill"))
+        Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                   [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+        rc = m.analyse(d)
+        last = open(os.path.join(d, "summary.txt")).read().splitlines()[-1]
+        check("F8 no manifest: INCOMPLETE, exit 4", rc == 4 and last.startswith("INCOMPLETE"), (rc, last))
+        # A manifest asking for 3 rounds and 2 cases, one round present.
+        d = run_dir(tmp, "f8m", ["control-kill", "render-kill"], 3)
+        Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                   [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("F8 missing rounds and cases: INCOMPLETE", rc == 4 and "round 2 missing" in text and "render-kill: no case directory" in text, (rc, text[-400:]))
+        # Duplicate rounds and an unclosed case.
+        d = run_dir(tmp, "f8d", ["control-kill"], 1)
+        Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                   [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}] * 2, complete=False)
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("F8 a duplicate round and an unclosed case: INCOMPLETE", rc in (1, 4) and rc != 0 and "recorded 2 times" in text and "never closed" in text, (rc, text[-400:]))
+        # The complete inventory passes.
+        d = run_dir(tmp, "f8ok", ["control-kill"], 1)
+        Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                   [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+        rc = m.analyse(d)
+        check("F8 the full inventory passes", rc == 0, open(os.path.join(d, "summary.txt")).read()[-300:])
+        # A run made before manifest.json existed: rebuilt from the log, flagged.
+        d = run_dir(tmp, "f8log", [], 0, manifest=False)
+        with open(os.path.join(d, "crash-test.log"), "w") as f:
+            f.write("03:00:00 crash-test: run 20261229T030000Z, b46d97c0388d, 1 rounds of: control-kill\n")
+        cdir = os.path.join(d, "cases", "control-kill")
+        Run(ev_k + 400, ren1, always, always).write(cdir, "control-kill",
+                                                   [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}], complete=False)
+        with open(os.path.join(cdir, "case.txt"), "w") as f:
+            f.write("control-kill 1 null 1\ntake_ready_s 15\n")
+        rc = m.analyse(d)
+        text = open(os.path.join(d, "summary.txt")).read()
+        check("F8 an old run's manifest is rebuilt from crash-test.log and flagged", rc == 0 and "reconstructed from crash-test.log" in text, (rc, text[-400:]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if FAILS:
+        print(f"crash-test-report-selftest: FAIL ({len(FAILS)} cases)")
+        return 1
+    print("crash-test-report-selftest: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

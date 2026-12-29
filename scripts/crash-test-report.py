@@ -7,8 +7,10 @@ never on the live path.
   crash-test-report.py baseline <case dir> "file: ..." or "null: ..." (the
                                            output kind the cases use)
   crash-test-report.py analyse <run dir>   rounds.csv and summary.txt; exit 0
-                                           every round passed, 1 a threshold
-                                           failed, 4 rounds missing or no data
+                                           every round passed, 1 a round failed
+                                           a threshold or lacked evidence, 4 the
+                                           run does not hold the manifest's
+                                           rounds (INCOMPLETE)
 
 Inputs per case (cases/<name>/): rounds-raw.csv (the shell's record of each
 event), sample.csv (`notele-supervisor sample`: every heartbeat change of
@@ -16,18 +18,31 @@ the core, render, control and supervisor), report/frames.csv (the core's
 per-tick records, when its run ended by itself), supervisor-events.jsonl.
 Every time is CLOCK_MONOTONIC ns.
 
-Per round, thresholds exactly as ACCEPTANCE T-CRASH:
+Per round, thresholds exactly as ACCEPTANCE T-CRASH (D-068 j):
   missed   zero missed output frames in [event - 1 s, event + 5 s] (the stop
            and start case: to start + 5 s): no tick missing, no frame flagged
            ring miss, output error or present late, latency (tick - frame)
            constant;
-  core     the core's pid, RunId and NRestarts unchanged;
-  graphics render, supervisor and systemd cases: the logo fully back (the
-           first frame, from the new render, committed with every taken
-           graphic at full gain and used by the core) within 2 s of the kill
-           (of the start, for stop and start; of the watchdog's kill, for a
-           frozen supervisor); control cases: unchanged throughout (render
-           counter 9 advancing frame for frame with the committed frames).
+  core     the core's pid, RunId and NRestarts unchanged, from the samples
+           bracketing the window and the unit's MainPID and NRestarts;
+  graphics render, supervisor and systemd cases: every graphics outage (from
+           the first output frame not fully shown to the first fully shown
+           again, frames.csv) at most 2 s; the stop and start case counts
+           from the start; a frozen supervisor's graphics stay fully shown
+           from SIGSTOP to the watchdog's kill (journal.json's monotonic
+           stamp); control cases: every output frame of the window fully
+           shown and one render throughout.
+A frame is fully shown when frames.csv says the core used its layer and the
+render's own counters (9, 10) prove that layer fully shown; the proof has
+the render's 100 ms beat as its grain, so outages err long.
+Evidence that does not cover a window (no frames.csv for it, sampler rows
+not bracketing both edges, a gap over 50 ms in the core's or 250 ms in the
+render's rows, a run change, a counter going back) makes the round
+`incomplete`, which fails it; it never passes.
+The run must hold exactly the manifest's cases and rounds (manifest.json,
+written before the first case; each case closed by its `complete` marker);
+otherwise the verdict is INCOMPLETE (exit 4). A run made before
+manifest.json existed has one rebuilt from crash-test.log, flagged.
 vcore cases (D-068 h) are reported values: the output gap of the core's
 restart, the render's re-attach time, the time to `vcore_stale`.
 """
@@ -184,14 +199,23 @@ def fmt(x):
     return "" if x is None else (f"{x:.1f}" if isinstance(x, float) else str(x))
 
 
+# A sampler record gap larger than this (per role) breaks coverage: the core
+# beats every output frame (16.7 ms), the render every 100 ms between frames
+# (250 ms is its hung limit, SPEC §3.3).
+MAX_GAP_NS = {"vid": 50_000_000, "ren": 250_000_000}
+# Graphics on air through a frozen supervisor (F6): the outage may start this
+# much before the watchdog's kill, the render's 100 ms beat granularity of
+# the "fully shown" proof plus a frame or two.
+FREEZE_TOLERANCE_NS = 150_000_000
+# How far after the event the report looks for graphics to come back.
+RECOVERY_SCAN_NS = 10_000_000_000
+
+
 class Case:
     def __init__(self, cdir):
         self.dir = cdir
         self.name = os.path.basename(cdir)
         self.frames = read_frames(os.path.join(cdir, "report", "frames.csv"))
-        self.by_frame = {}
-        for r in self.frames:
-            self.by_frame.setdefault(r["frame"], r)
         self.sample = read_sample(os.path.join(cdir, "sample.csv"))
         # The core run that wrote frames.csv: the one whose heartbeat carried
         # its last frame.
@@ -202,6 +226,7 @@ class Case:
                 if v["last_frame"] == last["frame"] and v["at"] and abs(v["at"] - last["present_end"]) < 5 * PERIOD_NS:
                     self.frames_run = v["run"]
         self.events = read_events(os.path.join(cdir, "supervisor-events.jsonl"))
+        self.watchdog_kills = read_watchdog(os.path.join(cdir, "journal.json"))
         self.raw = []
         p = os.path.join(cdir, "rounds-raw.csv")
         if os.path.isfile(p):
@@ -212,40 +237,121 @@ class Case:
         if os.path.isfile(p):
             with open(p) as f:
                 self.notes = f.read().split("\n")
+        self.closed = os.path.isfile(os.path.join(cdir, "complete"))
+        self._full = None
 
     def rows(self, role, t0=None, t1=None):
         rs = self.sample.get(role, [])
         return [r for r in rs if r["pid"] is not None and (t0 is None or r["mono"] >= t0) and (t1 is None or r["mono"] <= t1)]
 
-    def output_time(self, frame, run=None, after=0):
-        """When input frame `frame` of core run `run` went out, and whether
-        the core used its layer: frames.csv when it has the frame (and the
-        frame went out after `after`), else the core heartbeat of that run.
-        Frame ids start again with every core run."""
-        r = self.by_frame.get(frame)
-        if r is not None and (r["present_end"] or r["tick_actual"]) >= after and (run is None or self.frames_run is None or run == self.frames_run):
-            return r["present_end"] or r["tick_actual"], r["layer_result"] == LAYER_USED, "frames.csv"
-        for v in self.sample.get("vid", []):
-            if run is not None and v["run"] != run:
+    def bracket(self, role, w0, w1):
+        """(rows, why): the sampler rows of `role` from the last one at or
+        before `w0` to the first one at or after `w1`, when they cover the
+        window: both edges bracketed, no gap over MAX_GAP_NS, one pid and
+        run, counters never going back. `why` says what is missing."""
+        rs = self.rows(role)
+        before = [r for r in rs if r["mono"] <= w0]
+        after = [r for r in rs if r["mono"] >= w1]
+        if not before:
+            return None, f"no {role} sample at or before the window's start"
+        if not after:
+            return None, f"no {role} sample at or after the window's end (the sampler stopped?)"
+        span = [r for r in rs if before[-1]["mono"] <= r["mono"] <= after[0]["mono"]]
+        gap = max((b["mono"] - a["mono"] for a, b in zip(span, span[1:])), default=0)
+        if gap > MAX_GAP_NS[role]:
+            return None, f"a {gap / 1e6:.0f} ms gap in the {role} samples"
+        return span, ""
+
+    def full(self):
+        """Frame ids proven fully shown by the render's own counters, per
+        core run: {run: [(lo, hi), ...]} (inclusive). Between two beats of
+        one render whose fully-shown count (counter 9) grew exactly as its
+        committed count (counter 1), every frame it committed, the ids after
+        the first beat's last committed frame up to the second's, was fully
+        shown; each beat's newest fully shown frame (counter 10) is too."""
+        if self._full is not None:
+            return self._full
+        out = {}
+        by_pid = {}
+        for r in self.rows("ren"):
+            by_pid.setdefault(r["pid"], []).append(r)
+        for rs in by_pid.values():
+            for a, b in zip(rs, rs[1:]):
+                if a["run"] != b["run"] or a["last_frame"] is None or b["last_frame"] is None:
+                    continue
+                dc = (b["c"][R_COMMITTED] or 0) - (a["c"][R_COMMITTED] or 0)
+                df = (b["c"][R_FULL] or 0) - (a["c"][R_FULL] or 0)
+                if dc > 0 and dc == df and b["last_frame"] > a["last_frame"]:
+                    out.setdefault(b["run"], []).append((a["last_frame"] + 1, b["last_frame"]))
+            for r in rs:
+                if (r["c"][R_FULL] or 0) > 0 and (r["c"][R_LAST_FULL] or 0) > 0:
+                    f = r["c"][R_LAST_FULL] - 1
+                    out.setdefault(r["run"], []).append((f, f))
+        self._full = out
+        return out
+
+    def shown(self, rec):
+        """An output frame was fully shown: the core used its layer and the
+        render's counters prove that layer fully shown (F4)."""
+        if rec["layer_result"] != LAYER_USED or self.frames_run is None:
+            return False
+        return any(lo <= rec["frame"] <= hi for lo, hi in self.full().get(self.frames_run, []))
+
+
+def read_watchdog(path):
+    """CLOCK_MONOTONIC ns of systemd's "Watchdog timeout" lines for the
+    supervisor (the journal's own monotonic stamp), from `journalctl -o
+    json`; [] when the journal was not kept as JSON (a run before r3)."""
+    out = []
+    if not os.path.isfile(path):
+        return out
+    with open(path) as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
                 continue
-            if v["at"] and v["at"] >= after and v["last_frame"] is not None and v["last_frame"] >= frame:
-                return v["at"], None, "sampler"
-        return None, None, None
+            msg = e.get("MESSAGE")
+            if isinstance(msg, str) and "Watchdog timeout" in msg and "notele-supervisor" in str(e.get("UNIT", e.get("USER_UNIT", ""))) + msg:
+                try:
+                    out.append(int(e["__MONOTONIC_TIMESTAMP"]) * 1000)
+                except (KeyError, ValueError, TypeError):
+                    continue
+    return sorted(out)
+
+
+def frames_cover(case, w0, w1):
+    """(records, why): frames.csv's records in the window when they cover it
+    (the run that wrote frames.csv is the run of the window, the first and
+    last records within two frames of the window's edges)."""
+    if not case.frames:
+        return None, "no frames.csv"
+    recs = [r for r in case.frames if w0 <= (r["tick_actual"] or r["tick_ideal"]) <= w1]
+    if not recs:
+        return None, "frames.csv has no record in the window"
+    if recs[0]["tick_actual"] - w0 > 2 * PERIOD_NS or w1 - recs[-1]["tick_actual"] > 2 * PERIOD_NS:
+        return None, "frames.csv does not reach both edges of the window"
+    inside = {v["run"] for v in case.rows("vid", w0, w1)}
+    if case.frames_run is None or inside != {case.frames_run}:
+        return None, "frames.csv is from another core run than the window's"
+    return recs, ""
 
 
 def missed_in(case, w0, w1):
-    """(missed, source, detail) over the window."""
-    recs = [r for r in case.frames if w0 <= (r["tick_actual"] or r["tick_ideal"]) <= w1]
-    covered = recs and recs[0]["tick_actual"] - w0 < 2 * PERIOD_NS and w1 - recs[-1]["tick_actual"] < 2 * PERIOD_NS
-    if covered:
+    """(missed, source, detail); missed None = not covered (incomplete)."""
+    recs, why = frames_cover(case, w0, w1)
+    if recs is not None:
         gaps, flagged, latency = bad_frames(recs)
         detail = f"{len(recs)} frames, {gaps} missing ticks, {flagged} flagged, latency {latency}"
-        missed = gaps + flagged + (0 if len(latency) == 1 else 1)
-        return missed, "frames.csv", detail
-    vs = case.rows("vid", w0, w1)
-    if len(vs) < 2:
-        return None, "none", "no core heartbeat in the window"
-    runs = {(v["pid"], v["run"]) for v in vs}
+        return gaps + flagged + (0 if len(latency) == 1 else 1), "frames.csv", detail
+    vs, why2 = case.bracket("vid", w0, w1)
+    if vs is None:
+        return None, "none", f"{why}; {why2}"
+    if len({(v["pid"], v["run"]) for v in vs}) != 1:
+        return None, "none", f"{why}; the core's pid or run changed inside the window"
+    for i in range(16):
+        if any((b["c"][i] or 0) < (a["c"][i] or 0) for a, b in zip(vs, vs[1:])):
+            return None, "none", f"{why}; core counter {i} went back"
     a, b = vs[0], vs[-1]
 
     def d(i):
@@ -254,52 +360,50 @@ def missed_in(case, w0, w1):
     bad = d(V_PRESENT_LATE) + d(V_RING_MISS) + d(V_OUTPUT_ERRORS) + d(V_SLIPPED)
     expected = round((b["at"] - a["at"]) / PERIOD_NS)
     short = max(0, expected - d(V_OUTPUT) - 1)
-    lat = {(v["c"][V_OUTPUT] or 0) - (v["last_frame"] or 0) for v in vs if v["last_frame"] is not None and len(runs) == 1}
-    missed = bad + short + (0 if len(lat) <= 1 and len(runs) == 1 else 1)
-    return missed, "sampler", f"{d(V_OUTPUT)} frames out of {expected} expected, {bad} flagged, {len(runs)} core runs"
+    lat = {(v["c"][V_OUTPUT] or 0) - (v["last_frame"] or 0) for v in vs if v["last_frame"] is not None}
+    missed = bad + short + (0 if len(lat) <= 1 else 1)
+    return missed, "sampler", f"{d(V_OUTPUT)} frames out of {expected} expected, {bad} flagged ({why})"
 
 
-def graphics_back(case, old_render, t_ref, same_render=False):
-    """(ms after t_ref, source) of the first fully shown frame from a render
-    other than `old_render` that the core used; with `same_render` (a frozen
-    core), from any render, a frame newer than the last fully shown one at
-    t_ref."""
-    before = [r for r in case.rows("ren", None, t_ref) if r["c"][R_LAST_FULL]]
-    floor = before[-1]["c"][R_LAST_FULL] if (same_render and before) else 0
-    for r in case.rows("ren", t_ref - PERIOD_NS):
-        if (r["c"][R_FULL] or 0) <= 0 or (r["c"][R_LAST_FULL] or 0) <= 0:
-            continue
-        if str(r["pid"]) == str(old_render) and not (same_render and r["c"][R_LAST_FULL] > floor):
-            continue
-        f = r["c"][R_LAST_FULL] - 1
-        t, used, src = case.output_time(f, run=r["run"], after=t_ref)
-        if t is None or used is False:
-            continue
-        return (t - t_ref) / 1e6, src
-    return None, None
+def core_identity(case, raw, w0, w1):
+    """(ok, detail); ok None = not covered (incomplete): the core's pid and
+    run from the samples bracketing the window, and the shell's MainPID and
+    NRestarts before and after."""
+    vs, why = case.bracket("vid", w0, w1)
+    if vs is None:
+        return None, why, "", ""
+    ids = {(v["pid"], v["run"]) for v in vs}
+    rb, ra = vs[0]["run"], vs[-1]["run"]
+    ok = (
+        len(ids) == 1
+        and raw["core_pid_before"] == raw["core_pid_after"]
+        and raw["core_nrestarts_before"] == raw["core_nrestarts_after"]
+        and raw["core_pid_before"] == str(vs[0]["pid"])
+    )
+    detail = f"pid {raw['core_pid_before']}->{raw['core_pid_after']}, NRestarts {raw['core_nrestarts_before']}->{raw['core_nrestarts_after']}, sampled {sorted(ids)}"
+    return ok, detail, rb, ra
 
 
-def graphics_unchanged(case, w0, w1):
-    """(ok, detail): one render pid; between any two of its beats every
-    committed frame was fully shown; it committed about every frame."""
-    rs = case.rows("ren", w0, w1)
-    if len(rs) < 2:
-        return False, "no render heartbeat in the window"
-    pids = {r["pid"] for r in rs}
-    if len(pids) != 1:
-        return False, f"the render changed ({len(pids)} pids)"
-    short = 0
-    for a, b in zip(rs, rs[1:]):
-        dc = (b["c"][R_COMMITTED] or 0) - (a["c"][R_COMMITTED] or 0)
-        df = (b["c"][R_FULL] or 0) - (a["c"][R_FULL] or 0)
-        short += max(0, dc - df)
-    committed = (rs[-1]["c"][R_COMMITTED] or 0) - (rs[0]["c"][R_COMMITTED] or 0)
-    expected = round((rs[-1]["at"] - rs[0]["at"]) / PERIOD_NS)
-    if short:
-        return False, f"{short} committed frames not fully shown"
-    if committed < expected - 2:
-        return False, f"{committed} frames committed of {expected}"
-    return True, f"{committed} frames committed, all fully shown"
+def outages(case, t_from, t_until):
+    """(list of (start, end), why) over frames.csv from `t_from`: each run of
+    output frames not fully shown, start = the first such frame's output
+    time, end = the next fully shown frame's (None: not back by `t_until`).
+    `why` non-empty: frames.csv does not cover the span."""
+    recs, why = frames_cover(case, t_from, t_until)
+    if recs is None:
+        return None, why
+    out, start = [], None
+    for r in recs:
+        t = r["present_end"] or r["tick_actual"]
+        if case.shown(r):
+            if start is not None:
+                out.append((start, t))
+                start = None
+        elif start is None:
+            start = t
+    if start is not None:
+        out.append((start, None))
+    return out, ""
 
 
 def analyse_round(case, raw):
@@ -318,29 +422,24 @@ def analyse_round(case, raw):
         "core_nrestarts_before": raw["core_nrestarts_before"],
         "core_nrestarts_after": raw["core_nrestarts_after"],
     }
-    why = []
+    why, gaps = [], []
     if raw.get("recovered") != "1":
         why.append(raw.get("note") or "not recovered")
-    before = [v for v in case.rows("vid", None, t_ev)]
-    after = [v for v in case.rows("vid", None, w1)]
-    row["core_run_before"] = before[-1]["run"] if before else ""
-    row["core_run_after"] = after[-1]["run"] if after else ""
     vcore = group == "vcore"
-    # The frozen supervisor: the systemd watchdog's kill is the reference,
-    # seen as the old render's last heartbeat.
-    if name == "supervisor-stop":
-        old = [r for r in case.rows("ren", t_ev) if str(r["pid"]) == raw["render_pid"]]
-        if old:
-            t_ref = old[-1]["at"]
-            row["t_ref_ns"] = t_ref
-            row["watchdog_kill_ms"] = (t_ref - t_ev) / 1e6
-    # Restart time: the event to the new child's first heartbeat.
     role = {"render": "render", "control": "control", "clean": "control"}.get(group, "render")
     ready = first_event(case.events, t_ref, lambda e: e.get("event") == "ready" and e.get("role") == role)
     row["restart_ms"] = (ready["t_ns"] - t_ref) / 1e6 if ready else None
     if group in ("supervisor", "systemctl"):
         st = first_event(case.events, t_ev, lambda e: e.get("event") == "supervisor_start")
         row["supervisor_start_ms"] = (st["t_ns"] - t_ev) / 1e6 if st else None
+    if name == "supervisor-stop":
+        kills = [k for k in case.watchdog_kills if t_ev < k < w1]
+        if kills:
+            row["watchdog_kill_ms"], row["watchdog_source"] = (kills[0] - t_ev) / 1e6, "journal"
+        else:
+            st = first_event(case.events, t_ev, lambda e: e.get("event") == "supervisor_start")
+            row["watchdog_kill_ms"] = (st["t_ns"] - t_ev) / 1e6 if st else None
+            row["watchdog_source"] = "upper bound: the new supervisor's start (no journal.json)"
     if vcore:
         old_pid = raw["core_pid_before"]
         vs = case.rows("vid", w0)
@@ -352,22 +451,19 @@ def analyse_round(case, raw):
                 ren = [r for r in case.rows("ren", new[0]["mono"]) if r["run"] == new[0]["run"]]
                 row["render_reattach_ms"] = (ren[0]["at"] - new[0]["at"]) / 1e6 if ren else None
             else:
-                why.append("no core restart seen in the sampler")
+                gaps.append("no core restart seen in the sampler")
         stale = first_event(case.events, t_ev, lambda e: e.get("event") == "alarm" and e.get("alarm") == "vcore_stale")
         row["vcore_stale_alarm_ms"] = (stale["t_ns"] - t_ev) / 1e6 if stale and stale["t_ns"] < w1 else None
         if name == "vcore-stop":
-            # From the last beat before the freeze.
-            frozen = [v for v in case.rows("vid", t_ev - 200_000_000, w1)]
+            frozen = case.rows("vid", t_ev - 200_000_000, w1)
             if frozen:
                 ats = [v["at"] for v in frozen]
                 row["vcore_gap_ms"] = max((b - a for a, b in zip(ats, ats[1:])), default=0) / 1e6
             if row["vcore_stale_alarm_ms"] is None:
                 why.append("no vcore_stale alarm")
-    # The render's own R2 degrade (late frames, SPEC §5.4) inside the window
-    # is not caused by the event, but takes graphics off for 1 s: counted so
-    # a failure can be told apart.
-    # A render started inside the window counts from 0: its first beat
-    # already carries its start-up misses.
+    # The render's own R2 degrade (SPEC §5.4) inside the window, counted so
+    # a failure can be told apart; a render started inside the window counts
+    # from 0 (its first beat already carries its start-up misses).
     by_pid = {}
     for r in case.rows("ren", w0, w1):
         by_pid.setdefault(r["pid"], []).append(r)
@@ -383,45 +479,92 @@ def analyse_round(case, raw):
     if not vcore:
         row["missed_ok"] = missed == 0
         if missed is None:
-            why.append(f"missed frames unknown: {detail}")
+            gaps.append(f"missed output frames not covered: {detail}")
         elif missed:
             why.append(f"{missed} missed output frames ({detail})")
-        core_ok = raw["core_pid_before"] == raw["core_pid_after"] and raw["core_nrestarts_before"] == raw["core_nrestarts_after"]
-        runs = {(v["pid"], v["run"]) for v in case.rows("vid", w0, w1)}
-        core_ok = core_ok and len(runs) == 1 and row["core_run_before"] == row["core_run_after"]
-        row["core_ok"] = core_ok
-        if not core_ok:
-            why.append(f"core changed: pid {raw['core_pid_before']}->{raw['core_pid_after']}, NRestarts {raw['core_nrestarts_before']}->{raw['core_nrestarts_after']}, runs {sorted(runs)}")
+        ok, cdetail, rb, ra = core_identity(case, raw, w0, w1)
+        row["core_ok"], row["core_run_before"], row["core_run_after"] = ok, rb, ra
+        if ok is None:
+            gaps.append(f"core identity not covered: {cdetail}")
+        elif not ok:
+            why.append(f"core changed: {cdetail}")
     if group == "clean":
         # Nothing is taken in CLEAN: the checks are the shell's (the core's
         # mix disabled again by the restarted control, NORMAL working).
         row["graphics_detail"] = "CLEAN restored and sent to the core again" if raw.get("recovered") == "1" else raw.get("note", "")
     elif group == "control":
-        ok, detail = graphics_unchanged(case, w0, w1)
-        row["graphics_ok"] = ok
-        row["graphics_detail"] = detail
-        if not ok:
-            why.append(f"graphics changed: {detail}")
+        # F5: every output frame in the window used and fully shown, one
+        # render pid from before the window to after it.
+        rs, rwhy = case.bracket("ren", w0, w1)
+        outs, owhy = outages(case, w0, w1)
+        if outs is None or rs is None:
+            gaps.append(f"graphics not covered: {owhy or rwhy}")
+        else:
+            pids = {r["pid"] for r in rs}
+            recs, _ = frames_cover(case, w0, w1)
+            bad = [r["frame"] for r in recs if not case.shown(r)]
+            row["graphics_ok"] = len(pids) == 1 and not bad
+            row["outage_ms"] = sum(((e or w1) - s) for s, e in outs) / 1e6
+            if len(pids) != 1:
+                why.append(f"graphics changed: the render changed ({len(pids)} pids)")
+            if bad:
+                why.append(f"graphics changed: {len(bad)} output frames not fully shown (frames {bad[:8]}{' ...' if len(bad) > 8 else ''})")
+            row["graphics_detail"] = f"{len(recs)} output frames, {len(recs) - len(bad)} fully shown, render pids {sorted(pids)}"
     else:
-        ms, src = graphics_back(case, raw["render_pid"], t_ref, same_render=name == "vcore-stop")
-        row["graphics_back_ms"] = ms
-        row["graphics_source"] = src
-        if not vcore:
-            row["graphics_ok"] = ms is not None and ms <= GRAPHICS_BACK_MS
-            if ms is None:
-                why.append("graphics never fully back")
-            elif ms > GRAPHICS_BACK_MS:
-                why.append(f"graphics back after {ms:.0f} ms (> {GRAPHICS_BACK_MS:.0f})")
-        elif ms is None:
-            why.append("graphics never fully back")
+        # F4, F6: the graphics outage from frames.csv.
+        outs, owhy = outages(case, t_ev, t_ev + RECOVERY_SCAN_NS)
+        if outs is None:
+            if vcore:
+                row["graphics_detail"] = f"not measured: {owhy} (a killed core's records die with it)"
+            else:
+                gaps.append(f"graphics not covered: {owhy}")
+        else:
+            back = None
+            if outs:
+                first = outs[0]
+                row["event_to_outage_ms"] = (first[0] - t_ev) / 1e6
+                if name == "systemctl-stop-start":
+                    # The stop is intended: graphics count from the start.
+                    gating = [((e or 0) - max(s, t_ref)) if e is not None else None for s, e in outs]
+                else:
+                    gating = [(e - s) if e is not None else None for s, e in outs]
+                row["outage_ms"] = (max((g for g in gating if g is not None), default=0)) / 1e6 if None not in gating else None
+                row["outages"] = len(outs)
+                back = outs[-1][1]
+                if None in gating:
+                    if not vcore:
+                        why.append("graphics not fully back within 10 s of the event")
+                elif not vcore and row["outage_ms"] > GRAPHICS_BACK_MS:
+                    why.append(f"graphics outage {row['outage_ms']:.0f} ms (> {GRAPHICS_BACK_MS:.0f})")
+                if name == "supervisor-stop" and row.get("watchdog_kill_ms") is not None:
+                    kill = t_ev + row["watchdog_kill_ms"] * 1e6
+                    if row.get("watchdog_source") == "journal":
+                        if first[0] < kill - FREEZE_TOLERANCE_NS:
+                            why.append(f"graphics went off {(kill - first[0]) / 1e6:.0f} ms before the watchdog's kill (not on air through the freeze)")
+                    elif first[0] < t_ev + 2_500_000_000:
+                        # No journal: the watchdog cannot fire before
+                        # WatchdogSec minus the 500 ms ping period.
+                        why.append(f"graphics went off {(first[0] - t_ev) / 1e6:.0f} ms after SIGSTOP, before the watchdog could fire")
+            else:
+                row["outage_ms"] = 0.0
+                if not vcore and group != "control":
+                    gaps.append("no outage seen: the event left no trace in frames.csv")
+            if back is not None:
+                row["graphics_back_ms"] = (back - t_ref) / 1e6
+                row["graphics_source"] = "frames.csv"
+            row["graphics_ok"] = None if vcore else not any("graphics" in w for w in why)
+    if gaps:
+        row["result"] = "incomplete"
+        why = gaps + why
+    elif why:
+        row["result"] = "fail"
+    else:
+        row["result"] = "reported" if vcore else "pass"
     if why and row["render_degraded_in_window"]:
         why.append(
             f"note: the render was late {row['render_late_in_window']} times and degraded "
             f"{row['render_degraded_in_window']} times in the window (its own R2 path, SPEC §5.4)"
         )
-    row["result"] = "pass" if not why else "fail"
-    if vcore and not why:
-        row["result"] = "reported"
     row["why_failed"] = "; ".join(why)
     return row
 
@@ -431,31 +574,89 @@ COLUMNS = [
     "missed_frames", "missed_ok", "missed_source", "missed_detail",
     "core_ok", "core_pid_before", "core_pid_after", "core_run_before", "core_run_after",
     "core_nrestarts_before", "core_nrestarts_after",
-    "restart_ms", "supervisor_start_ms", "watchdog_kill_ms",
-    "graphics_back_ms", "graphics_ok", "graphics_source", "graphics_detail",
+    "restart_ms", "supervisor_start_ms", "watchdog_kill_ms", "watchdog_source",
+    "outage_ms", "event_to_outage_ms", "graphics_back_ms", "outages",
+    "graphics_ok", "graphics_source", "graphics_detail",
     "vcore_gap_ms", "render_reattach_ms", "vcore_stale_alarm_ms",
     "render_late_in_window", "render_degraded_in_window",
     "why_failed",
 ]
 
 
+def read_manifest(run):
+    """(manifest, note): manifest.json, or for a run made before it existed
+    (b46d97c's crash-test.sh) one rebuilt from crash-test.log's first line
+    `... crash-test: run <id>, <head>, <n> rounds of: <cases>`, with a note
+    saying so; (None, why) when neither is there."""
+    p = os.path.join(run, "manifest.json")
+    if os.path.isfile(p):
+        try:
+            with open(p) as f:
+                m = json.load(f)
+            if isinstance(m.get("cases"), list) and isinstance(m.get("rounds"), int):
+                return m, ""
+            return None, "manifest.json lacks cases or rounds"
+        except ValueError as e:
+            return None, f"manifest.json unreadable: {e}"
+    p = os.path.join(run, "crash-test.log")
+    if os.path.isfile(p):
+        with open(p) as f:
+            first = f.readline()
+        mark = "crash-test: run "
+        if mark in first and " rounds of: " in first:
+            head, cases = first.split(" rounds of: ", 1)
+            try:
+                rounds = int(head.rsplit(",", 1)[1].strip())
+            except (IndexError, ValueError):
+                return None, "crash-test.log's first line has no round count"
+            return {"cases": cases.split(), "rounds": rounds, "reconstructed": True}, (
+                "manifest reconstructed from crash-test.log's first line (a run made before manifest.json existed); "
+                "a case counts as closed when its case.txt ends with take_ready_s"
+            )
+    return None, "no manifest.json and no crash-test.log to rebuild one from"
+
+
 def analyse(run):
     cases_dir = os.path.join(run, "cases")
-    if not os.path.isdir(cases_dir):
-        print(f"crash-test-report: no cases in {run}", file=sys.stderr)
-        return 4
+    manifest, mnote = read_manifest(run)
     rows, missing = [], []
-    for name in sorted(os.listdir(cases_dir)):
-        if name == "baseline":
+    if manifest is None:
+        missing.append(mnote)
+    expected = [] if manifest is None else [c for c in manifest["cases"] if c != "baseline"]
+    present = sorted(n for n in os.listdir(cases_dir) if n != "baseline") if os.path.isdir(cases_dir) else []
+    for extra in sorted(set(present) - set(expected)):
+        if manifest is not None:
+            missing.append(f"{extra}: a case directory the manifest does not list")
+    for name in expected:
+        cdir = os.path.join(cases_dir, name)
+        if not os.path.isdir(cdir):
+            missing.append(f"{name}: no case directory")
             continue
-        case = Case(os.path.join(cases_dir, name))
+        case = Case(cdir)
+        closed = case.closed or (manifest.get("reconstructed") and any(n.startswith("take_ready_s") for n in case.notes))
+        if not closed:
+            missing.append(f"{name}: the case never closed (no complete marker)")
         if "up_failed" in case.notes:
             missing.append(f"{name}: the engine did not come up")
+        seen = {}
         for raw in case.raw:
+            seen[raw.get("round", "")] = seen.get(raw.get("round", ""), 0) + 1
+        for k in range(1, manifest["rounds"] + 1):
+            n = seen.get(str(k), 0)
+            if n == 0:
+                missing.append(f"{name}: round {k} missing")
+            elif n > 1:
+                missing.append(f"{name}: round {k} recorded {n} times")
+        for k in sorted(set(seen) - {str(k) for k in range(1, manifest["rounds"] + 1)}):
+            missing.append(f"{name}: round {k!r} is not one the manifest asked for")
+        for raw in case.raw:
+            if raw.get("case") != name:
+                missing.append(f"{name}: a row for case {raw.get('case')!r}")
+                continue
             try:
                 rows.append(analyse_round(case, raw))
             except (KeyError, ValueError, TypeError, IndexError) as e:
-                rows.append({"case": name, "round": raw.get("round", ""), "result": "fail", "why_failed": f"analysis error: {e!r}"})
+                rows.append({"case": name, "round": raw.get("round", ""), "result": "incomplete", "why_failed": f"analysis error: {e!r}"})
         for n in case.notes:
             if n.startswith("rounds_not_run"):
                 missing.append(f"{name}: rounds from {n.split()[1]} not run (frame budget)")
@@ -473,36 +674,40 @@ def analyse(run):
         "T-CRASH on file I/O under the systemd units (scripts/crash-test.sh, D-068 j)",
         f"host: {platform.system()} {platform.release()}, {os.cpu_count()} CPUs; evidence class: target only when run on the target machine",
         f"output: {kind or 'unknown'}",
+        "graphics: the outage (first output frame not fully shown to the first fully shown again, frames.csv) gates at 2 s; "
+        "fully shown = the core used the layer and the render's counters prove it full, to the render's 100 ms beat",
         "stale or frozen layers: refused by the core's FrameId and RunId check on every layer (T-IPC), not measured here",
-        "",
-        f"{'case':22} {'n':>3} {'fail':>4}  {'restart ms p50/p95/max':>24}  {'graphics back ms p50/p95/max':>30}",
     ]
+    if mnote:
+        lines.append(f"NOTE: {mnote}")
+    lines += ["", f"{'case':22} {'n':>3} {'fail':>4}  {'restart ms p50/p95/max':>24}  {'outage ms p50/p95/max':>24}  {'event->back ms p50/p95/max':>28}"]
     by_case = {}
     for r in rows:
         by_case.setdefault(r["case"], []).append(r)
     for name, rs in by_case.items():
-        fails = sum(1 for r in rs if r.get("result") == "fail")
+        fails = sum(1 for r in rs if r.get("result") in ("fail", "incomplete"))
 
         def trio(key):
             v = [r.get(key) for r in rs if isinstance(r.get(key), float)]
             return "/".join(fmt(pct(v, p)) or "-" for p in (50, 95, 100))
 
-        lines.append(f"{name:22} {len(rs):>3} {fails:>4}  {trio('restart_ms'):>24}  {trio('graphics_back_ms'):>30}")
+        lines.append(f"{name:22} {len(rs):>3} {fails:>4}  {trio('restart_ms'):>24}  {trio('outage_ms'):>24}  {trio('graphics_back_ms'):>28}")
         if name.startswith("vcore"):
             lines.append(f"{'':22}   vcore gap ms {trio('vcore_gap_ms')}, render re-attach ms {trio('render_reattach_ms')}, vcore_stale alarm ms {trio('vcore_stale_alarm_ms')}")
         if name == "supervisor-stop":
-            lines.append(f"{'':22}   watchdog kill after SIGSTOP, ms {trio('watchdog_kill_ms')} (graphics back is counted from it)")
+            src = sorted({str(r.get("watchdog_source")) for r in rs})
+            lines.append(f"{'':22}   SIGSTOP to the watchdog's kill, ms {trio('watchdog_kill_ms')} ({', '.join(src)}); event to outage start ms {trio('event_to_outage_ms')}")
         for r in rs:
-            if r.get("result") == "fail":
-                lines.append(f"{'':22}   round {r['round']}: {r.get('why_failed')}")
-    failed = sum(1 for r in rows if r.get("result") == "fail")
+            if r.get("result") in ("fail", "incomplete"):
+                lines.append(f"{'':22}   round {r['round']} {r.get('result').upper()}: {r.get('why_failed')}")
+    failed = sum(1 for r in rows if r.get("result") in ("fail", "incomplete"))
     lines.append("")
     for m in missing:
-        lines.append(f"NOT RUN: {m}")
+        lines.append(f"INCOMPLETE: {m}")
     if failed:
-        verdict, code = f"FAIL: {failed} of {len(rows)} rounds failed a threshold", 1
+        verdict, code = f"FAIL: {failed} of {len(rows)} rounds failed a threshold or lacked evidence", 1
     elif missing or not rows:
-        verdict, code = f"INCOMPLETE: {len(rows)} rounds reported, some not run", 4
+        verdict, code = f"INCOMPLETE: {len(rows)} rounds reported, the run does not hold every round the manifest asked for", 4
     else:
         verdict, code = f"PASS: all {len(rows)} rounds", 0
     lines.append(verdict)
