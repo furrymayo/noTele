@@ -203,11 +203,17 @@ def main():
     r.until(10, steady(r, t0=0))
     check("... until it reads again", r.advised and not r.bad, (r.advised[-1:], r.bad[:2]))
 
-    # N7 (review r6): the MainPID query hangs while the parent dies: the
-    # real loop returns within a second, and the hung query is reaped.
+    # N7 (review r6) and N11 (r7): the MainPID query really hangs (sh
+    # ignores the unit appended to its argv and sleeps 30 s) while the
+    # parent dies: the real loop returns within a second, and the query
+    # was killed by the timeout (SIGKILL) and reaped.
+    HANG = ["sh", "-c", "sleep 30", "sh"]
+
     class HungProc(cts.Proc):
-        def __init__(self):
-            super().__init__(query=["sleep", "30"])
+        def __init__(self, timeout_s=None):
+            super().__init__(query=HANG)
+            if timeout_s is not None:
+                self.QUERY_TIMEOUT_S = timeout_s
             self.died_at = None
 
         def main_pid(self, unit):
@@ -217,25 +223,114 @@ def main():
         def parent_alive(self, parent):
             return self.died_at is None
 
-    hp = HungProc()
-    logged, started = [], []
-    real_popen = cts.subprocess.Popen
+    def hung_run(timeout_s=None):
+        hp = HungProc(timeout_s)
+        logged, started = [], []
+        real_popen = cts.subprocess.Popen
 
-    def popen(*a, **k):
-        child = real_popen(*a, **k)
-        started.append(child)
-        return child
-    e = cts.Evictor(INPUT, "u", BEHIND, RATE, hp, lambda a, b: None, lambda *row: logged.append(row))
-    cts.subprocess.Popen = popen
-    try:
-        rc = cts.run(e, hp, 999, 0.25, lambda *row: logged.append(row))
-    finally:
-        cts.subprocess.Popen = real_popen
-    took = time.monotonic() - hp.died_at
+        def popen(*a, **k):
+            child = real_popen(*a, **k)
+            started.append(child)
+            return child
+        e = cts.Evictor(INPUT, "u", BEHIND, RATE, hp, lambda a, b: None, lambda *row: logged.append(row))
+        cts.subprocess.Popen = popen
+        try:
+            rc = cts.run(e, hp, 999, 0.25, lambda *row: logged.append(row))
+        finally:
+            cts.subprocess.Popen = real_popen
+        return rc, time.monotonic() - hp.died_at, logged, started
+
+    # The helper itself: alive past the timeout with the unit appended.
+    probe = subprocess.Popen(HANG + ["u"])
+    time.sleep(cts.Proc.QUERY_TIMEOUT_S + 0.3)
+    alive = probe.poll() is None
+    probe.kill()
+    probe.wait()
+    check("the hanging helper outlives the query timeout with the unit appended", alive, probe.returncode)
+    rc, took, logged, started = hung_run()
     check("a hung MainPID query: the sidecar exits within 1 s of its parent", rc == 0 and took <= 1.0, round(took, 3))
     check("... says why", any(row[0] == "exit" for row in logged), logged[-2:])
-    check("... and the hung query was killed and reaped", started and all(c.returncode is not None for c in started),
-          [(c.pid, c.returncode) for c in started])
+    check("... and the query was killed by the timeout (SIGKILL) and reaped",
+          len(started) == 1 and started[0].returncode == -9, [(c.pid, c.returncode) for c in started])
+    # Negative control: with the timeout lengthened to 1.5 s the same run
+    # overruns the 1 s bound, so the check above can fail.
+    rc, took, _, started = hung_run(1.5)
+    check("negative control: a 1.5 s query timeout overruns the 1 s bound", took > 1.0 and started and started[0].returncode == -9,
+          (round(took, 3), [(c.pid, c.returncode) for c in started]))
+
+    # N10 (review r7): the real Proc.fds, its procfs I/O mocked. A slow
+    # reader paused at 300 KB stays open on the input while a faster one
+    # reads on; its fdinfo (or its stat) fails for a while: that snapshot
+    # is ambiguous, never a closure, so nothing is evicted past the slow
+    # reader, and eviction comes back once the reads do. ENOENT on the
+    # stat is a closure: the descriptor leaves the bound.
+    import builtins
+    import io
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    class FaultyProcfs(MockProc):
+        def __init__(self, fault):
+            super().__init__()
+            self.fault, self.t = fault, 0.0
+
+        def fds(self, pid, ident):
+            positions = {fd: p for fd, (i, p) in self.fd.items()}
+            failing = self.fault and 3.5 <= self.t < 6.0
+            real_open = builtins.open
+
+            def listdir(path):
+                return [str(fd) for fd in sorted(positions)] + (["4"] if self.fault == "enoent" and failing and 4 not in positions else [])
+
+            def stat(path):
+                fd = int(str(path).rsplit("/", 1)[1])
+                if fd == 4 and failing and self.fault == "stat":
+                    raise OSError(5, "injected stat EIO")
+                if fd == 4 and failing and self.fault == "enoent":
+                    raise FileNotFoundError(2, "closed")
+                return SimpleNamespace(st_dev=INPUT[0], st_ino=INPUT[1])
+
+            def opener(path, *a, **k):
+                if not str(path).startswith("/proc/"):
+                    return real_open(path, *a, **k)
+                fd = int(str(path).rsplit("/", 1)[1])
+                if fd == 4 and failing and self.fault == "fdinfo":
+                    raise OSError(5, "injected fdinfo EIO")
+                return io.StringIO(f"pos:\t{positions[fd]}\n")
+            with patch.object(cts.os, "listdir", listdir), patch.object(cts.os, "stat", stat), patch.object(builtins, "open", opener):
+                return cts.Proc.fds(self, pid, ident)
+
+    for fault in ("fdinfo", "stat"):
+        r = Run()
+        r.proc = r.e.proc = FaultyProcfs(fault)
+
+        def paused_slow(t, r=r):
+            r.proc.t = t
+            r.proc.fd = {3: (INPUT, int(RATE * t)), 4: (INPUT, int(RATE * min(t, 3.0)))}
+        r.until(5.75, paused_slow)
+        check(f"a {fault} read error on an open slow reader: nothing evicted past it", not r.bad and r.evicted_to() <= 3 * RATE - BEHIND + 4096,
+              (r.evicted_to(), r.bad[:2]))
+        check(f"... logged as an ambiguous snapshot, not a closure",
+              any(row[0] == "suspend" and "not readable" in row[5] for row in r.logged) and not any("closed [4]" in str(row[5]) for row in r.logged),
+              [row[5] for row in r.logged if row[0] == "suspend"][-2:])
+        quiet = [t for t in r.at if 3.5 <= t < 7.0]
+        r.until(10, paused_slow)
+        check(f"... no eviction while it is unreadable or in the second after", not quiet, quiet)
+        check(f"... and still bounded by the slow reader once it reads again", not r.bad and r.evicted_to() <= 3 * RATE - BEHIND + 4096,
+              (r.evicted_to(), r.bad[:2]))
+    # Positive control: ENOENT on its stat is a verified closure; the
+    # slow reader has closed, so eviction goes on behind the other one.
+    r = Run()
+    r.proc = r.e.proc = FaultyProcfs("enoent")
+
+    def closes(t, r=r):
+        r.proc.t = t
+        r.proc.fd = {3: (INPUT, int(RATE * t))}
+        if t < 3.5:
+            r.proc.fd[4] = (INPUT, int(RATE * min(t, 3.0)))
+    r.until(10, closes)
+    check("ENOENT on a descriptor's stat is a closure: it leaves the bound", not r.bad and r.evicted_to() > 6 * RATE,
+          (r.evicted_to(), r.bad[:2]))
 
     # No reader at all, or the core gone: nothing.
     r = Run()

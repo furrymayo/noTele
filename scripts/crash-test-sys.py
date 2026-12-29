@@ -29,7 +29,9 @@ on the live path.
       leaves the frontier only by closing or turning to another inode),
       less behind-s seconds of frames, and only once one of them has read
       steadily for a second. A move backwards, a new or closed descriptor,
-      a new core or an unreadable start time suspends eviction until a
+      a descriptor that cannot be classified or whose offset cannot be read
+      (never taken for a closed one), a new core or an unreadable start
+      time suspends eviction until a
       second of steady progress, and so does an advance of more than four
       times the core's read rate (a heuristic for a seek, not proof of
       sequential reads: a smaller seek is not seen). The MainPID query is
@@ -162,6 +164,12 @@ def sample(out, parent=None):
             prev_t, prev_psi, prev_vm, prev_disk = t, psi, vm, disk
 
 
+class Ambiguous(Exception):
+    """The core's descriptors could not all be classified (a read error on
+    the listing, a descriptor's stat or its fdinfo): no snapshot, so no
+    eviction until a complete one comes back (review r7 N10)."""
+
+
 class Proc:
     """What the sidecar reads from the system: replaced in the selftest by
     a mock /proc (scripts/crash-test-sys-selftest.py)."""
@@ -203,23 +211,40 @@ class Proc:
 
     def fds(self, pid, ident):
         """{fd: position} of `pid`'s descriptors open on inode `ident`
-        ((st_dev, st_ino)); None when the process cannot be read."""
+        ((st_dev, st_ino)); None when the process is gone. A descriptor is
+        left out only with a positive reason: it closed since the listing
+        (ENOENT) or it is open on another inode. Any other error, or an
+        input descriptor whose offset cannot be read, raises Ambiguous: a
+        smaller set would drop a live reader from the bound (N10)."""
         try:
             names = os.listdir(f"/proc/{pid}/fd")
-        except OSError:
+        except FileNotFoundError:
             return None
+        except OSError as e:
+            raise Ambiguous(f"/proc/{pid}/fd: {e}") from e
         out = {}
         for name in names:
             try:
                 st = os.stat(f"/proc/{pid}/fd/{name}")
-                if (st.st_dev, st.st_ino) != ident:
-                    continue
+            except FileNotFoundError:
+                continue    # closed since the listing
+            except OSError as e:
+                raise Ambiguous(f"fd {name} cannot be classified: {e}") from e
+            if (st.st_dev, st.st_ino) != ident:
+                continue    # open on another inode
+            pos = None
+            try:
                 with open(f"/proc/{pid}/fdinfo/{name}") as f:
                     for line in f:
                         if line.startswith("pos:"):
-                            out[int(name)] = int(line.split()[1])
-            except (OSError, ValueError):
-                continue
+                            pos = int(line.split()[1])
+            except FileNotFoundError:
+                continue    # closed since the stat
+            except (OSError, ValueError) as e:
+                raise Ambiguous(f"fd {name} is on the input but its offset cannot be read: {e}") from e
+            if pos is None:
+                raise Ambiguous(f"fd {name} is on the input but its fdinfo has no pos")
+            out[int(name)] = pos
         return out
 
     def parent_alive(self, parent):
@@ -266,7 +291,13 @@ class Evictor:
                 self.suspend(t, "a new core: nothing is trusted until it has read steadily for a second")
         if self.core is None:
             return
-        pos = self.proc.fds(self.core[0], self.ident)
+        try:
+            pos = self.proc.fds(self.core[0], self.ident)
+        except Ambiguous as e:
+            # Every bound stays as it was; nothing is evicted until a
+            # complete snapshot, then a second of steady progress (N10).
+            self.suspend(t, f"descriptors not readable: {e}")
+            return
         if pos is None:
             self.core = None
             return
