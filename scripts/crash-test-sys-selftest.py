@@ -190,19 +190,19 @@ def main():
                 f.write(b"x" * 100_000)
             st = os.stat(p)
             ident = (st.st_dev, st.st_ino)
-            f = open(p, "rb")
-            f.read(12_345)
+            fd = os.open(p, os.O_RDONLY)    # unbuffered: the offset is what was read
+            os.read(fd, 12_345)
             got = cts.Proc().fds(os.getpid(), ident)
-            check("Linux /proc: the open descriptor and its offset", got.get(f.fileno()) == 12_345, got)
+            check("Linux /proc: the open descriptor and its offset", got.get(fd) == 12_345, got)
             q = os.path.join(d, "new.bin")
             with open(q, "wb") as g:
                 g.write(b"y" * 10)
             os.replace(q, p)
-            g = open(p, "rb")
+            g = os.open(p, os.O_RDONLY)
             got = cts.Proc().fds(os.getpid(), ident)
-            check("Linux /proc: after the path is replaced, only the pinned inode's descriptor", set(got) == {f.fileno()}, got)
-            f.close()
-            g.close()
+            check("Linux /proc: after the path is replaced, only the pinned inode's descriptor", set(got) == {fd}, got)
+            os.close(fd)
+            os.close(g)
             # A sidecar whose parent shell is killed exits within a second.
             log = os.path.join(d, "evict.csv")
             sh = subprocess.Popen(["sh", "-c", f"python3 {os.path.join(HERE, 'crash-test-sys.py')} evict --file {p} "
