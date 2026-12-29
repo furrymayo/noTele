@@ -366,14 +366,18 @@ def analyse_round(case, raw):
     # The render's own R2 degrade (late frames, SPEC §5.4) inside the window
     # is not caused by the event, but takes graphics off for 1 s: counted so
     # a failure can be told apart.
-    ren = case.rows("ren", w0, w1)
+    # A render started inside the window counts from 0: its first beat
+    # already carries its start-up misses.
     by_pid = {}
-    for r in ren:
+    for r in case.rows("ren", w0, w1):
         by_pid.setdefault(r["pid"], []).append(r)
-    row["render_degraded_in_window"] = sum(
-        (rs[-1]["c"][R_DEGRADED_ENTRIES] or 0) - (rs[0]["c"][R_DEGRADED_ENTRIES] or 0) for rs in by_pid.values()
-    )
-    row["render_late_in_window"] = sum((rs[-1]["c"][R_LATE] or 0) - (rs[0]["c"][R_LATE] or 0) for rs in by_pid.values())
+    earlier = {r["pid"]: r for r in case.rows("ren", None, w0)}
+
+    def grew(i):
+        return sum((rs[-1]["c"][i] or 0) - ((earlier[p]["c"][i] or 0) if p in earlier else 0) for p, rs in by_pid.items())
+
+    row["render_degraded_in_window"] = grew(R_DEGRADED_ENTRIES)
+    row["render_late_in_window"] = grew(R_LATE)
     missed, src, detail = missed_in(case, w0, w1)
     row["missed_frames"], row["missed_source"], row["missed_detail"] = missed, src, detail
     if not vcore:
