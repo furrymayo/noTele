@@ -38,8 +38,12 @@
 //! save, or a reboot; an error reading either file; a token of another
 //! state file) restores nothing. A token on the state file's own file
 //! system, or not on tmpfs, disables restoring for the run
-//! ([`check_token_location`]). Game state, undo and the rest of
-//! persistence are M5-01's.
+//! ([`check_token_location`]). While an output-changing core operation is
+//! in flight (CLEAN's MIX_DISABLE, NORMAL's MIX_ENABLE) no commit writes a
+//! token; its completion announces and hands out the state that results
+//! (review r6 N4). Every save outcome is applied with its generation, so a
+//! late commit never clears a newer failure (`Control::note_committed`,
+//! N1). Game state, undo and the rest of persistence are M5-01's.
 
 use std::fs::File;
 use std::io::Write;
@@ -513,6 +517,18 @@ pub enum Saved {
     Superseded,
     /// Not written: a newer generation was written already.
     Skipped,
+    /// Saved, but an output-changing core operation (NORMAL's MIX_ENABLE,
+    /// CLEAN's MIX_DISABLE) is still in flight: no token; its completion
+    /// announces and saves the state that results (review r6 N4).
+    Deferred,
+}
+
+/// What [`CommitGuard::commit`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Commit {
+    Written,
+    Superseded,
+    Deferred,
 }
 
 /// The commit token's keeper, shared by the hub (which publishes changes)
@@ -532,6 +548,8 @@ pub struct CommitGuard {
 #[derive(Debug)]
 struct GuardInner {
     published: u64,
+    /// Output-changing core operations in flight (review r6 N4).
+    pending_ops: u64,
     fs: Box<dyn StateFs>,
 }
 
@@ -550,7 +568,11 @@ impl CommitGuard {
             token,
             state: canonical_state_path(state_file),
             write_tokens,
-            inner: std::sync::Mutex::new(GuardInner { published: 0, fs }),
+            inner: std::sync::Mutex::new(GuardInner {
+                published: 0,
+                pending_ops: 0,
+                fs,
+            }),
         }
     }
 
@@ -559,13 +581,30 @@ impl CommitGuard {
     /// an older state may still be restorable; the change goes ahead (an
     /// OUT or CLEAN is never refused) and the caller raises the alarm.
     pub fn publish(&self, generation: u64) -> Result<(), String> {
+        self.publish_with(generation, 0)
+    }
+
+    /// [`CommitGuard::publish`] and, in the same critical section, `ops`
+    /// added to the output operations in flight (+1 before an operation's
+    /// core turn, -1 at its completion), so no commit can fall between the
+    /// two.
+    pub fn publish_with(&self, generation: u64, ops: i64) -> Result<(), String> {
         let mut g = self
             .inner
             .lock()
             .map_err(|_| "the commit token's lock is poisoned".to_owned())?;
         g.published = g.published.max(generation);
+        g.pending_ops = g.pending_ops.saturating_add_signed(ops);
         let token = self.token.clone();
         g.fs.remove(&token)
+    }
+
+    /// Output-changing core operations in flight.
+    pub fn pending_ops(&self) -> u64 {
+        match self.inner.lock() {
+            Ok(g) => g.pending_ops,
+            Err(p) => p.into_inner().pending_ops,
+        }
     }
 
     /// The newest generation published.
@@ -578,17 +617,21 @@ impl CommitGuard {
 
     /// After the save of `generation` (the file now holds `bytes`) fully
     /// succeeded: writes the token for it if it is still the newest
-    /// published. `Ok(false)`: superseded, nothing written.
-    pub fn commit(&self, generation: u64, bytes: &[u8]) -> Result<bool, String> {
+    /// published and no output-changing core operation is in flight
+    /// (whose result the file cannot hold yet, N4).
+    pub fn commit(&self, generation: u64, bytes: &[u8]) -> Result<Commit, String> {
         let mut g = self
             .inner
             .lock()
             .map_err(|_| "the commit token's lock is poisoned".to_owned())?;
         if generation != g.published {
-            return Ok(false);
+            return Ok(Commit::Superseded);
+        }
+        if g.pending_ops > 0 {
+            return Ok(Commit::Deferred);
         }
         if !self.write_tokens {
-            return Ok(true);
+            return Ok(Commit::Written);
         }
         let t = Token {
             state: self.state.clone(),
@@ -597,7 +640,7 @@ impl CommitGuard {
         };
         let token = self.token.clone();
         g.fs.replace(&token, t.to_json().as_bytes())
-            .map(|()| true)
+            .map(|()| Commit::Written)
             .map_err(|e| {
                 format!("the state was saved, but its commit token could not be written ({e}): a restart restores nothing")
             })
@@ -632,22 +675,35 @@ impl LiveTrack {
     }
 
     /// A change is about to be published: a new generation, and the token
-    /// unlinked. `Err`: the unlink failed (alarm; the change goes ahead).
-    pub fn announce(&mut self) -> Result<(), String> {
+    /// unlinked. Returns the generation and the unlink's result (`Err`:
+    /// the alarm for that generation; the change goes ahead).
+    pub fn announce(&mut self) -> (u64, Result<(), String>) {
+        self.announce_with(0)
+    }
+
+    /// [`LiveTrack::announce`] that also starts (`ops` = 1) or ends (-1)
+    /// an output-changing core operation ([`CommitGuard::publish_with`]).
+    pub fn announce_with(&mut self, ops: i64) -> (u64, Result<(), String>) {
         // Never at or below what the guard has seen (a tombstone published
         // through it at start, say), so a save is never skipped as older.
         let floor = self.guard.as_ref().map_or(0, |g| g.published());
         self.generation = self.generation.max(floor).saturating_add(1);
-        match &self.guard {
-            Some(g) => g.publish(self.generation),
+        let r = match &self.guard {
+            Some(g) => g.publish_with(self.generation, ops),
             None => Ok(()),
-        }
+        };
+        (self.generation, r)
+    }
+
+    /// The newest generation announced.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// [`LiveTrack::announce`] if `control`'s state differs from the last
     /// one handed out and no announcement is pending for it. `None`:
     /// nothing to announce.
-    pub fn announce_if_changed(&mut self, control: &Control) -> Option<Result<(), String>> {
+    pub fn announce_if_changed(&mut self, control: &Control) -> Option<(u64, Result<(), String>)> {
         let now = LiveState::of(control);
         (self.last.as_ref() != Some(&now) && self.generation == self.handed)
             .then(|| self.announce())
@@ -728,8 +784,9 @@ impl StateSaver {
         self.written = generation;
         match &self.guard {
             Some(g) => match g.commit(generation, bytes.as_bytes())? {
-                true => Ok(Saved::Committed),
-                false => Ok(Saved::Superseded),
+                Commit::Written => Ok(Saved::Committed),
+                Commit::Superseded => Ok(Saved::Superseded),
+                Commit::Deferred => Ok(Saved::Deferred),
             },
             None => Ok(Saved::Committed),
         }
@@ -977,7 +1034,7 @@ mod tests {
     /// What the hub does for one request that changed `c`: announce (the
     /// token goes), publish, hand out; then the save.
     fn press(track: &mut LiveTrack, sv: &mut StateSaver, c: &Control) -> Result<Saved, String> {
-        if let Some(r) = track.announce_if_changed(c) {
+        if let Some((_, r)) = track.announce_if_changed(c) {
             r?;
         }
         let (g, s) = track.change(c).expect("a change to save");
@@ -1060,7 +1117,7 @@ mod tests {
             }));
         }
         c.out(3, None, None).unwrap();
-        track.announce_if_changed(&c).unwrap().unwrap();
+        track.announce_if_changed(&c).unwrap().1.unwrap();
         seen.lock()
             .unwrap()
             .push(("after publish".into(), restart(&p, &t)));
@@ -1115,7 +1172,7 @@ mod tests {
         assert_eq!(press(&mut track, &mut sv, &c), Ok(Saved::Committed));
         c.out(3, None, None).unwrap();
         fs.fail_remove.lock().unwrap().push(t.clone());
-        let e = track.announce_if_changed(&c).unwrap().unwrap_err();
+        let e = track.announce_if_changed(&c).unwrap().1.unwrap_err();
         assert!(e.contains("injected unlink failure"), "{e}");
         let (g, s) = track.change(&c).unwrap();
         assert_eq!(sv.save(g, &s), Ok(Saved::Committed));

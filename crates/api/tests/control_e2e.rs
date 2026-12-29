@@ -765,6 +765,75 @@ mod e2e {
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
+    /// Review r6 N4: no commit token exists while NORMAL's MIX_ENABLE is
+    /// still in flight, even after another request's change (a show load)
+    /// was saved meanwhile; once the core has answered, the resulting state
+    /// is handed out, saved and committed.
+    #[test]
+    fn no_token_vouches_while_an_output_change_is_pending() {
+        use notele_api::api::Step;
+        use notele_api::live::{CommitGuard, LiveTrack, Saved, StateSaver, committed_state};
+        use notele_api::state::OutputMode;
+        let fx = Fixture::new("pending-normal");
+        std::fs::create_dir_all(fx.p("tok")).unwrap();
+        let (p, t) = (fx.p("state.json"), fx.p("tok/state.commit"));
+        let g = std::sync::Arc::new(CommitGuard::new(&p, t.clone(), true));
+        let mut sv = StateSaver::new(p.clone(), Some(g.clone()));
+        let req = |path: &str| notele_api::http::Request {
+            method: "POST".into(),
+            path: format!("/api/v1{path}"),
+            query: vec![],
+            headers: vec![],
+            body: b"{}".to_vec(),
+        };
+        let mut c = Control::new(0);
+        c.clean(1);
+        let mut h = Hub::new(c, None, None, Some(fx.p("shows")));
+        h.live = Some(LiveTrack::with_guard(g.clone()));
+        let (g1, s) = h.live_change(1).unwrap();
+        assert_eq!(sv.save(g1, &s), Ok(Saved::Committed));
+        assert_eq!(
+            committed_state(&p, &t).unwrap().unwrap().output,
+            OutputMode::Clean
+        );
+        // NORMAL: its state step, then (held) its core turn.
+        let Step::Core { pending, ticket } = h.begin(&req("/output/normal"), "/output/normal", 2)
+        else {
+            panic!("NORMAL has a core step");
+        };
+        let held = h.live_change(2).unwrap();
+        assert!(!t.exists(), "NORMAL's begin unlinks the token");
+        assert_eq!(g.pending_ops(), 1);
+        // Another request meanwhile: a show load, handed out and saved.
+        let load = h.begin(&req("/shows/test/load"), "/shows/test/load", 3);
+        assert!(matches!(load, Step::Done(ref r, _) if r.status == 200));
+        let (g3, s) = h.live_change(3).unwrap();
+        assert!(g3 > held.0);
+        assert_eq!(
+            sv.save(g3, &s),
+            Ok(Saved::Deferred),
+            "N4: committed while MIX_ENABLE is in flight"
+        );
+        assert!(
+            !t.exists(),
+            "N4: a token exists before the held MIX_ENABLE reached the core"
+        );
+        // The core answers; the completion is announced and handed out.
+        drop(ticket);
+        let (r, _) = h.finish(pending, Ok(notele_ipc::vcore::Reply::new(1, 0)), 4);
+        assert_eq!(r.status, 200);
+        assert_eq!(g.pending_ops(), 0);
+        let (g4, s) = h
+            .live_change(4)
+            .expect("the completion hands its state out");
+        assert!(g4 > g3);
+        assert_eq!(sv.save(g4, &s), Ok(Saved::Committed));
+        let saved = committed_state(&p, &t).unwrap().unwrap();
+        assert_eq!(saved.output, OutputMode::Normal);
+        assert_eq!(saved.show.map(|s| s.name).as_deref(), Some("E2E"));
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
     /// D-068 i, SPEC §15 C1: with `[state] file`, every TAKE and CLEAN is on
     /// disk when its reply arrives, and a control started again on the same
     /// show gets the take back, not held by the GPU watch.

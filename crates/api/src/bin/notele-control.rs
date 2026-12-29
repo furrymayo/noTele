@@ -202,7 +202,9 @@ fn run() -> Result<(), String> {
                 log(&format!(
                     "live state: the refused state could not be replaced: {e}"
                 ));
-                control.note_state_saved(now, Err(e));
+                // Generation 0: before anything is published this run, so
+                // the run's first commit clears it.
+                control.note_save_failed(now, 0, e);
             }
         }
     }

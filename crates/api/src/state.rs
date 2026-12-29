@@ -300,13 +300,18 @@ pub struct Control {
     /// Why the live state was not restored at start (D-068 i; alarm
     /// `state_not_restored` until the next change of the scene).
     state_not_restored: Option<String>,
-    /// Why the last live-state write failed (alarm `state_not_saved` until
-    /// the newest change is saved and committed).
-    state_not_saved: Option<String>,
-    /// Why the commit token could not be unlinked before a change (alarm
+    /// The generation whose live-state save failed, and why (alarm
+    /// `state_not_saved` until a generation at least as new is committed;
+    /// review r6 N1).
+    state_not_saved: Option<(u64, String)>,
+    /// The generation whose commit-token unlink failed, and why (alarm
     /// `state_token_not_cleared`, red: an older state may be restorable,
-    /// until a later unlink or commit succeeds; review r5).
-    state_token_not_cleared: Option<String>,
+    /// until a later unlink succeeds or a generation at least as new is
+    /// committed).
+    state_token_not_cleared: Option<(u64, String)>,
+    /// The newest generation committed to the token this run (`None`:
+    /// none yet).
+    state_committed: Option<u64>,
     /// Why restoring is disabled for this run (alarm
     /// `state_restore_disabled`; R4).
     state_restore_disabled: Option<String>,
@@ -331,6 +336,7 @@ impl Control {
             state_not_restored: None,
             state_not_saved: None,
             state_token_not_cleared: None,
+            state_committed: None,
             state_restore_disabled: None,
         }
     }
@@ -790,48 +796,109 @@ impl Control {
         self.state_not_restored = Some(why);
     }
 
-    /// The result of a live-state write.
-    pub fn note_state_saved(&mut self, now_ms: u64, result: Result<(), String>) {
-        match result {
-            Ok(()) => {
-                if self.state_not_saved.take().is_some() {
-                    self.log(now_ms, "state", "live state saved again".to_owned());
-                }
-            }
-            Err(e) => {
-                if self.state_not_saved.as_deref() != Some(e.as_str()) {
-                    self.log(now_ms, "state", format!("live state not saved: {e}"));
-                }
-                self.state_not_saved = Some(e);
-            }
+    /// Generation `generation` was saved and committed. Clears
+    /// `state_not_saved` and `state_token_not_cleared` only when they are
+    /// about this generation or an older one: a commit that finishes late
+    /// never clears a newer failure (review r6 N1).
+    pub fn note_committed(&mut self, now_ms: u64, generation: u64) {
+        self.state_committed = Some(
+            self.state_committed
+                .map_or(generation, |c| c.max(generation)),
+        );
+        if self
+            .state_not_saved
+            .as_ref()
+            .is_some_and(|(g, _)| *g <= generation)
+        {
+            self.state_not_saved = None;
+            self.log(now_ms, "state", "live state saved again".to_owned());
+        }
+        if self
+            .state_token_not_cleared
+            .as_ref()
+            .is_some_and(|(g, _)| *g <= generation)
+        {
+            self.state_token_not_cleared = None;
+            self.log(
+                now_ms,
+                "state",
+                "commit token replaced by a valid one".to_owned(),
+            );
         }
     }
 
-    /// Why the last live-state write failed, if it did.
-    pub fn state_not_saved(&self) -> Option<&str> {
-        self.state_not_saved.as_deref()
+    /// The save of `generation` failed. Raised (or kept, if it is about a
+    /// newer generation) only when nothing as new is committed: an older
+    /// failure never overwrites a newer confirmed commit.
+    pub fn note_save_failed(&mut self, now_ms: u64, generation: u64, error: String) {
+        if self.state_committed.is_some_and(|c| c >= generation) {
+            return;
+        }
+        if self
+            .state_not_saved
+            .as_ref()
+            .is_some_and(|(g, _)| *g > generation)
+        {
+            return;
+        }
+        if self.state_not_saved.as_ref().map(|(_, e)| e.as_str()) != Some(error.as_str()) {
+            self.log(now_ms, "state", format!("live state not saved: {error}"));
+        }
+        self.state_not_saved = Some((generation, error));
     }
 
-    /// The result of unlinking the commit token before a change, or of a
-    /// commit (which replaces any stale token).
-    pub fn note_token_cleared(&mut self, now_ms: u64, result: Result<(), String>) {
+    /// The token's unlink before change `generation`. A failure raises the
+    /// red alarm for that generation; a success clears an alarm about this
+    /// generation or an older one (the token is gone, so nothing older is
+    /// vouched for any more).
+    pub fn note_unlink(&mut self, now_ms: u64, generation: u64, result: Result<(), String>) {
         match result {
             Ok(()) => {
-                if self.state_token_not_cleared.take().is_some() {
+                if self
+                    .state_token_not_cleared
+                    .as_ref()
+                    .is_some_and(|(g, _)| *g <= generation)
+                {
+                    self.state_token_not_cleared = None;
                     self.log(now_ms, "state", "commit token cleared again".to_owned());
                 }
             }
             Err(e) => {
-                if self.state_token_not_cleared.as_deref() != Some(e.as_str()) {
+                if self.state_committed.is_some_and(|c| c >= generation)
+                    || self
+                        .state_token_not_cleared
+                        .as_ref()
+                        .is_some_and(|(g, _)| *g > generation)
+                {
+                    return;
+                }
+                if self
+                    .state_token_not_cleared
+                    .as_ref()
+                    .map(|(_, m)| m.as_str())
+                    != Some(e.as_str())
+                {
                     self.log(now_ms, "state", format!("commit token not cleared: {e}"));
                 }
-                self.state_token_not_cleared = Some(e);
+                self.state_token_not_cleared = Some((generation, e));
             }
         }
     }
 
+    /// Why the newest uncommitted save failed, if it did.
+    pub fn state_not_saved(&self) -> Option<&str> {
+        self.state_not_saved.as_ref().map(|(_, e)| e.as_str())
+    }
+
     pub fn state_token_not_cleared(&self) -> Option<&str> {
-        self.state_token_not_cleared.as_deref()
+        self.state_token_not_cleared
+            .as_ref()
+            .map(|(_, e)| e.as_str())
+    }
+
+    /// The newest generation committed this run.
+    pub fn state_committed(&self) -> Option<u64> {
+        self.state_committed
     }
 
     /// Restoring is disabled for this run, and why (R4).
@@ -1193,7 +1260,7 @@ impl Control {
                 ),
             });
         }
-        if let Some(e) = &self.state_not_saved {
+        if let Some((_, e)) = &self.state_not_saved {
             out.push(Alarm {
                 code: "state_not_saved",
                 severity: "amber",
@@ -1202,7 +1269,7 @@ impl Control {
                 ),
             });
         }
-        if let Some(e) = &self.state_token_not_cleared {
+        if let Some((_, e)) = &self.state_token_not_cleared {
             out.push(Alarm {
                 code: "state_token_not_cleared",
                 severity: "red",
