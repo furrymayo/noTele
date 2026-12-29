@@ -15,6 +15,8 @@
 #   supervisor-no-requires-gate
 #                            no Requires=, BindsTo=, Requisite= or PartOf= from
 #                            the supervisor to the keep-alive or the gate
+#   supervisor-no-gate       the supervisor does not name the go-live gate at
+#                            all (D-068 f: a supervisor restart never re-runs it)
 #   start-limit-0            StartLimitIntervalSec=0 on every unit
 #   restart-always           Restart=always on the video unit and the
 #                            supervisor; RestartSec=0 on the video unit
@@ -44,7 +46,7 @@ while [ $# -gt 0 ]; do
     --dir) dir="$2"; shift 2 ;;
     --templates) templates=1; shift ;;
     --no-verify) verify=0; shift ;;
-    -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "check-units: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -118,6 +120,10 @@ report supervisor-video-only-wants-after "$p"
 # --- supervisor-no-requires-gate
 p=$(awk -F'|' '($2 == "Requires" || $2 == "BindsTo" || $2 == "Requisite" || $2 == "PartOf") && $3 ~ /notele-gpu-(keepalive|preflight)/ { printf " %s=%s;", $2, $3 }' "$work/$S.kv")
 report supervisor-no-requires-gate "$p"
+
+# --- supervisor-no-gate
+p=$(awk -F'|' '$3 ~ /notele-gpu-preflight/ { printf " %s=%s;", $2, $3 }' "$work/$S.kv")
+report supervisor-no-gate "$p"
 
 # --- start-limit-0
 p=""

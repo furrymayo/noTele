@@ -3,19 +3,20 @@
 # Template: scripts/install-units.sh renders the @...@ placeholders; never
 # install this file as it is. Lint: scripts/check-units.sh.
 #
-# Ordered after the video cores, the GPU keep-alive and the go-live gate,
-# and wanting them, never requiring them: a refused gate leaves its own unit
-# failed and visible and does not stop the engine (control's [gpu] watch
-# keeps refusing TAKE). It names the video units only in Wants= and After=,
-# so nothing it does carries over to a core. KillMode stays control-group
-# (the default): a stop or restart ends every child with it, hung ones
-# included. The watchdog kills a frozen supervisor (SIGSTOP, a wedged loop)
+# Ordered after the video cores and the GPU keep-alive, and wanting them,
+# never requiring them. It does not name the go-live gate at all: the gate
+# is pulled in by notele.target alone and watches the clock while the engine
+# runs (D-058 a), so nothing waits for it, and a supervisor restart never
+# re-runs a failed gate (D-068 f). It names the video units only in Wants=
+# and After=, so nothing it does carries over to a core. KillMode stays
+# control-group (the default): a stop or restart ends every child with it,
+# hung ones included. The watchdog kills a frozen supervisor (SIGSTOP, a wedged loop)
 # and systemd restarts it with its children; it pings every 500 ms.
 [Unit]
 Description=noTele supervisor (control and renders)
 PartOf=notele.target
-Wants=notele-gpu-keepalive.service notele-gpu-preflight.service @VIDEO_UNITS@
-After=notele-gpu-keepalive.service notele-gpu-preflight.service @VIDEO_UNITS@
+Wants=notele-gpu-keepalive.service @VIDEO_UNITS@
+After=notele-gpu-keepalive.service @VIDEO_UNITS@
 StartLimitIntervalSec=0
 
 [Service]

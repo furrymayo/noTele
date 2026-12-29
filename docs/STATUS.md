@@ -2054,5 +2054,5 @@ Not done here, on purpose or for later:
 
 - The supervisor's alarms go to its journal and events file only; control's API does not show them yet (SPEC §17.2 "alarms go to the control API and the logs": a follow-up card).
 - Analysis is not supervised yet (M4-03); its counter in the status block stays 0.
-- The supervisor unit is ordered `After=` the go-live gate (D-068 f), so bring-up waits for the gate's 10 s window; a failed gate unit is started again with every supervisor restart (systemd pulls a failed `Wants=` unit in again), which adds the gate's window to that restart.
+- Round 2: the supervisor unit no longer names the go-live gate (D-068 f). In round 1 it wanted it and was ordered after it, so bring-up waited for the gate's 10 s window and a failed gate unit was started again with every supervisor restart, adding that window to the restart; now only `notele.target` pulls the gate in, ordered after the keep-alive, and it watches the clock while the engine comes up.
 - On the bench box a user manager runs only while the account has a session, and logind's `RemoveIPC=yes` deletes the account's shared memory when its last session ends: keep a session open for a run (RUNBOOK §6).
