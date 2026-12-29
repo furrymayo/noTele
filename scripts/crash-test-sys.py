@@ -25,11 +25,16 @@ on the live path.
       is read again and checked against /proc/<pid>/stat's start time. Each
       period every descriptor of the core on that inode is read
       (/proc/<pid>/fdinfo); posix_fadvise(DONTNEED) is issued only behind
-      the lowest offset among the descriptors that moved forward steadily
-      through the last second, less behind-s seconds of frames. A move
-      backwards, a jump larger than four times the core's read rate, a new
-      or closed descriptor, or a new core suspends eviction until a second
-      of steady progress. It exits within a period of the shell that started
+      the lowest offset among all of them, moving or paused (a descriptor
+      leaves the frontier only by closing or turning to another inode),
+      less behind-s seconds of frames, and only once one of them has read
+      steadily for a second. A move backwards, a new or closed descriptor,
+      a new core or an unreadable start time suspends eviction until a
+      second of steady progress, and so does an advance of more than four
+      times the core's read rate (a heuristic for a seek, not proof of
+      sequential reads: a smaller seek is not seen). The MainPID query is
+      bounded at 0.5 s and reaped; the parent is checked before and after
+      every step, so it exits within a second of the shell that started
       it (--parent) going away. evict.csv: mono_ns, kind (status once a
       second, evict for every range advised, suspend, core, exit), pid,
       frontier, from, to (bytes), note.
@@ -161,15 +166,31 @@ class Proc:
     """What the sidecar reads from the system: replaced in the selftest by
     a mock /proc (scripts/crash-test-sys-selftest.py)."""
 
+    # At most this long for one MainPID query, so the loop sees its parent
+    # gone within a second whatever systemctl does (review r6 N7).
+    QUERY_TIMEOUT_S = 0.5
+
+    def __init__(self, query=None):
+        # The MainPID query's argv; the unit is appended (the selftest
+        # replaces it with a command that hangs).
+        self.query = query or ["systemctl", "--user", "show", "-p", "MainPID", "--value"]
+
     def main_pid(self, unit):
+        """The unit's MainPID, or None (not running, or no answer within
+        QUERY_TIMEOUT_S; the query is then killed and reaped)."""
         try:
-            out = subprocess.run(
-                ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit],
-                capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
-            return int(out) if out.isdigit() and out != "0" else None
-        except (OSError, subprocess.SubprocessError, ValueError):
+            child = subprocess.Popen(self.query + [unit], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True)
+        except OSError:
             return None
+        try:
+            out, _ = child.communicate(timeout=self.QUERY_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            return None
+        out = (out or "").strip()
+        return int(out) if out.isdigit() and out != "0" else None
 
     def start_time(self, pid):
         """Field 22 of /proc/<pid>/stat (clock ticks since boot)."""
@@ -231,7 +252,14 @@ class Evictor:
         if self.last_core_check is None or t - self.last_core_check >= 1.0:
             self.last_core_check = t
             pid = self.proc.main_pid(self.unit)
-            ident = (pid, self.proc.start_time(pid)) if pid else None
+            start = self.proc.start_time(pid) if pid else None
+            if pid and start is None:
+                # Not positively the same process (review r6 N6): nothing
+                # is evicted until its identity reads again.
+                self.core, self.hist, self.frontier = None, {}, None
+                self.suspend(t, f"the start time of pid {pid} cannot be read")
+                return
+            ident = (pid, start) if pid else None
             if ident != self.core:
                 self.core, self.hist, self.evicted, self.frontier = ident, {}, 0, None
                 self.log("core", pid, None, None, None, f"start time {ident[1] if ident else None}")
@@ -254,13 +282,18 @@ class Evictor:
             h = self.hist[fd]
             if h:
                 pt, pp = h[-1]
+                # A heuristic, not proof of sequential reads: an advance of
+                # more than four times the core's nominal read rate over
+                # the interval is taken for a seek and suspends eviction; a
+                # smaller seek is not detected. Every descriptor stays a
+                # bound on the frontier either way (below).
                 jump = max(4 * self.rate * max(t - pt, 0.0), 1)
                 if p < pp:
                     self.hist[fd] = []
                     self.suspend(t, f"fd {fd} went back from {pp} to {p}")
                 elif p - pp > jump:
                     self.hist[fd] = []
-                    self.suspend(t, f"fd {fd} jumped {p - pp} bytes (a seek)")
+                    self.suspend(t, f"fd {fd} jumped {p - pp} bytes (taken for a seek: over four times the read rate)")
             self.hist[fd].append((t, p))
             self.hist[fd] = [(a, b) for a, b in self.hist[fd] if a >= t - self.WINDOW_S - 0.5]
         if self.last_status is None or t - self.last_status >= 1.0:
@@ -268,14 +301,21 @@ class Evictor:
             self.log("status", self.core[0], self.frontier, None, self.evicted, " ".join(f"{fd}:{p}" for fd, p in sorted(pos.items())))
         if self.suspended_until is not None and t < self.suspended_until:
             return
-        moving = []
-        for fd, h in self.hist.items():
-            old = [b for a, b in h if a <= t - self.WINDOW_S]
-            if h and old and h[-1][1] > old[-1]:
-                moving.append(h[-1][1])
-        if not moving:
+        # Every descriptor open on the input is a bound while it is open,
+        # moving or paused (review r6 N6): it leaves the frontier only by
+        # closing or turning to another inode (it is then not in `pos`).
+        # Eviction needs at least one of them to have read steadily over
+        # the last second.
+        if not pos:
             return
-        self.frontier = min(moving)
+
+        def moved(h):
+            old = [b for a, b in h if a <= t - self.WINDOW_S]
+            return bool(h) and bool(old) and h[-1][1] > old[-1]
+
+        if not any(moved(h) for h in self.hist.values()):
+            return
+        self.frontier = min(pos.values())
         end = (self.frontier - self.behind) // 4096 * 4096
         if end > self.evicted:
             self.advise(self.evicted, end)
@@ -304,12 +344,27 @@ def evict(args):
 
         e = Evictor(ident, args.unit, int(args.behind_s * rate), rate, proc,
                     lambda a, b: os.posix_fadvise(fd, a, b - a, os.POSIX_FADV_DONTNEED), log)
-        while True:
-            if not proc.parent_alive(args.parent):
-                log("exit", None, None, None, None, f"the parent {args.parent} is gone")
-                return 0
-            e.step(time.monotonic())
-            time.sleep(args.period_ms / 1000.0)
+        return run(e, proc, args.parent, args.period_ms / 1000.0, log)
+
+
+def run(e, proc, parent, period_s, log):
+    """The sidecar's loop: the parent is checked before and after every
+    step (whose MainPID query is bounded by Proc.QUERY_TIMEOUT_S) and after
+    every sleep, so it exits within a second of the parent's death on every
+    path (review r6 N7)."""
+    def gone():
+        if proc.parent_alive(parent):
+            return False
+        log("exit", None, None, None, None, f"the parent {parent} is gone")
+        return True
+
+    while True:
+        if gone():
+            return 0
+        e.step(time.monotonic())
+        if gone():
+            return 0
+        time.sleep(period_s)
 
 
 def drop(path):

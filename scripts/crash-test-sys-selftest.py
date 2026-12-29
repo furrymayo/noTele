@@ -176,6 +176,67 @@ def main():
               (r.bad, [row for row in r.logged if row[0] == "core"]))
         check(f"{what}: eviction starts again from 0 for the new core, after a second", later and later[0][0] == 0 and quiet, (later[:3], r.at[n:n + 2]))
 
+    # N6 (review r6): a slower reader that pauses stays a bound; when it
+    # resumes, eviction follows it again.
+    r = Run()
+    r.proc.fd[4] = (INPUT, 0)
+
+    def pause_then_resume(t):
+        r.proc.fd[3] = (INPUT, int(RATE * t))
+        slow = min(t, 3.0) if t < 6.0 else 3.0 + (t - 6.0)
+        r.proc.fd[4] = (INPUT, int(RATE * slow))
+    r.until(5.5, pause_then_resume)
+    check("a paused slower reader stays a bound: nothing past it", not r.bad and r.evicted_to() <= 3 * RATE - BEHIND + 4096,
+          (r.evicted_to(), r.bad[:3]))
+    stuck = r.evicted_to()
+    r.until(10, pause_then_resume)
+    check("when it resumes, eviction follows it again", not r.bad and r.evicted_to() > stuck, (stuck, r.evicted_to(), r.bad[:3]))
+
+    # N6: a core whose start time cannot be read is not positively the same
+    # process: nothing is evicted, and the log says why.
+    r = Run()
+    r.proc.start = None
+    r.until(6, steady(r))
+    check("an unreadable start time: nothing evicted", not r.advised, r.advised[:2])
+    check("... and logged as a suspension", any(row[0] == "suspend" and "start time" in row[5] for row in r.logged), r.logged[:3])
+    r.proc.start = 5
+    r.until(10, steady(r, t0=0))
+    check("... until it reads again", r.advised and not r.bad, (r.advised[-1:], r.bad[:2]))
+
+    # N7 (review r6): the MainPID query hangs while the parent dies: the
+    # real loop returns within a second, and the hung query is reaped.
+    class HungProc(cts.Proc):
+        def __init__(self):
+            super().__init__(query=["sleep", "30"])
+            self.died_at = None
+
+        def main_pid(self, unit):
+            self.died_at = time.monotonic()     # the parent dies as the query starts
+            return super().main_pid(unit)
+
+        def parent_alive(self, parent):
+            return self.died_at is None
+
+    hp = HungProc()
+    logged, started = [], []
+    real_popen = cts.subprocess.Popen
+
+    def popen(*a, **k):
+        child = real_popen(*a, **k)
+        started.append(child)
+        return child
+    e = cts.Evictor(INPUT, "u", BEHIND, RATE, hp, lambda a, b: None, lambda *row: logged.append(row))
+    cts.subprocess.Popen = popen
+    try:
+        rc = cts.run(e, hp, 999, 0.25, lambda *row: logged.append(row))
+    finally:
+        cts.subprocess.Popen = real_popen
+    took = time.monotonic() - hp.died_at
+    check("a hung MainPID query: the sidecar exits within 1 s of its parent", rc == 0 and took <= 1.0, round(took, 3))
+    check("... says why", any(row[0] == "exit" for row in logged), logged[-2:])
+    check("... and the hung query was killed and reaped", started and all(c.returncode is not None for c in started),
+          [(c.pid, c.returncode) for c in started])
+
     # No reader at all, or the core gone: nothing.
     r = Run()
     r.proc.fd = {}
@@ -213,7 +274,7 @@ def main():
             sh.kill()
             sh.wait()
             gone = False
-            for _ in range(20):
+            for _ in range(10):
                 try:
                     os.kill(child, 0)
                 except ProcessLookupError:
@@ -222,7 +283,7 @@ def main():
                 time.sleep(0.1)
             if not gone:
                 os.kill(child, 9)
-            check("Linux: the sidecar exits within 2 s of its parent", gone, child)
+            check("Linux: the sidecar exits within 1 s of its parent", gone, child)
             text = open(log).read() if os.path.exists(log) else ""
             check("Linux: and says why", "exit" in text and "parent" in text, text[-200:])
     if FAILS:
