@@ -267,6 +267,7 @@ mod ndi {
                 cfg.output.lead_frames,
             )),
             source: Some(Arc::new(handle.clone())),
+            trace: None,
         };
         let core = VideoCore::start(&cfg, io).unwrap();
         let client = {

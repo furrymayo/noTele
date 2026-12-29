@@ -342,6 +342,7 @@ mod video {
             input: Box::new(Flood { inner: io.input }),
             sink: io.sink,
             source: io.source,
+            trace: io.trace,
         };
         let status = ShmNames::new(&cfg.shm_prefix)
             .unwrap()
@@ -438,6 +439,7 @@ mod video {
             input: io.input,
             sink: Sink::File(sink),
             source: io.source,
+            trace: io.trace,
         };
         let before = counts();
         let s = VideoCore::start(&cfg, io).unwrap().wait().unwrap();
@@ -501,6 +503,245 @@ mod video {
         assert_no_rt_allocations(before, after);
     }
 
+    /// An input that records into the input trace from inside `capture`,
+    /// on the capture thread, as the file and NDI inputs' `pull` does.
+    struct TracedInput {
+        inner: Box<dyn notele_io::VideoInput>,
+        trace: notele_io::trace::Trace,
+    }
+
+    impl notele_io::VideoInput for TracedInput {
+        fn format(&self) -> notele_core::video::VideoFormat {
+            self.inner.format()
+        }
+        fn audio_format(&self) -> Option<notele_core::video::AudioFormat> {
+            self.inner.audio_format()
+        }
+        fn capture(
+            &mut self,
+            into: notele_io::FrameBufMut<'_>,
+            timeout: Duration,
+        ) -> Result<notele_io::CaptureInfo, notele_io::IoError> {
+            let t0 = self.trace.now();
+            let r = self.inner.capture(into, timeout);
+            let wait = self.trace.now() - t0;
+            self.trace
+                .record(notele_io::trace::TraceStage::Pull, wait, 0);
+            r
+        }
+    }
+
+    fn mono() -> u64 {
+        notele_ipc::now().0
+    }
+
+    /// D-069 a: the capture thread's trace records allocate nothing. The
+    /// queue is contended (a second thread records in bursts larger than
+    /// the queue, so the capture thread's records race them and the queue
+    /// fills and drops), the `notele-trace` writer drains and samples, and
+    /// no RT thread allocates or frees. In every build: the trace core
+    /// needs no GStreamer.
+    #[test]
+    fn traced_capture_thread_does_not_allocate() {
+        use notele_engine::video::core::{CoreIo, InputTrace};
+        use notele_io::trace::{Trace, TraceStage};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "traced_capture_thread_does_not_allocate";
+        let mut cfg = small(name, 180);
+        cfg.output.kind = OutputKind::Null;
+        cfg.layers.source = LayerSource::None;
+        cfg.validate("alloc").unwrap();
+        let io = io_from_config(&cfg).unwrap();
+        let dir = std::env::temp_dir().join(format!("{}-{}", prefix(name), std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("trace.csv");
+        let trace = Trace::new(1024, mono);
+        let writer = trace.start_writer(&csv).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let noise = {
+            let (t, stop) = (trace.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                t.register_current_thread("noise");
+                // Bursts larger than the queue every 250 ms: it overflows
+                // (drops counted), the writer empties it at its next drain,
+                // and the capture thread's records race the burst's.
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..1500 {
+                        t.record(TraceStage::Read, i, 0);
+                        i += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+        };
+        let io = CoreIo {
+            input: Box::new(TracedInput {
+                inner: io.input,
+                trace: trace.clone(),
+            }),
+            sink: io.sink,
+            source: io.source,
+            trace: Some(InputTrace {
+                trace: trace.clone(),
+                writer,
+            }),
+        };
+        let before = counts();
+        let s = VideoCore::start(&cfg, io).unwrap().wait().unwrap();
+        let after = counts();
+        stop.store(true, Ordering::Relaxed);
+        noise.join().unwrap();
+        eprintln!("{}", s.text());
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], 180, "{}", s.text());
+        assert!(trace.dropped() > 0, "the queue was full at times");
+        assert_no_rt_allocations(before, after);
+        let text = std::fs::read_to_string(&csv).unwrap();
+        let cap = trace
+            .threads()
+            .into_iter()
+            .find(|t| t.name == "notele-cap")
+            .expect("the capture thread registered");
+        let pulls = text
+            .lines()
+            .filter(|l| l.split(',').nth(1) == Some(&cap.tid.to_string()) && l.contains(",pull,"))
+            .count();
+        assert!(
+            pulls > 0,
+            "the capture thread's pull records reached the file"
+        );
+        assert!(text.contains(",notele-cap\n"), "its thread row");
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.starts_with("input trace ") && n.contains(" records, ")),
+            "{:?}",
+            s.notes
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// D-069 a, b with the real GStreamer file input (feature `file`): a
+    /// run without `[input] trace` makes no trace, attaches no probe and
+    /// starts no `notele-trace` thread; a run with it records every stage
+    /// to the file, and in both no RT thread allocates (the capture thread
+    /// records `pull` inside the file input's `capture`).
+    #[cfg(feature = "file")]
+    #[test]
+    fn file_input_rt_threads_do_not_allocate_traced_or_not() {
+        use notele_engine::video::config::InputKind;
+        use notele_io::file::{FORMAT, FRAME_BYTES, FileCodec, FileOutput, fill_test_frame};
+        use notele_io::trace::{probes_attached, traces_alive};
+        use notele_io::{FrameBuf, VideoOutput};
+
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let name = "file_input_rt_threads_do_not_allocate_traced_or_not";
+        let dir = std::env::temp_dir().join(format!("{}-{}", prefix(name), std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("in.mov");
+        let frames = 90u64;
+        {
+            let t = Duration::from_secs(60);
+            let mut out = FileOutput::create(&clip, FileCodec::ProresHq).unwrap();
+            let mut buf = vec![0u8; FRAME_BYTES];
+            for i in 0..frames {
+                out.wait_tick(t).unwrap();
+                fill_test_frame(i, &mut buf);
+                out.present(
+                    FrameBuf {
+                        layout: PixelLayout::Planar16,
+                        video: &buf,
+                        audio: &[],
+                        anc: &[],
+                    },
+                    t,
+                )
+                .unwrap();
+            }
+            out.finish(t).unwrap();
+        }
+        let mut cfg = small(name, frames);
+        cfg.input.kind = InputKind::File;
+        cfg.input.path = Some(clip.clone());
+        cfg.input.raster = FORMAT.raster;
+        cfg.input.audio_channels = 0;
+        cfg.input.anc = false;
+        cfg.output.kind = OutputKind::Null;
+        cfg.layers.source = LayerSource::None;
+
+        // Untraced.
+        cfg.validate("alloc").unwrap();
+        let (probes0, alive0) = (probes_attached(), traces_alive());
+        let io = io_from_config(&cfg).unwrap();
+        assert!(io.trace.is_none());
+        let before = counts();
+        let core = VideoCore::start(&cfg, io).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let during = (probes_attached(), traces_alive(), trace_threads());
+        let s = core.wait().unwrap();
+        let after = counts();
+        eprintln!("{}", s.text());
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], frames, "{}", s.text());
+        assert_eq!(
+            during,
+            (probes0, alive0, 0),
+            "no probe, trace or notele-trace thread"
+        );
+        assert!(!s.notes.iter().any(|n| n.contains("input trace")));
+        assert_no_rt_allocations(before, after);
+
+        // Traced.
+        let csv = dir.join("input-trace.csv");
+        cfg.input.trace = Some(csv.clone());
+        cfg.validate("alloc").unwrap();
+        let io = io_from_config(&cfg).unwrap();
+        assert!(io.trace.is_some());
+        let before = counts();
+        let s = VideoCore::start(&cfg, io).unwrap().wait().unwrap();
+        let after = counts();
+        eprintln!("{}", s.text());
+        assert_eq!(s.counters[counter::FRAMES_OUTPUT], frames, "{}", s.text());
+        assert!(probes_attached() > probes0);
+        assert_no_rt_allocations(before, after);
+        let text = std::fs::read_to_string(&csv).unwrap();
+        let count = |p: &str| {
+            text.lines()
+                .filter(|l| l.split(',').nth(2) == Some(p))
+                .count() as u64
+        };
+        for p in ["demux", "dec_in", "dec_out", "conv"] {
+            assert_eq!(count(p), frames, "{p}");
+        }
+        assert!(count("read") >= frames);
+        assert!(count("pull") >= frames);
+        assert!(text.contains(",notele-cap\n"));
+        assert!(
+            text.contains("# probe dec_in: avdec_prores"),
+            "{text:.2000}"
+        );
+        assert!(text.lines().last().unwrap_or("").starts_with("# end: "));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Threads of this process named `notele-trace` (Linux; 0 elsewhere,
+    /// where threads have no readable names).
+    #[cfg(feature = "file")]
+    fn trace_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        std::fs::read_to_string(e.path().join("comm"))
+                            .is_ok_and(|c| c.trim() == "notele-trace")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     /// The NDI backend's RT paths (card M4-07, review F5): the live input's
     /// capture (on a GStreamer test source, UYVY 8-bit + stereo audio, so
     /// the format judgement, the synchroniser, widening and the audio grid
@@ -561,6 +802,7 @@ mod video {
             input: Box::new(input),
             sink: Sink::Ndi(sink),
             source: Some(Arc::new(handle.clone())),
+            trace: None,
         };
         let before = counts();
         let s = VideoCore::start(&cfg, io).unwrap().wait().unwrap();
