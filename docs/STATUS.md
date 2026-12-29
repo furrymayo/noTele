@@ -2074,6 +2074,8 @@ Round 3 (cross-vendor review, findings F1 to F10, franky's decisions):
 - **The crash report never passes on missing evidence** (F3 to F6, F8; D-068 j): windows must be covered (`frames.csv`, or sampler rows bracketing both edges without gaps), graphics need the core's USED layer proven fully shown by the render's counters, control cases may lose no frame, every graphics outage gates at 2 s (stop-then-start from the start; a frozen supervisor must keep graphics on air until the watchdog's kill, timed from the journal), and a run must hold its `manifest.json`'s cases and rounds. `scripts/crash-test-report-selftest.py` holds the review's probes as tests; `--reanalyse DIR` re-reports a run, rebuilding the inventory of a pre-manifest run from `crash-test.log`.
 - **The unit lint covers the stop-propagation graph** (F7): a dependency allowlist and no stop path from the supervisor, keep-alive or gate to a video unit, also through `notele.target`.
 
+Round 3 check on the first-use workstation (developer evidence, not the proof): `crash-test.sh --rounds 2 --only control,clean` passed 6 of 6 rounds under the new report (control: every one of the 359–360 output frames of each window fully shown, one render pid; clean-restore: the restored CLEAN sent to the core again). `--reanalyse` was run on copies of franky's 20-round proof directories (made by b46d97c's script, manifest rebuilt from `crash-test.log`); franky fills the proof's numbers here.
+
 Not done here, on purpose or for later:
 
 - The supervisor's alarms go to its journal and events file only; control's API does not show them yet (SPEC §17.2 "alarms go to the control API and the logs": a follow-up card).
