@@ -2170,13 +2170,16 @@ mod tests {
             // 4004 per five frames.
             assert!(
                 (118 * 800..=121 * 801).contains(&audio_total),
-                "{audio_total} {c:?}"
+                "{audio_total} {c:?}; {host}"
             );
-            assert!(c.audio_underruns <= 4, "{c:?}");
+            assert!(c.audio_underruns <= 4, "{c:?}; {host}");
             // The call never waits (structural: no timed wait in `capture`);
             // what it costs is widening plus bookkeeping. The median is the
             // gate; the longest call is host scheduling, reported above.
-            assert!(median_call < Duration::from_millis(8), "{median_call:?}");
+            assert!(
+                median_call < Duration::from_millis(8),
+                "median call {median_call:?}; {host}"
+            );
         }
     }
 
@@ -2232,10 +2235,11 @@ mod tests {
         assert!(
             seen[last_valid + 1..]
                 .iter()
-                .all(|s| *s == SignalStatus::NoSignal)
+                .all(|s| *s == SignalStatus::NoSignal),
+            "{seen:?}; {host}"
         );
-        assert!(c.repeats >= 2, "{c:?}");
-        assert!(c.no_signal > 50, "{c:?}");
+        assert!(c.repeats >= 2, "{c:?}; {host}");
+        assert!(c.no_signal > 50, "{c:?}; {host}");
         // Re-select: pictures return.
         h.select_test(&live_uyvy("")).unwrap();
         let t = Instant::now();
