@@ -68,11 +68,18 @@ def write_log(path, frames, newest_age_s):
             f.write(f"{n},{now - int(newest_age_s * 1e9) - (frames - 1 - n) * P}\n")
 
 
-def run_dir(d, kind, cases=("idle",), summary_last="PASS: all 3 rounds", trace=False, targets=None):
+def run_dir(d, kind, cases=("idle",), summary_last="PASS: all 3 rounds", trace=False, targets=None, rounds=1, holds=None):
+    """`holds`: the manifest's case_holds_ms; None writes what crash-test.sh
+    does (0 for vcore-kill, 1000 for vcore-stop, for a core-targeted case),
+    False none."""
     os.makedirs(d, exist_ok=True)
-    m = {"cases": list(cases), "rounds": 1, "attempt": "x", "input_kind": kind, "input_trace": trace}
+    m = {"cases": list(cases), "rounds": rounds, "attempt": "x", "input_kind": kind, "input_trace": trace}
     if targets is not None:
         m["case_targets"] = targets
+    if holds is None:
+        holds = {c: 0 if c == "vcore-kill" else 1000 for c, t in (targets or {}).items() if t == "core"}
+    if holds is not False:
+        m["case_holds_ms"] = holds
     with open(os.path.join(d, "manifest.json"), "w") as f:
         json.dump(m, f)
     with open(os.path.join(d, "summary.txt"), "w") as f:
@@ -116,13 +123,23 @@ def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_
 T0 = 10_000_000_000  # case_dir's first frames.csv tick is T0 + 3 periods
 
 
-def rounds_raw(cdir, windows):
-    """rounds-raw.csv with one row per (t_event_ns, t_ref_ns)."""
+RAW_HEAD = ("case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,"
+            "core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,attempt,note")
+
+
+def rounds_raw(cdir, windows, name=None, edit=None):
+    """rounds-raw.csv with one row per (t_event_ns, t_ref_ns), as
+    crash-test.sh writes it for case `name` (the case directory's name) and
+    attempt x; `edit` changes the rows (a list of dicts) first."""
+    name = name or os.path.basename(os.path.normpath(cdir))
+    rows = [dict(zip(RAW_HEAD.split(","), [name, str(k), str(ev), str(ref), "11", "12", "13", "11", "0", "11", "0", "1", "x", ""]))
+            for k, (ev, ref) in enumerate(windows, 1)]
+    if edit:
+        rows = edit(rows)
     with open(os.path.join(cdir, "rounds-raw.csv"), "w") as f:
-        f.write("case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,"
-                "core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,attempt,note\n")
-        for k, (ev, ref) in enumerate(windows, 1):
-            f.write(f"vcore-stop,{k},{ev},{ref},11,12,13,11,0,11,0,1,x,\n")
+        f.write(RAW_HEAD + "\n")
+        for r in rows:
+            f.write(",".join(r[k] for k in RAW_HEAD.split(",")) + "\n")
 
 
 def stop_rounds(n=3):
@@ -293,18 +310,22 @@ def main():
               f"signals: a 120 ms sink gap is NOT clean ({ev['counts']})")
         # Third amendment (f): a case whose target is the core is judged
         # outside its fault windows [t_event, t_ref + 500 ms].
-        def core_case(label, extra=None, raw=True, frames=True, trace=None, target="core", name="vcore-stop", lead_ms=0):
+        def core_case(label, extra=None, raw=True, frames=True, trace=None, target="core", name="vcore-stop", lead_ms=0,
+                      edit=None, holds=None):
             """`trace`: per window, the length of a sink gap whose last record
             before it lands `lead_ms` before the window's t_event (0: within
-            the first period after it)."""
+            the first period after it). `edit` changes rounds-raw.csv's rows,
+            `holds` the manifest's case_holds_ms (run_dir)."""
             r = os.path.join(d, f"core-{label}")
-            run_dir(r, "ndi", cases=(name,), trace=trace is not None, targets={name: target})
+            run_dir(r, "ndi", cases=(name,), trace=trace is not None, targets={name: target}, rounds=3, holds=holds)
             record(r, [(f"case {name}: bring-up", True), (f"case {name}: end", True)])
             windows, sig = stop_rounds()
+            if name == "vcore-kill":
+                windows = [(e, e) for e, _ in windows]  # crash-test.sh: t_ref = t_event
             sig.update(extra or {})
             cdir = case_dir(r, name, signals=sig, no_signal=6, repeated=4)
             if raw:
-                rounds_raw(cdir, windows)
+                rounds_raw(cdir, windows, edit=edit)
             if not frames:
                 os.remove(os.path.join(cdir, "report", "frames.csv"))
             if trace is not None:
@@ -375,6 +396,38 @@ def main():
         ev, line, txt = core_case("gap-60-before", trace=[1_010_000_000, 1_010_000_000, 1_010_000_000], lead_ms=60)
         check(ev.get("status") == "NOT clean" and ev.get("counts", {}).get("sink_gaps_over_50ms") == 3,
               f"a sink gap starting 60 ms before t_event in each of 3 rounds: 3 gaps, NOT clean ({ev.get('status')}, {ev.get('counts')})")
+
+        # Fifth amendment (f): windows are validated and capped, never
+        # stretched; any row failing makes the case unavailable, the reason
+        # named. The reviewer's four (r4 B2) and a missing round, an attempt
+        # mismatch, a foreign case's row and no programmed hold.
+        def at(k, **kv):
+            def edit(rows):
+                rows[k].update({a: str(v) for a, v in kv.items()})
+                return rows
+            return edit
+        windows, _ = stop_rounds()
+        ev1 = windows[1][0]
+        bad_rounds = (
+            ("inflated-reference", at(1, t_ref_ns=ev1 + 30_000_000_000), "over its hold"),
+            ("backwards-reference", at(1, t_ref_ns=ev1 - 200_000_000), "before its t_event"),
+            ("duplicate-round", at(2, round=2), "rounds 1, 2, 2"),
+            ("overlapping-rounds", at(1, t_event_ns=windows[0][0] + 1_200_000_000, t_ref_ns=windows[0][0] + 2_200_000_000),
+             "reaches round 2's t_event"),
+            ("missing-round", lambda rows: rows[:1] + rows[2:], "rounds 1, 3"),
+            ("attempt-mismatch", at(0, attempt="y"), "attempt y"),
+            ("foreign-case", at(2, case="vcore-kill"), "case vcore-kill"),
+        )
+        for label, edit, why in bad_rounds:
+            ev, line, txt = core_case(label, edit=edit)
+            check(ev.get("status") == "unavailable" and why in ev.get("why", "") and line.startswith("NDI receive evidence: unavailable"),
+                  f"rounds-raw.csv {label}: unavailable, the reason named ({ev.get('status')}, {ev.get('why')})")
+        ev, line, txt = core_case("no-holds", holds=False)
+        check(ev.get("status") == "unavailable" and "case_holds_ms" in ev.get("why", ""),
+              f"no case_holds_ms in the manifest: unavailable ({ev.get('status')}, {ev.get('why')})")
+        ev, line, txt = core_case("kill-hold", name="vcore-kill", edit=at(0, t_ref_ns=windows[0][0] + 600_000_000))
+        check(ev.get("status") == "unavailable" and "over its hold 0 ms" in ev.get("why", ""),
+              f"vcore-kill (hold 0) with t_ref 600 ms after t_event: unavailable ({ev.get('status')}, {ev.get('why')})")
 
         # A file run is left alone.
         filed = os.path.join(d, "file")

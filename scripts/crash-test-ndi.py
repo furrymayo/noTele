@@ -30,7 +30,12 @@ without --trace the sink gaps are `not measured`. A case whose target is the
 video core (the manifest's case_targets, from crash-test.sh's case
 definitions; third amendment f) is judged outside each round's fault window,
 [t_event_ns, t_ref_ns + 500 ms] from its rounds-raw.csv (the same
-CLOCK_MONOTONIC as frames.csv and the trace): non-valid runs that begin in
+CLOCK_MONOTONIC as frames.csv and the trace), validated and never stretched
+(fifth amendment f): every row the case's and the run's attempt, rounds
+1..N exactly as the manifest's, in order, t_event <= t_ref <= t_event + the
+case's hold (the manifest's case_holds_ms) + 500 ms, no window reaching the
+next round's t_event; a row that fails makes the case `unavailable` with
+the reason. Non-valid runs that begin in
 a window, and sink gaps that overlap one (fourth amendment f: the last sink
 record lands just before t_event), are that round's own fault gap, listed
 per round with their length, start offset and codes and never counted; of a
@@ -196,20 +201,56 @@ def trace_requested(run):
 
 
 WINDOW_TAIL_NS = 500_000_000  # a fault window runs to t_ref + 500 ms (third amendment f)
+HOLD_SLACK_NS = 500_000_000   # t_ref - t_event may exceed the programmed hold by this (fifth amendment f)
 
 
-def fault_windows(cdir):
-    """[(round, t_event_ns, t_ref_ns + 500 ms)] from the case's
-    rounds-raw.csv (crash-test.sh), or None if it is missing, unreadable
-    or has no round. t_event and t_ref are `notele-supervisor clock`, the
-    CLOCK_MONOTONIC of frames.csv's tick_ideal and the trace's mono_ns."""
+def fault_windows(cdir, name, m):
+    """([(round, t_event_ns, t_ref_ns + 500 ms)], None) from the case's
+    rounds-raw.csv (crash-test.sh), or (None, why). t_event and t_ref are
+    `notele-supervisor clock`, the CLOCK_MONOTONIC of frames.csv's
+    tick_ideal and the trace's mono_ns. Validated, never stretched or
+    clamped (fifth amendment f): every row is this case's and the run's
+    attempt, the rounds are 1..N exactly as the manifest's, in order,
+    t_event <= t_ref <= t_event + the case's programmed hold (the
+    manifest's case_holds_ms) + 500 ms, and no window reaches the next
+    round's t_event."""
     try:
         with open(os.path.join(cdir, "rounds-raw.csv"), newline="") as f:
             rows = list(csv.DictReader(f))
-        out = [(r["round"], int(r["t_event_ns"]), int(r["t_ref_ns"]) + WINDOW_TAIL_NS) for r in rows]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return out or None
+    except OSError:
+        return None, "rounds-raw.csv missing or unreadable, no fault windows"
+    hold = m.get("case_holds_ms", {}).get(name)
+    n = m.get("case_rounds", {}).get(name, m.get("rounds"))
+    if not isinstance(hold, int) or isinstance(hold, bool) or hold < 0:
+        return None, "no programmed hold for it in the manifest's case_holds_ms"
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+        return None, "the manifest gives no round count for it"
+    out = []
+    for k, r in enumerate(rows, 1):
+        if r.get("case") != name:
+            return None, f"rounds-raw.csv row {k} is case {r.get('case')}, not {name}"
+        if r.get("attempt") != m.get("attempt"):
+            return None, f"rounds-raw.csv row {k} is attempt {r.get('attempt')}, not the run's {m.get('attempt')}"
+        try:
+            ev, ref = int(r["t_event_ns"]), int(r["t_ref_ns"])
+        except (KeyError, TypeError, ValueError):
+            return None, f"rounds-raw.csv row {k} has no t_event_ns or t_ref_ns"
+        out.append((r.get("round"), ev, ref))
+    got = [w[0] for w in out]
+    if got != [str(k) for k in range(1, n + 1)]:
+        return None, (f"rounds-raw.csv holds rounds {', '.join(map(str, got)) or 'none'}; "
+                      f"the manifest asks for 1..{n} in order")
+    for k, (rd, ev, ref) in enumerate(out):
+        if ev <= 0:
+            return None, f"round {rd}: t_event_ns {ev} is not a clock reading"
+        if ref < ev:
+            return None, f"round {rd}: t_ref_ns is {(ev - ref) / 1e6:.1f} ms before its t_event"
+        if ref - ev > hold * 1_000_000 + HOLD_SLACK_NS:
+            return None, (f"round {rd}: t_ref_ns is {(ref - ev) / 1e6:.1f} ms after t_event, over its hold "
+                          f"{hold} ms + {HOLD_SLACK_NS // 1_000_000} ms")
+        if k + 1 < len(out) and ref + WINDOW_TAIL_NS >= out[k + 1][1]:
+            return None, f"round {rd}: its window (to t_ref + 500 ms) reaches round {out[k + 1][0]}'s t_event"
+    return [(rd, ev, ref + WINDOW_TAIL_NS) for rd, ev, ref in out], None
 
 
 def non_valid_runs(rows):
@@ -246,9 +287,9 @@ def signals(cdir):
     ev["core_targeted"] = core
     unavailable = []
     span = frames_span(os.path.join(cdir, "report", "frames.csv"))
-    windows = fault_windows(cdir) if core else None
+    windows, why = fault_windows(cdir, name, m) if core else (None, None)
     if core and windows is None:
-        unavailable.append(f"case {name}: rounds-raw.csv missing or unreadable, no fault windows")
+        unavailable.append(f"case {name}: {why}")
     if span is None:
         if core:
             unavailable.append(f"case {name}: no frames.csv")

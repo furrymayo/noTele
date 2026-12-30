@@ -116,7 +116,10 @@
 #              target is the core (case_target, in the manifest's
 #              case_targets) is judged outside each round's fault window
 #              [t_event_ns, t_ref_ns + 500 ms], each round's fault gap
-#              listed in input-signal.txt. The sender is checked too (alive, its send log
+#              listed in input-signal.txt; the windows are checked against
+#              the manifest's rounds, attempt and case_holds_ms (the hold
+#              each case programs, vcore_stop_hold_ms), and a case whose
+#              rounds-raw.csv fails is unavailable. The sender is checked too (alive, its send log
 #              growing, its newest row at most 2 s old) at each case's
 #              bring-up, before each round, every 30 s of the idle window,
 #              at each case's end and before the report (ndi-source.csv);
@@ -216,6 +219,26 @@ case_target() {
     supervisor-*|systemctl-*) echo supervisor ;;
     *) echo none ;;
   esac
+}
+# vcore-stop's hold: SIGSTOP, this long, SIGCONT (one_round). The one
+# value both the round and the manifest's case_holds_ms use, so the
+# evidence's fault windows are capped by what the round programs (D-069,
+# fifth amendment f).
+vcore_stop_hold_ms=1000
+# case_hold_ms <case>: the fault a core-targeted case programs, in ms, for
+# the manifest's case_holds_ms (vcore-kill: none, t_ref = t_event); empty for
+# any other case. A core-targeted case without one has no fault windows in
+# its NDI evidence (unavailable).
+case_hold_ms() {
+  case "$1" in
+    vcore-kill) echo 0 ;;
+    vcore-stop) echo "$vcore_stop_hold_ms" ;;
+    *) echo "" ;;
+  esac
+}
+# ms_to_s <ms>: seconds for sleep, three decimals.
+ms_to_s() {
+  printf '%d.%03d\n' $(( $1 / 1000 )) $(( $1 % 1000 ))
 }
 
 cd "$(dirname "$0")/.."
@@ -693,7 +716,7 @@ one_round() {
     vcore-kill) target=$vp0; t_ev=$(stamp); systemctl --user kill -s KILL --kill-whom=main notele-video@1.service ;;
     vcore-stop)
       target=$vp0; t_ev=$(stamp); kill -STOP "$target"
-      sleep 1
+      sleep "$(ms_to_s "$vcore_stop_hold_ms")"
       t_ref=$(stamp); kill -CONT "$target" ;;
     clean-restore)
       target=$oldc
@@ -845,18 +868,24 @@ run_case() {
 
 # --- the run's inventory, before the first case (review r3 F8) ------------------------
 case_targets=""
-for c in $cases; do case_targets="${case_targets:+$case_targets,}$c=$(case_target "$c")"; done
-python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" "$attempt" "$input" "$trace" "$case_targets" $cases <<'PYEOF'
+case_holds=""
+for c in $cases; do
+  case_targets="${case_targets:+$case_targets,}$c=$(case_target "$c")"
+  h=$(case_hold_ms "$c")
+  [ -n "$h" ] && case_holds="${case_holds:+$case_holds,}$c=$h"
+done
+python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" "$attempt" "$input" "$trace" "$case_targets" "$case_holds" $cases <<'PYEOF'
 import datetime, hashlib, json, os, sys
-path, rounds, head, bins, attempt, input_kind, trace, targets, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7] == "1", sys.argv[8], sys.argv[9:]
+path, rounds, head, bins, attempt, input_kind, trace, targets, holds, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7] == "1", sys.argv[8], sys.argv[9], sys.argv[10:]
 case_targets = dict(t.split("=", 1) for t in targets.split(",") if "=" in t)
+case_holds_ms = {k: int(v) for k, v in (t.split("=", 1) for t in holds.split(",") if "=" in t)}
 sha = {}
 for b in ("notele-video", "notele-supervisor", "notele-control", "notele-render"):
     with open(os.path.join(bins, b), "rb") as f:
         sha[b] = hashlib.sha256(f.read()).hexdigest()
 with open(path, "w") as f:
     json.dump({"cases": cases, "rounds": rounds, "attempt": attempt, "case_rounds": {"idle": 1}, "head": head, "binaries": sha,
-               "input_kind": input_kind, "input_trace": trace, "case_targets": case_targets,
+               "input_kind": input_kind, "input_trace": trace, "case_targets": case_targets, "case_holds_ms": case_holds_ms,
                "start": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=1)
 PYEOF
 log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["cases"]), "cases x", m["rounds"], "rounds at", m["head"][:12])' "$out/manifest.json")"
