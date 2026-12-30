@@ -2125,7 +2125,7 @@ Not done here, on purpose or for later:
 - Round 2: the supervisor unit no longer names the go-live gate (D-068 f). In round 1 it wanted it and was ordered after it, so bring-up waited for the gate's 10 s window and a failed gate unit was started again with every supervisor restart, adding that window to the restart; now only `notele.target` pulls the gate in, ordered after the keep-alive, and it watches the clock while the engine comes up.
 - On the bench box a user manager runs only while the account has a session, and logind's `RemoveIPC=yes` deletes the account's shared memory when its last session ends: keep a session open for a run (RUNBOOK §6).
 
-## t_863c40bd: input trace, the file-input stall, NDI under the crash rounds, keep-alive exit 255 (D-069, 2026-12-29; worker's draft, franky finalises)
+## t_863c40bd: input trace, the file-input stall, NDI under the crash rounds, keep-alive exit 255 (D-069 and its six amendments, 2026-12-29)
 
 Built (D-069 a to f, h):
 
@@ -2146,4 +2146,17 @@ What the trace found (first-use workstation, release binaries at d1a782d, file i
 
 NDI (r863-ndi-a, `--input ndi --only idle,control --rounds 6 --idle-s 900 --trace`): PASS 13 of 13; 0 black frames in idle (900 s), control-kill and control-stop; no `sink` gap over 50 ms in any of them (largest 20.9 ms; p99 one period); 0 records dropped. The NDI baseline (ProRes output) had 27 black frames in 8 runs with no `sink` gap over 50 ms (largest 40.7 ms): the capture thread was runnable-waiting 25.6 s of 90 s behind the encoder, the baseline's class.
 
-Needs root (Caleb's approval, D-069 d), to name the device-side cause: during a traced file run, `sudo biosnoop-bpfcc -Q -d sda > biosnoop.txt` (each I/O's queue and device time, to line up with the trace's stall) and `sudo biolatency-bpfcc -D -m 10 > biolatency.txt`; for the reader's kernel stack, `sudo offcputime-bpfcc -K -m 50000 -t <qtdemux0:sink tid from the trace> 600 > offcpu.txt`; the SSD's own state needs `smartctl` (not installed). The cheapest test of the untrimmed-SSD reading: `sudo fstrim -v /` right before a run, then the same `--trace` cases, comparing read stalls over 50 ms per hour.
+**franky's 20-round proof, file vs NDI** (first-use workstation, release binaries at 9cccf56, every case traced, `--systemd`, run back to back on 2026-12-30 00:51–04:34 UTC; crash-test gate and report rules unchanged; every round reported in each run's `summary.txt`):
+
+| run | input | rounds | crash-test verdict | non-valid frames outside baseline | longest input-stage gap |
+|---|---|---|---|---|---|
+| default (9 cases) | NDI | 180 | PASS 180/180 | 0 of 317,736 (0 repeated, 0 dropped, 0 no-signal, 0 timeouts) | `sink` 23.0 ms |
+| vcore (kill, stop) | NDI | 40 | PASS 40/40 | vcore-stop: exactly one 61–63-frame run inside each of the 20 SIGSTOP windows (the core holds the receiver), nothing outside; per-tick repeats/drops 0 outside the windows | fault gaps only (~1.02 s, the hold) |
+| clean-restore, idle | NDI | 6 | PASS 6/6 | 0 (idle 41,358 frames) | `sink` 19.9 ms |
+| default (9 cases) | file | 180 | **FAIL 2/180** (control-kill rounds 5, 6: 1 and 2 black frames in-window, ring miss) | 138 black in 14 runs across 4 cases (control-kill 55, supervisor-kill 40, systemctl-restart 22, render-kill 21) | `read` 333 ms; 46 `read` gaps over 50 ms |
+
+The round-8 `input-trace-report.py` over the file run's traces names `read` on the demuxer thread as the first stage to stop in 41 analysed events (a stall that also made black is analysed twice, as an arrival gap and as a black-frame run), with the reader in D on `folio_wait_bit_common` through them (the longest, 333 ms in supervisor-kill: D 95 % of the gap, 0 major faults), all in exactly the four cases with black frames; the five clean cases have no such event and no D row. The 9cccf56 NDI default run re-read with the final `crash-test-ndi.py` (on a copy, with the manifest fields it now needs added): `NDI receive evidence: clean` over all 9 cases. vcore-kill leaves no frames.csv (the killed core is the one that writes it), so its receive side is `unavailable` by D-069's rule, judged instead from the render side by the unchanged report (core gap 181–190 ms). Baseline cases (ProRes file output, CPU-bound) keep their known black frames on both inputs (30–71 NDI, 385 file) and are not this class.
+
+So: the stall is a property of the rig's file input on this host (a buffered read of the loop file waiting 100–333 ms in the kernel), not of the video core's capture, scheduling or the crash rounds. Live NDI input under the same rounds is clean. Not fixed here; the file harness options are a separate decision.
+
+Needs root (Caleb's approval, D-069 d), to name the device-side cause: drive SMART data; during a traced file run, a bpftrace script that prints every block I/O of 50 ms or more with CLOCK_MONOTONIC stamps (joins the trace's `mono_ns`) split into queue and device time, plus `offcputime-bpfcc` kernel stacks of the core's ≥ 50 ms uninterruptible waits; then `fstrim` before a repeat run. The exact commands, blast radius and rollback are on card t_863c40bd.
