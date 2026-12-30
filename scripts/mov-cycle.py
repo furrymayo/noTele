@@ -14,39 +14,56 @@ What the new `moov` changes, and nothing else (D-071 b): in the track's
 (a constant size stays constant, otherwise the sizes repeated), `stsc` (one
 sample per chunk), `co64` (each sample's offset, repeated; it takes the
 place of the input's `stco` or `co64`) and `stss` / `ctts` repeated if the
-clip has them; the `mvhd`, `tkhd` and `mdhd` durations and a single `elst`
-entry's segment duration become the new length, each in its own timescale
-(the edit's media time and rate are kept). Every other box, `stsd`
-included, is copied byte for byte.
+clip has them; `mdhd`'s duration becomes the new decode duration (the
+repeated durations' sum) and `mvhd`'s, `tkhd`'s and a single `elst`
+entry's segment the new edited presentation (from the edit's media time to
+the end of the last presented sample, which with `ctts` need not be the
+last decoded one), rounded up to the movie timescale; the edit's media time
+and rate are kept. Every other box, `stsd` included, is copied byte for
+byte.
 
-It refuses any input it cannot rewrite exactly, naming the reason: not
-exactly one track, or that track not video; more than one sample
-description, or a chunk naming another; an `stbl` child other than those
-above, or one of them twice; an edit list with other than one entry, an
-empty edit, a rate other than 1, or an edit that is not the clip's whole
-length; a `moov` that is not the last top-level box, is over 4 GiB, or holds
-`mvex` (a fragmented file); more or fewer than one `mdat`; sample tables
-that disagree on the sample count or place a sample outside the `mdat`; a
-new duration that does not fit a version-0 header; a box whose size runs
-past its parent.
+It refuses (exit 3) any input it cannot rewrite exactly, naming the reason:
+- not exactly one track, or that track not video; more than one sample
+  description, or a chunk naming another;
+- an `stbl` child other than those above, or one of them twice; `ctts`
+  version 1 with a negative offset (FFmpeg's demuxer then reads a cut with
+  other decode times); `ctts` without an edit list;
+- an edit list with other than one entry, an empty edit, a rate other than
+  1, or an edit that does not present every sample once: its media time
+  must be the earliest sample's presentation start (0 without `ctts`) and
+  its end, computed exactly, after the latest sample's start and no later
+  than the presentation's end rounded up to the next movie tick (the
+  refusal names the sample it would trim, skip or add time to);
+- a `moov` that is not the last top-level box, is over 4 GiB, or holds
+  `mvex` (a fragmented file); more or fewer than one `mdat`;
+- sample tables that disagree on the sample count or place a sample outside
+  the `mdat`; a new duration that does not fit a version-0 header;
+- a box whose size runs past its parent, or a header too short for the
+  fields its version has.
 
 Only the box headers and the `moov` are read; the bytes before the `moov`
-are copied in chunks into <out.mov>.tmp, the new `moov` is appended, the
-file is synced, read back and verified (N samples, the total media duration
-the sum of the repeated durations, every sample inside the one `mdat` and
-equal to clip sample k mod n, `stsd` byte-identical to the input's, the
-header durations), and only then renamed to <out.mov>. On any failure
-neither <out.mov> nor <out.mov>.tmp is left. Standard library only.
+are copied in chunks into <out.mov>.tmp (created exclusively), the new
+`moov` is appended, the file is synced, read back and verified (N samples,
+each equal to clip sample k mod n and inside the one `mdat`, `stsd`
+byte-identical to the input's, and every header duration recomputed from
+the written tables, not from the plan), and only then renamed to <out.mov>.
+On a refusal, an error, SIGTERM or SIGINT the .tmp this run created is
+removed and <out.mov> is not made (a signal after the rename leaves the
+finished, verified <out.mov>). SIGKILL or a power loss while writing can
+leave <out.mov>.tmp; this tool never takes it for output and never writes
+or removes a .tmp it did not create: the next run with that output exits 2
+until it is removed. Standard library only.
 
 Exit: 0 written and verified (one summary line on stdout); 1 the output
-could not be written (an OS error); 2 usage error (N below 1, <out.mov>
-already there) or unreadable input; 3 refused, or the output failed its
-verification (the reason on stderr).
+could not be written (an OS error); 2 usage error (N below 1, <out.mov> or
+<out.mov>.tmp already there) or unreadable input; 3 refused, or the output
+failed its verification (the reason on stderr); 130 / 143 SIGINT / SIGTERM.
 """
 
 import argparse
 import array
 import os
+import signal
 import struct
 import sys
 
@@ -147,21 +164,35 @@ def only(boxes, typ, where, optional=False):
     return found[0] if found else None
 
 
-def duration_field(typ, p):
-    """(offset, struct format) of the duration in the payload <p> of a
-    version 0 or 1 mvhd, tkhd or mdhd."""
+# The payload bytes a version 0 / version 1 header needs, up to and
+# including the last field this tool reads (elst: its count and one entry).
+HEADER_NEED = {b"mvhd": (20, 32), b"mdhd": (20, 32), b"tkhd": (24, 36), b"elst": (20, 28)}
+
+
+def version(typ, p):
+    """The version of full box <typ>, its payload <p> checked long enough
+    for every field this tool reads in that version."""
+    if len(p) < 4:
+        raise Refused(f"{name(typ)} is {len(p)} bytes, too short for its version and flags")
     v = p[0]
     if v not in (0, 1):
         raise Refused(f"{name(typ)} version {v} is not 0 or 1")
+    need = HEADER_NEED[typ][v]
+    if len(p) < need:
+        raise Refused(f"{name(typ)} is {len(p)} bytes, too short for version {v} ({need})")
+    return v
+
+
+def duration_field(typ, p):
+    """(offset, struct format) of the duration in the payload <p> of a
+    version 0 or 1 mvhd, tkhd or mdhd."""
+    v = version(typ, p)
     at = {b"mvhd": (16, 24), b"mdhd": (16, 24), b"tkhd": (20, 28)}[typ]
-    off, fmt = (at[0], ">I") if v == 0 else (at[1], ">Q")
-    if len(p) < off + struct.calcsize(fmt):
-        raise Refused(f"{name(typ)} is {len(p)} bytes, too short for version {v}")
-    return off, fmt
+    return (at[0], ">I") if v == 0 else (at[1], ">Q")
 
 
 def timescale(typ, p):
-    ts = struct.unpack_from(">I", p, 12 if p[0] == 0 else 20)[0]
+    ts = struct.unpack_from(">I", p, 12 if version(typ, p) == 0 else 20)[0]
     if ts == 0:
         raise Refused(f"{name(typ)} has timescale 0")
     return ts
@@ -221,7 +252,7 @@ class Movie:
                 self._read(f)
             except OSError as e:
                 raise Unreadable(f"{path}: {e.strerror}") from e
-            except struct.error as e:
+            except (struct.error, IndexError) as e:
                 raise Refused(f"a box too short for its fields ({e})") from e
 
     def _read(self, f):
@@ -289,19 +320,22 @@ class Movie:
             p = self.payload(b)
             off, fmt = duration_field(typ, p)
             self.durations[typ] = struct.unpack_from(fmt, p, off)[0]
+        self.media_time = 0
         if self.elst is not None:
             p = self.payload(self.elst)
-            if p[0] not in (0, 1):
-                raise Refused(f"elst version {p[0]} is not 0 or 1")
+            if len(p) < 8:
+                raise Refused(f"elst is {len(p)} bytes, too short for its entry count")
             count = struct.unpack_from(">I", p, 4)[0]
             if count != 1:
                 raise Refused(f"an edit list with {count} entries, not one")
-            seg, mtime, ri, rf = struct.unpack_from(">IiHH" if p[0] == 0 else ">QqHH", p, 8)
+            v = version(b"elst", p)
+            seg, mtime, ri, rf = struct.unpack_from(">IiHH" if v == 0 else ">QqHH", p, 8)
             if mtime == -1:
                 raise Refused("the one edit is empty (media time -1)")
             if (ri, rf) != (1, 0):
                 raise Refused(f"an edit at rate {ri} + {rf}/65536, not 1")
             self.durations[b"elst"] = seg
+            self.media_time = mtime
 
     def _tables(self, st):
         self.stsd = self.buf[st[b"stsd"][1]:st[b"stsd"][3]]
@@ -311,6 +345,8 @@ class Movie:
         self.vf = {t: self.payload(b)[:4] for t, b in st.items()}
         # stsz: the sample count every other table must agree with.
         p = self.payload(st[b"stsz"])
+        if len(p) < 12:
+            raise Refused(f"stsz is {len(p)} bytes")
         self.const_size, n = struct.unpack_from(">II", p, 4)
         if n == 0:
             raise Refused("the track has no samples")
@@ -326,12 +362,20 @@ class Movie:
         self.ctts = None
         if b"ctts" in st:
             p = self.payload(st[b"ctts"])
+            if len(p) < 8:
+                raise Refused(f"ctts is {len(p)} bytes")
             if p[0] not in (0, 1):
                 raise Refused(f"ctts version {p[0]} is not 0 or 1")
             raw, _ = table(p, b"ctts", 8)
             pairs = unpack_be(U32, raw)
             if p[0] == 1:          # version 1: signed offsets
                 pairs = [v - (1 << 32) if i % 2 and v >= 1 << 31 else v for i, v in enumerate(pairs)]
+                if any(pairs[i] < 0 for i in range(1, len(pairs), 2)):
+                    # FFmpeg's demuxer shifts decode times by the most
+                    # negative offset but the last entry's, so a cut ending
+                    # on a negative offset reads with other decode times
+                    # than -stream_loop's cut (t_09bad2e3 review r1, B2).
+                    raise Refused("ctts version 1 with negative composition offsets: a cut can demux with other decode times")
             self.ctts = expand(pairs, n, b"ctts", S32 if p[0] == 1 else U32)
         self.sync = None
         if b"stss" in st:
@@ -374,12 +418,54 @@ class Movie:
             if offsets[s] < lo or offsets[s] + self.sizes[s] > hi:
                 raise Refused(f"sample {s + 1} ({self.sizes[s]} bytes at {offsets[s]}) is not inside the mdat ({lo} to {hi})")
         self.media_dur = sum(self.deltas)
+        self.first, self.last, self.end = presentation(self.deltas, self.ctts)
 
 
-def to_movie(media_dur, mv):
-    """A media-timescale duration in the movie timescale, rounded up as
-    FFmpeg's muxer writes it."""
-    return -(-media_dur * mv.movie_ts // mv.media_ts)
+def presentation(deltas, ctts):
+    """((start, sample) of the earliest presentation, (start, sample) of the
+    latest, the end of the last one), in the media timescale: sample k
+    starts at its decode time plus its composition offset."""
+    dts, first, last, end = 0, None, None, 0
+    for k, d in enumerate(deltas):
+        c = dts + (ctts[k] if ctts is not None else 0)
+        if first is None or c < first[0]:
+            first = (c, k)
+        if last is None or c > last[0]:
+            last = (c, k)
+        end = max(end, c + d)
+        dts += d
+    return first, last, end
+
+
+def movie_duration(mv, end):
+    """The edited presentation's length, from <mv>'s media time to the end
+    <end> of its last sample, in the movie timescale, rounded up to the next
+    movie tick (as FFmpeg's muxer writes it)."""
+    return -(-(end - mv.media_time) * mv.movie_ts // mv.media_ts)
+
+
+def edit_problem(mv):
+    """Why <mv>'s one edit does not present every sample once and only
+    them, or None. The edit starts at the earliest sample's presentation
+    (0 without ctts; the composition shift with it) and ends after the
+    latest sample's start, no later than the presentation's end rounded up
+    to the next movie tick. No edit at all presents every sample."""
+    if mv.elst is None:
+        return None
+    (c0, k0), (c1, k1), end = mv.first, mv.last, mv.end
+    seg, mt = mv.durations[b"elst"], mv.media_time
+    if mt > c0:
+        return f"the edit starts at media time {mt}, after sample {k0 + 1}'s presentation at {c0}: it would skip sample {k0 + 1}"
+    if mt < c0:
+        return f"the edit starts at media time {mt}, before sample {k0 + 1}'s presentation at {c0}: it would add time before sample {k0 + 1}"
+    # The edit's end, mt + seg * media_ts / movie_ts, in exact integers.
+    if seg * mv.media_ts <= (c1 - mt) * mv.movie_ts:
+        return (f"the edit ends at media time {mt} + {seg}/{mv.movie_ts} s, at or before sample {k1 + 1}'s presentation "
+                f"at {c1}/{mv.media_ts} s: it would trim sample {k1 + 1}")
+    if seg > movie_duration(mv, end):
+        return (f"the edit runs {seg} movie ticks of 1/{mv.movie_ts} s, past the presentation's end at {end}/{mv.media_ts} s "
+                f"rounded up to a movie tick ({movie_duration(mv, end)}): it would add time after sample {k1 + 1}")
+    return None
 
 
 def repeat(a, n_out):
@@ -389,11 +475,13 @@ def repeat(a, n_out):
 
 def plan(mv, n_out):
     """The output's per-sample values and header durations."""
-    if mv.elst is not None and abs(mv.durations[b"elst"] - to_movie(mv.media_dur, mv)) > 1:
-        # An edit that shows part of the clip: -stream_loop shows that part
-        # on every pass, a cycled table would show the rest too.
-        raise Refused(f"the edit's segment is {mv.durations[b'elst']} in the movie timescale {mv.movie_ts}, "
-                      f"not the clip's whole length ({to_movie(mv.media_dur, mv)})")
+    why = edit_problem(mv)
+    if why:
+        raise Refused(why)
+    if mv.elst is None and mv.ctts is not None:
+        # Without an edit, a composition shift starts the presentation
+        # late, and -stream_loop does not loop it the same way.
+        raise Refused("ctts without an edit list: the presentation's start is not the clip's")
     n = mv.n
     p = {
         "deltas": repeat(mv.deltas, n_out),
@@ -404,7 +492,10 @@ def plan(mv, n_out):
             U32, (c * n + s for c in range(-(-n_out // n)) for s in mv.sync if c * n + s < n_out)),
     }
     p["media_dur"] = sum(p["deltas"])
-    p["movie_dur"] = to_movie(p["media_dur"], mv)
+    # The movie, track and edit durations: the edited presentation, from
+    # the edit's media time to the end of the last presented sample (not
+    # the decode duration: with ctts, a cut can end on a reordered frame).
+    p["movie_dur"] = movie_duration(mv, presentation(p["deltas"], p["ctts"])[2])
     return p
 
 
@@ -475,11 +566,20 @@ def verify(path, mv, p, n_out, size):
         problems.append("the bytes before the moov moved")
     if om.n != n_out:
         problems.append(f"{om.n} samples, not {n_out}")
-    if om.media_dur != p["media_dur"] or om.durations[b"mdhd"] != p["media_dur"]:
-        problems.append(f"media duration {om.media_dur} (mdhd {om.durations[b'mdhd']}), not {p['media_dur']}")
-    for typ in (b"mvhd", b"tkhd") + ((b"elst",) if mv.elst is not None else ()):
-        if om.durations.get(typ) != p["movie_dur"]:
-            problems.append(f"{name(typ)} duration {om.durations.get(typ)}, not {p['movie_dur']}")
+    # The header durations against the written tables themselves, not the
+    # plan: mdhd the decode duration, mvhd, tkhd and the edit the edited
+    # presentation, and the edit presenting every sample.
+    if om.durations[b"mdhd"] != om.media_dur:
+        problems.append(f"mdhd duration {om.durations[b'mdhd']}, the written stts sums to {om.media_dur}")
+    want = movie_duration(om, om.end)
+    for typ in (b"mvhd", b"tkhd") + ((b"elst",) if om.elst is not None else ()):
+        if om.durations.get(typ) != want:
+            problems.append(f"{name(typ)} duration {om.durations.get(typ)}, the written tables present {want}")
+    if (om.elst is None) != (mv.elst is None) or om.media_time != mv.media_time:
+        problems.append(f"the edit's media time is {om.media_time if om.elst is not None else 'gone'}, not {mv.media_time}")
+    why = edit_problem(om)
+    if why:
+        problems.append(f"the written edit does not present every sample: {why}")
     if om.stsd != mv.stsd:
         problems.append("stsd differs from the input's")
     for key, got in (("deltas", om.deltas), ("sizes", om.sizes), ("offsets", om.offsets), ("ctts", om.ctts), ("sync", om.sync)):
@@ -492,16 +592,39 @@ def verify(path, mv, p, n_out, size):
         raise Refused("the output failed verification: " + "; ".join(problems))
 
 
+class Interrupted(BaseException):
+    """SIGTERM or SIGINT, raised so the write unwinds through its cleanup."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+class TmpExists(Exception):
+    """<out>.tmp is there, and not this run's (exit 2)."""
+
+
+def on_signal(signum, frame):
+    raise Interrupted(signum)
+
+
 def write(src, out, n_out):
     """(movie, output bytes, moov bytes): <out> written and verified, or an
-    exception and nothing left behind."""
+    exception and nothing of this run's left behind. <out>.tmp is created
+    exclusively: one that is already there is never written or removed."""
     mv = Movie(src)
     p = plan(mv, n_out)
     moov = new_moov(mv, p, n_out)
     size = mv.moov_off + len(moov)
     tmp = out + ".tmp"
+    created = False
     try:
-        with open(src, "rb") as fi, open(tmp, "wb") as fo:
+        try:
+            fo = open(tmp, "xb")
+        except FileExistsError as e:
+            raise TmpExists(f"{tmp} already exists (an interrupted run's?): remove it first") from e
+        created = True
+        with open(src, "rb") as fi, fo:
             left = mv.moov_off
             while left:
                 chunk = fi.read(min(left, COPY_CHUNK))
@@ -514,11 +637,13 @@ def write(src, out, n_out):
             os.fsync(fo.fileno())
         verify(tmp, mv, p, n_out, size)
         os.rename(tmp, out)
+        created = False
     except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+        if created:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
         raise
     try:
         d = os.open(os.path.dirname(os.path.abspath(out)), os.O_RDONLY)
@@ -541,8 +666,19 @@ def main(argv=None):
         ap.error(f"--frames {a.frames}: needs 1 or more")
     if os.path.lexists(a.out):
         ap.error(f"{a.out} already exists: this tool never replaces a file")
+    if os.path.lexists(a.out + ".tmp"):
+        ap.error(f"{a.out}.tmp already exists (an interrupted run's?): this tool never touches a .tmp it did not create")
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
     try:
         mv, size, moov = write(a.src, a.out, a.frames)
+    except Interrupted as e:
+        print(f"mov-cycle: interrupted by signal {e.signum}; "
+              + (f"{a.out} was already complete" if os.path.exists(a.out) else "nothing of this run left"), file=sys.stderr)
+        return 128 + e.signum
+    except TmpExists as e:
+        print(f"mov-cycle: {e}", file=sys.stderr)
+        return 2
     except Unreadable as e:
         print(f"mov-cycle: unreadable input: {e}", file=sys.stderr)
         return 2
