@@ -13,6 +13,10 @@ row, or with a record that holds only a prefix (no passed end-of-case check
 for a case of the manifest); a fully checked run keeps its verdict; a file
 run is left alone.
 
+Requested trace (second amendment f): missing, empty, header-only and short
+traces are unavailable, never clean, the case named; a run without --trace
+is clean with the sink gaps said not measured.
+
 Receive side: a sender that stopped and resumed between two clean checks
 leaves no-signal and repeated frames in the case: NOT clean, while the
 checks stay valid; a clean case is clean; with a trace, a sink gap over
@@ -55,10 +59,10 @@ def write_log(path, frames, newest_age_s):
             f.write(f"{n},{now - int(newest_age_s * 1e9) - (frames - 1 - n) * P}\n")
 
 
-def run_dir(d, kind, cases=("idle",), summary_last="PASS: all 3 rounds"):
+def run_dir(d, kind, cases=("idle",), summary_last="PASS: all 3 rounds", trace=False):
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "manifest.json"), "w") as f:
-        json.dump({"cases": list(cases), "rounds": 1, "attempt": "x", "input_kind": kind}, f)
+        json.dump({"cases": list(cases), "rounds": 1, "attempt": "x", "input_kind": kind, "input_trace": trace}, f)
     with open(os.path.join(d, "summary.txt"), "w") as f:
         f.write("T-CRASH on NDI input\ninput_kind = ndi\nidle  1  0\n" + summary_last + "\n")
 
@@ -71,8 +75,10 @@ def record(d, labels):
             w.writerow([str(k), label, "9", "1", str(100 * (k + 1)), "0.04", "1", "1" if ok else "0", "" if ok else "stalled"])
 
 
-def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_gap_ms=None):
-    """A case's report: 600 frames, `signals` = {index: code}."""
+def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_gap_ms=None, trace_frames=610):
+    """A case's report: 600 frames, `signals` = {index: code}; with
+    `trace_gap_ms` an input trace of sink records every period from the
+    case's start for `trace_frames` periods, one gap of that length at 300."""
     cdir = os.path.join(run, "cases", name)
     os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
     t0 = 10_000_000_000
@@ -88,7 +94,7 @@ def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_
             f.write("# notele input trace (D-069); pid 1\n")
             f.write("mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text,stream\n")
             t, k = t0, 0
-            while t < t0 + 610 * P:
+            while t < t0 + trace_frames * P:
                 f.write(f"{t},5,sink,{k},{t},1,,,,,,,,,,\n")
                 k += 1
                 t += P if not (t0 + 300 * P <= t < t0 + 301 * P) else trace_gap_ms * 1_000_000
@@ -181,16 +187,47 @@ def main():
               f"finalise: NOT clean on the receive side, the checks valid, the verdict as reported ({rc}: {[l for l in lines if 'receive' in l]})")
         # A clean run.
         cl = os.path.join(d, "clean")
-        run_dir(cl, "ndi")
+        run_dir(cl, "ndi", trace=True)
         record(cl, [("case idle: bring-up", True), ("case idle: end", True)])
         cdir = case_dir(cl, "idle", trace_gap_ms=16)
         tool("signals", cdir)
         rc, out = tool("finalise", cl)
         lines = open(os.path.join(cl, "summary.txt")).read().strip().splitlines()
-        check(rc == 0 and any(l.startswith("NDI receive evidence: clean") for l in lines) and lines[-1].startswith("NDI source:"),
-              f"a clean NDI run: receive evidence clean, verdict kept ({rc}: {lines[-2:]})")
-        # A sink gap over 50 ms in the trace.
+        check(rc == 0 and any(l.startswith("NDI receive evidence: clean") and "sink gap over 50 ms" in l for l in lines)
+              and lines[-1].startswith("NDI source:"),
+              f"a clean NDI run with a covering trace: clean, verdict kept ({rc}: {lines[-2:]})")
+        # Second amendment (f), review r3 B2: a requested trace must be there
+        # and cover the case's span. Missing, empty, header-only and short
+        # traces are unavailable, never clean, and the line names the case.
+        head = "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text,stream\n"
+        for label, body in (("missing", None), ("empty", ""), ("header-only", head), ("short", "short")):
+            r = os.path.join(d, f"trace-{label}")
+            run_dir(r, "ndi", trace=True)
+            record(r, [("case idle: bring-up", True), ("case idle: end", True)])
+            cdir = case_dir(r, "idle", trace_gap_ms=16, trace_frames=300) if body == "short" else case_dir(r, "idle")
+            if body not in (None, "short"):
+                with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
+                    f.write(body)
+            tool("signals", cdir)
+            ev = json.load(open(os.path.join(cdir, "input-signal.json")))
+            rc, out = tool("finalise", r)
+            line = [l for l in open(os.path.join(r, "summary.txt")).read().splitlines() if l.startswith("NDI receive evidence")]
+            check(not ev["clean"] and ev.get("sink") == "unavailable"
+                  and line and line[0].startswith("NDI receive evidence: unavailable") and "idle" in line[0],
+                  f"requested trace {label}: unavailable, not clean, case named ({ev.get('sink')}, {line})")
+        # Without --trace, the clean line says sink gaps were not measured.
+        nt = os.path.join(d, "no-trace")
+        run_dir(nt, "ndi", trace=False)
+        record(nt, [("case idle: bring-up", True), ("case idle: end", True)])
+        tool("signals", case_dir(nt, "idle"))
+        tool("finalise", nt)
+        line = [l for l in open(os.path.join(nt, "summary.txt")).read().splitlines() if l.startswith("NDI receive evidence")]
+        check(line and line[0].startswith("NDI receive evidence: clean") and "sink gaps not measured" in line[0],
+              f"no --trace: clean, sink gaps said not measured ({line})")
+
+        # A sink gap over 50 ms in a covering trace.
         gp = os.path.join(d, "gap")
+        run_dir(gp, "ndi", trace=True)
         cdir = case_dir(gp, "idle", trace_gap_ms=120)
         tool("signals", cdir)
         ev = json.load(open(os.path.join(cdir, "input-signal.json")))

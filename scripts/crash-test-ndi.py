@@ -19,10 +19,15 @@ valid, 1 not valid (gone or stalled), 3 when it could not write its record
 `signals` writes the receiving side's evidence for one case over the case's
 measured span (its frames.csv, first to last tick): frames.csv's records
 with a signal other than valid, by code; `repeated`, `dropped` and the
-`input_no_signal` counter of the case's summary.json; and, with a trace
-(<case>/input-trace.csv), the `sink` arrival gaps over 50 ms. Zero of all of
-them is `clean`; anything else, or missing evidence, is `NOT clean`. It
-writes <case>/input-signal.txt and .json and prints the line.
+`input_no_signal` counter of the case's summary.json; and, when the run asked
+for --trace (the manifest's input_trace), the `sink` arrival gaps over 50 ms
+in <case>/input-trace.csv, which must cover the span (a sink record no later
+than 50 ms after its first tick and one no earlier than 50 ms before its
+last; second amendment f). Zero of all of them is `clean`; a nonzero count
+or a missing frames.csv/summary.json is `NOT clean`; a requested trace that
+is missing, empty, header-only or short is `unavailable`, never clean;
+without --trace the sink gaps are `not measured`. It writes
+<case>/input-signal.txt and .json and prints the line.
 
 `finalise` reads them after crash-test-report.py has written summary.txt,
 for an NDI run: one line `NDI receive evidence: clean` or `NOT clean (...)`
@@ -137,33 +142,46 @@ def frames_span(path):
     return rows, min(ts), max(ts)
 
 
-def sink_gaps(path, t0, t1):
-    """`sink` arrival gaps over 50 ms inside [t0, t1], within one core run of
-    an input trace; None without a trace."""
+def sink_evidence(path, t0, t1):
+    """What an input trace says about `sink` arrivals over [t0, t1] (second
+    amendment f): ("measured", gaps over 50 ms between consecutive sink
+    records inside the span, across core runs), or ("unavailable", why)
+    when the trace is missing, has no sink record, or does not cover the
+    span (no sink record within 50 ms after t0, or within 50 ms before t1)."""
     if not os.path.isfile(path):
-        return None
-    run, last, gaps = 0, None, 0
+        return "unavailable", "the requested trace is missing"
+    ts = []
     with open(path) as f:
         for line in f:
-            if line.startswith("# notele input trace"):
-                run, last = run + 1, None
-                continue
             c = line.rstrip("\n").split(",")
-            if len(c) < 15 or c[2] != "sink":
-                continue
-            try:
-                t = int(c[0])
-            except ValueError:
-                continue
-            if last is not None and last[0] == run and t0 <= t and last[1] <= t1 and t - last[1] > GAP_50_MS:
-                gaps += 1
-            last = (run, t)
-    return gaps
+            if len(c) in (15, 16) and c[2] == "sink":
+                try:
+                    ts.append(int(c[0]))
+                except ValueError:
+                    continue
+    if not ts:
+        return "unavailable", "the requested trace has no sink record (empty or header only)"
+    ts.sort()
+    if ts[0] > t0 + GAP_50_MS or ts[-1] < t1 - GAP_50_MS:
+        return "unavailable", (f"the requested trace's sink records ({(ts[0] - t0) / 1e9:+.3f} s to "
+                               f"{(ts[-1] - t1) / 1e9:+.3f} s from the span's ends) do not cover the case's span")
+    inside = [t for t in ts if t0 - GAP_50_MS <= t <= t1 + GAP_50_MS]
+    return "measured", sum(1 for a, b in zip(inside, inside[1:]) if b - a > GAP_50_MS)
+
+
+def trace_requested(run):
+    """The manifest's input_trace (crash-test.sh --trace)."""
+    try:
+        with open(os.path.join(run, "manifest.json")) as f:
+            return bool(json.load(f).get("input_trace"))
+    except (OSError, ValueError):
+        return False
 
 
 def signals(cdir):
     name = os.path.basename(os.path.normpath(cdir))
     ev = {"case": name, "missing": []}
+    requested = trace_requested(os.path.dirname(os.path.dirname(os.path.normpath(cdir))))
     span = frames_span(os.path.join(cdir, "report", "frames.csv"))
     if span is None:
         ev["missing"].append("frames.csv")
@@ -187,22 +205,35 @@ def signals(cdir):
                 ev["missing"].append(f"summary.json {k}")
     except (OSError, ValueError):
         ev["missing"].append("summary.json")
-    if t0 is not None:
-        g = sink_gaps(os.path.join(cdir, "input-trace.csv"), t0, t1)
-        if g is not None:
-            ev["sink_gaps_over_50ms"] = g
+    if not requested:
+        ev["sink"] = "not measured"
+    elif t0 is None:
+        ev["sink"], ev["sink_unavailable"] = "unavailable", "no frames.csv span to cover"
+    else:
+        kind, val = sink_evidence(os.path.join(cdir, "input-trace.csv"), t0, t1)
+        ev["sink"] = kind
+        if kind == "measured":
+            ev["sink_gaps_over_50ms"] = val
+        else:
+            ev["sink_unavailable"] = val
     bad = {k: v for k, v in ev.get("non_valid", {}).items() if v}
     for k in ("repeated", "dropped", "input_no_signal", "sink_gaps_over_50ms"):
         if ev.get(k):
             bad[k] = ev[k]
-    ev["clean"] = not bad and not ev["missing"]
+    ev["clean"] = not bad and not ev["missing"] and ev["sink"] != "unavailable"
     ev["counts"] = bad
-    what = "clean" if ev["clean"] else "NOT clean (" + ", ".join(
-        [f"{k} {v}" for k, v in bad.items()] + [f"no {m}" for m in ev["missing"]]) + ")"
+    if bad or ev["missing"]:
+        what = "NOT clean (" + ", ".join([f"{k} {v}" for k, v in bad.items()] + [f"no {m}" for m in ev["missing"]]) + ")"
+    elif ev["sink"] == "unavailable":
+        what = f"unavailable ({ev['sink_unavailable']})"
+    else:
+        what = "clean"
     line = (f"case {name}: NDI receive evidence {what}; {ev.get('frames', 0)} frames.csv records, "
             f"non-valid {sum(ev.get('non_valid', {}).values())}, repeated {ev.get('repeated')}, "
             f"dropped {ev.get('dropped')}, input_no_signal {ev.get('input_no_signal')}"
-            + (f", sink gaps over 50 ms {ev['sink_gaps_over_50ms']}" if "sink_gaps_over_50ms" in ev else ", no trace"))
+            + {"measured": f", sink gaps over 50 ms {ev.get('sink_gaps_over_50ms')}",
+               "unavailable": f", sink gaps unavailable ({ev.get('sink_unavailable')})",
+               "not measured": ", sink gaps not measured (no --trace)"}[ev["sink"]])
     with open(os.path.join(cdir, "input-signal.txt"), "w") as f:
         f.write(line + "\n")
     with open(os.path.join(cdir, "input-signal.json"), "w") as f:
@@ -221,8 +252,10 @@ def finalise(run, runner_failed=0):
         return 0
     cases = [c for c in m.get("cases", []) if c != "baseline"]
     lines = []
-    # Receive side, over every case of the manifest.
-    dirty, clean_n = [], 0
+    # Receive side, over every case of the manifest (second amendment f: a
+    # requested trace must be there and cover each case's span).
+    requested = bool(m.get("input_trace"))
+    dirty, unavailable, clean_n = [], [], 0
     for c in cases:
         try:
             with open(os.path.join(run, "cases", c, "input-signal.json")) as f:
@@ -230,16 +263,28 @@ def finalise(run, runner_failed=0):
         except (OSError, ValueError):
             dirty.append(f"{c}: no receive evidence")
             continue
-        if ev.get("clean"):
+        parts = [f"{k} {v}" for k, v in ev.get("counts", {}).items()] + [f"no {x}" for x in ev.get("missing", [])]
+        sink = ev.get("sink", "unavailable" if requested else "not measured")
+        if parts:
+            dirty.append(f"{c}: {', '.join(parts)}")
+        elif requested and sink != "measured":
+            unavailable.append(f"{c}: {ev.get('sink_unavailable', 'no sink evidence')}")
+        elif ev.get("clean"):
             clean_n += 1
         else:
-            parts = [f"{k} {v}" for k, v in ev.get("counts", {}).items()] + [f"no {x}" for x in ev.get("missing", [])]
-            dirty.append(f"{c}: {', '.join(parts)}")
-    if cases and not dirty:
+            dirty.append(f"{c}: not clean")
+    if dirty:
+        lines.append("NDI receive evidence: NOT clean (" + "; ".join(dirty + unavailable) + ")")
+    elif unavailable:
+        lines.append("NDI receive evidence: unavailable (" + "; ".join(unavailable) + ")")
+    elif not cases:
+        lines.append("NDI receive evidence: NOT clean (no case in the manifest)")
+    elif requested:
         lines.append(f"NDI receive evidence: clean ({clean_n} cases: no non-valid frame, repeat, drop, "
                      "no-signal or sink gap over 50 ms)")
     else:
-        lines.append("NDI receive evidence: NOT clean (" + ("; ".join(dirty) if dirty else "no case in the manifest") + ")")
+        lines.append(f"NDI receive evidence: clean ({clean_n} cases: no non-valid frame, repeat, drop or "
+                     "no-signal; sink gaps not measured: the run had no --trace)")
     # The sender's checks.
     rows = read_record(os.path.join(run, "ndi-source.csv"))
     bad = [r for r in rows if r.get("ok") != "1"]

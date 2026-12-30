@@ -108,9 +108,11 @@
 #              input-signal.txt (and .json) has frames.csv's non-valid
 #              records by signal code, summary.json's repeated, dropped and
 #              input_no_signal, and with --trace the sink gaps over 50 ms,
-#              over the case's span; summary.txt gets one line "NDI receive
-#              evidence: clean" or "NOT clean (...)" (evidence, not a
-#              verdict). The sender is checked too (alive, its send log
+#              over the case's span (the trace must cover it: a missing,
+#              empty or short one is "unavailable", never clean; without
+#              --trace the sink gaps are not measured); summary.txt gets
+#              one line "NDI receive evidence: clean", "NOT clean (...)" or
+#              "unavailable (...)" (evidence, not a verdict). The sender is checked too (alive, its send log
 #              growing, its newest row at most 2 s old) at each case's
 #              bring-up, before each round, every 30 s of the idle window,
 #              at each case's end and before the report (ndi-source.csv);
