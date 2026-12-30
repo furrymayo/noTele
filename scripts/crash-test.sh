@@ -571,8 +571,13 @@ sys_pids=""
 installed=0
 snd_pid=""
 cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM
+  local rc=$? gone
+  # Best effort from here on (review r2, S4): errexit off, so no failed step
+  # (a log that cannot be written included) stops the ones after it; INT
+  # and TERM cannot cut it short; the run's exit status is kept.
+  set +e
+  trap - EXIT
+  trap '' INT TERM
   if [ "$installed" -eq 1 ]; then
     systemctl --user stop notele.target 'notele-*' > /dev/null 2>&1 || true
   fi
@@ -595,9 +600,11 @@ cleanup() {
     systemctl --user reset-failed 'notele*' > /dev/null 2>&1 || true
   fi
   rm -f "$out/loop.mov" "$out/clip-prores.mov" "$out"/cases/*/output.mov "$state_token"
-  log "crash-test: ended (exit $rc); units unlinked, input and output files removed"
-  # This run's loop directory only, then the prefix's lock.
+  gone=$?
+  # This run's loop directory only (if it is still the one it made), then
+  # the prefix's lock; logged once both were attempted.
   loop_release
+  log "crash-test: ended (exit $rc); units unlinked; input and output files $([ "$gone" -eq 0 ] && echo removed || echo "NOT all removed (rm exit $gone)")${loop_release_note:+; loop directory: $loop_release_note}"
   exit "$rc"
 }
 trap cleanup EXIT

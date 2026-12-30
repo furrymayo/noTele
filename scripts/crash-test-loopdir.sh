@@ -17,13 +17,26 @@
 #   nothing but the harness's regular files (LOOP_FILES). Anything else:
 #   status 1, loop_error names the path, nothing is deleted. loop_stale is a
 #   log line when a directory was removed, else empty.
-# loop_make <dir>: makes <dir> (mode 700) and its owner marker; from then on
-#   loop_dir_owned is <dir>.
-# loop_release: removes loop_dir_owned (the directory this shell made, and
-#   only that), then releases the lock.
+# loop_make <dir>: makes <dir> (mode 700) and its owner marker, whose one
+#   line is this run's token (pid, UTC start, 64 random bits); records the
+#   directory's device:inode. From then on loop_dir_owned is <dir>.
+# loop_release: removes loop_dir_owned only if it is still the directory
+#   this shell made (t_09bad2e3 review r2, B6): a real directory, not a
+#   symlink, of the recorded device:inode, whose owner marker is a regular
+#   file holding this run's token. Otherwise it leaves whatever is there and
+#   prints one line on stderr saying what it found. Either way it then
+#   releases the lock. loop_release_note says what it did.
 
 LOOP_FILES="owner clip-prores.mov remux.mov loop.mov loop.mov.tmp"
-loop_lock_file="" loop_dir_owned="" loop_error="" loop_stale=""
+loop_lock_file="" loop_dir_owned="" loop_dir_id="" loop_token="" loop_error="" loop_stale="" loop_release_note=""
+
+# loop_ident <path>: the device:inode of <path> itself, not of a symlink's
+# target (GNU or uutils `stat -c` on Linux; BSD `stat -f` elsewhere).
+if stat -c %d / > /dev/null 2>&1; then
+  loop_ident() { stat -c '%d:%i' -- "$1" 2> /dev/null; }
+else
+  loop_ident() { stat -f '%d:%i' -- "$1" 2> /dev/null; }
+fi
 
 loop_lock() {
   local lock="$1/notele-crash-$2.lock" who
@@ -53,8 +66,14 @@ loop_clear_stale() {
     loop_error="$dir is there and is not a directory: not the harness's; nothing was deleted"
     return 1
   fi
+  # The marker's type first: a FIFO or a symlink is never read (review r2,
+  # S6: reading a FIFO with no writer blocks).
+  if [ -L "$dir/owner" ] || [ ! -f "$dir/owner" ]; then
+    loop_error="$dir has no regular owner marker: not the harness's; nothing was deleted"
+    return 1
+  fi
   owner=$(head -n 1 "$dir/owner" 2> /dev/null || true)
-  if [ -L "$dir/owner" ] || [ ! -f "$dir/owner" ] || [ "${owner#crash-test.sh }" = "$owner" ]; then
+  if [ "${owner#crash-test.sh }" = "$owner" ]; then
     loop_error="$dir has no crash-test.sh owner marker: not the harness's; nothing was deleted"
     return 1
   fi
@@ -79,13 +98,44 @@ loop_clear_stale() {
 
 loop_make() {
   mkdir -m 700 "$1" 2> /dev/null || { loop_error="cannot make $1"; return 1; }
+  loop_token="crash-test.sh pid $$ since $(date -u +%Y-%m-%dT%H:%M:%SZ) token $(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
+  loop_dir_id=$(loop_ident "$1")
+  if [ -z "$loop_dir_id" ] || ! printf '%s\n' "$loop_token" > "$1/owner"; then
+    rm -f "$1/owner"
+    rmdir "$1" 2> /dev/null
+    loop_error="cannot mark $1 as this run's"
+    return 1
+  fi
   loop_dir_owned=$1
-  printf 'crash-test.sh pid %s since %s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$1/owner" \
-    || { loop_error="cannot write $1/owner"; return 1; }
 }
 
 loop_release() {
-  [ -z "$loop_dir_owned" ] || rm -rf "$loop_dir_owned"
+  local d=$loop_dir_owned id first
+  loop_release_note=""
+  if [ -n "$d" ]; then
+    if [ ! -e "$d" ] && [ ! -L "$d" ]; then
+      loop_release_note="$d was gone already"
+    elif [ -L "$d" ] || [ ! -d "$d" ]; then
+      loop_release_note="$d is no longer the directory this run made (a symlink or a file stands there): left as it is"
+    else
+      id=$(loop_ident "$d")
+      if [ "$id" != "$loop_dir_id" ]; then
+        loop_release_note="$d is another directory now (device:inode ${id:-unknown}, this run made $loop_dir_id): left as it is"
+      elif [ -L "$d/owner" ] || [ ! -f "$d/owner" ]; then
+        loop_release_note="$d has no regular owner marker any more: left as it is"
+      elif first=$(head -n 1 "$d/owner" 2> /dev/null); [ "$first" != "$loop_token" ]; then
+        loop_release_note="$d's owner marker is not this run's: left as it is"
+      elif rm -rf "$d" && [ ! -e "$d" ]; then
+        loop_release_note="removed $d"
+      else
+        loop_release_note="could not remove $d"
+      fi
+    fi
+    case "$loop_release_note" in
+      removed*) ;;
+      *) echo "crash-test: loop directory: $loop_release_note" >&2 ;;
+    esac
+  fi
   loop_dir_owned=""
   if [ -n "$loop_lock_file" ]; then
     flock -u 9 2> /dev/null || true

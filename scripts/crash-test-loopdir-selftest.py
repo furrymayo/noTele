@@ -17,10 +17,23 @@ release, each failure NOT RUN (exit 3) as crash-test.sh does it.
 - A directory of that name the harness did not make is NOT RUN and left as
   it was: no owner marker, a marker of something else, a file that is not
   the harness's beside the marker, a subdirectory, a symlink in its place.
+- An owner marker that is a FIFO, or a symlink to one, is refused at once
+  without being read (a bounded wait), everything left as it was.
 - A run that made no directory removes none on release.
+- crash-test.sh's own cleanup() and log(), cut from it: after a normal
+  NOT RUN, a SIGTERM and a log that cannot be written (crash-test.log a
+  directory), the run's directory is gone, the lock free and the exit
+  status the run's; when the directory was renamed and another made in its
+  place, replaced by a symlink, or its marker rewritten, cleanup leaves
+  what stands there (and the renamed original), says so, and frees the
+  lock (review r2, B6, S4).
 - crash-test.sh sources the helper, takes the lock before the stale check,
-  makes the directory only through it, releases it in its cleanup and
-  starts its background children without fd 9.
+  makes the directory only through it, releases it in its cleanup (errexit
+  off first, the release before the log) and starts its background
+  children without fd 9.
+
+Every wait has a monotonic deadline (30 s for a run to get ready, a 60 s
+watchdog on a held run), and every child is reaped.
 
 flock(1) is util-linux, Linux only: without it this test prints NOT RUN and
 exits 0 off Linux, and fails on Linux, where crash-test.sh needs it.
@@ -38,6 +51,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 HELPER = os.path.join(HERE, "crash-test-loopdir.sh")
 FAILS = []
+CHILDREN = []
+READY_S, ORPHAN_S, BOUND_S = 30.0, 30.0, 10.0
 
 # crash-test.sh's sequence, with NOT RUN as its not_run gives it. $1 root,
 # $2 prefix, $3 what to do once the directory exists: "hold" (write a remux,
@@ -59,7 +74,7 @@ case "$mode" in
   hold|kill)
     echo "remux of pid $$" > "$dir/remux.mov"
     : > "$root/ready-$mode"
-    for _ in $(seq 1 200); do [ -e "$root/go" ] && break; sleep 0.1; done ;;
+    while [ ! -e "$root/go" ] && [ "$SECONDS" -lt 60 ]; do sleep 0.1; done ;;
 esac
 '''
 
@@ -77,10 +92,40 @@ def bash(script, *args, **kw):
 
 def popen(*args):
     env = {**os.environ, "HELPER": HELPER}
-    return subprocess.Popen(["bash", "-c", PREPARE, "prepare", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    p = subprocess.Popen(["bash", "-c", PREPARE, "prepare", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                         start_new_session=True)
+    CHILDREN.append(p)
+    return p
 
 
-def wait_for(path, limit=10.0):
+def bounded(script, *args, limit=BOUND_S):
+    """(exit status, output, seconds) of a bash run killed, with its whole
+    process group, after <limit> s (status None)."""
+    env = {**os.environ, "HELPER": HELPER}
+    t0 = time.monotonic()
+    p = subprocess.Popen(["bash", "-c", script, "prepare", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                         start_new_session=True)
+    CHILDREN.append(p)
+    try:
+        out, _ = p.communicate(timeout=limit)
+        return p.returncode, out, time.monotonic() - t0
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+        return None, out, time.monotonic() - t0
+
+
+def reap():
+    for p in CHILDREN:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+
+
+def wait_for(path, limit=READY_S):
     t0 = time.monotonic()
     while not os.path.exists(path):
         if time.monotonic() - t0 > limit:
@@ -109,9 +154,75 @@ def static_checks():
           and 'rm -rf "$loop_dir"' not in text)
     cleanup = text[text.find("cleanup() {"):text.find("trap cleanup EXIT")]
     check("crash-test.sh's cleanup releases the lock and its own directory", "loop_release" in cleanup)
+    body = [line.strip() for line in cleanup.splitlines()[1:] if line.strip() and not line.strip().startswith("#")]
+    check("crash-test.sh's cleanup turns errexit off before anything else it does",
+          len(body) > 1 and body[0].startswith("local rc=$?") and body[1] == "set +e", body[:2])
+    check("crash-test.sh's cleanup releases the loop directory and lock before its log line",
+          0 < cleanup.find("  loop_release") < cleanup.find('log "crash-test: ended'), cleanup[-400:])
     bg = [line for line in text.splitlines() if line.rstrip().endswith("&") and not line.lstrip().startswith("#")]
     check("crash-test.sh starts every background child without fd 9", bg and all("9>&-" in line for line in bg),
           [line.strip() for line in bg if "9>&-" not in line])
+
+
+# A run that ends through crash-test.sh's own cleanup(): its log() and
+# cleanup() as they stand in crash-test.sh, the state they read stubbed, then
+# the loop directory made and something done to it before the exit.
+CLEANUP_RUN = r'''
+set -euo pipefail
+. "$HELPER"
+root=$1 mode=$2
+dir="$root/notele-crash-c.loop"
+loop_lock "$root" c "cleanup $mode" || exit 3
+out="$root/out-$mode"
+mkdir -p "$out"
+[ "$mode" != badlog ] || mkdir -p "$out/crash-test.log"
+state_token="$root/commit-$mode" uid=0 installed=0 snd_pid="" sampler_pid="" sys_pids="" repo=/nonexistent
+pgrep() { return 1; }
+@LOG@
+@CLEANUP@
+loop_make "$dir" || exit 3
+printf remux > "$dir/remux.mov"
+case "$mode" in
+  term) kill -TERM $$; sleep 5 ;;
+  rename) mv "$dir" "$dir.saved"; mkdir "$dir"; echo foreign > "$dir/foreign.txt" ;;
+  symlink) mv "$dir" "$dir.saved"; mkdir "$root/target"; echo keep > "$root/target/keep"; ln -s "$root/target" "$dir" ;;
+  marker) printf 'crash-test.sh pid 1 since then token 0\n' > "$dir/owner" ;;
+esac
+exit 3
+'''
+
+
+def cleanup_legs(root):
+    text = open(os.path.join(HERE, "crash-test.sh")).read()
+    log = next(line for line in text.splitlines() if line.startswith("log() {"))
+    start, end = text.index("cleanup() {"), text.index("trap 'exit 130' INT\n") + len("trap 'exit 130' INT\n")
+    script = CLEANUP_RUN.replace("@LOG@", log).replace("@CLEANUP@", text[start:end])
+    d = os.path.join(root, "notele-crash-c.loop")
+
+    def lock_free():
+        return bash('. "$HELPER"\nloop_lock "$1" c "probe"', root).returncode == 0
+
+    for mode, what, code in (("exit", "a NOT RUN", 3), ("term", "a SIGTERM", 143), ("badlog", "a log that cannot be written", 3)):
+        rc, out, _ = bounded(script, root, mode, limit=30)
+        check(f"cleanup after {what}: exit {code}, the run's directory gone, the lock free",
+              rc == code and not os.path.lexists(d) and lock_free(), (rc, out, os.path.lexists(d)))
+    log_text = open(os.path.join(root, "out-exit", "crash-test.log")).read()
+    check("cleanup logs the removal once it was attempted", f"loop directory: removed {d}" in log_text, log_text)
+    for mode, what, left in (("rename", "the directory renamed and another made in its place", "another directory now"),
+                             ("symlink", "the directory replaced by a symlink", "no longer the directory this run made"),
+                             ("marker", "the owner marker rewritten by someone else", "not this run's")):
+        rc, out, _ = bounded(script, root, mode, limit=30)
+        stays = {"rename": os.path.isfile(os.path.join(d, "foreign.txt")),
+                 "symlink": os.path.islink(d) and os.path.isfile(os.path.join(root, "target", "keep")),
+                 "marker": os.path.isfile(os.path.join(d, "remux.mov"))}[mode]
+        saved = mode == "marker" or (os.path.isfile(os.path.join(d + ".saved", "owner")) and os.path.isfile(os.path.join(d + ".saved", "remux.mov")))
+        check(f"cleanup with {what}: leaves what stands there and says so, the lock free",
+              rc == 3 and stays and saved and left in out and "left as it is" in out and lock_free(), (rc, out, stays, saved))
+        for p in (d, d + ".saved", os.path.join(root, "target")):
+            if os.path.islink(p):
+                os.unlink(p)
+            elif os.path.isdir(p):
+                shutil.rmtree(p)
 
 
 def main():
@@ -151,10 +262,11 @@ def main():
         check("run K killed: its directory is left behind", os.path.isfile(os.path.join(d, "remux.mov")))
         # K's foreground child (its sleep; in crash-test.sh an ffmpeg or
         # mov-cycle.py still writing there) holds fd 9 until it ends, so
-        # the directory cannot be taken from under it: try for up to 5 s.
-        for _ in range(50):
+        # the directory cannot be taken from under it: try until a deadline.
+        deadline = time.monotonic() + ORPHAN_S
+        while True:
             b = bash(PREPARE, root, "p", "done")
-            if "holds" not in b.stdout:
+            if "holds" not in b.stdout or time.monotonic() > deadline:
                 break
             time.sleep(0.1)
         check("the next run takes the lock, removes K's directory and says so", b.returncode == 0 and f"STALE: removed {d}" in b.stdout
@@ -179,7 +291,7 @@ def main():
             with open(path, "w") as f:
                 f.write(text)
 
-        foreign("without an owner marker", lambda: (os.mkdir(d), write(os.path.join(d, "precious"), "keep")), "no crash-test.sh owner marker")
+        foreign("without an owner marker", lambda: (os.mkdir(d), write(os.path.join(d, "precious"), "keep")), "no regular owner marker")
         foreign("whose marker names something else", lambda: (os.mkdir(d), write(os.path.join(d, "owner"), "someone else\n")),
                 "no crash-test.sh owner marker")
         foreign("with a file that is not the harness's beside the marker",
@@ -195,6 +307,26 @@ def main():
         check("the symlink's target is untouched", os.path.isfile(os.path.join(other, "owner")))
         foreign("that is a plain file", lambda: write(d, "keep"), "not a directory")
 
+        # An owner marker that is a FIFO, or a symlink to one: refused
+        # without reading it (review r2, S6), within a bounded wait.
+        for what, make in (("a FIFO", lambda: os.mkfifo(os.path.join(d, "owner"))),
+                           ("a symlink to a FIFO", lambda: (os.mkfifo(os.path.join(root, "fifo")), os.symlink(os.path.join(root, "fifo"),
+                                                                                                        os.path.join(d, "owner"))))):
+            os.mkdir(d)
+            make()
+            before = snapshot(root)
+            rc, out, took = bounded(PREPARE, root, "p", "done")
+            check(f"an owner marker that is {what}: NOT RUN within {BOUND_S:.0f} s ({took:.2f} s), without reading it",
+                  rc == 3 and "no regular owner marker" in out, (rc, out, took))
+            check(f"an owner marker that is {what}: everything left as it was",
+                  {k: v for k, v in snapshot(root).items() if not k.endswith(".lock")} == {k: v for k, v in before.items() if not k.endswith(".lock")})
+            shutil.rmtree(d)
+            if os.path.lexists(os.path.join(root, "fifo")):
+                os.unlink(os.path.join(root, "fifo"))
+
+        # crash-test.sh's own cleanup (B6, S4).
+        cleanup_legs(root)
+
         # A run that made no directory removes none on release.
         os.mkdir(d)
         write(os.path.join(d, "owner"), "crash-test.sh pid 1\n")
@@ -206,6 +338,7 @@ def main():
     except Exception as e:  # noqa: BLE001  (a leg that could not run is a failure, never a traceback)
         check("every leg could run", False, repr(e))
     finally:
+        reap()
         shutil.rmtree(root, ignore_errors=True)
     if FAILS:
         print(f"crash-test-loopdir-selftest: FAIL ({len(FAILS)} cases)")
