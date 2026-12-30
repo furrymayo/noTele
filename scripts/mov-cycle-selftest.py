@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""scripts/mov-cycle-selftest.py: scripts/mov-cycle.py against FFmpeg's own
+loop (D-071 b). Exit 0 PASS (or NOT RUN without FFmpeg), 1 FAIL.
+
+Tiny clips made with FFmpeg and remuxed as crash-test.sh remuxes the clip
+(`-an -c copy`): v210 (constant sample size), v210 with variable frame
+durations, ProRes 422 HQ (a size per sample) and MPEG-4 Part 2 with B-frames
+(stss, ctts and an edit with a media time). Each is cycled to N frames,
+mostly with a partial last cycle, and FFmpeg's `framemd5` of the cycled file
+(pts, duration, size and hash of every packet) must equal that of
+`ffmpeg -stream_loop K -i <remux> -an -c copy` cut to the same N frames,
+ffprobe's packets (with their keyframe flags, which framemd5 lacks) those of
+that loop written to a file, and ffprobe's nb_frames and duration N and the
+summed durations. The
+same holds for the v210 remux rewritten by byte surgery into each header
+form the tool must read: a 64-bit mdat size, a moov of size 0 (to the end of
+the file), version-1 mvhd/tkhd/mdhd/elst, co64 in place of stco, and an stsc
+of several entries. Each refusal (a second track, a moov first, a two-entry
+edit list, an unknown stbl child, a second sample description, and the
+others mov-cycle.py names) must exit 3 and leave neither the output nor its
+.tmp; N = 0, an output that exists and a missing input exit 2.
+
+Where python3 can load GStreamer (gi, with qtdemux), one cycled v210 file is
+also read through `filesrc ! decodebin ! appsink`: N frames, then end of
+stream, every PTS k*1001/60000 s within 1 us and every frame's bytes those of
+source frame k mod n; otherwise that leg says it is skipped and why.
+
+Without ffmpeg and ffprobe the test prints NOT RUN and exits 0, unless
+--require-ffmpeg or NOTELE_REQUIRE_FFMPEG=1 (CI, D-025) makes that a FAIL.
+"""
+
+import hashlib
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "mov-cycle.py")
+FAILS = []
+RATE = "60000/1001"
+CONTAINERS = {b"moov", b"trak", b"edts", b"mdia", b"minf", b"stbl", b"dinf"}
+
+
+def check(what, ok, detail=""):
+    print(f"mov-cycle-selftest: {'ok' if ok else 'FAILED'}: {what}{'' if ok else ': ' + str(detail)}")
+    if not ok:
+        FAILS.append(what)
+
+
+def run(args, **kw):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, **kw)
+
+
+def ffmpeg(*args):
+    r = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args])
+    if r.returncode != 0:
+        raise RuntimeError(f"ffmpeg {' '.join(args)}: exit {r.returncode}: {r.stderr.strip()[-300:]}")
+
+
+def framemd5(*input_args, frames=None):
+    """(pts, duration, size, hash) of every packet, -c copy."""
+    cut = ["-frames:v", str(frames)] if frames else []
+    r = run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", *input_args, "-an", "-c", "copy", *cut, "-f", "framemd5", "-"])
+    if r.returncode != 0:
+        return None, r.stderr.strip()[-300:]
+    rows = [tuple(c.strip() for c in line.split(",")[2:]) for line in r.stdout.splitlines() if line and not line.startswith("#")]
+    return rows, ""
+
+
+def probe(path):
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames,duration", "-of", "default=nw=1", path])
+    return dict(line.split("=", 1) for line in r.stdout.split() if "=" in line)
+
+
+def packets(path):
+    """(pts, duration, size, flags) of every video packet, by ffprobe: the
+    flags carry the keyframe mark that framemd5 does not."""
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,duration,size,flags", "-of", "csv=p=0", path])
+    return [tuple(line.split(",")) for line in r.stdout.splitlines() if line] if r.returncode == 0 else None
+
+
+def cycle(src, out, frames):
+    return run([sys.executable, TOOL, src, out, "--frames", str(frames)])
+
+
+# --- byte surgery on a remux whose moov is the last box ----------------------------
+
+def parse(buf, start, end):
+    nodes, off = [], start
+    while off < end:
+        size, typ = struct.unpack_from(">I4s", buf, off)
+        hl = 8
+        if size == 1:
+            size, hl = struct.unpack_from(">Q", buf, off + 8)[0], 16
+        elif size == 0:
+            size = end - off
+        nodes.append([typ, parse(buf, off + hl, off + size) if typ in CONTAINERS else buf[off + hl:off + size]])
+        off += size
+    return nodes
+
+
+def ser(nodes):
+    out = b""
+    for typ, c in nodes:
+        p = ser(c) if isinstance(c, list) else c
+        out += struct.pack(">I4s", 8 + len(p), typ) + p
+    return out
+
+
+def find(nodes, *path):
+    """The node at <path> (types, first match at each level)."""
+    for typ in path:
+        node = next(n for n in nodes if n[0] == typ)
+        nodes = node[1]
+    return node
+
+
+def top(data):
+    """[(type, offset, size)] of the top-level boxes."""
+    out, off = [], 0
+    while off < len(data):
+        size, typ = struct.unpack_from(">I4s", data, off)
+        if size == 1:
+            size = struct.unpack_from(">Q", data, off + 8)[0]
+        elif size == 0:
+            size = len(data) - off
+        out.append((typ, off, size))
+        off += size
+    return out
+
+
+def moov_of(path):
+    """The moov's children of the file at <path>."""
+    with open(path, "rb") as f:
+        data = f.read()
+    typ, off, size = top(data)[-1]
+    return parse(data, off + 8, off + size)
+
+
+def edit_moov(src, dst, fn, prefix_fn=None, tail=b""):
+    """<dst>: <src> with fn(moov children) applied, the bytes before the
+    moov through prefix_fn, and <tail> after the moov."""
+    with open(src, "rb") as f:
+        data = f.read()
+    typ, off, size = top(data)[-1]
+    assert typ == b"moov"
+    moov = parse(data, off + 8, off + size)
+    fn(moov)
+    prefix = data[:off] if prefix_fn is None else prefix_fn(data[:off])
+    with open(dst, "wb") as f:
+        f.write(prefix + struct.pack(">I4s", 8 + len(ser(moov)), b"moov") + ser(moov) + tail)
+
+
+def stbl(moov):
+    return find(moov, b"trak", b"mdia", b"minf", b"stbl")[1]
+
+
+def sample_offsets(moov):
+    """Offsets and sizes of every sample, from stsc, stco and stsz."""
+    st = {t: c for t, c in stbl(moov)}
+    ssz, n = struct.unpack_from(">II", st[b"stsz"], 4)
+    sizes = [ssz] * n if ssz else list(struct.unpack_from(f">{n}I", st[b"stsz"], 12))
+    nc = struct.unpack_from(">I", st[b"stco"], 4)[0]
+    chunks = struct.unpack_from(f">{nc}I", st[b"stco"], 8)
+    ne = struct.unpack_from(">I", st[b"stsc"], 4)[0]
+    stsc = [struct.unpack_from(">III", st[b"stsc"], 8 + 12 * i) for i in range(ne)]
+    offs = []
+    for e, (first, per, _) in enumerate(stsc):
+        last = stsc[e + 1][0] - 1 if e + 1 < ne else nc
+        for c in range(first - 1, last):
+            at = chunks[c]
+            for _ in range(per):
+                offs.append(at)
+                at += sizes[len(offs) - 1]
+    return offs, sizes
+
+
+def set_child(nodes, typ, payload):
+    find(nodes, typ)[1] = payload
+
+
+def to_v1(moov):
+    """mvhd, tkhd, mdhd and elst in version 1 (64-bit times and durations)."""
+    mvhd = find(moov, b"mvhd")
+    c, m, ts, d = struct.unpack_from(">IIII", mvhd[1], 4)
+    mvhd[1] = b"\1\0\0\0" + struct.pack(">QQIQ", c, m, ts, d) + mvhd[1][20:]
+    tkhd = find(moov, b"trak", b"tkhd")
+    c, m, tid, r, d = struct.unpack_from(">IIIII", tkhd[1], 4)
+    tkhd[1] = b"\1" + tkhd[1][1:4] + struct.pack(">QQIIQ", c, m, tid, r, d) + tkhd[1][24:]
+    mdhd = find(moov, b"trak", b"mdia", b"mdhd")
+    c, m, ts, d = struct.unpack_from(">IIII", mdhd[1], 4)
+    mdhd[1] = b"\1\0\0\0" + struct.pack(">QQIQ", c, m, ts, d) + mdhd[1][20:]
+    elst = find(moov, b"trak", b"edts", b"elst")
+    seg, mt, ri, rf = struct.unpack_from(">IiHH", elst[1], 8)
+    elst[1] = b"\1\0\0\0" + struct.pack(">IQqHH", 1, seg, mt, ri, rf)
+
+
+def to_co64(moov):
+    nodes = stbl(moov)
+    i = next(k for k, n in enumerate(nodes) if n[0] == b"stco")
+    p = nodes[i][1]
+    nc = struct.unpack_from(">I", p, 4)[0]
+    nodes[i] = [b"co64", p[:8] + struct.pack(f">{nc}Q", *struct.unpack_from(f">{nc}I", p, 8))]
+
+
+def to_chunks(moov, per_chunk):
+    """The samples regrouped into chunks of per_chunk[i] samples (they lie
+    back to back in the mdat), as several stsc entries."""
+    offs, sizes = sample_offsets(moov)
+    assert all(offs[i] + sizes[i] == offs[i + 1] for i in range(len(offs) - 1)), "samples not contiguous"
+    assert sum(per_chunk) == len(offs)
+    starts, s = [], 0
+    for c in per_chunk:
+        starts.append(offs[s])
+        s += c
+    entries = []
+    for i, c in enumerate(per_chunk):
+        if not entries or entries[-1][1] != c:
+            entries.append((i + 1, c, 1))
+    nodes = stbl(moov)
+    set_child(nodes, b"stsc", b"\0" * 4 + struct.pack(">I", len(entries)) + b"".join(struct.pack(">III", *e) for e in entries))
+    set_child(nodes, b"stco", b"\0" * 4 + struct.pack(">I", len(starts)) + struct.pack(f">{len(starts)}I", *starts))
+
+
+def mdat64(prefix):
+    """FFmpeg's own trick: the 8-byte `wide` before the mdat and the mdat's
+    header become one 16-byte header with a 64-bit size; no offset moves."""
+    boxes = top(prefix)
+    for (t0, o0, s0), (t1, o1, s1) in zip(boxes, boxes[1:]):
+        if t0 == b"wide" and s0 == 8 and t1 == b"mdat":
+            return prefix[:o0] + struct.pack(">I4sQ", 1, b"mdat", s1 + 8) + prefix[o1 + 8:]
+    raise AssertionError("no wide box before the mdat")
+
+
+def moov_size0(path):
+    with open(path, "r+b") as f:
+        data = f.read()
+        typ, off, _ = top(data)[-1]
+        f.seek(off)
+        f.write(b"\0\0\0\0")
+
+
+# --- the legs -------------------------------------------------------------------
+
+def same_as_stream_loop(what, remux, src, n, frames, tmp, tag):
+    """Cycle <src> (the remux, or a surgery of it) to <frames> and compare
+    with -stream_loop of <remux>."""
+    out = os.path.join(tmp, f"cycled-{tag}.mov")
+    r = cycle(src, out, frames)
+    ok = r.returncode == 0 and os.path.isfile(out)
+    check(f"{what}: mov-cycle exit 0 for {frames} frames", ok, (r.returncode, r.stderr.strip()))
+    if not ok:
+        return None
+    m = re.fullmatch(r"mov-cycle: .*: (\d+) source frames, (\d+) output frames, (\d+) bytes, moov (\d+) bytes", r.stdout.strip())
+    check(f"{what}: one summary line with the counts", m is not None and int(m[1]) == n and int(m[2]) == frames
+          and int(m[3]) == os.path.getsize(out), r.stdout)
+    check(f"{what}: no .tmp left", not os.path.exists(out + ".tmp"))
+    got, err = framemd5("-i", out)
+    want, err2 = framemd5("-stream_loop", str(frames // n + 1), "-i", remux, frames=frames)
+    check(f"{what}: framemd5 (pts, duration, size, hash) equals -stream_loop {frames // n + 1} cut to {frames}",
+          got is not None and got == want and len(got) == frames,
+          err or err2 or next(((i, a, b) for i, (a, b) in enumerate(zip(got, want)) if a != b), (len(got), len(want))))
+    ref = os.path.join(tmp, f"loop-{tag}.mov")
+    ffmpeg("-stream_loop", str(frames // n + 1), "-i", remux, "-an", "-c", "copy", "-frames:v", str(frames), ref)
+    got, want = packets(out), packets(ref)
+    check(f"{what}: ffprobe's packets (pts, duration, size, keyframe flag) equal the -stream_loop file's",
+          got is not None and got == want and len(got) == frames,
+          next(((i, a, b) for i, (a, b) in enumerate(zip(got or [], want or [])) if a != b), (len(got or []), len(want or []))))
+    pr = probe(out)
+    dur = sum(int(row[1]) for row in want) / 60000 if want else -1
+    check(f"{what}: ffprobe nb_frames {frames}, duration {dur:.6f} s",
+          pr.get("nb_frames") == str(frames) and abs(float(pr.get("duration", "nan")) - dur) < 2e-6, pr)
+    moov = moov_of(out)
+    kinds = [t for t, _ in stbl(moov)]
+    check(f"{what}: the output's offsets are co64, its stsc one sample per chunk",
+          b"co64" in kinds and b"stco" not in kinds
+          and dict(stbl(moov))[b"stsc"][4:] == struct.pack(">IIII", 1, 1, 1, 1), kinds)
+    check(f"{what}: stsd byte-identical to the input's", dict(stbl(moov))[b"stsd"] == dict(stbl(moov_of(src)))[b"stsd"])
+    return out
+
+
+def refused(what, src, tmp, tag, word):
+    out = os.path.join(tmp, f"refused-{tag}.mov")
+    r = cycle(src, out, 17)
+    check(f"refusal, {what}: exit 3 naming it ({word!r})", r.returncode == 3 and word in r.stderr, (r.returncode, r.stderr.strip()))
+    check(f"refusal, {what}: no output and no .tmp left", not os.path.exists(out) and not os.path.exists(out + ".tmp"))
+
+
+def gstreamer_leg(cycled, remux, n, frames):
+    try:
+        import gi
+        gi.require_version("Gst", "1.0")
+        gi.require_version("GstApp", "1.0")
+        from gi.repository import Gst, GstApp  # noqa: F401  (GstApp: appsink's pull API)
+        Gst.init(None)
+    except (ImportError, ValueError) as e:
+        print(f"mov-cycle-selftest: GStreamer leg skipped: python3 cannot load GStreamer's bindings ({e})")
+        return
+    if Gst.ElementFactory.find("qtdemux") is None:
+        print("mov-cycle-selftest: GStreamer leg skipped: no qtdemux element (gst-plugins-good)")
+        return
+
+    def frames_of(path):
+        p = Gst.parse_launch(f'filesrc location="{path}" ! decodebin ! appsink name=s sync=false max-buffers=8')
+        s = p.get_by_name("s")
+        p.set_state(Gst.State.PLAYING)
+        got = []
+        while True:
+            smp = s.try_pull_sample(5 * Gst.SECOND)
+            if smp is None:
+                break
+            b = smp.get_buffer()
+            ok, mi = b.map(Gst.MapFlags.READ)
+            got.append((b.pts, hashlib.sha256(mi.data).hexdigest() if ok else None))
+            if ok:
+                b.unmap(mi)
+        eos = s.is_eos()
+        p.set_state(Gst.State.NULL)
+        return got, eos
+
+    src, _ = frames_of(remux)
+    got, eos = frames_of(cycled)
+    check(f"GStreamer: the remux gives its {n} frames", len(src) == n, len(src))
+    check(f"GStreamer: the cycled file gives {frames} frames, then end of stream", len(got) == frames and eos, (len(got), eos))
+    bad_pts = [k for k, (pts, _) in enumerate(got) if abs(pts - k * 1001 * 10**9 // 60000) > 1000]
+    check("GStreamer: every PTS is k*1001/60000 s within 1 us", not bad_pts, bad_pts[:5])
+    bad = [k for k, (_, h) in enumerate(got) if len(src) == n and h != src[k % n][1]]
+    check(f"GStreamer: every frame's bytes are source frame k mod {n}'s", not bad and len(src) == n, bad[:5])
+
+
+def main():
+    require = "--require-ffmpeg" in sys.argv[1:] or os.environ.get("NOTELE_REQUIRE_FFMPEG") == "1"
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        if require:
+            print("mov-cycle-selftest: FAIL: ffmpeg/ffprobe not found and FFmpeg is required (CI, D-025)")
+            return 1
+        print("mov-cycle-selftest: NOT RUN: ffmpeg/ffprobe not installed (bootstrap tier 2; CI installs it, D-025)")
+        return 0
+    tmp = tempfile.mkdtemp(prefix="mov-cycle-selftest.")
+    try:
+        j = lambda name: os.path.join(tmp, name)  # noqa: E731
+        lavfi = ["-f", "lavfi", "-i", f"testsrc2=size=128x72:rate={RATE}"]
+        ffmpeg(*lavfi, "-frames:v", "5", "-c:v", "v210", j("v210.mov"))
+        ffmpeg(*lavfi, "-frames:v", "5", "-vf", "settb=1/60000,setpts=N*1001+gte(N\\,2)*1001+gte(N\\,4)*2002",
+               "-fps_mode", "passthrough", "-video_track_timescale", "60000", "-c:v", "v210", j("vfr.mov"))
+        ffmpeg(*lavfi, "-frames:v", "7", "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", j("prores.mov"))
+        ffmpeg(*lavfi, "-frames:v", "9", "-c:v", "mpeg4", "-bf", "2", "-g", "4", j("bframes.mov"))
+        for c in ("v210", "vfr", "prores", "bframes"):
+            ffmpeg("-i", j(f"{c}.mov"), "-an", "-c", "copy", j(f"{c}-remux.mov"))
+        v210 = j("v210-remux.mov")
+
+        # The fixtures are what the legs claim.
+        st = dict(stbl(moov_of(v210)))
+        check("fixture: the v210 remux has a constant stsz, stco, one stsc entry", struct.unpack_from(">I", st[b"stsz"], 4)[0] > 0
+              and b"stco" in st and struct.unpack_from(">I", st[b"stsc"], 4)[0] == 1, list(st))
+        st = dict(stbl(moov_of(j("prores-remux.mov"))))
+        sizes = struct.unpack_from(">7I", st[b"stsz"], 12) if struct.unpack_from(">I", st[b"stsz"], 4)[0] == 0 else ()
+        check("fixture: the ProRes remux has a size per sample, not all equal", len(set(sizes)) > 1, sizes)
+        st = dict(stbl(moov_of(j("bframes-remux.mov"))))
+        check("fixture: the B-frame remux has stss and ctts", b"stss" in st and b"ctts" in st, list(st))
+        vfr_rows, _ = framemd5("-i", j("vfr-remux.mov"))
+        check("fixture: the variable-duration remux has unequal durations", vfr_rows and len({r[1] for r in vfr_rows}) > 1, vfr_rows)
+
+        # FFmpeg's loop, packet for packet.
+        cycled = same_as_stream_loop("v210, 5 frames to 17 (a partial last cycle)", v210, v210, 5, 17, tmp, "v210-17")
+        same_as_stream_loop("v210, 5 frames to 3 (less than one cycle)", v210, v210, 5, 3, tmp, "v210-3")
+        same_as_stream_loop("v210, 5 frames to 5 (one whole cycle)", v210, v210, 5, 5, tmp, "v210-5")
+        same_as_stream_loop("v210 with variable durations, 5 frames to 13", j("vfr-remux.mov"), j("vfr-remux.mov"), 5, 13, tmp, "vfr-13")
+        same_as_stream_loop("ProRes (stsz per sample), 7 frames to 31", j("prores-remux.mov"), j("prores-remux.mov"), 7, 31, tmp, "prores-31")
+        same_as_stream_loop("MPEG-4 with B-frames (stss, ctts, edit media time), 9 frames to 22",
+                            j("bframes-remux.mov"), j("bframes-remux.mov"), 9, 22, tmp, "bframes-22")
+
+        # The header forms the tool must read, by surgery on the v210 remux.
+        edit_moov(v210, j("s-mdat64.mov"), lambda m: None, prefix_fn=mdat64)
+        same_as_stream_loop("a 64-bit mdat size", v210, j("s-mdat64.mov"), 5, 17, tmp, "mdat64")
+        shutil.copy(v210, j("s-size0.mov"))
+        moov_size0(j("s-size0.mov"))
+        same_as_stream_loop("a moov of size 0 (to the end of the file)", v210, j("s-size0.mov"), 5, 17, tmp, "size0")
+        edit_moov(v210, j("s-v1.mov"), to_v1)
+        same_as_stream_loop("version-1 mvhd, tkhd, mdhd and elst", v210, j("s-v1.mov"), 5, 17, tmp, "v1")
+        edit_moov(v210, j("s-co64.mov"), to_co64)
+        same_as_stream_loop("co64 in the input", v210, j("s-co64.mov"), 5, 17, tmp, "co64")
+        edit_moov(v210, j("s-chunks.mov"), lambda m: to_chunks(m, [2, 2, 1]))
+        same_as_stream_loop("an stsc of two entries (chunks of 2, 2 and 1 samples)", v210, j("s-chunks.mov"), 5, 17, tmp, "chunks")
+        edit_moov(j("prores-remux.mov"), j("s-prores-chunks.mov"), lambda m: (to_chunks(m, [3, 1, 1, 2]), to_co64(m)))
+        same_as_stream_loop("ProRes in chunks of 3, 1, 1 and 2 samples, co64", j("prores-remux.mov"), j("s-prores-chunks.mov"),
+                            7, 31, tmp, "prores-chunks")
+
+        # Every refusal fires, and leaves nothing behind.
+        ffmpeg(*lavfi, "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-frames:v", "5", "-shortest",
+               "-c:v", "v210", "-c:a", "pcm_s16le", j("av.mov"))
+        refused("a second track (audio)", j("av.mov"), tmp, "audio", "2 tracks")
+        ffmpeg("-i", v210, "-an", "-c", "copy", "-movflags", "+faststart", j("faststart.mov"))
+        refused("-movflags +faststart (moov first)", j("faststart.mov"), tmp, "faststart", "not the last top-level box")
+        edit_moov(v210, j("r-tail.mov"), lambda m: None, tail=struct.pack(">I4s", 8, b"free"))
+        refused("a box after the moov", j("r-tail.mov"), tmp, "tail", "not the last top-level box")
+
+        def two_edits(m):
+            e = find(m, b"trak", b"edts", b"elst")
+            e[1] = e[1][:4] + struct.pack(">I", 2) + e[1][8:20] + e[1][8:20]
+        edit_moov(v210, j("r-elst2.mov"), two_edits)
+        refused("a two-entry edit list", j("r-elst2.mov"), tmp, "elst2", "2 entries")
+
+        def rate2(m):
+            e = find(m, b"trak", b"edts", b"elst")
+            e[1] = e[1][:16] + struct.pack(">HH", 2, 0)
+        edit_moov(v210, j("r-rate.mov"), rate2)
+        refused("an edit at rate 2", j("r-rate.mov"), tmp, "rate", "not 1")
+
+        def half_edit(m):
+            e = find(m, b"trak", b"edts", b"elst")
+            e[1] = e[1][:8] + struct.pack(">I", struct.unpack_from(">I", e[1], 8)[0] // 2) + e[1][12:]
+        edit_moov(v210, j("r-halfedit.mov"), half_edit)
+        refused("an edit of half the clip", j("r-halfedit.mov"), tmp, "halfedit", "whole length")
+        edit_moov(v210, j("r-sdtp.mov"), lambda m: stbl(m).append([b"sdtp", b"\0" * 4 + b"\x20" * 5]))
+        refused("an unknown stbl child (sdtp)", j("r-sdtp.mov"), tmp, "sdtp", "does not rewrite: sdtp")
+
+        def two_descriptions(m):
+            s = find(m, b"trak", b"mdia", b"minf", b"stbl", b"stsd")
+            s[1] = s[1][:4] + struct.pack(">I", 2) + s[1][8:] + s[1][8:]
+        edit_moov(v210, j("r-stsd2.mov"), two_descriptions)
+        refused("a second sample description", j("r-stsd2.mov"), tmp, "stsd2", "2 sample descriptions")
+
+        def description2(m):
+            s = find(m, b"trak", b"mdia", b"minf", b"stbl", b"stsc")
+            s[1] = s[1][:16] + struct.pack(">I", 2)
+        edit_moov(v210, j("r-sdi2.mov"), description2)
+        refused("a chunk naming sample description 2", j("r-sdi2.mov"), tmp, "sdi2", "sample description 2")
+
+        def sound(m):
+            h = find(m, b"trak", b"mdia", b"hdlr")
+            h[1] = h[1][:8] + b"soun" + h[1][12:]
+        edit_moov(v210, j("r-soun.mov"), sound)
+        refused("the one track not video", j("r-soun.mov"), tmp, "soun", "not video")
+        edit_moov(v210, j("r-mdat2.mov"), lambda m: None, prefix_fn=lambda p: p + struct.pack(">I4s", 8, b"mdat"))
+        refused("a second mdat", j("r-mdat2.mov"), tmp, "mdat2", "2 mdat boxes")
+        edit_moov(v210, j("r-nomdat.mov"), lambda m: None, prefix_fn=lambda p: p.replace(b"mdat", b"free", 1))
+        refused("no mdat", j("r-nomdat.mov"), tmp, "nomdat", "0 mdat boxes")
+        edit_moov(v210, j("r-mvex.mov"), lambda m: m.append([b"mvex", []]))
+        refused("mvex (a fragmented file)", j("r-mvex.mov"), tmp, "mvex", "fragmented")
+
+        def outside(m):
+            s = find(m, b"trak", b"mdia", b"minf", b"stbl", b"stco")
+            s[1] = s[1][:8] + struct.pack(">I", struct.unpack_from(">I", s[1], 8)[0] + 1_000_000)
+        edit_moov(v210, j("r-outside.mov"), outside)
+        refused("a sample outside the mdat", j("r-outside.mov"), tmp, "outside", "not inside the mdat")
+
+        def short_stts(m):
+            s = find(m, b"trak", b"mdia", b"minf", b"stbl", b"stts")
+            s[1] = s[1][:8] + struct.pack(">II", 4, 1001)
+        edit_moov(v210, j("r-stts.mov"), short_stts)
+        refused("stts of 4 samples, stsz of 5", j("r-stts.mov"), tmp, "stts", "describes 4 samples")
+        data = open(v210, "rb").read()
+        with open(j("r-cut.mov"), "wb") as f:
+            f.write(data[:-10])
+        refused("a file cut 10 bytes short", j("r-cut.mov"), tmp, "cut", "past")
+        # A moov over 4 GiB: a sparse file, whose moov header claims it.
+        with open(j("r-big.mov"), "wb") as f:
+            t = top(data)[-1]
+            f.write(data[:t[1]] + struct.pack(">I4sQ", 1, b"moov", (4 << 30) + 16))
+            f.truncate(t[1] + (4 << 30) + 16)
+        refused("a moov over 4 GiB (sparse file)", j("r-big.mov"), tmp, "big", "over 4 GiB")
+        os.unlink(j("r-big.mov"))
+
+        # Usage and unreadable input: exit 2, nothing left.
+        out = j("u-zero.mov")
+        r = cycle(v210, out, 0)
+        check("N = 0: exit 2", r.returncode == 2, (r.returncode, r.stderr.strip()))
+        check("N = 0: no output and no .tmp left", not os.path.exists(out) and not os.path.exists(out + ".tmp"))
+        r = cycle(j("missing.mov"), j("u-missing.mov"), 17)
+        check("a missing input: exit 2", r.returncode == 2 and "unreadable" in r.stderr, (r.returncode, r.stderr.strip()))
+        check("a missing input: nothing left", not os.path.exists(j("u-missing.mov")) and not os.path.exists(j("u-missing.mov.tmp")))
+        with open(j("u-exists.mov"), "wb") as f:
+            f.write(b"keep")
+        r = cycle(v210, j("u-exists.mov"), 17)
+        check("an output that exists: exit 2, the file untouched", r.returncode == 2 and open(j("u-exists.mov"), "rb").read() == b"keep",
+              (r.returncode, r.stderr.strip()))
+
+        if cycled:
+            gstreamer_leg(cycled, v210, 5, 17)
+    except (RuntimeError, AssertionError, StopIteration, OSError) as e:
+        check("fixtures could be made", False, repr(e))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if FAILS:
+        print(f"mov-cycle-selftest: FAIL ({len(FAILS)} cases)")
+        return 1
+    print("mov-cycle-selftest: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
