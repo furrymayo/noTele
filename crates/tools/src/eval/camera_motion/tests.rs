@@ -417,6 +417,146 @@ fn recovery_bounds_and_the_spread_estimator() {
     assert!(spread(&[]).is_none());
 }
 
+/// Quantities with nothing measured.
+fn no_quantities() -> Quantities {
+    Quantities {
+        hold_fits: vec![],
+        hold_t: vec![],
+        shake_hz: None,
+        shake_rms: None,
+        shake_spectrum: (vec![], vec![]),
+        framings: vec![],
+        batter_framings: vec![],
+        returns: vec![],
+        shimmer: None,
+        shimmer_hz: None,
+        shimmer_spectrum: (vec![], vec![]),
+        lighting: vec![],
+    }
+}
+
+fn range_row<'a>(r: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == key && row["verdict"].is_string())
+        .unwrap()
+}
+
+#[test]
+fn range_check_at_edge_within_the_margin_outside_beyond_it() {
+    let model = OpcamModel::default_model().unwrap();
+    let p = model
+        .params
+        .iter()
+        .find(|p| p.key() == "shake.amplitude_px")
+        .unwrap();
+    // The shake's recovery tolerance at hi: max(0.15 px, 15 % of hi).
+    let margin = 0.15f64.max(0.15 * p.hi);
+    let check = |v: f64| {
+        let mut q = no_quantities();
+        q.shake_rms = Some(v);
+        recovery::range_check(&model, &q, None, 9.0)
+    };
+    let r = check(p.hi);
+    assert_eq!(range_row(&r, "shake.amplitude_px")["verdict"], "inside");
+    let r = check(p.hi + 0.5 * margin);
+    let row = range_row(&r, "shake.amplitude_px");
+    assert_eq!(row["verdict"], "at_edge", "{row}");
+    assert!((row["margin"].as_f64().unwrap() - margin).abs() < 1e-12);
+    assert_eq!(r["inside_every_range"], true);
+    assert_eq!(r["ranges_left"].as_array().unwrap().len(), 0);
+    assert_eq!(r["ranges_at_edge"][0]["key"], "shake.amplitude_px");
+    let r = check(p.hi + 1.5 * margin);
+    assert_eq!(range_row(&r, "shake.amplitude_px")["verdict"], "outside");
+    assert_eq!(r["inside_every_range"], false);
+    assert_eq!(r["ranges_left"][0]["key"], "shake.amplitude_px");
+    assert_eq!(r["ranges_at_edge"].as_array().unwrap().len(), 0);
+    // The stand-in's intended outside: 4.5 px against a 3 px range.
+    let r = check(4.5);
+    assert_eq!(range_row(&r, "shake.amplitude_px")["verdict"], "outside");
+    // Below lo, the margin is the tolerance at lo.
+    let mut q = no_quantities();
+    q.shake_rms = Some(p.lo - 0.5 * 0.15f64.max(0.15 * p.lo.abs()));
+    let r = recovery::range_check(&model, &q, None, 9.0);
+    assert_eq!(range_row(&r, "shake.amplitude_px")["verdict"], "at_edge");
+}
+
+#[test]
+fn range_check_reframe_offsets_are_between_batters_only() {
+    // A (batter 1), an excursion whose return lands 15 % of the frame width
+    // below A (a new framing group, labelled a reframe), then the reframe to
+    // B (batter 2).
+    let dt = 1001.0 / 60000.0;
+    let mut t: segment::Track = Vec::new();
+    let ramp = |n: usize, a: (f64, f64), b: (f64, f64), t: &mut segment::Track| {
+        for i in 0..n {
+            let s = 0.5 * (1.0 - (std::f64::consts::PI * (i as f64 + 0.5) / n as f64).cos());
+            t.push(shift(a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s));
+        }
+    };
+    let hold = |n: usize, a: (f64, f64), t: &mut segment::Track| {
+        for _ in 0..n {
+            t.push(shift(a.0, a.1));
+        }
+    };
+    let (a, out, g, b) = (
+        (0.0, 0.0),
+        (0.3 * 1920.0, 0.0),
+        (0.0, 0.15 * 1920.0),
+        (700.0, 80.0),
+    );
+    hold(70, a, &mut t);
+    ramp(24, a, out, &mut t);
+    hold(15, out, &mut t);
+    ramp(24, out, g, &mut t);
+    hold(70, g, &mut t);
+    ramp(36, g, b, &mut t);
+    hold(70, b, &mut t);
+    let seg = segment::label(&t, dt);
+    assert_eq!(
+        seg.holds.iter().map(|h| h.group).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(seg.transitions[0].label, Label::Reframe, "the far return");
+    let start = |hi: usize| {
+        let h = &seg.holds[hi];
+        let (c, pose) = t[h.start].unwrap();
+        FramingStart {
+            group: h.group,
+            hold: hi,
+            component: c,
+            pose,
+            pitch: true,
+        }
+    };
+    let mut q = no_quantities();
+    q.framings = (0..seg.holds.len()).map(start).collect();
+    q.batter_framings = batter_holds(&seg, &t).into_iter().map(start).collect();
+    let fw = 23.5;
+    let scale = Scale {
+        ft_per_px0: fw / 1920.0,
+        source: "test".into(),
+    };
+    let model = OpcamModel::default_model().unwrap();
+    let r = recovery::range_check(&model, &q, Some(&scale), 9.0);
+    let ft = |px: f64| px * fw / 1920.0;
+    let tilt = range_row(&r, "reframe.tilt_offset_ft")["measured"]
+        .as_f64()
+        .unwrap();
+    let pan = range_row(&r, "reframe.pan_offset_ft")["measured"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (tilt - ft(b.1)).abs() < 1e-9,
+        "tilt {tilt} ft, A to B is {}",
+        ft(b.1)
+    );
+    assert!((pan - ft(b.0)).abs() < 1e-9, "pan {pan} ft");
+    assert_eq!(range_row(&r, "reframe.tilt_offset_ft")["verdict"], "inside");
+}
+
 fn args(s: &str) -> Args {
     parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).unwrap()
 }

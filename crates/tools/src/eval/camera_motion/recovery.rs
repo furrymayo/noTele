@@ -2,8 +2,15 @@
 //! MB-06a; docs/ACCEPTANCE.md §11.4; D-076).
 //!
 //! **Range check** (a report, never an exit code): per judged row of the
-//! model file, the measured value, the range and `inside`, `outside` or
-//! `unmeasured` with the reason.
+//! model file, the measured value, the range, the measurement margin and
+//! `inside`, `at_edge` (beyond `lo` or `hi` by no more than the margin),
+//! `outside` (beyond by more) or `unmeasured` with the reason. The margin
+//! is the quantity's recovery tolerance ([`tolerance`]) at the bound it
+//! crosses, 0 for a row without one: a clip made at a range's edge must not
+//! read outside on measurement noise. Reframe offsets, framing widths and
+//! the zoom step are judged on the holds that start each batter
+//! ([`super::batter_holds`]), not on every framing group: a return that
+//! lands outside the framing it left starts a group of its own.
 //!
 //! **Recovery check** (synth clips only): per parameter the generated
 //! value, the measured value, the tolerance (the larger of an absolute and
@@ -60,7 +67,7 @@ use super::register::par_map;
 use super::segment::{self, Label};
 use super::truth::ClipTruth;
 use super::{
-    FramingStart, Quantities, SHAKE_FREQ_FROM_PX, SHIMMER_SHAPE_FROM_PX, Scale, framing_pairs,
+    FramingStart, Quantities, SHAKE_FREQ_FROM_PX, SHIMMER_SHAPE_FROM_PX, Scale, batter_reframes,
     spread,
 };
 use crate::synth::motion::model::OpcamModel;
@@ -77,50 +84,85 @@ pub const SHIMMER_LENGTH_ABS_PX: f64 = 15.0;
 /// Label agreement on unambiguous frames.
 pub const LABEL_AGREEMENT: f64 = 0.95;
 
+/// The recovery tolerance of a range-check quantity, `(absolute,
+/// relative)` (the larger holds; the table above), or `None` for a row the
+/// recovery check does not judge.
+pub fn tolerance(key: &str) -> Option<(f64, f64)> {
+    Some(match key {
+        "reframe.pan_offset_ft" | "reframe.tilt_offset_ft" => (0.05, 0.02),
+        "zoom.frame_width_ft" | "zoom.step" => (0.0, 0.01),
+        "return.spread_pan_tilt_fw" | "return.spread_zoom" => (0.1, 0.10),
+        "corrections.drift_px" => (1.0, 0.10),
+        "corrections.rate_px_s" => (3.0, 0.15),
+        "corrections.zoom_creep" => (0.1, 0.0),
+        "shake.amplitude_px" => (0.15, 0.15),
+        "shake.frequency_hz" => (0.5, 0.15),
+        "shimmer.displacement_px" => (0.1, 0.25),
+        "shimmer.correlation_px" => (SHIMMER_LENGTH_ABS_PX, 0.30),
+        "shimmer.frequency_hz" => (0.3, 0.25),
+        _ => return None,
+    })
+}
+
+fn tol(key: &str) -> (f64, f64) {
+    tolerance(key).unwrap_or((0.0, 0.0))
+}
+
+/// One range-check row. `margin` is the measurement margin at the bound
+/// nearest the value (the one it crosses when it is beyond the range).
 fn verdict_row(
     key: &str,
     row: &str,
     unit: &str,
-    lo: f64,
-    hi: f64,
+    (lo, hi): (f64, f64),
     measured: Option<f64>,
     reason: Option<String>,
 ) -> Value {
+    let (abs, rel) = tol(key);
     match measured {
         Some(v) => {
-            let outside = if v > hi + 1e-12 {
-                Some(v - hi)
-            } else if v < lo - 1e-12 {
-                Some(v - lo)
+            let bound = if (v - lo).abs() < (v - hi).abs() {
+                lo
             } else {
-                None
+                hi
+            };
+            let margin = abs.max(rel * bound.abs());
+            let beyond = (v - hi).max(lo - v);
+            let verdict = if beyond <= 1e-12 {
+                "inside"
+            } else if beyond <= margin + 1e-12 {
+                "at_edge"
+            } else {
+                "outside"
             };
             json!({
                 "key": key, "row": row, "unit": unit, "range": [lo, hi],
                 "measured": v,
-                "verdict": if outside.is_some() { "outside" } else { "inside" },
-                "outside_by": outside,
+                "margin": margin,
+                "verdict": verdict,
+                "outside_by": (beyond > 1e-12).then_some(v - bound),
             })
         }
         None => json!({
             "key": key, "row": row, "unit": unit, "range": [lo, hi],
             "measured": null,
+            "margin": null,
             "verdict": "unmeasured",
             "reason": reason.unwrap_or_else(|| "not measured".into()),
         }),
     }
 }
 
-/// The range check.
+/// The range check; `span_s` is the clip's length.
 pub fn range_check(
     model: &OpcamModel,
-    m: &Measured,
     q: &Quantities,
     scale: Option<&Scale>,
+    span_s: f64,
 ) -> Value {
-    let pairs = framing_pairs(q, scale);
+    let pairs = batter_reframes(q, scale);
     let fits: Vec<_> = q.hold_fits.iter().flatten().collect();
-    let pitch: Vec<&FramingStart> = q.framings.iter().filter(|f| f.pitch).collect();
+    let width_ft = |f: &FramingStart| scale.map(|s| 1920.0 * s.ft_per_px0 / f.pose.scale());
     let offs: Vec<(f64, f64, f64)> = q
         .returns
         .iter()
@@ -131,16 +173,22 @@ pub fn range_check(
         v.into_iter()
             .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
     };
-    let span_h = m.frames.len() as f64 * m.dt / 3600.0;
+    let span_h = span_s / 3600.0;
     let mut rows = Vec::new();
     let mut left = Vec::new();
+    let mut at_edge = Vec::new();
     for p in &model.params {
         if !p.judged {
             continue;
         }
         let key = p.key();
         let no_scale = || Some("no scale: pass --frame-width-ft".to_owned());
-        let few_framings = || Some("fewer than 2 pitch framings in one connected run".to_owned());
+        let few_framings = || {
+            Some(
+                "fewer than 2 batters' framings (holds a reframe leads to) in one connected run"
+                    .to_owned(),
+            )
+        };
         let (measured, reason): (Option<f64>, Option<String>) = match key.as_str() {
             "reframe.pan_offset_ft" | "reframe.tilt_offset_ft" => {
                 if pairs.is_empty() {
@@ -149,11 +197,19 @@ pub fn range_check(
                     (None, no_scale())
                 } else {
                     let tilt = key.ends_with("tilt_offset_ft");
+                    if !tilt {
+                        rows.push(json!({
+                            "key": "reframe offsets between batters (pan_ft, tilt_ft)",
+                            "holds": pairs.iter().map(|r| [r.0, r.1]).collect::<Vec<_>>(),
+                            "measured": pairs.iter().map(|r| r.4.map(|f| [r.2 * f, r.3 * f])).collect::<Vec<_>>(),
+                            "note": "hold start to hold start between consecutive batters' framings; judged on the largest",
+                        }));
+                    }
                     (
                         maxf(
                             pairs
                                 .iter()
-                                .filter_map(|(_, _, x, y, ft)| {
+                                .filter_map(|(_, _, x, y, ft, _)| {
                                     ft.map(|f| (if tilt { *y } else { *x }).abs() * f)
                                 })
                                 .collect(),
@@ -163,37 +219,32 @@ pub fn range_check(
                 }
             }
             "zoom.frame_width_ft" => {
-                if pitch.is_empty() {
+                if q.batter_framings.is_empty() {
                     (None, Some("no framing".into()))
-                } else if let Some(s) = scale {
-                    let w: Vec<f64> = pitch
-                        .iter()
-                        .map(|f| 1920.0 * s.ft_per_px0 / f.pose.scale())
-                        .collect();
+                } else if scale.is_some() {
+                    let w: Vec<f64> = q.batter_framings.iter().filter_map(width_ft).collect();
                     let (lo, hi) = (
                         w.iter().copied().fold(f64::INFINITY, f64::min),
                         w.iter().copied().fold(0.0, f64::max),
                     );
-                    // Judged on the narrowest and the widest framing.
+                    // Judged on the narrowest and the widest batter's framing.
                     let v = if lo < p.lo { lo } else { hi };
-                    rows.push(json!({ "key": "zoom.frame_width_ft (narrowest, widest)", "measured": [lo, hi] }));
+                    rows.push(json!({
+                        "key": "zoom.frame_width_ft (narrowest, widest)",
+                        "measured": [lo, hi],
+                        "batter_framings": w,
+                        "every_framing_group": q.framings.iter().filter_map(width_ft).collect::<Vec<_>>(),
+                        "note": "judged on the holds that start each batter; every framing group's width (returns that land outside the framing they left included) is informational",
+                    }));
                     (Some(v), None)
                 } else {
                     (None, no_scale())
                 }
             }
-            "zoom.step" => {
-                if pairs.is_empty() {
-                    (None, few_framings())
-                } else {
-                    let s: Vec<f64> = pitch.iter().map(|f| f.pose.scale()).collect();
-                    let (lo, hi) = (
-                        s.iter().copied().fold(f64::INFINITY, f64::min),
-                        s.iter().copied().fold(0.0, f64::max),
-                    );
-                    (Some(hi / lo), None)
-                }
-            }
+            "zoom.step" => match maxf(pairs.iter().map(|r| r.5).collect()) {
+                Some(s) => (Some(s), None),
+                None => (None, few_framings()),
+            },
             "return.spread_pan_tilt_fw" => match sp {
                 Some((pt, _)) => (Some(pt), None),
                 None => (None, Some(format!("fewer than 2 returns ({})", offs.len()))),
@@ -269,17 +320,21 @@ pub fn range_check(
             ),
             _ => (None, Some("no measure for this row".into())),
         };
-        let row = verdict_row(&key, &p.row, &p.unit, p.lo, p.hi, measured, reason);
+        let row = verdict_row(&key, &p.row, &p.unit, (p.lo, p.hi), measured, reason);
+        let brief = json!({ "key": key, "measured": measured, "range": [p.lo, p.hi], "margin": row["margin"], "outside_by": row["outside_by"] });
         if row["verdict"] == "outside" {
-            left.push(json!({ "key": key, "measured": measured, "range": [p.lo, p.hi], "outside_by": row["outside_by"] }));
+            left.push(brief);
+        } else if row["verdict"] == "at_edge" {
+            at_edge.push(brief);
         }
         rows.push(row);
     }
     json!({
-        "note": "a report, not a pass/fail test: the verdicts never change the exit code",
+        "note": "a report, not a pass/fail test: the verdicts never change the exit code; at_edge = beyond the range by no more than the measurement margin (the quantity's recovery tolerance at that bound), outside = beyond by more",
         "rows": rows,
         "inside_every_range": left.is_empty(),
         "ranges_left": left,
+        "ranges_at_edge": at_edge,
     })
 }
 
@@ -471,8 +526,8 @@ pub fn recover(
         "reframe.pan_offset_ft",
         Some(nominal("reframe.pan_offset_ft")),
         pan_ft,
-        0.05,
-        0.02,
+        tol("reframe.pan_offset_ft").0,
+        tol("reframe.pan_offset_ft").1,
         two_hands,
         ft_note,
     ));
@@ -480,8 +535,8 @@ pub fn recover(
         "reframe.tilt_offset_ft",
         Some(nominal("reframe.tilt_offset_ft")),
         tilt_ft,
-        0.05,
-        0.02,
+        tol("reframe.tilt_offset_ft").0,
+        tol("reframe.tilt_offset_ft").1,
         two_hands,
         ft_note,
     ));
@@ -493,8 +548,8 @@ pub fn recover(
                 &format!("zoom.framing_width_ft.{name}"),
                 Some(tr.nominal[h].width_ft),
                 w,
-                0.0,
-                0.01,
+                tol("zoom.frame_width_ft").0,
+                tol("zoom.frame_width_ft").1,
                 present,
                 "the framing's fitted start width at the plate",
             ));
@@ -503,8 +558,8 @@ pub fn recover(
             "zoom.step",
             Some(tr.nominal[0].width_ft / tr.nominal[1].width_ft),
             step,
-            0.0,
-            0.01,
+            tol("zoom.step").0,
+            tol("zoom.step").1,
             two_hands,
             "right-handed width over left-handed width",
         ));
@@ -536,8 +591,8 @@ pub fn recover(
         "return.spread_pan_tilt_fw",
         gs.map(|g| g.0),
         ms.map(|m| m.0),
-        0.1,
-        0.10,
+        tol("return.spread_pan_tilt_fw").0,
+        tol("return.spread_pan_tilt_fw").1,
         has_returns,
         &ret_note,
     ));
@@ -545,8 +600,8 @@ pub fn recover(
         "return.spread_zoom",
         gs.map(|g| g.1),
         ms.map(|m| m.1),
-        0.1,
-        0.10,
+        tol("return.spread_zoom").0,
+        tol("return.spread_zoom").1,
         has_returns,
         &format!("nominal sigma {} %", nominal("return.spread_zoom")),
     ));
@@ -600,8 +655,8 @@ pub fn recover(
         "corrections.drift_px",
         mean(&gd),
         mean(&md),
-        1.0,
-        0.10,
+        tol("corrections.drift_px").0,
+        tol("corrections.drift_px").1,
         has,
         &c_note,
     ));
@@ -609,8 +664,8 @@ pub fn recover(
         "corrections.rate_px_s (realised peak)",
         mean(&gp),
         mean(&mp),
-        3.0,
-        0.15,
+        tol("corrections.rate_px_s").0,
+        tol("corrections.rate_px_s").1,
         has,
         &c_note,
     ));
@@ -618,8 +673,8 @@ pub fn recover(
         "corrections.zoom_creep (|%|)",
         mean(&gc),
         mean(&mc),
-        0.1,
-        0.0,
+        tol("corrections.zoom_creep").0,
+        tol("corrections.zoom_creep").1,
         has,
         &c_note,
     ));
@@ -630,8 +685,8 @@ pub fn recover(
         "shake.amplitude_px",
         g_shake,
         rms(&shake_m),
-        0.15,
-        0.15,
+        tol("shake.amplitude_px").0,
+        tol("shake.amplitude_px").1,
         has,
         &format!(
             "realised RMS over the matched hold frames of the shake plus the shimmer's global translation (both global image motion besides the move); nominal shake {} px",
@@ -642,8 +697,8 @@ pub fn recover(
         "shake.frequency_hz",
         Some(nominal("shake.frequency_hz")),
         q.shake_hz,
-        0.5,
-        0.15,
+        tol("shake.frequency_hz").0,
+        tol("shake.frequency_hz").1,
         has && g_shake.is_some_and(|a| a >= SHAKE_FREQ_FROM_PX),
         "judged when the realised amplitude is at least 0.3 px",
     ));
@@ -659,8 +714,8 @@ pub fn recover(
         "shimmer.displacement_px",
         g_shim,
         q.shimmer.as_ref().map(|s| s.displacement_px).or(Some(0.0)),
-        0.1,
-        0.25,
+        tol("shimmer.displacement_px").0,
+        tol("shimmer.displacement_px").1,
         true,
         &format!(
             "realised RMS over the hold frames; nominal {} px",
@@ -671,8 +726,8 @@ pub fn recover(
         "shimmer.correlation_px",
         Some(nominal("shimmer.correlation_px")),
         q.shimmer.as_ref().map(|s| s.correlation_px),
-        SHIMMER_LENGTH_ABS_PX,
-        0.30,
+        tol("shimmer.correlation_px").0,
+        tol("shimmer.correlation_px").1,
         shape,
         "judged when the realised displacement is at least 0.2 px",
     ));
@@ -680,8 +735,8 @@ pub fn recover(
         "shimmer.frequency_hz",
         Some(nominal("shimmer.frequency_hz")),
         q.shimmer_hz,
-        0.3,
-        0.25,
+        tol("shimmer.frequency_hz").0,
+        tol("shimmer.frequency_hz").1,
         shape,
         "judged when the realised displacement is at least 0.2 px",
     ));

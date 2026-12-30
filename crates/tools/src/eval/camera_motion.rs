@@ -252,6 +252,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                     "recovery_ok": r.recovery_ok(),
                     "inside_every_range": r.json["range_check"]["inside_every_range"],
                     "ranges_left": r.json["range_check"]["ranges_left"],
+                    "ranges_at_edge": r.json["range_check"]["ranges_at_edge"],
                     "recovery": r.json["recovery"]["rows"],
                     "failed": r.json["recovery"]["failed"],
                 }));
@@ -349,7 +350,7 @@ pub fn run_clip(
         (None, None) => None,
     };
     let q = measure_quantities(&m);
-    let range = recovery::range_check(model, &m, &q, scale.as_ref());
+    let range = recovery::range_check(model, &q, scale.as_ref(), m.frames.len() as f64 * m.dt);
     let rec = truth.map(|t| recovery::recover(t, &m, &q, scale.as_ref(), threads));
     let json = report_json(
         video,
@@ -402,6 +403,9 @@ pub struct Quantities {
     pub shake_rms: Option<f64>,
     pub shake_spectrum: (Vec<f64>, Vec<f64>),
     pub framings: Vec<FramingStart>,
+    /// The hold that starts each batter ([`batter_holds`]), in clip order;
+    /// `group` is the hold's framing group.
+    pub batter_framings: Vec<FramingStart>,
     pub returns: Vec<ReturnOffset>,
     pub shimmer: Option<ShimmerFit>,
     pub shimmer_hz: Option<f64>,
@@ -425,6 +429,48 @@ pub fn spread(offsets: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
         .sqrt();
     let z = (offsets.iter().map(|o| o.2 * o.2).sum::<f64>() / n).sqrt();
     Some((100.0 * pt, 100.0 * z))
+}
+
+/// The holds that start a batter, from the image alone: the clip's first
+/// hold, then every hold a reframe leads to from the hold before, unless
+/// that reframe goes out and comes back (its farthest registered frame from
+/// the hold it leaves is further than the hold it lands at by more than
+/// [`segment::FRAMING_OFFSET_FW`] of the frame width, in
+/// [`segment::motion_size`]). Such a reframe is a return that landed
+/// outside the framing it left (a sloppy return, not a batter change): the
+/// excursion goes 0.3 frame widths aside and back, a reframe between
+/// batters moves straight. Whips and the holds they reach are skipped.
+pub fn batter_holds(seg: &segment::Segmentation, track: &segment::Track) -> Vec<usize> {
+    let mut out = Vec::new();
+    if seg.holds.is_empty() {
+        return out;
+    }
+    out.push(0);
+    for t in &seg.transitions {
+        if t.label != Label::Reframe {
+            continue;
+        }
+        let (Some(a), Some(b)) = (t.from_hold, t.to_hold) else {
+            continue;
+        };
+        let (Some((ca, end)), Some((cb, land))) =
+            (track[seg.holds[a].end], track[seg.holds[b].start])
+        else {
+            continue;
+        };
+        let size = |p: &Similarity| segment::relative(&end, p).map(|r| segment::motion_size(&r));
+        let Some(landed) = (ca == cb).then(|| size(&land)).flatten() else {
+            continue;
+        };
+        let farthest = (t.start..=t.end)
+            .filter_map(|f| track[f].filter(|(c, _)| *c == ca))
+            .filter_map(|(_, p)| size(&p))
+            .fold(0.0, f64::max);
+        if farthest <= landed + segment::FRAMING_OFFSET_FW * 1920.0 {
+            out.push(b);
+        }
+    }
+    out
 }
 
 fn hold_series(m: &Measured, h: &segment::Hold) -> Option<(HoldSeries, Similarity, usize)> {
@@ -494,32 +540,35 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
         .iter()
         .map(|h| (h.start as f64 * m.dt, h.end as f64 * m.dt))
         .collect();
-    // Framings: first hold of each group.
-    let mut framings = Vec::new();
-    for g in 0..m.seg.groups {
-        let Some(hi) = holds.iter().position(|h| h.group == g) else {
-            continue;
-        };
+    // A hold's shake-free start pose.
+    let start = |hi: usize| -> Option<FramingStart> {
         let (Some((s, first, comp)), Some(fit)) = (&series[hi], &fits[hi]) else {
-            continue;
+            return None;
         };
-        let t0 = s.t[0];
-        let (x, y, ls) = fit.at(t0);
-        let pose = quantities::pose_from_fit(first, x, y, ls);
+        let (x, y, ls) = fit.at(s.t[0]);
         let entered = m
             .seg
             .transitions
             .iter()
             .find(|t| t.to_hold == Some(hi))
             .map(|t| t.label);
-        framings.push(FramingStart {
-            group: g,
+        Some(FramingStart {
+            group: holds[hi].group,
             hold: hi,
             component: *comp,
-            pose,
+            pose: quantities::pose_from_fit(first, x, y, ls),
             pitch: !matches!(entered, Some(Label::Whip)),
-        });
-    }
+        })
+    };
+    // Framings: first hold of each group.
+    let framings: Vec<FramingStart> = (0..m.seg.groups)
+        .filter_map(|g| holds.iter().position(|h| h.group == g))
+        .filter_map(start)
+        .collect();
+    let batter_framings: Vec<FramingStart> = batter_holds(&m.seg, &m.track)
+        .into_iter()
+        .filter_map(start)
+        .collect();
     // Returns.
     let mut returns = Vec::new();
     for (ti, t) in m.seg.transitions.iter().enumerate() {
@@ -584,6 +633,7 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
         shake_rms,
         shake_spectrum: (freqs, power),
         framings,
+        batter_framings,
         returns,
         shimmer,
         shimmer_hz,
@@ -1014,6 +1064,26 @@ pub fn framing_pairs(
     out
 }
 
+/// The reframes between consecutive batters' framings of one component,
+/// hold start to hold start: `(hold a, hold b, pan px, tilt px (up), ft per
+/// px of a, width ratio (>= 1))`.
+pub fn batter_reframes(
+    q: &Quantities,
+    scale: Option<&Scale>,
+) -> Vec<(usize, usize, f64, f64, Option<f64>, f64)> {
+    q.batter_framings
+        .windows(2)
+        .filter(|w| w[0].component == w[1].component)
+        .filter_map(|w| {
+            let (a, b) = (&w[0], &w[1]);
+            let (x, y) = segment::relative(&a.pose, &b.pose)?.aim_offset()?;
+            let ft = scale.map(|s| s.ft_per_px0 / a.pose.scale());
+            let r = b.pose.scale() / a.pose.scale();
+            Some((a.hold, b.hold, x, -y, ft, r.max(1.0 / r)))
+        })
+        .collect()
+}
+
 fn measured_json(m: &Measured, q: &Quantities, scale: Option<&Scale>) -> Value {
     let pairs = framing_pairs(q, scale);
     let fits: Vec<&HoldFit> = q.hold_fits.iter().flatten().collect();
@@ -1158,8 +1228,10 @@ fn clip_summary(j: &Value) -> String {
         fmt_opt(&m["corrections"]["zoom_creep_pct_mean_abs"], 3),
     ));
     s.push_str(&format!(
-        "  range check: inside every range {}; left: {}\n",
-        j["range_check"]["inside_every_range"], j["range_check"]["ranges_left"]
+        "  range check: inside every range {}; left: {}; at edge: {}\n",
+        j["range_check"]["inside_every_range"],
+        j["range_check"]["ranges_left"],
+        j["range_check"]["ranges_at_edge"]
     ));
     let r = &j["recovery"];
     if r["ran"].as_bool() == Some(true) {
@@ -1206,10 +1278,19 @@ fn manifest_summary(root: &Value) -> String {
             "FAIL"
         }
     );
+    let keys = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|r| r["key"].as_str().unwrap_or("").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     if let Some(clips) = root["clips"].as_array() {
         for c in clips {
             s.push_str(&format!(
-                "  {:<28} recovery {:<4} inside every range {} failed {}\n",
+                "  {:<28} recovery {:<4} inside every range {} outside {:?} at edge {:?} failed {}\n",
                 c["path"].as_str().unwrap_or(""),
                 if c["recovery_ok"].as_bool() == Some(true) {
                     "ok"
@@ -1217,6 +1298,8 @@ fn manifest_summary(root: &Value) -> String {
                     "FAIL"
                 },
                 c["inside_every_range"],
+                keys(&c["ranges_left"]),
+                keys(&c["ranges_at_edge"]),
                 c["failed"]
             ));
         }
