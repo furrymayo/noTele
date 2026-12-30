@@ -1568,16 +1568,48 @@ mod tests {
         }
     }
 
-    /// One host tick: sleeps to `next`, captures, returns the info, how
-    /// long the capture call itself took and how late the tick woke (the
-    /// host's own scheduling, for the real-time tests' diagnosis).
+    /// One judged tick's timing, for the real-time tests' diagnosis
+    /// (D-070 (d)).
+    #[derive(Clone, Copy, Debug, Default)]
+    struct TickTime {
+        /// How far past its deadline the tick already was when the ticker
+        /// went to sleep: the previous capture overran (or the backlog
+        /// from an earlier overrun). Zero for a tick on time.
+        overdue: Duration,
+        /// How far past its deadline the tick woke (includes `overdue`).
+        late: Duration,
+        /// How long the capture call took.
+        call: Duration,
+    }
+
+    impl TickTime {
+        /// Sleeps to `next` and measures how overdue and how late the
+        /// tick is; `call` is filled in by the caller.
+        fn sleep(next: Instant) -> TickTime {
+            let overdue = Instant::now().saturating_duration_since(next);
+            sleep_to(next);
+            TickTime {
+                overdue,
+                late: next.elapsed(),
+                call: Duration::ZERO,
+            }
+        }
+
+        /// The host's own scheduling: how much later than it went to sleep
+        /// the tick woke past its deadline.
+        fn wake_delay(&self) -> Duration {
+            self.late.saturating_sub(self.overdue)
+        }
+    }
+
+    /// One host tick: sleeps to `next`, captures, returns the info and the
+    /// tick's timing (for the real-time tests' diagnosis).
     fn tick_timed(
         input: &mut LiveInput,
         b: &mut Bufs,
         next: &mut Instant,
-    ) -> (CaptureInfo, Duration, Duration) {
-        sleep_to(*next);
-        let late = next.elapsed();
+    ) -> (CaptureInfo, TickTime) {
+        let mut tt = TickTime::sleep(*next);
         *next += P;
         let t0 = Instant::now();
         let info = input
@@ -1591,32 +1623,110 @@ mod tests {
                 2 * P,
             )
             .unwrap();
-        (info, t0.elapsed(), late)
+        tt.call = t0.elapsed();
+        (info, tt)
     }
 
     fn tick(input: &mut LiveInput, b: &mut Bufs, next: &mut Instant) -> CaptureInfo {
         tick_timed(input, b, next).0
     }
 
+    /// What the sender did, read from the input trace's sink-pad records,
+    /// which see every frame before the `appsink` can drop one.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct SenderTrace {
+        /// How late a frame reached the sink against the sender's own
+        /// clock, at worst, relative to the earliest frame of the window
+        /// (the spread of arrival minus PTS).
+        late: Duration,
+        /// Jumps in the sender's PTS at the sink pad: the sender's own
+        /// gaps, never the receive side's.
+        gaps: u64,
+    }
+
+    /// Which side of a real-time test fell behind (D-070 (d)).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Verdict {
+        /// Capture overran while the sender kept time and every tick
+        /// woke on time.
+        ReceivePath,
+        /// Capture overran while the sender kept time, and ticks also
+        /// woke late.
+        ReceivePathAndScheduling,
+        /// The sender fell behind or dropped, or ticks woke late with no
+        /// overrun.
+        HostLoad,
+        HostKeptTime,
+    }
+
     /// The host's timekeeping during a real-time test, for its messages
-    /// (D-070): stream gaps (the sender, or the ticker for more than four
-    /// frames, fell behind), how late the sender delivered against its own
-    /// clock ([`sender_lateness`]) and the ticks that woke more than half a
-    /// period late. Any one of them is host load or scheduling (the Mac's
-    /// `videotestsrc` delivers 40-55 ms late in bursts even when idle).
-    /// Only reports; judges nothing.
-    fn host_timekeeping(c: &LiveCounts, sender_late: Duration, lates: &[Duration]) -> String {
-        let late = lates.iter().filter(|l| **l > P / 2).count();
-        let worst = lates.iter().max().copied().unwrap_or_default();
-        let verdict = if c.sender_gaps > 0 || sender_late > P / 2 || late > 0 {
-            "HOST LOAD OR SCHEDULING: the test's sender or ticker fell behind, so this run says nothing of the receive path; run the serial step on a quiet Linux host"
-        } else {
-            "host kept time: the sender delivered whole and on its clock and every tick woke on time, so look at the receive path first"
+    /// (D-070 (c), (d)). Pure: `pull_gaps` is `LiveCounts::sender_gaps`
+    /// (gaps at the pull, which include the `appsink`'s own drops while
+    /// capture was away for more than four frames), `period` the ticks'
+    /// period. The sender kept time when it was never more than half a
+    /// frame late and had no gap at the sink pad; the receive path overran
+    /// when a capture call took longer than a period or a tick was already
+    /// overdue when the ticker went to sleep; a late wake is a tick that
+    /// woke more than half a frame after it went to sleep past its
+    /// deadline. Only reports; judges nothing.
+    fn timekeeping(
+        pull_gaps: u64,
+        sender: SenderTrace,
+        ticks: &[TickTime],
+        period: Duration,
+    ) -> (Verdict, String) {
+        let overdue = ticks.iter().filter(|t| !t.overdue.is_zero()).count();
+        let late_wakes = ticks.iter().filter(|t| t.wake_delay() > P / 2).count();
+        let worst_wake = ticks
+            .iter()
+            .map(TickTime::wake_delay)
+            .max()
+            .unwrap_or_default();
+        let longest = ticks.iter().map(|t| t.call).max().unwrap_or_default();
+        let sender_kept = sender.late <= P / 2 && sender.gaps == 0;
+        let overran = longest > period || overdue > 0;
+        let v = match (overran, sender_kept) {
+            (true, true) if late_wakes == 0 => Verdict::ReceivePath,
+            (true, true) => Verdict::ReceivePathAndScheduling,
+            (_, false) => Verdict::HostLoad,
+            (false, true) if late_wakes > 0 || pull_gaps > 0 => Verdict::HostLoad,
+            (false, true) => Verdict::HostKeptTime,
         };
-        format!(
-            "{verdict} (sender gaps {}, sender late by up to {sender_late:?}, ticks woke over P/2 late {late}, latest {worst:?})",
-            c.sender_gaps
+        let text = match v {
+            Verdict::ReceivePath => {
+                "RECEIVE PATH: capture overran while the sender kept time and every tick woke on time; gaps at the pull with none at the sink pad are the appsink dropping behind the overrun, not the sender"
+            }
+            Verdict::ReceivePathAndScheduling => {
+                "RECEIVE PATH AND HOST SCHEDULING: capture overran while the sender kept time, and ticks also woke late; look at the receive path first, then rerun on a quiet Linux host"
+            }
+            Verdict::HostLoad if overran => {
+                "HOST LOAD OR SCHEDULING: the test's sender or ticker fell behind (capture also overran, which load can cause), so this run says little of the receive path; run the serial step on a quiet Linux host"
+            }
+            Verdict::HostLoad => {
+                "HOST LOAD OR SCHEDULING: the test's sender or ticker fell behind, so this run says nothing of the receive path; run the serial step on a quiet Linux host"
+            }
+            Verdict::HostKeptTime => {
+                "host kept time: the sender delivered whole and on its clock, every tick woke on time and no capture overran, so look at the receive path first"
+            }
+        };
+        (
+            v,
+            format!(
+                "{text} (gaps at the pull {pull_gaps}, at the sink pad {}; sender late by up to {:?}; ticks overdue on entry {overdue}, woke late {late_wakes}, latest wake {worst_wake:?}; longest call {longest:?})",
+                sender.gaps, sender.late
+            ),
         )
+    }
+
+    /// [`timekeeping`]'s message for a tick at `period`, reading the
+    /// sender's side from `t` (drains it).
+    fn host_timekeeping(
+        c: &LiveCounts,
+        t: &crate::trace::Trace,
+        ticks: &[TickTime],
+        period: Duration,
+    ) -> String {
+        timekeeping(c.sender_gaps, sender_trace(t), ticks, period).1
     }
 
     /// A trace for a real-time test's diagnosis (D-070): it records the
@@ -1629,25 +1739,132 @@ mod tests {
         crate::trace::Trace::new(8192, mono)
     }
 
-    /// How late a frame reached the sink against the sender's own clock,
-    /// at worst, relative to the earliest frame since the last call (the
-    /// spread of arrival minus PTS; drains the trace). A sender that keeps
-    /// time stays within a fraction of a millisecond; one that fell behind
+    /// The sender's side since the last call, from the sink-pad records
+    /// (drains the trace). A sender that keeps time stays within a
+    /// fraction of a millisecond of its clock; one that fell behind
     /// delivers late and then in a burst, which no stream gap and no late
     /// tick shows.
-    fn sender_lateness(t: &crate::trace::Trace) -> Duration {
+    fn sender_trace(t: &crate::trace::Trace) -> SenderTrace {
         let mut recs = Vec::new();
         t.drain(&mut recs);
-        let (lo, hi) = recs
+        let sink: Vec<_> = recs
             .iter()
             .filter(|r| r.stage == crate::trace::TraceStage::Sink)
+            .collect();
+        let (lo, hi) = sink
+            .iter()
             .map(|r| i128::from(r.mono_ns) - i128::from(r.a))
             .fold((i128::MAX, i128::MIN), |(lo, hi), o| (lo.min(o), hi.max(o)));
-        if lo > hi {
+        let late = if lo > hi {
             Duration::ZERO
         } else {
             Duration::from_nanos(u64::try_from(hi - lo).unwrap_or(u64::MAX))
+        };
+        let gaps = sink
+            .windows(2)
+            .filter(|w| {
+                let idx = |pts: u64| frame_index_at(pts, FORMAT.rate);
+                w[1].a < w[0].a || idx(w[1].a) > idx(w[0].a) + 1
+            })
+            .count() as u64;
+        SenderTrace { late, gaps }
+    }
+
+    /// The verdict's rules on pure inputs (D-070 (d)), so a receive-path
+    /// fault can never read as host load again (rayleigh's r1 probe:
+    /// capture sleeping 90 ms in every 15th call, sender 22-44 µs late).
+    #[test]
+    fn timekeeping_verdict_names_the_side_that_fell_behind() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let on_time = TickTime {
+            overdue: Duration::ZERO,
+            late: us(40),
+            call: ms(4),
+        };
+        let clean = SenderTrace {
+            late: us(30),
+            gaps: 0,
+        };
+        // A 95 ms capture, then the backlog: four ticks already overdue on
+        // entry, each waking at once.
+        let mut overrun = vec![on_time; 14];
+        overrun.push(TickTime {
+            call: ms(95),
+            ..on_time
+        });
+        for d in [78, 62, 45, 28] {
+            overrun.push(TickTime {
+                overdue: ms(d),
+                late: ms(d) + us(5),
+                call: ms(4),
+            });
         }
+        overrun.extend([on_time; 10]);
+        let (v, text) = timekeeping(8, clean, &overrun, P);
+        assert_eq!(v, Verdict::ReceivePath, "{text}");
+        assert!(text.starts_with("RECEIVE PATH:"), "{text}");
+        assert!(text.contains("longest call 95ms"), "{text}");
+        assert!(text.contains("overdue on entry 4, woke late 0"), "{text}");
+        // An overrun shows by a long call alone, too (the half-rate test's
+        // 2P period absorbs a short one).
+        let mut long_call = vec![on_time; 10];
+        long_call[3].call = ms(25);
+        assert_eq!(
+            timekeeping(0, clean, &long_call, 2 * P).0,
+            Verdict::HostKeptTime
+        );
+        assert_eq!(timekeeping(0, clean, &long_call, P).0, Verdict::ReceivePath);
+        long_call[3].call = ms(70);
+        assert_eq!(
+            timekeeping(0, clean, &long_call, 2 * P).0,
+            Verdict::ReceivePath
+        );
+        // Late wakes with no overrun: the host's scheduling.
+        let mut late = vec![on_time; 30];
+        for t in late.iter_mut().step_by(7) {
+            t.late = ms(20);
+        }
+        let (v, text) = timekeeping(0, clean, &late, P);
+        assert_eq!(v, Verdict::HostLoad, "{text}");
+        assert!(text.starts_with("HOST LOAD OR SCHEDULING:"), "{text}");
+        assert!(text.contains("woke late 5"), "{text}");
+        // An overrun with late wakes as well names both.
+        let mut both = overrun.clone();
+        both[2].late = ms(20);
+        assert_eq!(
+            timekeeping(8, clean, &both, P).0,
+            Verdict::ReceivePathAndScheduling
+        );
+        // The sender fell behind (late, or its own gaps at the sink pad):
+        // host load, whatever the capture did.
+        for sender in [
+            SenderTrace {
+                late: ms(25),
+                gaps: 0,
+            },
+            SenderTrace {
+                late: us(30),
+                gaps: 2,
+            },
+        ] {
+            let (v, text) = timekeeping(8, sender, &overrun, P);
+            assert_eq!(v, Verdict::HostLoad, "{text}");
+            assert!(text.contains("capture also overran"), "{text}");
+            assert_eq!(
+                timekeeping(0, sender, &[on_time; 30], P).0,
+                Verdict::HostLoad
+            );
+        }
+        // Gaps at the pull with nothing else wrong still never read as clean.
+        assert_eq!(
+            timekeeping(1, clean, &[on_time; 30], P).0,
+            Verdict::HostLoad
+        );
+        // All clean.
+        let (v, text) = timekeeping(0, clean, &[on_time; 120], P);
+        assert_eq!(v, Verdict::HostKeptTime, "{text}");
+        assert!(text.starts_with("host kept time"), "{text}");
     }
 
     fn wait_receiving(h: &SourceHandle) {
@@ -1807,16 +2024,14 @@ mod tests {
         // queue primes); only the steady state is judged below.
         let primed = h.counts();
         // The sender's timekeeping is judged over the same window.
-        let _ = sender_lateness(&trace);
+        let _ = sender_trace(&trace);
         let mut valid = 0;
-        let mut calls: Vec<Duration> = Vec::with_capacity(120);
-        let mut lates: Vec<Duration> = Vec::with_capacity(120);
+        let mut ticks: Vec<TickTime> = Vec::with_capacity(120);
         let mut audio_total = 0u64;
         let mut seqs = Vec::new();
         for _ in 0..120 {
-            let (info, took, late) = tick_timed(&mut input, &mut b, &mut next);
-            calls.push(took);
-            lates.push(late);
+            let (info, tt) = tick_timed(&mut input, &mut b, &mut next);
+            ticks.push(tt);
             if info.signal == SignalStatus::Valid {
                 valid += 1;
                 assert_eq!(info.source_bit_depth, 8);
@@ -1825,18 +2040,19 @@ mod tests {
             seqs.push(info.device_sequence);
         }
         let c = h.counts();
+        let mut calls: Vec<Duration> = ticks.iter().map(|t| t.call).collect();
         calls.sort();
         let (median_call, max_call) = (calls[calls.len() / 2], calls[calls.len() - 1]);
-        let host = host_timekeeping(&c, sender_lateness(&trace), &lates);
+        let host = host_timekeeping(&c, &trace, &ticks, P);
         println!(
             "120 ticks: {valid} valid, counts {c:?}, call median {median_call:?} longest {max_call:?}; {host}"
         );
-        // D-070: a stream gap means the sender, or the ticker for more than
-        // four frames, fell behind, which is host load and says nothing of
-        // the synchroniser. Checked first so such a run fails with that
-        // name, never passes or fails as a receive-path result.
+        // D-070: a gap at the pull means the sender fell behind, or capture
+        // was away for more than four frames (the ticker late, or capture
+        // overran: D-070 (d)). Checked first so such a run fails under the
+        // verdict's name, never passes or fails as a count result.
         if strict() {
-            assert_eq!(c.sender_gaps, 0, "{host}: {c:?}");
+            assert_eq!(c.sender_gaps, 0, "gaps at the pull: {host}: {c:?}");
         }
         assert!(valid >= 110, "{valid} valid of 120: {c:?}; {host}");
         assert!(c.frames_8bit >= 1 && c.frames_10bit == 0, "{c:?}");
@@ -1889,11 +2105,11 @@ mod tests {
         let mut b = Bufs::new(0);
         let mut next = Instant::now();
         let mut seen: Vec<SignalStatus> = Vec::new();
-        let mut lates: Vec<Duration> = Vec::with_capacity(120);
+        let mut ticks: Vec<TickTime> = Vec::with_capacity(120);
         for _ in 0..120 {
-            let (info, _, late) = tick_timed(&mut input, &mut b, &mut next);
+            let (info, tt) = tick_timed(&mut input, &mut b, &mut next);
             seen.push(info.signal);
-            lates.push(late);
+            ticks.push(tt);
         }
         let valid = seen.iter().filter(|s| **s == SignalStatus::Valid).count();
         let first_valid = seen.iter().position(|s| *s == SignalStatus::Valid).unwrap();
@@ -1902,7 +2118,7 @@ mod tests {
             .rposition(|s| *s == SignalStatus::Valid)
             .unwrap();
         let c = h.counts();
-        let host = host_timekeeping(&c, sender_lateness(&trace), &lates);
+        let host = host_timekeeping(&c, &trace, &ticks, P);
         println!("stop: {valid} valid, {c:?}; {host}");
         // 30 frames (fewer ticks in a slow debug build, where several arrive
         // per tick) plus two held ticks, then black to the end.
@@ -2014,16 +2230,16 @@ mod tests {
         let mut b = Bufs::new(0);
         wait_receiving(&h);
         std::thread::sleep(Duration::from_millis(200));
-        let _ = sender_lateness(&trace);
+        let _ = sender_trace(&trace);
         // Ticks at half rate: every capture finds about two frames queued.
         let mut seqs = Vec::new();
         let mut valid = 0;
-        let mut lates = Vec::with_capacity(30);
+        let mut ticks = Vec::with_capacity(30);
         let mut next = Instant::now();
         for _ in 0..30 {
-            sleep_to(next);
-            lates.push(next.elapsed());
+            let mut tt = TickTime::sleep(next);
             next += 2 * P;
+            let t0 = Instant::now();
             let info = input
                 .capture(
                     FrameBufMut {
@@ -2035,6 +2251,8 @@ mod tests {
                     P,
                 )
                 .unwrap();
+            tt.call = t0.elapsed();
+            ticks.push(tt);
             if info.signal == SignalStatus::Valid {
                 valid += 1;
             }
@@ -2042,11 +2260,11 @@ mod tests {
         }
         let c = h.counts();
         let s = h.status();
-        let host = host_timekeeping(&c, sender_lateness(&trace), &lates);
+        let host = host_timekeeping(&c, &trace, &ticks, 2 * P);
         println!("half-rate ticks: {valid} valid, {seqs:?} {c:?} {s:?}; {host}");
         if strict() {
             // The synchroniser's discards are not sender gaps (D-070).
-            assert_eq!(c.sender_gaps, 0, "{host}: {c:?}");
+            assert_eq!(c.sender_gaps, 0, "gaps at the pull: {host}: {c:?}");
         }
         // One frame in two is discarded and shows as a sequence gap.
         assert!(c.discarded >= 15, "{c:?}; {host}");
