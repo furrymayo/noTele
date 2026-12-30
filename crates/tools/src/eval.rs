@@ -98,7 +98,8 @@ pub const USAGE: &str = "\
 eval synline <SYN-P1 dir | MANIFEST.json | synth clip dir> [--clip <sub-suite/name>]...
              [--threads <n>] [--contact-sheet <file.ppm>]
 eval acc-real --hand --venue <venue.toml> --annotations <DIR>
-eval fileio [--out <dir>] [--keep]   (needs --features fileio)";
+eval fileio [--out <dir>] [--keep]   (needs --features fileio)
+eval plane --sport <file> [--preset <name>] [--graphics <file>] [--reduced]";
 
 pub fn main(args: &[String]) -> Result<bool, String> {
     match args.first().map(String::as_str) {
@@ -107,6 +108,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         Some("fileio") => crate::fileio::main(&args[1..]),
         Some("matte") => crate::matte::eval::main(&args[1..]),
         Some("logo") => crate::logo::eval_main(&args[1..]),
+        Some("plane") => crate::plane::eval_main(&args[1..]),
         Some("wrong") => crate::fixedgate::wrong_main(&args[1..]),
         Some("still") => crate::fixedgate::still_main(&args[1..]),
         Some("confcal") => crate::fixedgate::confcal_main(&args[1..]),
