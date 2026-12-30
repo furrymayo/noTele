@@ -10,7 +10,8 @@
 //! body: [`body::NONE`] nothing; [`body::STATUS`] a [`VcoreStatus`] (status,
 //! the mix commands and a successful select); [`body::SOURCES`] `u32 count`
 //! then `count` × (`str name, str url`) (a successful list); [`body::TEXT`]
-//! a string (the reason of a [`result::FAILED`]). Every 100 ms each client
+//! a string (the reason of a [`result::FAILED`]); [`body::RT`] the RT
+//! monitor's report ([`command::RT_STATUS`], D-075). Every 100 ms each client
 //! that has sent a request also gets `MsgKind::VIDEO_COUNTERS` (newest
 //! wins): `u64 run, 16 x u64 counters`.
 //!
@@ -74,6 +75,10 @@ fn status_of(h: &CoreHandle) -> VcoreStatus {
 /// What a request gets: a reply now, or (a list while discovery is
 /// younger than [`LIST_WAIT`]) a reply once discovery has had that long.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per request, on the non-real-time control thread"
+)]
 pub enum Answer {
     Now(Reply),
     /// Ask again with [`list_reply`] at this instant.
@@ -102,6 +107,9 @@ pub fn handle_request(h: &CoreHandle, req: &Request) -> Answer {
     let mut reply = Reply::new(req.request_id, result::OK);
     match req.command {
         command::STATUS => reply.status = Some(status_of(h)),
+        // The RT monitor's newest report (D-075): served from its snapshot,
+        // never from the RT threads.
+        command::RT_STATUS => reply.rt = Some(h.rt_report()),
         command::MIX_ENABLE => {
             h.set_mix_enabled(true);
             reply.status = Some(status_of(h));
@@ -335,6 +343,30 @@ pub fn request_once(
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// An RT report (D-075) as `key=value` lines, then one line per thread:
+/// `thread=<name>\ttid=<n>\twant=<p>\t<outcome>\t<detail>`.
+pub fn rt_text(r: &notele_ipc::rtmon::RtReport) -> String {
+    use std::fmt::Write as _;
+    let mut t = String::new();
+    let _ = writeln!(t, "rt_state={}", r.state.as_str());
+    let _ = writeln!(t, "rt_policy={}", r.policy.as_str());
+    let _ = writeln!(t, "rt_required={}", r.required);
+    let _ = writeln!(t, "rt_xcpu={}", r.xcpu);
+    let _ = writeln!(t, "rt_transitions={}", r.transitions);
+    for th in &r.threads {
+        let _ = writeln!(
+            t,
+            "thread={}\ttid={}\twant={}\t{}\t{}",
+            th.name,
+            th.tid,
+            th.want,
+            th.outcome.as_str(),
+            th.detail
+        );
+    }
+    t
 }
 
 /// A status as `key=value` lines, for people and scripts.

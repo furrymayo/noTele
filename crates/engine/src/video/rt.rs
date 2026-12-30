@@ -17,6 +17,8 @@ use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use notele_ipc::rtmon::RtSys;
+
 use super::config::{RtConfig, RtPolicy};
 
 thread_local! {
@@ -103,7 +105,12 @@ pub struct RtSetup {
 impl RtSetup {
     /// `true` when every requested setting was applied.
     pub fn all_satisfied(&self) -> bool {
-        self.fifo.is_satisfied() && self.pin.is_satisfied() && self.lock_memory.is_satisfied()
+        self.fifo.is_satisfied() && self.others_satisfied()
+    }
+
+    /// `true` when the pin and the memory lock were applied (or not asked).
+    pub fn others_satisfied(&self) -> bool {
+        self.pin.is_satisfied() && self.lock_memory.is_satisfied()
     }
 }
 
@@ -124,16 +131,17 @@ impl fmt::Display for RtSetup {
 /// Applies the `[rt]` settings to the calling thread: `SCHED_FIFO` at the
 /// configured priority (or `SCHED_RR` through `rtkit`, D-075), CPU pinning,
 /// and `mlockall` at most once per process (every later caller sees the
-/// first outcome). Nothing here panics; the caller decides whether a
-/// refusal is fatal (`rt.require`).
-pub fn apply_rt(cfg: &RtConfig) -> RtSetup {
+/// first outcome). The `rtkit` request goes through `sys` (the host, or a
+/// test's fake). Nothing here panics; the caller decides what a refusal
+/// does (`rt.require`, D-035 and D-075).
+pub fn apply_rt(cfg: &RtConfig, sys: &dyn RtSys) -> RtSetup {
     let fifo = match cfg.policy {
         RtPolicy::None => RtOutcome::NotRequested,
         RtPolicy::Fifo => RtOutcome::from_result(notele_ipc::set_thread_fifo(cfg.priority)),
         RtPolicy::Rtkit => RtOutcome::from_result(
             u32::try_from(cfg.priority)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-                .and_then(notele_ipc::rtkit::make_current_thread_realtime),
+                .and_then(|p| sys.make_current_realtime(p)),
         ),
     };
     let pin = if cfg.cpus.is_empty() {
@@ -188,7 +196,7 @@ mod tests {
             require: true,
             input_threads: Vec::new(),
         };
-        let s = apply_rt(&cfg);
+        let s = apply_rt(&cfg, &notele_ipc::rtmon::OsRt);
         assert_eq!(
             s,
             RtSetup {
@@ -218,7 +226,9 @@ mod tests {
             require: false,
             input_threads: Vec::new(),
         };
-        let s = std::thread::spawn(move || apply_rt(&cfg)).join().unwrap();
+        let s = std::thread::spawn(move || apply_rt(&cfg, &notele_ipc::rtmon::OsRt))
+            .join()
+            .unwrap();
         for o in [&s.fifo, &s.pin] {
             assert!(
                 matches!(
