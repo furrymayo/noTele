@@ -597,6 +597,48 @@ def main():
         rc = m.analyse(d)
         text = open(os.path.join(d, "summary.txt")).read()
         check("R7 ... and with exactly one run banner it is accepted, flagged", rc == 0 and "no attempt id" in text, (rc, text[-300:]))
+
+        # D-071 d: the summary names the file input's loop layout (a label
+        # only: the same passing run passes whatever it says); a manifest
+        # without loop_layout was streamed; NDI has no such line.
+        for tag, extra, want in (("cycle", {"loop_layout": "cycle", "loop_bytes": 166267601, "loop_frames": 47353, "loop_on_tmpfs": True},
+                                  "input: file, loop layout cycle"),
+                                 ("stream", {"loop_layout": "stream", "loop_bytes": 230000000000, "loop_frames": 41400, "loop_on_tmpfs": False},
+                                  "input: file, loop layout stream"),
+                                 ("none", {}, "input: file, loop layout stream"),
+                                 ("ndi", {"input_kind": "ndi", "loop_layout": None}, None)):
+            d = run_dir(tmp, f"layout-{tag}", ["control-kill"], 1)
+            with open(os.path.join(d, "manifest.json"), "w") as f:
+                json.dump({"cases": ["control-kill"], "rounds": 1, "attempt": ATTEMPT, **extra}, f)
+            Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                       [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            rc = m.analyse(d)
+            lines = open(os.path.join(d, "summary.txt")).read().splitlines()
+            layout = [ln for ln in lines if ln.startswith("input: ")]
+            check(f"D-071 the loop layout line, manifest {tag}: {want or 'none (NDI)'}, and the run still passes",
+                  rc == 0 and layout == ([want] if want else []), (rc, layout))
+
+        # D-071 h: the output line says the kind used and, when it was
+        # forced, the baseline's own verdict; an auto run's line is as
+        # before, and neither changes a verdict.
+        said = "file: the 60 s baseline with a ProRes HQ file output had 0 late or missed of 5394 output frames"
+        for tag, text, extra, want in (
+                ("auto", said + "\n", {"output_kind": "file", "output_kind_source": "baseline"}, f"output: {said}"),
+                ("forced", said + "\nforced: null (--output-kind null, D-071 h)\n", {"output_kind": "null", "output_kind_source": "forced"},
+                 f"output: null (forced by --output-kind, D-071 h; the baseline said: {said})"),
+                ("old-manifest", said + "\n", {}, f"output: {said}"),
+                ("no-file", None, {}, "output: unknown")):
+            d = run_dir(tmp, f"okind-{tag}", ["control-kill"], 1)
+            with open(os.path.join(d, "manifest.json"), "w") as f:
+                json.dump({"cases": ["control-kill"], "rounds": 1, "attempt": ATTEMPT, **extra}, f)
+            if text is not None:
+                with open(os.path.join(d, "output-kind.txt"), "w") as f:
+                    f.write(text)
+            Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                       [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            rc = m.analyse(d)
+            lines = [ln for ln in open(os.path.join(d, "summary.txt")).read().splitlines() if ln.startswith("output: ")]
+            check(f"D-071 h the output line, {tag}: {want[:60]}..., and the run still passes", rc == 0 and lines == [want], (rc, lines))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if FAILS:
