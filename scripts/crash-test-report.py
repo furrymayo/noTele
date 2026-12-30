@@ -952,11 +952,16 @@ def analyse(run):
         w.writerow(COLUMNS)
         for r in rows:
             w.writerow([fmt(r.get(c)) for c in COLUMNS])
-    kind = ""
+    # output-kind.txt: line 1 the baseline's verdict; with --output-kind
+    # null or file a line "forced: <kind> (...)" after it (D-071 h). A label
+    # only: no rule reads it.
+    kind, forced = "", ""
     p = os.path.join(run, "output-kind.txt")
     if os.path.isfile(p):
         with open(p) as f:
-            kind = f.read().strip()
+            got = f.read().strip().splitlines()
+        kind = got[0].strip() if got else ""
+        forced = next((ln[len("forced: "):].strip() for ln in got[1:] if ln.startswith("forced: ")), "")
     # The input's label only (D-069 f): NDI rounds are judged by the same
     # rules as file rounds. A manifest before D-069 has no input_kind: file.
     input_kind = (manifest or {}).get("input_kind", "file")
@@ -971,7 +976,8 @@ def analyse(run):
         lines.append(f"input: file, loop layout {(manifest or {}).get('loop_layout') or 'stream'}")
     lines += [
         f"host: {platform.system()} {platform.release()}, {os.cpu_count()} CPUs; evidence class: target only when run on the target machine",
-        f"output: {kind or 'unknown'}",
+        f"output: {forced.split()[0]} (forced by --output-kind, D-071 h; the baseline said: {kind or 'unknown'})" if forced
+        else f"output: {kind or 'unknown'}",
         "graphics: the outage (first output frame not fully shown to the first fully shown again, frames.csv) gates at 2 s; "
         "fully shown = the core used the layer and the render's counters prove it full, to the render's 100 ms beat",
         "stale or frozen layers: refused by the core's FrameId and RunId check on every layer (T-IPC), not measured here",

@@ -617,6 +617,28 @@ def main():
             layout = [ln for ln in lines if ln.startswith("input: ")]
             check(f"D-071 the loop layout line, manifest {tag}: {want or 'none (NDI)'}, and the run still passes",
                   rc == 0 and layout == ([want] if want else []), (rc, layout))
+
+        # D-071 h: the output line says the kind used and, when it was
+        # forced, the baseline's own verdict; an auto run's line is as
+        # before, and neither changes a verdict.
+        said = "file: the 60 s baseline with a ProRes HQ file output had 0 late or missed of 5394 output frames"
+        for tag, text, extra, want in (
+                ("auto", said + "\n", {"output_kind": "file", "output_kind_source": "baseline"}, f"output: {said}"),
+                ("forced", said + "\nforced: null (--output-kind null, D-071 h)\n", {"output_kind": "null", "output_kind_source": "forced"},
+                 f"output: null (forced by --output-kind, D-071 h; the baseline said: {said})"),
+                ("old-manifest", said + "\n", {}, f"output: {said}"),
+                ("no-file", None, {}, "output: unknown")):
+            d = run_dir(tmp, f"okind-{tag}", ["control-kill"], 1)
+            with open(os.path.join(d, "manifest.json"), "w") as f:
+                json.dump({"cases": ["control-kill"], "rounds": 1, "attempt": ATTEMPT, **extra}, f)
+            if text is not None:
+                with open(os.path.join(d, "output-kind.txt"), "w") as f:
+                    f.write(text)
+            Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                       [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            rc = m.analyse(d)
+            lines = [ln for ln in open(os.path.join(d, "summary.txt")).read().splitlines() if ln.startswith("output: ")]
+            check(f"D-071 h the output line, {tag}: {want[:60]}..., and the run still passes", rc == 0 and lines == [want], (rc, lines))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if FAILS:

@@ -33,9 +33,11 @@
 #      (sys.csv: memory and io pressure, reclaim, disk rates; vmstat.log;
 #      evict.csv, stream only);
 #   3. a baseline: 60 s with no event and the output a ProRes HQ file in
-#      --out. Zero late or missed output frames: every case writes its
-#      output to a file (deleted after the case); otherwise the output is
-#      `null` and summary.txt says why;
+#      --out. With --output-kind auto (default): zero late or missed output
+#      frames and every case writes its output to a file (deleted after the
+#      case); otherwise the output is `null` and summary.txt says why. With
+#      --output-kind null or file, that is every case's output whatever the
+#      baseline said; the baseline's verdict is still recorded (D-071 h);
 #   4. every case: `systemctl --user start notele.target` (the GPU
 #      keep-alive and the go-live gate come up as units, never by hand),
 #      wait until control would accept TAKE, TAKE the logo through the
@@ -80,6 +82,7 @@
 #          [--input file|ndi] [--trace] [--bin-dir <dir>] [--clip <clip.mov>]
 #          [--out <dir>] [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
 #          [--loop-layout cycle|stream] [--evict on|off] [--idle-s <s>]
+#          [--output-kind auto|null|file]
 #        scripts/crash-test.sh --reanalyse <run dir>
 #   --reanalyse  only the report again on a finished run directory (any
 #              host; starts nothing); a run made before manifest.json existed
@@ -108,6 +111,14 @@
 #              4. It does not apply to cycle (tmpfs pages are not dropped):
 #              no sidecar, and the log says so
 #   --idle-s   the idle case's window in seconds (default 600)
+#   --output-kind  auto (default): every case's output as the baseline
+#              decides (step 3); null or file: that output for every case,
+#              the baseline still run and its verdict recorded. The kind
+#              used and where it came from go to output-kind.txt (line 1 the
+#              baseline's verdict as before, then "forced: <kind>"), the
+#              manifest (output_kind, output_kind_source baseline or forced)
+#              and summary.txt (D-071 h: the first-use workstation's proofs
+#              use null, the output every earlier proof there used)
 #   --input    file (default): the looped clip above. ndi (D-069 f): every
 #              case on live NDI from scripts/hil/ndi-test-sender.py on this
 #              host, sending the same clip from memory (8-bit UYVY, looping),
@@ -168,7 +179,7 @@
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy loop_layout=cycle reanalyse="" idle_s=600 evict=on trace=0
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy loop_layout=cycle output_kind=auto reanalyse="" idle_s=600 evict=on trace=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -182,6 +193,7 @@ while [ $# -gt 0 ]; do
     --prefix) prefix="$2"; shift 2 ;;
     --loop-codec) loop_codec="$2"; shift 2 ;;
     --loop-layout) loop_layout="$2"; shift 2 ;;
+    --output-kind) output_kind="$2"; shift 2 ;;
     --reanalyse) reanalyse="$2"; shift 2 ;;
     --idle-s) idle_s="$2"; shift 2 ;;
     --evict) evict="$2"; shift 2 ;;
@@ -211,6 +223,7 @@ fi
 case "$loop_codec" in copy|prores) ;; *) echo "crash-test: --loop-codec: copy or prores" >&2; exit 2 ;; esac
 case "$evict" in on|off) ;; *) echo "crash-test: --evict: on or off" >&2; exit 2 ;; esac
 case "$loop_layout" in cycle|stream) ;; *) echo "crash-test: --loop-layout: cycle or stream" >&2; exit 2 ;; esac
+case "$output_kind" in auto|null|file) ;; *) echo "crash-test: --output-kind: auto, null or file" >&2; exit 2 ;; esac
 case "$input" in file|ndi) ;; *) echo "crash-test: --input: file or ndi" >&2; exit 2 ;; esac
 cases=""
 for g in $(echo "${only:-default}" | tr ',' ' '); do
@@ -395,6 +408,7 @@ mkdir -p "$out/config" "$out/units" "$out/sock" "$out/gfx" "$out/shows" "$out/ca
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$out/crash-test.log"; }
 log "crash-test: run $run_id, attempt $attempt, $(git -C "$repo" rev-parse --short=12 HEAD 2> /dev/null || echo "revision unknown"), $rounds rounds of: $cases"
 log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
+[ "$output_kind" = auto ] || log "  output kind $output_kind for every case (forced, D-071 h; the baseline still runs)"
 log "  input $input$([ "$input" = ndi ] && echo " (NDI runtime $ndi_dir)"); input trace $([ "$trace" -eq 1 ] && echo "on (<case>/input-trace.csv)" || echo off)"
 if [ "$input" = file ]; then
   if [ "$loop_layout" = cycle ]; then
@@ -1033,8 +1047,29 @@ case "$kind" in
   file*) out_kind=file ;;
   *) out_kind=null ;;
 esac
-log "baseline: $kind -> every case's output is $out_kind"
-echo "$kind" > "$out/output-kind.txt"
+# --output-kind null or file (D-071 h): that kind for every case, the
+# baseline's verdict kept as line 1 of output-kind.txt, as with auto.
+if [ "$output_kind" = auto ]; then
+  out_kind_source=baseline
+  log "baseline: $kind -> every case's output is $out_kind"
+  echo "$kind" > "$out/output-kind.txt"
+else
+  out_kind=$output_kind out_kind_source=forced
+  log "baseline: $kind; --output-kind $output_kind -> every case's output is $out_kind (forced, D-071 h)"
+  printf '%s\nforced: %s (--output-kind %s, D-071 h)\n' "$kind" "$out_kind" "$output_kind" > "$out/output-kind.txt"
+fi
+# The kind used and where it came from, into the manifest written before
+# the baseline (D-071 h).
+python3 - "$out/manifest.json" "$out_kind" "$out_kind_source" <<'PYEOF'
+import json, os, sys
+path, kind, source = sys.argv[1:4]
+with open(path) as f:
+    m = json.load(f)
+m["output_kind"], m["output_kind_source"] = kind, source
+with open(path + ".tmp", "w") as f:
+    json.dump(m, f, indent=1)
+os.replace(path + ".tmp", path)
+PYEOF
 preroll=$(( ${take_ready_s:-60} + 45 ))
 [ "$preroll" -le 150 ] || preroll=150
 
