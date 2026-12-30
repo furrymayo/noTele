@@ -14,7 +14,9 @@
 #   the lock as long as it lives.
 # loop_clear_stale <dir>: with the lock held, removes <dir> only if it is a
 #   directory the harness made: an `owner` marker naming crash-test.sh and
-#   nothing but the harness's regular files (LOOP_FILES). Anything else:
+#   nothing but the harness's regular files (LOOP_FILES), or a real
+#   directory with no entries at all (rmdir), which an interrupted
+#   preparation can leave (review r4, B9). Anything else:
 #   status 1, loop_error names the path, nothing is deleted. loop_stale is a
 #   log line when a directory was removed, else empty.
 # loop_make <dir>: makes <dir> (mode 700) and its owner marker, whose one
@@ -57,7 +59,7 @@ loop_lock() {
 }
 
 loop_clear_stale() {
-  local dir=$1 f n owner
+  local dir=$1 f n owner empty
   loop_stale=""
   [ -e "$dir" ] || [ -L "$dir" ] || return 0
   if [ -z "$loop_lock_file" ]; then
@@ -67,6 +69,21 @@ loop_clear_stale() {
   if [ -L "$dir" ] || [ ! -d "$dir" ]; then
     loop_error="$dir is there and is not a directory: not the harness's; nothing was deleted"
     return 1
+  fi
+  # A directory with no entries at all is what a preparation interrupted
+  # between mkdir and its marker leaves (review r4, B9: a group signal can
+  # end mkdir after it made the directory, before it says so). rmdir
+  # refuses a directory that is not empty, so nothing can be lost here.
+  empty=1
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    if [ -e "$f" ] || [ -L "$f" ]; then
+      empty=0
+      break
+    fi
+  done
+  if [ "$empty" -eq 1 ] && rmdir "$dir" 2> /dev/null; then
+    loop_stale="removed the empty $dir (an interrupted earlier preparation)"
+    return 0
   fi
   # The marker's type first: a FIFO or a symlink is never read (review r2,
   # S6: reading a FIFO with no writer blocks).

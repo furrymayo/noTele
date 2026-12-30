@@ -16,7 +16,10 @@ release, each failure NOT RUN (exit 3) as crash-test.sh does it.
   harness files only), saying so.
 - A directory of that name the harness did not make is NOT RUN and left as
   it was: no owner marker, a marker of something else, a file that is not
-  the harness's beside the marker, a subdirectory, a symlink in its place.
+  the harness's beside the marker, a subdirectory, a symlink in its place
+  (to a harness-looking directory, or to an empty one), a plain file. A
+  real, empty directory there is an interrupted preparation's: the next
+  run removes it with rmdir and says so (review r4, B9).
 - An owner marker that is a FIFO, or a symlink to one, is refused at once
   without being read (a bounded wait), everything left as it was.
 - A run that made no directory removes none on release.
@@ -28,8 +31,10 @@ release, each failure NOT RUN (exit 3) as crash-test.sh does it.
   the process group end it within 10 s with the same result and no
   process left (review r3, B7); a TERM or INT inside loop_make, before its
   mkdir or after it, leaves no directory, exits 143 or 130, and the next
-  run goes ahead (review r3, B8); when the directory was renamed and another made in its
-  place, replaced by a symlink, or its marker rewritten, cleanup leaves
+  run goes ahead (review r3, B8); a TERM or INT to the whole group as an
+  external mkdir returns, after it made the directory, exits 143 or 130
+  leaving at most an empty directory, which the next run clears (review
+  r4, B9); when the directory was renamed and another made in its place, replaced by a symlink, or its marker rewritten, cleanup leaves
   what stands there (and the renamed original), says so, and frees the
   lock (review r2, B6, S4).
 - crash-test.sh sources the helper, takes the lock before the stale check,
@@ -191,6 +196,11 @@ case "$mode" in
   # loop_make's window).
   od-*) od() { command od "$@"; [ -e "$root/signalled" ] || { : > "$root/signalled"; kill -s "${mode#od-}" $$; }; } ;;
   stat-*) stat() { command stat "$@"; [ -e "$root/signalled" ] || { : > "$root/signalled"; kill -s "${mode#stat-}" $$; }; } ;;
+  # An external mkdir that makes the directory, then signals its whole
+  # process group before it can report success (review r4, B9).
+  mkdir-*) real=$(command -v mkdir); command mkdir -p "$root/shim"
+    printf '#!/bin/sh\n"%s" "$@" || exit $?\n: > "%s/created"\nkill -s %s 0\nexit 91\n' "$real" "$root" "${mode#mkdir-}" > "$root/shim/mkdir"
+    chmod +x "$root/shim/mkdir"; PATH="$root/shim:$PATH" ;;
 esac
 loop_make "$dir" || exit 3
 printf remux > "$dir/remux.mov"
@@ -308,6 +318,24 @@ def cleanup_legs(root):
                   "no loop directory left, the lock free, the next run goes ahead",
                   rc == code and os.path.exists(os.path.join(root, "signalled")) and not os.path.lexists(d) and lock_free()
                   and nxt.returncode == 0, (rc, out, os.path.lexists(d), nxt.returncode, nxt.stdout))
+    # A group signal that ends an external mkdir after it made the
+    # directory (review r4, B9): the run exits 143 or 130 leaving at most an
+    # empty directory, which the next run of the prefix clears under the
+    # lock and says so.
+    for sig, code in (("TERM", 143), ("INT", 130)):
+        fresh()
+        if os.path.exists(os.path.join(root, "created")):
+            os.unlink(os.path.join(root, "created"))
+        rc, out, _ = bounded(script, root, f"mkdir-{sig}", limit=30)
+        made = os.path.exists(os.path.join(root, "created"))
+        left = sorted(os.listdir(d)) if os.path.isdir(d) else None
+        nxt = bash(PREPARE, root, "c", "done")
+        check(f"SIG{sig} to the group as an external mkdir returns: exit {code}, the directory it made left empty, the lock free",
+              rc == code and made and left == [] and lock_free(), (rc, made, left, out))
+        check(f"SIG{sig} to the group as an external mkdir returns: the next run goes ahead and clears the empty directory, saying so",
+              nxt.returncode == 0 and f"STALE: removed the empty {d}" in nxt.stdout and not os.path.lexists(d),
+              (nxt.returncode, nxt.stdout + nxt.stderr, left))
+        shutil.rmtree(os.path.join(root, "shim"), ignore_errors=True)
     for mode, what, code in (("exit", "a NOT RUN", 3), ("term", "a SIGTERM", 143), ("badlog", "a log that cannot be written", 3)):
         fresh()
         rc, out, _ = bounded(script, root, mode, limit=30)
@@ -414,6 +442,19 @@ def main():
         foreign("that is a symlink to a harness-looking directory", lambda: os.symlink(other, d), "not a directory")
         check("the symlink's target is untouched", os.path.isfile(os.path.join(other, "owner")))
         foreign("that is a plain file", lambda: write(d, "keep"), "not a directory")
+        empty = os.path.join(root, "empty-elsewhere")
+        os.mkdir(empty)
+        foreign("that is a symlink to an empty directory", lambda: os.symlink(empty, d), "not a directory")
+        check("the empty directory the symlink points at is untouched", os.path.isdir(empty) and not os.listdir(empty))
+        # An empty directory at the loop path (review r4, B9): an interrupted
+        # preparation's; the next run clears it with rmdir and says so.
+        os.mkdir(d)
+        r = bash(PREPARE, root, "p", "done")
+        check("an empty directory at the loop path: the next run removes it (rmdir), says so, and goes ahead",
+              r.returncode == 0 and f"STALE: removed the empty {d} (an interrupted earlier preparation)" in r.stdout and not os.path.lexists(d),
+              (r.returncode, r.stdout + r.stderr))
+        if os.path.isdir(d) and not os.path.islink(d) and not os.listdir(d):
+            os.rmdir(d)             # a failed leg's leftover is not the next leg's
 
         # An owner marker that is a FIFO, or a symlink to one: refused
         # without reading it (review r2, S6), within a bounded wait.
