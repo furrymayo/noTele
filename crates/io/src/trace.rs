@@ -9,13 +9,16 @@
 //! bounded queue: each slot carries a sequence number that says whose turn
 //! it is). Producers are GStreamer's streaming threads and the video core's
 //! capture thread; the one consumer is the `notele-trace` thread
-//! ([`TraceWriter`]). Pushing ([`Trace::record`]) is one compare-exchange on
-//! the head and a few atomic stores into the slot it won, then one release
-//! store that publishes the slot: no allocation, lock or I/O, so it is legal
-//! on a real-time thread (SPEC §3.4). A producer that loses the
-//! compare-exchange has written nothing and retries on the next position,
-//! so a lost race never touches a record; a full queue drops the record and
-//! counts it ([`Trace::dropped`]); nothing ever waits for the consumer.
+//! ([`TraceWriter`]). Pushing ([`Trace::record`]) reads the candidate slot's
+//! turn, makes one strong compare-exchange on the head, and on a win a few
+//! atomic stores into the slot and one release store that publishes it: no
+//! allocation, lock or I/O, so it is legal on a real-time thread (SPEC
+//! §3.4). A producer that loses the compare-exchange has written nothing and
+//! tries the next position, **at most [`MAX_PUSH_ATTEMPTS`] compare-exchanges
+//! per record** (review B1): after that, and at once when the queue is full,
+//! the record is dropped and counted by reason ([`Trace::dropped_full`],
+//! [`Trace::dropped_contended`]). A lost race never touches a record, and
+//! nothing ever waits for the consumer or for another producer.
 //!
 //! **Threads.** A record carries the kernel id of the thread that wrote it,
 //! read once per thread, when it registers, and cached in a thread-local
@@ -50,7 +53,10 @@
 //! `text` (the wait channel; a thread's name on its `thread` row). Lines
 //! starting with `#` are the header, notes (which element each probe sits
 //! on) and the footer. Other points: `thread` (a thread registered), `gone`
-//! (its `/proc` entry vanished), `drops` (`a` = records dropped so far).
+//! (its `/proc` entry vanished), `drops` (`a` = records dropped so far
+//! because the queue was full, `b` = because a producer lost
+//! [`MAX_PUSH_ATTEMPTS`] compare-exchanges in a row; both cumulative within
+//! the run).
 
 use std::cell::Cell;
 use std::fmt;
@@ -76,6 +82,10 @@ pub const SAMPLE_EVERY: Duration = Duration::from_millis(1);
 /// Longest stretch without a `sched` row for a thread whose state did not
 /// change.
 pub const SCHED_ROW_EVERY: Duration = Duration::from_millis(50);
+/// The most compare-exchanges one push makes before it drops its record
+/// (review B1): the capture thread's cost per record is bounded, whatever
+/// the other producers do.
+pub const MAX_PUSH_ATTEMPTS: u32 = 4;
 /// The CSV header line.
 pub const CSV_HEADER: &str =
     "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text";
@@ -212,10 +222,13 @@ struct Inner {
     head: AtomicUsize,
     /// The consumer's position; only the consumer moves it.
     tail: AtomicUsize,
-    dropped: AtomicU64,
+    dropped_full: AtomicU64,
+    dropped_contended: AtomicU64,
     recorded: AtomicU64,
     stage_seq: [AtomicU64; 8],
     clock: fn() -> u64,
+    #[cfg(test)]
+    hooks: test_hooks::Hooks,
     threads: Mutex<Vec<TracedThread>>,
     /// Notes not yet written to the file (probe placement and the like).
     notes: Mutex<Vec<String>>,
@@ -316,12 +329,15 @@ impl Trace {
                 mask: cap - 1,
                 head: AtomicUsize::new(0),
                 tail: AtomicUsize::new(0),
-                dropped: AtomicU64::new(0),
+                dropped_full: AtomicU64::new(0),
+                dropped_contended: AtomicU64::new(0),
                 recorded: AtomicU64::new(0),
                 stage_seq: std::array::from_fn(|_| AtomicU64::new(0)),
                 clock,
                 threads: Mutex::new(Vec::new()),
                 notes: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                hooks: test_hooks::Hooks::default(),
             }),
         }
     }
@@ -335,9 +351,20 @@ impl Trace {
         self.inner.recorded.load(Ordering::Relaxed)
     }
 
-    /// Records dropped because the queue was full.
+    /// Records dropped, for either reason.
     pub fn dropped(&self) -> u64 {
-        self.inner.dropped.load(Ordering::Relaxed)
+        self.dropped_full() + self.dropped_contended()
+    }
+
+    /// Records dropped because the queue was full.
+    pub fn dropped_full(&self) -> u64 {
+        self.inner.dropped_full.load(Ordering::Relaxed)
+    }
+
+    /// Records dropped because their producer lost [`MAX_PUSH_ATTEMPTS`]
+    /// compare-exchanges in a row.
+    pub fn dropped_contended(&self) -> u64 {
+        self.inner.dropped_contended.load(Ordering::Relaxed)
     }
 
     /// The trace's clock, now.
@@ -401,9 +428,9 @@ impl Trace {
     }
 
     /// Pushes one record of `stage` now; `seq` is the stage's own count.
-    /// One compare-exchange and atomic stores: no allocation, lock or I/O
-    /// once the calling thread has registered. A full queue drops it
-    /// (counted).
+    /// At most [`MAX_PUSH_ATTEMPTS`] compare-exchanges and atomic stores: no
+    /// allocation, lock or I/O once the calling thread has registered. A
+    /// full queue or a lost contention drops it (counted by reason).
     pub fn record(&self, stage: TraceStage, a: u64, b: u64) {
         let tid = self.cached_tid();
         let seq = self.inner.stage_seq[stage.index()].fetch_add(1, Ordering::Relaxed);
@@ -429,33 +456,55 @@ impl Trace {
         }
     }
 
-    /// The queue's push; see the module documentation.
+    /// The queue's push; see the module documentation. Each attempt reads
+    /// the candidate slot's turn and makes at most one strong
+    /// compare-exchange; there are at most [`MAX_PUSH_ATTEMPTS`].
     fn push(&self, r: TraceRecord) {
         let inner = &*self.inner;
         let mut pos = inner.head.load(Ordering::Relaxed);
-        let slot = loop {
+        let mut won = None;
+        for _attempt in 0..MAX_PUSH_ATTEMPTS {
             let slot = &inner.slots[pos & inner.mask];
             let turn = slot.turn.load(Ordering::Acquire);
-            if turn == pos {
-                // Free for this position: claim it. A loser writes nothing.
-                match inner.head.compare_exchange_weak(
-                    pos,
-                    pos.wrapping_add(1),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break slot,
-                    Err(now) => pos = now,
-                }
-            } else if turn.wrapping_sub(pos) as isize > 0 {
-                // Another producer took this position: go to the newest.
-                pos = inner.head.load(Ordering::Relaxed);
-            } else {
+            if (turn.wrapping_sub(pos) as isize) < 0 {
                 // The slot still holds a record from one lap ago: full.
-                inner.dropped.fetch_add(1, Ordering::Relaxed);
+                inner.dropped_full.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                self.inner.hooks.end_push();
                 return;
             }
+            if turn != pos {
+                // Another producer took this position since we read the
+                // head: try the newest head (one attempt spent).
+                pos = inner.head.load(Ordering::Relaxed);
+                continue;
+            }
+            #[cfg(test)]
+            self.inner.hooks.before_cas(self);
+            #[cfg(test)]
+            self.inner.hooks.count_cas();
+            // Free for this position: claim it. A loser writes nothing.
+            match inner.head.compare_exchange(
+                pos,
+                pos.wrapping_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    won = Some(slot);
+                    break;
+                }
+                Err(now) => pos = now,
+            }
+        }
+        #[cfg(test)]
+        self.inner.hooks.end_push();
+        let Some(slot) = won else {
+            inner.dropped_contended.fetch_add(1, Ordering::Relaxed);
+            return;
         };
+        #[cfg(test)]
+        self.inner.hooks.after_claim();
         slot.mono_ns.store(r.mono_ns, Ordering::Relaxed);
         slot.tid_stage.store(
             u64::from(r.tid) << 8 | r.stage.index() as u64,
@@ -522,6 +571,10 @@ impl Trace {
                 "# notele input trace (D-069); pid {}; clock CLOCK_MONOTONIC ns; queue {} records",
                 std::process::id(),
                 self.capacity()
+            )?;
+            writeln!(
+                w,
+                "# push: at most {MAX_PUSH_ATTEMPTS} compare-exchanges per record, then dropped and counted as contended; a full queue drops at once (drops rows: a = full, b = contended)"
             )?;
             writeln!(w, "# tid: {TID_KIND}")?;
             writeln!(w, "# sampler: {}", sampler::DESCRIPTION)?;
@@ -604,7 +657,10 @@ fn one_line(s: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraceStats {
     pub records: u64,
+    /// Dropped because the queue was full.
     pub dropped: u64,
+    /// Dropped after [`MAX_PUSH_ATTEMPTS`] lost compare-exchanges.
+    pub dropped_contended: u64,
     pub sched_rows: u64,
     pub threads: u64,
 }
@@ -613,8 +669,8 @@ impl fmt::Display for TraceStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} records, {} dropped (queue full), {} sched rows, {} threads",
-            self.records, self.dropped, self.sched_rows, self.threads
+            "{} records, {} dropped (queue full), {} dropped (contended), {} sched rows, {} threads",
+            self.records, self.dropped, self.dropped_contended, self.sched_rows, self.threads
         )
     }
 }
@@ -688,7 +744,7 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
     let mut buf: Vec<TraceRecord> = Vec::with_capacity(trace.capacity());
     let mut sampler = sampler::Sampler::new();
     let mut known_threads = 0usize;
-    let mut last_dropped = 0u64;
+    let mut last_dropped = (0u64, 0u64);
     let start = Instant::now();
     let mut next_sample = start;
     let mut next_drain = start + DRAIN_EVERY;
@@ -720,9 +776,9 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
                 write_record(&mut w, r)?;
             }
             stats.records += buf.len() as u64;
-            let dropped = trace.dropped();
+            let dropped = (trace.dropped_full(), trace.dropped_contended());
             if dropped != last_dropped {
-                writeln!(w, "{now},0,drops,0,{dropped},,,,,,,,,,")?;
+                writeln!(w, "{now},0,drops,0,{},{},,,,,,,,,", dropped.0, dropped.1)?;
                 last_dropped = dropped;
             }
             w.flush()?;
@@ -739,7 +795,8 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
         }
         std::thread::sleep(next_sample - t);
     }
-    stats.dropped = trace.dropped();
+    stats.dropped = trace.dropped_full();
+    stats.dropped_contended = trace.dropped_contended();
     writeln!(w, "# end: {stats}")?;
     w.flush()?;
     Ok(stats)
@@ -995,6 +1052,69 @@ mod sampler {
     }
 }
 
+/// Test-only hooks into [`Trace::push`]: a callback before each
+/// compare-exchange (to make another producer win the race, on demand), one
+/// between claiming a slot and publishing it (to pause a producer there),
+/// and the number of compare-exchanges each push made.
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    type BeforeCas = Box<dyn FnMut(&super::Trace) + Send>;
+    type AfterClaim = Box<dyn FnMut() + Send>;
+
+    #[derive(Default)]
+    pub struct Hooks {
+        pub before_cas: Mutex<Option<BeforeCas>>,
+        pub after_claim: Mutex<Option<AfterClaim>>,
+        /// Compare-exchanges of the last push to finish (the outer one when
+        /// a hook pushed from inside it), the most of any push, and pushes.
+        pub last_cas: AtomicU32,
+        pub max_cas: AtomicU32,
+        pub pushes: AtomicU64,
+    }
+
+    thread_local! {
+        static CAS_THIS_PUSH: Cell<u32> = const { Cell::new(0) };
+    }
+
+    impl Hooks {
+        /// Runs the hook taken out of its slot, so a push from inside it
+        /// (another producer winning the race) does not run it again.
+        pub fn before_cas(&self, t: &super::Trace) {
+            let hook = self.before_cas.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut h) = hook {
+                let saved = CAS_THIS_PUSH.with(|c| c.replace(0));
+                h(t);
+                CAS_THIS_PUSH.with(|c| c.set(saved));
+                if let Ok(mut g) = self.before_cas.lock() {
+                    *g = Some(h);
+                }
+            }
+        }
+
+        pub fn count_cas(&self) {
+            CAS_THIS_PUSH.with(|c| c.set(c.get() + 1));
+        }
+
+        pub fn end_push(&self) {
+            let n = CAS_THIS_PUSH.with(|c| c.replace(0));
+            self.last_cas.store(n, Ordering::Relaxed);
+            self.max_cas.fetch_max(n, Ordering::Relaxed);
+            self.pushes.fetch_add(1, Ordering::Relaxed);
+        }
+
+        pub fn after_claim(&self) {
+            let hook = self.after_claim.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut h) = hook {
+                h();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1108,6 +1228,13 @@ mod tests {
             "every record is either drained or counted as dropped"
         );
         assert_eq!(all.len() as u64, t.recorded());
+        let h = &t.inner.hooks;
+        assert_eq!(h.pushes.load(Ordering::Relaxed), PRODUCERS * EACH);
+        let worst = h.max_cas.load(Ordering::Relaxed);
+        assert!(
+            worst <= MAX_PUSH_ATTEMPTS,
+            "a push made {worst} compare-exchanges"
+        );
         let mut seen = HashSet::new();
         let mut last: Vec<Option<u64>> = vec![None; PRODUCERS as usize];
         let mut tid_of: Vec<Option<u32>> = vec![None; PRODUCERS as usize];
@@ -1125,11 +1252,107 @@ mod tests {
         let seqs: HashSet<u64> = all.iter().map(|r| r.seq).collect();
         assert_eq!(seqs.len(), all.len(), "each record has its own stage count");
         eprintln!(
-            "{} drained, {} dropped of {}",
+            "{} drained, {} dropped full, {} dropped contended of {}; most compare-exchanges in one push {worst}",
             all.len(),
-            t.dropped(),
+            t.dropped_full(),
+            t.dropped_contended(),
             PRODUCERS * EACH
         );
+    }
+
+    /// Review B1: another producer wins every race (the hook pushes a
+    /// record of its own before each compare-exchange). The push gives up
+    /// after exactly MAX_PUSH_ATTEMPTS compare-exchanges and counts its
+    /// record as contended; the winners' records are all there, whole.
+    #[test]
+    fn a_push_that_always_loses_gives_up_after_the_bound() {
+        let t = Trace::new(64, tick);
+        let mut n = 0u64;
+        *t.inner.hooks.before_cas.lock().unwrap() = Some(Box::new(move |t: &Trace| {
+            t.record(TraceStage::Read, 1000 + n, 7);
+            n += 1;
+        }));
+        t.record(TraceStage::Demux, 1, 2);
+        let h = &t.inner.hooks;
+        assert_eq!(h.last_cas.load(Ordering::Relaxed), MAX_PUSH_ATTEMPTS);
+        assert_eq!(h.max_cas.load(Ordering::Relaxed), MAX_PUSH_ATTEMPTS);
+        assert_eq!(
+            h.pushes.load(Ordering::Relaxed),
+            1 + u64::from(MAX_PUSH_ATTEMPTS)
+        );
+        assert_eq!((t.dropped_full(), t.dropped_contended()), (0, 1));
+        let mut out = Vec::new();
+        t.drain(&mut out);
+        assert_eq!(out.len(), MAX_PUSH_ATTEMPTS as usize);
+        assert!(out.iter().all(|r| r.stage == TraceStage::Read && r.b == 7));
+        assert_eq!(
+            out.iter().map(|r| r.a).collect::<Vec<_>>(),
+            (1000..1000 + u64::from(MAX_PUSH_ATTEMPTS)).collect::<Vec<_>>()
+        );
+    }
+
+    /// Two lost races, then a win: three compare-exchanges, the record
+    /// after the two winners'.
+    #[test]
+    fn a_push_that_loses_twice_succeeds_on_the_third() {
+        let t = Trace::new(64, tick);
+        let mut left = 2;
+        *t.inner.hooks.before_cas.lock().unwrap() = Some(Box::new(move |t: &Trace| {
+            if left > 0 {
+                left -= 1;
+                t.record(TraceStage::Read, left, 0);
+            }
+        }));
+        t.record(TraceStage::Demux, 42, 0);
+        assert_eq!(t.inner.hooks.last_cas.load(Ordering::Relaxed), 3);
+        assert_eq!(t.dropped(), 0);
+        let mut out = Vec::new();
+        t.drain(&mut out);
+        assert_eq!(
+            out.iter().map(|r| (r.stage, r.a)).collect::<Vec<_>>(),
+            vec![
+                (TraceStage::Read, 1),
+                (TraceStage::Read, 0),
+                (TraceStage::Demux, 42)
+            ]
+        );
+    }
+
+    /// A producer paused after it claimed a slot and before it published
+    /// it: a later producer's record is published, but the drain stops at
+    /// the unpublished slot (it never reads a partial record and never
+    /// skips it), and once the paused producer publishes, both come out,
+    /// in order, whole.
+    #[test]
+    fn a_producer_paused_before_publishing_holds_the_drain_and_recovers() {
+        use std::sync::mpsc;
+        let t = Trace::new(8, tick);
+        let (claimed_tx, claimed_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        *t.inner.hooks.after_claim.lock().unwrap() = Some(Box::new(move || {
+            let _ = claimed_tx.send(());
+            let _ = go_rx.recv();
+        }));
+        let p = {
+            let t = t.clone();
+            std::thread::spawn(move || t.record(TraceStage::Read, 11, check_of(11)))
+        };
+        claimed_rx.recv().unwrap();
+        t.record(TraceStage::Conv, 22, check_of(22));
+        let mut out = Vec::new();
+        assert_eq!(t.drain(&mut out), 0, "nothing past the unpublished slot");
+        assert_eq!(t.drain(&mut out), 0);
+        go_tx.send(()).unwrap();
+        p.join().unwrap();
+        assert_eq!(t.drain(&mut out), 2);
+        assert_eq!(
+            out.iter().map(|r| (r.stage, r.a, r.b)).collect::<Vec<_>>(),
+            vec![
+                (TraceStage::Read, 11, check_of(11)),
+                (TraceStage::Conv, 22, check_of(22))
+            ]
+        );
+        assert_eq!(t.dropped(), 0);
     }
 
     #[test]
