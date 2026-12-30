@@ -1142,7 +1142,7 @@ impl Monitor {
                 self.line(
                     sys,
                     &format!(
-                        "thread {} tid {} {}: {}",
+                        "thread {} tid {} {} - {}",
                         t.name,
                         t.tid,
                         t.outcome.as_str(),
@@ -1155,7 +1155,10 @@ impl Monitor {
         if r.state != self.last.state || first {
             self.state_since = now;
             self.reminded_at = now;
-            self.line(sys, &format!("state {}: {}", r.state.as_str(), r.summary()));
+            self.line(
+                sys,
+                &format!("state {} - {}", r.state.as_str(), r.summary()),
+            );
         } else if r.state == State::Incomplete
             && now.saturating_sub(self.reminded_at) >= REMINDER_EVERY
         {
@@ -1163,7 +1166,7 @@ impl Monitor {
             self.line(
                 sys,
                 &format!(
-                    "state incomplete (reminder, for {} s): {}",
+                    "state incomplete - reminder, for {} s: {}",
                     now.saturating_sub(self.state_since).as_secs(),
                     r.summary()
                 ),

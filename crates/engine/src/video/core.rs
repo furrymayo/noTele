@@ -2498,9 +2498,9 @@ mod tests {
                 lines.iter().any(
                     |l| l.starts_with("notele-video: rt: thread notele-cap tid ")
                         && l.contains(if own_refused {
-                            " refused: rtkit rr denied: rtkit: refused"
+                            " refused - rtkit rr denied: rtkit: refused"
                         } else {
-                            " granted: rtkit rr ok"
+                            " granted - rtkit rr ok"
                         })
                 ),
                 "{lines:?}"

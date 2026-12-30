@@ -78,13 +78,13 @@ fn own_granted_and_input_refused_is_incomplete_in_both_modes() {
             lines
                 .iter()
                 .any(|l| l
-                    .starts_with("notele-video: rt: thread ndir:video tid 501 refused: rtkit:")),
+                    .starts_with("notele-video: rt: thread ndir:video tid 501 refused - rtkit:")),
             "{lines:?}"
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l.starts_with("notele-video: rt: state incomplete: policy rtkit")),
+                .any(|l| l.starts_with("notele-video: rt: state incomplete - policy rtkit")),
             "{lines:?}"
         );
         assert!(
@@ -106,7 +106,7 @@ fn own_outcomes_are_logged_as_soon_as_they_register() {
     assert_eq!(
         lines,
         vec![
-            "notele-video: rt: state starting: policy rtkit, not required; 0 granted, 3 pending"
+            "notele-video: rt: state starting - policy rtkit, not required; 0 granted, 3 pending"
                 .to_owned()
         ]
     );
@@ -122,7 +122,7 @@ fn own_outcomes_are_logged_as_soon_as_they_register() {
     let lines = fake.take_lines();
     assert!(
         lines.contains(
-            &"notele-video: rt: thread notele-cap tid 201 refused: rtkit rr unsupported; pin not requested; lock_memory not requested"
+            &"notele-video: rt: thread notele-cap tid 201 refused - rtkit rr unsupported; pin not requested; lock_memory not requested"
                 .to_owned()
         ),
         "{lines:?}"
@@ -154,7 +154,7 @@ fn a_thread_that_exits_mid_request_is_exited_not_refused() {
     let lines = fake.take_lines();
     assert!(
         lines.iter().any(|l| l.starts_with(
-            "notele-video: rt: thread ndir:video tid 502 exited: ended during the request"
+            "notele-video: rt: thread ndir:video tid 502 exited - ended during the request"
         )),
         "{lines:?}"
     );
@@ -384,7 +384,7 @@ fn transitions_are_logged_once_and_reminded_every_60_s() {
     assert_eq!(reminders.len(), 2, "{lines:?}");
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
-        reminders[0].starts_with("notele-video: rt: state incomplete (reminder, for 60 s)"),
+        reminders[0].starts_with("notele-video: rt: state incomplete - reminder, for 60 s"),
         "{}",
         reminders[0]
     );
