@@ -175,7 +175,8 @@
 #              frame loop waits on, `--rt-thread "[vkps] Update"` and
 #              `--rt-thread "[vkrt] Analysis"`, at 9, SCHED_RR without
 #              root; with
-#              --input ndi also the NDI receiver's ndir:video and ndisrc:src
+#              --input ndi also the NDI receiver's ndir:video, ndisrc:src
+#              and ndir:conn
 #              at 19 (`[rt] input_threads`).
 #              rtkit answers only a process of a user with a local session,
 #              so it takes effect with --systemd (the user's units); from
@@ -551,7 +552,7 @@ policy = \"rtkit\"
 priority = $RT_CORE_PRIORITY"
     # The NDI receiver's own threads (D-075), one step below the core's.
     [ "$input" != ndi ] || rt_toml="$rt_toml
-input_threads = [\"ndir:video\", \"ndisrc:src\"]"
+input_threads = [\"ndir:video\", \"ndisrc:src\", \"ndir:conn\"]"
     render_rt_arg=", \"--rt-priority\", \"$RT_RENDER_PRIORITY\", \"--rt-thread\", \"[vkps] Update\", \"--rt-thread\", \"[vkrt] Analysis\""
   fi
   cat > "$out/config/video-1.toml" <<EOF

@@ -200,7 +200,7 @@ pub struct RtConfig {
     pub require: bool,
     /// `rtkit` only (D-075): threads of this process the core does not
     /// create, by name (`comm`), that get `SCHED_RR` at `priority - 1`
-    /// (the NDI receiver's `ndir:video` and `ndisrc:src`). Empty = none.
+    /// (the NDI receiver's `ndir:video`, `ndisrc:src` and `ndir:conn`). Empty = none.
     pub input_threads: Vec<String>,
 }
 
