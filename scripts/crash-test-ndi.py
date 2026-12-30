@@ -26,8 +26,17 @@ than 50 ms after its first tick and one no earlier than 50 ms before its
 last; second amendment f). Zero of all of them is `clean`; a nonzero count
 or a missing frames.csv/summary.json is `NOT clean`; a requested trace that
 is missing, empty, header-only or short is `unavailable`, never clean;
-without --trace the sink gaps are `not measured`. It writes
-<case>/input-signal.txt and .json and prints the line.
+without --trace the sink gaps are `not measured`. A case whose target is the
+video core (the manifest's case_targets, from crash-test.sh's case
+definitions; third amendment f) is judged outside each round's fault window,
+[t_event_ns, t_ref_ns + 500 ms] from its rounds-raw.csv (the same
+CLOCK_MONOTONIC as frames.csv and the trace): non-valid runs and sink gaps
+that begin in a window are that round's own fault gap, listed per round
+with their length and codes and never counted (a sink gap's overrun past
+the window's end over 50 ms is counted as a gap); its summary.json counters
+cover the faults and are reported, not judged; no rounds-raw.csv or no
+frames.csv makes it `unavailable`. It writes <case>/input-signal.txt (the
+line, then one line per round) and .json and prints them.
 
 `finalise` reads them after crash-test-report.py has written summary.txt,
 for an NDI run: one line `NDI receive evidence: clean` or `NOT clean (...)`
@@ -49,6 +58,7 @@ import time
 
 MAX_AGE_S = 2.0
 MIN_GROWTH_S = 1.0
+PERIOD_MS = 1001 / 60  # one frame period, ms
 GAP_50_MS = 50_000_000
 RECORD_HEAD = ["realtime_s", "label", "pid", "alive", "rows", "newest_age_s", "grew", "ok", "why"]
 SIGNAL = {0: "valid", 1: "no-signal", 2: "wrong-format", 3: "missing"}
@@ -145,7 +155,8 @@ def frames_span(path):
 def sink_evidence(path, t0, t1):
     """What an input trace says about `sink` arrivals over [t0, t1] (second
     amendment f): ("measured", gaps over 50 ms between consecutive sink
-    records inside the span, across core runs), or ("unavailable", why)
+    records inside the span, across core runs, as (last before, first
+    after) pairs), or ("unavailable", why)
     when the trace is missing, has no sink record, or does not cover the
     span (no sink record within 50 ms after t0, or within 50 ms before t1)."""
     if not os.path.isfile(path):
@@ -166,34 +177,95 @@ def sink_evidence(path, t0, t1):
         return "unavailable", (f"the requested trace's sink records ({(ts[0] - t0) / 1e9:+.3f} s to "
                                f"{(ts[-1] - t1) / 1e9:+.3f} s from the span's ends) do not cover the case's span")
     inside = [t for t in ts if t0 - GAP_50_MS <= t <= t1 + GAP_50_MS]
-    return "measured", sum(1 for a, b in zip(inside, inside[1:]) if b - a > GAP_50_MS)
+    return "measured", [(a, b) for a, b in zip(inside, inside[1:]) if b - a > GAP_50_MS]
+
+
+def manifest_of(run):
+    try:
+        with open(os.path.join(run, "manifest.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
 
 
 def trace_requested(run):
     """The manifest's input_trace (crash-test.sh --trace)."""
+    return bool(manifest_of(run).get("input_trace"))
+
+
+WINDOW_TAIL_NS = 500_000_000  # a fault window runs to t_ref + 500 ms (third amendment f)
+
+
+def fault_windows(cdir):
+    """[(round, t_event_ns, t_ref_ns + 500 ms)] from the case's
+    rounds-raw.csv (crash-test.sh), or None if it is missing, unreadable
+    or has no round. t_event and t_ref are `notele-supervisor clock`, the
+    CLOCK_MONOTONIC of frames.csv's tick_ideal and the trace's mono_ns."""
     try:
-        with open(os.path.join(run, "manifest.json")) as f:
-            return bool(json.load(f).get("input_trace"))
-    except (OSError, ValueError):
-        return False
+        with open(os.path.join(cdir, "rounds-raw.csv"), newline="") as f:
+            rows = list(csv.DictReader(f))
+        out = [(r["round"], int(r["t_event_ns"]), int(r["t_ref_ns"]) + WINDOW_TAIL_NS) for r in rows]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return out or None
+
+
+def non_valid_runs(rows):
+    """Runs of consecutive ticks whose signal is not valid: [(first tick
+    time, last tick time, frames, codes in order of appearance)]."""
+    runs, cur = [], None
+    for r in sorted(rows, key=lambda r: int(r["tick"])):
+        sig, tick, t = int(r["signal"]), int(r["tick"]), int(r["tick_ideal"])
+        if sig == 0:
+            cur = None
+            continue
+        code = SIGNAL.get(sig, f"code {sig}")
+        if cur is not None and tick == cur["tick"] + 1:
+            cur.update(tick=tick, t1=t, frames=cur["frames"] + 1)
+            if code not in cur["codes"]:
+                cur["codes"].append(code)
+            cur["by_code"][code] = cur["by_code"].get(code, 0) + 1
+        else:
+            cur = {"tick": tick, "t0": t, "t1": t, "frames": 1, "codes": [code], "by_code": {code: 1}}
+            runs.append(cur)
+    return runs
 
 
 def signals(cdir):
     name = os.path.basename(os.path.normpath(cdir))
     ev = {"case": name, "missing": []}
-    requested = trace_requested(os.path.dirname(os.path.dirname(os.path.normpath(cdir))))
+    run = os.path.dirname(os.path.dirname(os.path.normpath(cdir)))
+    m = manifest_of(run)
+    requested = bool(m.get("input_trace"))
+    # Third amendment (f): a case whose target is the core (the manifest's
+    # case_targets, written by crash-test.sh from its case definitions) is
+    # judged outside its fault windows.
+    core = m.get("case_targets", {}).get(name) == "core"
+    ev["core_targeted"] = core
+    unavailable = []
     span = frames_span(os.path.join(cdir, "report", "frames.csv"))
+    windows = fault_windows(cdir) if core else None
+    if core and windows is None:
+        unavailable.append(f"case {name}: rounds-raw.csv missing or unreadable, no fault windows")
     if span is None:
-        ev["missing"].append("frames.csv")
-        t0 = t1 = None
+        if core:
+            unavailable.append(f"case {name}: no frames.csv")
+        else:
+            ev["missing"].append("frames.csv")
+        rows, t0, t1 = [], None, None
     else:
         rows, t0, t1 = span
-        codes = {}
-        for r in rows:
-            k = SIGNAL.get(int(r["signal"]), f"code {r['signal']}")
-            codes[k] = codes.get(k, 0) + 1
         ev["frames"] = len(rows)
-        ev["non_valid"] = {k: v for k, v in codes.items() if k != "valid"}
+    in_window = lambda t: next((w for w in (windows or []) if w[1] <= t <= w[2]), None)
+    codes, rounds = {}, {w[0]: {"window": w, "runs": [], "sink_gaps": []} for w in (windows or [])}
+    for r in non_valid_runs(rows):
+        w = in_window(r["t0"]) if core else None
+        if w is not None:
+            rounds[w[0]]["runs"].append(r)
+            continue
+        for k, v in r["by_code"].items():
+            codes[k] = codes.get(k, 0) + v
+    ev["non_valid"] = codes
     try:
         with open(os.path.join(cdir, "report", "summary.json")) as f:
             sj = json.load(f)
@@ -201,10 +273,12 @@ def signals(cdir):
         ev["dropped"] = sj.get("dropped")
         ev["input_no_signal"] = sj.get("counters", {}).get("input_no_signal")
         for k in ("repeated", "dropped", "input_no_signal"):
-            if ev[k] is None:
+            if ev[k] is None and not core:
                 ev["missing"].append(f"summary.json {k}")
     except (OSError, ValueError):
-        ev["missing"].append("summary.json")
+        if not core:
+            ev["missing"].append("summary.json")
+    gaps = []
     if not requested:
         ev["sink"] = "not measured"
     elif t0 is None:
@@ -213,33 +287,81 @@ def signals(cdir):
         kind, val = sink_evidence(os.path.join(cdir, "input-trace.csv"), t0, t1)
         ev["sink"] = kind
         if kind == "measured":
-            ev["sink_gaps_over_50ms"] = val
+            for a, b in val:
+                w = in_window(a) if core else None
+                if w is None:
+                    gaps.append((a, b))
+                    continue
+                # The fault's own gap; what runs past the window's end over
+                # 50 ms counts as a gap of its own.
+                rounds[w[0]]["sink_gaps"].append((a, b))
+                if b - w[2] > GAP_50_MS:
+                    gaps.append((w[2], b))
+            ev["sink_gaps_over_50ms"] = len(gaps)
         else:
             ev["sink_unavailable"] = val
-    bad = {k: v for k, v in ev.get("non_valid", {}).items() if v}
-    for k in ("repeated", "dropped", "input_no_signal", "sink_gaps_over_50ms"):
+    if core:
+        ev["windows"] = [{"round": k, "t_event_ns": v["window"][1], "window_end_ns": v["window"][2],
+                          "runs": [{"frames": r["frames"], "codes": r["codes"], "from_event_ms": (r["t0"] - v["window"][1]) / 1e6}
+                                   for r in v["runs"]],
+                          "sink_gaps_ms": [(b - a) / 1e6 for a, b in v["sink_gaps"]]} for k, v in rounds.items()]
+    bad = {k: v for k, v in codes.items() if v}
+    # The counters cover the whole case: in a core-targeted case they hold
+    # the faults and cannot be split by window, so they are reported there,
+    # not judged; frames.csv judges every tick.
+    for k in ("repeated", "dropped", "input_no_signal") if not core else ():
         if ev.get(k):
             bad[k] = ev[k]
-    ev["clean"] = not bad and not ev["missing"] and ev["sink"] != "unavailable"
+    if ev.get("sink_gaps_over_50ms"):
+        bad["sink_gaps_over_50ms"] = ev["sink_gaps_over_50ms"]
+    if ev["sink"] == "unavailable":
+        unavailable.append(f"case {name}: {ev.get('sink_unavailable')}")
     ev["counts"] = bad
-    if bad or ev["missing"]:
-        what = "NOT clean (" + ", ".join([f"{k} {v}" for k, v in bad.items()] + [f"no {m}" for m in ev["missing"]]) + ")"
-    elif ev["sink"] == "unavailable":
-        what = f"unavailable ({ev['sink_unavailable']})"
+    if core and (windows is None or span is None):
+        # Without its windows (or its frames) a core-targeted case cannot be
+        # told apart from its own faults: no evidence, never clean.
+        ev["status"], ev["why"] = "unavailable", "; ".join(unavailable)
+        what = f"unavailable ({ev['why']})"
+    elif bad or ev["missing"]:
+        ev["status"] = "NOT clean"
+        what = "NOT clean (" + ", ".join([f"{k} {v}" for k, v in bad.items()] + [f"no {x}" for x in ev["missing"]]) + ")"
+    elif unavailable:
+        ev["status"], ev["why"] = "unavailable", "; ".join(unavailable)
+        what = f"unavailable ({ev['why']})"
     else:
+        ev["status"] = "clean"
         what = "clean"
+    ev["clean"] = ev["status"] == "clean"
     line = (f"case {name}: NDI receive evidence {what}; {ev.get('frames', 0)} frames.csv records, "
-            f"non-valid {sum(ev.get('non_valid', {}).values())}, repeated {ev.get('repeated')}, "
+            + (f"judged outside {len(windows or [])} fault windows (target: the core), " if core else "")
+            + f"non-valid {sum(codes.values())}, repeated {ev.get('repeated')}, "
             f"dropped {ev.get('dropped')}, input_no_signal {ev.get('input_no_signal')}"
+            + (" (whole case, faults included: reported, not judged)" if core else "")
             + {"measured": f", sink gaps over 50 ms {ev.get('sink_gaps_over_50ms')}",
                "unavailable": f", sink gaps unavailable ({ev.get('sink_unavailable')})",
                "not measured": ", sink gaps not measured (no --trace)"}[ev["sink"]])
+    lines = [line]
+    for k, v in rounds.items():
+        w0, w1 = v["window"][1], v["window"][2]
+        parts = [f"{r['frames']} frames from +{(r['t0'] - w0) / 1e6:.1f} ms "
+                 f"({(r['t1'] - r['t0']) / 1e6 + PERIOD_MS:.1f} ms), codes {', '.join(r['codes'])}" for r in v["runs"]]
+        parts += [f"sink gap {(b - a) / 1e6:.1f} ms from +{(a - w0) / 1e6:.1f} ms" for a, b in v["sink_gaps"]]
+        sep = f" ({len(v['runs'])} separate non-valid runs)" if len(v["runs"]) > 1 else ""
+        lines.append(f"  round {k}: fault window {(w1 - w0) / 1e6:.1f} ms from t_event{sep}: "
+                     + ("; ".join(parts) if parts else "no non-valid frame and no sink gap"))
     with open(os.path.join(cdir, "input-signal.txt"), "w") as f:
-        f.write(line + "\n")
+        f.write("\n".join(lines) + "\n")
     with open(os.path.join(cdir, "input-signal.json"), "w") as f:
         json.dump(ev, f, indent=1)
-    print(line)
+    print("\n".join(lines))
     return 0
+
+
+def core_note(core_cases):
+    if not core_cases:
+        return ""
+    return ("; outside each round's fault window for the core-targeted " + ", ".join(core_cases)
+            + ", whose summary.json counters include the faults and are reported, not judged")
 
 
 def finalise(run, runner_failed=0):
@@ -255,7 +377,7 @@ def finalise(run, runner_failed=0):
     # Receive side, over every case of the manifest (second amendment f: a
     # requested trace must be there and cover each case's span).
     requested = bool(m.get("input_trace"))
-    dirty, unavailable, clean_n = [], [], 0
+    dirty, unavailable, core_cases, clean_n = [], [], [], 0
     for c in cases:
         try:
             with open(os.path.join(run, "cases", c, "input-signal.json")) as f:
@@ -265,8 +387,15 @@ def finalise(run, runner_failed=0):
             continue
         parts = [f"{k} {v}" for k, v in ev.get("counts", {}).items()] + [f"no {x}" for x in ev.get("missing", [])]
         sink = ev.get("sink", "unavailable" if requested else "not measured")
-        if parts:
+        if ev.get("core_targeted"):
+            core_cases.append(f"{c} ({len(ev.get('windows', []))} fault windows)")
+        if ev.get("status") == "unavailable" and ev.get("core_targeted"):
+            # Its faults cannot be told apart from the rest: no evidence.
+            unavailable.append(ev.get("why", f"{c}: unavailable"))
+        elif parts:
             dirty.append(f"{c}: {', '.join(parts)}")
+        elif ev.get("status") == "unavailable":
+            unavailable.append(ev.get("why", f"{c}: unavailable"))
         elif requested and sink != "measured":
             unavailable.append(f"{c}: {ev.get('sink_unavailable', 'no sink evidence')}")
         elif ev.get("clean"):
@@ -281,10 +410,10 @@ def finalise(run, runner_failed=0):
         lines.append("NDI receive evidence: NOT clean (no case in the manifest)")
     elif requested:
         lines.append(f"NDI receive evidence: clean ({clean_n} cases: no non-valid frame, repeat, drop, "
-                     "no-signal or sink gap over 50 ms)")
+                     "no-signal or sink gap over 50 ms" + core_note(core_cases) + ")")
     else:
         lines.append(f"NDI receive evidence: clean ({clean_n} cases: no non-valid frame, repeat, drop or "
-                     "no-signal; sink gaps not measured: the run had no --trace)")
+                     "no-signal; sink gaps not measured: the run had no --trace" + core_note(core_cases) + ")")
     # The sender's checks.
     rows = read_record(os.path.join(run, "ndi-source.csv"))
     bad = [r for r in rows if r.get("ok") != "1"]

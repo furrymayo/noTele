@@ -17,6 +17,14 @@ Requested trace (second amendment f): missing, empty, header-only and short
 traces are unavailable, never clean, the case named; a run without --trace
 is clean with the sink gaps said not measured.
 
+Core-targeted cases (third amendment f): judged outside each round's
+window [t_event, t_ref + 500 ms]; one fault run per window is clean, a
+frame outside the windows or a run starting 600 ms after t_ref is not, two
+runs in a window are listed as such, no rounds-raw.csv or (vcore-kill) no
+frames.csv is unavailable, a case not targeting the core keeps the
+whole-span rule, a sink gap starting in a window is the fault's own and its
+overrun past the window's end over 50 ms counts as a gap.
+
 Receive side: a sender that stopped and resumed between two clean checks
 leaves no-signal and repeated frames in the case: NOT clean, while the
 checks stay valid; a clean case is clean; with a trace, a sink gap over
@@ -59,10 +67,13 @@ def write_log(path, frames, newest_age_s):
             f.write(f"{n},{now - int(newest_age_s * 1e9) - (frames - 1 - n) * P}\n")
 
 
-def run_dir(d, kind, cases=("idle",), summary_last="PASS: all 3 rounds", trace=False):
+def run_dir(d, kind, cases=("idle",), summary_last="PASS: all 3 rounds", trace=False, targets=None):
     os.makedirs(d, exist_ok=True)
+    m = {"cases": list(cases), "rounds": 1, "attempt": "x", "input_kind": kind, "input_trace": trace}
+    if targets is not None:
+        m["case_targets"] = targets
     with open(os.path.join(d, "manifest.json"), "w") as f:
-        json.dump({"cases": list(cases), "rounds": 1, "attempt": "x", "input_kind": kind, "input_trace": trace}, f)
+        json.dump(m, f)
     with open(os.path.join(d, "summary.txt"), "w") as f:
         f.write("T-CRASH on NDI input\ninput_kind = ndi\nidle  1  0\n" + summary_last + "\n")
 
@@ -99,6 +110,33 @@ def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_
                 k += 1
                 t += P if not (t0 + 300 * P <= t < t0 + 301 * P) else trace_gap_ms * 1_000_000
     return cdir
+
+
+T0 = 10_000_000_000  # case_dir's first frames.csv tick is T0 + 3 periods
+
+
+def rounds_raw(cdir, windows):
+    """rounds-raw.csv with one row per (t_event_ns, t_ref_ns)."""
+    with open(os.path.join(cdir, "rounds-raw.csv"), "w") as f:
+        f.write("case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,"
+                "core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,attempt,note\n")
+        for k, (ev, ref) in enumerate(windows, 1):
+            f.write(f"vcore-stop,{k},{ev},{ref},11,12,13,11,0,11,0,1,x,\n")
+
+
+def stop_rounds(n=3):
+    """vcore-stop as on the box: SIGSTOP at t_event, SIGCONT 1 s later
+    (t_ref); per round the frames.csv indices of one 61-frame run that
+    starts 3 ticks (~50 ms) after the event: 59 missing (3), 2 no-signal
+    (1)."""
+    windows, sig = [], {}
+    for r in range(n):
+        first = 100 + 150 * r
+        ev = T0 + (first + 3) * P - 50_000_000
+        windows.append((ev, ev + 1_000_000_000))
+        for k in range(first, first + 61):
+            sig[k] = 3 if k < first + 59 else 1
+    return windows, sig
 
 
 def main():
@@ -252,6 +290,65 @@ def main():
         ev = json.load(open(os.path.join(cdir, "input-signal.json")))
         check(not ev["clean"] and ev["counts"].get("sink_gaps_over_50ms") == 1,
               f"signals: a 120 ms sink gap is NOT clean ({ev['counts']})")
+        # Third amendment (f): a case whose target is the core is judged
+        # outside its fault windows [t_event, t_ref + 500 ms].
+        def core_case(label, extra=None, raw=True, frames=True, trace=None, target="core", name="vcore-stop"):
+            r = os.path.join(d, f"core-{label}")
+            run_dir(r, "ndi", cases=(name,), trace=trace is not None, targets={name: target})
+            record(r, [(f"case {name}: bring-up", True), (f"case {name}: end", True)])
+            windows, sig = stop_rounds()
+            sig.update(extra or {})
+            cdir = case_dir(r, name, signals=sig, no_signal=6, repeated=4)
+            if raw:
+                rounds_raw(cdir, windows)
+            if not frames:
+                os.remove(os.path.join(cdir, "report", "frames.csv"))
+            if trace is not None:
+                with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
+                    f.write("# notele input trace (D-069); pid 1\n" + head)
+                    t, k = T0, 0
+                    while t < T0 + 610 * P:
+                        f.write(f"{t},5,sink,{k},0,1,,,,,,,,,,\n")
+                        k += 1
+                        hole = next((h for (w0, _w1), h in zip(windows, trace) if w0 <= t < w0 + P), None)
+                        t += hole if hole else P
+            tool("signals", cdir)
+            ev = json.load(open(os.path.join(cdir, "input-signal.json")))
+            rc, out = tool("finalise", r)
+            line = next((l for l in open(os.path.join(r, "summary.txt")).read().splitlines() if l.startswith("NDI receive evidence")), "")
+            txt = open(os.path.join(cdir, "input-signal.txt")).read()
+            return ev, line, txt
+        ev, line, txt = core_case("one-run-per-window")
+        check(ev.get("status") == "clean" and line.startswith("NDI receive evidence: clean") and "vcore-stop" in line,
+              f"vcore-stop, one run per window: clean, the summary says it was judged outside its windows ({ev.get('status')}, {line[:140]})")
+        check("round 1:" in txt and "61 frames" in txt and "codes missing, no-signal" in txt,
+              f"vcore-stop: each round's fault run listed with its length and codes ({txt.splitlines()[1:2]})")
+        ev, line, txt = core_case("outside", extra={50: 1})
+        check(ev.get("status") == "NOT clean" and line.startswith("NDI receive evidence: NOT clean"),
+              f"vcore-stop plus one non-valid frame outside every window: NOT clean ({ev.get('status')})")
+        late = 100 + 150 * 1 + 3 + 60 + 36  # starts about 600 ms after round 2's t_ref
+        ev, line, txt = core_case("late-run", extra={late: 1, late + 1: 1})
+        check(ev.get("status") == "NOT clean", f"a run starting 600 ms after t_ref: NOT clean ({ev.get('status')}, {ev.get('counts')})")
+        ev, line, txt = core_case("two-runs", extra={100 + 61 + 5: 1})
+        check(ev.get("status") == "clean" and "2 separate non-valid runs" in txt,
+              f"a window with two separate runs: listed as such ({[l for l in txt.splitlines() if 'separate' in l][:1]})")
+        ev, line, txt = core_case("no-rounds-raw", raw=False)
+        check(ev.get("status") == "unavailable" and "rounds-raw.csv" in line,
+              f"vcore-stop without rounds-raw.csv: unavailable ({ev.get('status')}, {line[:120]})")
+        ev, line, txt = core_case("kill-no-frames", frames=False, name="vcore-kill")
+        check(ev.get("status") == "unavailable" and "vcore-kill: no frames.csv" in line,
+              f"vcore-kill without frames.csv: unavailable, the summary says so ({ev.get('status')}, {line[:120]})")
+        ev, line, txt = core_case("not-core", target="control", name="control-kill")
+        check(ev.get("status") == "NOT clean", f"a case not targeting the core keeps the whole-span rule ({ev.get('status')})")
+        # A sink gap that begins in a window: the fault's own; its overrun
+        # past the window's end counts as a gap when over 50 ms.
+        ev, line, txt = core_case("gap-in-window", trace=[1_200_000_000, 1_200_000_000, 1_200_000_000])
+        check(ev.get("status") == "clean" and "sink gap 1200.0 ms" in txt,
+              f"a sink gap inside its window (to 1.2 s, the window is 1.5 s): the fault's own, clean ({ev.get('status')}, {ev.get('counts')})")
+        ev, line, txt = core_case("gap-overrun", trace=[1_200_000_000, 1_620_000_000, 1_200_000_000])
+        check(ev.get("status") == "NOT clean" and ev.get("counts", {}).get("sink_gaps_over_50ms") == 1,
+              f"a sink gap overrunning its window's end by over 50 ms: one gap ({ev.get('status')}, {ev.get('counts')})")
+
         # A file run is left alone.
         filed = os.path.join(d, "file")
         run_dir(filed, "file")
