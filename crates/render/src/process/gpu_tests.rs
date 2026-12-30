@@ -560,3 +560,93 @@ fn gpu_a_refused_image_never_draws() {
     assert!(p.take_alarms().iter().any(|a| a.contains("refused")));
     assert_eq!(p.gates()[0].image, ImageLoad::Refused);
 }
+
+/// One frame of the B1 test: apply a scene (optional), render, and return
+/// (drawn, active tiles, the graphic's gate output).
+type StepFn<'a> = dyn FnMut(&mut Pipeline, Option<Graphic>, &mut u64) -> (u32, usize, notele_core::gate::GateOutput)
+    + 'a;
+
+/// Review B1 (MB-01 round 2): a scene update that changes a graphic's own
+/// limit rebuilds its gate, so a tighter limit is never served from an
+/// `On` state acquired under a looser one; an update that changes neither
+/// placement nor effective thresholds (style, take) keeps the running gate.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_a_changed_graphic_limit_rebuilds_the_gate_and_an_unchanged_one_keeps_it() {
+    let f = Frames::new();
+    // Published e95 = 1.5 x 0.012 = 0.018 m: shows at the court's 3 in
+    // (show 0.0254 m) and at 2.9 in (show 0.0246 m), is cut at 1 in (cut
+    // 0.0169 m).
+    let mut p = pipeline(Some(map(0.012)), ImageLoader::new(None).unwrap());
+    let g = colour_area();
+    let mut frame = 0u64;
+    let mut step = |p: &mut Pipeline, scene_in: Option<Graphic>, rev: &mut u64| {
+        if let Some(gr) = scene_in {
+            *rev += 1;
+            p.apply_scene(scene(*rev, vec![gr], Vec::new()));
+        }
+        let r = p
+            .render(FrameId(frame), &f.view(), &f.y, false, Some(&f.matte))
+            .unwrap();
+        frame += 1;
+        (
+            r.drawn,
+            r.layer.active_tiles(),
+            p.last_step(g.id).unwrap().output,
+        )
+    };
+    let mut rev = 0u64;
+    let acquire = |p: &mut Pipeline, gr: Graphic, rev: &mut u64, step: &mut StepFn<'_>| {
+        let mut out = step(p, Some(gr), rev);
+        for _ in 0..60 {
+            out = step(p, None, rev);
+        }
+        out
+    };
+    let (_, _, on) = acquire(&mut p, g.clone(), &mut rev, &mut step);
+    assert!(matches!(on.state, GateState::On), "{on:?}");
+    // A style-only change keeps the running gate (no re-acquire).
+    let mut restyled = g.clone();
+    restyled.style.opacity = 0.8;
+    let (drawn, _, out) = step(&mut p, Some(restyled.clone()), &mut rev);
+    assert!(matches!(out.state, GateState::On), "style change: {out:?}");
+    assert_eq!(drawn, 1);
+    // None -> Some(2.9 in), looser than the sport's but a change: a fresh
+    // gate, never the old On state.
+    let mut loose = restyled.clone();
+    loose.wrong_limit_m = Some(0.0737);
+    let (_, _, out) = step(&mut p, Some(loose.clone()), &mut rev);
+    assert!(
+        !matches!(out.state, GateState::On),
+        "None -> Some kept: {out:?}"
+    );
+    let (_, _, on) = acquire(&mut p, loose.clone(), &mut rev, &mut step);
+    assert!(
+        matches!(on.state, GateState::On),
+        "re-acquired at 2.9 in: {on:?}"
+    );
+    // The same limit with a take-only change keeps it.
+    let mut untaken = loose.clone();
+    untaken.taken = false;
+    let (_, _, out) = step(&mut p, Some(untaken), &mut rev);
+    assert!(
+        matches!(out.state, GateState::On),
+        "same limit kept: {out:?}"
+    );
+    let (_, _, out) = step(&mut p, Some(loose.clone()), &mut rev);
+    assert!(matches!(out.state, GateState::On), "take back: {out:?}");
+    // Tighter Some -> Some (2.9 in -> 1 in) while On: cut on that frame.
+    let mut strict = loose.clone();
+    strict.wrong_limit_m = Some(0.0254);
+    let (drawn, tiles, out) = step(&mut p, Some(strict.clone()), &mut rev);
+    assert_eq!(out.alpha, 0.0, "tightened limit still shown: {out:?}");
+    assert_eq!((drawn, tiles), (0, 0));
+    // Some -> None: a fresh gate again.
+    let (_, _, on) = acquire(&mut p, loose, &mut rev, &mut step);
+    assert!(matches!(on.state, GateState::On), "{on:?}");
+    let (_, _, out) = step(&mut p, Some(restyled), &mut rev);
+    assert!(
+        !matches!(out.state, GateState::On),
+        "Some -> None kept: {out:?}"
+    );
+}

@@ -128,7 +128,8 @@ fn cases() -> Vec<(&'static str, Anchor, [f64; 4], CameraModel)> {
         ),
         (
             "wall near",
-            on("wall", (6.0, 0.9), 0.2),
+            // On the wall over the whole turned rectangle (v 0.02..1.98).
+            on("wall", (6.0, 1.0), 0.2),
             [-2.0, 2.0, -0.6, 0.6],
             aim(
                 FieldPoint::new(12.0, -6.0, 12.0),
@@ -172,8 +173,9 @@ fn cases() -> Vec<(&'static str, Anchor, [f64; 4], CameraModel)> {
         ),
         (
             "deck near",
+            // On the deck over the whole turned square (u, v 0.08..1.12).
             on("deck", (0.6, 0.6), 0.4),
-            [-0.5, 0.5, -0.5, 0.5],
+            [-0.4, 0.4, -0.4, 0.4],
             aim(
                 FieldPoint::new(30.0, -12.0, 16.0),
                 FieldPoint::new(17.6, 0.0, 0.25),
@@ -397,4 +399,281 @@ fn gpu_plane_outline_covers_its_band_only() {
     assert_eq!(alpha(6.0, 0.3 - 0.2), 0.0, "outside");
     // Mitre: the outer corner point is inside the band.
     assert!(alpha(x0 - 0.4 * w, y0 - 0.4 * w) > 0.5);
+}
+
+/// Review B2 (MB-01 round 2): per-pixel back-face refusal for every plane
+/// shape. The review's grazing case: a vertical plane, the camera 1 mm in
+/// front of it, focal 500 px, 640 x 360, an 8 px edge ramp whose footprint
+/// crosses the face's horizon. No painted pixel may have a ray that misses
+/// the face's front side (core `f64` reference), for an area, a stripe, an
+/// outline and an arc.
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_plane_pixels_beyond_the_horizon_are_never_painted() {
+    let g = gpu();
+    let plane = SurfacePlane {
+        id: id("wall"),
+        base_a: SurfacePoint::new(0.0, -20.0),
+        base_b: SurfacePoint::new(0.0, 20.0),
+        base_z_m: 0.0,
+        tilt_rad: std::f64::consts::FRAC_PI_2,
+        v_min_m: 0.0,
+        v_max_m: 2.0,
+    };
+    let mut f = field();
+    f.planes = vec![plane.clone()];
+    let mut cam = aim(
+        FieldPoint::new(0.001, -10.0, 1.0),
+        FieldPoint::new(0.0, 0.0, 1.0),
+        500.0,
+        0.0,
+    );
+    cam.raster = notele_core::geometry::ImageSize {
+        width: 640,
+        height: 360,
+    };
+    cam.principal_point = ImagePoint::new(320.0, 180.0);
+    assert!(plane.faces(cam.centre()));
+    let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
+    let shapes = [
+        (
+            "area",
+            Shape::Area {
+                vertices: vec![
+                    SurfacePoint::new(11.0, 0.1),
+                    SurfacePoint::new(30.0, 0.1),
+                    SurfacePoint::new(30.0, 1.9),
+                    SurfacePoint::new(11.0, 1.9),
+                ],
+                image: None,
+            },
+        ),
+        (
+            "stripe",
+            Shape::Stripe {
+                a: SurfacePoint::new(11.0, 1.0),
+                b: SurfacePoint::new(30.0, 1.0),
+                width_m: 0.4,
+            },
+        ),
+        (
+            "outline",
+            Shape::Outline {
+                vertices: vec![
+                    SurfacePoint::new(11.0, 0.3),
+                    SurfacePoint::new(30.0, 0.3),
+                    SurfacePoint::new(30.0, 1.7),
+                    SurfacePoint::new(11.0, 1.7),
+                ],
+                width_m: 0.2,
+            },
+        ),
+        (
+            "arc",
+            Shape::Arc {
+                centre: SurfacePoint::new(20.0, 1.0),
+                radius_m: 0.7,
+                start_rad: 0.0,
+                sweep_rad: std::f64::consts::TAU,
+                width_m: 0.2,
+            },
+        ),
+    ];
+    for (name, shape) in shapes {
+        let mut gr = graphic(9, shape, 8.0, WHITE);
+        gr.anchor = on("wall", (0.0, 0.0), 0.0);
+        let (layer, stats) = r
+            .draw(
+                &g,
+                &cam,
+                &f,
+                &[DrawItem {
+                    graphic: &gr,
+                    gain: 1.0,
+                }],
+            )
+            .unwrap();
+        let (mut painted, mut no_hit) = (0usize, 0usize);
+        for j in 0..cam.raster.height {
+            for i in 0..cam.raster.width {
+                if layer.alpha(i64::from(i), i64::from(j)).unwrap() > 0.0 {
+                    painted += 1;
+                    let ray = cam
+                        .pixel_ray(ImagePoint::new(f64::from(i) + 0.5, f64::from(j) + 0.5))
+                        .unwrap();
+                    if plane.intersect(&ray).is_none() {
+                        no_hit += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{name}: {painted} painted, {no_hit} with no front-side hit; {:?}",
+            stats[0]
+        );
+        assert!(painted > 0, "{name}: nothing drawn");
+        assert_eq!(no_hit, 0, "{name}: painted beyond the horizon");
+    }
+}
+
+/// Ground drawing is unchanged by the plane work (review B2: ground items
+/// keep their uniforms and shader path). FNV-1a 64 of the layer bytes of a
+/// fixed ground scene (stripe, area, arc, outline, image area, crowned
+/// surface), recorded on this adapter at eb95bbb before the round-2 shader
+/// change; on another adapter the values are printed, not judged (GPUs
+/// round differently; the existing ground tests judge them there).
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_ground_frames_are_bit_identical_to_before_round_2() {
+    use notele_core::field::CrownProfile;
+    let g = gpu();
+    let img = TestImage::generate(1, 128, 128);
+    let mut store = ImageStore::new();
+    store
+        .insert(&g, ImageId(3), &ImageTexels::from_decoded(&img.decoded()))
+        .unwrap();
+    let ground = Anchor::Field {
+        origin: SurfacePoint::new(1.0, 2.0),
+        heading_rad: 0.3,
+        surface: SurfaceRef::Ground,
+    };
+    let mut items = vec![
+        graphic(
+            1,
+            Shape::Stripe {
+                a: SurfacePoint::new(-8.0, -4.0),
+                b: SurfacePoint::new(8.0, -4.0),
+                width_m: 0.1,
+            },
+            1.0,
+            WHITE,
+        ),
+        graphic(
+            2,
+            Shape::Arc {
+                centre: SurfacePoint::new(-3.0, 3.0),
+                radius_m: 2.0,
+                start_rad: -1.0,
+                sweep_rad: 4.0,
+                width_m: 0.15,
+            },
+            1.5,
+            WHITE,
+        ),
+        graphic(
+            3,
+            Shape::Outline {
+                vertices: vec![
+                    SurfacePoint::new(3.0, -2.0),
+                    SurfacePoint::new(6.0, -2.0),
+                    SurfacePoint::new(6.0, 1.0),
+                ],
+                width_m: 0.12,
+            },
+            1.0,
+            WHITE,
+        ),
+    ];
+    let mut area = image_area(ground, [-1.5, 1.5, -1.0, 1.0]);
+    area.id = notele_core::scene::GraphicId(4);
+    items.push(area);
+    let surfaces = [
+        ("flat", SurfaceModel::Flat),
+        (
+            "crown",
+            SurfaceModel::Crown(CrownProfile {
+                crown_height_m: 0.2,
+                half_width_m: 20.0,
+            }),
+        ),
+    ];
+    let cam = aim(
+        FieldPoint::new(-2.0, -30.0, 12.0),
+        FieldPoint::new(0.0, 0.0, 0.0),
+        1800.0,
+        -0.04,
+    );
+    let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
+    let adapter = g.describe();
+    for (name, surface) in surfaces {
+        let draw: Vec<DrawItem<'_>> = items
+            .iter()
+            .map(|gr| DrawItem {
+                graphic: gr,
+                gain: 1.0,
+            })
+            .collect();
+        let (layer, _) = r.draw_with(&g, &cam, &surface, &draw, &store).unwrap();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for p in layer.rgba.iter().chain(
+            layer
+                .aux
+                .iter()
+                .map(|a| [a[0], a[1], 0.0, 0.0])
+                .collect::<Vec<_>>()
+                .iter(),
+        ) {
+            for c in p {
+                for b in c.to_le_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        eprintln!("ground frame {name} on {adapter}: {h:#018x}");
+        if let Some((_, want)) = GROUND_FRAMES
+            .iter()
+            .find(|(a, s, _)| adapter.starts_with(a) && *s == name)
+            .map(|(_, s, w)| (s, w))
+        {
+            assert_eq!(h, *want, "{name}: the ground frame changed");
+        }
+    }
+}
+
+/// `(adapter prefix, surface, digest)` recorded at eb95bbb (developer Mac).
+const GROUND_FRAMES: [(&str, &str, u64); 2] = [
+    ("Apple M4 Max (Metal", "flat", 0xbcdd_72ef_4701_4d68),
+    ("Apple M4 Max (Metal", "crown", 0x245a_a8e8_f772_cb5d),
+];
+
+/// Review B3 (MB-01 round 2): the renderer never draws a plane graphic
+/// that leaves the plane it is drawn on (for example a graphic checked
+/// against a sport's nominal plane, drawn on a venue's smaller override):
+/// refused for the frame, nothing painted.
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_a_plane_graphic_off_the_drawn_plane_is_refused() {
+    let g = gpu();
+    let (_, anchor, rect, cam) = cases().remove(0);
+    let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
+    let mut f = field();
+    // The wall's override: 1.2 m high instead of 2 m; the area reaches 1.5.
+    f.planes[0].v_max_m = 1.2;
+    let mut gr = image_area(anchor, rect);
+    gr.shape = Shape::Area {
+        vertices: vec![
+            SurfacePoint::new(-1.0, -0.5),
+            SurfacePoint::new(1.0, -0.5),
+            SurfacePoint::new(1.0, 0.6),
+        ],
+        image: None,
+    };
+    let (layer, stats) = r
+        .draw(
+            &g,
+            &cam,
+            &f,
+            &[DrawItem {
+                graphic: &gr,
+                gain: 1.0,
+            }],
+        )
+        .unwrap();
+    assert!(
+        stats[0].plane_skip.is_some() && !stats[0].drawn,
+        "{:?}",
+        stats[0]
+    );
+    assert!(layer.rgba.iter().all(|p| p[3] == 0.0));
 }

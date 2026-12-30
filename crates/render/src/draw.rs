@@ -21,8 +21,8 @@ use crate::gpu::{
 };
 use crate::image::{ANISOTROPY, IMAGE_FORMAT, ImageStore};
 use notele_core::camera::{CameraModel, Projection};
-use notele_core::field::{Surface, SurfaceRef};
-use notele_core::geometry::{ImagePoint, ImageSize};
+use notele_core::field::{Surface, SurfacePlane, SurfaceRef};
+use notele_core::geometry::{FieldVector, ImagePoint, ImageSize};
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Style};
 use std::fmt;
 use wgpu::util::DeviceExt;
@@ -138,6 +138,9 @@ pub enum PlaneSkip {
     /// from its back side, so the graphic is refused like a point behind
     /// the camera (SPEC §11.2 back-face refusal).
     BackFace,
+    /// The graphic's footprint leaves the extent of the plane it is drawn
+    /// on (SPEC §9.3.1; it was checked against another extent).
+    OffPlane,
 }
 
 impl fmt::Display for PlaneSkip {
@@ -145,6 +148,7 @@ impl fmt::Display for PlaneSkip {
         match self {
             PlaneSkip::NoSuchPlane => write!(f, "the surface carries no such plane"),
             PlaneSkip::BackFace => write!(f, "the camera is behind the plane (back face)"),
+            PlaneSkip::OffPlane => write!(f, "the graphic leaves the plane's extent"),
         }
     }
 }
@@ -238,6 +242,25 @@ impl Layer {
                 + a11 * fx * fy,
         )
     }
+}
+
+/// The shader's rows of a surface plane (`Paint::plane_*`, `field.wgsl`):
+/// the base point minus the projection centre (f64, then f32; w = 1), e_u
+/// with the side tolerance in w, e_v, n. The tolerance is the CPU's
+/// (`SurfacePlane::side_epsilon`) plus the f32 rounding of the shader's
+/// `n . o` (8 ulps of `|o|`), so the GPU never paints a pixel the CPU would
+/// call in the face or behind it (review S2).
+pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel) -> [[f32; 4]; 4] {
+    let c = cam.centre();
+    let o = pl.origin().minus(c);
+    let eps = pl.side_epsilon(c) + 8.0 * f64::from(f32::EPSILON) * o.norm();
+    let v = |f: FieldVector, w: f64| [f.x as f32, f.y as f32, f.z as f32, w as f32];
+    [
+        v(o, 1.0),
+        v(pl.e_u(), eps),
+        v(pl.e_v(), 0.0),
+        v(pl.normal(), 0.0),
+    ]
 }
 
 fn style_ok(s: &Style, gain: f32) -> bool {
@@ -712,6 +735,11 @@ impl FieldGraphicsRenderer {
                     Some(pl) if !pl.faces(cam.centre()) => {
                         out.push((DrapedOutline::default(), Some(PlaneSkip::BackFace)));
                     }
+                    // Never drawn past the plane it is drawn on (a graphic
+                    // checked against another extent, review B3).
+                    Some(pl) if g.plane_extent_error(pl).is_some() => {
+                        out.push((DrapedOutline::default(), Some(PlaneSkip::OffPlane)));
+                    }
                     Some(pl) => out.push((
                         drape_outline_on(cam, Sheet::Plane(pl), &region, &o).map_err(shape)?,
                         None,
@@ -963,10 +991,22 @@ impl FieldGraphicsRenderer {
             // Image fill (SPEC §9.1, §11.2): the texture, the anchor frame
             // and the rectangle; or the reasons the item is left undrawn.
             let mut fill_rows = [[0.0f32; 4], [0.0; 4], [1.0, 1.0, 0.0, 0.0]];
-            // The plane of an image fill on a plane (SPEC §11.2): its base
-            // point relative to the projection centre (made camera-relative
-            // in f64, w = 1 marks a plane), e_u, e_v and the visible normal.
+            // The plane of every item on a plane (SPEC §11.2; review B2):
+            // its base point relative to the projection centre (made
+            // camera-relative in f64; w = 1 marks a plane), e_u (w: the
+            // shader's side tolerance, m), e_v and the visible normal. The
+            // shader paints only pixels whose ray meets the face from its
+            // front, for flat colour and image fills alike. Zero on the
+            // ground, whose uniforms and shader path are unchanged.
             let mut plane_rows = [[0.0f32; 4]; 4];
+            if let Some(pl) = item
+                .graphic
+                .surface()
+                .and_then(|on| on.plane().copied())
+                .and_then(|id| surface.plane(&id))
+            {
+                plane_rows = plane_uniform(pl, cam);
+            }
             let mut image_group: Option<wgpu::BindGroup> = None;
             if let Some(ai) = item.graphic.shape.image() {
                 let Anchor::Field {
@@ -983,24 +1023,10 @@ impl FieldGraphicsRenderer {
                     stats.push(st);
                     continue;
                 }
-                let plane = on.plane().and_then(|id| surface.plane(id));
                 if on.is_ground() && quadric.is_none() {
                     st.image_skip = Some(ImageSkip::SurfaceUnsupported);
                     stats.push(st);
                     continue;
-                }
-                if let Some(pl) = plane {
-                    let c = cam.centre();
-                    let o = pl.origin().minus(c);
-                    let v = |f: notele_core::geometry::FieldVector, w: f32| {
-                        [f.x as f32, f.y as f32, f.z as f32, w]
-                    };
-                    plane_rows = [
-                        v(o, 1.0),
-                        v(pl.e_u(), 0.0),
-                        v(pl.e_v(), 0.0),
-                        v(pl.normal(), 0.0),
-                    ];
                 }
                 let Some(tex) = images.get(ai.image) else {
                     st.image_skip = Some(ImageSkip::NotLoaded);

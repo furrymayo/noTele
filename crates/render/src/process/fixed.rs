@@ -122,7 +122,7 @@ impl FixedShot {
             .ok_or_else(|| format!("fixed pose {shot}: focal outside the lens profile"))?;
         camera.pose.distortion = entry.distortion();
 
-        let sport = venue_sport(&venue, dir)?;
+        let sport = nominal_venue_sport(&venue, dir)?;
         let field = venue
             .field_model(&sport)
             .map_err(|e| format!("{}: {e}", venue_path.display()))?;
@@ -241,6 +241,20 @@ pub fn no_looser_than(
 /// `sport.id` and `field_digest` (D-043) so a different sport file can
 /// never place the verifier's lines.
 pub fn venue_sport(venue: &VenueFile, dir: &Path) -> Result<SportDefinition, String> {
+    let nominal = nominal_venue_sport(venue, dir)?;
+    // Card MB-01 (review B3): the venue's planes replace the sport's by id
+    // and every plane item is re-checked against them, so a graphics file
+    // loaded against this sport, and its rule graphics, use the final
+    // planes.
+    venue
+        .sport(&nominal)
+        .map_err(|e| format!("venue file: {e}"))
+}
+
+/// The venue's sport file as written (its preset and parameters), checked
+/// against the venue's `sport.id` and `field_digest` and its frame; the
+/// venue's planes not applied (see [`venue_sport`]).
+fn nominal_venue_sport(venue: &VenueFile, dir: &Path) -> Result<SportDefinition, String> {
     let entry = &venue.sport;
     let path = {
         let p = Path::new(&entry.file);
@@ -287,7 +301,7 @@ pub fn venue_sport(venue: &VenueFile, dir: &Path) -> Result<SportDefinition, Str
 /// schema-1 venue gives exactly the sport's nominal model).
 pub fn venue_field(venue: &VenueFile, dir: &Path) -> Result<FieldModel, String> {
     venue
-        .field_model(&venue_sport(venue, dir)?)
+        .field_model(&nominal_venue_sport(venue, dir)?)
         .map_err(|e| e.to_string())
 }
 

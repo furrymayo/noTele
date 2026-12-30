@@ -34,7 +34,7 @@ use crate::image::ImageStore;
 use crate::keyer::{ColourKeyer, Frame, Matte};
 use crate::stillness::MatteView;
 
-use super::fixed::{FixedShot, graphic_e95, no_looser_than};
+use super::fixed::{FixedShot, graphic_e95, graphic_thresholds, no_looser_than};
 use super::images::{ImageLoader, Loaded};
 
 /// One graphic's state across frames.
@@ -225,8 +225,9 @@ impl Pipeline {
         std::mem::take(&mut self.alarms)
     }
 
-    /// Applies a scene snapshot (SPEC §9.4): unchanged graphics keep their
-    /// gate and fade; new images are requested from the loader (never
+    /// Applies a scene snapshot (SPEC §9.4): unchanged graphics (same
+    /// placement and the same effective thresholds, [`same_gate`]) keep
+    /// their gate and fade; new images are requested from the loader (never
     /// loaded here unless the negative control is on); images no longer
     /// named are dropped from the store.
     pub fn apply_scene(&mut self, scene: SceneSnapshot) {
@@ -259,10 +260,11 @@ impl Pipeline {
         self.refused.retain(|id, _| named.contains(id));
         let mut next = Vec::with_capacity(scene.graphics.len());
         for g in &scene.graphics {
+            let thresholds = self.thresholds;
             let kept = self
                 .graphics
                 .iter()
-                .position(|s| s.graphic.id == g.id && same_placement(&s.graphic, g));
+                .position(|s| s.graphic.id == g.id && same_gate(&s.graphic, g, thresholds));
             let state = match kept {
                 Some(i) => {
                     let mut s = self.graphics.swap_remove(i);
@@ -656,8 +658,17 @@ pub fn all_taken_at_full_gain(taken_gains: &[f32]) -> bool {
 /// Whether two versions of a graphic sit at the same place with the same
 /// shape (the gate's `e95_m` depends only on that); style, take and fade
 /// changes keep the gate running.
-fn same_placement(a: &Graphic, b: &Graphic) -> bool {
-    a.anchor == b.anchor && a.shape == b.shape && a.plane == b.plane
+/// Whether a graphic's running gate may carry over from `a` to `b` across a
+/// scene update: the same placement (anchor, shape, compositing plane) and
+/// the same effective gate thresholds under `thresholds` (card MB-01,
+/// review B1: a changed own limit, tighter or looser, added or removed,
+/// builds a fresh gate, so a tightened limit is never served from a state
+/// acquired under a looser one). Style and take changes keep it.
+fn same_gate(a: &Graphic, b: &Graphic, thresholds: GateThresholds) -> bool {
+    a.anchor == b.anchor
+        && a.shape == b.shape
+        && a.plane == b.plane
+        && graphic_thresholds(a, thresholds) == graphic_thresholds(b, thresholds)
 }
 
 #[cfg(test)]

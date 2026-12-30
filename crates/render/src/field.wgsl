@@ -62,7 +62,8 @@ struct Paint {
     // on the CPU in f64), w = 1 on a plane, 0 on the ground (then the rows
     // below are unused and the ground path runs unchanged).
     plane_o: vec4<f32>,
-    // e_u (along the base), e_v (up the face) and the visible normal n.
+    // e_u (along the base; w: the side tolerance, m, review S2), e_v (up
+    // the face) and the visible normal n.
     plane_u: vec4<f32>,
     plane_v: vec4<f32>,
     plane_n: vec4<f32>,
@@ -162,9 +163,10 @@ fn local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
 // plane, as the anchor-local point and a hit flag (z). With D = R^T (n, 1)
 // and o = (plane base point - C), the plane n . (C + t D - base) = 0 gives
 // t = (n . o) / (n . D). The ray must reach the face from its visible
-// side (n . D < 0, the camera above it: n . o < 0) and in front of the
-// camera (t > 0); a ray that would meet it from behind is no hit, so that
-// pixel is never drawn (SPEC §11.2 back-face refusal, per pixel).
+// side (n . D < 0, the camera above it by more than the side tolerance:
+// n . o < -tolerance) and in front of the camera (t > 0); a ray that would
+// meet it from behind, or misses it, is no hit, so that pixel is never
+// drawn, for every shape (SPEC §11.2 back-face refusal, per pixel).
 fn plane_local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
     let n = undistort_normalised(f, p);
     let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
@@ -173,7 +175,7 @@ fn plane_local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
     let dn = dot(d, nn);
     let on = dot(o, nn);
     var t = -1.0;
-    if (dn < 0.0 && on < 0.0) {
+    if (dn < 0.0 && on < -paint.plane_u.w) {
         t = on / dn;
     }
     let hit = t > 0.0;
@@ -316,7 +318,13 @@ fn shade(pos: vec2<f32>, a: f32) -> CoverOut {
     let s = textureSample(image_tex, image_samp, uv);
     let use_image = paint.image.z > 0.5;
     let gain = a * paint.colour.a;
-    let flat = vec4<f32>(paint.colour.rgb, 1.0);
+    var flat = vec4<f32>(paint.colour.rgb, 1.0);
+    // On a surface plane a flat colour is painted only where the pixel's
+    // ray meets the face from its front (review B2); the ground path is
+    // unchanged (uniform per draw).
+    if (paint.plane_o.w > 0.5) {
+        flat = flat * plane_local_under_pixel(frame, pos).z;
+    }
     let img = s * tex.z;
     let fill = select(flat, img, use_image);
     let alpha = fill.a * gain;
