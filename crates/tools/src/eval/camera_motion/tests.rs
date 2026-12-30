@@ -1,1 +1,536 @@
-//! Tests of `eval camera-motion` (card MB-06a).
+//! Tests of `eval camera-motion` (card MB-06a): registration on synthetic
+//! image pairs with known similarities (and an occluder), the shimmer
+//! covariance fit, the segmentation, the lighting-drift share, the label
+//! rule, and (ignored: it needs the FFmpeg CLI and a release build) the end
+//! to end on a rendered clip and its H.264 encode.
+
+use super::quantities::{self, ResidualField};
+use super::register::{Img, Pyramid, Reference, SearchPlan, register};
+use super::segment::{self, Label};
+use super::*;
+use crate::synth::motion::shimmer::Shimmer;
+use crate::synth::motion::similarity::Similarity;
+use crate::synth::motion::track::draw_stream;
+
+/// A textured scene at continuous position (x, y) (1080p-equivalent px):
+/// multi-scale sinusoids plus a few soft edges, so every patch has texture
+/// in both directions.
+fn scene(x: f64, y: f64) -> f64 {
+    let mut v = 400.0;
+    for (i, (kx, ky, a)) in [
+        (0.031, 0.017, 40.0),
+        (-0.013, 0.043, 35.0),
+        (0.071, -0.052, 20.0),
+        (0.11, 0.09, 12.0),
+        (-0.19, 0.07, 8.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        v += a * (kx * x + ky * y + i as f64).sin();
+    }
+    let edge = |t: f64| 1.0 / (1.0 + (-t).exp());
+    v += 60.0 * edge((x - 300.0 - 0.2 * y) / 3.0) - 60.0 * edge((x - 1400.0 + 0.1 * y) / 3.0);
+    v += 50.0 * edge((y - 700.0 + 0.05 * x) / 3.0);
+    v
+}
+
+/// A `w` x `h` image of the scene seen through `s` (frame px -> scene at
+/// `s^-1`), plus `shade(x, y)` as a gain, in raster px of a `w`-wide frame.
+fn render(w: usize, h: usize, s: &Similarity, shade: impl Fn(f64, f64) -> f64) -> Img {
+    let k = 1920.0 / w as f64;
+    let inv = s.inverse().unwrap();
+    let mut px = Vec::with_capacity(w * h);
+    for j in 0..h {
+        for i in 0..w {
+            let (x, y) = (i as f64 * k, j as f64 * k);
+            let (sx, sy) = inv.apply(x, y);
+            px.push((scene(sx, sy) * shade(x, y)) as f32);
+        }
+    }
+    Img::new(w, h, px)
+}
+
+#[test]
+fn registration_recovers_known_similarities_despite_an_occluder() {
+    let (w, h) = (384, 216);
+    let reference = Reference::new(
+        0,
+        Pyramid::new(render(w, h, &Similarity::IDENTITY, |_, _| 1.0), 6),
+    );
+    assert!(reference.patches.len() > 100, "{}", reference.patches.len());
+    for truth in [
+        Similarity::from_parts(1.0, 0.0, 7.3, -4.6),
+        Similarity::from_parts(1.012, 0.002, -12.4, 9.1),
+        Similarity::from_parts(0.985, -0.003, 3.0, 2.0),
+    ] {
+        for occluded in [false, true] {
+            // An occluder: a flat block over a sixth of the frame.
+            let shade = |x: f64, y: f64| {
+                if occluded && (600.0..1100.0).contains(&x) && (200.0..600.0).contains(&y) {
+                    0.0
+                } else {
+                    1.0
+                }
+            };
+            let mut img = render(w, h, &truth, shade);
+            if occluded {
+                for (i, p) in img.px.iter_mut().enumerate() {
+                    if *p == 0.0 {
+                        *p = 900.0 + (i % 7) as f32;
+                    }
+                }
+            }
+            let r = register(
+                &reference,
+                &Pyramid::new(img, 6),
+                &Similarity::IDENTITY,
+                SearchPlan::for_uncertainty(16.0 * w as f64 / 1920.0, 6),
+                2,
+            )
+            .unwrap();
+            let s = r.sim;
+            assert!(
+                (s.tx - truth.tx).abs() < 0.06,
+                "{occluded} tx {} vs {}",
+                s.tx,
+                truth.tx
+            );
+            assert!(
+                (s.ty - truth.ty).abs() < 0.06,
+                "{occluded} ty {} vs {}",
+                s.ty,
+                truth.ty
+            );
+            assert!((s.scale() - truth.scale()).abs() < 1e-4, "{occluded} scale");
+            assert!((s.roll() - truth.roll()).abs() < 1e-4, "{occluded} roll");
+            assert!(r.quadrants >= 3 && r.inliers >= register::MIN_INLIERS);
+        }
+    }
+}
+
+#[test]
+fn similarity_and_projective_fits_are_exact_on_exact_data() {
+    let s = Similarity::from_parts(1.03, 0.01, 4.0, -2.0);
+    let src: Vec<(f64, f64)> = (0..30)
+        .map(|i| (60.0 * (i % 6) as f64 + 100.0, 150.0 * (i / 6) as f64 + 90.0))
+        .collect();
+    let dst: Vec<(f64, f64)> = src.iter().map(|p| s.apply(p.0, p.1)).collect();
+    let f = Similarity::fit_plain(&src, &dst).unwrap();
+    assert!((f.a - s.a).abs() < 1e-12 && (f.tx - s.tx).abs() < 1e-9);
+    assert!(register::projective_rms(&src, &dst).unwrap() < 1e-6);
+    let back = s.after(&s.inverse().unwrap());
+    assert!((back.a - 1.0).abs() < 1e-12 && back.tx.abs() < 1e-9);
+}
+
+/// Box-averaged residual fields of a known shimmer, through the same
+/// refit and mean removal as the report.
+fn shimmer_fields(d: f64, l: f64, f: f64, noise: f64) -> Vec<ResidualField> {
+    let s = Shimmer::draw(&mut draw_stream(11, 5), d, l, f);
+    let patch = 42.0;
+    let dt = 1001.0 / 60000.0;
+    let centres: Vec<(f64, f64)> = (0..7)
+        .flat_map(|j| (0..12).map(move |i| (150.0 + 42.0 * i as f64, 200.0 + 42.0 * j as f64)))
+        .collect();
+    let mut rng = draw_stream(12, 6);
+    let mut out = Vec::new();
+    for hold in 0..2 {
+        let frames: Vec<usize> = (0..40).map(|n| hold * 100 + n).collect();
+        let mut res = Vec::new();
+        for &n in &frames {
+            let t = n as f64 * dt;
+            let dst: Vec<(f64, f64)> = centres
+                .iter()
+                .map(|&(x, y)| {
+                    let mut acc = [0.0; 2];
+                    for jj in 0..3 {
+                        for ii in 0..3 {
+                            let v = s.at(
+                                x + (ii as f64 - 1.0) * patch / 3.0,
+                                y + (jj as f64 - 1.0) * patch / 3.0,
+                                t,
+                            );
+                            acc[0] += v[0] / 9.0;
+                            acc[1] += v[1] / 9.0;
+                        }
+                    }
+                    let nx = noise * (rng.unit() - 0.5) * 12f64.sqrt();
+                    let ny = noise * (rng.unit() - 0.5) * 12f64.sqrt();
+                    (x - acc[0] + nx, y - acc[1] + ny)
+                })
+                .collect();
+            let sim = Similarity::fit_plain(&centres, &dst).unwrap();
+            res.push(
+                centres
+                    .iter()
+                    .zip(&dst)
+                    .map(|(p, q)| {
+                        let (x, y) = sim.apply(p.0, p.1);
+                        Some((q.0 - x, q.1 - y))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for j in 0..centres.len() {
+            let n = res.len() as f64;
+            let mx = res.iter().map(|r| r[j].unwrap().0).sum::<f64>() / n;
+            let my = res.iter().map(|r| r[j].unwrap().1).sum::<f64>() / n;
+            for r in &mut res {
+                let v = r[j].as_mut().unwrap();
+                v.0 -= mx;
+                v.1 -= my;
+            }
+        }
+        let times: Vec<f64> = frames.iter().map(|n| *n as f64 * dt).collect();
+        out.push(ResidualField {
+            centres: centres.clone(),
+            res,
+            frames,
+            kappa: quantities::retained_variance(&times, f),
+            rho1: quantities::lag_correlation(f, dt),
+        });
+    }
+    out
+}
+
+#[test]
+fn shimmer_covariance_fit_recovers_rms_and_length() {
+    let fit = quantities::shimmer_fit(&shimmer_fields(1.0, 90.0, 2.0, 0.15), 42.0).unwrap();
+    assert!(
+        (fit.displacement_px - 1.0).abs() < 0.25,
+        "D {}",
+        fit.displacement_px
+    );
+    assert!(
+        (fit.correlation_px - 90.0).abs() < 0.3 * 90.0,
+        "L {}",
+        fit.correlation_px
+    );
+    // Matching noise alone is not shimmer.
+    let none = quantities::shimmer_fit(&shimmer_fields(0.0, 90.0, 2.0, 0.3), 42.0).unwrap();
+    assert!(none.displacement_px < 0.1, "D {}", none.displacement_px);
+}
+
+fn shift(ax: f64, ay: f64) -> Option<(usize, Similarity)> {
+    // An aim offset of (ax, ay) px moves the content by minus that.
+    Some((0, Similarity::from_parts(1.0, 0.0, -ax, -ay)))
+}
+
+#[test]
+fn segmentation_labels_holds_reframes_returns_whips_and_cuts() {
+    let dt = 1001.0 / 60000.0;
+    let mut t: segment::Track = Vec::new();
+    let ramp = |n: usize, a: (f64, f64), b: (f64, f64), t: &mut segment::Track| {
+        for i in 0..n {
+            let s = 0.5 * (1.0 - (std::f64::consts::PI * (i as f64 + 0.5) / n as f64).cos());
+            t.push(shift(a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s));
+        }
+    };
+    let hold = |n: usize, a: (f64, f64), t: &mut segment::Track| {
+        for i in 0..n {
+            // A little shake: 1 px at 8 Hz.
+            let w = (i as f64 * dt * 50.0).sin();
+            t.push(shift(a.0 + w, a.1 - w));
+        }
+    };
+    hold(70, (0.0, 0.0), &mut t); // 0..70 hold A
+    ramp(36, (0.0, 0.0), (700.0, 80.0), &mut t); // reframe
+    hold(70, (700.0, 80.0), &mut t); // hold B
+    ramp(24, (700.0, 80.0), (1000.0, 80.0), &mut t); // excursion out
+    hold(15, (1000.0, 80.0), &mut t); // short out-hold (not a hold)
+    ramp(24, (1000.0, 80.0), (730.0, 70.0), &mut t); // back near B: return
+    hold(70, (730.0, 70.0), &mut t); // hold B again
+    t.extend(std::iter::repeat_n(None, 10)); // whip: smeared frames
+    for _ in 0..60 {
+        t.push(Some((1, Similarity::IDENTITY))); // off every framing
+    }
+    t.extend(std::iter::repeat_n(None, 10)); // whip back
+    hold(40, (730.0, 70.0), &mut t);
+    t.extend(std::iter::repeat_n(None, 8)); // cut
+    hold(40, (731.0, 70.0), &mut t);
+    let s = segment::label(&t, dt);
+    let at = |i: usize| s.labels[i];
+    assert_eq!(at(35), Label::Hold);
+    assert_eq!(at(88), Label::Reframe);
+    assert_eq!(at(140), Label::Hold);
+    assert_eq!(at(200), Label::Return, "the excursion and its out-hold");
+    assert_eq!(at(220), Label::Return);
+    assert_eq!(at(280), Label::Hold);
+    assert_eq!(at(312), Label::Whip);
+    assert_eq!(at(350), Label::Hold, "the off-framing hold");
+    assert_eq!(at(384), Label::Whip);
+    assert_eq!(at(410), Label::Hold);
+    assert_eq!(at(432), Label::Cut);
+    assert_eq!(at(460), Label::Hold);
+    // Holds B and B-again share a framing; A, B and the off framing differ.
+    assert_eq!(s.groups, 3);
+    assert_eq!(s.cuts.len(), 1);
+    // The truth's unambiguous frames exclude the boundaries.
+    let u = segment::unambiguous(&s);
+    assert!(!u[70] && u[35]);
+}
+
+#[test]
+fn lighting_drift_share_rises_with_a_moving_shadow_and_stays_near_zero_without() {
+    let (w, h) = (384, 216);
+    let reference = Reference::new(
+        0,
+        Pyramid::new(render(w, h, &Similarity::IDENTITY, |_, _| 1.0), 6),
+    );
+    let share = |edge_x: Option<f64>| {
+        // A striped shadow (tree or truss) left of a moving edge.
+        let shade = move |x: f64, _y: f64| match edge_x {
+            Some(e) if x < e => {
+                if ((x / 70.0).floor() as i64).rem_euclid(2) == 0 {
+                    0.35
+                } else {
+                    0.8
+                }
+            }
+            _ => 1.0,
+        };
+        let r = register(
+            &reference,
+            &Pyramid::new(render(w, h, &Similarity::IDENTITY, shade), 6),
+            &Similarity::IDENTITY,
+            SearchPlan::for_uncertainty(2.0, 6),
+            2,
+        )
+        .unwrap();
+        1.0 - r.matches.iter().filter(|m| m.ncc >= 0.5).count() as f64 / r.attempted as f64
+    };
+    let none = share(None);
+    assert!(none < 0.05, "no shadow: {none}");
+    let series: Vec<f64> = [300.0, 600.0, 900.0, 1100.0]
+        .iter()
+        .map(|e| share(Some(*e)))
+        .collect();
+    for w2 in series.windows(2) {
+        assert!(w2[1] > w2[0], "{series:?}");
+    }
+    assert!(series[3] > series[0] + 0.15, "{series:?}");
+    let slope = quantities::slope(&[0.0, 1.0, 2.0, 3.0], &series).unwrap();
+    assert!(slope > 0.03, "{slope}");
+}
+
+#[test]
+fn recovery_bounds_and_the_spread_estimator() {
+    use super::recovery::tol_row;
+    // The larger of the absolute and the relative bound.
+    let r = tol_row("x", Some(10.0), Some(10.9), 1.0, 0.05, true, "");
+    assert_eq!(
+        (r["bound"].as_f64(), r["ok"].as_bool()),
+        (Some(1.0), Some(true))
+    );
+    let r = tol_row("x", Some(100.0), Some(104.0), 1.0, 0.05, true, "");
+    assert_eq!(
+        (r["bound"].as_f64(), r["ok"].as_bool()),
+        (Some(5.0), Some(true))
+    );
+    assert_eq!(
+        tol_row("x", Some(100.0), Some(106.0), 1.0, 0.05, true, "")["ok"],
+        false
+    );
+    // A zero level recovers within the absolute bound only.
+    assert_eq!(
+        tol_row("x", Some(0.0), Some(0.09), 0.1, 0.25, true, "")["ok"],
+        true
+    );
+    assert_eq!(
+        tol_row("x", Some(0.0), Some(0.11), 0.1, 0.25, true, "")["ok"],
+        false
+    );
+    // Not measured fails when judged, never when not judged.
+    assert_eq!(
+        tol_row("x", Some(1.0), None, 0.1, 0.1, true, "")["ok"],
+        false
+    );
+    assert_eq!(
+        tol_row("x", Some(1.0), None, 0.1, 0.1, false, "")["ok"],
+        true
+    );
+    // sqrt(mean((dx^2 + dy^2) / 2)) and sqrt(mean(e^2)), in %.
+    let (pt, z) = spread(&[(0.03, 0.01, 0.02), (-0.01, 0.03, -0.04)]).unwrap();
+    assert!(
+        (pt - 100.0 * (0.0005f64).sqrt()).abs() < 1e-9
+            && (z - 100.0 * (0.001f64).sqrt()).abs() < 1e-9
+    );
+    assert!(spread(&[]).is_none());
+}
+
+fn args(s: &str) -> Args {
+    parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).unwrap()
+}
+
+#[test]
+fn label_rule_requires_a_label_for_camera_files_and_refuses_real_for_synth() {
+    let dir = std::env::temp_dir().join(format!("notele-cm-label-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("clip")).unwrap();
+    let file = dir.join("camera.mp4");
+    std::fs::write(&file, b"not decoded by classify").unwrap();
+    let f = file.display().to_string();
+    let e = classify(&args(&f)).unwrap_err();
+    assert!(e.contains("--label"), "{e}");
+    assert!(
+        classify(&args(&format!("{f} --label real")))
+            .unwrap_err()
+            .contains("--out")
+    );
+    let (input, label) =
+        classify(&args(&format!("{f} --label real --out {}", dir.display()))).unwrap();
+    assert_eq!(
+        (input, label.as_str()),
+        (Input::Video(file.clone()), "real")
+    );
+    assert!(parse(&["x".into(), "--label".into(), "maybe".into()]).is_err());
+    // A synth clip is synthetic from its clip.json; real is refused.
+    std::fs::write(
+        dir.join("clip/clip.json"),
+        r#"{"label": "synthetic", "opcam": {}}"#,
+    )
+    .unwrap();
+    let c = dir.join("clip").display().to_string();
+    assert_eq!(classify(&args(&c)).unwrap().1, "synthetic");
+    assert!(classify(&args(&format!("{c} --label real"))).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End to end: a rendered `synth motion` clip measured by the report
+/// passes every recovery check; the same clip encoded as an H.264 camera
+/// file needs `--label` and gives the same measured quantities within the
+/// recovery tolerances.
+///
+/// Ignored in a plain `cargo test`: it needs the FFmpeg CLI with libx264
+/// and takes several minutes even optimised (about 5 on the developer
+/// Mac: a 10.5 s half-raster clip, rendered, then measured twice). Run it
+/// with
+/// `cargo test --release -p notele-tools -- --ignored eval::camera_motion`.
+#[test]
+#[ignore = "needs the FFmpeg CLI and a release build; cargo test --release -p notele-tools -- --ignored eval::camera_motion"]
+fn end_to_end_synth_clip_and_its_h264_encode() {
+    if !crate::synth::fileio::tools_present() {
+        eprintln!(
+            "NOT RUN: camera-motion end to end: ffprobe/ffmpeg not installed (bootstrap tier 2)"
+        );
+        return;
+    }
+    let sport =
+        crate::synth::load_sport(&crate::synth::resolve_preset_with("ncaa", &[]).unwrap().1)
+            .unwrap();
+    let mut m = OpcamModel::default_model().unwrap();
+    for (k, v) in [
+        ("timeline.batters", "L,R"),
+        ("timeline.pitches_per_batter", "2"),
+        ("corrections.delivery_s", "1.2"),
+    ] {
+        m.apply_override(k, v).unwrap();
+    }
+    let dir = std::env::temp_dir().join(format!("notele-cm-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let clip = dir.join("clip");
+    let raster = notele_core::geometry::ImageSize {
+        width: 960,
+        height: 540,
+    };
+    let mut sink = Vec::new();
+    let r = crate::synth::motion::clip::render_clip(
+        &clip,
+        &m,
+        21,
+        raster,
+        0,
+        4,
+        true,
+        &sport,
+        &serde_json::json!({}),
+        &mut sink,
+    )
+    .unwrap();
+    assert!(r.passes());
+    let synth = run_clip(
+        &clip.join("clip.mov"),
+        Some(&ClipTruth::load(&clip).unwrap()),
+        "synthetic",
+        &m,
+        None,
+        4,
+        &mut sink,
+    )
+    .unwrap();
+    assert!(synth.recovery_ok(), "{}", synth.json["recovery"]["failed"]);
+    assert_eq!(synth.json["label"], "synthetic");
+    // The same clip as a camera file.
+    let mp4 = dir.join("camera.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(clip.join("clip.mov"))
+        .args([
+            "-c:v", "libx264", "-crf", "10", "-preset", "fast", "-pix_fmt", "yuv420p",
+        ])
+        .arg(&mp4)
+        .status()
+        .unwrap();
+    if !st.success() {
+        eprintln!("NOT RUN: H.264 half of the end to end: ffmpeg has no libx264 encoder");
+        return;
+    }
+    let need = classify(&args(&format!("{} --out {}", mp4.display(), dir.display())));
+    assert!(need.unwrap_err().contains("--label"));
+    let width = synth.json["scale"]["frame_width_ft_reference0"]
+        .as_f64()
+        .unwrap();
+    let cam = run_clip(
+        &mp4,
+        None,
+        "synthetic",
+        &m,
+        Some(Scale {
+            ft_per_px0: width / 1920.0,
+            source: "test".into(),
+        }),
+        4,
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(cam.json["recovery"]["ran"], false);
+    let get = |j: &serde_json::Value, p: &[&str]| {
+        p.iter()
+            .fold(j.clone(), |v, k| v[*k].clone())
+            .as_f64()
+            .unwrap()
+    };
+    for (path, abs, rel) in [
+        (&["measured", "shake", "rms_px"][..], 0.15_f64, 0.15_f64),
+        (&["measured", "corrections", "drift_px_mean"][..], 1.0, 0.10),
+        (
+            &["measured", "corrections", "peak_rate_px_s_mean"][..],
+            3.0,
+            0.15,
+        ),
+        (
+            &["measured", "return_spread", "pan_tilt_sigma_fw_pct"][..],
+            0.1,
+            0.10,
+        ),
+        (&["shimmer", "displacement_px"][..], 0.1, 0.25),
+    ] {
+        let (a, b) = (get(&synth.json, path), get(&cam.json, path));
+        assert!(
+            (a - b).abs() <= abs.max(rel * a.abs()),
+            "{path:?}: v210 {a} H.264 {b}"
+        );
+    }
+    let wa = synth.json["measured"]["framing_widths"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        cam.json["measured"]["framing_widths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        wa
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
