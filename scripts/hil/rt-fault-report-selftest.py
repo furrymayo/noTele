@@ -31,6 +31,14 @@ channel.rt per second, a SIGTERM end).
 fault-inject-probe.sh: a refusing core or render, a core or render from
 before the settings, accepting binaries and a missing one (stand-in
 binaries; a stand-in `timeout` where the host has none).
+
+rt-fault-qual.sh against a stand-in crash-test.sh (RT_FAULT_QUAL_CRASH_TEST)
+and stand-in `uname`, `pgrep` and binaries: matching cases (exit 0, each
+one crash-test.sh with the matrix's arguments, the summary's numbers), a
+case that does not match (1), a case NOT RUN for fault-inject stopping the
+matrix and binaries refused by the probe before any case (3), a harness
+failure (4), crash-test's exit 1 kept apart from the match, a non-empty
+--out and an unknown case (2).
 """
 import csv
 import http.server
@@ -570,6 +578,104 @@ def test_probe(d):
     check(p.returncode == 2, "fault-inject-probe: no --bin-dir, exit 2")
 
 
+FAKE_CRASH_TEST = r"""#!/usr/bin/env bash
+# A stand-in for crash-test.sh: the fixture run its fault names, its output and exit.
+echo "$*" >> "$FIXTURES/calls.log"
+out="" key=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) out=$2; shift 2 ;;
+    --rt-fault) key=${2//:/_}; shift 2 ;;
+    --ndi-reconnect-at-s) key=reconnect; shift 2 ;;
+    --rounds|--input|--only|--idle-s|--output-kind|--rt|--bin-dir|--port|--prefix|--clip) shift 2 ;;
+    *) shift ;;
+  esac
+done
+fx="$FIXTURES/$key"
+mkdir -p "$out"
+[ ! -d "$fx/run" ] || cp -R "$fx/run/." "$out/"
+cat "$fx/stdout" 2> /dev/null || true
+exit "$(cat "$fx/exit" 2> /dev/null || echo 0)"
+"""
+
+
+def test_qual(d):
+    tbin = os.path.join(d, "tbin")
+    os.makedirs(tbin)
+    stub(os.path.join(tbin, "uname"), "echo Linux")
+    stub(os.path.join(tbin, "pgrep"), "exit 1")
+    if shutil.which("timeout") is None:
+        stub(os.path.join(tbin, "timeout"), 'shift\nexec "$@"')
+    good, bad = os.path.join(d, "bin-good"), os.path.join(d, "bin-bad")
+    for bd, v in ((good, 'echo "fault_inject_probe_never_valid: unknown key" >&2; exit 1'),
+                  (bad, 'echo "fault: needs a build with --features fault-inject (qualification only, never a show build)" >&2; exit 1')):
+        os.makedirs(bd)
+        stub(os.path.join(bd, "notele-video"), v)
+        stub(os.path.join(bd, "notele-render"), "exit 1")
+    fx = os.path.join(d, "fixtures")
+    os.makedirs(fx)
+    fake = os.path.join(d, "crash-test.sh")
+    with open(fake, "w") as f:
+        f.write(FAKE_CRASH_TEST)
+    env = dict(os.environ, PATH=tbin + os.pathsep + os.environ["PATH"], FIXTURES=fx, RT_FAULT_QUAL_CRASH_TEST=fake)
+    sleep_j = [core(TRIG + 5 * MS, "fault: armed sleep 500 ms on mix"),
+               core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")]
+
+    def fixture(key, maker, code=0, stdout="PASS: all 1 rounds\n"):
+        k = os.path.join(fx, key)
+        if os.path.isdir(k):
+            shutil.rmtree(k)
+        os.makedirs(k)
+        if maker:
+            maker(os.path.join(k, "run"))
+        open(os.path.join(k, "exit"), "w").write(str(code))
+        open(os.path.join(k, "stdout"), "w").write(stdout)
+
+    def qual(out, *args, bin_dir=good):
+        if os.path.exists(os.path.join(fx, "calls.log")):
+            os.remove(os.path.join(fx, "calls.log"))
+        p = subprocess.run(["bash", os.path.join(HERE, "rt-fault-qual.sh"), "--bin-dir", bin_dir, "--port", "8799", "--prefix", "q1",
+                            "--out", out, *args], capture_output=True, text=True, env=env, timeout=120)
+        calls = open(os.path.join(fx, "calls.log")).read() if os.path.exists(os.path.join(fx, "calls.log")) else ""
+        summ = open(os.path.join(out, "qual-summary.txt")).read() if os.path.exists(os.path.join(out, "qual-summary.txt")) else ""
+        js = json.load(open(os.path.join(out, "qual-summary.json"))) if os.path.exists(os.path.join(out, "qual-summary.json")) else {}
+        return p.returncode, p.stdout + p.stderr, calls, summ, js
+
+    fixture("render_spin_300", render_spin)
+    fixture("core_mix_sleep_500", lambda r: build(r, fault="core:mix:sleep:500", journal=sleep_j, latency=latency_rows()))
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-ok"), "--only", "render-spin,core-sleep")
+    check(rc == 0 and [c["case"] for c in js.get("cases", [])] == ["render-spin", "core-sleep"] and all(c["matches"] for c in js["cases"]),
+          f"rt-fault-qual: two matching cases, exit 0 ({rc})", out)
+    base = "--rounds 1 --systemd --input ndi --only idle --idle-s 60 --output-kind null --render-records --rt rtkit"
+    check(calls.count(base) == 2 and "--rt-fault render:spin:300" in calls and "--rt-fault core:mix:sleep:500" in calls
+          and "--port 8799 --prefix q1" in calls, "rt-fault-qual: each case is crash-test.sh with the matrix's arguments", calls)
+    check("render restart: spawn 10.0" in summ and "SIGXCPU to kill 100.0 ms" in summ and "expected: sleep 500 ms blocks" in summ
+          and "every case ran and matched" in summ and os.path.isfile(os.path.join(d, "q-ok", "render-spin", "rt-fault-report.txt")),
+          "rt-fault-qual: qual-summary.txt has each case's numbers; each case's report written", summ)
+    fixture("core_mix_sleep_500", lambda r: build(r, fault="core:mix:sleep:500", journal=sleep_j + [core(TRIG + 200 * MS, "SIGXCPU: soft")]))
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-nomatch"), "--only", "core-sleep")
+    check(rc == 1 and "why not: sigxcpu: expected no, seen yes" in summ, f"rt-fault-qual: a case that does not match: exit 1 ({rc})", summ)
+    fixture("core_mix_spin_300", None, code=3, stdout="crash-test: NOT RUN: binaries lack fault-inject: needs a build with --features fault-inject\n")
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-notrun"), "--only", "core-spin,core-sleep")
+    check(rc == 3 and "NOT RUN: binaries lack fault-inject" in summ and js.get("cases_not_reached") == ["core-sleep"] and calls.count(base) == 1,
+          f"rt-fault-qual: a case NOT RUN for fault-inject stops the matrix, exit 3 ({rc})", summ)
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-probe"), bin_dir=bad)
+    check(rc == 3 and calls == "" and "binaries lack fault-inject" in summ and len(js.get("cases_not_reached", [])) == 6,
+          f"rt-fault-qual: binaries that refuse the probe: NOT RUN before any case, exit 3 ({rc})", summ)
+    fixture("core_mix_duty_90_30000", None, code=4, stdout="crash-test: the baseline did not come up\n")
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-infra"), "--only", "core-duty")
+    check(rc == 4 and "the harness did not complete" in summ and "no report" in summ, f"rt-fault-qual: a harness failure, exit 4 ({rc})", summ)
+    fixture("core_mix_spin_300", lambda r: build(r, journal=[]), code=1, stdout="FAIL: 1 of 1 rounds\n")
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-ct1"), "--only", "core-spin")
+    check(rc == 1 and "crash-test exit 1" in summ and "matches no" in summ, f"rt-fault-qual: crash-test exit 1 and no match: exit 1 ({rc})", summ)
+    os.makedirs(os.path.join(d, "q-full"))
+    open(os.path.join(d, "q-full", "x"), "w").write("x")
+    rc, *_ = qual(os.path.join(d, "q-full"))
+    check(rc == 2, f"rt-fault-qual: a non-empty --out, exit 2 ({rc})")
+    rc, *_ = qual(os.path.join(d, "q-badonly"), "--only", "core-nap")
+    check(rc == 2, f"rt-fault-qual: an unknown case, exit 2 ({rc})")
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         test_expected()
@@ -577,6 +683,7 @@ def main():
         test_summary_note(os.path.join(d, "notes"))
         test_sampler(os.path.join(d, "sampler"))
         test_probe(os.path.join(d, "probe"))
+        test_qual(os.path.join(d, "qual"))
     print(f"rt-fault-report-selftest: {'PASS' if failures == 0 else f'FAIL ({failures})'}")
     return 0 if failures == 0 else 1
 
