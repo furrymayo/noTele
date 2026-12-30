@@ -6,11 +6,17 @@
 //! notele-render --venue <venue.toml> --shot <id> --keyer <preset.toml>
 //!               [--control <socket>] [--graphics <file.toml>] [--prefix ntl]
 //!               [--channel 0] [--frames N] [--records <out.csv>]
-//!               [--rt-priority <1..99>]
+//!               [--rt-priority <1..99>] [--rt-thread <name>]...
 //! ```
 //!
 //! `--rt-priority`: the render thread asks `rtkit` for `SCHED_RR` at that
 //! priority (SPEC §3.4, D-075); refused, it runs at normal priority.
+//! `--rt-thread` (repeatable; needs `--rt-priority` of at least 2): threads
+//! of this process the render does not create, by name (`comm`), get
+//! `SCHED_RR` at that priority minus one from a non-real-time watcher (on
+//! the first-use workstation the NVIDIA driver's per-frame thread,
+//! `[vkps] Update`). Never the image loader: a long decode would trip
+//! rtkit's CPU limit for real-time threads.
 //!
 //! Exit status: 0 when the video core stopped (or `--frames` was reached),
 //! 1 on a setup or ring error, 2 on a usage error.
@@ -33,7 +39,13 @@ use notele_render::process::{RunOptions, run};
 
 const USAGE: &str = "usage: notele-render --venue <venue.toml> --shot <id> --keyer <preset.toml> \
 [--control <socket>] [--graphics <file.toml>] [--prefix ntl] [--channel 0] [--frames N] \
-[--records <out.csv>] [--rt-priority <1..99>]";
+[--records <out.csv>] [--rt-priority <1..99>] [--rt-thread <name>]...";
+
+/// How often the `--rt-thread` watcher looks for the named threads.
+const RT_THREAD_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+/// The prefix of every thread the render names itself (the frame thread,
+/// `notele-render-images`), which `--rt-thread` refuses.
+const RENDER_THREADS: &str = "notele-render";
 
 struct Args {
     venue: PathBuf,
@@ -46,6 +58,7 @@ struct Args {
     frames: Option<u64>,
     records: Option<PathBuf>,
     rt_priority: Option<u32>,
+    rt_threads: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -61,6 +74,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         frames: None,
         records: None,
         rt_priority: None,
+        rt_threads: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(k) = it.next() {
@@ -82,6 +96,23 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 a.rt_priority = Some(n);
             }
+            "--rt-thread" => {
+                let n = v()?;
+                // `comm` holds at most 15 bytes. The render's own threads
+                // (the frame thread is `--rt-priority`'s, the image loader
+                // stays normal) all start with the process name.
+                if n.is_empty() || n.len() > 15 {
+                    return Err(format!(
+                        "--rt-thread: {n:?} is not a thread name of 1 to 15 bytes"
+                    ));
+                }
+                if n.starts_with(RENDER_THREADS) {
+                    return Err(format!(
+                        "--rt-thread: {n:?} is a thread of the render itself, not a driver thread"
+                    ));
+                }
+                a.rt_threads.push(n);
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -89,6 +120,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
     a.venue = venue.ok_or("--venue is required")?;
     a.shot = shot.ok_or("--shot is required")?;
     a.keyer = keyer.ok_or("--keyer is required")?;
+    if !a.rt_threads.is_empty() && a.rt_priority.is_none_or(|p| p < 2) {
+        return Err("--rt-thread needs --rt-priority of at least 2".into());
+    }
     Ok(a)
 }
 
@@ -157,7 +191,34 @@ fn main_inner(a: Args) -> Result<(), String> {
             ),
         }
     }
-    let s = run(&mut pipeline, opts, &stop)?;
+    // The driver's threads the frame loop waits on (`--rt-thread`), one
+    // step below the frame thread; the watcher is stopped after the run.
+    let watcher = match (a.rt_priority, a.rt_threads.is_empty()) {
+        (Some(p), false) => {
+            let names = a.rt_threads.clone();
+            let q = p - 1;
+            match notele_ipc::rtkit::Watcher::start(
+                "notele-render-w",
+                Box::new(move |n: &str| names.iter().any(|m| m == n).then_some(q)),
+                RT_THREAD_EVERY,
+            ) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    eprintln!("notele-render: real-time: --rt-thread watcher not started ({e})");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let s = run(&mut pipeline, opts, &stop);
+    if let Some(w) = watcher {
+        eprintln!(
+            "notele-render: real-time: --rt-thread {}",
+            w.stop().summary()
+        );
+    }
+    let s = s?;
     let o = outcomes(&s.records);
     println!(
         "frames taken {} not taken {}; committed {} committed_late {} skipped_late {} read_miss {} failed {} degraded {} (entered {}); images loaded {} refused {}; stopped: {}",
@@ -199,6 +260,63 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("notele-render: {e}");
             ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    fn args(extra: &[&str]) -> Vec<String> {
+        ["--venue", "v.toml", "--shot", "a", "--keyer", "k.toml"]
+            .iter()
+            .chain(extra)
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn rt_flags() {
+        let a = parse(&args(&[])).unwrap();
+        assert_eq!((a.rt_priority, a.rt_threads.len()), (None, 0));
+        let a = parse(&args(&[
+            "--rt-priority",
+            "10",
+            "--rt-thread",
+            "[vkps] Update",
+            "--rt-thread",
+            "x",
+        ]))
+        .unwrap();
+        assert_eq!(a.rt_priority, Some(10));
+        assert_eq!(a.rt_threads, vec!["[vkps] Update", "x"]);
+        for (bad, want) in [
+            (vec!["--rt-priority", "0"], "outside 1..=99"),
+            (vec!["--rt-priority", "100"], "outside 1..=99"),
+            (
+                vec!["--rt-thread", "[vkps] Update"],
+                "needs --rt-priority of at least 2",
+            ),
+            (
+                vec!["--rt-priority", "1", "--rt-thread", "[vkps] Update"],
+                "at least 2",
+            ),
+            (
+                vec!["--rt-priority", "10", "--rt-thread", "notele-render-i"],
+                "thread of the render itself",
+            ),
+            (
+                vec!["--rt-priority", "10", "--rt-thread", "a-name-of-16-byt"],
+                "1 to 15 bytes",
+            ),
+            (
+                vec!["--rt-priority", "10", "--rt-thread", ""],
+                "1 to 15 bytes",
+            ),
+        ] {
+            let e = parse(&args(&bad)).err().unwrap();
+            assert!(e.contains(want), "{bad:?}: {e}");
         }
     }
 }
