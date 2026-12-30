@@ -324,12 +324,23 @@ T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI 
 
 ### 11.1 Baseball datasets
 
-- `SYN-BSB`: the ballpark synthetic suite (MB-03a, MB-03b) over `bsb-ncaa`, `bsb-nfhs` and `bsb-mlb`, from a CF camera (about 340 to 380 ft from the mound, 15 to 40 ft up, long lens, offset from dead centre) and a high-home camera. Sub-suites: `SYN-BSB-STATIC` (locked shots, day with hard sun shadows, night under several light towers, long-lens shake and heat shimmer at stated amplitudes), `SYN-BSB-GATEOFF` (bumps, drifts, zoom moved, an operated CF camera reframing and returning, box chalk wearing away over an at-bat), `SYN-BSB-OCCL` (batter, catcher, umpire, pitcher and fielders in front of the pad and the mound, uniforms in pad and dirt colours), `SYN-BSB-NET` (net coverage, twine width and sag in front of the pad), `SYN-BSB-DIRT` (wet and dry clay, cleat marks, raking between innings, the rosin bag, cast shadows). Ground truth as `SYN-BB`, plus per frame the true 3D position of every plane graphic.
+- `SYN-BSB`: the ballpark synthetic suite (MB-03a, MB-03b) over `bsb-ncaa`, `bsb-nfhs` and `bsb-mlb`, from a CF camera (about 340 to 380 ft from the mound, 15 to 40 ft up, long lens, offset from dead centre) and a high-home camera. Sub-suites: `SYN-BSB-STATIC` (locked shots, day with hard sun shadows, night under several light towers, long-lens shake and heat shimmer at stated amplitudes; venues with a short pad (4 ft) and a tall pad (8 ft) at 45 ft and 60 ft behind the plate, and a shot that does not see the pitcher's plate, for the zone's evidence go/no-go of §11.2a), `SYN-BSB-GATEOFF` (bumps, drifts, zoom moved, an operated CF camera reframing and returning, box chalk wearing away over an at-bat), `SYN-BSB-OCCL` (batter, catcher, umpire, pitcher and fielders in front of the pad and the mound, uniforms in pad and dirt colours), `SYN-BSB-NET` (net coverage, twine width and sag in front of the pad), `SYN-BSB-DIRT` (wet and dry clay, cleat marks, raking between innings, the rosin bag, cast shadows). Ground truth as `SYN-BB`, plus per frame the true 3D position of every plane graphic.
 - `REAL-ANN-BSB`: Caleb's baseball clips (MB-06, with the M2-13a tools; ordinary school recordings, no bit-rate floor, D-051), annotated with ground markings, venue markings on the pad, occluder masks over the pad and mound regions, and net-covered areas. Tuning and held-out split fixed before MB-04 tunes anything. A site survey (pad distance and corners, four or more points on the mound's back slope) is part of the set.
 
 ### 11.2 Wrong-graphic limits (pending Caleb, Q22)
 
 Proposed: sport `wrong_limit = 3 in` (as the court, D-036 a) for the pad and mound logos; **1.5 in** for the zone box (per-graphic limit, SPEC §21.2), because the box is judged against the plate's 17 in front edge directly below it. Gate ratios unchanged (§8.4): for 1.5 in, show at `e95_m` <= 0.5 in, fade above 0.75 in, cut above 1 in. Arithmetic, not a measurement: a tight CF shot sees the backstop at about 7 to 12 px per inch (RESEARCH §8.6; slightly more at the plate), so 1.5 in is about 10 to 18 px and 3 in about 21 to 36 px. On the mound's back slope the CF camera looks along the slope at about 11° to 16° (2.3° to 6.7° ground grazing plus the 9° slope), so an image error maps to about 3.7 to 5.1 times as much distance along the slope as across it: availability there is reported per shot, and the metric is not changed without evidence and Caleb.
+
+### 11.2a Zone evidence: how tall the pad must be (arithmetic, SPEC §21.4)
+
+The zone box shows only where its e95 nodes are inside the 3D hull of the shot's calibration observations. In the CF shot the hull's top at the zone's plane is the line from the pad's top edge (height `H`, `D` behind the zone's plane) to the pitcher's plate (`L`, about 59 ft in front), so its height there is about `H * L / (L + D)`, counting the pitcher's plate at ground level (conservative; its true 10 in lowers the figures below by about 0.6 to 0.9 ft):
+
+| Home plate to pad | Hull at the zone | Pad top for a 6 ft 4 in batter (zone top 3.39 ft) | ... plus about 2.6 in (half the band, one e95 node) |
+|---|---|---|---|
+| 45 ft | about 0.56 `H` | about 6.1 ft | about **6.4 ft** |
+| 60 ft | about 0.49 `H` | about 6.9 ft | about **7.4 ft** |
+
+A 4 ft pad at 45 ft reaches about 2.2 ft, so the zone is never evidenced. Expected results, checked by T-CONFCAL and T-ZONE on `SYN-BSB-STATIC`: on the tall-pad venues the evidenced height reported by `calibrate venue` is never above the hull computed from the true geometry (counting the pitcher's plate at its true height) and within one e95 node spacing of it, and the box shows for batters it covers; on the short-pad venue and the shot without the pitcher's plate the report says unevidenced above its height and the box is shown on **0 frames** for every batter whose top is above it (a reported result, not a failure). On real footage the same report is the venue's go/no-go (docs/PLAN.md Q25); a fail is a DECISIONS entry with the evidence for Caleb, never a silent absence.
 
 ### 11.3 Baseball variants of the tests above
 
@@ -337,7 +348,7 @@ Proposed: sport `wrong_limit = 3 in` (as the court, D-036 a) for the pad and mou
 |---|---|---|---|---|
 | T-ONE-ENGINE | the baseball file draws planes, an outline and image areas on planes with no code change; `lint-sport` with the baseball words finds none in engine crates | CI | pass | MB-01, MB-02 |
 | T-ACC-REAL | ground markings, pad venue markings and the zone's plane corners; error in 2D inches in each surface | `REAL-ANN-BSB` held-out | RMS <= 2.5 px | MB-04 |
-| T-CONFCAL | fixed pose, plane e95 grids, 3D evidence rule (SPEC §21.4) | `SYN-BSB-STATIC` with injected calibration error; `REAL-ANN-BSB` held-out | coverage >= 95 %; above 2 x `e95_m` on none | MB-04 |
+| T-CONFCAL | fixed pose, plane e95 grids, 3D evidence rule (SPEC §21.4), the zone's evidenced height (§11.2a) | `SYN-BSB-STATIC` with injected calibration error, including the short-pad, tall-pad and no-pitcher's-plate venues; `REAL-ANN-BSB` held-out | coverage >= 95 %; above 2 x `e95_m` on none; evidenced height as §11.2a | MB-04 |
 | T-WRONG | in-plane 2D error against each graphic's limit; fault injection as the court row plus long-lens shake, heat shimmer, an operated CF camera, worn box chalk | `SYN-BSB` all sub-suites, `REAL-ANN-BSB` | **0** wrong-graphic frames; availability per shot reported | MB-04, MB-05, MB-08, MB-09 |
 | T-STILL | as §10.4, on CF clips with shake and shimmer | `SYN-BSB-STATIC`, `SYN-BSB-GATEOFF`, real CF clips | as §10.4 | MB-04, MB-06 (real report) |
 | T-MATTE | footprint = the pad graphic or mound graphic plus 0.5 m; net-covered pixels and cast shadows reported separately | `SYN-BSB-OCCL`, `-NET`, `-DIRT`; `REAL-ANN-BSB` masks | provisional as the court's (0.5 % occluder-painted, 2 % field holes), fixed with MB-08 and MB-09 evidence; **Caleb's sign-off** on each contact sheet | MB-08, MB-09 |
@@ -346,7 +357,7 @@ Proposed: sport `wrong_limit = 3 in` (as the court, D-036 a) for the pad and mou
 
 #### T-PLANE: graphics on a surface plane are where they belong
 
-- Placement: as T-LOGO (a) to (c) and T-CONV, for stripes, outlines, arcs and image areas on vertical and tilted planes, from `SYN-BSB` CF and high-home poses: GPU texel coordinate against the CPU `f64` ray-plane reference max <= 0.05 px; fiducial centroids and edges max <= 0.1 px on noise-free frames; a graphic on the back side of a plane is never drawn; a graphic that leaves its plane's extent is refused at load.
+- Placement: as T-LOGO (a) to (c) and T-CONV, for stripes, outlines, arcs and image areas on vertical, tilted and raised level planes (tilt 0 to 90°), from `SYN-BSB` CF and high-home poses: GPU texel coordinate against the CPU `f64` ray-plane reference max <= 0.05 px; fiducial centroids and edges max <= 0.1 px on noise-free frames; a graphic on the back side of a plane is never drawn; the rising-side and visible-side convention of SPEC §21.2 holds for each face in its table (a unit test per row); a graphic that leaves its plane's extent is refused at load.
 - Schema: every schema-1 sport and venue file loads to bit-identical models and graphics (golden hashes from before MB-01).
 - Evidence: CI (reduced set), developer (full). Built by MB-01.
 
@@ -354,6 +365,6 @@ Proposed: sport `wrong_limit = 3 in` (as the court, D-036 a) for the pad and mou
 
 - Sizing: for every preset in a test show file and every trim, the drawn outline's bottom and top in the plate's front plane equal 27 % and 53.5 % of the preset height plus the trims, and its width the plate's front edge, within 0.01 in (CPU `f64` against the sport expressions).
 - Placement: on `SYN-BSB` CF poses the drawn outline against its true projection, max <= 0.1 px on noise-free frames.
-- Behaviour: drawn over everything (no matte term; a test with an occluder over the box); never shown without an applied preset; take, out and preset apply land on the next frame boundary; gate behaviour as T-FADE with the zone's limit.
+- Behaviour: drawn over everything (no matte term; a test with an occluder over the box); never shown without an applied preset; never shown for a preset whose box is not evidenced (the short-pad and no-pitcher's-plate venues of §11.2a: 0 frames, with the reason in the graphics status); take, out and preset apply land on the next frame boundary; gate behaviour as T-FADE with the zone's limit.
 - Guard-rails (SPEC §21.8): no code path writes a preset or a zone value from an image (review check plus a test that the preset file is the only source of `batter_height` on the live path).
 - Evidence: CI, developer; real CF clips reported. Built by MB-05.
