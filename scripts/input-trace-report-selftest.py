@@ -19,11 +19,14 @@ Cases:
          read, no inter-arrival across them, the restart its own event;
          and the first run killed mid-row, the second's header glued to
          the torn row or after an empty line (review S1).
+  lives  thread lifetimes (review S2): a kernel id reused across runs,
+         a thread gone before a stall, a stall past a thread's last row.
   bad    a file that is not a trace exits 2; a killed core's trace (no
          footer, a torn last line) is read and says so.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -209,7 +212,7 @@ def main():
         check(abs(st["conv"]["p50_ns"] - P) < 2_000_000 and st["conv"]["max_ns"] > 390e6,
               f"file: conv p50 one period, max the stall ({st['conv']['p50_ns']}, {st['conv']['max_ns']})")
         check(st["dec_in"]["records"] == 0, "file: no dec_in records (raw video) reported as none")
-        check(j["threads"]["101"]["majflt"] == 3, "file: the demuxer thread's run total of major faults")
+        check(j["threads"]["1:101"]["majflt"] == 3, "file: the demuxer thread's run total of major faults (keyed run:tid)")
         check("stopped first: read on thread 101 qtdemux0:sink" in out and "# probe read: src:src (filesrc)" in out,
               "file: the text names the stage, thread and probe")
         excerpt_lines = [l for l in out.splitlines() if l.startswith("    ") and ".." in l]
@@ -252,6 +255,102 @@ def main():
             check(j and j["bad_lines"] == 1, f"torn append ({label}): the torn row is one bad line ({j and j['bad_lines']})")
             check(j and not [e for e in j["events"] if e["kind"] == "gap"],
                   f"torn append ({label}): no fictitious gap ({j and [e['kind'] for e in j['events']]})")
+
+        # --- review S2: thread lifetimes. (a) kernel id 11 is the demuxer
+        # in run 1 and the multiqueue in run 2: two lifetimes, counters never
+        # subtracted across them, nothing of run 1's D carried into the gap
+        # between the runs.
+        ms_ = 1_000_000
+        hdr = ["# notele input trace (D-069); pid 1", HEAD]
+        lines = list(hdr) + [thread(T0, 11, "qtdemux0:sink")]
+        for k in range(0, 500, 10):
+            lines.append(sched(T0 + k * ms_, 11, k, "D", 100 + k, 2, 2_000_000 + k, 0, k, "folio_wait_bit_common"))
+        for k in range(30):
+            lines.append(rec(T0 + k * P, 12, "conv", k, k * P, 8))
+        lines.append("# end: x")
+        T1 = T0 + 1_200 * ms_
+        lines += ["# notele input trace (D-069); pid 2", HEAD, thread(T1, 11, "multiqueue0:src")]
+        for k in range(0, 500, 10):
+            lines.append(sched(T1 + k * ms_, 11, k, "S", 1 + k, 0, 10 + k, 0, k, "futex_wait_queue"))
+        for k in range(30):
+            lines.append(rec(T1 + k * P, 12, "conv", k, k * P, 8))
+        tp, _ = write(d, "tid-reuse.csv", lines)
+        rc, out, j = run(tp)
+        th = j["threads"] if j else {}
+        check(th.get("1:11", {}).get("name") == "qtdemux0:sink" and th.get("2:11", {}).get("name") == "multiqueue0:src",
+              f"tid reuse: one lifetime per run, each with its own name ({ {k: v.get('name') for k, v in th.items()} })")
+
+        def deltas(js):
+            for v in js.get("threads", {}).values():
+                yield v
+            for e in js.get("events", []):
+                fs = e.get("first_stopped")
+                if fs and fs.get("state"):
+                    yield fs["state"]["delta"]
+                for v in e.get("threads", {}).values():
+                    yield v["delta"]
+        neg = [v for v in deltas(j or {}) for k in ("minflt", "cpu_ns", "majflt", "wait_ns") if v.get(k, 0) < 0]
+        check(j and not neg, f"tid reuse: no counter subtracted across lifetimes ({neg[:2]})")
+        rs = [e for e in (j or {}).get("events", []) if e["kind"] == "restart"]
+        d_in_gap = 0
+        for e in rs:
+            for sp in ((e.get("first_stopped") or {}).get("state") or {}).get("spans", []):
+                if sp[0] == "D":
+                    d_in_gap += sp[2]
+            for v in e.get("threads", {}).values():
+                d_in_gap += sum(sp[2] for sp in v["spans"] if sp[0] == "D")
+        # The text too (other threads' states are printed there).
+        for m in re.finditer(r"thread 11 \S+: D/folio_wait_bit_common ([0-9.]+) ms", out):
+            d_in_gap = max(d_in_gap, float(m.group(1)) * ms_)
+        check(len(rs) == 1 and d_in_gap <= 60 * ms_,
+              f"tid reuse: run 1's D is not stretched across the restart ({d_in_gap / ms_:.0f} ms in D)")
+
+        # (b) thread 21 is gone at 150 ms (it was in D); a conv stall at 1.0
+        # to 1.2 s must not be blamed on it, nor show it in D.
+        lines = list(hdr) + [thread(T0, 21, "qtdemux0:sink"), thread(T0, 22, "qtdemux1:sink")]
+        for k in range(0, 150, 10):
+            lines.append(sched(T0 + k * ms_, 21, k, "D", 5, 1, 100, 0, k, "folio_wait_bit_common"))
+        lines.append(f"{T0 + 150 * ms_},21,gone,15,,,,,,,,,,,")
+        for k in range(0, 2000, 50):
+            lines.append(sched(T0 + k * ms_, 22, k, "S", 5, 0, 100, 0, k, "futex_wait_queue"))
+        t = T0
+        n = 0
+        while t < T0 + 2_000 * ms_:
+            if not (T0 + 1_000 * ms_ < t < T0 + 1_200 * ms_):
+                lines.append(rec(t, 22, "read", n, n, 5))
+                lines.append(rec(t + 100_000, 23, "conv", n, n * P, 8))
+                n += 1
+            t += P
+        tp, _ = write(d, "gone.csv", lines)
+        rc, out, j = run(tp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        blamed = [e for e in ev if (e.get("first_stopped") or {}).get("tid") == 21 or "1:21" in e.get("threads", {})]
+        blamed += re.findall(r"  thread 21 \S+: D/", out)
+        check(len(ev) == 1 and not blamed, f"gone thread: absent from a stall after its gone row ({[(e['first_stopped'] or {}).get('tid') for e in ev]}, {[list(e.get('threads', {})) for e in ev]})")
+        check(ev and (ev[0]["first_stopped"] or {}).get("tid") == 22, "gone thread: the stall is on the thread that read")
+
+        # (c) thread 31's rows end at 0.9 s (the sampler lost it; no gone
+        # row): a stall on it at 1.0 to 1.3 s is stopped first on it, but
+        # its state there is not observed, not its last row's state
+        # stretched forward.
+        lines = list(hdr) + [thread(T0, 31, "qtdemux0:sink")]
+        for k in range(0, 900, 50):
+            lines.append(sched(T0 + k * ms_, 31, k, "D", 5, 0, 100, 0, k, "folio_wait_bit_common"))
+        t, n = T0, 0
+        while t < T0 + 2_000 * ms_:
+            if not (T0 + 1_000 * ms_ < t < T0 + 1_300 * ms_):
+                lines.append(rec(t, 31, "read", n, n, 5))
+                lines.append(rec(t + 100_000, 32, "conv", n, n * P, 8))
+                n += 1
+            t += P
+        tp, _ = write(d, "past-last.csv", lines)
+        rc, out, j = run(tp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        fs = (ev[0]["first_stopped"] if ev else None) or {}
+        st = fs.get("state") or {}
+        check(fs.get("tid") == 31 and st.get("spans") == [] and st.get("observed_ns") == 0,
+              f"past the last sample: the state is not observed, not extrapolated ({st})")
+        check("not observed in this window" in out, "past the last sample: the text says it was not observed")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)

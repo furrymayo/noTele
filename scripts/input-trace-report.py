@@ -71,20 +71,50 @@ def flag_names(f):
     return "|".join(n for b, n in FLAG.items() if f & b) or "-"
 
 
+SCHED_ROW_NS = 50_000_000  # the sampler writes a row at least this often
+ROW_SLACK_NS = 2_000_000   # sampler wake-up slack on top of it
+
+
+class Life:
+    """One thread's lifetime within one core run (review S2): from its
+    `thread` row (or first sched row) to its `gone` row or the run's end. A
+    kernel id reused by another thread, in the same run or a later one, is
+    another lifetime; nothing is carried from one to the next."""
+
+    def __init__(self, run, tid, name, start):
+        self.run, self.tid, self.name, self.start = run, tid, name, start
+        self.end = None     # the gone row's time
+        self.rows = []      # sched rows, in time order
+        self.t = []
+        self.key = f"{run}:{tid}"
+
+    def coverage(self, run_end):
+        """[first row, last row + one row interval], never past `gone` or
+        the run's last timestamp: what the sched rows observed. None
+        without rows."""
+        if not self.rows:
+            return None
+        hi = self.rows[-1]["t"] + SCHED_ROW_NS + ROW_SLACK_NS
+        for cap in (self.end, run_end):
+            if cap is not None:
+                hi = min(hi, cap)
+        return self.rows[0]["t"], max(hi, self.rows[-1]["t"])
+
+
 class Trace:
     def __init__(self, path):
         self.notes = []
         self.runs = []       # per run: {"head": first header line, "footer": text or None}
-        self.stage = {}      # point -> list of (t, tid, seq, a, b), in file order
-        self.sched = {}      # tid -> list of dict, in time order
-        self.names = {}      # tid -> name
-        self.gone = {}       # tid -> t
+        self.stage = {}      # point -> list of (t, tid, seq, a, b, run), in time order
+        self.lives = []      # Life, in order of appearance
+        self.run_end = {}    # run -> last timestamp seen in it
         self.dropped = 0
         self.bad_lines = 0
         try:
             f = open(path, newline="")
         except OSError as e:
             raise Bad(f"cannot read {path}: {e}")
+        current = {}  # (run, tid) -> the Life open now
         with f:
             head_seen = False
             for n, line in self._lines(f):
@@ -111,18 +141,31 @@ class Trace:
                     continue
                 try:
                     t, tid, point = int(c[0]), int(c[1]), c[2]
+                    run = len(self.runs)
+                    if point in STAGES or point in ("sched", "thread", "gone"):
+                        self.run_end[run] = max(self.run_end.get(run, t), t)
                     if point in STAGES:
                         a = int(c[4]) if c[4] else None
-                        self.stage.setdefault(point, []).append((t, tid, int(c[3]), a, int(c[5]), len(self.runs)))
+                        self.stage.setdefault(point, []).append((t, tid, int(c[3]), a, int(c[5]), run))
                     elif point == "sched":
-                        self.sched.setdefault(tid, []).append({
-                            "t": t, "state": c[6], "minflt": int(c[7]), "majflt": int(c[8]),
-                            "utime": int(c[9]), "stime": int(c[10]), "cpu_ns": int(c[11]),
-                            "wait_ns": int(c[12]), "slices": int(c[13]), "wchan": c[14] or "0"})
+                        row = {"t": t, "state": c[6], "minflt": int(c[7]), "majflt": int(c[8]),
+                               "utime": int(c[9]), "stime": int(c[10]), "cpu_ns": int(c[11]),
+                               "wait_ns": int(c[12]), "slices": int(c[13]), "wchan": c[14] or "0"}
+                        life = current.get((run, tid))
+                        if life is None:
+                            life = self._new_life(current, run, tid, "?", t)
+                        life.rows.append(row)
                     elif point == "thread":
-                        self.names[tid] = c[14]
+                        # A registration starts a lifetime; one still open
+                        # for this id ends here (its id was reused).
+                        old = current.get((run, tid))
+                        if old is not None and old.end is None:
+                            old.end = t
+                        self._new_life(current, run, tid, c[14], t)
                     elif point == "gone":
-                        self.gone[tid] = t
+                        life = current.pop((run, tid), None)
+                        if life is not None:
+                            life.end = t
                     elif point == "drops":
                         self.dropped = max(self.dropped, int(c[4]))
                     else:
@@ -135,9 +178,13 @@ class Trace:
             v.sort(key=lambda r: r[0])
         self.times = {p: [r[0] for r in v] for p, v in self.stage.items()}
         self.footer = self.runs[-1]["footer"] if self.runs else None
-        for v in self.sched.values():
-            v.sort(key=lambda r: r["t"])
-        self.sched_t = {tid: [r["t"] for r in v] for tid, v in self.sched.items()}
+        n_key = {}
+        for life in self.lives:
+            life.rows.sort(key=lambda r: r["t"])
+            life.t = [r["t"] for r in life.rows]
+            n_key[life.key] = n_key.get(life.key, 0) + 1
+            if n_key[life.key] > 1:
+                life.key = f"{life.key}#{n_key[life.key]}"
         self.kind = "file" if "conv" in self.stage or "read" in self.stage else "ndi"
         self.order = FILE_STAGES if self.kind == "file" else NDI_STAGES
         self.arrival = "conv" if self.kind == "file" else "sink"
@@ -158,8 +205,28 @@ class Trace:
                 line = line[i:]
             yield n, line
 
-    def name(self, tid):
-        return self.names.get(tid, "?")
+    def _new_life(self, current, run, tid, name, t):
+        life = Life(run, tid, name, t)
+        self.lives.append(life)
+        current[(run, tid)] = life
+        return life
+
+    def life_at(self, run, tid, t):
+        """The lifetime of thread `tid` in core run `run` at time t."""
+        cand = [lf for lf in self.lives if lf.run == run and lf.tid == tid]
+        for lf in cand:
+            if lf.start <= t and (lf.end is None or t <= lf.end):
+                return lf
+        before = [lf for lf in cand if lf.start <= t]
+        return before[-1] if before else (cand[0] if cand else None)
+
+    def name(self, tid, run=None, t=None):
+        lf = self.life_at(run, tid, t if t is not None else 0) if run is not None else \
+            next((x for x in self.lives if x.tid == tid), None)
+        return lf.name if lf else "?"
+
+    def coverage(self, life):
+        return life.coverage(self.run_end.get(life.run))
 
     def span(self):
         ts = [v[0] for v in self.times.values() if v] + [v[-1] for v in self.times.values() if v]
@@ -181,17 +248,8 @@ class Trace:
             if not across_runs and self.stage[point][i][5] != self.stage[point][i + 1][5]:
                 continue
             if a < w1 and b > w0 and (best is None or b - a > best[1] - best[0]):
-                best = (a, b, self.stage[point][i][1])
+                best = (a, b, self.stage[point][i][1], self.stage[point][i][5])
         return best
-
-    def sched_rows(self, tid, g0, g1):
-        """The thread's sched rows from the last at or before g0 to the first
-        at or after g1."""
-        ts = self.sched_t.get(tid, [])
-        rows = self.sched.get(tid, [])
-        lo = max(0, bisect.bisect_right(ts, g0) - 1)
-        hi = min(len(ts), bisect.bisect_left(ts, g1) + 1)
-        return rows[lo:hi]
 
 
 def in_flight(tr, t):
@@ -218,34 +276,56 @@ def in_flight(tr, t):
     return {"multiqueue": d - o, "appsink": c - p}
 
 
-def thread_state(tr, tid, g0, g1):
-    """Time in each (state, wchan) over [g0, g1], and the counter deltas."""
-    rows = tr.sched_rows(tid, g0, g1)
-    if not rows:
+def thread_state(tr, life, g0, g1):
+    """Time in each (state, wchan) over [g0, g1] as far as this lifetime's
+    sched rows observed it (never past its gone row, the run's end or one
+    row interval after its last row: review S2), and the counter deltas
+    within the lifetime. None without rows."""
+    if life is None:
         return None
+    cov = tr.coverage(life)
+    if cov is None:
+        return None
+    c0, c1 = max(g0, cov[0]), min(g1, cov[1])
+    empty = {"spans": [], "delta": {k: 0 for k in ("minflt", "majflt", "cpu_ns", "wait_ns", "slices", "utime", "stime")},
+             "rows": [], "covered": False, "observed_ns": 0, "window_ns": g1 - g0}
+    if c1 <= c0:
+        return empty
+    ts, all_rows = life.t, life.rows
+    lo = max(0, bisect.bisect_right(ts, c0) - 1)
+    hi = min(len(ts), bisect.bisect_left(ts, c1) + 1)
+    rows = all_rows[lo:hi]
     spans = {}
     for i, r in enumerate(rows):
-        s = max(r["t"], g0)
-        e = min(rows[i + 1]["t"] if i + 1 < len(rows) else g1, g1)
-        if e > s:
+        a = max(r["t"], c0)
+        b = min(rows[i + 1]["t"] if i + 1 < len(rows) else cov[1], c1)
+        if b > a:
             k = (r["state"], r["wchan"])
-            spans[k] = spans.get(k, 0) + (e - s)
+            spans[k] = spans.get(k, 0) + (b - a)
     first, last = rows[0], rows[-1]
     d = {k: last[k] - first[k] for k in ("minflt", "majflt", "cpu_ns", "wait_ns", "slices", "utime", "stime")}
-    covered = last["t"] >= g1 and first["t"] <= g0
     return {"spans": sorted(spans.items(), key=lambda kv: -kv[1]), "delta": d, "rows": rows,
-            "from": first["t"], "to": last["t"], "covered": covered}
+            "covered": c0 == g0 and c1 == g1, "observed_ns": c1 - c0, "window_ns": g1 - g0}
 
 
 def state_line(st):
     if st is None:
         return "no sched rows (sampler off, or the thread was not sampled)"
+    if not st["spans"]:
+        return "not observed in this window (outside the thread's sampled lifetime)"
     total = sum(v for _, v in st["spans"]) or 1
     sp = ", ".join(f"{s}{'/' + w if w not in ('0', '') else ''} {ms(v)} ({100 * v / total:.0f} %)" for (s, w), v in st["spans"][:4])
     d = st["delta"]
-    cov = "" if st["covered"] else " (rows do not cover the whole gap)"
+    cov = "" if st["covered"] else f" (observed {ms(st['observed_ns'])} of {ms(st['window_ns'])}: the rest is outside its sampled lifetime)"
     return (f"{sp}; faults +{d['minflt']} minor +{d['majflt']} major; on CPU {ms(d['cpu_ns'])}, "
             f"runnable waiting {ms(d['wait_ns'])}, {d['slices']} slices{cov}")
+
+
+def state_json(st):
+    if st is None:
+        return None
+    return {"spans": [[s, w, v] for (s, w), v in st["spans"]], "delta": st["delta"], "covered": st["covered"],
+            "observed_ns": st["observed_ns"]}
 
 
 def excerpt(st, limit):
@@ -323,7 +403,7 @@ def analyse_window(tr, w0, w1, limit, across_runs=False):
     for p in tr.order:
         g = tr.stage_gap(p, w0, w1, across_runs)
         if g:
-            stages.append({"stage": p, "last_before": g[0], "first_after": g[1], "gap_ns": g[1] - g[0], "tid": g[2]})
+            stages.append({"stage": p, "last_before": g[0], "first_after": g[1], "gap_ns": g[1] - g[0], "tid": g[2], "run": g[3]})
     stopped = [s for s in stages if s["gap_ns"] > 3 * PERIOD_NS]
     first = None
     if stopped:
@@ -347,7 +427,7 @@ def report(tr, frames, args):
     out.append(f"input trace: {args.trace}")
     out.append(f"  {tr.kind} input; arrival stage {tr.arrival}; span {ms(t_hi - t_lo)}; "
                f"{sum(len(v) for v in tr.stage.values())} records, {tr.dropped} dropped (queue full), "
-               f"{sum(len(v) for v in tr.sched.values())} sched rows, {tr.bad_lines} unreadable lines")
+               f"{sum(len(lf.rows) for lf in tr.lives)} sched rows, {tr.bad_lines} unreadable lines")
     if len(tr.runs) > 1:
         out.append(f"  {len(tr.runs)} core runs in this file (a core restarted on the same path):")
         for k, r in enumerate(tr.runs, 1):
@@ -359,8 +439,8 @@ def report(tr, frames, args):
         out.append("  no footer: the core did not end cleanly (killed?); the trace runs to its last drain")
     for n in tr.notes:
         out.append(f"  # {n}")
-    for tid in sorted(set(tr.names) | set(tr.sched)):
-        out.append(f"  thread {tid} {tr.name(tid)}{' (gone)' if tid in tr.gone else ''}")
+    for lf in tr.lives:
+        out.append(f"  thread {lf.tid} {lf.name} (run {lf.run}){' gone at ' + str(lf.end) if lf.end is not None else ''}")
 
     out.append("")
     out.append("whole run, per stage (inter-arrival of consecutive records):")
@@ -370,19 +450,20 @@ def report(tr, frames, args):
         rs = tr.stage.get(p, [])
         # Within one core run only.
         d = sorted(b[0] - a[0] for a, b in zip(rs, rs[1:]) if a[5] == b[5])
-        tids = sorted({r[1] for r in tr.stage.get(p, [])})
+        tids = sorted({(r[5], r[1]) for r in tr.stage.get(p, [])})
         g50 = sum(1 for x in d if x > GAP_50_MS)
         row = {"records": len(ts), "p50_ns": pct(d, 0.5), "p99_ns": pct(d, 0.99), "max_ns": d[-1] if d else None,
-               "gaps_over_50ms": g50, "tids": tids}
+               "gaps_over_50ms": g50, "tids": sorted({t for _, t in tids})}
         j["stages"][p] = row
         if not ts:
             out.append(f"  {p:8} {0:>8} (no records)")
             continue
         f = lambda v: "-" if v is None else f"{v / 1e6:.2f}"
         out.append(f"  {p:8} {len(ts):>8} {f(row['p50_ns']):>9} {f(row['p99_ns']):>9} {f(row['max_ns']):>10} {g50:>10}  "
-                   + ", ".join(f"{t} {tr.name(t)}" for t in tids))
+                   + ", ".join(f"{t} {tr.name(t, run, rs[0][0])}" for run, t in tids))
     out.append("  (milliseconds)")
-    for tid, rows in sorted(tr.sched.items()):
+    for lf in tr.lives:
+        rows = lf.rows
         if len(rows) < 2:
             continue
         a, b = rows[0], rows[-1]
@@ -390,11 +471,12 @@ def report(tr, frames, args):
         for i, r in enumerate(rows[:-1]):
             states[r["state"]] = states.get(r["state"], 0) + rows[i + 1]["t"] - r["t"]
         tot = sum(states.values()) or 1
-        th = {"name": tr.name(tid), "minflt": b["minflt"] - a["minflt"], "majflt": b["majflt"] - a["majflt"],
-              "wait_ns": b["wait_ns"] - a["wait_ns"], "cpu_ns": b["cpu_ns"] - a["cpu_ns"],
-              "states": {k: v / tot for k, v in states.items()}}
-        j["threads"][str(tid)] = th
-        out.append(f"  thread {tid} {tr.name(tid)}: faults +{th['minflt']} minor +{th['majflt']} major, on CPU "
+        # Counters within this lifetime only, never across two.
+        th = {"name": lf.name, "run": lf.run, "tid": lf.tid, "minflt": b["minflt"] - a["minflt"],
+              "majflt": b["majflt"] - a["majflt"], "wait_ns": b["wait_ns"] - a["wait_ns"],
+              "cpu_ns": b["cpu_ns"] - a["cpu_ns"], "states": {k: v / tot for k, v in states.items()}}
+        j["threads"][lf.key] = th
+        out.append(f"  thread {lf.tid} {lf.name} (run {lf.run}): faults +{th['minflt']} minor +{th['majflt']} major, on CPU "
                    f"{ms(th['cpu_ns'])}, runnable waiting {ms(th['wait_ns'])}; time in state "
                    + ", ".join(f"{k} {100 * v:.1f} %" for k, v in sorted(th["states"].items(), key=lambda kv: -kv[1])))
 
@@ -440,40 +522,45 @@ def report(tr, frames, args):
         for s in stages:
             mark = " <- stopped first" if first and s is first else ""
             out.append(f"  {s['stage']:8} last before {s['last_before']} first after {s['first_after']} gap {ms(s['gap_ns'])} "
-                       f"(tid {s['tid']} {tr.name(s['tid'])}){mark}")
+                       f"(tid {s['tid']} {tr.name(s['tid'], s['run'], s['last_before'])}){mark}")
         missing = [p for p in tr.order if p in tr.stage and not any(s["stage"] == p for s in stages)]
         if missing:
             out.append(f"  no records on both sides of the window: {', '.join(missing)}")
         if first:
             g0, g1, tid = first["last_before"], first["first_after"], first["tid"]
-            st = thread_state(tr, tid, g0, g1)
-            ev["first_stopped"] = {"stage": first["stage"], "tid": tid, "name": tr.name(tid), "gap_ns": g1 - g0,
-                                   "state": None if st is None else {"spans": [[s, w, v] for (s, w), v in st["spans"]],
-                                                                     "delta": st["delta"], "covered": st["covered"]}}
-            out.append(f"  stopped first: {first['stage']} on thread {tid} {tr.name(tid)}, for {ms(g1 - g0)}")
+            life = tr.life_at(first["run"], tid, g0)
+            st = thread_state(tr, life, g0, g1)
+            name = life.name if life else "?"
+            ev["first_stopped"] = {"stage": first["stage"], "tid": tid, "run": first["run"], "name": name,
+                                   "gap_ns": g1 - g0, "state": state_json(st)}
+            out.append(f"  stopped first: {first['stage']} on thread {tid} {name}, for {ms(g1 - g0)}")
             occ = [(lbl, in_flight(tr, t)) for lbl, t in (("at its stop", g0), ("mid-gap", (g0 + g1) // 2), ("at its restart", g1))]
             if occ[0][1] is not None:
                 ev["in_flight"] = {lbl: o for lbl, o in occ}
                 out.append("  frames in flight (demux - dec_out = multiqueue and decoder; conv - taken pulls = appsink): "
                            + "; ".join(f"{lbl} {o['multiqueue']} / {o['appsink']}" for lbl, o in occ))
             out.append(f"  its state through the gap: {state_line(st)}")
-            if st:
+            if st and st["rows"]:
                 for line in excerpt(st, args.excerpt):
                     out.append(f"    {line}")
-            for other in sorted(tr.sched):
-                ost = thread_state(tr, other, g0, g1)
-                if other == tid or ost is None or not ost["spans"]:
+            ev["threads"] = {}
+            for other in tr.lives:
+                if other is life:
                     continue
-                out.append(f"  thread {other} {tr.name(other)}: {state_line(ost)}")
+                ost = thread_state(tr, other, g0, g1)
+                if ost is None or not ost["spans"]:
+                    continue
+                ev["threads"][other.key] = state_json(ost)
+                out.append(f"  thread {other.tid} {other.name}: {state_line(ost)}")
         else:
             out.append("  no stage stopped for more than 3 periods across this window; the threads through it:")
             ev["threads"] = {}
-            for tid in sorted(tr.sched):
-                st = thread_state(tr, tid, e["w0"], e["w1"])
+            for lf in tr.lives:
+                st = thread_state(tr, lf, e["w0"], e["w1"])
                 if st is None or not st["spans"]:
-                    continue  # not sampled here (another core run's thread)
-                ev["threads"][str(tid)] = {"spans": [[s, w, v] for (s, w), v in st["spans"]], "delta": st["delta"]}
-                out.append(f"  thread {tid} {tr.name(tid)}: {state_line(st)}")
+                    continue  # not sampled here (another lifetime or run)
+                ev["threads"][lf.key] = state_json(st)
+                out.append(f"  thread {lf.tid} {lf.name}: {state_line(st)}")
         if pulls:
             oc = {}
             for (_, a, b) in pulls:

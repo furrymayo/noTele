@@ -207,11 +207,15 @@ struct Slot {
     b: AtomicU64,
 }
 
-/// A thread that has registered with a trace.
+/// A thread that has registered with a trace: one lifetime. A kernel id
+/// the kernel reuses for a new thread is a new entry (review S2): entries
+/// are keyed by a per-thread serial, not by the id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TracedThread {
     pub tid: u32,
     pub name: String,
+    /// Process-unique per thread, so a reused `tid` is told apart.
+    pub serial: u64,
 }
 
 struct Inner {
@@ -265,6 +269,26 @@ impl Drop for Inner {
 /// Registration numbers where the host has no kernel thread id to read.
 #[cfg(not(target_os = "linux"))]
 static NEXT_LOCAL_TID: AtomicU32 = AtomicU32::new(1);
+
+static NEXT_THREAD_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// This thread's serial (0: not given yet). Const-initialised, no
+    /// destructor.
+    static THREAD_SERIAL: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The calling thread's serial, given on first use.
+fn thread_serial() -> u64 {
+    THREAD_SERIAL
+        .try_with(|c| {
+            if c.get() == 0 {
+                c.set(NEXT_THREAD_SERIAL.fetch_add(1, Ordering::Relaxed));
+            }
+            c.get()
+        })
+        .unwrap_or(0)
+}
 
 thread_local! {
     /// `(trace id, tid)` of the trace this thread last registered with.
@@ -375,7 +399,8 @@ impl Trace {
     /// Registers the calling thread under `name` (reads its kernel id;
     /// allocates) and returns the id. A real-time thread calls this before
     /// its steady loop so that its records never take the registration
-    /// path. Registering again is cheap and harmless.
+    /// path. Registering again is cheap and harmless; a new thread that
+    /// got a reused kernel id registers as a new lifetime.
     pub fn register_current_thread(&self, name: &str) -> u32 {
         let id = self.inner.id;
         if let Ok((tid_of, tid)) = REGISTERED.try_with(Cell::get)
@@ -385,15 +410,22 @@ impl Trace {
         }
         let tid = current_tid();
         let _ = REGISTERED.try_with(|c| c.set((id, tid)));
+        self.add_thread(tid, thread_serial(), name);
+        tid
+    }
+
+    /// One registration: a new entry unless this thread (its serial) has
+    /// one already.
+    fn add_thread(&self, tid: u32, serial: u64, name: &str) {
         if let Ok(mut t) = self.inner.threads.lock()
-            && !t.iter().any(|x| x.tid == tid)
+            && !t.iter().any(|x| x.serial == serial)
         {
             t.push(TracedThread {
                 tid,
                 name: name.to_owned(),
+                serial,
             });
         }
-        tid
     }
 
     /// The threads registered so far.
@@ -779,13 +811,17 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
         let elapsed = start.elapsed();
         // New threads: a `thread` row, and the sampler opens their files.
         for t in trace.threads_from(known_threads) {
+            // A kernel id registered again by a new thread: the old
+            // lifetime ends here, before the new one's `thread` row.
+            if let Some(rows) = sampler.add(t.tid) {
+                writeln!(w, "{now},{},gone,{rows},,,,,,,,,,,", t.tid)?;
+            }
             writeln!(
                 w,
                 "{now},{},thread,0,,,,,,,,,,,{}",
                 t.tid,
                 one_line(&t.name)
             )?;
-            sampler.add(t.tid);
             stats.threads += 1;
             known_threads += 1;
         }
@@ -849,7 +885,9 @@ mod sampler {
             Sampler
         }
 
-        pub fn add(&mut self, _tid: u32) {}
+        pub fn add(&mut self, _tid: u32) -> Option<u64> {
+            None
+        }
 
         pub fn sample(
             &mut self,
@@ -956,13 +994,19 @@ mod sampler {
                 Sampler::default()
             }
 
-            pub fn add(&mut self, tid: u32) {
-                if self.tasks.iter().any(|t| t.tid == tid) {
-                    return;
-                }
+            /// Opens a newly registered thread's files. A task already held
+            /// under this id belonged to a thread that has gone (the id was
+            /// reused): it is dropped and its row count returned, so the
+            /// writer ends that lifetime with a `gone` row (review S2).
+            pub fn add(&mut self, tid: u32) -> Option<u64> {
+                let old = self
+                    .tasks
+                    .iter()
+                    .position(|t| t.tid == tid)
+                    .map(|i| self.tasks.remove(i).rows);
                 let dir = format!("/proc/self/task/{tid}");
                 let Ok(stat) = File::open(format!("{dir}/stat")) else {
-                    return;
+                    return old;
                 };
                 self.tasks.push(Task {
                     tid,
@@ -973,6 +1017,7 @@ mod sampler {
                     last_row_ns: 0,
                     rows: 0,
                 });
+                old
             }
 
             /// Samples every task; returns the rows written. `now` stamps
@@ -1072,6 +1117,10 @@ mod sampler {
                 assert_eq!(sm.sample(3, ms(52), &mut out).unwrap(), 1);
                 let text = String::from_utf8(out).unwrap();
                 assert!(text.contains(&format!(",{tid},sched,0,,,R,")), "{text}");
+                // The id registered again (a new thread got it): the old
+                // task goes, with its row count, and a new one starts.
+                assert!(matches!(sm.add(tid), Some(n) if n >= 2));
+                assert_eq!(sm.add(9_999_999), None);
             }
         }
     }
@@ -1414,6 +1463,25 @@ mod tests {
         let s2 = std::fs::read_to_string(&path).unwrap();
         assert!(s2[before..].starts_with("# notele input trace (D-069); pid "));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review S2: a new thread that got a kernel id another (gone) thread
+    /// had registers as a lifetime of its own; the same thread registering
+    /// again does not.
+    #[test]
+    fn a_reused_kernel_id_is_a_new_lifetime() {
+        let t = Trace::new(8, tick);
+        t.add_thread(5, 1001, "first");
+        t.add_thread(5, 1001, "first again");
+        t.add_thread(5, 1002, "second");
+        let th = t.threads();
+        assert_eq!(
+            th.iter()
+                .map(|x| (x.tid, x.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(5, "first"), (5, "second")]
+        );
+        assert_ne!(th[0].serial, th[1].serial);
     }
 
     #[test]
