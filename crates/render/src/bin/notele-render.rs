@@ -6,7 +6,11 @@
 //! notele-render --venue <venue.toml> --shot <id> --keyer <preset.toml>
 //!               [--control <socket>] [--graphics <file.toml>] [--prefix ntl]
 //!               [--channel 0] [--frames N] [--records <out.csv>]
+//!               [--rt-priority <1..99>]
 //! ```
+//!
+//! `--rt-priority`: the render thread asks `rtkit` for `SCHED_RR` at that
+//! priority (SPEC §3.4, D-074); refused, it runs at normal priority.
 //!
 //! Exit status: 0 when the video core stopped (or `--frames` was reached),
 //! 1 on a setup or ring error, 2 on a usage error.
@@ -29,7 +33,7 @@ use notele_render::process::{RunOptions, run};
 
 const USAGE: &str = "usage: notele-render --venue <venue.toml> --shot <id> --keyer <preset.toml> \
 [--control <socket>] [--graphics <file.toml>] [--prefix ntl] [--channel 0] [--frames N] \
-[--records <out.csv>]";
+[--records <out.csv>] [--rt-priority <1..99>]";
 
 struct Args {
     venue: PathBuf,
@@ -41,6 +45,7 @@ struct Args {
     channel: u16,
     frames: Option<u64>,
     records: Option<PathBuf>,
+    rt_priority: Option<u32>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -55,6 +60,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         channel: 0,
         frames: None,
         records: None,
+        rt_priority: None,
     };
     let mut it = args.iter();
     while let Some(k) = it.next() {
@@ -69,6 +75,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--channel" => a.channel = v()?.parse().map_err(|_| "--channel: not a number")?,
             "--frames" => a.frames = Some(v()?.parse().map_err(|_| "--frames: not a number")?),
             "--records" => a.records = Some(PathBuf::from(v()?)),
+            "--rt-priority" => {
+                let n: u32 = v()?.parse().map_err(|_| "--rt-priority: not a number")?;
+                if !(1..=99).contains(&n) {
+                    return Err(format!("--rt-priority: {n} is outside 1..=99"));
+                }
+                a.rt_priority = Some(n);
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -131,6 +144,19 @@ fn main_inner(a: Args) -> Result<(), String> {
     opts.scene = scene;
     opts.frames = a.frames;
     let stop = AtomicBool::new(false);
+    // The render thread's scheduling (SPEC §3.4, D-074): SCHED_RR through
+    // rtkit, below the video core's threads, so CPU load beside the live
+    // path does not take the render's frame window. Never fatal: a render
+    // that did not get it runs at normal priority and may be late, which
+    // the core absorbs (§5.4).
+    if let Some(p) = a.rt_priority {
+        match notele_ipc::rtkit::make_current_thread_realtime(p) {
+            Ok(()) => eprintln!("notele-render: real-time: rtkit rr {p} ok"),
+            Err(e) => eprintln!(
+                "notele-render: real-time: rtkit rr {p} refused ({e}); running at normal priority"
+            ),
+        }
+    }
     let s = run(&mut pipeline, opts, &stop)?;
     let o = outcomes(&s.records);
     println!(

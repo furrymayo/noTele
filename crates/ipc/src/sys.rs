@@ -180,6 +180,86 @@ pub fn lock_memory() -> Result<(), io::Error> {
     }
 }
 
+/// The kernel thread id of the calling thread (`gettid`), the id `rtkit`
+/// takes (D-074). Linux only; elsewhere `ErrorKind::Unsupported`.
+pub fn current_thread_id() -> Result<u64, io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `gettid` takes no arguments, touches no memory and cannot fail.
+        let tid = unsafe { libc::gettid() };
+        u64::try_from(tid).map_err(|_| io::Error::other(format!("gettid returned {tid}")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(unsupported("gettid"))
+    }
+}
+
+/// The effective user id of the process (`geteuid`), which a D-Bus
+/// `EXTERNAL` login names (D-074).
+pub fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Sets `RLIMIT_RTTIME` of the process, soft and hard, to `micros` (D-074):
+/// the CPU time a real-time thread may use without a blocking system call
+/// before the kernel sends `SIGXCPU`, then `SIGKILL`. `rtkit` grants
+/// real-time scheduling only to a process whose limit is at or below its
+/// own maximum. Lowering a limit needs no privilege; it cannot be raised
+/// again without one. Linux only; elsewhere `ErrorKind::Unsupported`.
+pub fn set_rt_time_limit(micros: u64) -> Result<(), io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // `rlim_t` is `u64` on Linux.
+        let lim = libc::rlimit {
+            rlim_cur: micros,
+            rlim_max: micros,
+        };
+        // SAFETY: `lim` is a valid, initialised `rlimit` that outlives the call
+        // and is only read; `RLIMIT_RTTIME` is a valid resource on Linux.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &lim) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = micros;
+        Err(unsupported("RLIMIT_RTTIME"))
+    }
+}
+
+/// The calling thread's scheduling policy and priority, read back with
+/// `sched_getscheduler` and `sched_getparam` (D-074: what `rtkit` actually
+/// granted). The policy as the kernel's number (`SCHED_OTHER` 0, `SCHED_FIFO`
+/// 1, `SCHED_RR` 2, without `SCHED_RESET_ON_FORK`). Linux only; elsewhere
+/// `ErrorKind::Unsupported`.
+pub fn current_thread_sched() -> Result<(i32, i32), io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pid 0 names the calling thread; no memory is passed.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        if policy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: pid 0 names the calling thread; `param` is a valid, writable
+        // `sched_param` that outlives the call.
+        let rc = unsafe { libc::sched_getparam(0, &mut param) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((policy & !libc::SCHED_RESET_ON_FORK, param.sched_priority))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(unsupported("sched_getscheduler"))
+    }
+}
+
 /// Checks a shared-memory object name: a leading `/`, then 1 to 29 of
 /// `[A-Za-z0-9._-]`.
 pub fn check_name(name: &str) -> Result<CString, Error> {

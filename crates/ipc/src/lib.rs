@@ -36,6 +36,7 @@ mod header;
 pub mod layer_ring;
 pub mod msg;
 pub mod names;
+pub mod rtkit;
 pub mod scene;
 pub mod status;
 pub mod vcore;

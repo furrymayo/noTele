@@ -86,7 +86,7 @@
 #          [--input file|ndi] [--trace] [--bin-dir <dir>] [--clip <clip.mov>]
 #          [--out <dir>] [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
 #          [--loop-layout cycle|stream] [--evict on|off] [--idle-s <s>]
-#          [--output-kind auto|null|file]
+#          [--output-kind auto|null|file] [--render-records] [--rt none|rtkit]
 #        scripts/crash-test.sh --reanalyse <run dir>
 #   --reanalyse  only the report again on a finished run directory (any
 #              host; starts nothing); a run made before manifest.json existed
@@ -162,6 +162,19 @@
 #              any failed or unrecorded check is sticky, and a run without a
 #              passed end-of-case check for every case is INCOMPLETE (exit 4
 #              unless a round failed; summary.txt's last line says why).
+#   --render-records  every render writes its per-frame records (SPEC
+#              §17.1) to <case>/render-records.csv when it ends with its
+#              core (`notele-render --records`). A render that is killed or
+#              restarted writes none, and a later render of the same case
+#              replaces the file, so it is meant for the idle case (D-074).
+#              Measurement only: no round's rule or verdict reads it
+#   --rt       the live path's scheduling (SPEC §3.4, D-074): none (the
+#              default, as before) or rtkit: the core's `[rt] policy =
+#              "rtkit"` at priority 20 (rtkit's ceiling on Ubuntu) and the
+#              render's `--rt-priority 10`, SCHED_RR without root.
+#              rtkit answers only a process of a user with a local session,
+#              so it takes effect with --systemd (the user's units); from
+#              an ssh login the processes log the refusal and run as before
 #   --trace    the input trace (D-069 a): `[input] trace` in every case's
 #              core config, <case>/input-trace.csv, and the trace read by
 #              scripts/input-trace-report.py against the case's frames.csv
@@ -188,7 +201,7 @@
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy loop_layout=cycle output_kind=auto reanalyse="" idle_s=600 evict=on trace=0
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy loop_layout=cycle output_kind=auto reanalyse="" idle_s=600 evict=on trace=0 render_records=0 rt=none
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -207,6 +220,8 @@ while [ $# -gt 0 ]; do
     --idle-s) idle_s="$2"; shift 2 ;;
     --evict) evict="$2"; shift 2 ;;
     --trace) trace=1; shift ;;
+    --render-records) render_records=1; shift ;;
+    --rt) rt="$2"; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "crash-test: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -234,6 +249,9 @@ case "$evict" in on|off) ;; *) echo "crash-test: --evict: on or off" >&2; exit 2
 case "$loop_layout" in cycle|stream) ;; *) echo "crash-test: --loop-layout: cycle or stream" >&2; exit 2 ;; esac
 case "$output_kind" in auto|null|file) ;; *) echo "crash-test: --output-kind: auto, null or file" >&2; exit 2 ;; esac
 case "$input" in file|ndi) ;; *) echo "crash-test: --input: file or ndi" >&2; exit 2 ;; esac
+case "$rt" in none|rtkit) ;; *) echo "crash-test: --rt: none or rtkit" >&2; exit 2 ;; esac
+# D-074: the core's capture, mix and output threads above the render's.
+RT_CORE_PRIORITY=20 RT_RENDER_PRIORITY=10
 cases=""
 for g in $(echo "${only:-default}" | tr ',' ' '); do
   case "$g" in
@@ -419,6 +437,7 @@ log "crash-test: run $run_id, attempt $attempt, $(git -C "$repo" rev-parse --sho
 log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
 [ "$output_kind" = auto ] || log "  output kind $output_kind for every case (forced, D-071 h; the baseline still runs)"
 log "  input $input$([ "$input" = ndi ] && echo " (NDI runtime $ndi_dir)"); input trace $([ "$trace" -eq 1 ] && echo "on (<case>/input-trace.csv)" || echo off)"
+[ "$rt" = none ] || log "  live-path scheduling: rtkit SCHED_RR, core $RT_CORE_PRIORITY, render $RT_RENDER_PRIORITY (D-074)"
 if [ "$input" = file ]; then
   if [ "$loop_layout" = cycle ]; then
     log "  loop layout cycle (D-071): $loop_file on tmpfs, $tmpfs_free_mb MB free there, about $tmpfs_need_mb MB needed"
@@ -518,6 +537,15 @@ path = \"$loop_file\""
   fi
   [ "$trace" -eq 0 ] || input_toml="$input_toml
 trace = \"$cdir/input-trace.csv\""
+  local render_records_arg="" rt_toml="" render_rt_arg=""
+  [ "$render_records" -eq 0 ] || render_records_arg=", \"--records\", \"$cdir/render-records.csv\""
+  if [ "$rt" = rtkit ]; then
+    rt_toml="
+[rt]
+policy = \"rtkit\"
+priority = $RT_CORE_PRIORITY"
+    render_rt_arg=", \"--rt-priority\", \"$RT_RENDER_PRIORITY\""
+  fi
   cat > "$out/config/video-1.toml" <<EOF
 channel = 1
 mode = "realtime"
@@ -539,6 +567,7 @@ socket = "$out/sock/video.sock"
 
 [report]
 dir = "$cdir/report"
+$rt_toml
 EOF
   cat > "$out/config/control.toml" <<EOF
 format = "notele-control"
@@ -584,7 +613,7 @@ events_file = "$cdir/supervisor-events.jsonl"
 argv = ["$bin_dir/notele-control", "--config", "$out/config/control.toml"]
 
 [render]
-argv = ["$bin_dir/notele-render", "--venue", "$venue", "--shot", "$shot", "--keyer", "$keyer", "--control", "$out/sock/render.sock", "--graphics", "$out/gfx/crash-graphics.toml", "--prefix", "{prefix}", "--channel", "{channel}"]
+argv = ["$bin_dir/notele-render", "--venue", "$venue", "--shot", "$shot", "--keyer", "$keyer", "--control", "$out/sock/render.sock", "--graphics", "$out/gfx/crash-graphics.toml", "--prefix", "{prefix}", "--channel", "{channel}"$render_records_arg$render_rt_arg]
 EOF
 }
 

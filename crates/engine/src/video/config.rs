@@ -52,8 +52,8 @@
 //! socket = "/tmp/notele-video-1.sock"   # omit = no control socket
 //!
 //! [rt]
-//! policy = "none"             # "none" | "fifo"
-//! priority = 70               # fifo priority 1..=99
+//! policy = "none"             # "none" | "fifo" | "rtkit" (SCHED_RR through rtkit, no root; D-074)
+//! priority = 70               # fifo or rtkit priority 1..=99 (rtkit grants at most its MaxRealtimePriority, 20 on Ubuntu)
 //! cpus = []                   # pin RT threads to these CPUs (Linux only)
 //! lock_memory = false         # mlockall at start (Linux only)
 //! require = false             # refuse to start if any requested RT setting fails
@@ -128,6 +128,9 @@ pub enum LayerSource {
 pub enum RtPolicy {
     None,
     Fifo,
+    /// `SCHED_RR` granted by `rtkit` over D-Bus: no capability, no limits.conf
+    /// (D-074).
+    Rtkit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -715,7 +718,11 @@ const LAYER_SOURCES: &[(&str, LayerSource)] = &[
     ("ring", LayerSource::Ring),
     ("test", LayerSource::Test),
 ];
-const RT_POLICIES: &[(&str, RtPolicy)] = &[("none", RtPolicy::None), ("fifo", RtPolicy::Fifo)];
+const RT_POLICIES: &[(&str, RtPolicy)] = &[
+    ("none", RtPolicy::None),
+    ("fifo", RtPolicy::Fifo),
+    ("rtkit", RtPolicy::Rtkit),
+];
 
 fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
     let text = sink.text;
@@ -1139,7 +1146,7 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
             "must be > 0 when a layer source is configured",
         );
     }
-    if cfg.rt.policy == RtPolicy::Fifo && !(1..=99).contains(&cfg.rt.priority) {
+    if cfg.rt.policy != RtPolicy::None && !(1..=99).contains(&cfg.rt.priority) {
         sink.rule(
             "rt.priority",
             format!("{} is outside 1..=99", cfg.rt.priority),
@@ -1508,6 +1515,11 @@ dir = "target/notele-video/t"
             "{e}"
         );
         let e = Config::from_toml_str("[rt]\ncpus = [1, -1]\n", "c.toml").unwrap_err();
+        let c =
+            Config::from_toml_str("[rt]\npolicy = \"rtkit\"\npriority = 20\n", "c.toml").unwrap();
+        assert_eq!((c.rt.policy, c.rt.priority), (RtPolicy::Rtkit, 20));
+        let bad = Config::from_toml_str("[rt]\npolicy = \"rr\"\n", "c.toml").unwrap_err();
+        assert!(bad.to_string().contains("rt.policy"), "{bad}");
         assert!(
             e.to_string().contains("rt.cpus[1]: expected a CPU index"),
             "{e}"
