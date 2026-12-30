@@ -559,3 +559,185 @@ fn surface_point_type_round_trip() {
     assert_eq!(p.surface_point(), SurfacePoint::new(1.0, 2.0));
     assert_eq!(p.offset(FieldVector::new(1.0, 0.0, 0.0), 2.0).x, 3.0);
 }
+
+/// The review's camera for R4-S1 (MB-01 round 5): k1 = 3, k2 = -1 at its
+/// conditioned radius, focal 60 px, a 192 x 108 raster with a principal
+/// point just off the half pixel, looking at a wall from (20, -6, 10).
+fn r4_convergence_camera() -> CameraModel {
+    let k = RadialDistortion { k1: 3.0, k2: -1.0 };
+    let mut cam = crate::conformance::aimed_camera(
+        FieldPoint::new(20.0, -6.0, 10.0),
+        FieldPoint::new(20.0, 0.0, 10.0),
+        60.0,
+        k,
+    );
+    cam.raster = ImageSize {
+        width: 192,
+        height: 108,
+    };
+    cam.principal_point = ImagePoint::new(96.1250001, 54.4999999);
+    cam.max_valid_radius = k.conditioned_radius().min(20.0);
+    cam
+}
+
+/// Review R4-S1 (MB-01 round 5): an inverse whose last update converged
+/// returns its root. At pixel (28.5, 17.5) of the review's camera the
+/// twentieth update lands within the tolerance of the root
+/// (r = 0.6310183933...), which the round-4 inverse only checked on a
+/// next pass it never made, returning no ray.
+#[test]
+fn an_inverse_converged_on_its_last_update_returns_its_root() {
+    let cam = r4_convergence_camera();
+    let px = ImagePoint::new(28.5, 17.5);
+    let n = cam
+        .undistort(px)
+        .expect("a root converged on the last update");
+    let f = cam.pose.ptz.focal_px;
+    let d = NormalisedPoint::new(
+        (px.u - cam.principal_point.u) / f,
+        (px.v - cam.principal_point.v) / f,
+    );
+    let r = n.radius();
+    assert!((r - 0.631_018_393_3).abs() < 1e-9, "{r}");
+    assert!((cam.pose.distortion.distorted_radius(r) - d.radius()).abs() < 1e-12);
+    assert!(cam.pixel_ray(px).is_some());
+}
+
+/// The round-4 inverse, verbatim, as the reference for the property below.
+fn round4_undistort_radius(k: &RadialDistortion, rd: f64, r_max: f64) -> Option<f64> {
+    if !rd.is_finite()
+        || rd < 0.0
+        || r_max.is_nan()
+        || r_max < 0.0
+        || !k.k1.is_finite()
+        || !k.k2.is_finite()
+    {
+        return None;
+    }
+    if rd == 0.0 {
+        return Some(0.0);
+    }
+    let limit = r_max.min(k.conditioned_radius());
+    let mut lo = 0.0_f64;
+    let mut hi = if limit.is_finite() {
+        if k.distorted_radius(limit) < rd * (1.0 - 8.0 * f64::EPSILON) {
+            return None;
+        }
+        limit
+    } else {
+        let mut h = rd.max(1.0);
+        let mut n = 0;
+        while k.distorted_radius(h) < rd {
+            h *= 2.0;
+            n += 1;
+            if n > 64 || !h.is_finite() {
+                return None;
+            }
+        }
+        h
+    };
+    let mut r = rd.clamp(lo, hi);
+    let mut tried_hi = false;
+    for _ in 0..UNDISTORT_MAX_ITERATIONS {
+        let f = k.distorted_radius(r) - rd;
+        if f < 0.0 {
+            lo = r;
+        } else {
+            hi = r;
+        }
+        if f == 0.0 {
+            return Some(r);
+        }
+        let slope = k.distorted_radius_slope(r);
+        let newton = r - f / slope;
+        let newton_ok = slope > 0.0 && newton.is_finite();
+        if newton_ok && (newton - r).abs() <= UNDISTORT_TOLERANCE {
+            return Some(newton.clamp(lo, hi));
+        }
+        let next = if newton_ok && newton > lo && newton < hi {
+            newton
+        } else if newton_ok && newton >= hi && !tried_hi {
+            tried_hi = true;
+            hi
+        } else {
+            0.5 * (lo + hi)
+        };
+        if !next.is_finite() {
+            return None;
+        }
+        if (next - r).abs() <= UNDISTORT_TOLERANCE {
+            return Some(next);
+        }
+        r = next;
+    }
+    None
+}
+
+/// Review R4-S1 (MB-01 round 5): the last-update check changes nothing the
+/// round-4 inverse answered. Over a grid of profiles (k1, k2, valid radius)
+/// and distorted radii up to past the valid one, every root it returned is
+/// returned again bit for bit; only cases it answered `None` may now give
+/// a root, and each such root agrees with an independent bisection root
+/// within 1e-11 (relative above 1); the review's pixel is one of them. Nothing loosened: the tolerance and the iteration
+/// count are unchanged.
+#[test]
+fn the_last_update_check_changes_no_earlier_root() {
+    let cam = r4_convergence_camera();
+    let review_rd = {
+        let f = cam.pose.ptz.focal_px;
+        ((28.5 - cam.principal_point.u) / f).hypot((17.5 - cam.principal_point.v) / f)
+    };
+    let (mut same, mut gained, mut still_none, mut review_gained) = (0, 0, 0, false);
+    let mut cases: Vec<(RadialDistortion, f64, f64)> =
+        vec![(cam.pose.distortion, review_rd, cam.max_valid_radius)];
+    for k1 in [-3.0, -1.0, -0.3, -0.1, 0.0, 0.1, 0.3, 1.0, 3.0] {
+        for k2 in [-1.0, -0.1, 0.0, 0.05, 0.2, 1.0, 10.0] {
+            let k = RadialDistortion { k1, k2 };
+            for r_max in [0.5, 3.0, 20.0, k.conditioned_radius()] {
+                let limit = r_max.min(k.conditioned_radius()).min(50.0);
+                let top = 1.2 * k.distorted_radius(limit);
+                for i in 0..=400 {
+                    cases.push((k, top * f64::from(i) / 400.0, r_max));
+                }
+            }
+        }
+    }
+    for (k, rd, r_max) in cases {
+        let old = round4_undistort_radius(&k, rd, r_max);
+        let new = k.undistort_radius(rd, r_max);
+        match (old, new) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.to_bits(), b.to_bits(), "k {k:?} rd {rd} r_max {r_max}");
+                same += 1;
+            }
+            (Some(a), None) => panic!("lost the root {a} at k {k:?} rd {rd} r_max {r_max}"),
+            (None, Some(b)) => {
+                // An independent reference: 200 bisections of g(r) = rd on
+                // [0, b + 1] (g increases there; b is inside the bracket).
+                let (mut lo, mut hi) = (0.0, b + 1.0);
+                for _ in 0..200 {
+                    let m = 0.5 * (lo + hi);
+                    if k.distorted_radius(m) < rd {
+                        lo = m;
+                    } else {
+                        hi = m;
+                    }
+                }
+                let reference = 0.5 * (lo + hi);
+                assert!(
+                    (b - reference).abs() <= 1e-11 * reference.max(1.0),
+                    "k {k:?} rd {rd}: new root {b}, reference {reference}"
+                );
+                gained += 1;
+                review_gained |= rd == review_rd;
+            }
+            (None, None) => still_none += 1,
+        }
+    }
+    eprintln!(
+        "inverse property: {same} roots unchanged bit for bit, {gained} new roots, \
+         {still_none} still none"
+    );
+    assert!(review_gained, "the review's pixel still has no root");
+    assert!(same > 50_000);
+}
