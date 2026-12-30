@@ -29,6 +29,9 @@ notele-io = { path = "../io" }
 # can be off by one ulp. No extra crates.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 png.workspace = true
+# The operated-camera motion model file (card MB-06a, data/motion/*.toml):
+# parse-only, as notele-core and notele-matte use it.
+toml.workspace = true
 
 [lints]
 workspace = true

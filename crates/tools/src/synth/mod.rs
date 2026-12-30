@@ -24,6 +24,7 @@ pub mod coverage;
 pub mod fileio;
 pub mod hash;
 pub mod measure;
+pub mod motion;
 pub mod mov;
 pub mod raster;
 pub mod sheet;
@@ -541,6 +542,14 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     }
     match args[0].as_str() {
         "suite" => return suite::main_suite(&args[1..]),
+        "motion" => return motion::main(&args[1..]),
+        "verify"
+            if args
+                .get(1)
+                .is_some_and(|p| motion::is_motion_manifest(Path::new(p))) =>
+        {
+            return motion::main_verify(Path::new(&args[1]));
+        }
         "verify" => return suite::main_verify(&args[1..]),
         _ => {}
     }
