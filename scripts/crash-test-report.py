@@ -964,6 +964,12 @@ def analyse(run):
         f"T-CRASH on {'NDI input' if input_kind == 'ndi' else 'file I/O'} under the systemd units (scripts/crash-test.sh, D-068 j"
         + (", D-069 f)" if input_kind == "ndi" else ")"),
         f"input_kind = {input_kind}",
+    ]
+    # The file input's loop layout, a label only (D-071 d): a manifest from
+    # before D-071 has none, and its loop was streamed.
+    if input_kind != "ndi":
+        lines.append(f"input: file, loop layout {(manifest or {}).get('loop_layout') or 'stream'}")
+    lines += [
         f"host: {platform.system()} {platform.release()}, {os.cpu_count()} CPUs; evidence class: target only when run on the target machine",
         f"output: {kind or 'unknown'}",
         "graphics: the outage (first output frame not fully shown to the first fully shown again, frames.csv) gates at 2 s; "

@@ -597,6 +597,26 @@ def main():
         rc = m.analyse(d)
         text = open(os.path.join(d, "summary.txt")).read()
         check("R7 ... and with exactly one run banner it is accepted, flagged", rc == 0 and "no attempt id" in text, (rc, text[-300:]))
+
+        # D-071 d: the summary names the file input's loop layout (a label
+        # only: the same passing run passes whatever it says); a manifest
+        # without loop_layout was streamed; NDI has no such line.
+        for tag, extra, want in (("cycle", {"loop_layout": "cycle", "loop_bytes": 166267601, "loop_frames": 47353, "loop_on_tmpfs": True},
+                                  "input: file, loop layout cycle"),
+                                 ("stream", {"loop_layout": "stream", "loop_bytes": 230000000000, "loop_frames": 41400, "loop_on_tmpfs": False},
+                                  "input: file, loop layout stream"),
+                                 ("none", {}, "input: file, loop layout stream"),
+                                 ("ndi", {"input_kind": "ndi", "loop_layout": None}, None)):
+            d = run_dir(tmp, f"layout-{tag}", ["control-kill"], 1)
+            with open(os.path.join(d, "manifest.json"), "w") as f:
+                json.dump({"cases": ["control-kill"], "rounds": 1, "attempt": ATTEMPT, **extra}, f)
+            Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                       [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            rc = m.analyse(d)
+            lines = open(os.path.join(d, "summary.txt")).read().splitlines()
+            layout = [ln for ln in lines if ln.startswith("input: ")]
+            check(f"D-071 the loop layout line, manifest {tag}: {want or 'none (NDI)'}, and the run still passes",
+                  rc == 0 and layout == ([want] if want else []), (rc, layout))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if FAILS:
