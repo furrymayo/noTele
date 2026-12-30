@@ -362,46 +362,39 @@ pub(crate) enum ProbeA {
 
 /// Adds a read-only buffer probe on `pad` that records `stage` into `trace`
 /// for every buffer (D-069 b): it never changes, holds or drops a buffer
-/// (always `PadProbeReturn::Ok`). With `unless` set, nothing is recorded
-/// while that flag is true. Notes the pad and its element in the trace's
-/// header. `false` if GStreamer refused the probe.
+/// (always `PadProbeReturn::Ok`), and per buffer it takes no lock and
+/// allocates nothing (amendment a): it reads the buffer's offset or PTS and
+/// size and pushes one record. `stream` is the record's stream slot (`None`
+/// for a stage with one stream). Notes the pad and its element in the
+/// trace's header. `false` if GStreamer refused the probe.
 pub(crate) fn add_trace_probe(
     pad: &gst::Pad,
     trace: &crate::trace::Trace,
     stage: crate::trace::TraceStage,
     a: ProbeA,
-    unless: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    stream: Option<u8>,
     why: &str,
 ) -> bool {
     let t = trace.clone();
     crate::trace::count_probe();
     let id = pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        if unless
-            .as_ref()
-            .is_none_or(|u| !u.load(std::sync::atomic::Ordering::Relaxed))
-            && let Some(b) = info.buffer()
-        {
+        if let Some(b) = info.buffer() {
             let av = match a {
                 ProbeA::Offset => b.offset(),
                 ProbeA::Pts => b.pts().map_or(u64::MAX, |p| p.nseconds()),
             };
-            t.record(stage, av, b.size() as u64);
+            match stream {
+                Some(s) => t.record_stream(stage, s, av, b.size() as u64),
+                None => t.record(stage, av, b.size() as u64),
+            }
         }
         gst::PadProbeReturn::Ok
     });
-    let owner = pad
-        .parent_element()
-        .map(|e| {
-            let f = e
-                .factory()
-                .map(|f| f.name().to_string())
-                .unwrap_or_default();
-            format!("{}:{} ({f})", e.name(), pad.name())
-        })
-        .unwrap_or_else(|| pad.name().to_string());
+    let owner = pad_owner(pad);
     trace.note(format!(
-        "probe {}: {}{}{}",
+        "probe {}{}: {}{}{}",
         stage.name(),
+        stream.map_or_else(String::new, |s| format!(" stream {s}")),
         owner,
         if why.is_empty() { "" } else { "; " },
         why
@@ -413,6 +406,19 @@ pub(crate) fn add_trace_probe(
         ));
     }
     id.is_some()
+}
+
+/// `element:pad (factory)` for notes.
+pub(crate) fn pad_owner(pad: &gst::Pad) -> String {
+    pad.parent_element()
+        .map(|e| {
+            let f = e
+                .factory()
+                .map(|f| f.name().to_string())
+                .unwrap_or_default();
+            format!("{}:{} ({f})", e.name(), pad.name())
+        })
+        .unwrap_or_else(|| pad.name().to_string())
 }
 
 /// The elements the file backend needs, by role: demux and mux (good),

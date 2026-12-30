@@ -613,7 +613,7 @@ mod video {
             pulls > 0,
             "the capture thread's pull records reached the file"
         );
-        assert!(text.contains(",notele-cap\n"), "its thread row");
+        assert!(text.contains(",notele-cap,\n"), "its thread row");
         assert!(
             s.notes
                 .iter()
@@ -707,21 +707,29 @@ mod video {
         assert!(probes_attached() > probes0);
         assert_no_rt_allocations(before, after);
         let text = std::fs::read_to_string(&csv).unwrap();
-        let count = |p: &str| {
+        // Per point and stream slot (amendment b): the one ProRes stream's
+        // demuxer pad and decoder, and decodebin's output (slot 8).
+        let count_on = |p: &str, stream: Option<&str>| {
             text.lines()
-                .filter(|l| l.split(',').nth(2) == Some(p))
+                .map(|l| l.split(',').collect::<Vec<_>>())
+                .filter(|c| c.len() == 16 && c[2] == p && stream.is_none_or(|s| c[15] == s))
                 .count() as u64
         };
-        for p in ["demux", "dec_in", "dec_out", "conv"] {
+        let count = |p: &str| count_on(p, None);
+        for p in ["demux", "dec_in", "conv"] {
             assert_eq!(count(p), frames, "{p}");
         }
+        assert_eq!(count_on("dec_out", Some("8")), frames, "decodebin's output");
+        assert_eq!(
+            count("dec_out"),
+            2 * frames,
+            "the decoder's and decodebin's"
+        );
         assert!(count("read") >= frames);
         assert!(count("pull") >= frames);
-        assert!(text.contains(",notele-cap\n"));
-        assert!(
-            text.contains("# probe dec_in candidate: avdec_prores"),
-            "{text:.2000}"
-        );
+        assert!(text.contains(",notele-cap,\n"));
+        assert!(text.contains("# probe dec_in stream "), "{text:.2000}");
+        assert!(text.contains(",selected,0,0,"), "selected by stream id");
         assert!(text.lines().last().unwrap_or("").starts_with("# end: "));
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -23,11 +23,21 @@
 //! **Threads.** A record carries the kernel id of the thread that wrote it,
 //! read once per thread, when it registers, and cached in a thread-local
 //! (never read per record). GStreamer's threads register on their first
-//! record (allocation there is allowed: they are not real-time); a
-//! real-time thread registers itself with [`Trace::register_current_thread`]
+//! record by claiming an entry in a fixed table ([`MAX_THREADS`]) with
+//! atomics: no lock and no heap allocation, so no probe callback ever waits
+//! (amendment a); the writer names them from the kernel. A real-time thread
+//! registers itself (with its name) with [`Trace::register_current_thread`]
 //! before its steady loop starts, so its records take the cached path only.
-//! On Linux the id is the kernel's thread id (`/proc/thread-self`); on other
-//! hosts it is a registration number and the file's header says so.
+//! On Linux the id is the kernel's thread id (`/proc/thread-self/stat`); on
+//! other hosts it is a registration number and the file's header says so.
+//!
+//! **Streams** (amendment b). A record of a stage that can carry several
+//! streams (the file input's `demux`, `dec_in`, `dec_out`) carries a stream
+//! slot, given to each demuxer source pad and each decoder where it appears
+//! ([`STREAM_SLOTS`]; a ninth is not traced and the file says so), with its
+//! own count per stage and slot. The writer names each slot (`stream`), its
+//! stream id once known (`stream_id`), and which stream reached
+//! `videoconvert` (`selected`); the report reads that stream only.
 //!
 //! **The file** ([`Trace::start_writer`]) is appended to, never truncated:
 //! a core that restarts with the same configuration (systemd restarts one
@@ -68,9 +78,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "linux"))]
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -91,9 +99,23 @@ pub const SCHED_ROW_EVERY: Duration = Duration::from_millis(50);
 /// (review B1): the capture thread's cost per record is bounded, whatever
 /// the other producers do.
 pub const MAX_PUSH_ATTEMPTS: u32 = 4;
-/// The CSV header line.
+/// The CSV header line. `stream` (appended after `text`, so every older
+/// column keeps its place) is a record's stream slot, empty when the stage
+/// has one stream (read, conv, pull, NDI's stages).
 pub const CSV_HEADER: &str =
-    "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text";
+    "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text,stream";
+/// Stream slots per run for demuxer source pads and decoders (amendment b),
+/// allocated at open: slots `0..STREAM_SLOTS`. A pad or decoder past them is
+/// not traced and the file says so.
+pub const STREAM_SLOTS: u8 = 8;
+/// The slot of `decodebin`'s own output (videoconvert's input): the raw-video
+/// `dec_out`, used by the report when no decoder carries the selected stream.
+pub const STREAM_DECODEBIN_OUT: u8 = 8;
+/// Threads a trace registers, in a fixed table (no lock on the record
+/// path); a thread past it is recorded with its id but not sampled.
+pub const MAX_THREADS: usize = 64;
+/// Stream codes in a slot's packed word: 0 = no stream, 1 + slot.
+const STREAM_CODES: usize = STREAM_DECODEBIN_OUT as usize + 2;
 
 /// A stage of an input pipeline (D-069 b) and what its `a` and `b` hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -193,9 +215,49 @@ pub struct TraceRecord {
     pub mono_ns: u64,
     pub tid: u32,
     pub stage: TraceStage,
+    /// The record's stream slot ([`STREAM_SLOTS`], [`STREAM_DECODEBIN_OUT`]);
+    /// `None` for a stage with one stream.
+    pub stream: Option<u8>,
+    /// The count of this stage's records on this stream, from 0.
     pub seq: u64,
     pub a: u64,
     pub b: u64,
+}
+
+/// What the input found reaches `videoconvert` (amendment b), written as a
+/// `selected` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selected {
+    /// By stream id: the slots whose stream id it is.
+    Id(String),
+    /// No stream id: the slots on the pads upstream of the link.
+    Slots(Vec<u8>),
+    /// Neither tells; the reason.
+    Unknown(String),
+}
+
+/// Reads a stream's id when it is known (a weak pad, on the writer thread).
+pub(crate) type StreamIdFn = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// A stream slot: what it is, and its id once known.
+struct StreamEntry {
+    slot: u8,
+    owner: String,
+    resolve: Option<StreamIdFn>,
+    id: Option<String>,
+    announced: bool,
+    id_written: bool,
+}
+
+/// The thread table: fixed at open, filled without a lock (amendment a).
+struct Threads {
+    tid: Box<[AtomicU32]>,
+    serial: Box<[AtomicU64]>,
+    ready: Box<[AtomicBool]>,
+    next: AtomicUsize,
+    overflow: AtomicU64,
+    /// Names given by an explicit registration (not the record path).
+    names: Mutex<Vec<(u64, String)>>,
 }
 
 /// One queue slot. `turn` is the Vyukov sequence number: `pos` when the
@@ -205,7 +267,8 @@ pub struct TraceRecord {
 struct Slot {
     turn: AtomicUsize,
     mono_ns: AtomicU64,
-    /// `tid << 8 | stage index`.
+    /// `tid << 16 | stream code << 8 | stage index` (stream code 0 = none,
+    /// else slot + 1).
     tid_stage: AtomicU64,
     seq: AtomicU64,
     a: AtomicU64,
@@ -234,11 +297,18 @@ struct Inner {
     dropped_full: AtomicU64,
     dropped_contended: AtomicU64,
     recorded: AtomicU64,
-    stage_seq: [AtomicU64; 8],
+    /// Per stage and stream code.
+    stage_seq: [[AtomicU64; STREAM_CODES]; 8],
     clock: fn() -> u64,
     #[cfg(test)]
     hooks: test_hooks::Hooks,
-    threads: Mutex<Vec<TracedThread>>,
+    threads: Threads,
+    next_stream: AtomicU8,
+    streams_untraced: AtomicU64,
+    /// Stream slots (written only where a pad or element appears).
+    streams: Mutex<Vec<StreamEntry>>,
+    /// Selections not yet written.
+    selections: Mutex<Vec<(u64, Selected)>>,
     /// Notes not yet written to the file (probe placement and the like).
     notes: Mutex<Vec<String>>,
 }
@@ -361,9 +431,20 @@ impl Trace {
                 dropped_full: AtomicU64::new(0),
                 dropped_contended: AtomicU64::new(0),
                 recorded: AtomicU64::new(0),
-                stage_seq: std::array::from_fn(|_| AtomicU64::new(0)),
+                stage_seq: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
                 clock,
-                threads: Mutex::new(Vec::new()),
+                threads: Threads {
+                    tid: (0..MAX_THREADS).map(|_| AtomicU32::new(0)).collect(),
+                    serial: (0..MAX_THREADS).map(|_| AtomicU64::new(0)).collect(),
+                    ready: (0..MAX_THREADS).map(|_| AtomicBool::new(false)).collect(),
+                    next: AtomicUsize::new(0),
+                    overflow: AtomicU64::new(0),
+                    names: Mutex::new(Vec::new()),
+                },
+                next_stream: AtomicU8::new(0),
+                streams_untraced: AtomicU64::new(0),
+                streams: Mutex::new(Vec::new()),
+                selections: Mutex::new(Vec::new()),
                 notes: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 hooks: test_hooks::Hooks::default(),
@@ -401,12 +482,27 @@ impl Trace {
         (self.inner.clock)()
     }
 
-    /// Registers the calling thread under `name` (reads its kernel id;
-    /// allocates) and returns the id. A real-time thread calls this before
-    /// its steady loop so that its records never take the registration
-    /// path. Registering again is cheap and harmless; a new thread that
-    /// got a reused kernel id registers as a new lifetime.
+    /// Registers the calling thread under `name` and returns its id. A
+    /// real-time thread calls this before its steady loop, so its records
+    /// never take the registration path. Registering again is cheap and
+    /// harmless; a new thread that got a reused kernel id registers as a new
+    /// lifetime (its serial differs). The name is stored under a lock: this
+    /// is not the record path.
     pub fn register_current_thread(&self, name: &str) -> u32 {
+        let tid = self.register_quietly();
+        let serial = thread_serial();
+        if let Ok(mut n) = self.inner.threads.names.lock()
+            && !n.iter().any(|(s, _)| *s == serial)
+        {
+            n.push((serial, name.to_owned()));
+        }
+        tid
+    }
+
+    /// The record path's registration (a thread's first record): its id is
+    /// read once and its entry claimed in the fixed thread table, with no
+    /// lock and no heap allocation (amendment a). The writer names it.
+    fn register_quietly(&self) -> u32 {
         let id = self.inner.id;
         if let Ok((tid_of, tid)) = REGISTERED.try_with(Cell::get)
             && tid_of == id
@@ -415,36 +511,105 @@ impl Trace {
         }
         let tid = current_tid();
         let _ = REGISTERED.try_with(|c| c.set((id, tid)));
-        self.add_thread(tid, thread_serial(), name);
+        self.claim_thread(tid, thread_serial());
         tid
     }
 
-    /// One registration: a new entry unless this thread (its serial) has
-    /// one already.
-    fn add_thread(&self, tid: u32, serial: u64, name: &str) {
-        if let Ok(mut t) = self.inner.threads.lock()
-            && !t.iter().any(|x| x.serial == serial)
-        {
-            t.push(TracedThread {
-                tid,
-                name: name.to_owned(),
-                serial,
-            });
+    /// One entry in the thread table unless this thread (its serial) has
+    /// one already. Lock-free; a full table counts the thread and leaves it
+    /// unsampled.
+    fn claim_thread(&self, tid: u32, serial: u64) {
+        let th = &self.inner.threads;
+        let n = th.next.load(Ordering::Acquire).min(MAX_THREADS);
+        if (0..n).any(|i| {
+            th.ready[i].load(Ordering::Acquire) && th.serial[i].load(Ordering::Relaxed) == serial
+        }) {
+            return;
+        }
+        let i = th.next.fetch_add(1, Ordering::AcqRel);
+        if i >= MAX_THREADS {
+            th.overflow.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        th.tid[i].store(tid, Ordering::Relaxed);
+        th.serial[i].store(serial, Ordering::Relaxed);
+        th.ready[i].store(true, Ordering::Release);
+    }
+
+    /// The threads registered so far, in order; a thread named by an
+    /// explicit registration has that name, any other "?" (the writer
+    /// names those from the kernel).
+    pub fn threads(&self) -> Vec<TracedThread> {
+        let th = &self.inner.threads;
+        let names = th.names.lock().map(|n| n.clone()).unwrap_or_default();
+        let n = th.next.load(Ordering::Acquire).min(MAX_THREADS);
+        (0..n)
+            .filter(|&i| th.ready[i].load(Ordering::Acquire))
+            .map(|i| {
+                let serial = th.serial[i].load(Ordering::Relaxed);
+                TracedThread {
+                    tid: th.tid[i].load(Ordering::Relaxed),
+                    name: names
+                        .iter()
+                        .find(|(s, _)| *s == serial)
+                        .map_or_else(|| "?".to_owned(), |(_, n)| n.clone()),
+                    serial,
+                }
+            })
+            .collect()
+    }
+
+    /// A stream slot for a demuxer source pad or a decoder that just
+    /// appeared (amendment b); called where it appears (a signal callback,
+    /// which may lock and allocate), never per buffer. `resolve` reads its
+    /// stream id when known. `None` when every slot is taken: that one is
+    /// not traced, and a note says so.
+    #[cfg_attr(not(feature = "file"), allow(dead_code))]
+    pub(crate) fn stream_slot(&self, owner: String, resolve: Option<StreamIdFn>) -> Option<u8> {
+        let slot = self
+            .inner
+            .next_stream
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < STREAM_SLOTS).then_some(n + 1)
+            })
+            .ok();
+        match slot {
+            Some(slot) => {
+                if let Ok(mut st) = self.inner.streams.lock() {
+                    st.push(StreamEntry {
+                        slot,
+                        owner,
+                        resolve,
+                        id: None,
+                        announced: false,
+                        id_written: false,
+                    });
+                }
+                Some(slot)
+            }
+            None => {
+                self.inner.streams_untraced.fetch_add(1, Ordering::Relaxed);
+                self.note(format!(
+                    "stream {owner} not traced: all {STREAM_SLOTS} stream slots are in use"
+                ));
+                None
+            }
         }
     }
 
-    /// The threads registered so far.
-    pub fn threads(&self) -> Vec<TracedThread> {
-        self.threads_from(0)
-    }
-
-    /// The threads registered after the first `n`.
-    fn threads_from(&self, n: usize) -> Vec<TracedThread> {
-        self.inner
-            .threads
-            .lock()
-            .map(|t| t.get(n..).map(<[_]>::to_vec).unwrap_or_default())
-            .unwrap_or_default()
+    /// The input's finding of which stream reaches `videoconvert`, for a
+    /// `selected` row (written by the writer). Called at that link (a
+    /// signal callback); every slot's id is read now as well, so a stream
+    /// that ends soon after is still matched.
+    #[cfg_attr(not(feature = "file"), allow(dead_code))]
+    pub(crate) fn select(&self, sel: Selected) {
+        if let Ok(mut st) = self.inner.streams.lock() {
+            resolve_ids(&mut st);
+        }
+        let now = self.now();
+        if let Ok(mut q) = self.inner.selections.lock() {
+            q.push((now, sel));
+        }
     }
 
     /// A line for the file's header (or, after the writer started, a `#`
@@ -456,6 +621,31 @@ impl Trace {
         }
     }
 
+    /// Every lock this module has, held until the guard drops (tests).
+    #[cfg(test)]
+    pub(crate) fn hold_every_lock_for_test(&self) -> impl Drop + '_ {
+        use std::sync::MutexGuard;
+        #[allow(dead_code)]
+        struct Held<'a>(
+            MutexGuard<'a, Vec<(u64, String)>>,
+            MutexGuard<'a, Vec<StreamEntry>>,
+            MutexGuard<'a, Vec<(u64, Selected)>>,
+            MutexGuard<'a, Vec<String>>,
+            test_hooks::Held<'a>,
+        );
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {}
+        }
+        let i = &self.inner;
+        Held(
+            i.threads.names.lock().unwrap_or_else(|e| e.into_inner()),
+            i.streams.lock().unwrap_or_else(|e| e.into_inner()),
+            i.selections.lock().unwrap_or_else(|e| e.into_inner()),
+            i.notes.lock().unwrap_or_else(|e| e.into_inner()),
+            i.hooks.hold(),
+        )
+    }
+
     fn take_notes(&self) -> Vec<String> {
         self.inner
             .notes
@@ -464,54 +654,41 @@ impl Trace {
             .unwrap_or_default()
     }
 
-    /// Pushes one record of `stage` now; `seq` is the stage's own count.
-    /// At most [`MAX_PUSH_ATTEMPTS`] compare-exchanges and atomic stores: no
-    /// allocation, lock or I/O once the calling thread has registered. A
-    /// full queue or a lost contention drops it (counted by reason).
+    /// Pushes one record of `stage` now (a stage with one stream); `seq` is
+    /// the stage's own count. At most [`MAX_PUSH_ATTEMPTS`] compare-exchanges
+    /// and atomic stores: no allocation, lock or I/O. A full queue or a lost
+    /// contention drops it (counted by reason).
     pub fn record(&self, stage: TraceStage, a: u64, b: u64) {
+        self.record_on(stage, None, a, b);
+    }
+
+    /// [`Trace::record`] for a record of stream slot `slot`, with the
+    /// stage's count on that stream.
+    pub fn record_stream(&self, stage: TraceStage, slot: u8, a: u64, b: u64) {
+        self.record_on(stage, Some(slot), a, b);
+    }
+
+    fn record_on(&self, stage: TraceStage, stream: Option<u8>, a: u64, b: u64) {
         let tid = self.cached_tid();
-        let seq = self.inner.stage_seq[stage.index()].fetch_add(1, Ordering::Relaxed);
+        let code = stream.map_or(0, |s| usize::from(s.min(STREAM_DECODEBIN_OUT)) + 1);
+        let seq = self.inner.stage_seq[stage.index()][code].fetch_add(1, Ordering::Relaxed);
         self.push(TraceRecord {
             mono_ns: (self.inner.clock)(),
             tid,
             stage,
+            stream,
             seq,
             a,
             b,
         });
     }
 
-    /// The calling thread's id, as [`Trace::record`] stamps it (registers
-    /// the thread on first use). For a record made later on its behalf
-    /// ([`Trace::record_at`]).
-    #[cfg_attr(not(feature = "file"), allow(dead_code))]
-    pub(crate) fn caller_tid(&self) -> u32 {
-        self.cached_tid()
-    }
-
-    /// A record of `stage` made at `mono_ns` by thread `tid`, pushed now:
-    /// a probe that held it until it knew whether its stream was the one
-    /// delivered (review S3). The stage's seq is given now.
-    #[cfg_attr(not(feature = "file"), allow(dead_code))]
-    pub(crate) fn record_at(&self, stage: TraceStage, mono_ns: u64, tid: u32, a: u64, b: u64) {
-        let seq = self.inner.stage_seq[stage.index()].fetch_add(1, Ordering::Relaxed);
-        self.push(TraceRecord {
-            mono_ns,
-            tid,
-            stage,
-            seq,
-            a,
-            b,
-        });
-    }
-
-    /// The calling thread's id: from the thread-local cache, or registered
-    /// now under the name the kernel or std knows it by (the first record
-    /// of a GStreamer thread).
+    /// The calling thread's id: from the thread-local cache, or claimed in
+    /// the thread table now (a GStreamer thread's first record).
     fn cached_tid(&self) -> u32 {
         match REGISTERED.try_with(Cell::get) {
             Ok((id, tid)) if id == self.inner.id => tid,
-            Ok(_) => self.register_current_thread(&current_name()),
+            Ok(_) => self.register_quietly(),
             // The thread is being torn down: no cache, no registration.
             Err(_) => 0,
         }
@@ -567,8 +744,11 @@ impl Trace {
         #[cfg(test)]
         self.inner.hooks.after_claim();
         slot.mono_ns.store(r.mono_ns, Ordering::Relaxed);
+        let code = r
+            .stream
+            .map_or(0, |s| u64::from(s.min(STREAM_DECODEBIN_OUT)) + 1);
         slot.tid_stage.store(
-            u64::from(r.tid) << 8 | r.stage.index() as u64,
+            u64::from(r.tid) << 16 | code << 8 | r.stage.index() as u64,
             Ordering::Relaxed,
         );
         slot.seq.store(r.seq, Ordering::Relaxed);
@@ -595,8 +775,12 @@ impl Trace {
             let ts = slot.tid_stage.load(Ordering::Relaxed);
             let rec = TraceStage::from_index(ts & 0xFF).map(|stage| TraceRecord {
                 mono_ns: slot.mono_ns.load(Ordering::Relaxed),
-                tid: u32::try_from(ts >> 8).unwrap_or(u32::MAX),
+                tid: u32::try_from(ts >> 16).unwrap_or(u32::MAX),
                 stage,
+                stream: match (ts >> 8) & 0xFF {
+                    0 => None,
+                    c => u8::try_from(c - 1).ok(),
+                },
                 seq: slot.seq.load(Ordering::Relaxed),
                 a: slot.a.load(Ordering::Relaxed),
                 b: slot.b.load(Ordering::Relaxed),
@@ -651,6 +835,11 @@ impl Trace {
                 "# push: at most {MAX_PUSH_ATTEMPTS} compare-exchanges per record, then dropped and counted as contended; a full queue drops at once (drops rows: a = full, b = contended)"
             )?;
             writeln!(w, "# tid: {TID_KIND}")?;
+            writeln!(
+                w,
+                "# stream (last column): a record's stream slot, 0 to {} a demuxer source pad or a decoder (its stream row names it, its stream_id row gives its stream id), {STREAM_DECODEBIN_OUT} decodebin's output (the raw-video dec_out); empty for a stage with one stream. selected rows name the stream that reaches videoconvert: a = 0 by stream id (text), 1 by pad ancestry (stream column), 2 unknown (text says why)",
+                STREAM_SLOTS - 1
+            )?;
             writeln!(w, "# sampler: {}", sampler::DESCRIPTION)?;
             for n in self.take_notes() {
                 writeln!(w, "# {}", one_line(&n))?;
@@ -701,10 +890,21 @@ const TID_KIND: &str =
 fn current_tid() -> u32 {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_link("/proc/thread-self")
-            .ok()
-            .and_then(|p| p.file_name()?.to_str()?.parse().ok())
-            .unwrap_or(0)
+        // `/proc/thread-self/stat` starts with the thread id. A short path
+        // and a stack buffer: no heap allocation on a thread's first record.
+        use std::io::Read;
+        let mut buf = [0u8; 24];
+        let n = File::open("/proc/thread-self/stat")
+            .and_then(|mut f| f.read(&mut buf))
+            .unwrap_or(0);
+        let mut tid = 0u32;
+        for &c in &buf[..n] {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            tid = tid.saturating_mul(10).saturating_add(u32::from(c - b'0'));
+        }
+        tid
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -717,16 +917,6 @@ fn current_tid() -> u32 {
             })
             .unwrap_or(0)
     }
-}
-
-/// The calling thread's name: the kernel's (`comm`, which GStreamer sets to
-/// the task's name) on Linux, else std's.
-fn current_name() -> String {
-    #[cfg(target_os = "linux")]
-    if let Ok(s) = std::fs::read_to_string("/proc/thread-self/comm") {
-        return s.trim().to_owned();
-    }
-    std::thread::current().name().unwrap_or("?").to_owned()
 }
 
 /// `s` as one CSV-safe field: no commas, quotes or line breaks.
@@ -812,14 +1002,87 @@ fn opt(v: u64) -> String {
 fn write_record(w: &mut impl Write, r: &TraceRecord) -> io::Result<()> {
     writeln!(
         w,
-        "{},{},{},{},{},{},,,,,,,,,",
+        "{},{},{},{},{},{},,,,,,,,,,{}",
         r.mono_ns,
         r.tid,
         r.stage.name(),
         r.seq,
         opt(r.a),
-        r.b
+        r.b,
+        r.stream.map_or_else(String::new, |s| s.to_string())
     )
+}
+
+/// Reads the id of every slot that has none yet (the writer, or the
+/// selection's signal callback; never a buffer probe).
+fn resolve_ids(st: &mut [StreamEntry]) {
+    for e in st.iter_mut().filter(|e| e.id.is_none()) {
+        if let Some(f) = &e.resolve {
+            e.id = f();
+        }
+    }
+}
+
+/// `stream`, `stream_id` and `selected` rows for what is new.
+fn write_streams(trace: &Trace, now: u64, w: &mut impl Write) -> io::Result<()> {
+    if let Ok(mut st) = trace.inner.streams.lock() {
+        resolve_ids(&mut st);
+        for e in st.iter_mut() {
+            if !e.announced {
+                writeln!(
+                    w,
+                    "{now},0,stream,{},,,,,,,,,,,{},{}",
+                    e.slot,
+                    one_line(&e.owner),
+                    e.slot
+                )?;
+                e.announced = true;
+            }
+            if !e.id_written
+                && let Some(id) = &e.id
+            {
+                writeln!(
+                    w,
+                    "{now},0,stream_id,{},,,,,,,,,,,{},{}",
+                    e.slot,
+                    one_line(id),
+                    e.slot
+                )?;
+                e.id_written = true;
+            }
+        }
+    }
+    let sels = trace
+        .inner
+        .selections
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    for (t, sel) in sels {
+        match sel {
+            Selected::Id(id) => writeln!(w, "{t},0,selected,0,0,,,,,,,,,,{},", one_line(&id))?,
+            Selected::Slots(v) => {
+                for slot in v {
+                    writeln!(w, "{t},0,selected,0,1,,,,,,,,,,ancestry,{slot}")?;
+                }
+            }
+            Selected::Unknown(why) => {
+                writeln!(w, "{t},0,selected,0,2,,,,,,,,,,{},", one_line(&why))?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The thread's name as the kernel has it (Linux), for a thread that
+/// registered on its first record.
+fn kernel_name(tid: u32) -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(s) = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")) {
+        return s.trim().to_owned();
+    }
+    let _ = tid;
+    "?".to_owned()
 }
 
 /// The `notele-trace` thread: sample every millisecond, drain and flush
@@ -829,7 +1092,8 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
     let mut stats = TraceStats::default();
     let mut buf: Vec<TraceRecord> = Vec::with_capacity(trace.capacity());
     let mut sampler = sampler::Sampler::new();
-    let mut known_threads = 0usize;
+    let mut known_threads = [false; MAX_THREADS];
+    let mut threads_overflow = 0u64;
     let mut last_dropped = (0u64, 0u64);
     let start = Instant::now();
     let mut next_sample = start;
@@ -839,20 +1103,36 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
         let now = trace.now();
         let elapsed = start.elapsed();
         // New threads: a `thread` row, and the sampler opens their files.
-        for t in trace.threads_from(known_threads) {
+        let th = &trace.inner.threads;
+        let n = th.next.load(Ordering::Acquire).min(MAX_THREADS);
+        for i in 0..n {
+            if known_threads[i] || !th.ready[i].load(Ordering::Acquire) {
+                continue;
+            }
+            known_threads[i] = true;
+            let tid = th.tid[i].load(Ordering::Relaxed);
+            let serial = th.serial[i].load(Ordering::Relaxed);
+            let name = th
+                .names
+                .lock()
+                .ok()
+                .and_then(|n| n.iter().find(|(s, _)| *s == serial).map(|(_, n)| n.clone()))
+                .unwrap_or_else(|| kernel_name(tid));
             // A kernel id registered again by a new thread: the old
             // lifetime ends here, before the new one's `thread` row.
-            if let Some(rows) = sampler.add(t.tid) {
-                writeln!(w, "{now},{},gone,{rows},,,,,,,,,,,", t.tid)?;
+            if let Some(rows) = sampler.add(tid) {
+                writeln!(w, "{now},{tid},gone,{rows},,,,,,,,,,,,")?;
             }
+            writeln!(w, "{now},{tid},thread,0,,,,,,,,,,,{},", one_line(&name))?;
+            stats.threads += 1;
+        }
+        let over = th.overflow.load(Ordering::Relaxed);
+        if over != threads_overflow {
             writeln!(
                 w,
-                "{now},{},thread,0,,,,,,,,,,,{}",
-                t.tid,
-                one_line(&t.name)
+                "# {over} threads past the table of {MAX_THREADS}: recorded with their id, not sampled"
             )?;
-            stats.threads += 1;
-            known_threads += 1;
+            threads_overflow = over;
         }
         stats.sched_rows += sampler.sample(now, elapsed, &mut w)?;
         if Instant::now() >= next_drain || stopping {
@@ -860,6 +1140,7 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
             for n in trace.take_notes() {
                 writeln!(w, "# {}", one_line(&n))?;
             }
+            write_streams(trace, now, &mut w)?;
             buf.clear();
             trace.drain(&mut buf);
             for r in &buf {
@@ -868,7 +1149,7 @@ fn writer_loop(trace: &Trace, mut w: BufWriter<File>, stop: &AtomicBool) -> io::
             stats.records += buf.len() as u64;
             let dropped = (trace.dropped_full(), trace.dropped_contended());
             if dropped != last_dropped {
-                writeln!(w, "{now},0,drops,0,{},{},,,,,,,,,", dropped.0, dropped.1)?;
+                writeln!(w, "{now},0,drops,0,{},{},,,,,,,,,,", dropped.0, dropped.1)?;
                 last_dropped = dropped;
             }
             w.flush()?;
@@ -1068,7 +1349,7 @@ mod sampler {
                     let ok = read_at(&t.stat, buf).is_ok_and(|n| n > 0)
                         && parse_stat(&String::from_utf8_lossy(buf), &mut s);
                     if !ok {
-                        writeln!(w, "{now},{},gone,{},,,,,,,,,,,", t.tid, t.rows)?;
+                        writeln!(w, "{now},{},gone,{},,,,,,,,,,,,", t.tid, t.rows)?;
                         gone.push(i);
                         continue;
                     }
@@ -1086,7 +1367,7 @@ mod sampler {
                     if changed || el.saturating_sub(t.last_row_ns) >= every {
                         writeln!(
                             w,
-                            "{now},{},sched,{},,,{},{},{},{},{},{},{},{},{}",
+                            "{now},{},sched,{},,,{},{},{},{},{},{},{},{},{},",
                             t.tid,
                             t.rows,
                             char::from(s.state),
@@ -1183,16 +1464,30 @@ mod test_hooks {
         static CAS_THIS_PUSH: Cell<u32> = const { Cell::new(0) };
     }
 
+    /// The hooks' own locks, held (the never-waits test).
+    pub struct Held<'a>(
+        #[allow(dead_code)] std::sync::MutexGuard<'a, Option<BeforeCas>>,
+        #[allow(dead_code)] std::sync::MutexGuard<'a, Option<AfterClaim>>,
+    );
+
     impl Hooks {
+        pub fn hold(&self) -> Held<'_> {
+            Held(
+                self.before_cas.lock().unwrap_or_else(|e| e.into_inner()),
+                self.after_claim.lock().unwrap_or_else(|e| e.into_inner()),
+            )
+        }
+
         /// Runs the hook taken out of its slot, so a push from inside it
         /// (another producer winning the race) does not run it again.
         pub fn before_cas(&self, t: &super::Trace) {
-            let hook = self.before_cas.lock().ok().and_then(|mut g| g.take());
+            // try_lock: the hooks never make a push wait either.
+            let hook = self.before_cas.try_lock().ok().and_then(|mut g| g.take());
             if let Some(mut h) = hook {
                 let saved = CAS_THIS_PUSH.with(|c| c.replace(0));
                 h(t);
                 CAS_THIS_PUSH.with(|c| c.set(saved));
-                if let Ok(mut g) = self.before_cas.lock() {
+                if let Ok(mut g) = self.before_cas.try_lock() {
                     *g = Some(h);
                 }
             }
@@ -1210,7 +1505,7 @@ mod test_hooks {
         }
 
         pub fn after_claim(&self) {
-            let hook = self.after_claim.lock().ok().and_then(|mut g| g.take());
+            let hook = self.after_claim.try_lock().ok().and_then(|mut g| g.take());
             if let Some(mut h) = hook {
                 h();
             }
@@ -1467,7 +1762,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.csv");
         let torn = format!(
-            "# notele input trace (D-069); pid 1\n{CSV_HEADER}\n10,1,read,0,0,5,,,,,,,,,\n11,1,dem"
+            "# notele input trace (D-069); pid 1\n{CSV_HEADER}\n10,1,read,0,0,5,,,,,,,,,,\n11,1,dem"
         );
         std::fs::write(&path, &torn).unwrap();
         Trace::new(16, tick)
@@ -1500,17 +1795,150 @@ mod tests {
     #[test]
     fn a_reused_kernel_id_is_a_new_lifetime() {
         let t = Trace::new(8, tick);
-        t.add_thread(5, 1001, "first");
-        t.add_thread(5, 1001, "first again");
-        t.add_thread(5, 1002, "second");
+        t.claim_thread(5, 1001);
+        t.claim_thread(5, 1001);
+        t.claim_thread(5, 1002);
         let th = t.threads();
         assert_eq!(
-            th.iter()
-                .map(|x| (x.tid, x.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(5, "first"), (5, "second")]
+            th.iter().map(|x| (x.tid, x.serial)).collect::<Vec<_>>(),
+            vec![(5, 1001), (5, 1002)]
         );
-        assert_ne!(th[0].serial, th[1].serial);
+    }
+
+    /// Amendment (a): a record from a thread the trace has never seen (a
+    /// GStreamer streaming thread's first buffer, which registers it) and
+    /// every record after it complete while another thread holds every lock
+    /// the trace module has. Nothing on the record path waits.
+    #[test]
+    fn a_record_never_waits_for_a_lock_the_trace_holds() {
+        use std::sync::mpsc;
+        let t = Trace::new(64, tick);
+        let held = t.hold_every_lock_for_test();
+        let (tx, rx) = mpsc::channel();
+        let tc = t.clone();
+        let h = std::thread::spawn(move || {
+            tc.record(TraceStage::Demux, 1, 2);
+            tc.record(TraceStage::Demux, 3, 4);
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(held);
+        h.join().unwrap();
+        assert!(done, "a record waited on a trace lock");
+        let mut out = Vec::new();
+        t.drain(&mut out);
+        assert_eq!(out.len(), 2);
+    }
+
+    /// The trace's rows of `point`, as CSV fields.
+    fn rows_of<'a>(text: &'a str, point: &str) -> Vec<Vec<&'a str>> {
+        text.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .filter(|c| c.len() == 16 && c[2] == point)
+            .collect()
+    }
+
+    /// Amendment (b): records carry their stream slot and count per stage
+    /// and slot; eight slots are given, a ninth stream is not traced and
+    /// the file says so; slots are named and their ids written by the
+    /// writer, and a stream that appears after the selection (and a stream
+    /// selected by its pads because it has no id) is written as well.
+    #[test]
+    fn streams_are_tagged_named_and_selected() {
+        let dir = std::env::temp_dir().join(format!("notele-trace-streams-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.csv");
+        let _ = std::fs::remove_file(&path);
+        let t = Trace::new(256, tick);
+        let w = t.start_writer(&path).unwrap();
+        let slots: Vec<Option<u8>> = (0..9)
+            .map(|k| {
+                let id = format!("stream-{k}");
+                t.stream_slot(format!("pad{k}"), Some(Box::new(move || Some(id.clone()))))
+            })
+            .collect();
+        assert_eq!(slots[..8], (0..8).map(Some).collect::<Vec<_>>()[..]);
+        assert_eq!(slots[8], None, "a ninth stream is not traced");
+        t.record_stream(TraceStage::Demux, 0, 10, 1);
+        t.record_stream(TraceStage::Demux, 1, 20, 1);
+        t.record_stream(TraceStage::Demux, 0, 11, 1);
+        t.record_stream(TraceStage::DecOut, STREAM_DECODEBIN_OUT, 10, 1);
+        t.record(TraceStage::Conv, 10, 1);
+        t.select(Selected::Id("stream-0".into()));
+        t.select(Selected::Slots(vec![3]));
+        t.select(Selected::Unknown("no id, no traced pad upstream".into()));
+        w.finish().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let demux = rows_of(&text, "demux");
+        assert_eq!(
+            demux
+                .iter()
+                .map(|c| (c[15], c[3], c[4]))
+                .collect::<Vec<_>>(),
+            vec![("0", "0", "10"), ("1", "0", "20"), ("0", "1", "11")],
+            "seq counts per stream"
+        );
+        assert_eq!(rows_of(&text, "dec_out")[0][15], "8");
+        assert_eq!(rows_of(&text, "conv")[0][15], "");
+        let named: Vec<_> = rows_of(&text, "stream")
+            .iter()
+            .map(|c| (c[15].to_owned(), c[14].to_owned()))
+            .collect();
+        assert_eq!(named.len(), 8, "{named:?}");
+        assert!(named.contains(&("0".into(), "pad0".into())));
+        let ids = rows_of(&text, "stream_id");
+        assert!(ids.iter().any(|c| c[15] == "0" && c[14] == "stream-0"));
+        let sel = rows_of(&text, "selected");
+        assert_eq!(
+            sel.iter().map(|c| (c[4], c[14], c[15])).collect::<Vec<_>>(),
+            vec![
+                ("0", "stream-0", ""),
+                ("1", "ancestry", "3"),
+                ("2", "no id_ no traced pad upstream", "")
+            ]
+        );
+        assert!(
+            text.contains("# stream pad8 not traced: all 8 stream slots are in use"),
+            "{text}"
+        );
+        assert!(text.contains("# stream (last column)"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A stream that appears after the selection (a late pad) gets its slot,
+    /// its stream row and its id row after the selected row, so the report
+    /// can still match it to the selected stream id.
+    #[test]
+    fn a_stream_that_appears_after_the_selection_is_named() {
+        let dir = std::env::temp_dir().join(format!("notele-trace-late-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("l.csv");
+        let _ = std::fs::remove_file(&path);
+        let t = Trace::new(64, tick);
+        let w = t.start_writer(&path).unwrap();
+        t.select(Selected::Id("video-1".into()));
+        std::thread::sleep(Duration::from_millis(250));
+        let late = t.stream_slot(
+            "qtdemux0:video_1".into(),
+            Some(Box::new(|| Some("video-1".into()))),
+        );
+        assert_eq!(late, Some(0));
+        t.record_stream(TraceStage::Demux, 0, 5, 1);
+        w.finish().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let order: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.split(',').nth(2))
+            .filter(|p| ["selected", "stream", "stream_id", "demux"].contains(p))
+            .collect();
+        assert_eq!(
+            order,
+            vec!["selected", "stream", "stream_id", "demux"],
+            "{text}"
+        );
+        assert!(rows_of(&text, "stream_id")[0][14] == "video-1");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1564,9 +1992,9 @@ mod tests {
         assert!(s.contains("# probe read on filesrc0:src\n"));
         assert!(s.contains("# a later note\n"));
         assert!(s.contains(&format!("\n{CSV_HEADER}\n")));
-        assert!(s.contains(",read,0,0,4096,,,,,,,,,\n"), "{s}");
-        assert!(s.contains(",demux,0,,5,,,,,,,,,\n"), "{s}");
-        assert!(s.contains(",thread,0,,,,,,,,,,,main\n"), "{s}");
+        assert!(s.contains(",read,0,0,4096,,,,,,,,,,\n"), "{s}");
+        assert!(s.contains(",demux,0,,5,,,,,,,,,,\n"), "{s}");
+        assert!(s.contains(",thread,0,,,,,,,,,,,main,\n"), "{s}");
         assert!(
             lines
                 .last()
@@ -1574,7 +2002,7 @@ mod tests {
                 .starts_with("# end: 2 records, 0 dropped")
         );
         for l in lines.iter().filter(|l| !l.starts_with('#')) {
-            assert_eq!(l.split(',').count(), 15, "{l}");
+            assert_eq!(l.split(',').count(), 16, "{l}");
         }
         if cfg!(target_os = "linux") {
             assert!(s.contains(",sched,0,,,"), "{s}");
