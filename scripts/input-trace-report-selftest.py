@@ -30,6 +30,9 @@ Cases:
          does not (amendment e).
   hole   a hole between two sched rows (review r2 S1): not observed, in a
          window and in the whole-run share.
+  stage  untraced stages (second amendment b): a selected stream's demux
+         refused by the slot cap, a declared decoder with no record left,
+         raw, no slot rows; an explicit unknown with no tagged record.
   bad    a file that is not a trace exits 2; a killed core's trace (no
          footer, a torn last line) is read and says so.
 """
@@ -169,11 +172,13 @@ def lose(lines, point, seqs, full=None, contended=0, slot=None):
     return out
 
 
-def tagged(lines, sel=("0", "vid"), other=None, id_late=False):
-    """A 15-column file_case trace as the round-3 writer makes it: a stream
+def tagged(lines, sel=("0", "vid"), other=None, id_late=False, decoder="0", slots=True):
+    """A 15-column file_case trace as the round-4 writer makes it: a stream
     column (demux and dec_in on slot 0, dec_out on 8, decodebin's output),
-    stream and stream_id rows, and a selected row: `sel` = (a, text), a "0"
-    by stream id, "1" by pad ancestry (slot 0), "2" unknown. `other` adds a
+    stream, stream_id and slot rows (slot 0 demux, slot 8 dec_out; none with
+    `slots` False, as a round-3 writer), and a selected row: `sel` = (a,
+    text), a "0" by stream id, "1" by pad ancestry (slot 0), "2" unknown;
+    `decoder` its b, the decoder declaration ("0" raw, "1", "" unknown). `other` adds a
     second stream: slots 1 (an audio pad, id "aud") and 2 (its decoder),
     records every 21 ms with a gap of 600 ms at 3 s. `id_late` writes slot
     0's stream_id row after the selected row."""
@@ -189,12 +194,17 @@ def tagged(lines, sel=("0", "vid"), other=None, id_late=False):
         else:
             out.append(l)
     meta = [f"{T0},0,stream,0,,,,,,,,,,,qtdemux0:video_0,0"]
+    if slots:
+        meta += [f"{T0},0,slot,0,,,,,,,,,,,demux,0", f"{T0},0,stream,8,,,,,,,,,,,decodebin output,8",
+                 f"{T0},0,slot,8,,,,,,,,,,,dec_out,8"]
     sid = f"{T0 + 2},0,stream_id,0,,,,,,,,,,,vid,0"
-    selrow = f"{T0 + 1},0,selected,0,{sel[0]},,,,,,,,,,{sel[1]},{'0' if sel[0] == '1' else ''}"
+    selrow = f"{T0 + 1},0,selected,0,{sel[0]},{decoder},,,,,,,,,{sel[1]},{'0' if sel[0] == '1' else ''}"
     meta += [selrow, sid] if id_late else [sid, selrow]
     if other:
         meta += [f"{T0},0,stream,1,,,,,,,,,,,qtdemux0:audio_0,1", f"{T0},0,stream_id,1,,,,,,,,,,,aud,1",
                  f"{T0},0,stream,2,,,,,,,,,,,avdec_aac0:sink,2", f"{T0},0,stream_id,2,,,,,,,,,,,aud,2"]
+        if slots:
+            meta += [f"{T0},0,slot,1,,,,,,,,,,,demux,1", f"{T0},0,slot,2,,,,,,,,,,,dec_in+dec_out,2"]
         t, k = T0, 0
         while t < T0 + 20_000_000_000:
             if not (T0 + 3_000_000_000 < t < T0 + 3_600_000_000):
@@ -528,9 +538,86 @@ def main():
         d_ns = sum(v for (state, _w), v in st["spans"] if state == "D") if st else None
         check(st is not None and d_ns <= 60 * ms_ and st["observed_ns"] <= 60 * ms_,
               f"sched hole: D is held at most one row interval past its row ({d_ns})")
+        st = itr.thread_state(tr, tr.lives[0], T0 + 120 * ms_, T0 + 400 * ms_)
+        check(st and "not observed (sampling gap or outside the sampled lifetime)" in itr.state_line(st),
+              f"sched hole: worded as a sampling gap or outside the lifetime ({st and itr.state_line(st)[-90:]})")
         rc, out, j = run(tp)
         th = (j or {}).get("threads", {}).get("1:41", {})
         check(th and th.get("not_observed", 0) > 0.8, f"sched hole: the whole-run share is mostly not observed ({th})")
+
+        # --- second amendment (b), review r3 S1: a stage the selected stream
+        # lacks is unknown, never zero. (a) The reviewer's case: the selected
+        # stream's demuxer pad refused by the eight-slot cap, its decoder on
+        # slot 0 (dec_in+dec_out), decoder declared: the multiqueue depth and
+        # every first stop are unknown (stage not traced), not -1.
+        lines = list(hdr)
+        lines[1] = HEAD + ",stream"
+        lines += ["# stream selected demux pad appearing ninth not traced: all 8 stream slots are in use",
+                  f"{T0},0,stream,0,,,,,,,,,,,decoder of selected stream,0", f"{T0},0,stream_id,0,,,,,,,,,,,sel,0",
+                  f"{T0},0,slot,0,,,,,,,,,,,dec_in+dec_out,0",
+                  f"{T0},0,stream,8,,,,,,,,,,,decodebin output,8", f"{T0},0,slot,8,,,,,,,,,,,dec_out,8",
+                  f"{T0 + 1},0,selected,0,0,1,,,,,,,,,sel,"]
+        for k in range(1, 8):
+            lines += [f"{T0},0,stream,{k},,,,,,,,,,,other pad {k},{k}", f"{T0},0,stream_id,{k},,,,,,,,,,,other,{k}",
+                      f"{T0},0,slot,{k},,,,,,,,,,,demux,{k}"]
+        t, n = T0, 0
+        while t < T0 + 2_000_000_000:
+            if not (T0 + 1_000_000_000 < t < T0 + 1_300_000_000):
+                for p_, sl in (("dec_in", "0"), ("dec_out", "0"), ("dec_out", "8")):
+                    lines.append(f"{t},51,{p_},{n},{n * P},1,,,,,,,,,,{sl}")
+                lines.append(f"{t + 100_000},51,conv,{n},{n * P},1,,,,,,,,,,")
+                lines.append(f"{t + 200_000},52,pull,{n},50000,0,,,,,,,,,,")
+                n += 1
+            t += P
+        tp, _ = write(d, "stage-overflow.csv", lines)
+        tr = itr.Trace(tp)
+        fl = itr.in_flight(tr, T0 + 500_000_000)
+        check(fl and fl["multiqueue"] == "unknown (stage not traced)" and fl["appsink"] == 0,
+              f"stage not traced: the multiqueue depth is unknown, the appsink's exact ({fl})")
+        rc, out, j = run(tp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        check(ev and all(e.get("first_stopped_unknown") == "stage not traced" for e in ev) and "demux" in out,
+              f"stage not traced: the first stop is unknown ({[e.get('first_stopped_unknown') for e in ev]})")
+        check(j and j["selection"]["1"].get("missing") == ["demux"], f"stage not traced: demux named as missing ({j and j['selection']})")
+
+        # (b) A decoder declared (b = 1) whose dec_in and dec_out records all
+        # went (none survive): the stream is not taken for raw; its dec_out
+        # is not decodebin's output.
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        dec = [l for l in tagged(lines, decoder="1")]
+        dec.insert(dec.index(HEAD + ",stream") + 1, f"{T0},0,slot,3,,,,,,,,,,,dec_in+dec_out,3")
+        dec.insert(dec.index(HEAD + ",stream") + 1, f"{T0},0,stream_id,3,,,,,,,,,,,vid,3")
+        dec.insert(dec.index(HEAD + ",stream") + 1, f"{T0},0,stream,3,,,,,,,,,,,avdec_v210:sink,3")
+        tp, fp = write(d, "decoder-declared.csv", dec, frames)
+        rc, out, j = run(tp, fp)
+        sel = (j or {}).get("selection", {}).get("1", {})
+        check(sel.get("decoder") is True and j["stages"]["dec_out"]["records"] == 0,
+              f"decoder declared, no dec_in left: not raw, slot 8 not used ({sel}, {j and j['stages']['dec_out']['records']})")
+        # (c) Genuine raw (b = 0): dec_out is decodebin's output.
+        tp, fp = write(d, "raw-declared.csv", tagged(lines), frames)
+        rc, out, j = run(tp, fp)
+        sel = (j or {}).get("selection", {}).get("1", {})
+        check(sel.get("decoder") is False and j["stages"]["dec_out"]["records"] == len(frames) and not sel.get("missing"),
+              f"raw declared: dec_out from slot 8 ({sel})")
+        # (d) No slot rows (a round-3 writer): nothing is declared, so the
+        # depths and first stops are unknown.
+        tp, fp = write(d, "no-slot-rows.csv", tagged(lines, slots=False), frames)
+        rc, out, j = run(tp, fp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        check(ev and ev[0].get("first_stopped_unknown") == "stage not traced",
+              f"no slot rows: stages not declared, first stop unknown ({ev and ev[0].get('first_stopped_unknown')})")
+
+        # --- review r3 S2: an explicit unknown selection wins even with no
+        # tagged record; only a trace without the stream column is legacy.
+        lines = list(hdr)
+        lines[1] = HEAD + ",stream"
+        lines += [f"{T0 + 1},0,selected,0,2,,,,,,,,,,unknown,", f"{T0 + 100 * ms_},5,conv,0,0,1,,,,,,,,,,",
+                  f"{T0 + 500 * ms_},5,conv,1,0,1,,,,,,,,,,"]
+        tp, _ = write(d, "unknown-untagged.csv", lines)
+        tr = itr.Trace(tp)
+        first = itr.analyse_window(tr, T0 + 100 * ms_, T0 + 500 * ms_, 8)[1]
+        check(tr.selection[1]["status"] == "unknown" and first == "unknown (selected stream unknown)",
+              f"explicit unknown with no tagged record: unknown, not one stream ({tr.selection[1]['status']}, {first})")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)

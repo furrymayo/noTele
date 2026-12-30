@@ -119,7 +119,9 @@ class Trace:
         self.stage = {}      # point -> the selected stream's (t, tid, seq, a, b, run, slot), in time order
         self.all_stage = {}  # point -> every record, every stream
         self.streams = {}    # (run, slot) -> {"owner", "id"}
-        self.sel_rows = {}   # run -> [(how 0 id / 1 ancestry / 2 unknown, text, slot)]
+        self.sel_rows = {}   # run -> [(how 0 id / 1 ancestry / 2 unknown, text, slot, decoder "1"/"0"/"")]
+        self.slot_stages = {}  # (run, slot) -> the stages it carries probes for (second amendment b)
+        self.run_cols = {}   # run -> 16 with the stream column, 15 a legacy trace
         self.lives = []      # Life, in order of appearance
         self.run_end = {}    # run -> last timestamp seen in it
         self.drops = {}      # run -> [(t, full so far, contended so far)]
@@ -146,9 +148,12 @@ class Trace:
                     if line not in (TRACE_HEAD, TRACE_HEAD_15):
                         raise Bad(f"{path}:{n}: not an input trace (header {line[:80]!r})")
                     head_seen = True
+                    self.run_cols[len(self.runs)] = 16 if line == TRACE_HEAD else 15
                     continue
                 if line in (TRACE_HEAD, TRACE_HEAD_15):
-                    continue  # the next run's header
+                    # The next run's header: with the stream column or not.
+                    self.run_cols[len(self.runs)] = 16 if line == TRACE_HEAD else 15
+                    continue
                 c = line.split(",")
                 if len(c) not in (15, 16):
                     self.bad_lines += 1
@@ -167,7 +172,10 @@ class Trace:
                     elif point == "stream_id":
                         self.streams.setdefault((run, slot), {"owner": "?", "id": None})["id"] = c[14]
                     elif point == "selected":
-                        self.sel_rows.setdefault(run, []).append((int(c[4] or 2), c[14], slot))
+                        self.sel_rows.setdefault(run, []).append((int(c[4] or 2), c[14], slot, c[5]))
+                    elif point == "slot":
+                        # The stages a slot carries probes for; its last row wins.
+                        self.slot_stages[(run, slot)] = {x for x in c[14].split("+") if x}
                     elif point == "sched":
                         row = {"t": t, "state": c[6], "minflt": int(c[7]), "majflt": int(c[8]),
                                "utime": int(c[9]), "stime": int(c[10]), "cpu_ns": int(c[11]),
@@ -233,23 +241,30 @@ class Trace:
             yield n, line
 
     def _select(self):
-        """Which stream each core run delivered (amendment b), and the
-        pipeline's records: those of a stage with one stream, and of a
-        tagged stage only the selected stream's. `dec_out` is the selected
-        stream's decoder's, or decodebin's output (slot 8) when no decoder
-        carries it (raw video). A run with tagged records and no usable
-        `selected` row has an unknown selection: its records are all kept
-        for the counts, and every depth and first stop in it is unknown."""
-        runs = {r[5] for v in self.all_stage.values() for r in v}
+        """Which stream each core run delivered (amendment b; second
+        amendment b), and the pipeline's records: those of a stage with one
+        stream, and of a tagged stage only the selected stream's. Only a
+        file trace without the stream column (or an NDI trace, one stream by
+        construction) is read as one legacy stream; in any other, the
+        selected rows decide, an explicit unknown one included, and no
+        selected row is unknown. The decoder decision is the selected row's
+        declaration: `dec_out` is the selected decoder slot's, or decodebin's
+        output (slot 8) when the selection declares no decoder. Each stage
+        the selected stream needs and its slots do not declare (slot rows)
+        is listed as missing: every depth and first stop that needs it is
+        unknown (stage not traced)."""
+        file_kind = any(p in self.all_stage for p in ("read", "conv"))
+        runs = {r[5] for v in self.all_stage.values() for r in v} | set(self.sel_rows)
         self.selection = {}
         for run in runs:
-            tagged = any(r[6] is not None and r[5] == run for p in TAGGED for r in self.all_stage.get(p, []))
-            if not tagged:
-                self.selection[run] = {"status": "single", "slots": set(), "why": "one stream", "decoders": set()}
+            if not file_kind or self.run_cols.get(run, 15) == 15:
+                self.selection[run] = {"status": "single", "slots": set(), "why": "one stream", "decoders": set(),
+                                       "decoder": None, "missing": []}
                 continue
             rows = self.sel_rows.get(run, [])
-            slots, ids, how, why = set(), [], set(), ""
-            for h, text, slot in rows:
+            slots, ids, how, why, decs = set(), [], set(), "", set()
+            for h, text, slot, dec in rows:
+                decs.add(dec)
                 if h == 0:
                     ids.append(text)
                     how.add("stream id")
@@ -261,11 +276,22 @@ class Trace:
                     why = text or "unknown"
             if not slots:
                 why = why or ("no selected row" if not rows else f"no traced stream has the selected id {', '.join(ids)}")
-                self.selection[run] = {"status": "unknown", "slots": set(), "why": why, "decoders": set()}
+                self.selection[run] = {"status": "unknown", "slots": set(), "why": why, "decoders": set(),
+                                       "decoder": None, "missing": []}
                 continue
-            dec = {r[6] for r in self.all_stage.get("dec_in", []) if r[5] == run and r[6] in slots}
+            decoder = True if "1" in decs else (False if "0" in decs else None)
+            stages = lambda sl: self.slot_stages.get((run, sl), set())
+            avail = set().union(*(stages(sl) for sl in slots))
+            missing = [] if "demux" in avail else ["demux"]
+            if decoder is None:
+                missing.append("decoder decision")
+            elif decoder:
+                missing += [st for st in ("dec_in", "dec_out") if st not in avail]
+            elif "dec_out" not in stages(STREAM_DECODEBIN_OUT):
+                missing.append("dec_out (decodebin output)")
+            decoders = {sl for sl in slots if {"dec_in", "dec_out"} & stages(sl)} if decoder else set()
             self.selection[run] = {"status": "selected", "slots": slots, "why": " and ".join(sorted(how)),
-                                   "ids": ids, "decoders": dec}
+                                   "ids": ids, "decoders": decoders, "decoder": decoder, "missing": missing}
         self.others = {}  # (run, slot) -> {point: records}
         for point, v in self.all_stage.items():
             for r in v:
@@ -280,8 +306,14 @@ class Trace:
         if r[6] is None or sel["status"] in ("single", "unknown"):
             return True
         if point == "dec_out":
-            return r[6] in sel["decoders"] if sel["decoders"] else r[6] == STREAM_DECODEBIN_OUT
+            if sel["decoder"]:
+                return r[6] in sel["decoders"]
+            return r[6] == STREAM_DECODEBIN_OUT if sel["decoder"] is False else r[6] in sel["slots"]
         return r[6] in sel["slots"]
+
+    def stages_missing(self, run):
+        """The stages the selected stream needs and has no probe for."""
+        return self.selection.get(run, {}).get("missing", [])
 
     def selection_unknown(self, run):
         return self.selection.get(run, {}).get("status") == "unknown"
@@ -401,6 +433,7 @@ class Trace:
 
 UNKNOWN = "unknown (records lost)"
 UNKNOWN_SEL = "unknown (selected stream unknown)"
+UNKNOWN_STAGE = "unknown (stage not traced)"
 
 
 def in_flight(tr, t):
@@ -423,6 +456,9 @@ def in_flight(tr, t):
     run = max(last, key=lambda r: r[0])[5]
     if tr.selection_unknown(run):
         return {"multiqueue": UNKNOWN_SEL, "appsink": UNKNOWN_SEL}
+    # demux - dec_out needs both stages and the decoder decision (second
+    # amendment b); conv - pulls needs only the untagged stages.
+    mq_untraced = bool(set(tr.stages_missing(run)) & {"demux", "dec_out", "dec_out (decodebin output)", "decoder decision"})
 
     def count(point):
         """Per stream slot the last record's seq + 1, summed; lossy when a
@@ -440,7 +476,8 @@ def in_flight(tr, t):
     pulls = [r for r in tr.stage.get("pull", [])[:bisect.bisect_right(tr.times.get("pull", []), t)] if r[5] == run]
     p = sum(1 for r in pulls if r[4] == 0)
     pl = tr.lossy(run, ["pull"], 0, t)
-    return {"multiqueue": UNKNOWN if dl or ol else d - o, "appsink": UNKNOWN if cl or pl else c - p}
+    return {"multiqueue": UNKNOWN_STAGE if mq_untraced else (UNKNOWN if dl or ol else d - o),
+            "appsink": UNKNOWN if cl or pl else c - p}
 
 
 def thread_state(tr, life, g0, g1):
@@ -477,11 +514,12 @@ def state_line(st):
     if st is None:
         return "no sched rows (sampler off, or the thread was not sampled)"
     if not st["spans"]:
-        return "not observed in this window (outside the thread's sampled lifetime)"
+        return "not observed in this window (sampling gap or outside the sampled lifetime)"
     total = sum(v for _, v in st["spans"]) or 1
     sp = ", ".join(f"{s}{'/' + w if w not in ('0', '') else ''} {ms(v)} ({100 * v / total:.0f} %)" for (s, w), v in st["spans"][:4])
     d = st["delta"]
-    cov = "" if st["covered"] else f" (observed {ms(st['observed_ns'])} of {ms(st['window_ns'])}: the rest is outside its sampled lifetime)"
+    cov = "" if st["covered"] else (f" (observed {ms(st['observed_ns'])} of {ms(st['window_ns'])}: the rest "
+                                    "not observed (sampling gap or outside the sampled lifetime))")
     return (f"{sp}; faults +{d['minflt']} minor +{d['majflt']} major; on CPU {ms(d['cpu_ns'])}, "
             f"runnable waiting {ms(d['wait_ns'])}, {d['slices']} slices{cov}")
 
@@ -573,8 +611,13 @@ def analyse_window(tr, w0, w1, limit, across_runs=False):
         st["records_lost"] = tr.lossy(st["run"], [st["stage"]], st["last_before"], st["first_after"])
     stopped = [s for s in stages if s["gap_ns"] > 3 * PERIOD_NS]
     first = None
+    pulls_in = [(t, a, b) for (t, _tid, _s, a, b, _r, _sl) in tr.stage.get("pull", []) if w0 <= t <= w1]
     if any(tr.selection_unknown(s["run"]) for s in stages):
-        return stages, UNKNOWN_SEL, [(t, a, b) for (t, _tid, _s, a, b, _r, _sl) in tr.stage.get("pull", []) if w0 <= t <= w1]
+        return stages, UNKNOWN_SEL, pulls_in
+    # A stage the selected stream has no probe for may be the one that
+    # stopped first (second amendment b).
+    if any(tr.stages_missing(s["run"]) for s in stages):
+        return stages, UNKNOWN_STAGE, pulls_in
     if any(s["records_lost"] for s in stages):
         # A gap with records missing in it may be no gap at all, and a stage
         # that lost records may have stopped earlier or later than it shows.
@@ -621,11 +664,16 @@ def report(tr, frames, args):
     for run in sorted(tr.selection):
         sel = tr.selection[run]
         j["selection"][str(run)] = {"status": sel["status"], "slots": sorted(sel["slots"]), "why": sel["why"],
-                                    "decoders": sorted(sel["decoders"])}
+                                    "decoders": sorted(sel["decoders"]), "decoder": sel["decoder"],
+                                    "missing": sel["missing"]}
         if sel["status"] == "selected":
             names = ", ".join(f"{sl} {tr.streams.get((run, sl), {}).get('owner', '?')}" for sl in sorted(sel["slots"]))
             out.append(f"  run {run}: delivered stream on slots {names} (by {sel['why']}); dec_out "
-                       + ("from its decoder" if sel["decoders"] else "is decodebin's output (raw video)"))
+                       + {True: "from its decoder", False: "is decodebin's output (raw video)",
+                          None: "not decided (no decoder declaration)"}[sel["decoder"]])
+            if sel["missing"]:
+                out.append(f"  run {run}: the delivered stream has no probe for {', '.join(sel['missing'])}: "
+                           f"every depth and first stop that needs it reads {UNKNOWN_STAGE}")
         elif sel["status"] == "unknown":
             out.append(f"  run {run}: delivered stream UNKNOWN ({sel['why']}): every depth and first stop in it reads {UNKNOWN_SEL}")
     j["other_streams"] = []
@@ -734,7 +782,17 @@ def report(tr, frames, args):
         missing = [p for p in tr.order if p in tr.stage and not any(s["stage"] == p for s in stages)]
         if missing:
             out.append(f"  no records on both sides of the window: {', '.join(missing)}")
-        if first == UNKNOWN_SEL:
+        if first == UNKNOWN_STAGE:
+            miss = sorted({m for s in stages for m in tr.stages_missing(s["run"])})
+            ev["first_stopped_unknown"] = "stage not traced"
+            ev["stages_not_traced"] = miss
+            out.append(f"  stopped first: {UNKNOWN_STAGE}; the selected stream has no probe for {', '.join(miss)}, "
+                       "and that stage may be the one that stopped")
+            occ = [(lbl, in_flight(tr, t)) for lbl, t in (("at the window's start", e["w0"]), ("mid-window", (e["w0"] + e["w1"]) // 2), ("at its end", e["w1"]))]
+            if occ[0][1] is not None:
+                ev["in_flight"] = {lbl: o for lbl, o in occ}
+                out.append("  frames in flight (multiqueue / appsink): " + "; ".join(f"{lbl} {o['multiqueue']} / {o['appsink']}" for lbl, o in occ))
+        elif first == UNKNOWN_SEL:
             ev["first_stopped_unknown"] = "selected stream unknown"
             out.append(f"  stopped first: {UNKNOWN_SEL}; the trace does not say which stream reached videoconvert, "
                        "so its stages cannot be told from the other streams'")
