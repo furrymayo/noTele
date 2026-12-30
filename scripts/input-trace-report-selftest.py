@@ -28,9 +28,12 @@ Cases:
          an unknown selection makes depths and first stops unknown; a loss
          on the selected stream makes them unknown, one on the other stream
          does not (amendment e).
+  hole   a hole between two sched rows (review r2 S1): not observed, in a
+         window and in the whole-run share.
   bad    a file that is not a trace exits 2; a killed core's trace (no
          footer, a torn last line) is read and says so.
 """
+import importlib.util
 import json
 import os
 import re
@@ -505,6 +508,29 @@ def main():
               f"loss on the other stream: counted as the other stream's ({j and (j['lost_other_streams'], j['lost_by_seq'])})")
         check(ev and (ev[0]["first_stopped"] or {}).get("stage") == "read" and fl == {"multiqueue": 0, "appsink": 0},
               f"loss on the other stream: the selected stream's first stop and depths stay exact ({ev and ev[0].get('first_stopped_unknown')}, {fl})")
+
+        # --- amendment (c), review r2 S1: a hole between two rows of one
+        # lifetime (D at 100 ms, R at 1000 ms) is not observed: a window
+        # inside it is not covered and shows at most one row interval.
+        lines = list(hdr) + [thread(T0, 41, "reader"),
+                             sched(T0 + 100 * ms_, 41, 0, "D", 0, 0, 0, 0, 0, "folio_wait_bit_common"),
+                             sched(T0 + 1000 * ms_, 41, 1, "R", 0, 0, 0, 0, 0, "0")]
+        lines.append(rec(T0 + 1050 * ms_, 42, "conv", 0, 0, 8))
+        tp, _ = write(d, "sched-hole.csv", lines)
+        spec = importlib.util.spec_from_file_location("itr", REPORT)
+        itr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(itr)
+        tr = itr.Trace(tp)
+        st = itr.thread_state(tr, tr.lives[0], T0 + 200 * ms_, T0 + 900 * ms_)
+        check(st is not None and not st["covered"] and st["observed_ns"] <= 60 * ms_,
+              f"sched hole: a window inside it is not covered ({st and (st['covered'], st['observed_ns'])})")
+        st = itr.thread_state(tr, tr.lives[0], T0 + 100 * ms_, T0 + 1000 * ms_)
+        d_ns = sum(v for (state, _w), v in st["spans"] if state == "D") if st else None
+        check(st is not None and d_ns <= 60 * ms_ and st["observed_ns"] <= 60 * ms_,
+              f"sched hole: D is held at most one row interval past its row ({d_ns})")
+        rc, out, j = run(tp)
+        th = (j or {}).get("threads", {}).get("1:41", {})
+        check(th and th.get("not_observed", 0) > 0.8, f"sched hole: the whole-run share is mostly not observed ({th})")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)

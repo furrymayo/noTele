@@ -75,7 +75,10 @@ def flag_names(f):
 
 
 SCHED_ROW_NS = 50_000_000  # the sampler writes a row at least this often
-ROW_SLACK_NS = 2_000_000   # sampler wake-up slack on top of it
+ROW_SLACK_NS = 10_000_000  # sampler wake-up and writer slack on top of it
+# A row tells a thread's state from its time to the next row, at most this
+# long (amendment c): a longer gap between two rows is a hole, not observed.
+ROW_COVER_NS = SCHED_ROW_NS + ROW_SLACK_NS
 
 
 class Life:
@@ -91,17 +94,22 @@ class Life:
         self.t = []
         self.key = f"{run}:{tid}"
 
-    def coverage(self, run_end):
-        """[first row, last row + one row interval], never past `gone` or
-        the run's last timestamp: what the sched rows observed. None
-        without rows."""
-        if not self.rows:
-            return None
-        hi = self.rows[-1]["t"] + SCHED_ROW_NS + ROW_SLACK_NS
-        for cap in (self.end, run_end):
-            if cap is not None:
-                hi = min(hi, cap)
-        return self.rows[0]["t"], max(hi, self.rows[-1]["t"])
+    def intervals(self, run_end):
+        """What the sched rows observed, as (start, end, row) intervals
+        (amendment c, review r2 S1): each row from its time to the next row,
+        but at most ROW_COVER_NS, never past `gone` or the run's last
+        timestamp. A longer gap between rows is a hole. Empty without rows."""
+        out = []
+        for i, r in enumerate(self.rows):
+            hi = r["t"] + ROW_COVER_NS
+            if i + 1 < len(self.rows):
+                hi = min(hi, self.rows[i + 1]["t"])
+            for cap in (self.end, run_end):
+                if cap is not None:
+                    hi = min(hi, cap)
+            if hi > r["t"]:
+                out.append((r["t"], hi, r))
+        return out
 
 
 class Trace:
@@ -364,8 +372,8 @@ class Trace:
             next((x for x in self.lives if x.tid == tid), None)
         return lf.name if lf else "?"
 
-    def coverage(self, life):
-        return life.coverage(self.run_end.get(life.run))
+    def intervals(self, life):
+        return life.intervals(self.run_end.get(life.run))
 
     def span(self):
         ts = [v[0] for v in self.times.values() if v] + [v[-1] for v in self.times.values() if v]
@@ -436,35 +444,33 @@ def in_flight(tr, t):
 
 
 def thread_state(tr, life, g0, g1):
-    """Time in each (state, wchan) over [g0, g1] as far as this lifetime's
-    sched rows observed it (never past its gone row, the run's end or one
-    row interval after its last row: review S2), and the counter deltas
-    within the lifetime. None without rows."""
-    if life is None:
+    """Time in each (state, wchan) over [g0, g1] where this lifetime's sched
+    rows observed it: the union of its row intervals (amendment c; never
+    past its gone row or its run's end, review r1 S2), holes left out. The
+    counter deltas are between the rows that bracket the observed part
+    (within the lifetime). None without rows."""
+    if life is None or not life.rows:
         return None
-    cov = tr.coverage(life)
-    if cov is None:
-        return None
-    c0, c1 = max(g0, cov[0]), min(g1, cov[1])
-    empty = {"spans": [], "delta": {k: 0 for k in ("minflt", "majflt", "cpu_ns", "wait_ns", "slices", "utime", "stime")},
-             "rows": [], "covered": False, "observed_ns": 0, "window_ns": g1 - g0}
-    if c1 <= c0:
-        return empty
-    ts, all_rows = life.t, life.rows
-    lo = max(0, bisect.bisect_right(ts, c0) - 1)
-    hi = min(len(ts), bisect.bisect_left(ts, c1) + 1)
-    rows = all_rows[lo:hi]
-    spans = {}
-    for i, r in enumerate(rows):
-        a = max(r["t"], c0)
-        b = min(rows[i + 1]["t"] if i + 1 < len(rows) else cov[1], c1)
-        if b > a:
+    keys = ("minflt", "majflt", "cpu_ns", "wait_ns", "slices", "utime", "stime")
+    spans, observed, used = {}, 0, []
+    for a, b, r in tr.intervals(life):
+        lo, hi = max(a, g0), min(b, g1)
+        if hi > lo:
             k = (r["state"], r["wchan"])
-            spans[k] = spans.get(k, 0) + (b - a)
+            spans[k] = spans.get(k, 0) + (hi - lo)
+            observed += hi - lo
+            used.append(r)
+    if not used:
+        return {"spans": [], "delta": {k: 0 for k in keys}, "rows": [], "covered": False,
+                "observed_ns": 0, "window_ns": g1 - g0}
+    ts = life.t
+    i0 = life.rows.index(used[0])
+    i1 = min(len(ts) - 1, bisect.bisect_left(ts, g1))
+    rows = life.rows[i0:i1 + 1]
     first, last = rows[0], rows[-1]
-    d = {k: last[k] - first[k] for k in ("minflt", "majflt", "cpu_ns", "wait_ns", "slices", "utime", "stime")}
+    d = {k: last[k] - first[k] for k in keys}
     return {"spans": sorted(spans.items(), key=lambda kv: -kv[1]), "delta": d, "rows": rows,
-            "covered": c0 == g0 and c1 == g1, "observed_ns": c1 - c0, "window_ns": g1 - g0}
+            "covered": observed == g1 - g0, "observed_ns": observed, "window_ns": g1 - g0}
 
 
 def state_line(st):
@@ -662,18 +668,23 @@ def report(tr, frames, args):
         if len(rows) < 2:
             continue
         a, b = rows[0], rows[-1]
+        # Shares of the lifetime's sampled span: each state where its rows
+        # observed it, and the holes as not observed (amendment c).
         states = {}
-        for i, r in enumerate(rows[:-1]):
-            states[r["state"]] = states.get(r["state"], 0) + rows[i + 1]["t"] - r["t"]
-        tot = sum(states.values()) or 1
+        for lo, hi, r in tr.intervals(lf):
+            states[r["state"]] = states.get(r["state"], 0) + hi - lo
+        span = max(b["t"] - a["t"], sum(states.values())) or 1
+        hole = max(0, span - sum(states.values()))
         # Counters within this lifetime only, never across two.
         th = {"name": lf.name, "run": lf.run, "tid": lf.tid, "minflt": b["minflt"] - a["minflt"],
               "majflt": b["majflt"] - a["majflt"], "wait_ns": b["wait_ns"] - a["wait_ns"],
-              "cpu_ns": b["cpu_ns"] - a["cpu_ns"], "states": {k: v / tot for k, v in states.items()}}
+              "cpu_ns": b["cpu_ns"] - a["cpu_ns"], "states": {k: v / span for k, v in states.items()},
+              "not_observed": hole / span}
         j["threads"][lf.key] = th
         out.append(f"  thread {lf.tid} {lf.name} (run {lf.run}): faults +{th['minflt']} minor +{th['majflt']} major, on CPU "
                    f"{ms(th['cpu_ns'])}, runnable waiting {ms(th['wait_ns'])}; time in state "
-                   + ", ".join(f"{k} {100 * v:.1f} %" for k, v in sorted(th["states"].items(), key=lambda kv: -kv[1])))
+                   + ", ".join(f"{k} {100 * v:.1f} %" for k, v in sorted(th["states"].items(), key=lambda kv: -kv[1]))
+                   + (f", not observed {100 * th['not_observed']:.1f} %" if th["not_observed"] else ""))
 
     events = []
     runs = non_valid_runs(frames) if frames is not None else []
