@@ -280,7 +280,7 @@ impl Refusal {
             Refusal::RtStarting { who } => format!(
                 "RT STARTING: TAKE refused: the {who}'s required real-time protection has not \
                  settled yet (a requested thread is not seen or not registered; at most 10 s \
-                 after it starts, 5 s after a reconnect). Wait a few seconds and press TAKE again"
+                 after it starts). Wait a few seconds and press TAKE again"
             ),
             Refusal::Revision { expected, current } => {
                 format!("if_revision {expected} but the current revision is {current}")

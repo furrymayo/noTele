@@ -246,45 +246,51 @@ fn a_name_never_seen_is_missing_after_10_s() {
     );
 }
 
-/// A name seen, granted, then gone: pending for 5 s (a reconnect makes it
-/// again), then missing; a new thread of the name is asked and the state
-/// is complete again.
+/// A name seen, granted, then gone (an NDI source outage removes
+/// `ndir:conn`): no thread runs unprotected, so it is one `exited` entry
+/// (tid 0) that leaves the process complete however long it lasts, logged
+/// once; a new thread of the name is asked at once and granted.
 #[test]
-fn absence_reconnect_and_missing_after_5_s() {
+fn a_seen_name_that_is_gone_is_exited_and_stays_complete() {
     let fake = FakeRt::new(PID);
     let regs = regs_granted(&fake);
-    fake.spawn(501, "ndir:video");
-    let mut m = Monitor::new(core_cfg(true, &["ndir:video"]), PID, Some(ME), fake.now());
+    fake.spawn(501, "ndir:conn");
+    let mut m = Monitor::new(core_cfg(true, &["ndir:conn"]), PID, Some(ME), fake.now());
+    fake.advance(Duration::from_secs(12));
     assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
-    // A reconnect: the thread ends, a new one comes 2 s later.
+    fake.take_lines();
+    let transitions = m.report().transitions;
     fake.end(501);
+    for _ in 0..60 {
+        fake.advance(PERIOD);
+        let r = m.pass(&*fake, &regs);
+        assert_eq!(r.state, State::Complete);
+    }
+    let r = m.report().clone();
+    let e = r.threads.iter().find(|t| t.name == "ndir:conn").unwrap();
+    assert_eq!((e.tid, e.outcome), (0, Outcome::Exited), "{r:?}");
+    assert_eq!(e.detail, "gone since 12.0 s; asked again when it reappears");
+    assert_eq!(r.transitions, transitions, "no state change");
+    let lines = fake.take_lines();
+    assert_eq!(
+        lines,
+        vec![
+            "notele-video: rt: thread ndir:conn tid 0 exited - gone since 12.0 s; asked again when it reappears".to_owned(),
+            "notele-video: rt: thread ndir:conn tid 501 exited - the thread ended (was granted)".to_owned(),
+        ]
+    );
+    // Back with a new thread: asked at once, granted, still complete.
+    fake.spawn(502, "ndir:conn");
     fake.advance(PERIOD);
     let r = m.pass(&*fake, &regs).clone();
-    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Exited));
-    assert_eq!(outcome(&r, "ndir:video", 0), Some(Outcome::Pending));
-    assert_eq!(r.state, State::Starting);
-    fake.advance(Duration::from_secs(2));
-    fake.spawn(502, "ndir:video");
-    let r = m.pass(&*fake, &regs).clone();
-    assert_eq!(outcome(&r, "ndir:video", 502), Some(Outcome::Granted));
+    assert_eq!(outcome(&r, "ndir:conn", 502), Some(Outcome::Granted));
+    assert_eq!(outcome(&r, "ndir:conn", 0), None);
     assert_eq!(r.state, State::Complete);
     assert!(fake.with(|s| s.requests.contains(&(502, 19))));
-    // Gone again, and nothing comes back for 5 s.
-    fake.end(502);
-    let mut t = Duration::ZERO;
-    loop {
-        fake.advance(PERIOD);
-        t += PERIOD;
-        let r = m.pass(&*fake, &regs);
-        if t < ABSENT_FOR {
-            assert_eq!(r.state, State::Starting, "at {t:?}");
-        } else {
-            assert_eq!(r.state, State::Incomplete, "at {t:?}");
-            break;
-        }
-    }
-    assert_eq!(outcome(m.report(), "ndir:video", 0), Some(Outcome::Missing));
-    assert_eq!(m.report().transitions, 5, "{:?}", fake.take_lines());
+    assert_eq!(
+        fake.take_lines(),
+        vec!["notele-video: rt: thread ndir:conn tid 502 granted - rr 19".to_owned()]
+    );
 }
 
 /// Verification: a granted thread that no longer runs its grant is lost

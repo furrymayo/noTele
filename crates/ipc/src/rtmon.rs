@@ -35,8 +35,14 @@
 //!   that marked the end of its run first ([`RtSlots::ended`]: the end of
 //!   the input, a stop) is not.
 //! - **Names** never seen within [`FIRST_SEEN_WITHIN`] of the monitor's
-//!   start, or seen and then absent for [`ABSENT_FOR`], are `missing`;
-//!   inside those windows they are `pending` and the process is `starting`.
+//!   start are `missing` (a requested name never found is a failure);
+//!   before that they are `pending` and the process is `starting`. A name
+//!   seen before whose threads are all gone is one `exited` entry (tid 0,
+//!   `gone since <s> s`, the time after the monitor's start it was last
+//!   seen) that leaves the state alone: no thread runs without its grant
+//!   (an NDI source outage removes `ndir:conn`, and that is an input
+//!   outage, not a loss of protection). A thread of it that reappears is
+//!   asked at once.
 //!
 //! The process's state is `off` (nothing requested), `starting`, `complete`
 //! (every requested grant held) or `incomplete` (any missing, refused or
@@ -69,8 +75,6 @@ pub const PERIOD: Duration = Duration::from_millis(500);
 /// A requested name not seen this long after the monitor started is
 /// `missing`.
 pub const FIRST_SEEN_WITHIN: Duration = Duration::from_secs(10);
-/// A name seen before and absent this long is `missing`.
-pub const ABSENT_FOR: Duration = Duration::from_secs(5);
 /// A refused thread that still exists is asked again after this long
 /// (`rtkit`'s default burst window, `ActionsBurstSec`).
 pub const RETRY_AFTER: Duration = Duration::from_secs(20);
@@ -1124,16 +1128,18 @@ impl Monitor {
                             FIRST_SEEN_WITHIN.as_secs()
                         ),
                     ),
-                    Some(t) if now.saturating_sub(t) < ABSENT_FOR => (
-                        Outcome::Pending,
+                    // Seen, and every thread of it gone (an NDI source
+                    // outage removes `ndir:conn`): nothing runs without
+                    // protection, so the process is not held back by it.
+                    // The time is when it was last seen, after the
+                    // monitor's start, so the entry does not change while
+                    // it stays gone.
+                    Some(t) => (
+                        Outcome::Exited,
                         format!(
-                            "gone; waiting up to {} s for a new one",
-                            ABSENT_FOR.as_secs()
+                            "gone since {:.1} s; asked again when it reappears",
+                            t.saturating_sub(self.start).as_secs_f64()
                         ),
-                    ),
-                    Some(_) => (
-                        Outcome::Missing,
-                        format!("gone for {} s", ABSENT_FOR.as_secs()),
                     ),
                 };
                 threads.push(ThreadReport {
