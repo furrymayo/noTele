@@ -516,22 +516,363 @@ fn gpu_plane_pixels_beyond_the_horizon_are_never_painted() {
     }
 }
 
-/// Ground drawing is unchanged by the plane work (review B2: ground items
-/// keep their uniforms and shader path). FNV-1a 64 of the layer bytes of a
-/// fixed ground scene (stripe, area, arc, outline, image area, crowned
-/// surface), recorded on this adapter at eb95bbb before the round-2 shader
-/// change; on another adapter the values are printed, not judged (GPUs
-/// round differently; the existing ground tests judge them there).
+/// Painted pixels of `layer` and how many of them have no front-side core
+/// `f64` hit on `plane` (`SurfacePlane::intersect`) through their centre.
+fn painted_without_a_hit(
+    layer: &crate::draw::Layer,
+    cam: &CameraModel,
+    plane: &SurfacePlane,
+) -> (usize, usize) {
+    let w = layer.raster.width as usize;
+    let (mut painted, mut no_hit) = (0usize, 0usize);
+    for (k, p) in layer.rgba.iter().enumerate() {
+        if p[3] > 0.0 {
+            painted += 1;
+            let centre = ImagePoint::new((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+            let hit = cam
+                .pixel_ray(centre)
+                .is_some_and(|ray| plane.intersect(&ray).is_some());
+            if !hit {
+                no_hit += 1;
+            }
+        }
+    }
+    (painted, no_hit)
+}
+
+/// Every shape of the horizon cases, an image area last, in plane
+/// coordinates from `at(ahead, aside)`: `ahead` metres from the eye toward
+/// the face's horizon (out to `far`), `aside` across it.
+fn horizon_shapes(at: &dyn Fn(f64, f64) -> SurfacePoint, far: f64) -> Vec<(&'static str, Shape)> {
+    let rect =
+        |a0: f64, a1: f64, s0: f64, s1: f64| vec![at(a0, s0), at(a1, s0), at(a1, s1), at(a0, s1)];
+    let (p, q) = (at(1.0, -0.9), at(far, 0.9));
+    let (x0, x1, y0, y1) = (p.x.min(q.x), p.x.max(q.x), p.y.min(q.y), p.y.max(q.y));
+    vec![
+        (
+            "area",
+            Shape::Area {
+                vertices: rect(1.0, far, -0.9, 0.9),
+                image: None,
+            },
+        ),
+        (
+            "stripe",
+            Shape::Stripe {
+                a: at(1.0, 0.0),
+                b: at(far, 0.0),
+                width_m: 0.4,
+            },
+        ),
+        (
+            "outline",
+            Shape::Outline {
+                vertices: rect(1.0, far, -0.7, 0.7),
+                width_m: 0.2,
+            },
+        ),
+        (
+            "arc",
+            Shape::Arc {
+                centre: at(10.0, 0.0),
+                radius_m: 0.7,
+                start_rad: 0.0,
+                sweep_rad: std::f64::consts::TAU,
+                width_m: 0.2,
+            },
+        ),
+        (
+            "image area",
+            Shape::Area {
+                vertices: vec![
+                    SurfacePoint::new(x0, y0),
+                    SurfacePoint::new(x1, y0),
+                    SurfacePoint::new(x1, y1),
+                    SurfacePoint::new(x0, y1),
+                ],
+                image: Some(AreaImage {
+                    image: ImageId(3),
+                    x_min_m: x0,
+                    x_max_m: x1,
+                    y_min_m: y0,
+                    y_max_m: y1,
+                }),
+            },
+        ),
+    ]
+}
+
+/// Review R2-B1 (MB-01 round 3): the ray-side decision is conservative in
+/// `f32`. The review's horizon construction: the camera `clearance` in
+/// front of a face, 500 px focal, 640 x 360, 8 px edge ramps, the face's
+/// horizon put on a column or row of pixel centres (u = 320.5, v = 180.5)
+/// and the principal point then moved by a sub-ulp `delta`, so the `f32`
+/// ray directions of those pixels round to either side. A vertical wall
+/// (the camera looks along it; horizon a column) and a face tilted 36
+/// degrees (the camera looks up its slope; horizon a row), each at five
+/// base directions; every flat shape and an image area. Two clearances:
+/// the review's 1 mm with its 19 m shapes, where the whole face lies within
+/// half a pixel of the horizon (only edge ramps are painted; an image area
+/// has no pixel whose ray meets its rectangle), and 5 cm with shapes out to
+/// 3 990 m, which brings the face's image tens of pixels wide. No painted
+/// pixel may lack a front-side core `f64` hit (`SurfacePlane::intersect`,
+/// which also caps the range), and each draw keeps at least `FLOOR` painted
+/// pixels (the image area at 5 cm only), so the fix cannot pass by painting
+/// nothing.
 #[test]
 #[ignore = "needs a GPU adapter (lavapipe in CI)"]
-fn gpu_ground_frames_are_bit_identical_to_before_round_2() {
-    use notele_core::field::CrownProfile;
+fn gpu_plane_horizon_subphases_never_paint_without_a_front_hit() {
+    const FLOOR: usize = 100;
     let g = gpu();
-    let img = TestImage::generate(1, 128, 128);
+    let img = TestImage::generate(1, 64, 64);
     let mut store = ImageStore::new();
     store
         .insert(&g, ImageId(3), &ImageTexels::from_decoded(&img.decoded()))
         .unwrap();
+    let raster = notele_core::geometry::ImageSize {
+        width: 640,
+        height: 360,
+    };
+    let r = FieldGraphicsRenderer::new(&g, raster).unwrap();
+    let (mut worst, mut draws) = ((usize::MAX, String::new()), 0usize);
+    let mut bad: Vec<String> = Vec::new();
+    let faces = [("wall", std::f64::consts::FRAC_PI_2), ("tilted", 0.63)];
+    for ((face, tilt), (clearance, far)) in faces
+        .into_iter()
+        .flat_map(|f| [(f, (0.001, 19.0)), (f, (0.05, 3990.0))])
+    {
+        let wall = face == "wall";
+        for base in [0.0f64, 0.3, 0.7, 1.1, 2.2] {
+            let length = if wall { far + 21.0 } else { 40.0 };
+            let plane = SurfacePlane {
+                id: id("wall"),
+                base_a: SurfacePoint::new(0.0, 0.0),
+                base_b: SurfacePoint::new(length * base.cos(), length * base.sin()),
+                base_z_m: 0.0,
+                tilt_rad: tilt,
+                v_min_m: 0.0,
+                v_max_m: if wall { 2.0 } else { far + 5.0 },
+            };
+            let mut f = field();
+            f.planes = vec![plane.clone()];
+            // The eye over the face's point (u, v) = (10, 1); it looks along
+            // e_u (wall) or up the slope, e_v (tilted).
+            let at = move |ahead: f64, aside: f64| {
+                if wall {
+                    SurfacePoint::new(10.0 + ahead, 1.0 + aside)
+                } else {
+                    SurfacePoint::new(10.0 + aside, 1.0 + ahead)
+                }
+            };
+            let forward = if wall { plane.e_u() } else { plane.e_v() };
+            let eye = plane
+                .point(SurfacePoint::new(10.0, 1.0))
+                .offset(plane.normal(), clearance);
+            let mut base_cam = aim(eye, eye.offset(forward, 10.0), 500.0, 0.0);
+            base_cam.raster = raster;
+            base_cam.principal_point = ImagePoint::new(320.0, 180.0);
+            let vanish = base_cam.project(eye.offset(forward, 1e9)).unwrap();
+            if wall {
+                base_cam.principal_point.u += 320.5 - vanish.u;
+            } else {
+                base_cam.principal_point.v += 180.5 - vanish.v;
+            }
+            assert!(plane.faces(base_cam.centre()));
+            for delta in [-1e-4, -1e-6, 0.0, 1e-6, 1e-4] {
+                let mut cam = base_cam.clone();
+                if wall {
+                    cam.principal_point.u += delta;
+                } else {
+                    cam.principal_point.v += delta;
+                }
+                for (name, shape) in horizon_shapes(&at, far) {
+                    let mut gr = graphic(9, shape, 8.0, WHITE);
+                    gr.anchor = on("wall", (0.0, 0.0), 0.0);
+                    let (layer, stats) = r
+                        .draw_with(
+                            &g,
+                            &cam,
+                            &f,
+                            &[DrawItem {
+                                graphic: &gr,
+                                gain: 1.0,
+                            }],
+                            &store,
+                        )
+                        .unwrap();
+                    let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
+                    let what = format!("{face} {clearance} m base {base} delta {delta} {name}");
+                    if no_hit > 0 {
+                        bad.push(format!(
+                            "{what}: {painted} painted, {no_hit} with no front-side hit"
+                        ));
+                    }
+                    if name != "image area" || clearance > 0.01 {
+                        if painted < FLOOR {
+                            bad.push(format!("{what}: only {painted} painted; {:?}", stats[0]));
+                        }
+                        if painted < worst.0 {
+                            worst = (painted, what);
+                        }
+                    }
+                    draws += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {draws} draws fail:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+    eprintln!(
+        "horizon subphases: {draws} draws, 0 painted pixels without a front-side hit; \
+         fewest painted {} ({})",
+        worst.0, worst.1
+    );
+}
+
+/// Review R2-S1 (MB-01 round 3): the shader keeps the core's range policy,
+/// a hit at most `MAX_RAY_RANGE_M` (5 km) from the projection centre,
+/// judged conservatively. The review's case: a wall, a 1 m area at its
+/// middle, focal 56 000 px, the camera head-on at 130 m (the stadium
+/// distance; drawn), 4 999 m (drawn), 5 001 m and 6 000 m (nothing painted).
+/// Every painted pixel has a core hit.
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_plane_hits_keep_the_core_range_policy() {
+    let g = gpu();
+    let plane = SurfacePlane {
+        id: id("wall"),
+        base_a: SurfacePoint::new(0.0, -20.0),
+        base_b: SurfacePoint::new(0.0, 20.0),
+        base_z_m: 0.0,
+        tilt_rad: std::f64::consts::FRAC_PI_2,
+        v_min_m: 0.0,
+        v_max_m: 2.0,
+    };
+    let mut f = field();
+    f.planes = vec![plane.clone()];
+    let mut gr = graphic(
+        9,
+        Shape::Area {
+            vertices: vec![
+                SurfacePoint::new(19.5, 0.5),
+                SurfacePoint::new(20.5, 0.5),
+                SurfacePoint::new(20.5, 1.5),
+                SurfacePoint::new(19.5, 1.5),
+            ],
+            image: None,
+        },
+        1.0,
+        WHITE,
+    );
+    gr.anchor = on("wall", (0.0, 0.0), 0.0);
+    for (distance, drawn) in [
+        (130.0, true),
+        (4999.0, true),
+        (5001.0, false),
+        (6000.0, false),
+    ] {
+        let mut cam = aim(
+            FieldPoint::new(distance, 0.0, 1.0),
+            FieldPoint::new(0.0, 0.0, 1.0),
+            56_000.0,
+            0.0,
+        );
+        cam.raster = notele_core::geometry::ImageSize {
+            width: 192,
+            height: 144,
+        };
+        cam.principal_point = ImagePoint::new(96.0, 72.0);
+        assert!(plane.faces(cam.centre()));
+        let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
+        let (layer, stats) = r
+            .draw(
+                &g,
+                &cam,
+                &f,
+                &[DrawItem {
+                    graphic: &gr,
+                    gain: 1.0,
+                }],
+            )
+            .unwrap();
+        let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
+        eprintln!(
+            "{distance} m: {painted} painted, {no_hit} without a core hit; {:?}",
+            stats[0]
+        );
+        assert_eq!(no_hit, 0, "{distance} m: painted without a core hit");
+        if drawn {
+            assert!(painted >= 100, "{distance} m: only {painted} painted");
+        } else {
+            assert_eq!(painted, 0, "{distance} m: painted beyond the range");
+        }
+    }
+}
+
+/// The field shader before card MB-01 (`main`'s `field.wgsl` at fd2ff10),
+/// kept only as the reference for the ground identity test below.
+const PRE_MB01_SHADER: &str = include_str!("field_pre_mb01.wgsl");
+
+/// Ground drawing is unchanged by the plane work (reviews B2, R2-N2):
+/// ground items keep their uniforms and shader path. FNV-1a 64 of the
+/// layer bytes of a fixed ground scene (stripe, area, arc, outline, image
+/// area; flat and crowned surface), judged twice:
+/// - on every adapter, against the same scene drawn on the same adapter by
+///   the pre-MB-01 shader (`PRE_MB01_SHADER`, with today's CPU side, whose
+///   ground uniforms are unchanged): byte-identical. A negative control
+///   (today's shader with its edge ramp moved by 0.001) must differ, so the
+///   comparison can see a change;
+/// - where a hash is recorded for the adapter (the developer Mac's Metal
+///   adapter only), against that hash: the pre-MB-01 frames, so a change
+///   to the reference shader file or to the CPU side shows too. On any
+///   other adapter that comparison is not made, and the test says so in a
+///   "not verified" line instead of a success line (GPUs round
+///   differently; no hash is recorded for an adapter that was not
+///   measured).
+///
+/// Round 3 found that the round-1 shader (one function choosing the plane
+/// or the ground hit for image fills) had moved one crowned image-fill
+/// pixel by one half-float step on Metal; the round-2 test, whose hashes
+/// were recorded at eb95bbb, could not see it. Plane items now have their
+/// own cover entry points and the ground ones are the pre-MB-01 code.
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_ground_frames_are_bit_identical_to_the_pre_plane_shader() {
+    use crate::gpu::{GpuContext, SHADER_SOURCE};
+    use notele_core::field::CrownProfile;
+    let g = gpu();
+    // The renderer builds the plane cover pipelines too; the old shader has
+    // no plane entry points, so stand-ins are appended (ground items never
+    // use them; its own entry points stay verbatim).
+    let old = GpuContext::with_shader_source(&format!(
+        "{PRE_MB01_SHADER}
+@fragment
+fn fs_cover_plane_inside(@builtin(position) pos: vec4<f32>) -> CoverOut {{
+    return shade(pos.xy, coverage(pos.xy, true));
+}}
+@fragment
+fn fs_cover_plane_outside(@builtin(position) pos: vec4<f32>) -> CoverOut {{
+    return shade(pos.xy, coverage(pos.xy, false));
+}}
+@fragment
+fn fs_cover_plane_texel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
+    let tex = texel_under_pixel(pos.xy);
+    return vec4<f32>(tex.x, tex.y, tex.z, coverage(pos.xy, true));
+}}
+"
+    ))
+    .unwrap();
+    let ramp = "clamp(0.5 + sd / e, 0.0, 1.0)";
+    assert_eq!(SHADER_SOURCE.matches(ramp).count(), 1);
+    let moved = GpuContext::with_shader_source(
+        &SHADER_SOURCE.replace(ramp, "clamp(0.501 + sd / e, 0.0, 1.0)"),
+    )
+    .unwrap();
+    let img = TestImage::generate(1, 128, 128);
     let ground = Anchor::Field {
         origin: SurfacePoint::new(1.0, 2.0),
         heading_rad: 0.3,
@@ -593,9 +934,12 @@ fn gpu_ground_frames_are_bit_identical_to_before_round_2() {
         1800.0,
         -0.04,
     );
-    let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
-    let adapter = g.describe();
-    for (name, surface) in surfaces {
+    let frame = |ctx: &GpuContext, surface: &SurfaceModel| -> u64 {
+        let mut store = ImageStore::new();
+        store
+            .insert(ctx, ImageId(3), &ImageTexels::from_decoded(&img.decoded()))
+            .unwrap();
+        let r = FieldGraphicsRenderer::new(ctx, cam.raster).unwrap();
         let draw: Vec<DrawItem<'_>> = items
             .iter()
             .map(|gr| DrawItem {
@@ -603,7 +947,7 @@ fn gpu_ground_frames_are_bit_identical_to_before_round_2() {
                 gain: 1.0,
             })
             .collect();
-        let (layer, _) = r.draw_with(&g, &cam, &surface, &draw, &store).unwrap();
+        let (layer, _) = r.draw_with(ctx, &cam, surface, &draw, &store).unwrap();
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for p in layer.rgba.iter().chain(
             layer
@@ -620,21 +964,51 @@ fn gpu_ground_frames_are_bit_identical_to_before_round_2() {
                 }
             }
         }
-        eprintln!("ground frame {name} on {adapter}: {h:#018x}");
-        if let Some((_, want)) = GROUND_FRAMES
+        h
+    };
+    let adapter = g.describe();
+    for (name, surface) in surfaces {
+        let (now, before, control) = (
+            frame(&g, &surface),
+            frame(&old, &surface),
+            frame(&moved, &surface),
+        );
+        eprintln!("ground frame {name} on {adapter}: {now:#018x}");
+        assert_eq!(
+            now, before,
+            "{name}: the ground frame differs from the pre-MB-01 shader's on {adapter}"
+        );
+        assert_ne!(now, control, "{name}: the negative control was not seen");
+        eprintln!(
+            "ground frame {name}: byte-identical to the pre-MB-01 shader on this adapter \
+             (negative control differs)"
+        );
+        match GROUND_FRAMES
             .iter()
             .find(|(a, s, _)| adapter.starts_with(a) && *s == name)
-            .map(|(_, s, w)| (s, w))
         {
-            assert_eq!(h, *want, "{name}: the ground frame changed");
+            Some((_, _, want)) => {
+                assert_eq!(
+                    now, *want,
+                    "{name}: the ground frame differs from the recorded one"
+                );
+                eprintln!("ground frame {name}: equal to the recorded pre-MB-01 hash");
+            }
+            None => eprintln!(
+                "ground frame {name}: NOT VERIFIED against a recorded hash on {adapter}: none \
+                 is recorded for this adapter (the same-adapter comparison above did run)"
+            ),
         }
     }
 }
 
-/// `(adapter prefix, surface, digest)` recorded at eb95bbb (developer Mac).
+/// `(adapter prefix, surface, digest)`: the pre-MB-01 shader's frames,
+/// measured by this test on the developer Mac (round 3). The flat frame
+/// equals eb95bbb's; eb95bbb's crowned frame (0x245aa8e8f772cb5d) had the
+/// one-pixel round-1 change.
 const GROUND_FRAMES: [(&str, &str, u64); 2] = [
     ("Apple M4 Max (Metal", "flat", 0xbcdd_72ef_4701_4d68),
-    ("Apple M4 Max (Metal", "crown", 0x245a_a8e8_f772_cb5d),
+    ("Apple M4 Max (Metal", "crown", 0xedb8_2d71_d2cb_c29d),
 ];
 
 /// Review B3 (MB-01 round 2): the renderer never draws a plane graphic

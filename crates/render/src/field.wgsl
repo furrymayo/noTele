@@ -57,13 +57,15 @@ struct Paint {
     // Image fill: width and height in texels, 1 when this item has an
     // image fill (0: flat colour), unused.
     image: vec4<f32>,
-    // Image fill on a surface plane (SPEC §11.2; card MB-01): the plane's
+    // An item on a surface plane (SPEC §11.2; card MB-01): the plane's
     // base point minus the projection centre, m (xyz, made camera-relative
     // on the CPU in f64), w = 1 on a plane, 0 on the ground (then the rows
-    // below are unused and the ground path runs unchanged).
+    // below are unused: ground items are drawn by the ground cover passes,
+    // which never read them).
     plane_o: vec4<f32>,
     // e_u (along the base; w: the side tolerance, m, review S2), e_v (up
-    // the face) and the visible normal n.
+    // the face; w: the range cap, m, review R2-S1) and the visible normal
+    // n (w unused).
     plane_u: vec4<f32>,
     plane_v: vec4<f32>,
     plane_n: vec4<f32>,
@@ -159,14 +161,45 @@ fn local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(ch * hx + sh * hy, -sh * hx + ch * hy, select(0.0, 1.0, hit));
 }
 
-// Where the ray through the pixel centre `p` meets the item's surface
-// plane, as the anchor-local point and a hit flag (z). With D = R^T (n, 1)
-// and o = (plane base point - C), the plane n . (C + t D - base) = 0 gives
-// t = (n . o) / (n . D). The ray must reach the face from its visible
-// side (n . D < 0, the camera above it by more than the side tolerance:
-// n . o < -tolerance) and in front of the camera (t > 0); a ray that would
-// meet it from behind, or misses it, is no hit, so that pixel is never
-// drawn, for every shape (SPEC §11.2 back-face refusal, per pixel).
+// f32 unit roundoff, 2^-24.
+const F32_U: f32 = 5.9604645e-8;
+
+// The one plane-hit predicate (SPEC §11.2; card MB-01, review R2-B1/R2-S1):
+// where the ray through the pixel centre `p` meets the item's surface
+// plane, as the anchor-local point and a hit flag (z). Flat colour and
+// image fills on a plane, inside the polygon and in its edge ramp, are
+// painted only where this flag is 1 (`shade`); the edge-distance pass
+// writes distances only, never colour. With D = R^T (n, 1) and
+// o = (plane base point - C), the plane n . (C + t D - base) = 0 gives
+// t = (n . o) / (n . D). A pixel is a hit only when, allowing for every
+// f32 rounding in this function, the core's `SurfacePlane::intersect`
+// (f64, unit ray) is certain to hit too:
+//   - the camera is above the face by more than the core's side tolerance
+//     (n . o < -tol, tol = plane_u.w, uploaded as the core's side epsilon
+//     plus 8 u |o| for the f32 rounding of o, n and this dot product);
+//   - the ray points into the face by more than its f32 error:
+//     n . D < -e_dn. D's error comes from the principal point and focal
+//     length rounded to f32 (u (|c_u| + |c_v|) / f per normalised
+//     coordinate), the subtraction and division forming the normalised
+//     coordinates and the radial Newton steps (a few u (|x| + |y|) times
+//     k = (1 + |k1| r^2 + |k2| r^4) / g'(r), with g' >= MIN_RADIAL_SLOPE
+//     = 0.1 inside the lens's valid region, which the CPU clips to, and
+//     the iteration converged there), the rotation rows rounded to f32
+//     and the three-term sum (4 u (1 + |x| + |y|) per component), and the
+//     normal rounded to f32 plus the dot product (4 u |D|). The sum is
+//     below 30 u (1 + |x| + |y|) k + 2 u (|c_u| + |c_v|) / f; e_dn takes
+//     64 and 8, a factor of at least 2 over it;
+//   - the hit is within the range cap (plane_v.w = the core's
+//     MAX_RAY_RANGE_M, 5 km; a range policy, the same as for ground hits):
+//     the core's distance h |D*| / |n . D*| is at most
+//     (-n . o + tol) (|D| + e_dn) / (-n . D - e_dn), so the test is
+//     (-n . o + tol) (|D| + e_dn) (1 + 16 u) <= range (-n . D - e_dn),
+//     multiplied out, no division before it holds.
+// Every input is finite (the CPU draws a plane item only when the camera
+// centre faces the plane, which a non-finite centre never does), the
+// test divides nothing, and t is formed only after it, from n . D < 0; so
+// no infinity or NaN reaches the decision. A refused pixel is left
+// unpainted: a missing pixel at a grazing or distant ray, never a wrong one.
 fn plane_local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
     let n = undistort_normalised(f, p);
     let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
@@ -174,12 +207,20 @@ fn plane_local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
     let nn = paint.plane_n.xyz;
     let dn = dot(d, nn);
     let on = dot(o, nn);
-    var t = -1.0;
-    if (dn < 0.0 && on < -paint.plane_u.w) {
+    let tol = paint.plane_u.w;
+    let r2 = n.x * n.x + n.y * n.y;
+    let slope = 1.0 + r2 * (3.0 * f.radial.x + 5.0 * f.radial.y * r2);
+    let k = (1.0 + abs(f.radial.x) * r2 + abs(f.radial.y) * r2 * r2) / max(slope, 0.1);
+    let centre_px = (abs(f.lens.y) + abs(f.lens.z)) / f.lens.x;
+    let e_dn = F32_U * (64.0 * (1.0 + abs(n.x) + abs(n.y)) * k + 8.0 * centre_px);
+    let inward = -dn - e_dn;
+    let reach = (tol - on) * (length(d) + e_dn) * (1.0 + 16.0 * F32_U);
+    let hit = on < -tol && inward > 0.0 && reach <= paint.plane_v.w * inward;
+    var t = 0.0;
+    if (hit) {
         t = on / dn;
     }
-    let hit = t > 0.0;
-    let q = max(t, 0.0) * d - o;
+    let q = t * d - o;
     let hx = dot(q, paint.plane_u.xyz) - paint.anchor.x;
     let hy = dot(q, paint.plane_v.xyz) - paint.anchor.y;
     let ch = paint.anchor.z;
@@ -189,15 +230,20 @@ fn plane_local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
 
 // Texel coordinates of the image under pixel `p` (SPEC §9.1: column u
 // along local +x, row v toward local -y), z = 1 when inside the rectangle
-// on a surface hit. On a plane the hit is the ray-plane intersection, on
-// the ground the surface quadric's (the branch is uniform per draw).
+// on a surface hit.
 fn texel_under_pixel(p: vec2<f32>) -> vec3<f32> {
-    var l: vec3<f32>;
-    if (paint.plane_o.w > 0.5) {
-        l = plane_local_under_pixel(frame, p);
-    } else {
-        l = local_under_pixel(frame, p);
-    }
+    let l = local_under_pixel(frame, p);
+    let r = paint.rect;
+    let s = (l.x - r.x) / (r.y - r.x);
+    let t = (r.w - l.y) / (r.w - r.z);
+    let inside = l.z > 0.5 && s >= 0.0 && s <= 1.0 && t >= 0.0 && t <= 1.0;
+    return vec3<f32>(s * paint.image.x, t * paint.image.y, select(0.0, 1.0, inside));
+}
+
+// `texel_under_pixel` on a surface plane, from the plane hit `l` of
+// `plane_local_under_pixel` (the same rectangle rule; a separate function
+// so the ground path compiles exactly as before card MB-01).
+fn plane_texel_of_hit(l: vec3<f32>) -> vec3<f32> {
     let r = paint.rect;
     let s = (l.x - r.x) / (r.y - r.x);
     let t = (r.w - l.y) / (r.w - r.z);
@@ -318,13 +364,7 @@ fn shade(pos: vec2<f32>, a: f32) -> CoverOut {
     let s = textureSample(image_tex, image_samp, uv);
     let use_image = paint.image.z > 0.5;
     let gain = a * paint.colour.a;
-    var flat = vec4<f32>(paint.colour.rgb, 1.0);
-    // On a surface plane a flat colour is painted only where the pixel's
-    // ray meets the face from its front (review B2); the ground path is
-    // unchanged (uniform per draw).
-    if (paint.plane_o.w > 0.5) {
-        flat = flat * plane_local_under_pixel(frame, pos).z;
-    }
+    let flat = vec4<f32>(paint.colour.rgb, 1.0);
     let img = s * tex.z;
     let fill = select(flat, img, use_image);
     let alpha = fill.a * gain;
@@ -344,6 +384,40 @@ fn fs_cover_outside(@builtin(position) pos: vec4<f32>) -> CoverOut {
     return shade(pos.xy, coverage(pos.xy, false));
 }
 
+// `shade` for an item on a surface plane (SPEC §11.2; card MB-01; reviews
+// B2, R2-B1, R2-S1), its own entry points so the ground ones compile
+// exactly as before the plane work. The pixel's plane hit is taken once,
+// from the shared predicate `plane_local_under_pixel`, and gates both
+// fills: a flat colour is painted only where the hit flag is 1, an image
+// fill only inside its rectangle on a hit. That holds inside the polygon
+// and in its edge ramp alike (both cover passes come here).
+fn shade_plane(pos: vec2<f32>, a: f32) -> CoverOut {
+    let hit = plane_local_under_pixel(frame, pos);
+    let tex = plane_texel_of_hit(hit);
+    let uv = tex.xy / paint.image.xy;
+    let s = textureSample(image_tex, image_samp, uv);
+    let use_image = paint.image.z > 0.5;
+    let gain = a * paint.colour.a;
+    let flat = vec4<f32>(paint.colour.rgb, 1.0) * hit.z;
+    let img = s * tex.z;
+    let fill = select(flat, img, use_image);
+    let alpha = fill.a * gain;
+    var out: CoverOut;
+    out.layer = vec4<f32>(fill.rgb * gain, alpha);
+    out.aux = vec4<f32>(paint.edge.z * alpha, paint.edge.w * alpha, 0.0, alpha);
+    return out;
+}
+
+@fragment
+fn fs_cover_plane_inside(@builtin(position) pos: vec4<f32>) -> CoverOut {
+    return shade_plane(pos.xy, coverage(pos.xy, true));
+}
+
+@fragment
+fn fs_cover_plane_outside(@builtin(position) pos: vec4<f32>) -> CoverOut {
+    return shade_plane(pos.xy, coverage(pos.xy, false));
+}
+
 // T-LOGO (a) debug target: the texel coordinates the GPU samples at each
 // pixel centre inside the polygon (x, y), 1 when inside the fill rectangle
 // (z), the polygon coverage (w). Written unblended to an `Rgba32Float`
@@ -352,6 +426,12 @@ fn fs_cover_outside(@builtin(position) pos: vec4<f32>) -> CoverOut {
 @fragment
 fn fs_cover_texel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let tex = texel_under_pixel(pos.xy);
+    return vec4<f32>(tex.x, tex.y, tex.z, coverage(pos.xy, true));
+}
+
+@fragment
+fn fs_cover_plane_texel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let tex = plane_texel_of_hit(plane_local_under_pixel(frame, pos.xy));
     return vec4<f32>(tex.x, tex.y, tex.z, coverage(pos.xy, true));
 }
 

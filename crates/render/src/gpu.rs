@@ -54,6 +54,18 @@ pub struct GpuContext {
 impl GpuContext {
     /// Opens the first adapter on the native backends (or `WGPU_BACKEND`).
     pub fn new() -> Result<GpuContext, GpuError> {
+        GpuContext::open(SHADER_SOURCE)
+    }
+
+    /// [`GpuContext::new`] with another WGSL source in place of
+    /// [`SHADER_SOURCE`]: tests compare drawings of the same adapter under
+    /// an earlier shader (review R2-N2).
+    #[cfg(test)]
+    pub(crate) fn with_shader_source(source: &str) -> Result<GpuContext, GpuError> {
+        GpuContext::open(source)
+    }
+
+    fn open(source: &str) -> Result<GpuContext, GpuError> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
         let instance = wgpu::Instance::new(desc);
@@ -70,7 +82,7 @@ impl GpuContext {
         .map_err(|e| GpuError::Device(e.to_string()))?;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("field.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         Ok(GpuContext {
             device,

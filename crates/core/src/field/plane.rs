@@ -295,8 +295,10 @@ impl SurfacePlane {
         if !(h > self.side_epsilon(ray.origin) && dn < 0.0) {
             return None;
         }
-        // Like every surface hit, at most MAX_RAY_RANGE_M away: a ray that
-        // is parallel to the face up to rounding has no hit.
+        // The range policy of every surface hit: at most MAX_RAY_RANGE_M
+        // away (5 km; a well-conditioned distant ray is refused too, and so
+        // is a ray parallel to the face up to rounding). The shader keeps
+        // the same policy, judged conservatively (review R2-S1).
         let t = -h / dn;
         if !(t.is_finite() && t > 0.0 && t <= super::MAX_RAY_RANGE_M) {
             return None;

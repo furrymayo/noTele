@@ -21,7 +21,7 @@ use crate::gpu::{
 };
 use crate::image::{ANISOTROPY, IMAGE_FORMAT, ImageStore};
 use notele_core::camera::{CameraModel, Projection};
-use notele_core::field::{Surface, SurfacePlane, SurfaceRef};
+use notele_core::field::{MAX_RAY_RANGE_M, Surface, SurfacePlane, SurfaceRef};
 use notele_core::geometry::{FieldVector, ImagePoint, ImageSize};
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Style};
 use std::fmt;
@@ -246,10 +246,13 @@ impl Layer {
 
 /// The shader's rows of a surface plane (`Paint::plane_*`, `field.wgsl`):
 /// the base point minus the projection centre (f64, then f32; w = 1), e_u
-/// with the side tolerance in w, e_v, n. The tolerance is the CPU's
-/// (`SurfacePlane::side_epsilon`) plus the f32 rounding of the shader's
-/// `n . o` (8 ulps of `|o|`), so the GPU never paints a pixel the CPU would
-/// call in the face or behind it (review S2).
+/// with the side tolerance in w, e_v with the range cap in w, n. The
+/// tolerance is the CPU's (`SurfacePlane::side_epsilon`) plus the f32
+/// rounding of the shader's `n . o` (8 ulps of `|o|`), so the GPU never
+/// paints a pixel the CPU would call in the face or behind it (review S2).
+/// The range cap is the core's `MAX_RAY_RANGE_M`, the same range policy as
+/// `SurfacePlane::intersect`; the shader judges it conservatively against
+/// the physical hit distance (review R2-S1).
 pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel) -> [[f32; 4]; 4] {
     let c = cam.centre();
     let o = pl.origin().minus(c);
@@ -258,7 +261,7 @@ pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel) -> [[f32; 4]; 
     [
         v(o, 1.0),
         v(pl.e_u(), eps),
-        v(pl.e_v(), 0.0),
+        v(pl.e_v(), MAX_RAY_RANGE_M),
         v(pl.normal(), 0.0),
     ]
 }
@@ -296,6 +299,12 @@ pub struct FieldGraphicsRenderer {
     cover_inside: wgpu::RenderPipeline,
     cover_outside: wgpu::RenderPipeline,
     cover_texel: wgpu::RenderPipeline,
+    /// The cover passes of items on a surface plane (`fs_cover_plane_*`):
+    /// separate entry points, so the ground ones compile exactly as before
+    /// the plane work (review R2-N2).
+    cover_plane_inside: wgpu::RenderPipeline,
+    cover_plane_outside: wgpu::RenderPipeline,
+    cover_plane_texel: wgpu::RenderPipeline,
 }
 
 impl FieldGraphicsRenderer {
@@ -618,35 +627,49 @@ impl FieldGraphicsRenderer {
             "fs_cover_outside",
             wgpu::CompareFunction::Equal,
         );
-        let cover_texel = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cover texel debug"),
-            layout: Some(&cover_layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_cover"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive,
-            depth_stencil: Some(stencil_state(
-                wgpu::CompareFunction::NotEqual,
-                wgpu::StencilOperation::Keep,
-                0,
-            )),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs_cover_texel"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TEXEL_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let cover_plane_inside = cover(
+            "cover plane inside",
+            "fs_cover_plane_inside",
+            wgpu::CompareFunction::NotEqual,
+        );
+        let cover_plane_outside = cover(
+            "cover plane outside",
+            "fs_cover_plane_outside",
+            wgpu::CompareFunction::Equal,
+        );
+        let texel = |label: &str, entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&cover_layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_cover"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive,
+                depth_stencil: Some(stencil_state(
+                    wgpu::CompareFunction::NotEqual,
+                    wgpu::StencilOperation::Keep,
+                    0,
+                )),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TEXEL_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let cover_texel = texel("cover texel debug", "fs_cover_texel");
+        let cover_plane_texel = texel("cover plane texel debug", "fs_cover_plane_texel");
 
         Ok(FieldGraphicsRenderer {
             raster,
@@ -667,6 +690,9 @@ impl FieldGraphicsRenderer {
             cover_inside,
             cover_outside,
             cover_texel,
+            cover_plane_inside,
+            cover_plane_outside,
+            cover_plane_texel,
         })
     }
 
@@ -991,14 +1017,17 @@ impl FieldGraphicsRenderer {
             // Image fill (SPEC §9.1, §11.2): the texture, the anchor frame
             // and the rectangle; or the reasons the item is left undrawn.
             let mut fill_rows = [[0.0f32; 4], [0.0; 4], [1.0, 1.0, 0.0, 0.0]];
-            // The plane of every item on a plane (SPEC §11.2; review B2):
-            // its base point relative to the projection centre (made
-            // camera-relative in f64; w = 1 marks a plane), e_u (w: the
-            // shader's side tolerance, m), e_v and the visible normal. The
-            // shader paints only pixels whose ray meets the face from its
-            // front, for flat colour and image fills alike. Zero on the
-            // ground, whose uniforms and shader path are unchanged.
+            // The plane of every item on a plane (SPEC §11.2; reviews B2,
+            // R2-B1, R2-S1): its base point relative to the projection
+            // centre (made camera-relative in f64; w = 1 marks a plane),
+            // e_u (w: the shader's side tolerance, m), e_v (w: the range
+            // cap, m) and the visible normal, drawn by the plane cover
+            // passes. Those paint only pixels whose ray certainly meets the
+            // face from its front within range, for flat colour and image
+            // fills alike. Ground items keep zero rows and the ground
+            // passes, unchanged.
             let mut plane_rows = [[0.0f32; 4]; 4];
+            let mut on_plane = false;
             if let Some(pl) = item
                 .graphic
                 .surface()
@@ -1006,6 +1035,7 @@ impl FieldGraphicsRenderer {
                 .and_then(|id| surface.plane(&id))
             {
                 plane_rows = plane_uniform(pl, cam);
+                on_plane = true;
             }
             let mut image_group: Option<wgpu::BindGroup> = None;
             if let Some(ai) = item.graphic.shape.image() {
@@ -1204,9 +1234,14 @@ impl FieldGraphicsRenderer {
                         rp.set_bind_group(1, &self.distance_group, &[]);
                         rp.set_bind_group(2, image_group, &[]);
                         rp.set_stencil_reference(0);
-                        rp.set_pipeline(&self.cover_inside);
+                        let (inside, outside) = if on_plane {
+                            (&self.cover_plane_inside, &self.cover_plane_outside)
+                        } else {
+                            (&self.cover_inside, &self.cover_outside)
+                        };
+                        rp.set_pipeline(inside);
                         rp.draw(0..6, 0..1);
-                        rp.set_pipeline(&self.cover_outside);
+                        rp.set_pipeline(outside);
                         rp.draw(0..6, 0..1);
                     }
                     Some(target) => {
@@ -1222,7 +1257,11 @@ impl FieldGraphicsRenderer {
                         rp.set_bind_group(1, &self.distance_group, &[]);
                         rp.set_bind_group(2, image_group, &[]);
                         rp.set_stencil_reference(0);
-                        rp.set_pipeline(&self.cover_texel);
+                        rp.set_pipeline(if on_plane {
+                            &self.cover_plane_texel
+                        } else {
+                            &self.cover_texel
+                        });
                         rp.draw(0..6, 0..1);
                     }
                 }
