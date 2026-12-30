@@ -87,8 +87,7 @@ class Trace:
             raise Bad(f"cannot read {path}: {e}")
         with f:
             head_seen = False
-            for n, line in enumerate(f, 1):
-                line = line.rstrip("\n")
+            for n, line in self._lines(f):
                 if line.startswith("#"):
                     text = line[1:].strip()
                     if text.startswith("notele input trace"):
@@ -142,6 +141,22 @@ class Trace:
         self.kind = "file" if "conv" in self.stage or "read" in self.stage else "ndi"
         self.order = FILE_STAGES if self.kind == "file" else NDI_STAGES
         self.arrival = "conv" if self.kind == "file" else "sink"
+
+    def _lines(self, f):
+        """(line number, line) without the newline. Empty lines (the
+        separator a writer adds after a torn row) are skipped; a run header
+        glued to a torn row (a writer before review S1) is split off, and the
+        torn part counted as one bad line."""
+        mark = "# notele input trace"
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            i = line.find(mark)
+            if i > 0:
+                self.bad_lines += 1
+                line = line[i:]
+            yield n, line
 
     def name(self, tid):
         return self.names.get(tid, "?")

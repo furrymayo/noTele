@@ -557,15 +557,28 @@ impl Trace {
     /// thread. Call it after the input is open, so the
     /// header carries the probe notes; later notes follow as `#` lines.
     pub fn start_writer(&self, path: &Path) -> Result<TraceWriter, IoError> {
-        let file = File::options()
+        let mut file = File::options()
             .create(true)
+            .read(true)
             .append(true)
             .open(path)
             .map_err(|e| {
                 IoError::Device(format!("input trace {}: cannot open: {e}", path.display()))
             })?;
+        // A run killed mid-write can leave the file without a final newline;
+        // this run's header must start a line of its own (review S1). The
+        // old bytes stay as they are.
+        let torn = ends_mid_line(&mut file).map_err(|e| {
+            IoError::Device(format!(
+                "input trace {}: reading its end: {e}",
+                path.display()
+            ))
+        })?;
         let mut w = BufWriter::with_capacity(1 << 20, file);
         let header = (|| -> io::Result<()> {
+            if torn {
+                writeln!(w)?;
+            }
             writeln!(
                 w,
                 "# notele input trace (D-069); pid {}; clock CLOCK_MONOTONIC ns; queue {} records",
@@ -601,6 +614,18 @@ impl Trace {
             path: path_buf,
         })
     }
+}
+
+/// Whether `file` is non-empty and its last byte is not a newline.
+fn ends_mid_line(file: &mut File) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 #[cfg(target_os = "linux")]
@@ -1353,6 +1378,42 @@ mod tests {
             ]
         );
         assert_eq!(t.dropped(), 0);
+    }
+
+    /// Review S1: a core killed mid-write leaves the file without a final
+    /// newline. The next run's header must still start a line of its own,
+    /// and the torn row must stay as it was (nothing truncated).
+    #[test]
+    fn a_run_appended_after_a_torn_row_starts_on_its_own_line() {
+        let dir = std::env::temp_dir().join(format!("notele-trace-torn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.csv");
+        let torn = format!(
+            "# notele input trace (D-069); pid 1\n{CSV_HEADER}\n10,1,read,0,0,5,,,,,,,,,\n11,1,dem"
+        );
+        std::fs::write(&path, &torn).unwrap();
+        Trace::new(16, tick)
+            .start_writer(&path)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert!(s.starts_with(&torn), "the old run is kept as it was");
+        assert!(
+            s[torn.len()..].starts_with("\n# notele input trace (D-069); pid "),
+            "{:?}",
+            &s[torn.len()..torn.len().min(s.len()) + 40.min(s.len() - torn.len())]
+        );
+        // A file that already ends in a newline gets no extra line.
+        let before = s.len();
+        Trace::new(16, tick)
+            .start_writer(&path)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let s2 = std::fs::read_to_string(&path).unwrap();
+        assert!(s2[before..].starts_with("# notele input trace (D-069); pid "));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

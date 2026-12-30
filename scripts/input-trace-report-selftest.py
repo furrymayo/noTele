@@ -16,7 +16,9 @@ Cases:
          thread asleep on a futex: one sink gap, first stopped `recv`.
   clean  no stall: no event, every p99 one period.
   two    two core runs appended in one file (a restarted core): both
-         read, no inter-arrival across them, the restart its own event.
+         read, no inter-arrival across them, the restart its own event;
+         and the first run killed mid-row, the second's header glued to
+         the torn row or after an empty line (review S1).
   bad    a file that is not a trace exits 2; a killed core's trace (no
          footer, a torn last line) is read and says so.
 """
@@ -233,6 +235,23 @@ def main():
               "two runs: no gap counted across the restart")
         check(j and [e["kind"] for e in j["events"]] == ["restart"], f"two runs: the restart is its own event ({j and [e['kind'] for e in j['events']]})")
         check("2 core runs in this file" in out, "two runs: the text says so")
+
+        # --- review S1: the first run killed mid-row (no footer, a torn last
+        # row), the next run's header glued to it (what the writer did
+        # before it checked the file's last byte) or on its own line after
+        # an empty separator: two runs, the torn row one bad line, no gap.
+        a_kill = [l for l in a_lines if not l.startswith("# end:")]
+        torn_row = a_kill[-1][: len(a_kill[-1]) // 2]
+        for label, joined in (
+            ("glued", a_kill[:-1] + [torn_row + b_lines[0]] + b_lines[1:]),
+            ("separated", a_kill[:-1] + [torn_row, ""] + b_lines),
+        ):
+            tp, fp = write(d, f"torn-{label}.csv", joined, a_frames)
+            rc, out, j = run(tp, fp)
+            check(rc == 0 and j and len(j["runs"]) == 2, f"torn append ({label}): two runs ({j and len(j['runs'])})")
+            check(j and j["bad_lines"] == 1, f"torn append ({label}): the torn row is one bad line ({j and j['bad_lines']})")
+            check(j and not [e for e in j["events"] if e["kind"] == "gap"],
+                  f"torn append ({label}): no fictitious gap ({j and [e['kind'] for e in j['events']]})")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)
