@@ -291,7 +291,7 @@ Pitch-location data: the tracking systems in college parks report where the ball
 
 ### 8.6 Surfaces and keying (engineering notes)
 
-- **Mound geometry (I, research report's geometry).** The back of an NCAA mound faces the CF camera and drops about 10 in over about 5.2 ft (about 9°). From a CF camera 15 to 40 ft up and about 340 to 380 ft from the mound, the ground is seen at only 2.3° to 6.7°, so a logo on the back slope appears **2.3 to 5 times taller than a flat-ground model predicts**. A flat ground with a crown (SPEC §4.2) cannot hold it: the graphic needs its own tilted plane at the measured slope, or the mound is calibrated from four or more surveyed points (SPEC §21.2).
+- **Mound geometry (I, research report's geometry).** The back of an NCAA mound faces the CF camera and drops about 10 in over about 5.2 ft (about 9°). From a CF camera 15 to 40 ft up and about 340 to 380 ft from the mound, the ground is seen at only 2.3° to 6.7°, so a logo on the back slope appears **2.3 to 5 times taller than a flat-ground model predicts**. A flat ground with a crown (SPEC §4.2) cannot hold it: the graphic needs its own tilted plane at the venue's slope. Without a survey (Caleb, Q25), the slope is calibrated from the rule-book table and the image (SPEC §21.4); surveyed points are an optional extra.
 - **Dirt.** No public engineering source covers cleat marks, raking, watering or the rosin bag. Wet and dry clay differ a lot in luminance, so a fixed colour key on dirt drifts: re-sample the reference between innings or use the clean-plate difference key (SPEC §10.4), with its lighting correction.
 - **Net in front of the backstop.** No vendor, paper or patent describes net handling for insertion. On a tight 1080p CF shot the backstop is about 7 to 12 px per inch, so 3 mm twine is about 0.8 to 1.4 px wide: the net reads as a faint semi-transparent veil, not a clean occluder. Workable: render the logo and add back the measured live-minus-clean-plate residual (the R1/R2 approach already screened for floor reflections, inside D-032), or draw a matching synthetic net texture over the logo. A per-strand matte is not practical at that resolution. On many fields the net starts at the top of the wall and covers the seats, not the pad: net coverage is a venue item.
 
@@ -312,4 +312,15 @@ Pitch-location data: the tracking systems in college parks report where the ball
 | Called-pitch metadata with links to league video; league stat-site data | metadata | MIT on metadata, video is the league's; individual non-commercial use only | field definitions only |
 | Activity-clip sets | clips | no licence or non-commercial | not used |
 
-Recommendation adopted (D-072): synthetic ballparks from the presets (MB-03) plus footage Caleb records at a home venue; ordinary school recordings are supported input with no bit-rate floor (D-051).
+Recommendation adopted (D-072): synthetic ballparks from the presets (MB-03), with an operated-camera motion model (MB-06a), until the CF camera is deployed. After that, footage from the deployed camera (Caleb, Q24, D-072 n). Ordinary school recordings are supported input, with no bit-rate floor (D-051).
+
+### 8.9 Operated cameras and calibration without a survey (D-072 l, m)
+
+- **What the research shows.**
+  - The current professional system runs on the game's own CF and high-home cameras, centrally, from the broadcast feed (§8.4). One college-level graphics product says it needs "no additional equipment or encoded cameras", that is, image-based tracking of operated cameras.
+  - Neither publishes a method. No public source was found on how such systems register a returning pitch shot, or how they calibrate a venue.
+  - So nothing here is borrowed: the design in SPEC §21.4 (re-registration against calibrated reference framings, and calibration from recordings plus the rule-book geometry) is this project's own.
+- **Engineering arithmetic, not research** (SPEC §21.4).
+  - For a camera on a fixed head 400 ft out, two framings differ by a pure image warp, up to the entrance pupil's parallax: under about 0.3 px between the plate and the pad for an assumed 0.15 to 0.3 m nodal offset.
+  - Ground-only calibration on the CF geometry gives a zone-top e95 of about 0.3 to 1.0 in, depending on framing width and marking bias.
+  - Both are to be checked against the deployed camera's first clips (MB-06).
