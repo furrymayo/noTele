@@ -89,6 +89,12 @@ impl MsgKind {
     /// ignores it, and a render that does not send it leaves the rate
     /// unknown.
     pub const RENDER_HEALTH: MsgKind = MsgKind(7);
+    /// render -> control: the render's RT monitor report, on change and
+    /// every 1 s (newest wins). Payload: [`crate::rtmon::RtReport`] (D-075,
+    /// card t_91918edb). Additive: a control that does not know the kind
+    /// ignores it; a render that does not send it leaves its RT state
+    /// unknown.
+    pub const RENDER_RT: MsgKind = MsgKind(8);
     /// client -> video core, on its local control socket (§13.4): status,
     /// mix enable, mix disable, list sources, select source. Payload: M4-02,
     /// M4-07.
@@ -119,7 +125,8 @@ impl MsgKind {
             | MsgKind::KEYER_PRESET
             | MsgKind::GATE_STATUS
             | MsgKind::VIDEO_COUNTERS
-            | MsgKind::RENDER_HEALTH => Delivery::NewestWins,
+            | MsgKind::RENDER_HEALTH
+            | MsgKind::RENDER_RT => Delivery::NewestWins,
             _ => Delivery::Ordered,
         }
     }

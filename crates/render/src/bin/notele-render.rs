@@ -6,27 +6,42 @@
 //! notele-render --venue <venue.toml> --shot <id> --keyer <preset.toml>
 //!               [--control <socket>] [--graphics <file.toml>] [--prefix ntl]
 //!               [--channel 0] [--frames N] [--records <out.csv>]
-//!               [--rt-priority <1..99>] [--rt-thread <name>]...
+//!               [--rt-priority <1..99>] [--rt-thread <name>]... [--rt-require]
+//!               [--fault-rt <spin|sleep|duty>:<ms>[:<for_ms>] --fault-trigger <path>]
 //! ```
 //!
-//! `--rt-priority`: the render thread asks `rtkit` for `SCHED_RR` at that
+//! `--rt-priority`: the frame thread asks `rtkit` for `SCHED_RR` at that
 //! priority (SPEC §3.4, D-075); refused, it runs at normal priority.
-//! `--rt-thread` (repeatable; needs `--rt-priority` of at least 2): threads
-//! of this process the render does not create, by name (`comm`), get
-//! `SCHED_RR` at that priority minus one from a non-real-time watcher (on
-//! the first-use workstation the NVIDIA driver threads the frame loop waits
-//! on, `[vkps] Update` and `[vkrt] Analysis`). Never the image loader: a long decode would trip
-//! rtkit's CPU limit for real-time threads.
+//! `--rt-thread` (repeatable; needs `--rt-priority` of at least 2): the
+//! NVIDIA Vulkan driver threads the frame loop waits on, `[vkps] Update`
+//! and `[vkrt] Analysis` (no other name is accepted; adding one needs a
+//! measurement and a code change, D-075), get `SCHED_RR` at that priority
+//! minus one from the non-real-time RT monitor (`notele-render-w`). The
+//! render's own threads (`notele*`, the image loader among them) are never
+//! accepted: a long decode would trip rtkit's CPU limit. The monitor logs
+//! every grant and refusal as it happens (`notele-render: rt: ...`) and
+//! sends its report to control (`RENDER_RT`). `--rt-require` (needs
+//! `--rt-priority`) is the go-live posture: control refuses TAKE, and takes
+//! every graphic out, while the report is not `complete`. The render never
+//! exits because of real-time scheduling.
+//!
+//! `--fault-rt`, `--fault-trigger` (qualification only, a build with
+//! `--features fault-inject`): when the trigger file appears the monitor
+//! removes it and the frame thread runs the fault once.
 //!
 //! Exit status: 0 when the video core stopped (or `--frames` was reached),
 //! 1 on a setup or ring error, 2 on a usage error.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use notele_core::ChannelId;
 use notele_core::venue::file::VenueFile;
+use notele_ipc::rtmon::{
+    self, FaultSpec, MonitorConfig, OsRt, OwnSpec, Policy, RtMonitor, RtReport, RtSys,
+};
 use notele_render::GpuContext;
 use notele_render::process::fixed::{FixedShot, venue_sport};
 use notele_render::process::images::ImageLoader;
@@ -39,13 +54,16 @@ use notele_render::process::{RunOptions, run};
 
 const USAGE: &str = "usage: notele-render --venue <venue.toml> --shot <id> --keyer <preset.toml> \
 [--control <socket>] [--graphics <file.toml>] [--prefix ntl] [--channel 0] [--frames N] \
-[--records <out.csv>] [--rt-priority <1..99>] [--rt-thread <name>]...";
+[--records <out.csv>] [--rt-priority <1..99>] [--rt-thread <name>]... [--rt-require] \
+[--fault-rt <spin|sleep|duty>:<ms>[:<for_ms>] --fault-trigger <path>]";
 
-/// How often the `--rt-thread` watcher looks for the named threads.
-const RT_THREAD_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
-/// The prefix of every thread the render names itself (the frame thread,
-/// `notele-render-images`), which `--rt-thread` refuses.
-const RENDER_THREADS: &str = "notele-render";
+/// What the `SIGXCPU` handler writes (D-075; the stable prefix the crash
+/// harness reads).
+const XCPU_LINE: &[u8] =
+    b"notele-render: rt: SIGXCPU: a real-time thread ran 100 ms without blocking \
+(soft RLIMIT_RTTIME); at 200 ms the kernel kills the render\n";
+/// The frame thread's name in the RT report: the main thread's.
+const FRAME_THREAD: &str = "notele-render";
 
 struct Args {
     venue: PathBuf,
@@ -59,6 +77,9 @@ struct Args {
     records: Option<PathBuf>,
     rt_priority: Option<u32>,
     rt_threads: Vec<String>,
+    rt_require: bool,
+    fault_rt: Option<FaultSpec>,
+    fault_trigger: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -75,6 +96,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
         records: None,
         rt_priority: None,
         rt_threads: Vec::new(),
+        rt_require: false,
+        fault_rt: None,
+        fault_trigger: None,
     };
     let mut it = args.iter();
     while let Some(k) = it.next() {
@@ -98,20 +122,21 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--rt-thread" => {
                 let n = v()?;
-                // `comm` holds at most 15 bytes. The render's own threads
+                // Only the measured driver threads; never the render's own
                 // (the frame thread is `--rt-priority`'s, the image loader
-                // stays normal) all start with the process name.
-                if n.is_empty() || n.len() > 15 {
-                    return Err(format!(
-                        "--rt-thread: {n:?} is not a thread name of 1 to 15 bytes"
-                    ));
-                }
-                if n.starts_with(RENDER_THREADS) {
-                    return Err(format!(
-                        "--rt-thread: {n:?} is a thread of the render itself, not a driver thread"
-                    ));
-                }
+                // stays normal), D-075.
+                rtmon::check_eligible(&n, rtmon::RENDER_DRIVER_THREADS)
+                    .map_err(|e| format!("--rt-thread: {e}"))?;
                 a.rt_threads.push(n);
+            }
+            "--rt-require" => a.rt_require = true,
+            "--fault-rt" => {
+                a.fault_rt = Some(FaultSpec::parse(&v()?).map_err(|e| format!("--fault-rt: {e}"))?);
+            }
+            "--fault-trigger" => {
+                let p = PathBuf::from(v()?);
+                rtmon::check_trigger(&p).map_err(|e| format!("--fault-trigger: {e}"))?;
+                a.fault_trigger = Some(p);
             }
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
@@ -122,6 +147,15 @@ fn parse(args: &[String]) -> Result<Args, String> {
     a.keyer = keyer.ok_or("--keyer is required")?;
     if !a.rt_threads.is_empty() && a.rt_priority.is_none_or(|p| p < 2) {
         return Err("--rt-thread needs --rt-priority of at least 2".into());
+    }
+    if a.rt_require && a.rt_priority.is_none() {
+        return Err("--rt-require needs --rt-priority".into());
+    }
+    if a.fault_rt.is_some() != a.fault_trigger.is_some() {
+        return Err("--fault-rt and --fault-trigger go together".into());
+    }
+    if a.fault_rt.is_some() && !cfg!(feature = "fault-inject") {
+        return Err(format!("--fault-rt: {}", rtmon::FAULT_FEATURE_REFUSAL));
     }
     Ok(a)
 }
@@ -178,45 +212,22 @@ fn main_inner(a: Args) -> Result<(), String> {
     opts.scene = scene;
     opts.frames = a.frames;
     let stop = AtomicBool::new(false);
-    // The render thread's scheduling (SPEC §3.4, D-075): SCHED_RR through
-    // rtkit, below the video core's threads, so CPU load beside the live
-    // path does not take the render's frame window. Never fatal: a render
-    // that did not get it runs at normal priority and may be late, which
-    // the core absorbs (§5.4).
-    if let Some(p) = a.rt_priority {
-        match notele_ipc::rtkit::make_current_thread_realtime(p) {
-            Ok(()) => eprintln!("notele-render: real-time: rtkit rr {p} ok"),
-            Err(e) => eprintln!(
-                "notele-render: real-time: rtkit rr {p} refused ({e}); running at normal priority"
-            ),
+    // Real-time scheduling (SPEC §3.4, D-075): the frame thread (this one)
+    // and the driver threads it waits on, below the video core's threads,
+    // so CPU load beside the live path does not take the render's frame
+    // window. Never fatal: a render that did not get it runs at normal
+    // priority and may be late, which the core absorbs (§5.4); the RT
+    // monitor says so at once and control decides about TAKE.
+    let monitor = match a.rt_priority {
+        Some(p) => Some(start_rt(&a, p, &mut opts)?),
+        None => {
+            opts.rt_initial = Some(RtReport::off());
+            None
         }
-    }
-    // The driver's threads the frame loop waits on (`--rt-thread`), one
-    // step below the frame thread; the watcher is stopped after the run.
-    let watcher = match (a.rt_priority, a.rt_threads.is_empty()) {
-        (Some(p), false) => {
-            let names = a.rt_threads.clone();
-            let q = p - 1;
-            match notele_ipc::rtkit::Watcher::start(
-                "notele-render-w",
-                Box::new(move |n: &str| names.iter().any(|m| m == n).then_some(q)),
-                RT_THREAD_EVERY,
-            ) {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    eprintln!("notele-render: real-time: --rt-thread watcher not started ({e})");
-                    None
-                }
-            }
-        }
-        _ => None,
     };
     let s = run(&mut pipeline, opts, &stop);
-    if let Some(w) = watcher {
-        eprintln!(
-            "notele-render: real-time: --rt-thread {}",
-            w.stop().summary()
-        );
+    if let Some(m) = monitor {
+        m.stop();
     }
     let s = s?;
     let o = outcomes(&s.records);
@@ -244,6 +255,53 @@ fn main_inner(a: Args) -> Result<(), String> {
         write_records(p, &s.records)?;
     }
     Ok(())
+}
+
+/// Starts the RT monitor, then asks for the frame thread (the calling
+/// thread) and registers the outcome; the monitor's reports go to the
+/// frame loop for `RENDER_RT`.
+fn start_rt(a: &Args, p: u32, opts: &mut RunOptions) -> Result<RtMonitor, String> {
+    notele_ipc::sys::install_xcpu_handler(XCPU_LINE)
+        .map_err(|e| format!("installing the SIGXCPU handler: {e}"))?;
+    let fault = match (a.fault_rt, &a.fault_trigger) {
+        (Some(spec), Some(trigger)) => {
+            let cell = rtmon::FaultCell::new(spec);
+            opts.rt_fault = Some(Arc::clone(&cell));
+            Some(rtmon::Fault {
+                cell,
+                thread: FRAME_THREAD.to_owned(),
+                trigger: trigger.clone(),
+            })
+        }
+        _ => None,
+    };
+    let cfg = MonitorConfig {
+        prefix: "notele-render",
+        thread_name: "notele-render-w".to_owned(),
+        policy: Policy::Rtkit,
+        required: a.rt_require,
+        own: vec![OwnSpec {
+            name: FRAME_THREAD.to_owned(),
+            want: p,
+        }],
+        external: a.rt_threads.clone(),
+        external_want: p.saturating_sub(1).max(1),
+        fault,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sys: Arc<dyn RtSys> = Arc::new(OsRt);
+    let monitor = RtMonitor::start(cfg, sys, Some(tx))
+        .map_err(|e| format!("spawning the RT monitor: {e}"))?;
+    let slots = monitor.slots();
+    let r = slots.sys().make_current_realtime(p);
+    let detail = match &r {
+        Ok(()) => format!("rtkit rr {p} ok"),
+        Err(e) => format!("rtkit rr {p} refused: {e}"),
+    };
+    slots.register(0, r.is_ok(), true, detail);
+    opts.rt_initial = Some(slots.latest());
+    opts.rt_reports = Some(rx);
+    Ok(monitor)
 }
 
 fn main() -> ExitCode {
@@ -286,11 +344,13 @@ mod tests {
             "--rt-thread",
             "[vkps] Update",
             "--rt-thread",
-            "x",
+            "[vkrt] Analysis",
+            "--rt-require",
         ]))
         .unwrap();
         assert_eq!(a.rt_priority, Some(10));
-        assert_eq!(a.rt_threads, vec!["[vkps] Update", "x"]);
+        assert_eq!(a.rt_threads, vec!["[vkps] Update", "[vkrt] Analysis"]);
+        assert!(a.rt_require);
         for (bad, want) in [
             (vec!["--rt-priority", "0"], "outside 1..=99"),
             (vec!["--rt-priority", "100"], "outside 1..=99"),
@@ -302,21 +362,73 @@ mod tests {
                 vec!["--rt-priority", "1", "--rt-thread", "[vkps] Update"],
                 "at least 2",
             ),
+            // The image loader (`notele-render-images`, truncated to 15
+            // bytes) and every other own thread are reserved.
             (
                 vec!["--rt-priority", "10", "--rt-thread", "notele-render-i"],
-                "thread of the render itself",
+                "is reserved",
             ),
             (
-                vec!["--rt-priority", "10", "--rt-thread", "a-name-of-16-byt"],
-                "1 to 15 bytes",
+                vec!["--rt-priority", "10", "--rt-thread", "notele-render-w"],
+                "is reserved",
+            ),
+            (
+                vec!["--rt-priority", "10", "--rt-thread", "x"],
+                "eligible: \"[vkps] Update\", \"[vkrt] Analysis\"",
+            ),
+            (
+                vec!["--rt-priority", "10", "--rt-thread", "ndir:video"],
+                "needs a measurement and a code change",
             ),
             (
                 vec!["--rt-priority", "10", "--rt-thread", ""],
-                "1 to 15 bytes",
+                "not an eligible",
+            ),
+            (vec!["--rt-require"], "--rt-require needs --rt-priority"),
+            (
+                vec!["--fault-rt", "spin:5"],
+                "--fault-rt and --fault-trigger go together",
+            ),
+            (
+                vec!["--fault-rt", "spin:0", "--fault-trigger", "/t"],
+                "--fault-rt:",
+            ),
+            (
+                vec!["--fault-rt", "spin:5", "--fault-trigger", "t"],
+                "absolute path",
             ),
         ] {
             let e = parse(&args(&bad)).err().unwrap();
             assert!(e.contains(want), "{bad:?}: {e}");
+        }
+    }
+
+    /// A build without `fault-inject` refuses the fault flags with the
+    /// contract's words; a qualification build takes them.
+    #[test]
+    fn fault_flags_need_the_feature() {
+        let r = parse(&args(&[
+            "--rt-priority",
+            "10",
+            "--fault-rt",
+            "duty:5:1000",
+            "--fault-trigger",
+            "/run/t",
+        ]));
+        if cfg!(feature = "fault-inject") {
+            let a = r.unwrap();
+            assert_eq!(
+                a.fault_rt.map(|f| f.to_string()).as_deref(),
+                Some("duty:5:1000")
+            );
+        } else {
+            let e = r.err().unwrap();
+            assert!(
+                e.contains(
+                    "needs a build with --features fault-inject (qualification only, never a show build)"
+                ),
+                "{e}"
+            );
         }
     }
 }
