@@ -1,26 +1,35 @@
 #!/usr/bin/env python3
 """scripts/crash-test-ndi-selftest.py: crash-test-ndi.py on stand-in senders
-and synthetic run directories (review B2). Standard library only; run by
-scripts/ci-local.sh. Any host.
+and synthetic run directories (review r1 B2, r2 B1-B2; D-069 f as amended).
+Standard library only; run by scripts/ci-local.sh. Any host.
 
-Cases: a live sender whose log keeps growing is valid at every check; a
-sender that died, one whose newest frame is old (stalled) and one whose log
-stopped growing are invalid; finalise makes an NDI run with a failed check,
-or with no check at all, INCOMPLETE as summary.txt's last line (rounds
-untouched above it) and leaves a valid NDI run and a file run as they are;
-signals counts every non-valid frame by signal code and reads the core's
-input_no_signal counter.
+Sender checks: a live sender whose log keeps growing is valid; dead, stalled
+(newest frame 7.5 s old) and not growing are invalid; two healthy checks
+less than a second apart are not a stall; a check that cannot write its
+record exits non-zero (the runner's sticky flag) and its run is INCOMPLETE.
+
+finalise: INCOMPLETE with the runner's flag, with no record, with a failed
+row, or with a record that holds only a prefix (no passed end-of-case check
+for a case of the manifest); a fully checked run keeps its verdict; a file
+run is left alone.
+
+Receive side: a sender that stopped and resumed between two clean checks
+leaves no-signal and repeated frames in the case: NOT clean, while the
+checks stay valid; a clean case is clean; with a trace, a sink gap over
+50 ms is NOT clean.
 """
 import csv
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOOL = os.path.join(HERE, "crash-test-ndi.py")
+TOOL = os.environ.get("CRASH_TEST_NDI", os.path.join(HERE, "crash-test-ndi.py"))
+P = 1001 * 1_000_000_000 // 60000
 failures = 0
 
 
@@ -43,93 +52,156 @@ def write_log(path, frames, newest_age_s):
     with open(path, "w") as f:
         f.write("n,send_ns\n")
         for n in range(frames):
-            f.write(f"{n},{now - int(newest_age_s * 1e9) - (frames - 1 - n) * 16_683_333}\n")
+            f.write(f"{n},{now - int(newest_age_s * 1e9) - (frames - 1 - n) * P}\n")
 
 
-def run_dir(d, kind, summary_last="PASS: all 3 rounds"):
+def run_dir(d, kind, cases=("idle",), summary_last="PASS: all 3 rounds"):
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "manifest.json"), "w") as f:
-        json.dump({"cases": ["idle"], "rounds": 1, "attempt": "x", "input_kind": kind}, f)
+        json.dump({"cases": list(cases), "rounds": 1, "attempt": "x", "input_kind": kind}, f)
     with open(os.path.join(d, "summary.txt"), "w") as f:
         f.write("T-CRASH on NDI input\ninput_kind = ndi\nidle  1  0\n" + summary_last + "\n")
+
+
+def record(d, labels):
+    with open(os.path.join(d, "ndi-source.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["realtime_s", "label", "pid", "alive", "rows", "newest_age_s", "grew", "ok", "why"])
+        for k, (label, ok) in enumerate(labels):
+            w.writerow([str(k), label, "9", "1", str(100 * (k + 1)), "0.04", "1", "1" if ok else "0", "" if ok else "stalled"])
+
+
+def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_gap_ms=None):
+    """A case's report: 600 frames, `signals` = {index: code}."""
+    cdir = os.path.join(run, "cases", name)
+    os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
+    t0 = 10_000_000_000
+    with open(os.path.join(cdir, "report", "frames.csv"), "w") as f:
+        f.write("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal\n")
+        for k in range(600):
+            sig = (signals or {}).get(k, 0)
+            f.write(f"{k},{k + 3},0,0,0,0,0,{t0 + (k + 3) * P},0,0,{4 if sig else 0},{sig}\n")
+    with open(os.path.join(cdir, "report", "summary.json"), "w") as f:
+        json.dump({"repeated": repeated, "dropped": dropped, "counters": {"input_no_signal": no_signal}}, f)
+    if trace_gap_ms is not None:
+        with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
+            f.write("# notele input trace (D-069); pid 1\n")
+            f.write("mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text,stream\n")
+            t, k = t0, 0
+            while t < t0 + 610 * P:
+                f.write(f"{t},5,sink,{k},{t},1,,,,,,,,,,\n")
+                k += 1
+                t += P if not (t0 + 300 * P <= t < t0 + 301 * P) else trace_gap_ms * 1_000_000
+    return cdir
 
 
 def main():
     with tempfile.TemporaryDirectory() as d:
         sender = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        log = os.path.join(d, "send.csv")
+        rec = os.path.join(d, "ndi-source.csv")
         try:
-            log = os.path.join(d, "send.csv")
-            rec = os.path.join(d, "ndi-source.csv")
             write_log(log, 100, 0.05)
             rc, out = tool("check", "--pid", str(sender.pid), "--log", log, "--record", rec, "--label", "bring-up")
             check(rc == 0 and "ok" in out, f"a live sender with a fresh log is valid ({rc}: {out.strip()})")
+            rc, out = tool("check", "--pid", str(sender.pid), "--log", log, "--record", rec, "--label", "at once")
+            check(rc == 0, f"two healthy checks within a second are not a stall ({rc}: {out.strip()})")
+            time.sleep(1.1)
             write_log(log, 160, 0.05)
             rc, out = tool("check", "--pid", str(sender.pid), "--log", log, "--record", rec, "--label", "round 1")
             check(rc == 0, f"... and again once its log grew ({rc})")
+            time.sleep(1.1)
             rc, out = tool("check", "--pid", str(sender.pid), "--log", log, "--record", rec, "--label", "round 2")
             check(rc == 1 and "did not grow" in out, f"a log that stopped growing is invalid ({rc}: {out.strip()})")
             write_log(log, 200, 7.5)
             rc, out = tool("check", "--pid", str(sender.pid), "--log", log, "--record", rec, "--label", "round 3")
             check(rc == 1 and "stalled" in out, f"a newest frame 7.5 s old is a stalled sender ({rc}: {out.strip()})")
+            # A check that cannot write its record (review r2 B1).
+            os.chmod(rec, stat.S_IRUSR)
+            write_log(log, 260, 0.05)
+            rc, out = tool("check", "--pid", str(sender.pid), "--log", log, "--record", rec, "--label", "case idle: end")
+            os.chmod(rec, stat.S_IRUSR | stat.S_IWUSR)
+            check(rc not in (0, 1) and "could not be recorded" in out,
+                  f"a check that cannot write its record exits non-zero, not as a recorded failure ({rc}: {out.strip()[:90]})")
         finally:
             sender.kill()
             sender.wait()
-        write_log(log, 260, 0.05)
         rc, out = tool("check", "--pid", str(sender.pid), "--log", log, "--record", rec, "--label", "end")
         check(rc == 1 and "not running" in out, f"a sender that exited is invalid ({rc}: {out.strip()})")
-        with open(rec, newline="") as f:
-            rows = list(csv.DictReader(f))
-        check([r["ok"] for r in rows] == ["1", "1", "0", "0", "0"], f"every check recorded ({[r['ok'] for r in rows]})")
 
-        # finalise: a failed check makes the NDI run INCOMPLETE, last line.
+        # finalise: the write failure is INCOMPLETE through the runner's flag,
+        # and through the missing end-of-case row as well.
+        wf = os.path.join(d, "write-failed")
+        run_dir(wf, "ndi")
+        record(wf, [("case idle: bring-up", True)])
+        case_dir(wf, "idle")
+        rc, out = tool("finalise", wf, "--runner-failed", "1")
+        last = open(os.path.join(wf, "summary.txt")).read().strip().splitlines()[-1]
+        check(rc == 1 and last.startswith("INCOMPLETE") and "runner saw a sender check fail" in last,
+              f"finalise: the runner's sticky flag -> INCOMPLETE ({rc}: {last[:100]})")
+        # Prefix only: a passing bring-up, no end-of-case check (review r2 B1).
+        pre = os.path.join(d, "prefix")
+        run_dir(pre, "ndi", cases=("idle", "control-kill"))
+        record(pre, [("case idle: bring-up", True), ("case idle: end", True), ("case control-kill: bring-up", True)])
+        case_dir(pre, "idle")
+        case_dir(pre, "control-kill")
+        rc, out = tool("finalise", pre)
+        last = open(os.path.join(pre, "summary.txt")).read().strip().splitlines()[-1]
+        check(rc == 1 and last.startswith("INCOMPLETE") and "control-kill" in last,
+              f"finalise: a prefix-only record (no end-of-case check for control-kill) -> INCOMPLETE ({rc}: {last[:110]})")
+        # A failed row; no record at all.
         bad = os.path.join(d, "bad")
         run_dir(bad, "ndi")
-        os.replace(rec, os.path.join(bad, "ndi-source.csv"))
+        record(bad, [("case idle: bring-up", True), ("case idle: before round 1", False), ("case idle: end", True)])
+        case_dir(bad, "idle")
         rc, out = tool("finalise", bad)
         text = open(os.path.join(bad, "summary.txt")).read()
-        lines = text.strip().splitlines()
-        check(rc == 1 and lines[-1].startswith("INCOMPLETE: the NDI test sender"),
-              f"finalise: a failed check -> INCOMPLETE as the last line ({rc}: {lines[-1][:60]})")
-        check("idle  1  0" in text and "PASS: all 3 rounds" in text and "3 failed" in text and "round 2: " in text,
-              "finalise: the rounds stay listed and each failed check is named")
-        # No check at all.
+        check(rc == 1 and text.strip().splitlines()[-1].startswith("INCOMPLETE") and "idle  1  0" in text and "PASS: all 3 rounds" in text,
+              "finalise: a failed check -> INCOMPLETE as the last line, the rounds still listed")
         none = os.path.join(d, "none")
         run_dir(none, "ndi")
+        case_dir(none, "idle")
         rc, out = tool("finalise", none)
         check(rc == 1 and open(os.path.join(none, "summary.txt")).read().strip().splitlines()[-1].startswith("INCOMPLETE"),
               "finalise: an NDI run with no sender check is INCOMPLETE")
-        # A valid NDI run and a file run.
-        good = os.path.join(d, "good")
-        run_dir(good, "ndi")
-        with open(os.path.join(good, "ndi-source.csv"), "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["realtime_s", "label", "pid", "alive", "rows", "newest_age_s", "grew", "ok", "why"])
-            w.writerow(["1", "bring-up", "9", "1", "100", "0.04", "", "1", ""])
-            w.writerow(["2", "end", "9", "1", "400", "0.03", "1", "1", ""])
-        rc, out = tool("finalise", good)
-        last = open(os.path.join(good, "summary.txt")).read().strip().splitlines()
-        check(rc == 0 and "PASS: all 3 rounds" in last[-2] and last[-1].startswith("NDI source: 2 checks"),
-              f"finalise: a valid NDI run keeps its verdict and says what was checked ({last[-2:]})")
+
+        # Receive side: stopped and resumed between two clean checks.
+        sr = os.path.join(d, "stop-resume")
+        run_dir(sr, "ndi")
+        record(sr, [("case idle: bring-up", True), ("case idle: 30 s into the window", True), ("case idle: end", True)])
+        cdir = case_dir(sr, "idle", signals={k: 1 for k in range(200, 260)}, repeated=2, no_signal=60)
+        rc, out = tool("signals", cdir)
+        ev = json.load(open(os.path.join(cdir, "input-signal.json")))
+        check(not ev["clean"] and ev["counts"] == {"no-signal": 60, "repeated": 2, "input_no_signal": 60},
+              f"signals: a stop and resume between checks is NOT clean ({ev['counts']})")
+        rc, out = tool("finalise", sr)
+        lines = open(os.path.join(sr, "summary.txt")).read().strip().splitlines()
+        check(rc == 0 and any(l.startswith("NDI receive evidence: NOT clean (idle: no-signal 60") for l in lines)
+              and "PASS: all 3 rounds" in lines,
+              f"finalise: NOT clean on the receive side, the checks valid, the verdict as reported ({rc}: {[l for l in lines if 'receive' in l]})")
+        # A clean run.
+        cl = os.path.join(d, "clean")
+        run_dir(cl, "ndi")
+        record(cl, [("case idle: bring-up", True), ("case idle: end", True)])
+        cdir = case_dir(cl, "idle", trace_gap_ms=16)
+        tool("signals", cdir)
+        rc, out = tool("finalise", cl)
+        lines = open(os.path.join(cl, "summary.txt")).read().strip().splitlines()
+        check(rc == 0 and any(l.startswith("NDI receive evidence: clean") for l in lines) and lines[-1].startswith("NDI source:"),
+              f"a clean NDI run: receive evidence clean, verdict kept ({rc}: {lines[-2:]})")
+        # A sink gap over 50 ms in the trace.
+        gp = os.path.join(d, "gap")
+        cdir = case_dir(gp, "idle", trace_gap_ms=120)
+        tool("signals", cdir)
+        ev = json.load(open(os.path.join(cdir, "input-signal.json")))
+        check(not ev["clean"] and ev["counts"].get("sink_gaps_over_50ms") == 1,
+              f"signals: a 120 ms sink gap is NOT clean ({ev['counts']})")
+        # A file run is left alone.
         filed = os.path.join(d, "file")
         run_dir(filed, "file")
         before = open(os.path.join(filed, "summary.txt")).read()
         rc, out = tool("finalise", filed)
         check(rc == 0 and open(os.path.join(filed, "summary.txt")).read() == before, "finalise: a file run is left alone")
-
-        # signals: every non-valid frame by code, and the counter.
-        cdir = os.path.join(d, "cases", "idle")
-        os.makedirs(os.path.join(cdir, "report"))
-        with open(os.path.join(cdir, "report", "frames.csv"), "w") as f:
-            f.write("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal\n")
-            for k in range(100):
-                sig = 1 if 40 <= k < 70 else (3 if k in (80, 81) else 0)
-                f.write(f"{k},{k + 3},0,0,0,0,0,0,0,0,{4 if sig == 1 else 0},{sig}\n")
-        with open(os.path.join(cdir, "report", "summary.json"), "w") as f:
-            json.dump({"counters": {"input_no_signal": 30}}, f)
-        rc, out = tool("signals", cdir)
-        txt = open(os.path.join(cdir, "input-signal.txt")).read()
-        check(rc == 0 and "input_no_signal counter 30" in txt and "32 of 100 frames.csv records not valid" in txt
-              and "no-signal 30" in txt and "missing 2" in txt, f"signals: by code and the counter ({txt.strip()})")
     print(f"crash-test-ndi-selftest: {'PASS' if failures == 0 else f'FAIL ({failures})'}")
     return 0 if failures == 0 else 1
 

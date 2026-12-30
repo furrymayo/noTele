@@ -103,15 +103,20 @@
 #              through install-units.sh --ndi-dir, and notele-video must be
 #              built with --features ndi. Its rounds are judged by the same
 #              report rules as file rounds; the manifest and summary say
-#              input_kind = ndi. The sender is checked alive and sending
-#              (its send log growing, its newest frame at most 2 s old) at
-#              each case's bring-up, before each round, every 30 s of the
-#              idle window, at each case's end and before the report
-#              (ndi-source.csv); one failed check makes the run INCOMPLETE
-#              (exit 4 unless a round failed; summary.txt's last line says
-#              why). Each case's input-signal.txt has the core's
-#              input_no_signal counter and frames.csv's non-valid records
-#              by signal code.
+#              input_kind = ndi. NDI is called clean only from the
+#              receiving side (D-069 f as amended): each case's
+#              input-signal.txt (and .json) has frames.csv's non-valid
+#              records by signal code, summary.json's repeated, dropped and
+#              input_no_signal, and with --trace the sink gaps over 50 ms,
+#              over the case's span; summary.txt gets one line "NDI receive
+#              evidence: clean" or "NOT clean (...)" (evidence, not a
+#              verdict). The sender is checked too (alive, its send log
+#              growing, its newest row at most 2 s old) at each case's
+#              bring-up, before each round, every 30 s of the idle window,
+#              at each case's end and before the report (ndi-source.csv);
+#              any failed or unrecorded check is sticky, and a run without a
+#              passed end-of-case check for every case is INCOMPLETE (exit 4
+#              unless a round failed; summary.txt's last line says why).
 #   --trace    the input trace (D-069 a): `[input] trace` in every case's
 #              core config, <case>/input-trace.csv, and the trace read by
 #              scripts/input-trace-report.py against the case's frames.csv
@@ -161,7 +166,8 @@ if [ -n "$reanalyse" ]; then
   rc=0
   python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-report.py" analyse "$reanalyse" || rc=$?
   # An NDI run's source validity (review B2), applied again to the new summary.
-  python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-ndi.py" finalise "$reanalyse" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }
+  python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-ndi.py" finalise "$reanalyse" \
+    --runner-failed "$([ -e "$reanalyse/ndi-check-failed" ] && echo 1 || echo 0)" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }
   cat "$reanalyse/summary.txt" 2> /dev/null || true
   exit "$rc"
 fi
@@ -291,11 +297,21 @@ stamp() { "$bin_dir/notele-supervisor" clock; }
 # ndi_check <label>: with --input ndi, the run's own sender still runs and
 # still sends (review B2); a failure is logged and recorded in
 # ndi-source.csv, the run goes on, and the run ends INCOMPLETE.
+# Any non-zero exit of the helper (a failed check, or one it could not
+# record) sets ndi_failed for the rest of the run (sticky, D-069 f as
+# amended) and leaves a marker for --reanalyse; finalise then makes the run
+# INCOMPLETE.
+ndi_failed=0
 ndi_check() {
   [ "$input" = ndi ] || return 0
-  local line
+  local line rc=0
   line=$(python3 "$repo/scripts/crash-test-ndi.py" check --pid "${snd_pid:-0}" --log "$out/ndi-send.csv" \
-    --record "$out/ndi-source.csv" --label "$1" 2>&1) || true
+    --record "$out/ndi-source.csv" --label "$1" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    ndi_failed=1
+    : > "$out/ndi-check-failed" 2> /dev/null || true
+    line="$line [check exit $rc: the run ends INCOMPLETE]"
+  fi
   log "  $line"
 }
 
@@ -847,7 +863,7 @@ ndi_check "before the report"
 python3 "$repo/scripts/crash-test-report.py" analyse "$out" || rc=$?
 # An NDI sender that died or stalled at any check makes the run INCOMPLETE
 # (review B2, D-069 f as amended): its verdict line goes last in summary.txt.
-python3 "$repo/scripts/crash-test-ndi.py" finalise "$out" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }
+python3 "$repo/scripts/crash-test-ndi.py" finalise "$out" --runner-failed "$ndi_failed" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }
 cat "$out/summary.txt" 2> /dev/null | tee -a "$out/crash-test.log" || true
 if [ "$rc" -eq 0 ] && [ "$infra" -eq 1 ]; then rc=4; fi
 exit "$rc"
