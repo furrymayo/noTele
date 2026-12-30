@@ -384,7 +384,11 @@ fn traced_file_input_records_every_stage() {
         );
         assert!(notes.contains("probe demux candidate: qtdemux"), "{notes}");
         assert!(notes.contains("# selected stream: "), "{notes}");
-        assert_eq!(notes.contains("dec_out is decodebin's output"), raw, "{notes}");
+        assert_eq!(
+            notes.contains("dec_out is decodebin's output"),
+            raw,
+            "{notes}"
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
