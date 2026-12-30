@@ -262,6 +262,11 @@ if [ "$require_ffmpeg" -eq 1 ]; then
 else
   python3 scripts/mov-cycle-selftest.py
 fi
+# Its per-prefix lock and owned loop directory (review r1 B3): two runs of
+# one prefix at once, a killed run, directories the harness did not make.
+# Needs flock(1): its lock legs are NOT RUN off Linux, and fail on Linux
+# without it.
+python3 scripts/crash-test-loopdir-selftest.py
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 # --include-ignored: the process feature's plain tests (degraded state,

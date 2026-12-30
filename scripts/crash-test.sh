@@ -160,8 +160,10 @@
 # evidence (rounds.csv says which), or the run does not hold the manifest's
 # rounds (exit 4 from the report: INCOMPLETE);
 # 2 usage (a non-empty --out included); 3 NOT RUN (not Linux, no user systemd, a binary, tool or data
-# file missing, another notele process or unit present, too little disk or
-# tmpfs, --loop-layout cycle without tmpfs, a loop mov-cycle.py refused);
+# file missing, another notele process or unit present, another run of the
+# prefix holding its lock, too little disk or tmpfs, --loop-layout cycle
+# without tmpfs or with a loop directory the harness did not make, a loop
+# mov-cycle.py refused);
 # 4 infrastructure failure (the engine did not come up, TAKE was never
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
@@ -262,6 +264,11 @@ ms_to_s() {
 
 cd "$(dirname "$0")/.."
 repo=$(pwd -P)
+# The per-prefix lock and the owned loop directory (review r1 B3).
+# It sets loop_error, loop_stale and loop_dir_owned; `shellcheck -x` follows it.
+# shellcheck source=scripts/crash-test-loopdir.sh disable=SC1091
+. "$repo/scripts/crash-test-loopdir.sh"
+loop_error="" loop_stale=""
 bin_dir=$(cd "${bin_dir:-target/release}" 2> /dev/null && pwd -P) || { echo "crash-test: NOT RUN: no binary directory ${bin_dir:-target/release} (build the release binaries first; this script never builds)"; exit 3; }
 data="${NOTELE_DATA:-$HOME/notele-data}"
 syn="$data/synvenue"
@@ -278,7 +285,7 @@ state_token="${XDG_RUNTIME_DIR:-/dev/shm}/notele-crash-$prefix.commit"
 not_run() { echo "crash-test: NOT RUN: $1"; exit 3; }
 
 # --- before anything starts ----------------------------------------------------
-for t in systemctl ffmpeg ffprobe python3 curl awk pgrep ps df; do
+for t in systemctl ffmpeg ffprobe python3 curl awk pgrep ps df flock; do
   command -v "$t" > /dev/null 2>&1 || not_run "$t is not on PATH"
 done
 if [ "$input" = file ] && [ "$loop_layout" = cycle ]; then
@@ -353,21 +360,26 @@ if [ "$disk_loop_gb" -gt 0 ]; then
 else
   [ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (one case's output file)"
 fi
+# One run of a prefix at a time (review r1 B3): the prefix's lock, in the
+# same tmpfs root as the loop, held for the whole run by this shell (fd 9;
+# background children are started with 9>&-) and released by the cleanup.
+# Another run holding it: NOT RUN, nothing deleted.
+loop_parent="${XDG_RUNTIME_DIR:-/dev/shm}"
+loop_lock "$loop_parent" "$prefix" "run $run_id, out $out" || not_run "$loop_error"
 # --loop-layout cycle (D-071 a, c): the loop's directory on tmpfs, never
 # anywhere else; room there for the remux and the cycled file at once (both
 # exist briefly) plus 64 MB, checked before anything is written. A
-# directory of the same prefix left by a run that was killed is removed.
+# directory of the same prefix is removed only if an earlier run of the
+# harness made it (its owner marker and nothing but the harness's files);
+# anything else there is NOT RUN, nothing deleted.
 loop_file="$out/loop.mov" loop_dir="" stale_loop=""
 if [ "$input" = file ] && [ "$loop_layout" = cycle ]; then
-  loop_parent="${XDG_RUNTIME_DIR:-/dev/shm}"
   loop_fs=$(findmnt -n -o FSTYPE -T "$loop_parent" 2> /dev/null || true)
   [ "$loop_fs" = tmpfs ] || not_run "--loop-layout cycle: $loop_parent is on ${loop_fs:-no file system findmnt knows}, not tmpfs (D-071 a; --loop-layout stream writes the loop under --out)"
   loop_dir="$loop_parent/notele-crash-$prefix.loop"
   loop_file="$loop_dir/loop.mov"
-  if [ -e "$loop_dir" ]; then
-    rm -rf "$loop_dir"
-    stale_loop="input: removed $loop_dir, left by an earlier run of prefix $prefix"
-  fi
+  loop_clear_stale "$loop_dir" || not_run "--loop-layout cycle: $loop_error"
+  [ -z "$loop_stale" ] || stale_loop="input: $loop_stale"
   if [ "$loop_codec" = copy ]; then
     remux_mb=$(( $(stat -c %s "$clip") / 1048576 + 1 ))
   else
@@ -583,8 +595,9 @@ cleanup() {
     systemctl --user reset-failed 'notele*' > /dev/null 2>&1 || true
   fi
   rm -f "$out/loop.mov" "$out/clip-prores.mov" "$out"/cases/*/output.mov "$state_token"
-  [ -z "$loop_dir" ] || rm -rf "$loop_dir"
   log "crash-test: ended (exit $rc); units unlinked, input and output files removed"
+  # This run's loop directory only, then the prefix's lock.
+  loop_release
   exit "$rc"
 }
 trap cleanup EXIT
@@ -597,10 +610,10 @@ trap 'exit 130' INT
 # "some" pressure above 10 % beside the rounds it overlaps), and vmstat's own
 # view (vmstat.log).
 mkdir -p "$out/sys"
-python3 "$repo/scripts/crash-test-sys.py" sample "$out/sys/sys.csv" --parent $$ &
+python3 "$repo/scripts/crash-test-sys.py" sample "$out/sys/sys.csv" --parent $$ 9>&- &
 sys_pids="$sys_pids $!"
 if command -v vmstat > /dev/null 2>&1; then
-  vmstat -t -w 1 > "$out/sys/vmstat.log" 2>&1 &
+  vmstat -t -w 1 > "$out/sys/vmstat.log" 2>&1 9>&- &
   sys_pids="$sys_pids $!"
 fi
 
@@ -610,7 +623,7 @@ if [ "$input" = ndi ]; then
   # The sender, before the units (D-069 f): the same clip, decoded into
   # memory, sent as a live NDI source until this script exits.
   snd_name="notele-crash-$prefix"
-  python3 "$repo/scripts/hil/ndi-test-sender.py" "$clip" "$snd_name" 0 "$out/ndi-send.csv" > "$out/ndi-sender.txt" 2>&1 &
+  python3 "$repo/scripts/hil/ndi-test-sender.py" "$clip" "$snd_name" 0 "$out/ndi-send.csv" > "$out/ndi-sender.txt" 2>&1 9>&- &
   snd_pid=$!
   log "input: NDI test sender \"$snd_name\" starting (pid $snd_pid; it decodes the clip first)"
   for _ in $(seq 1 90); do
@@ -630,7 +643,7 @@ elif [ "$loop_layout" = cycle ]; then
   # clip frame k mod clip_frames. The remux and the transcode go as soon as
   # they have been used; the trap removes the directory on every exit.
   t_loop=$SECONDS
-  mkdir -m 700 "$loop_dir"
+  loop_make "$loop_dir" || not_run "--loop-layout cycle: $loop_error"
   src="$clip"
   if [ "$loop_codec" = prores ]; then
     log "input: the clip transcoded to ProRes 422 HQ on tmpfs ($loop_dir)"
@@ -687,7 +700,7 @@ elif [ "$loop_layout" = cycle ]; then
 elif [ "$evict" = on ]; then
   python3 "$repo/scripts/crash-test-sys.py" drop --file "$out/loop.mov"
   python3 "$repo/scripts/crash-test-sys.py" evict --file "$out/loop.mov" --unit notele-video@1.service \
-    --out "$out/sys/evict.csv" --frame-bytes $(( frame_kb * 1024 )) --parent $$ &
+    --out "$out/sys/evict.csv" --frame-bytes $(( frame_kb * 1024 )) --parent $$ 9>&- &
   sys_pids="$sys_pids $!"
   log "input: eviction sidecar on (pid $!): the core's read pages leave the cache 2 s behind its slowest steady reader"
 else
@@ -729,7 +742,7 @@ up() {
   done
   [ "${blk:-}" = ready ] || { log "  engine not TAKE-ready after $((SECONDS - t0)) s (last: ${blk:-no answer})"; return 1; }
   take_ready_s=$((SECONDS - t0))
-  "$bin_dir/notele-supervisor" sample --prefix "$prefix" --channel 1 --period-ms 10 --out "$cdir/sample.csv" &
+  "$bin_dir/notele-supervisor" sample --prefix "$prefix" --channel 1 --period-ms 10 --out "$cdir/sample.csv" 9>&- &
   sampler_pid=$!
   code=$(api -o "$cdir/take.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/v1/take" || true)
   [ "$code" = 200 ] || { log "  TAKE answered $code: $(head -c 300 "$cdir/take.json")"; return 1; }

@@ -1,0 +1,95 @@
+# shellcheck shell=bash disable=SC2034
+# (SC2034: the loop_* variables are read by the scripts that source this.)
+# scripts/crash-test-loopdir.sh: the crash test's per-prefix lock and the
+# loop directory it owns on tmpfs (D-071 a, c; t_09bad2e3 review r1 B3).
+# Sourced, never run, by scripts/crash-test.sh and by
+# scripts/crash-test-loopdir-selftest.py, so the test runs this code. Needs
+# flock(1) (util-linux). bash 3.2 or later: the lock is on fixed fd 9.
+#
+# loop_lock <root> <prefix> <who>: opens <root>/notele-crash-<prefix>.lock
+#   on fd 9 and takes it with `flock -n`, held until loop_release or the
+#   shell's exit; writes "crash-test.sh pid <pid> since <UTC>, <who>" into
+#   it. Another holder: status 1, loop_error names it from the file; nothing
+#   is deleted. A background child must be started with `9>&-`, or it holds
+#   the lock as long as it lives.
+# loop_clear_stale <dir>: with the lock held, removes <dir> only if it is a
+#   directory the harness made: an `owner` marker naming crash-test.sh and
+#   nothing but the harness's regular files (LOOP_FILES). Anything else:
+#   status 1, loop_error names the path, nothing is deleted. loop_stale is a
+#   log line when a directory was removed, else empty.
+# loop_make <dir>: makes <dir> (mode 700) and its owner marker; from then on
+#   loop_dir_owned is <dir>.
+# loop_release: removes loop_dir_owned (the directory this shell made, and
+#   only that), then releases the lock.
+
+LOOP_FILES="owner clip-prores.mov remux.mov loop.mov loop.mov.tmp"
+loop_lock_file="" loop_dir_owned="" loop_error="" loop_stale=""
+
+loop_lock() {
+  local lock="$1/notele-crash-$2.lock" who
+  if ! { exec 9<> "$lock"; } 2> /dev/null; then
+    loop_error="cannot open the lock file $lock"
+    return 1
+  fi
+  if ! flock -n 9; then
+    who=$(head -n 1 "$lock" 2> /dev/null || true)
+    exec 9>&-
+    loop_error="another crash test of prefix $2 holds $lock (${who:-the file does not say who}); nothing was deleted"
+    return 1
+  fi
+  loop_lock_file=$lock
+  printf 'crash-test.sh pid %s since %s, %s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$3" > "$lock"
+}
+
+loop_clear_stale() {
+  local dir=$1 f n owner
+  loop_stale=""
+  [ -e "$dir" ] || [ -L "$dir" ] || return 0
+  if [ -z "$loop_lock_file" ]; then
+    loop_error="$dir is there and the lock is not held; nothing was deleted"
+    return 1
+  fi
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    loop_error="$dir is there and is not a directory: not the harness's; nothing was deleted"
+    return 1
+  fi
+  owner=$(head -n 1 "$dir/owner" 2> /dev/null || true)
+  if [ -L "$dir/owner" ] || [ ! -f "$dir/owner" ] || [ "${owner#crash-test.sh }" = "$owner" ]; then
+    loop_error="$dir has no crash-test.sh owner marker: not the harness's; nothing was deleted"
+    return 1
+  fi
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    n=${f##*/}
+    case " $LOOP_FILES " in
+      *" $n "*) ;;
+      *) loop_error="$dir holds $n, which is not the harness's; nothing was deleted"; return 1 ;;
+    esac
+    if [ -L "$f" ] || [ ! -f "$f" ]; then
+      loop_error="$dir/$n is not a regular file: not the harness's; nothing was deleted"
+      return 1
+    fi
+  done
+  for n in $LOOP_FILES; do
+    rm -f "$dir/$n" || { loop_error="cannot remove $dir/$n"; return 1; }
+  done
+  rmdir "$dir" 2> /dev/null || { loop_error="cannot remove $dir"; return 1; }
+  loop_stale="removed $dir, left by an earlier run ($owner)"
+}
+
+loop_make() {
+  mkdir -m 700 "$1" 2> /dev/null || { loop_error="cannot make $1"; return 1; }
+  loop_dir_owned=$1
+  printf 'crash-test.sh pid %s since %s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$1/owner" \
+    || { loop_error="cannot write $1/owner"; return 1; }
+}
+
+loop_release() {
+  [ -z "$loop_dir_owned" ] || rm -rf "$loop_dir_owned"
+  loop_dir_owned=""
+  if [ -n "$loop_lock_file" ]; then
+    flock -u 9 2> /dev/null || true
+    exec 9>&-
+    loop_lock_file=""
+  fi
+}
