@@ -459,6 +459,33 @@ fn traced_file_input_records_every_stage() {
             rows.iter().any(|r| r[2] == "selected" && r[4] == "0"),
             "{name}: selected by stream id"
         );
+        // Amendment 2 (b): the decoder decision is declared, and every slot
+        // lists its stages (the last slot row per slot).
+        let sel_row = rows.iter().find(|r| r[2] == "selected").unwrap();
+        assert_eq!(
+            sel_row[5],
+            if raw { "0" } else { "1" },
+            "{name}: decoder declared"
+        );
+        let mut stages = std::collections::BTreeMap::new();
+        for r in rows.iter().filter(|r| r[2] == "slot") {
+            stages.insert(r[15].clone(), r[14].clone());
+        }
+        assert_eq!(
+            stages.get("8").map(String::as_str),
+            Some("dec_out"),
+            "{name}"
+        );
+        let declared: HashSet<String> = sel.iter().filter_map(|s| stages.get(s).cloned()).collect();
+        let want: HashSet<String> = if raw {
+            ["demux".to_owned()].into()
+        } else {
+            ["demux".to_owned(), "dec_in+dec_out".to_owned()].into()
+        };
+        assert_eq!(
+            declared, want,
+            "{name}: the selected stream's slots and their stages"
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -662,6 +689,31 @@ fn a_stream_without_an_id_is_selected_by_its_pads() {
     pads.add_for_test(1, &[pad("j", "src")]);
     assert!(pad("q", "src").stream_id().is_none());
     assert_eq!(ancestry_slots_for_test(&pad("q", "src"), &pads), vec![0]);
+}
+
+/// Amendment 2 (b): the decoder decision comes from the elements upstream
+/// of the linked pad, whether or not the decoder got a stream slot.
+#[test]
+fn the_decoder_decision_reads_the_elements_upstream() {
+    use super::input::decoder_upstream_for_test;
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    init().unwrap();
+    if !element_available("jpegdec").unwrap_or(false)
+        || !element_available("jpegenc").unwrap_or(false)
+    {
+        eprintln!("NOT RUN: decoder decision: no jpegenc/jpegdec");
+        return;
+    }
+    let pipeline = gst::parse::launch(
+        "videotestsrc ! jpegenc ! jpegdec ! queue name=q ! fakesink videotestsrc ! identity ! queue name=r ! fakesink",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let src = |e: &str| pipeline.by_name(e).unwrap().static_pad("src").unwrap();
+    assert!(decoder_upstream_for_test(&src("q")), "jpegdec is upstream");
+    assert!(!decoder_upstream_for_test(&src("r")), "no decoder upstream");
 }
 
 /// Whether decodebin found no decoder for this file (raw video).

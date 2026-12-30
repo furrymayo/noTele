@@ -380,14 +380,20 @@ fn attach_file_probes(
         None,
         "the demuxer's thread (it pulls); every track of the file is read through it",
     );
-    add_trace_probe(
+    if add_trace_probe(
         &pad(convert, "sink")?,
         t,
         TraceStage::DecOut,
         ProbeA::Pts,
         Some(STREAM_DECODEBIN_OUT),
         "decodebin's output: the selected stream's dec_out when no decoder carries it (raw video)",
-    );
+    ) {
+        t.stream_stage(
+            STREAM_DECODEBIN_OUT,
+            TraceStage::DecOut,
+            "decodebin output (videoconvert sink)",
+        );
+    }
     add_trace_probe(
         &pad(convert, "src")?,
         t,
@@ -457,7 +463,9 @@ fn traced_stream(
         return;
     };
     for (p, stage) in probes {
-        add_trace_probe(p, t, *stage, ProbeA::Pts, Some(slot), "");
+        if add_trace_probe(p, t, *stage, ProbeA::Pts, Some(slot), "") {
+            t.stream_stage(slot, *stage, &pad_owner(id_pad));
+        }
     }
     if let Ok(mut s) = pads.slots.lock() {
         s.push((slot, probes.iter().map(|(p, _)| p.downgrade()).collect()));
@@ -513,6 +521,11 @@ pub(crate) fn ancestry_slots_for_test(pad: &gst::Pad, pads: &StreamPads) -> Vec<
     ancestry_slots(pad, pads)
 }
 
+#[cfg(test)]
+pub(crate) fn decoder_upstream_for_test(pad: &gst::Pad) -> bool {
+    decoder_upstream(pad)
+}
+
 /// The traced slots whose pads are upstream of `pad`.
 fn ancestry_slots(pad: &gst::Pad, pads: &StreamPads) -> Vec<u8> {
     let up = ancestry(pad);
@@ -531,9 +544,20 @@ fn ancestry_slots(pad: &gst::Pad, pads: &StreamPads) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// Whether a decoder (an element of class Decoder that is not a bin, so not
+/// decodebin itself) is upstream of `pad`: the selected stream's decoder
+/// decision (amendment 2 b), whether or not that decoder got a slot.
+fn decoder_upstream(pad: &gst::Pad) -> bool {
+    ancestry(pad).iter().any(|p| {
+        p.parent_element().is_some_and(|e| {
+            !e.is::<gst::Bin>() && e.factory().is_some_and(|f| klass(&f).contains("Decoder"))
+        })
+    })
+}
+
 /// At the link of decodebin's `pad` to videoconvert: which stream reaches
 /// it, by its stream id, else by the traced pads upstream of it, else
-/// unknown (amendment b).
+/// unknown (amendment b), with whether a decoder carries it.
 fn select_stream(t: &Trace, pad: &gst::Pad, pads: &StreamPads) {
     let sel = match stream_id_of(pad) {
         Some(id) => Selected::Id(id),
@@ -544,7 +568,7 @@ fn select_stream(t: &Trace, pad: &gst::Pad, pads: &StreamPads) {
             v => Selected::Slots(v),
         },
     };
-    t.select(sel);
+    t.select(sel, Some(decoder_upstream(pad)));
 }
 
 impl Drop for FileInput {

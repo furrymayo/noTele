@@ -254,6 +254,10 @@ struct StreamEntry {
     id: Option<String>,
     announced: bool,
     id_written: bool,
+    /// The stages this slot carries probes for (amendment 2 b), and how many
+    /// of them the last `slot` row listed.
+    stages: Vec<TraceStage>,
+    stages_written: Option<usize>,
 }
 
 /// The thread table: fixed at open, filled without a lock (amendment a).
@@ -314,8 +318,8 @@ struct Inner {
     streams_untraced: AtomicU64,
     /// Stream slots (written only where a pad or element appears).
     streams: Mutex<Vec<StreamEntry>>,
-    /// Selections not yet written.
-    selections: Mutex<Vec<(u64, Selected)>>,
+    /// Selections not yet written, with the decoder declaration.
+    selections: Mutex<Vec<(u64, Selected, Option<bool>)>>,
     /// Notes not yet written to the file (probe placement and the like).
     notes: Mutex<Vec<String>>,
 }
@@ -590,6 +594,8 @@ impl Trace {
                         id: None,
                         announced: false,
                         id_written: false,
+                        stages: Vec::new(),
+                        stages_written: None,
                     });
                 }
                 Some(slot)
@@ -604,18 +610,47 @@ impl Trace {
         }
     }
 
-    /// The input's finding of which stream reaches `videoconvert`, for a
-    /// `selected` row (written by the writer). Called at that link (a
-    /// signal callback); every slot's id is read now as well, so a stream
-    /// that ends soon after is still matched.
+    /// Declares that slot `slot` carries a probe for `stage` (amendment 2
+    /// b), for its `slot` row; called where the probe is attached (a signal
+    /// callback, or the input's open for slot [`STREAM_DECODEBIN_OUT`]),
+    /// never per buffer.
     #[cfg_attr(not(feature = "file"), allow(dead_code))]
-    pub(crate) fn select(&self, sel: Selected) {
+    pub(crate) fn stream_stage(&self, slot: u8, stage: TraceStage, owner: &str) {
+        if let Ok(mut st) = self.inner.streams.lock() {
+            if !st.iter().any(|e| e.slot == slot) {
+                st.push(StreamEntry {
+                    slot,
+                    owner: owner.to_owned(),
+                    resolve: None,
+                    id: None,
+                    announced: false,
+                    id_written: false,
+                    stages: Vec::new(),
+                    stages_written: None,
+                });
+            }
+            if let Some(e) = st.iter_mut().find(|e| e.slot == slot)
+                && !e.stages.contains(&stage)
+            {
+                e.stages.push(stage);
+            }
+        }
+    }
+
+    /// The input's finding of which stream reaches `videoconvert`, for a
+    /// `selected` row (written by the writer), with whether a decoder
+    /// carries it (`None`: not known), the decision the report takes for
+    /// `dec_out` (amendment 2 b). Called at that link (a signal callback);
+    /// every slot's id is read now as well, so a stream that ends soon after
+    /// is still matched.
+    #[cfg_attr(not(feature = "file"), allow(dead_code))]
+    pub(crate) fn select(&self, sel: Selected, decoder: Option<bool>) {
         if let Ok(mut st) = self.inner.streams.lock() {
             resolve_ids(&mut st);
         }
         let now = self.now();
         if let Ok(mut q) = self.inner.selections.lock() {
-            q.push((now, sel));
+            q.push((now, sel, decoder));
         }
     }
 
@@ -636,7 +671,7 @@ impl Trace {
         struct Held<'a>(
             MutexGuard<'a, Vec<(u64, String)>>,
             MutexGuard<'a, Vec<StreamEntry>>,
-            MutexGuard<'a, Vec<(u64, Selected)>>,
+            MutexGuard<'a, Vec<(u64, Selected, Option<bool>)>>,
             MutexGuard<'a, Vec<String>>,
             test_hooks::Held<'a>,
         );
@@ -844,7 +879,7 @@ impl Trace {
             writeln!(w, "# tid: {TID_KIND}")?;
             writeln!(
                 w,
-                "# stream (last column): a record's stream slot, 0 to {} a demuxer source pad or a decoder (its stream row names it, its stream_id row gives its stream id), {STREAM_DECODEBIN_OUT} decodebin's output (the raw-video dec_out); empty for a stage with one stream. selected rows name the stream that reaches videoconvert: a = 0 by stream id (text), 1 by pad ancestry (stream column), 2 unknown (text says why)",
+                "# stream (last column): a record's stream slot, 0 to {} a demuxer source pad or a decoder (its stream row names it, its stream_id row gives its stream id), {STREAM_DECODEBIN_OUT} decodebin's output (the raw-video dec_out); empty for a stage with one stream. slot rows list the stages a slot carries probes for (text, + separated). selected rows name the stream that reaches videoconvert: a = 0 by stream id (text), 1 by pad ancestry (stream column), 2 unknown (text says why); b = 1 a decoder carries it, 0 none (raw video), empty not known",
                 STREAM_SLOTS - 1
             )?;
             writeln!(w, "# sampler: {}", sampler::DESCRIPTION)?;
@@ -1060,6 +1095,17 @@ fn write_streams(trace: &Trace, now: u64, w: &mut impl Write) -> io::Result<()> 
                 )?;
                 e.announced = true;
             }
+            if e.stages_written != Some(e.stages.len()) {
+                let list: Vec<&str> = e.stages.iter().map(|s| s.name()).collect();
+                writeln!(
+                    w,
+                    "{now},0,slot,{},,,,,,,,,,,{},{}",
+                    e.slot,
+                    list.join("+"),
+                    e.slot
+                )?;
+                e.stages_written = Some(e.stages.len());
+            }
             if !e.id_written
                 && let Some(id) = &e.id
             {
@@ -1080,16 +1126,17 @@ fn write_streams(trace: &Trace, now: u64, w: &mut impl Write) -> io::Result<()> 
         .lock()
         .map(|mut q| std::mem::take(&mut *q))
         .unwrap_or_default();
-    for (t, sel) in sels {
+    for (t, sel, decoder) in sels {
+        let dec = decoder.map_or("", |d| if d { "1" } else { "0" });
         match sel {
-            Selected::Id(id) => writeln!(w, "{t},0,selected,0,0,,,,,,,,,,{},", one_line(&id))?,
+            Selected::Id(id) => writeln!(w, "{t},0,selected,0,0,{dec},,,,,,,,,{},", one_line(&id))?,
             Selected::Slots(v) => {
                 for slot in v {
-                    writeln!(w, "{t},0,selected,0,1,,,,,,,,,,ancestry,{slot}")?;
+                    writeln!(w, "{t},0,selected,0,1,{dec},,,,,,,,,ancestry,{slot}")?;
                 }
             }
             Selected::Unknown(why) => {
-                writeln!(w, "{t},0,selected,0,2,,,,,,,,,,{},", one_line(&why))?
+                writeln!(w, "{t},0,selected,0,2,{dec},,,,,,,,,{},", one_line(&why))?
             }
         }
     }
@@ -1887,9 +1934,16 @@ mod tests {
         t.record_stream(TraceStage::Demux, 0, 11, 1);
         t.record_stream(TraceStage::DecOut, STREAM_DECODEBIN_OUT, 10, 1);
         t.record(TraceStage::Conv, 10, 1);
-        t.select(Selected::Id("stream-0".into()));
-        t.select(Selected::Slots(vec![3]));
-        t.select(Selected::Unknown("no id, no traced pad upstream".into()));
+        t.stream_stage(0, TraceStage::Demux, "pad0");
+        t.stream_stage(1, TraceStage::DecIn, "pad1");
+        t.stream_stage(1, TraceStage::DecOut, "pad1");
+        t.stream_stage(STREAM_DECODEBIN_OUT, TraceStage::DecOut, "decodebin output");
+        t.select(Selected::Id("stream-0".into()), Some(false));
+        t.select(Selected::Slots(vec![3]), Some(true));
+        t.select(
+            Selected::Unknown("no id, no traced pad upstream".into()),
+            None,
+        );
         w.finish().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let demux = rows_of(&text, "demux");
@@ -1907,19 +1961,38 @@ mod tests {
             .iter()
             .map(|c| (c[15].to_owned(), c[14].to_owned()))
             .collect();
-        assert_eq!(named.len(), 8, "{named:?}");
+        assert_eq!(
+            named.len(),
+            9,
+            "eight slots and decodebin's output: {named:?}"
+        );
         assert!(named.contains(&("0".into(), "pad0".into())));
         let ids = rows_of(&text, "stream_id");
         assert!(ids.iter().any(|c| c[15] == "0" && c[14] == "stream-0"));
         let sel = rows_of(&text, "selected");
         assert_eq!(
-            sel.iter().map(|c| (c[4], c[14], c[15])).collect::<Vec<_>>(),
+            sel.iter()
+                .map(|c| (c[4], c[5], c[14], c[15]))
+                .collect::<Vec<_>>(),
             vec![
-                ("0", "stream-0", ""),
-                ("1", "ancestry", "3"),
-                ("2", "no id_ no traced pad upstream", "")
+                ("0", "0", "stream-0", ""),
+                ("1", "1", "ancestry", "3"),
+                ("2", "", "no id_ no traced pad upstream", "")
             ]
         );
+        // Amendment 2 (b): each slot's stages, the last row per slot.
+        let mut stages = std::collections::BTreeMap::new();
+        for c in rows_of(&text, "slot") {
+            stages.insert(c[15].to_owned(), c[14].to_owned());
+        }
+        assert_eq!(stages.get("0").map(String::as_str), Some("demux"));
+        assert_eq!(stages.get("1").map(String::as_str), Some("dec_in+dec_out"));
+        assert_eq!(
+            stages.get("2").map(String::as_str),
+            Some(""),
+            "a slot without probes says so"
+        );
+        assert_eq!(stages.get("8").map(String::as_str), Some("dec_out"));
         assert!(
             text.contains("# stream pad8 not traced: all 8 stream slots are in use"),
             "{text}"
@@ -1939,7 +2012,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let t = Trace::new(64, tick);
         let w = t.start_writer(&path).unwrap();
-        t.select(Selected::Id("video-1".into()));
+        t.select(Selected::Id("video-1".into()), Some(false));
         std::thread::sleep(Duration::from_millis(250));
         let late = t.stream_slot(
             "qtdemux0:video_1".into(),
@@ -1960,6 +2033,10 @@ mod tests {
             "{text}"
         );
         assert!(rows_of(&text, "stream_id")[0][14] == "video-1");
+        assert!(
+            rows_of(&text, "slot").iter().any(|c| c[15] == "0"),
+            "the late slot's stage row"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
