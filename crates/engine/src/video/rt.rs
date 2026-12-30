@@ -92,7 +92,7 @@ impl fmt::Display for RtOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtSetup {
     /// The scheduling policy: `SCHED_FIFO` directly, or `SCHED_RR` through
-    /// `rtkit` (D-074); [`RtSetup::sched`] says which was asked for.
+    /// `rtkit` (D-075); [`RtSetup::sched`] says which was asked for.
     pub fifo: RtOutcome,
     pub pin: RtOutcome,
     pub lock_memory: RtOutcome,
@@ -122,7 +122,7 @@ impl fmt::Display for RtSetup {
 }
 
 /// Applies the `[rt]` settings to the calling thread: `SCHED_FIFO` at the
-/// configured priority (or `SCHED_RR` through `rtkit`, D-074), CPU pinning,
+/// configured priority (or `SCHED_RR` through `rtkit`, D-075), CPU pinning,
 /// and `mlockall` at most once per process (every later caller sees the
 /// first outcome). Nothing here panics; the caller decides whether a
 /// refusal is fatal (`rt.require`).

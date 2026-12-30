@@ -52,7 +52,7 @@
 //! socket = "/tmp/notele-video-1.sock"   # omit = no control socket
 //!
 //! [rt]
-//! policy = "none"             # "none" | "fifo" | "rtkit" (SCHED_RR through rtkit, no root; D-074)
+//! policy = "none"             # "none" | "fifo" | "rtkit" (SCHED_RR through rtkit, no root; D-075)
 //! priority = 70               # fifo or rtkit priority 1..=99 (rtkit grants at most its MaxRealtimePriority, 20 on Ubuntu)
 //! cpus = []                   # pin RT threads to these CPUs (Linux only)
 //! lock_memory = false         # mlockall at start (Linux only)
@@ -130,7 +130,7 @@ pub enum RtPolicy {
     None,
     Fifo,
     /// `SCHED_RR` granted by `rtkit` over D-Bus: no capability, no limits.conf
-    /// (D-074).
+    /// (D-075).
     Rtkit,
 }
 

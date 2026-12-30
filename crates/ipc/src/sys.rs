@@ -181,7 +181,7 @@ pub fn lock_memory() -> Result<(), io::Error> {
 }
 
 /// The kernel thread id of the calling thread (`gettid`), the id `rtkit`
-/// takes (D-074). Linux only; elsewhere `ErrorKind::Unsupported`.
+/// takes (D-075). Linux only; elsewhere `ErrorKind::Unsupported`.
 pub fn current_thread_id() -> Result<u64, io::Error> {
     #[cfg(target_os = "linux")]
     {
@@ -196,13 +196,13 @@ pub fn current_thread_id() -> Result<u64, io::Error> {
 }
 
 /// The effective user id of the process (`geteuid`), which a D-Bus
-/// `EXTERNAL` login names (D-074).
+/// `EXTERNAL` login names (D-075).
 pub fn effective_uid() -> u32 {
     // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
     unsafe { libc::geteuid() }
 }
 
-/// Sets `RLIMIT_RTTIME` of the process, soft and hard, to `micros` (D-074):
+/// Sets `RLIMIT_RTTIME` of the process, soft and hard, to `micros` (D-075):
 /// the CPU time a real-time thread may use without a blocking system call
 /// before the kernel sends `SIGXCPU`, then `SIGKILL`. `rtkit` grants
 /// real-time scheduling only to a process whose limit is at or below its
@@ -233,7 +233,7 @@ pub fn set_rt_time_limit(micros: u64) -> Result<(), io::Error> {
 }
 
 /// The calling thread's scheduling policy and priority, read back with
-/// `sched_getscheduler` and `sched_getparam` (D-074: what `rtkit` actually
+/// `sched_getscheduler` and `sched_getparam` (D-075: what `rtkit` actually
 /// granted). The policy as the kernel's number (`SCHED_OTHER` 0, `SCHED_FIFO`
 /// 1, `SCHED_RR` 2, without `SCHED_RESET_ON_FORK`). Linux only; elsewhere
 /// `ErrorKind::Unsupported`.

@@ -166,12 +166,14 @@
 #              §17.1) to <case>/render-records.csv when it ends with its
 #              core (`notele-render --records`). A render that is killed or
 #              restarted writes none, and a later render of the same case
-#              replaces the file, so it is meant for the idle case (D-074).
+#              replaces the file, so it is meant for the idle case (D-075).
 #              Measurement only: no round's rule or verdict reads it
-#   --rt       the live path's scheduling (SPEC §3.4, D-074): none (the
+#   --rt       the live path's scheduling (SPEC §3.4, D-075): none (the
 #              default, as before) or rtkit: the core's `[rt] policy =
 #              "rtkit"` at priority 20 (rtkit's ceiling on Ubuntu) and the
-#              render's `--rt-priority 10`, SCHED_RR without root.
+#              render's `--rt-priority 10`, SCHED_RR without root; with
+#              --input ndi also the NDI receiver's ndir:video and ndisrc:src
+#              at 19 (`[rt] input_threads`).
 #              rtkit answers only a process of a user with a local session,
 #              so it takes effect with --systemd (the user's units); from
 #              an ssh login the processes log the refusal and run as before
@@ -250,7 +252,7 @@ case "$loop_layout" in cycle|stream) ;; *) echo "crash-test: --loop-layout: cycl
 case "$output_kind" in auto|null|file) ;; *) echo "crash-test: --output-kind: auto, null or file" >&2; exit 2 ;; esac
 case "$input" in file|ndi) ;; *) echo "crash-test: --input: file or ndi" >&2; exit 2 ;; esac
 case "$rt" in none|rtkit) ;; *) echo "crash-test: --rt: none or rtkit" >&2; exit 2 ;; esac
-# D-074: the core's capture, mix and output threads above the render's.
+# D-075: the core's capture, mix and output threads above the render's.
 RT_CORE_PRIORITY=20 RT_RENDER_PRIORITY=10
 cases=""
 for g in $(echo "${only:-default}" | tr ',' ' '); do
@@ -437,7 +439,7 @@ log "crash-test: run $run_id, attempt $attempt, $(git -C "$repo" rev-parse --sho
 log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
 [ "$output_kind" = auto ] || log "  output kind $output_kind for every case (forced, D-071 h; the baseline still runs)"
 log "  input $input$([ "$input" = ndi ] && echo " (NDI runtime $ndi_dir)"); input trace $([ "$trace" -eq 1 ] && echo "on (<case>/input-trace.csv)" || echo off)"
-[ "$rt" = none ] || log "  live-path scheduling: rtkit SCHED_RR, core $RT_CORE_PRIORITY, render $RT_RENDER_PRIORITY (D-074)"
+[ "$rt" = none ] || log "  live-path scheduling: rtkit SCHED_RR, core $RT_CORE_PRIORITY, render $RT_RENDER_PRIORITY (D-075)"
 if [ "$input" = file ]; then
   if [ "$loop_layout" = cycle ]; then
     log "  loop layout cycle (D-071): $loop_file on tmpfs, $tmpfs_free_mb MB free there, about $tmpfs_need_mb MB needed"

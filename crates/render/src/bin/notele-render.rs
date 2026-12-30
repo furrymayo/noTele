@@ -10,7 +10,7 @@
 //! ```
 //!
 //! `--rt-priority`: the render thread asks `rtkit` for `SCHED_RR` at that
-//! priority (SPEC §3.4, D-074); refused, it runs at normal priority.
+//! priority (SPEC §3.4, D-075); refused, it runs at normal priority.
 //!
 //! Exit status: 0 when the video core stopped (or `--frames` was reached),
 //! 1 on a setup or ring error, 2 on a usage error.
@@ -144,7 +144,7 @@ fn main_inner(a: Args) -> Result<(), String> {
     opts.scene = scene;
     opts.frames = a.frames;
     let stop = AtomicBool::new(false);
-    // The render thread's scheduling (SPEC §3.4, D-074): SCHED_RR through
+    // The render thread's scheduling (SPEC §3.4, D-075): SCHED_RR through
     // rtkit, below the video core's threads, so CPU load beside the live
     // path does not take the render's frame window. Never fatal: a render
     // that did not get it runs at normal priority and may be late, which

@@ -1,4 +1,4 @@
-//! Real-time scheduling through `rtkit` without root (D-074): a minimal,
+//! Real-time scheduling through `rtkit` without root (D-075): a minimal,
 //! blocking D-Bus client for exactly the calls the live path needs,
 //! `org.freedesktop.RealtimeKit1.MakeThreadRealtimeWithPID` and
 //! `MakeThreadHighPriorityWithPID`, on the system bus.
@@ -75,7 +75,7 @@ pub fn make_thread_high_priority(pid: u64, tid: u64, nice: i32) -> io::Result<()
 }
 
 /// Asks `rtkit` for `SCHED_RR` at `priority` for the calling thread, then
-/// reads the thread's policy back (D-074). Lowers the process's
+/// reads the thread's policy back (D-075). Lowers the process's
 /// `RLIMIT_RTTIME` to [`RT_TIME_LIMIT_US`] first, once per process. `Ok`
 /// only when the thread now runs `SCHED_RR` at `priority`. Linux only;
 /// elsewhere `ErrorKind::Unsupported`.
