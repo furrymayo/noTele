@@ -171,8 +171,9 @@
 #   --rt       the live path's scheduling (SPEC §3.4, D-075): none (the
 #              default, as before) or rtkit: the core's `[rt] policy =
 #              "rtkit"` at priority 20 (rtkit's ceiling on Ubuntu) and the
-#              render's `--rt-priority 10` with the NVIDIA driver's per-frame
-#              thread `--rt-thread "[vkps] Update"` at 9, SCHED_RR without
+#              render's `--rt-priority 10` with the NVIDIA driver threads the
+#              frame loop waits on, `--rt-thread "[vkps] Update"` and
+#              `--rt-thread "[vkrt] Analysis"`, at 9, SCHED_RR without
 #              root; with
 #              --input ndi also the NDI receiver's ndir:video and ndisrc:src
 #              at 19 (`[rt] input_threads`).
@@ -551,7 +552,7 @@ priority = $RT_CORE_PRIORITY"
     # The NDI receiver's own threads (D-075), one step below the core's.
     [ "$input" != ndi ] || rt_toml="$rt_toml
 input_threads = [\"ndir:video\", \"ndisrc:src\"]"
-    render_rt_arg=", \"--rt-priority\", \"$RT_RENDER_PRIORITY\", \"--rt-thread\", \"[vkps] Update\""
+    render_rt_arg=", \"--rt-priority\", \"$RT_RENDER_PRIORITY\", \"--rt-thread\", \"[vkps] Update\", \"--rt-thread\", \"[vkrt] Analysis\""
   fi
   cat > "$out/config/video-1.toml" <<EOF
 channel = 1

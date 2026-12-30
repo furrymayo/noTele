@@ -14,8 +14,8 @@
 //! `--rt-thread` (repeatable; needs `--rt-priority` of at least 2): threads
 //! of this process the render does not create, by name (`comm`), get
 //! `SCHED_RR` at that priority minus one from a non-real-time watcher (on
-//! the first-use workstation the NVIDIA driver's per-frame thread,
-//! `[vkps] Update`). Never the image loader: a long decode would trip
+//! the first-use workstation the NVIDIA driver threads the frame loop waits
+//! on, `[vkps] Update` and `[vkrt] Analysis`). Never the image loader: a long decode would trip
 //! rtkit's CPU limit for real-time threads.
 //!
 //! Exit status: 0 when the video core stopped (or `--frames` was reached),
