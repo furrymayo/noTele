@@ -1,5 +1,5 @@
 //! The range check and the recovery check of `eval camera-motion` (card
-//! MB-06a; docs/ACCEPTANCE.md §11.4; D-073).
+//! MB-06a; docs/ACCEPTANCE.md §11.4; D-076).
 //!
 //! **Range check** (a report, never an exit code): per judged row of the
 //! model file, the measured value, the range and `inside`, `outside` or
@@ -11,7 +11,7 @@
 //! realised ones where the model draws (return offsets through the same
 //! spread estimator, shake and shimmer RMS over the judged frames, the
 //! corrections of the matched holds); frequencies and the correlation
-//! length are the model's parameters. Tolerances (D-073, unchanged from the
+//! length are the model's parameters. Tolerances (D-076, unchanged from the
 //! card):
 //!
 //! | quantity | bound |

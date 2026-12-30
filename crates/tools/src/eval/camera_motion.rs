@@ -1,5 +1,5 @@
 //! `notele-tools eval camera-motion` (card MB-06a; docs/ACCEPTANCE.md
-//! §11.4 "Camera-motion report"; docs/DECISIONS.md D-073): measures any
+//! §11.4 "Camera-motion report"; docs/DECISIONS.md D-076): measures any
 //! clip's per-frame motion against reference frames picked from the clip,
 //! with no calibration, segments it, and reports where it falls on the
 //! `SYN-BSB-OPCAM` ranges of the motion model file. On a `synth motion`
@@ -150,7 +150,7 @@ pub enum Input {
     Video(PathBuf),
 }
 
-/// Classifies the input and decides its label (the label rule, D-073).
+/// Classifies the input and decides its label (the label rule, D-076).
 pub fn classify(a: &Args) -> Result<(Input, String), String> {
     let p = &a.input;
     let synthetic_only = |what: &str| -> Result<String, String> {

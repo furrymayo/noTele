@@ -1,5 +1,5 @@
 //! The operated-camera motion model file (card MB-06a;
-//! `data/motion/cf-operated.toml`, docs/ACCEPTANCE.md §11.1, D-073).
+//! `data/motion/cf-operated.toml`, docs/ACCEPTANCE.md §11.1, D-076).
 //!
 //! The committed file is embedded as the default ([`DEFAULT_MODEL`]);
 //! `--model-file` replaces it and `--param <group>.<name>=<value>` overrides
@@ -21,7 +21,7 @@ pub const DEFAULT_MODEL_PATH: &str = "data/motion/cf-operated.toml";
 pub const MODEL_FORMAT: &str = "notele-opcam-model";
 /// The model names `--model` accepts.
 pub const MODEL_NAMES: [&str; 1] = ["cf-operated"];
-/// The parameter groups, in sweep order (D-073).
+/// The parameter groups, in sweep order (D-076).
 pub const MOTION_GROUPS: [&str; 6] = [
     "reframe",
     "zoom",

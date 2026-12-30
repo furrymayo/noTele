@@ -524,7 +524,7 @@ fn project(m: &[f64], j: &[[f64; 4]], inv: &[[f64; 4]; 4]) -> Vec<f64> {
     out
 }
 
-/// Fits the shimmer to residual fields (D-073). The patch window averages
+/// Fits the shimmer to residual fields (D-076). The patch window averages
 /// the field, so the model is a patch-averaged Gaussian covariance
 /// ([`averaged_corr`], box of side `patch_px`) per axis, `sigma^2 g(r)`,
 /// pushed through the same unweighted similarity fit the residuals came

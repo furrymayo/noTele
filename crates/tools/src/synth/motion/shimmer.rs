@@ -1,4 +1,4 @@
-//! Heat shimmer (card MB-06a, D-073): a local, time-varying warp in image
+//! Heat shimmer (card MB-06a, D-076): a local, time-varying warp in image
 //! coordinates.
 //!
 //! Per image axis `c`, `d_c(p, t) = (D / sqrt 2) sqrt(2 / M) sum_m cos(k_m .

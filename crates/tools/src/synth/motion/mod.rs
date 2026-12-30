@@ -1,6 +1,6 @@
 //! `notele-tools synth motion`: operated-camera motion models over the
 //! existing synthetic generator (card MB-06a; docs/ACCEPTANCE.md §11.1
-//! `SYN-BSB-OPCAM`; docs/DECISIONS.md D-073). Synthetic: every output is
+//! `SYN-BSB-OPCAM`; docs/DECISIONS.md D-076). Synthetic: every output is
 //! labelled so.
 //!
 //! - [`model`]: the model file (`data/motion/cf-operated.toml`), the one

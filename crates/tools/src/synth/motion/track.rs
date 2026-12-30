@@ -1,4 +1,4 @@
-//! The operated camera's track (card MB-06a, D-073): a fixed head, a
+//! The operated camera's track (card MB-06a, D-076): a fixed head, a
 //! timeline of holds and moves between framings, the operator's corrections,
 //! the returns' random walk, long-lens shake and the optional whip and cut.
 //!

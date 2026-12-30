@@ -2244,3 +2244,51 @@ All three PASSED their one idle round. Moving only the CPUs a thread runs on bro
 **Harness output selection:** `auto` chose `file` in file-cycle-a because its baseline judges output timing only, and with this encoder the output's timing passes while the render does not keep up (the file sink drops encoder frames off the output thread, D-041 b). On this host `auto` is close to a coin toss: one flagged frame in the baseline makes it choose `null`. D-073 records the proposed selection rule; it is not implemented here, and the D-071 proofs, which forced `null`, are unaffected.
 
 **Implemented by card t_370d0d6a (2026-12-30):** `auto` now also needs the render's layer used on at least 80 % of the baseline's output frames (D-073 a); under that figure it chooses `null`, and `output-kind.txt` and the summary give the share and the reason. A forced `--output-kind file` under that figure gets one `WARNING:` line in the summary (D-073 c). This changes the harness's choice of output and the labels only. No gate, threshold or round verdict changed, and nothing was run on the first-use workstation for it. The proof is `crash-test-report-selftest.py`, which passes on Python 3.9 and 3.15; 9 of its checks fail against `main`'s report.
+
+
+## MB-06a: operated-camera motion models and the camera-motion report (D-076, 2026-12-30)
+
+**Synthetic developer evidence only** (D-072: nothing here is about the real CF camera; MB-06 measures that at deployment). Worker host (shared Mac), release build of this card's branch, scratch output, half raster (960 x 540), seed 1.
+
+- **Built.** `synth motion` (`data/motion/cf-operated.toml`; one clip, `--sweep`, `--stand-in`; MANIFEST.json with checksums; `synth verify` on it) and `eval camera-motion` (any clip, references from the clip, segmentation, the §11.4 quantities, the range check, recovery against truth on synth clips). Pixel quantities are 1080p-equivalent.
+- **Legacy output unchanged:** `synth --frames 6 --motion mixed --occluders 2 --seed 7` and `synth --preset bb-ncaa --floor hardwood --frames 4 --seed 3`: `clip.mov`, `truth.jsonl`, `clip.json` byte-identical to main's binary.
+- **Smoke: `--sweep all` (31 clips), rendered and measured one axis at a time** (renders deleted after each axis to stay under the scratch budget; the per-clip `camera-motion.json` files are kept in scratch for franky). Every clip passes every recovery check (exit 0 on every axis). Render 813 s in total, measurement 2323 s; 0.73 GB per 9.1 s clip (corrections L4: 11.1 s), 21.7 GB for the 31 clips (peak 3.5 GB per axis in scratch). Per clip: the axis's judged parameters (generated -> measured; the generated value is the realised one where the model draws, D-076 h), the per-frame errors and the label agreement:
+
+| clip | judged parameters: generated -> measured | per-frame pan / tilt RMS px | labels | recovery |
+|---|---|---|---|---|
+| corrections/L0 | drift_px 0.000->0.000; rate_px_s 0.000->0.000; zoom_creep 0.000->0.031 | 0.037 / 0.018 | 1.000 | ok |
+| corrections/L1 | drift_px 7.500->7.640; rate_px_s 10.000->9.892; zoom_creep 0.250->0.243 | 0.043 / 0.015 | 1.000 | ok |
+| corrections/L2 | drift_px 15.000->15.244; rate_px_s 20.000->19.760; zoom_creep 0.500->0.517 | 0.052 / 0.013 | 1.000 | ok |
+| corrections/L3 | drift_px 22.500->22.427; rate_px_s 30.000->30.072; zoom_creep 0.750->0.750 | 0.052 / 0.013 | 1.000 | ok |
+| corrections/L4 | drift_px 30.000->30.141; rate_px_s 40.000->39.823; zoom_creep 1.000->0.962 | 0.049 / 0.029 | 1.000 | ok |
+| reframe/L0 | pan_offset_ft 0.000->0.004; tilt_offset_ft 0.000->0.004 | 0.086 / 0.026 | 1.000 | ok |
+| reframe/L1 | pan_offset_ft 2.000->1.993; tilt_offset_ft 0.500->0.499 | 0.040 / 0.023 | 1.000 | ok |
+| reframe/L2 | pan_offset_ft 4.000->3.989; tilt_offset_ft 1.000->0.999 | 0.096 / 0.021 | 1.000 | ok |
+| reframe/L3 | pan_offset_ft 6.000->5.992; tilt_offset_ft 1.500->1.506 | 0.046 / 0.050 | 1.000 | ok |
+| reframe/L4 | pan_offset_ft 8.000->7.997; tilt_offset_ft 2.000->2.007 | 0.053 / 0.024 | 1.000 | ok |
+| return/L0 | spread_pan_tilt_fw 0.000->0.014; spread_zoom 0.000->0.053 | 0.061 / 0.017 | 1.000 | ok |
+| return/L1 | spread_pan_tilt_fw 1.676->1.684; spread_zoom 1.504->1.501 | 0.039 / 0.024 | 1.000 | ok |
+| return/L2 | spread_pan_tilt_fw 1.105->1.099; spread_zoom 2.054->2.045 | 0.059 / 0.015 | 1.000 | ok |
+| return/L3 | spread_pan_tilt_fw 3.024->3.027; spread_zoom 3.831->3.815 | 0.063 / 0.038 | 1.000 | ok |
+| return/L4 | spread_pan_tilt_fw 3.980->3.982; spread_zoom 2.775->2.746 | 0.039 / 0.026 | 1.000 | ok |
+| shake/L0 | amplitude_px 0.155->0.161; frequency_hz n/j | 0.060 / 0.026 | 1.000 | ok |
+| shake/L1 | amplitude_px 0.767->0.778; frequency_hz 4.500->4.393 | 0.038 / 0.026 | 1.000 | ok |
+| shake/L2 | amplitude_px 1.485->1.489; frequency_hz 8.000->7.995 | 0.044 / 0.024 | 1.000 | ok |
+| shake/L3 | amplitude_px 2.278->2.257; frequency_hz 11.500->11.498 | 0.046 / 0.036 | 1.000 | ok |
+| shake/L4 | amplitude_px 2.970->2.929; frequency_hz 15.000->13.498 | 0.042 / 0.017 | 1.000 | ok |
+| shimmer/L0 | displacement_px 0.000->0.021; correlation_px n/j; frequency_hz n/j | 0.008 / 0.014 | 1.000 | ok |
+| shimmer/L1 | displacement_px 0.376->0.353; correlation_px 65.000->54.263; frequency_hz 1.625->1.621 | 0.037 / 0.022 | 1.000 | ok |
+| shimmer/L2 | displacement_px 0.739->0.688; correlation_px 110.000->105.606; frequency_hz 2.750->2.731 | 0.043 / 0.027 | 1.000 | ok |
+| shimmer/L3 | displacement_px 1.111->0.990; correlation_px 155.000->135.560; frequency_hz 3.875->3.764 | 0.086 / 0.024 | 1.000 | ok |
+| shimmer/L4 | displacement_px 1.543->1.455; correlation_px 200.000->189.115; frequency_hz 5.000->4.824 | 0.116 / 0.024 | 1.000 | ok |
+| zoom/L0 | framing_width_ft.R 12.000->11.995; framing_width_ft.L 12.000->12.004; step 1.000->0.999 | 0.051 / 0.022 | 1.000 | ok |
+| zoom/L1 | framing_width_ft.R 19.845->19.855; framing_width_ft.L 15.876->15.879; step 1.250->1.250 | 0.050 / 0.015 | 1.000 | ok |
+| zoom/L2 | framing_width_ft.R 28.782->28.780; framing_width_ft.L 19.188->19.185; step 1.500->1.500 | 0.066 / 0.035 | 1.000 | ok |
+| zoom/L3 | framing_width_ft.R 38.694->38.688; framing_width_ft.L 22.111->22.102; step 1.750->1.750 | 0.039 / 0.031 | 1.000 | ok |
+| zoom/L4 | framing_width_ft.R 49.497->49.521; framing_width_ft.L 24.749->24.752; step 2.000->2.001 | 0.043 / 0.038 | 1.000 | ok |
+| joint-worst | pan_offset_ft 8.000->7.990; tilt_offset_ft 2.000->2.004; framing_width_ft.R 49.497->49.485; framing_width_ft.L 24.749->24.756; step 2.000->1.999; spread_pan_tilt_fw 2.734->2.743; spread_zoom 4.554->4.519; drift_px 30.000->29.990; rate_px_s 47.124->47.107; zoom_creep 1.000->1.016; amplitude_px 3.021->2.987; frequency_hz 15.000->16.453; displacement_px 1.501->1.452; correlation_px 20.000->32.931; frequency_hz 5.000->5.019 | 0.138 / 0.035 | 1.000 | ok |
+
+- **Tolerances:** as card MB-06a, except the shimmer correlation length (30 % or 15 px; D-076 h). Shake frequency at L4: 15 -> 13.5 Hz (inside 15 %).
+- **Tests:** `cargo test -p notele-tools -- synth::motion eval::camera_motion`: 15 tests plus 1 ignored, about 8 s in debug; the end to end on a rendered clip and its H.264 encode is `#[ignore]`d (FFmpeg CLI, about 5 minutes in release) and passed here.
+- **Full smoke and stand-in on `$NOTELE_DATA`: pending (franky).** Expected sizes: `--sweep all` about 22 GB (half raster); `--stand-in` two 21.6 s full-raster clips, about 7.2 GB each.
+- **Not verified:** real camera files (only this card's H.264 encode of a synthetic clip); lighting drift on rendered lighting (MB-03a); the stand-in run end to end through MB-06p's script.

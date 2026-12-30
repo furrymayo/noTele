@@ -552,7 +552,7 @@ Headings only.
   - T-FILEIO on the output;
   - the manifest states every value used;
   - every output labelled `synthetic`.
-- Prove: `cargo test -p notele-tools synth::motion eval::camera_motion`; `cargo run -p notele-tools --release -- synth motion --model cf-operated --sweep all --seed 1 --out "$NOTELE_DATA/synth/opcam-smoke"`; `cargo run -p notele-tools --release -- eval camera-motion "$NOTELE_DATA/synth/opcam-smoke"`.
+- Prove: `cargo test -p notele-tools -- synth::motion eval::camera_motion`; `cargo run -p notele-tools --release -- synth motion --model cf-operated --sweep all --seed 1 --out "$NOTELE_DATA/synth/opcam-smoke"`; `cargo run -p notele-tools --release -- eval camera-motion "$NOTELE_DATA/synth/opcam-smoke"`; the stand-in: `cargo run -p notele-tools --release -- synth motion --model cf-operated --stand-in --seed 1 --out "$NOTELE_DATA/synth/opcam-standin"`.
 - Crates / SPEC: tools (synth, eval) / §6, §7.6, §21.4.
 - After: MB-00 approved. Lane: eng. Effort: about 3 eng-days. Caleb: —
 

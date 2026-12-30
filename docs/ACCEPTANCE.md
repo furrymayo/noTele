@@ -444,4 +444,18 @@ If T-CONFCAL fails at height, MB-04 records a narrower rule in DECISIONS, with t
 - spreads per segment type, the shake and shimmer spectra, and where the clip falls on the `SYN-BSB-OPCAM` ranges;
 - the lighting drift over the recording: for frames that return to a pitch framing, the share of patch-sized regions whose NCC against the clip's first such frame falls below 0.5, against time (a measure of how fast fixed references would go stale; still no calibration needed).
 
-On `SYN-BSB-OPCAM` it must recover the generated parameters within stated tolerances (developer, synthetic). On the first real clips it is the **first real measurement** of the milestone (MB-06). If real motion or lighting drift falls outside a range, the range is widened, the sweep is re-run, and the result is recorded in DECISIONS.
+On `SYN-BSB-OPCAM` it must recover the generated parameters within stated tolerances (developer, synthetic; D-076). Pixel quantities are 1080p-equivalent pixels; each bound is the larger of the absolute and the relative one:
+
+| Quantity (on a `synth motion` clip) | Tolerance |
+|---|---|
+| per-frame pan, tilt on registered hold frames (RMS error against the true image motion) | 0.15 px |
+| per-frame focal ratio; roll (RMS error) | 3e-4; 1e-4 rad |
+| reframe offsets | 0.05 ft or 2 % |
+| framing widths; zoom step | 1 % |
+| return spread (pan/tilt, zoom), against the realised offsets through the same estimator | 0.1 % of frame width or 10 % |
+| correction drift; peak rate; zoom creep | 1 px or 10 %; 3 px/s or 15 %; 0.1 percentage point |
+| shake amplitude; frequency (from 0.3 px) | 0.15 px or 15 %; 0.5 Hz or 15 % |
+| shimmer displacement; correlation length and frequency (from 0.2 px) | 0.1 px or 25 %; 30 % or 15 px (D-076), 0.3 Hz or 25 % |
+| segment labels on unambiguous frames | >= 95 % agreement |
+
+**Label rule.** The report on the generator's output is labelled `synthetic` (`--label real` is refused); any other input, a camera file, needs `--label synthetic|real` and is never assumed real (D-076). On the first real clips it is the **first real measurement** of the milestone (MB-06). If real motion or lighting drift falls outside a range, the range is widened, the sweep is re-run, and the result is recorded in DECISIONS.

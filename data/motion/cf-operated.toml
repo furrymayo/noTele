@@ -1,5 +1,5 @@
 # The operated centre-field camera's motion model (card MB-06a; docs/ACCEPTANCE.md
-# §11.1 `SYN-BSB-OPCAM`; docs/DECISIONS.md D-073). Synthetic: assumed ranges, not
+# §11.1 `SYN-BSB-OPCAM`; docs/DECISIONS.md D-076). Synthetic: assumed ranges, not
 # measured; MB-06 re-tunes them on the first real clips.
 #
 # This file is the one source of truth for the model. `notele-tools synth motion`

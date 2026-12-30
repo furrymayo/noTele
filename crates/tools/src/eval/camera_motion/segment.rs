@@ -1,4 +1,4 @@
-//! Segmentation of a clip's trajectory (card MB-06a, D-073): hold,
+//! Segmentation of a clip's trajectory (card MB-06a, D-076): hold,
 //! reframe, return, whip and cut. One function, [`label`], labels the
 //! measured trajectory and the ground truth's alike.
 //!
@@ -335,7 +335,7 @@ pub fn label(track: &Track, dt: f64) -> Segmentation {
     }
 }
 
-/// The frames that score the labels (D-073): not within 3 frames of a
+/// The frames that score the labels (D-076): not within 3 frames of a
 /// truth label boundary and with a truth speed not within a factor 1.5 of
 /// a threshold.
 pub fn unambiguous(truth: &Segmentation) -> Vec<bool> {
