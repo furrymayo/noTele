@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""scripts/hil/rt-fault-report-selftest.py: rt-fault-report.py, rt-sampler.py
+and fault-inject-probe.sh on synthetic run directories, a stand-in control
+API and stand-in binaries (D-075 qualification). Standard library only; any
+host (`python3 scripts/hil/rt-fault-report-selftest.py`).
+
+expected: spin over 200 ms SIGXCPU then a kill; over 100 up to 200 SIGXCPU
+only; 100 or less, sleep of any length and duty bursts of 90 ms neither;
+borderline values said so; no fault neither.
+
+Runs: a render spin (SIGXCPU, the supervisor's exit signal 9, spawn, ready,
+graphics back from frames.csv; SIGXCPU-to-kill gap); a core spin (systemd's
+"Main process exited, code=killed, status=9/KILL", T-VCORE first heartbeat
+and frame from sample.csv, never T-CRASH); a core sleep (armed and ran, no
+SIGXCPU: yes; control latency before and during from the ran line); a sleep
+with a SIGXCPU, a sleep without its ran line, a never-armed trigger, a
+missing journal, a 150 ms spin that killed, another process dying: each
+`matches: no` with the reason; a 150 ms spin with SIGXCPU and ran: yes; a
+duty run's latency over its whole window; deaths after the window's end
+(the target's stop) not counted; channel.rt transitions, xcpu and refusals;
+the supervisor's NRestarts delta and a watchdog line; a planned NDI
+reconnect (new tids, RR and granted times, kept threads, refusals from the
+state and the journal); rt-sched.csv deltas; the CLI's exit codes and JSON;
+--summary-note above the verdict, idempotent, a run before `rt` untouched.
+
+rt-sampler.py: ps lines with spaces in comm, sched files of both kernel
+spellings and without schedstats, a stand-in /proc tree, and `watch` against
+a stand-in control (the token sent as a header, /health latency rows,
+channel.rt per second, a SIGTERM end).
+
+fault-inject-probe.sh: a refusing core or render, a core or render from
+before the settings, accepting binaries and a missing one (stand-in
+binaries; a stand-in `timeout` where the host has none).
+"""
+import csv
+import http.server
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.join(HERE, "rt-fault-report.py")
+SAMPLER = os.path.join(HERE, "rt-sampler.py")
+PROBE = os.path.join(HERE, "fault-inject-probe.sh")
+failures = 0
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+R = load("rt_fault_report", TOOL)
+S = load("rt_sampler", SAMPLER)
+
+
+def check(cond, what, detail=""):
+    global failures
+    if cond:
+        print(f"rt-fault-report-selftest: ok: {what}")
+    else:
+        failures += 1
+        print(f"rt-fault-report-selftest: FAIL: {what}" + (f"\n{detail}" if detail else ""))
+
+
+MS = 1_000_000
+W0 = 500_000 * MS             # the idle window's start
+TRIG = W0 + 20_000 * MS       # the trigger, 20 s in
+W1 = W0 + 60_000 * MS         # the window's end
+P = 1001 * 1_000_000_000 // 60000
+SAMPLE_HEAD = ["mono_ns", "role", "pid", "run", "state", "count", "last_frame", "at"] + [f"c{k}" for k in range(16)]
+
+
+def jline(t_ns, unit, msg):
+    return {"__MONOTONIC_TIMESTAMP": str(t_ns // 1000), "_SYSTEMD_USER_UNIT": unit, "MESSAGE": msg}
+
+
+def core(t, msg):
+    return jline(t, "notele-video@1.service", f"notele-video: rt: {msg}")
+
+
+def ren(t, msg):
+    return jline(t, "notele-supervisor.service", f"notele-render: rt: {msg}")
+
+
+def build(d, fault="core:mix:spin:300", rt="rtkit", journal=(), events=(), frames=None, sample=None, latency=None,
+          state=None, threads=None, sched=None, watchdog=None, reconnect=None, trigger_left="0", omit=(), manifest_extra=None):
+    cdir = os.path.join(d, "cases", "idle")
+    os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
+    m = {"cases": ["idle"], "rounds": 1, "rt": rt, "rt_required": rt == "rtkit",
+         "rt_fault": {"spec": fault, "target": fault.split(":")[0], "at_s": 20} if fault else None,
+         "ndi_reconnect": {"at_s": 20, "gap_s": 5} if reconnect else None}
+    m.update(manifest_extra or {})
+    with open(os.path.join(d, "manifest.json"), "w") as f:
+        json.dump(m, f)
+    with open(os.path.join(d, "summary.txt"), "w") as f:
+        f.write("T-CRASH\nidle  1  0\n\nPASS: all 1 rounds\n")
+    with open(os.path.join(cdir, "rounds-raw.csv"), "w") as f:
+        f.write("case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,attempt,note\n")
+        f.write(f"idle,1,{W0},{W1},,300,400,100,0,200,1,1,x,\n")
+    if fault and "fault.txt" not in omit:
+        tgt = fault.split(":")
+        with open(os.path.join(cdir, "fault.txt"), "w") as f:
+            f.write(f"target={tgt[0]}\nspec={fault}\nat_s=20\nidle_start_ns={W0}\ntrigger_ns={TRIG}\ntrigger_left_at_end={trigger_left}\n")
+    if "journal" not in omit:
+        with open(os.path.join(cdir, "journal-rt.json"), "w") as f:
+            for e in journal:
+                f.write(json.dumps(e) + "\n")
+    if "events" not in omit:
+        with open(os.path.join(cdir, "supervisor-events.jsonl"), "w") as f:
+            for e in events:
+                f.write(json.dumps(e) + "\n")
+    if frames is not None:
+        with open(os.path.join(cdir, "report", "frames.csv"), "w") as f:
+            f.write("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal\n")
+            for k, (t, lr) in enumerate(frames):
+                f.write(f"{k},{k + 4},0,0,{lr},0,0,{t},{t},{t},0,0\n")
+    if sample is not None:
+        with open(os.path.join(cdir, "sample.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(SAMPLE_HEAD)
+            for row in sample:
+                w.writerow(row)
+    if latency is not None:
+        with open(os.path.join(cdir, "control-latency.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["mono_ns", "ms", "status"])
+            w.writerows(latency)
+    if state is not None:
+        with open(os.path.join(cdir, "rt-state.jsonl"), "w") as f:
+            for s in state:
+                f.write(json.dumps(s) + "\n")
+    if threads is not None:
+        with open(os.path.join(cdir, "rt-threads.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["mono_ns", "process", "pid", "tid", "comm", "cls", "rtprio"])
+            w.writerows(threads)
+    if sched is not None:
+        with open(os.path.join(cdir, "rt-sched.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(S.SCHED_HEAD)
+            w.writerows(sched)
+    if watchdog is not None:
+        with open(os.path.join(cdir, "supervisor-watchdog.txt"), "w") as f:
+            f.write(watchdog)
+    if reconnect is not None:
+        with open(os.path.join(cdir, "ndi-reconnect.txt"), "w") as f:
+            f.write("".join(f"{k}={v}\n" for k, v in reconnect.items()))
+    return d
+
+
+def run(*args):
+    p = subprocess.run([sys.executable, TOOL, *args], capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def latency_rows(slow=None):
+    """/health every 100 ms over the window, 2 ms each, `slow` = {(t0, t1): ms}."""
+    rows = []
+    for k in range(600):
+        t = W0 + k * 100 * MS
+        ms = 2.0
+        for (a, b), v in (slow or {}).items():
+            if a <= t < b:
+                ms = v
+        rows.append([t, f"{ms:.3f}", 200 if ms < 2000 else 0])
+    return rows
+
+
+def rt_state(t, state="complete", take_block=None, core_threads=(), xcpu=0):
+    return {"mono_ns": t, "http": 200, "rt": {"state": state, "required": True, "take_block": take_block,
+                                              "core": {"policy": "rtkit", "required": True, "state": state, "threads": list(core_threads),
+                                                       "xcpu": xcpu, "transitions": 1},
+                                              "render": {"policy": "rtkit", "required": True, "state": "complete", "threads": [],
+                                                         "xcpu": 0, "transitions": 1}}}
+
+
+def test_expected():
+    E = R.expected
+    f = lambda mode, ms, for_ms=None: {"mode": mode, "ms": ms, "for_ms": for_ms}  # noqa: E731
+    cases = [
+        (f("spin", 300), True, True, ""), (f("spin", 201), True, True, ""), (f("spin", 200), True, False, "borderline"),
+        (f("spin", 150), True, False, ""), (f("spin", 100), False, False, "borderline"), (f("spin", 50), False, False, ""),
+        (f("sleep", 500), False, False, "blocks"), (f("sleep", 150), False, False, "blocks"),
+        (f("duty", 90, 30000), False, False, "duty bursts"), (f("duty", 250, 5000), True, True, "duty bursts"),
+    ]
+    for spec, x, k, word in cases:
+        e = E(spec)
+        check(e["sigxcpu"] == x and e["kill"] == k and word in e["text"],
+              f"expected {spec['mode']} {spec['ms']}: sigxcpu {x}, kill {k} ({e['text']})")
+    e = E(None)
+    check(not e["sigxcpu"] and not e["kill"] and "no fault" in e["text"], "expected with no fault: neither")
+    pf = R.parse_fault({"spec": "render:duty:90:30000", "trigger_ns": "5"}, {})
+    check(pf["target"] == "render" and pf["thread"] == "frame" and pf["for_ms"] == 30000 and pf["trigger_ns"] == 5, f"parse_fault render duty ({pf})")
+    pf = R.parse_fault(None, {"rt_fault": {"spec": "core:out:spin:300"}})
+    check(pf["thread"] == "out" and pf["trigger_ns"] is None, "parse_fault from the manifest alone: no trigger time")
+    check(R.parse_fault(None, {})is None and R.parse_fault({"spec": "core:x:spin:1"}, {}).get("error"), "parse_fault: none, and a bad spec")
+
+
+def render_spin(d, **kw):
+    journal = [ren(TRIG + 5 * MS, "fault: armed spin 300 ms on frame"), ren(TRIG + 105 * MS, "SIGXCPU: real-time CPU soft limit"),
+               jline(W1 + 2000 * MS, "notele-video@1.service", "notele-video@1.service: Main process exited, code=killed, status=15/TERM")]
+    events = [{"t_ns": W0 - 10_000 * MS, "event": "spawn", "role": "render", "pid": 300},
+              {"t_ns": TRIG + 205 * MS, "event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 9"},
+              {"t_ns": TRIG + 215 * MS, "event": "spawn", "role": "render", "pid": 301},
+              {"t_ns": TRIG + 900 * MS, "event": "ready", "role": "render", "pid": 301},
+              {"t_ns": W1 + 1000 * MS, "event": "exit", "role": "render", "pid": 301, "exit": "signal 15"}]
+    frames = []
+    t = TRIG - 1000 * MS
+    while t < TRIG + 3000 * MS:
+        frames.append((t, 0 if t < TRIG + 205 * MS or t >= TRIG + 1500 * MS else 2))
+        t += P
+    return build(d, fault="render:spin:300", journal=kw.pop("journal", journal), events=events, frames=frames,
+                 latency=latency_rows({(TRIG, TRIG + 300 * MS): 40.0}),
+                 watchdog="label=idle-start\nmono_ns=1\nNRestarts=0\nWatchdogUSec=3s\nWatchdogTimestampMonotonic=5\n\n"
+                          "label=idle-end\nmono_ns=2\nNRestarts=0\nWatchdogUSec=3s\n", **kw)
+
+
+def test_runs(d):
+    # Render spin 300: SIGXCPU, killed by the hard limit, restarted.
+    p = render_spin(os.path.join(d, "render-spin"))
+    rc, out = run(p, "--json", os.path.join(d, "rs.json"))
+    rep = json.load(open(os.path.join(d, "rs.json")))
+    check(rc == 0 and "matches: yes" in out and rep["matches"], f"render spin 300: matches yes (rc {rc})", out)
+    check(rep["death"]["process"] == "notele-render" and rep["death"]["signal"] == "9" and rep["death"]["source"] == "supervisor-events.jsonl",
+          "render spin: the death is the supervisor's exit, signal 9")
+    check(abs(rep["warning_to_kill_ms"] - 100.0) < 0.01, f"render spin: SIGXCPU to kill 100 ms ({rep['warning_to_kill_ms']})")
+    r = rep["recovery"]
+    check(r["spawn_ms"] == 10.0 and r["ready_ms"] == 695.0 and r["graphics_back_ms"] is not None and 1290 <= r["graphics_back_ms"] <= 1310,
+          f"render spin: exit -> spawn 10, ready 695, graphics back about 1295 ms ({r})")
+    check(len(rep["deaths"]) == 1, "render spin: the stop's TERMs after the window's end are not deaths of the window")
+    cl = rep["control_latency"]
+    check(cl["before"]["n"] == 200 and cl["before"]["max"] == 2.0 and cl["during"]["max"] == 40.0 and cl["during_source"] == "trigger to death",
+          f"render spin: control latency before 2 ms, during (trigger to death) 40 ms ({cl['before']}, {cl['during']})")
+    check(rep["supervisor"]["nrestarts_delta_window"] == 0 and rep["supervisor"]["watchdog_usec"] == "3s", "render spin: NRestarts delta 0, WatchdogUSec 3s")
+    check("graphics back" in out and "SIGXCPU to kill: 100.0 ms" in out and "expected: spin over 200 ms" in out, "render spin: the text says it")
+
+    # The same without frames.csv: graphics back unavailable, said so.
+    p = render_spin(os.path.join(d, "render-spin-noframes"))
+    os.remove(os.path.join(p, "cases", "idle", "report", "frames.csv"))
+    rc, out = run(p)
+    check("graphics back not measured" in out, "render spin without frames.csv: graphics back unavailable, said so")
+
+    # Core spin 300: systemd's kill, T-VCORE.
+    vid = []
+    for k in range(40):
+        t = TRIG - 1000 * MS + k * 100 * MS
+        if t < TRIG + 205 * MS:
+            vid.append([t, "vid", 100, 7, 1, k, 1000 + k, t - MS] + [0] * 16)
+        elif t >= TRIG + 400 * MS:
+            lf = "" if t < TRIG + 600 * MS else 5
+            vid.append([t, "vid", 200, 8, 1, k, lf, t - MS] + [0] * 16)
+    journal = [core(TRIG + 3 * MS, "fault: armed spin 300 ms on mix"), core(TRIG + 104 * MS, "SIGXCPU: soft"),
+               jline(TRIG + 205 * MS, "notele-video@1.service", "notele-video@1.service: Main process exited, code=killed, status=9/KILL"),
+               jline(TRIG + 206 * MS, "notele-video@1.service", "notele-video@1.service: Failed with result 'signal'.")]
+    p = build(os.path.join(d, "core-spin"), journal=journal, sample=vid, latency=latency_rows())
+    rc, out = run(p, "--json", os.path.join(d, "cs.json"))
+    rep = json.load(open(os.path.join(d, "cs.json")))
+    r = rep["recovery"]
+    check(rc == 0 and rep["death"]["source"] == "journal (systemd)" and rep["death"]["signal"] == "KILL", f"core spin: systemd's kill (rc {rc})", out)
+    check("T-VCORE" in r["label"] and "never T-CRASH" in r["label"] and r["old_pid"] == 100 and r["new_pid"] == 200,
+          f"core spin: recovery labelled T-VCORE, never T-CRASH ({r['label']})")
+    check(r["first_heartbeat_ms"] == 194.0 and r["first_frame_ms"] == 394.0, f"core spin: first heartbeat 194 ms, first frame 394 ms ({r})")
+    check("T-VCORE" in out and "T-CRASH" in out and "first heartbeat 194.0 ms" in out, "core spin: the text labels it")
+
+    # Core sleep 500: neither; latency during from the ran line.
+    ran = core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")
+    sleep_j = [core(TRIG + 5 * MS, "fault: armed sleep 500 ms on mix"), ran]
+    p = build(os.path.join(d, "core-sleep"), fault="core:mix:sleep:500", journal=sleep_j,
+              latency=latency_rows({(TRIG + 100 * MS, TRIG + 300 * MS): 9.0}))
+    rc, out = run(p, "--json", os.path.join(d, "sl.json"))
+    rep = json.load(open(os.path.join(d, "sl.json")))
+    check(rc == 0 and rep["matches"] and not rep["sigxcpu"] and rep["death"] is None, f"core sleep 500: no SIGXCPU, no death, matches yes", out)
+    cl = rep["control_latency"]
+    check(cl["during_source"].startswith("the `ran`") and cl["during"]["n"] == 5 and cl["during"]["max"] == 9.0 and cl["after_5s"]["max"] == 2.0,
+          f"core sleep: latency during from the ran line's start/end ({cl['during']})")
+    check(rep["fault_lines"][1]["kind"] == "ran" and rep["fault_lines"][1]["start_ns"] == TRIG + 10 * MS, "core sleep: the ran line parsed")
+
+    # A sleep with a SIGXCPU: no.
+    p = build(os.path.join(d, "sleep-xcpu"), fault="core:mix:sleep:500", journal=sleep_j + [core(TRIG + 200 * MS, "SIGXCPU: soft")])
+    rc, out = run(p)
+    check(rc == 1 and "sigxcpu: expected no, seen yes" in out, f"core sleep with a SIGXCPU: matches no (rc {rc})")
+    # A sleep without its ran line: not shown to have run.
+    p = build(os.path.join(d, "sleep-noran"), fault="core:mix:sleep:500", journal=sleep_j[:1])
+    rc, out = run(p)
+    check(rc == 1 and "not shown to have run" in out, "core sleep without `ran`: matches no")
+    # The trigger was never taken.
+    p = build(os.path.join(d, "never-armed"), fault="core:mix:sleep:500", journal=[], trigger_left="1")
+    rc, out = run(p)
+    check(rc == 1 and "never armed" in out and "no `rt: fault: armed`" in out, "a trigger left at the end: matches no, never armed")
+    # No journal: never yes.
+    p = build(os.path.join(d, "no-journal"), fault="core:mix:sleep:500", omit=("journal",))
+    rc, out = run(p)
+    check(rc == 1 and "journal-rt.json" in out and "matches: no" in out, "no journal-rt.json: matches no, named")
+    # No fault.txt: no trigger time.
+    p = build(os.path.join(d, "no-fault-txt"), fault="core:mix:sleep:500", journal=sleep_j, omit=("fault.txt",))
+    rc, out = run(p)
+    check(rc == 1 and "the trigger time (fault.txt)" in out, "no fault.txt: the trigger time unavailable, matches no")
+    # Spin 150: SIGXCPU, ran, no kill: yes; with a kill: no.
+    j150 = [core(TRIG + 5 * MS, "fault: armed spin 150 ms on cap"), core(TRIG + 106 * MS, "SIGXCPU: soft"),
+            core(TRIG + 400 * MS, f"fault: ran spin 150 ms on cap: start_ns {TRIG + 6 * MS} end_ns {TRIG + 156 * MS}")]
+    p = build(os.path.join(d, "spin150"), fault="core:cap:spin:150", journal=j150)
+    rc, out = run(p)
+    check(rc == 0 and "SIGXCPU, no kill" in out and "matches: yes" in out, f"spin 150 with SIGXCPU and ran: yes", out)
+    p = build(os.path.join(d, "spin150-kill"), fault="core:cap:spin:150", journal=j150[:2] + [
+        jline(TRIG + 210 * MS, "notele-video@1.service", "notele-video@1.service: Main process exited, code=killed, status=9/KILL")])
+    rc, out = run(p)
+    check(rc == 1 and "kill: expected no, seen yes" in out, "spin 150 that killed: matches no")
+    # Another process dying in the window: no.
+    p = build(os.path.join(d, "other-death"), fault="core:mix:sleep:500", journal=sleep_j,
+              events=[{"t_ns": TRIG + 50 * MS, "event": "exit", "role": "render", "pid": 300, "exit": "signal 9"}])
+    rc, out = run(p)
+    check(rc == 1 and "other deaths in the window: notele-render signal 9" in out, "a render killed during a core fault: matches no, named")
+
+    # Duty 90 for 30 s: latency over the whole duty window.
+    jd = [core(TRIG + 5 * MS, "fault: armed duty 90 ms on mix"),
+          core(TRIG + 30_020 * MS, f"fault: ran duty 90 ms on mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 30_010 * MS}")]
+    p = build(os.path.join(d, "duty"), fault="core:mix:duty:90:30000", journal=jd,
+              latency=latency_rows({(TRIG + 1000 * MS, TRIG + 29_000 * MS): 15.0}))
+    rc, out = run(p, "--json", os.path.join(d, "du.json"))
+    rep = json.load(open(os.path.join(d, "du.json")))
+    cl = rep["control_latency"]
+    check(rc == 0 and cl["during"]["n"] == 300 and cl["during"]["p50"] == 15.0 and cl["before"]["p99"] == 2.0,
+          f"duty 90 for 30 s: during covers the whole duty window, 300 samples at 15 ms ({cl['during']})", out)
+    check(R.parse_fault({"spec": "core:mix:duty:90:30000"}, {})["for_ms"] == 30000 and "duty bursts" in out, "duty: for_ms parsed, the text says bursts")
+
+    # channel.rt transitions, xcpu and refusals; a watchdog line; NRestarts delta.
+    st = [rt_state(W0 + k * 1000 * MS) for k in range(20)]
+    st += [rt_state(TRIG + 300 * MS, "incomplete", "rt_incomplete", xcpu=1,
+                    core_threads=[{"name": "ndir:video", "tid": 0, "want": 19, "outcome": "missing", "detail": ""}])]
+    st += [rt_state(TRIG + 1300 * MS, "starting", "rt_starting"), {"mono_ns": TRIG + 2300 * MS, "http": 0, "rt": None},
+           rt_state(TRIG + 3300 * MS, core_threads=[{"name": "ndir:conn", "tid": 77, "want": 19, "outcome": "refused", "detail": "rate"}]),
+           rt_state(TRIG + 4300 * MS, core_threads=[{"name": "ndir:conn", "tid": 77, "want": 19, "outcome": "refused", "detail": "rate"}])]
+    jw = journal + [jline(TRIG + 900 * MS, "notele-supervisor.service", "notele-supervisor.service: Watchdog timeout (limit 3s)!"),
+                    core(TRIG + 1000 * MS, "state starting (core)")]
+    p = build(os.path.join(d, "states"), journal=jw, sample=vid, state=st,
+              watchdog="label=idle-start\nNRestarts=2\nWatchdogUSec=3s\n\nlabel=idle-end\nNRestarts=3\nWatchdogUSec=3s\n")
+    rc, out = run(p, "--json", os.path.join(d, "st.json"))
+    rep = json.load(open(os.path.join(d, "st.json")))
+    tr = [(t["state"], t["take_block"]) for t in rep["rt_state"]["transitions"]]
+    check(tr == [("complete", None), ("incomplete", "rt_incomplete"), ("starting", "rt_starting"), ("absent", None), ("complete", None)],
+          f"channel.rt: one entry per change ({tr})")
+    check(rep["rt_state"]["xcpu_max"]["core"] == 1 and len(rep["rt_state"]["refused"]) == 1 and rep["rt_state"]["refused"][0]["name"] == "ndir:conn",
+          "channel.rt: xcpu max and one refused thread (repeats folded)")
+    check(rep["rt_state"]["log_states"][0]["state"] == "starting", "the journal's `rt: state` lines listed")
+    check(rep["supervisor"]["nrestarts_delta_window"] == 1 and len(rep["supervisor"]["watchdog_lines"]) == 1 and "Watchdog timeout" in out,
+          "supervisor: NRestarts delta 1 and the watchdog line")
+
+    # A planned NDI reconnect, no fault.
+    stop, start = W0 + 20_000 * MS, W0 + 25_000 * MS
+    th = []
+    for k in range(40):
+        t = W0 + 15_000 * MS + k * 1000 * MS
+        th.append([t, "notele-video", 100, 100, "notele-video", "RR", 20])
+        if t < stop:
+            th += [[t, "notele-video", 100, 11, "ndir:video", "RR", 19], [t, "notele-video", 100, 12, "ndisrc:src", "RR", 19],
+                   [t, "notele-video", 100, 13, "ndir:conn", "RR", 19]]
+        elif t >= start + 2000 * MS:
+            th += [[t, "notele-video", 100, 21, "ndir:video", "TS" if t < start + 3000 * MS else "RR", "-" if t < start + 3000 * MS else 19],
+                   [t, "notele-video", 100, 13, "ndir:conn", "RR", 19]]
+        th.append([t, "notele-render", 300, 301, "[vkps] Update", "RR", 9])
+    granted = [{"name": "ndir:video", "tid": 11, "want": 19, "outcome": "granted", "detail": ""}]
+    st = [rt_state(stop - 1000 * MS, core_threads=granted)]
+    st += [rt_state(start + 3000 * MS, core_threads=granted),
+           rt_state(start + 4000 * MS, core_threads=[{"name": "ndir:video", "tid": 21, "want": 19, "outcome": "granted", "detail": ""},
+                                                     {"name": "ndisrc:src", "tid": 22, "want": 19, "outcome": "refused", "detail": "rate"}])]
+    jr = [core(start + 3500 * MS, "thread ndisrc:src tid 22 refused (rtkit: rate limit)")]
+    p = build(os.path.join(d, "reconnect"), fault=None, journal=jr, threads=th, state=st, latency=latency_rows(),
+              reconnect={"at_s": 20, "gap_s": 5, "stop_ns": stop, "gone_ns": stop + 100 * MS, "start_ns": start,
+                         "sending_ns": start + 1500 * MS})
+    rc, out = run(p, "--json", os.path.join(d, "rc.json"))
+    rep = json.load(open(os.path.join(d, "rc.json")))
+    n = rep["ndi_reconnect"]
+    v = n["names"]["ndir:video"]
+    check(rc == 0 and "no fault" in out and rep["matches"], f"reconnect, no fault: expected neither, matches yes (rc {rc})", out)
+    check(v["tids_before"] == [11] and v["tids_after"] == [21] and v["new_tids"] == [21] and v["rr_after_restart_ms"] == 3000.0
+          and v["granted_after_restart_ms"] == 4000.0, f"reconnect: ndir:video 11 -> 21, RR after 3 s, granted after 4 s ({v})")
+    c = n["names"]["ndir:conn"]
+    check(c["kept_rt"] == [13] and c["new_tids"] == [] and c["rr_after_restart_ms"] is None, f"reconnect: ndir:conn kept its RR thread ({c})")
+    check(n["names"]["ndisrc:src"]["tids_after"] == [] and n["sending_ms"] == 1500.0, "reconnect: ndisrc:src gone, sending 1.5 s after the restart")
+    check({x["source"] for x in n["refused"]} == {"rt-state.jsonl", "journal"} and "refused: ndisrc:src tid 22" in out,
+          "reconnect: refusals from the state and the journal")
+    check("window" in rep["control_latency"] and rep["control_latency"]["window"]["n"] == 600, "no fault: control latency over the whole window")
+    p = build(os.path.join(d, "reconnect-bad"), fault=None, reconnect={"at_s": 20})
+    rc, out = run(p)
+    check("no stop or start time" in out, "reconnect without times: unavailable, said so")
+    p = build(os.path.join(d, "reconnect-missing"), fault=None, manifest_extra={"ndi_reconnect": {"at_s": 20, "gap_s": 5}})
+    rc, out = run(p)
+    check("ndi-reconnect.txt (the manifest asked" in out, "a reconnect the manifest asked for without its record: said so")
+
+    # rt-sched.csv deltas.
+    sched = [[W0, "start", "notele-video", 100, 101, "notele-vcap", 1000.0, 10, 2, 3.5],
+             [W1, "end", "notele-video", 100, 101, "notele-vcap", 1600.5, 70, 3, 4.25],
+             [W0, "start", "notele-render", 300, 300, "notele-render", 50.0, 5, 1, ""],
+             [W1, "end", "notele-render", 301, 301, "notele-render", 9.0, 2, 0, 1.0]]
+    p = build(os.path.join(d, "sched"), fault=None, sched=sched)
+    rc, out = run(p, "--json", os.path.join(d, "sc.json"))
+    sc = json.load(open(os.path.join(d, "sc.json")))["sched"]
+    a = next(x for x in sc if x["tid"] == 101)
+    check(a["run_ms"] == 600.5 and a["voluntary"] == 60 and a["exec_max_ms"] == 4.25 and a["in"] == "both", f"rt-sched: deltas of a thread in both ({a})")
+    check({x["in"] for x in sc if x["process"] == "notele-render"} == {"start only", "end only"}, "rt-sched: a restarted process's threads in one snapshot each")
+    check("longest single runs" in out and sc[0]["tid"] == 101, "rt-sched: longest runs first, in the text")
+
+    # The CLI.
+    rc, _ = run(os.path.join(d, "nowhere"))
+    check(rc == 3, f"a run without cases/idle: exit 3 ({rc})")
+    p = subprocess.run([sys.executable, TOOL], capture_output=True, text=True)
+    check(p.returncode == 2, "no argument: exit 2")
+    p = subprocess.run([sys.executable, TOOL, d, "--jsn", "x"], capture_output=True, text=True)
+    check(p.returncode == 2, "a bad flag: exit 2")
+    p = build(os.path.join(d, "badspec"), fault="core:zz:spin:1", journal=[])
+    rc, out = run(p)
+    check(rc == 1 and "not a fault spec" in out, "a bad spec in fault.txt: said so, matches no")
+
+
+def test_summary_note(d):
+    p = render_spin(os.path.join(d, "note"))
+    rc, out = run("--summary-note", p)
+    lines = open(os.path.join(p, "summary.txt")).read().split("\n")
+    check(rc == 0 and lines[-2] == "PASS: all 1 rounds" and lines[-4].startswith("rt: rtkit, required") and lines[-3].startswith("rt fault (measurement only")
+          and lines[-5] == "", f"--summary-note: above the verdict ({lines})")
+    run("--summary-note", p)
+    again = open(os.path.join(p, "summary.txt")).read().split("\n")
+    check(again == lines, "--summary-note twice: the same file")
+    q = build(os.path.join(d, "note-opt"), fault=None, rt="rtkit-optional", reconnect={"at_s": 20},
+              manifest_extra={"rt_required": False})
+    run("--summary-note", q)
+    txt = open(os.path.join(q, "summary.txt")).read()
+    check("rt: rtkit-optional, not required" in txt and "planned NDI reconnect (measurement only)" in txt and txt.rstrip().endswith("PASS: all 1 rounds"),
+          "--summary-note: rtkit-optional and the planned gap")
+    r = build(os.path.join(d, "note-none"), fault=None, rt="none")
+    run("--summary-note", r)
+    check("rt: none" in open(os.path.join(r, "summary.txt")).read(), "--summary-note: rt none said")
+    old = build(os.path.join(d, "note-old"), fault=None)
+    m = json.load(open(os.path.join(old, "manifest.json")))
+    del m["rt"]
+    json.dump(m, open(os.path.join(old, "manifest.json"), "w"))
+    before = open(os.path.join(old, "summary.txt")).read()
+    rc, _ = run("--summary-note", old)
+    check(rc == 0 and open(os.path.join(old, "summary.txt")).read() == before, "--summary-note: a run before `rt` left alone")
+
+
+def test_sampler(d):
+    ps = "  100 TS       - notele-video\n  101 RR      20 notele-vcap\n  105 RR      19 [vkps] Update\nnot a row\n"
+    got = S.parse_ps(ps)
+    check(got == [(100, "notele-video", "TS", "-"), (101, "notele-vcap", "RR", "20"), (105, "[vkps] Update", "RR", "19")], f"parse_ps: comm last, spaces kept ({got})")
+    old = "notele-vcap (101, #threads: 9)\n----\nse.sum_exec_runtime  :  1234.567890\nse.statistics.exec_max  :  4.000001\nnr_voluntary_switches  :  42\nnr_involuntary_switches  :  3\n"
+    new = "x (1, #threads: 1)\nse.sum_exec_runtime : 10.5\nexec_max : 2.5\nnr_voluntary_switches : 1\nnr_involuntary_switches : 0\n"
+    bare = "x (1, #threads: 1)\nse.sum_exec_runtime : 10.5\nnr_voluntary_switches : 1\nnr_involuntary_switches : 0\n"
+    a, b, c = S.parse_sched(old), S.parse_sched(new), S.parse_sched(bare)
+    check(a["sum_exec_ms"] == 1234.56789 and a["exec_max_ms"] == 4.000001 and a["nr_voluntary_switches"] == 42, f"parse_sched: se.statistics.exec_max ({a})")
+    check(b["exec_max_ms"] == 2.5 and c["exec_max_ms"] is None and c["nr_involuntary_switches"] == 0, "parse_sched: exec_max, and none without schedstats")
+    proc = os.path.join(d, "proc")
+    for pid, comm, tids in ((100, "notele-video", {100: "notele-video", 101: "ndir:video"}), (300, "notele-render", {300: "notele-render"}),
+                            (500, "bash", {500: "bash"})):
+        os.makedirs(os.path.join(proc, str(pid)), exist_ok=True)
+        open(os.path.join(proc, str(pid), "comm"), "w").write(comm + "\n")
+        for tid, tc in tids.items():
+            td = os.path.join(proc, str(pid), "task", str(tid))
+            os.makedirs(td, exist_ok=True)
+            open(os.path.join(td, "comm"), "w").write(tc + "\n")
+            open(os.path.join(td, "sched"), "w").write(old)
+    os.makedirs(os.path.join(proc, "self"), exist_ok=True)
+    check(S.processes(None, proc) == [("notele-render", 300), ("notele-video", 100)], "processes: only notele-video and notele-render")
+    check(S.processes(os.getuid() + 1, proc) == [], "processes: another account's are left out")
+    rows = S.sched_rows("start", None, proc, now=7)
+    check(len(rows) == 3 and rows[0][:6] == [7, "start", "notele-render", 300, 300, "notele-render"] and rows[1][5] == "notele-video"
+          and rows[2][5] == "ndir:video" and rows[2][6] == 1234.56789, f"sched_rows: one row per thread ({rows})")
+    out = os.path.join(d, "sched.csv")
+    S.append_csv(out, S.SCHED_HEAD, rows)
+    S.append_csv(out, S.SCHED_HEAD, rows)
+    check(open(out).read().count("mono_ns,label") == 1, "append_csv: one header")
+    check(S.rt_of_state(b'{"channel": {"rt": {"state": "complete"}}}') == {"state": "complete"} and S.rt_of_state(b"x") is None
+          and S.rt_of_state(b'{"channel": {}}') is None, "rt_of_state: channel.rt, or None")
+
+    # watch against a stand-in control.
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/api/v1/state":
+                body = json.dumps({"channel": {"rt": {"state": "starting", "take_block": "rt_starting"}}}).encode()
+            else:
+                body = b'{"state": "ok"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    wdir = os.path.join(d, "watch")
+    os.makedirs(wdir)
+    tok = os.path.join(d, "token")
+    open(tok, "w").write("sekrit\n")
+    p = subprocess.Popen([sys.executable, SAMPLER, "watch", "--dir", wdir, "--port", str(srv.server_address[1]), "--token-file", tok,
+                          "--max-s", "30"])
+    time.sleep(1.6)
+    p.send_signal(signal.SIGTERM)
+    rc = p.wait(timeout=10)
+    srv.shutdown()
+    lat = list(csv.reader(open(os.path.join(wdir, "control-latency.csv"))))
+    st = [json.loads(x) for x in open(os.path.join(wdir, "rt-state.jsonl"))]
+    check(rc == 0 and lat[0] == ["mono_ns", "ms", "status"] and len(lat) >= 10 and all(r[2] == "200" for r in lat[1:]),
+          f"watch: /health every 100 ms ({len(lat) - 1} rows, rc {rc})")
+    check(len(st) >= 2 and st[0]["rt"] == {"state": "starting", "take_block": "rt_starting"} and st[0]["http"] == 200, f"watch: channel.rt every 1 s ({len(st)})")
+    check(all(a == "Bearer sekrit" for _, a in seen) and {"/health", "/api/v1/state"} <= {x for x, _ in seen},
+          "watch: the token as a header on both routes")
+    check(os.path.isfile(os.path.join(wdir, "rt-threads.csv")), "watch: rt-threads.csv written (header at least)")
+    wdir2 = os.path.join(d, "watch2")
+    os.makedirs(wdir2)
+    p = subprocess.run([sys.executable, SAMPLER, "watch", "--dir", wdir2, "--port", "1", "--token-file", tok, "--max-s", "0.5"],
+                       capture_output=True, text=True, timeout=20)
+    lat = list(csv.reader(open(os.path.join(wdir2, "control-latency.csv"))))
+    check(p.returncode == 0 and len(lat) >= 2 and lat[1][2] == "0", "watch: no control answering is status 0, and --max-s ends it")
+    p = subprocess.run([sys.executable, SAMPLER, "watch", "--dir", wdir2], capture_output=True, text=True)
+    check(p.returncode == 2, "rt-sampler: missing arguments, exit 2")
+
+
+def stub(path, body):
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + body + "\n")
+    os.chmod(path, 0o755)
+
+
+def test_probe(d):
+    tbin = os.path.join(d, "tbin")
+    os.makedirs(tbin)
+    env = dict(os.environ)
+    if shutil.which("timeout") is None:
+        stub(os.path.join(tbin, "timeout"), 'shift\nexec "$@"')
+        env["PATH"] = tbin + os.pathsep + env["PATH"]
+    refuse = 'echo "x: fault: needs a build with --features fault-inject (qualification only, never a show build)" >&2; exit 1'
+    variants = {
+        "accepts": ('echo "$2: fault_inject_probe_never_valid: unknown key \'fault_inject_probe_never_valid\'" >&2; exit 1',
+                    'echo "notele-render: no-venue.toml: No such file" >&2; exit 1', 0, "took [fault]"),
+        "core-refuses": (refuse, 'exit 1', 3, "notele-video: refused"),
+        "render-refuses": ('echo "fault_inject_probe_never_valid: unknown key" >&2; exit 1', refuse, 3, "notele-render: refused"),
+        "core-old": ('echo "c.toml:5:1: fault: unknown key \'fault\'" >&2; echo "c.toml:1:1: fault_inject_probe_never_valid: unknown key" >&2; exit 1',
+                     'exit 1', 3, "before the fault settings"),
+        "render-old": ('echo "fault_inject_probe_never_valid: unknown key" >&2; exit 1', 'echo "unknown argument --fault-rt" >&2; exit 1', 3,
+                       "does not know --fault-rt"),
+        "core-odd": ('echo "something else" >&2; exit 1', 'exit 1', 0, "not the answer the probe expects"),
+    }
+    for name, (v, r, want, word) in variants.items():
+        bd = os.path.join(d, "bin-" + name)
+        os.makedirs(bd)
+        stub(os.path.join(bd, "notele-video"), v)
+        stub(os.path.join(bd, "notele-render"), r)
+        p = subprocess.run(["bash", PROBE, "--bin-dir", bd], capture_output=True, text=True, env=env)
+        check(p.returncode == want and word in p.stdout, f"fault-inject-probe {name}: exit {want}, says {word!r} (exit {p.returncode}: {' | '.join(p.stdout.split(chr(10))).strip(' |')})")
+    bd = os.path.join(d, "bin-missing")
+    os.makedirs(bd)
+    p = subprocess.run(["bash", PROBE, "--bin-dir", bd], capture_output=True, text=True, env=env)
+    check(p.returncode == 4 and "missing" in p.stdout, "fault-inject-probe: a missing binary, exit 4")
+    p = subprocess.run(["bash", PROBE], capture_output=True, text=True, env=env)
+    check(p.returncode == 2, "fault-inject-probe: no --bin-dir, exit 2")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as d:
+        test_expected()
+        test_runs(os.path.join(d, "runs"))
+        test_summary_note(os.path.join(d, "notes"))
+        test_sampler(os.path.join(d, "sampler"))
+        test_probe(os.path.join(d, "probe"))
+    print(f"rt-fault-report-selftest: {'PASS' if failures == 0 else f'FAIL ({failures})'}")
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
