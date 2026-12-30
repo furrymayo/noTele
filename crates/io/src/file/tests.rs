@@ -314,6 +314,427 @@ fn prores_round_trip_delivers_every_frame() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A written trace's data rows (16 fields each).
+fn trace_rows(path: &std::path::Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("mono_ns,"))
+        .map(|l| l.split(',').map(str::to_owned).collect::<Vec<_>>())
+        .filter(|c| c.len() == 16)
+        .collect()
+}
+
+/// The slots the trace's `selected` rows name (by stream id through the
+/// `stream_id` rows, or directly by pad ancestry).
+fn selected_slots(rows: &[Vec<String>]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for r in rows.iter().filter(|r| r[2] == "selected") {
+        match r[4].as_str() {
+            "0" => {
+                for i in rows
+                    .iter()
+                    .filter(|i| i[2] == "stream_id" && i[14] == r[14])
+                {
+                    out.insert(i[15].clone());
+                }
+            }
+            "1" => {
+                out.insert(r[15].clone());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A stage's records on a set of stream slots: (seq, a = PTS).
+fn on(
+    rows: &[Vec<String>],
+    point: &str,
+    slots: &std::collections::HashSet<String>,
+) -> Vec<(u64, u64)> {
+    rows.iter()
+        .filter(|r| r[2] == point && slots.contains(&r[15]))
+        .map(|r| (r[3].parse().unwrap(), r[4].parse().unwrap_or(u64::MAX)))
+        .collect()
+}
+
+/// Writes `trace` to `csv` (after the input has been used and dropped).
+fn written(trace: &crate::trace::Trace, csv: &std::path::Path) -> Vec<Vec<String>> {
+    let w = trace.start_writer(csv).unwrap();
+    w.finish().unwrap();
+    trace_rows(csv)
+}
+
+/// The input trace (D-069 b) on both codecs: every stage the file
+/// pipeline has records each frame once on the delivered stream, which the
+/// `selected` row names; the demuxer's records come from the thread that
+/// reads, the converter's from another (the multiqueue's), and every
+/// capture is one `pull` on the calling thread, the end of the stream
+/// included. Raw v210 has no decoder: its dec_out is decodebin's output
+/// (slot 8); ProRes has a decoder slot with dec_in and dec_out.
+#[test]
+fn traced_file_input_records_every_stage() {
+    use crate::trace::{STREAM_DECODEBIN_OUT, Trace, pull};
+    use std::collections::HashSet;
+
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    fn mono() -> u64 {
+        T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+    let d = scratch("traced");
+    for (codec, name) in [(FileCodec::V210, "v210"), (FileCodec::ProresHq, "prores")] {
+        let path = d.join(format!("{name}.mov"));
+        write_frames(&path, codec, 31);
+        let trace = Trace::new(4096, mono);
+        let me = trace.register_current_thread("test").to_string();
+        let mut input = FileInput::open_traced(&path, Some(trace.clone())).unwrap();
+        assert_eq!(read_all(&mut input, |_, _| {}).unwrap(), 31);
+        drop(input);
+        let csv = d.join(format!("{name}.csv"));
+        let rows = written(&trace, &csv);
+        assert_eq!(trace.dropped(), 0);
+        let raw = input_is_raw(&path);
+        let sel = selected_slots(&rows);
+        assert!(!sel.is_empty(), "{name}: a selected stream");
+        let out: HashSet<String> = [STREAM_DECODEBIN_OUT.to_string()].into();
+        let none: HashSet<String> = [String::new()].into();
+        let n = |p: &str, s: &HashSet<String>| on(&rows, p, s).len();
+        eprintln!(
+            "{name} (raw {raw}): selected {sel:?}; demux {} dec_in {} dec_out {} (decodebin out {}) conv {}",
+            n("demux", &sel),
+            n("dec_in", &sel),
+            n("dec_out", &sel),
+            n("dec_out", &out),
+            n("conv", &none)
+        );
+        assert!(n("read", &none) >= 31, "{name}: every frame is read");
+        assert_eq!(n("demux", &sel), 31, "{name}");
+        assert_eq!(n("dec_in", &sel), if raw { 0 } else { 31 }, "{name}");
+        assert_eq!(n("dec_out", &sel), if raw { 0 } else { 31 }, "{name}");
+        assert_eq!(n("dec_out", &out), 31, "{name}: decodebin's output, always");
+        assert_eq!(n("conv", &none), 31, "{name}");
+        let pulls: Vec<&Vec<String>> = rows.iter().filter(|r| r[2] == "pull").collect();
+        assert_eq!(pulls.len(), 32, "{name}: 31 frames and the end");
+        assert!(
+            pulls[..31]
+                .iter()
+                .all(|r| r[5] == pull::TAKEN.to_string() && r[1] == me)
+        );
+        assert_eq!(pulls[31][5], pull::END.to_string());
+        let tid = |p: &str| rows.iter().find(|r| r[2] == p).map(|r| r[1].clone());
+        let last_read = rows
+            .iter()
+            .rev()
+            .find(|r| r[2] == "read")
+            .map(|r| r[1].clone());
+        assert_eq!(
+            last_read,
+            tid("demux"),
+            "{name}: the demuxer pulls the frames"
+        );
+        assert_ne!(tid("demux"), tid("conv"), "{name}");
+        // Seq per stream and PTS of frame k, in order.
+        for (p, s) in [("demux", &sel), ("dec_out", &out), ("conv", &none)] {
+            for (k, (seq, pts)) in on(&rows, p, s).into_iter().enumerate() {
+                assert_eq!(
+                    (seq, pts),
+                    (k as u64, frame_pts_ns(k as u64, FORMAT.rate)),
+                    "{name} {p} {k}"
+                );
+            }
+        }
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert!(
+            text.contains("# probe read: src:src (filesrc)"),
+            "{text:.3000}"
+        );
+        assert!(text.contains("# probe conv: convert:src (videoconvert)"));
+        assert!(
+            text.contains("# probe demux stream 0: qtdemux"),
+            "{text:.3000}"
+        );
+        assert!(
+            rows.iter().any(|r| r[2] == "selected" && r[4] == "0"),
+            "{name}: selected by stream id"
+        );
+        // Amendment 2 (b): the decoder decision is declared, and every slot
+        // lists its stages (the last slot row per slot).
+        let sel_row = rows.iter().find(|r| r[2] == "selected").unwrap();
+        assert_eq!(
+            sel_row[5],
+            if raw { "0" } else { "1" },
+            "{name}: decoder declared"
+        );
+        let mut stages = std::collections::BTreeMap::new();
+        for r in rows.iter().filter(|r| r[2] == "slot") {
+            stages.insert(r[15].clone(), r[14].clone());
+        }
+        assert_eq!(
+            stages.get("8").map(String::as_str),
+            Some("dec_out"),
+            "{name}"
+        );
+        let declared: HashSet<String> = sel.iter().filter_map(|s| stages.get(s).cloned()).collect();
+        let want: HashSet<String> = if raw {
+            ["demux".to_owned()].into()
+        } else {
+            ["demux".to_owned(), "dec_in+dec_out".to_owned()].into()
+        };
+        assert_eq!(
+            declared, want,
+            "{name}: the selected stream's slots and their stages"
+        );
+        // Fifth amendment (b): the untagged stages declare their probes
+        // (`probe` rows: text the stage, a = 1 attached), pull with them.
+        let probes: std::collections::BTreeMap<String, String> = rows
+            .iter()
+            .filter(|r| r[2] == "probe")
+            .map(|r| (r[14].clone(), r[4].clone()))
+            .collect();
+        for stage in ["read", "conv", "pull"] {
+            assert_eq!(
+                probes.get(stage).map(String::as_str),
+                Some("1"),
+                "{name}: {stage} declared attached ({probes:?})"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review S3, amendment (b): a file with streams besides the one FileInput
+/// delivers. Every stream is traced on its own slot; the `selected` row
+/// names the delivered one, whose demux records and decodebin output are
+/// once per frame with its PTS in order and which has no decoder (raw
+/// v210), while the other stream's records are there on other slots
+/// (an AAC track and its decoder, or a second, ProRes video track).
+fn traced_selected_stream_only(name: &str, extra_input: &str, extra_args: &[&str], need: &[&str]) {
+    use crate::trace::{STREAM_DECODEBIN_OUT, Trace};
+    use std::collections::HashSet;
+    if !ffmpeg_present() {
+        assert!(
+            !ffmpeg_required(),
+            "NOTELE_REQUIRE_FFMPEG=1 but ffmpeg is not on PATH (scripts/bootstrap.sh)"
+        );
+        eprintln!("NOT RUN: {name}: ffmpeg not on PATH (bootstrap tier 2)");
+        return;
+    }
+    if let Some(m) = need.iter().find(|f| !element_available(f).unwrap_or(false)) {
+        eprintln!("NOT RUN: {name}: GStreamer has no {m}");
+        return;
+    }
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    fn mono() -> u64 {
+        T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+    const N: usize = 30;
+    let d = scratch(name);
+    let path = d.join(format!("{name}.mov"));
+    let st = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1920x1080:rate=60000/1001")
+        .args(["-f", "lavfi", "-i", extra_input])
+        .args(["-map", "0:v"])
+        .args(extra_args)
+        .args([
+            "-frames:v",
+            &N.to_string(),
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v:0",
+            "v210",
+        ])
+        .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
+        .args(["-colorspace", "bt709", "-color_range", "tv"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "{name}: ffmpeg encode failed");
+    let trace = Trace::new(4096, mono);
+    trace.register_current_thread("test");
+    let mut input = FileInput::open_traced(&path, Some(trace.clone())).unwrap();
+    assert_eq!(read_all(&mut input, |_, _| {}).unwrap(), N as u64, "{name}");
+    drop(input);
+    let rows = written(&trace, &d.join(format!("{name}.csv")));
+    let sel = selected_slots(&rows);
+    let all: HashSet<String> = rows
+        .iter()
+        .filter(|r| r[2] == "stream")
+        .map(|r| r[15].clone())
+        .collect();
+    let others: HashSet<String> = all.difference(&sel).cloned().collect();
+    let out: HashSet<String> = [STREAM_DECODEBIN_OUT.to_string()].into();
+    eprintln!("{name}: slots {all:?}, selected {sel:?}");
+    let want: Vec<u64> = (0..N as u64)
+        .map(|k| frame_pts_ns(k, FORMAT.rate))
+        .collect();
+    let pts = |v: Vec<(u64, u64)>| v.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
+    assert_eq!(
+        pts(on(&rows, "demux", &sel)),
+        want,
+        "{name}: the delivered stream's demux, in order"
+    );
+    assert!(
+        on(&rows, "dec_in", &sel).is_empty(),
+        "{name}: no decoder on the delivered (raw) stream"
+    );
+    assert_eq!(
+        pts(on(&rows, "dec_out", &out)),
+        want,
+        "{name}: decodebin's output of it"
+    );
+    assert!(
+        !on(&rows, "demux", &others).is_empty(),
+        "{name}: the other stream is traced on its own slot"
+    );
+    assert!(
+        !on(&rows, "dec_in", &others).is_empty(),
+        "{name}: and its decoder on another"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn traced_raw_video_with_compressed_audio_records_the_video_only() {
+    traced_selected_stream_only(
+        "trace-raw-aac",
+        "sine=frequency=1000:sample_rate=48000:duration=0.4",
+        &["-map", "1:a", "-c:a", "aac"],
+        &["avdec_aac"],
+    );
+}
+
+#[test]
+fn traced_first_of_two_video_tracks_records_that_track_only() {
+    traced_selected_stream_only(
+        "trace-two-video",
+        "smptehdbars=size=1920x1080:rate=60000/1001",
+        &["-map", "1:v", "-c:v:1", "prores_ks", "-profile:v:1", "3"],
+        &["avdec_prores"],
+    );
+}
+
+/// Amendment (a): the per-buffer probe on a real pad completes while
+/// another thread holds every lock the trace has. The buffers go through
+/// an `appsrc` pushed from this test, so their thread is a fresh one the
+/// trace registers on its first record.
+#[test]
+fn a_probe_never_waits_for_a_lock_the_trace_holds() {
+    use crate::trace::{Trace, TraceStage};
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    init().unwrap();
+    fn mono() -> u64 {
+        7
+    }
+    let trace = Trace::new(64, mono);
+    let pipeline = gst::parse::launch("appsrc name=a format=time ! fakesink name=f sync=false")
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let src = pipeline
+        .by_name("a")
+        .unwrap()
+        .downcast::<gstreamer_app::AppSrc>()
+        .unwrap();
+    let sink_pad = pipeline.by_name("f").unwrap().static_pad("sink").unwrap();
+    assert!(add_trace_probe(
+        &sink_pad,
+        &trace,
+        TraceStage::Demux,
+        ProbeA::Pts,
+        Some(0),
+        ""
+    ));
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let held = trace.hold_every_lock_for_test();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pusher = std::thread::spawn(move || {
+        for k in 0..3u64 {
+            let mut b = gst::Buffer::with_size(16).unwrap();
+            b.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_nseconds(k));
+            src.push_buffer(b).unwrap();
+        }
+        let _ = tx.send(());
+    });
+    let pushed = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+    // The probe ran on the streaming thread; wait for its three records.
+    let t0 = std::time::Instant::now();
+    let mut recs = Vec::new();
+    while recs.len() < 3 && t0.elapsed() < std::time::Duration::from_secs(2) {
+        trace.drain(&mut recs);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(held);
+    pusher.join().unwrap();
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert!(pushed, "pushing waited");
+    assert_eq!(
+        recs.len(),
+        3,
+        "the probe recorded every buffer while the trace's locks were held"
+    );
+    assert!(recs.iter().all(|r| r.stream == Some(0)));
+}
+
+/// Amendment (b): selection by pad ancestry when there is no stream id:
+/// the traced slot whose pads are upstream of the linked pad is found
+/// (here before any data, so no pad has a stream id yet), and one not
+/// upstream is not.
+#[test]
+fn a_stream_without_an_id_is_selected_by_its_pads() {
+    use super::input::{StreamPads, ancestry_slots_for_test};
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    init().unwrap();
+    let pipeline = gst::parse::launch(
+        "videotestsrc name=v ! identity name=i ! queue name=q ! fakesink videotestsrc name=w ! identity name=j ! fakesink",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let pad = |e: &str, p: &str| pipeline.by_name(e).unwrap().static_pad(p).unwrap();
+    let pads = StreamPads::default();
+    pads.add_for_test(0, &[pad("i", "src")]);
+    pads.add_for_test(1, &[pad("j", "src")]);
+    assert!(pad("q", "src").stream_id().is_none());
+    assert_eq!(ancestry_slots_for_test(&pad("q", "src"), &pads), vec![0]);
+}
+
+/// Amendment 2 (b): the decoder decision comes from the elements upstream
+/// of the linked pad, whether or not the decoder got a stream slot.
+#[test]
+fn the_decoder_decision_reads_the_elements_upstream() {
+    use super::input::decoder_upstream_for_test;
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    init().unwrap();
+    if !element_available("jpegdec").unwrap_or(false)
+        || !element_available("jpegenc").unwrap_or(false)
+    {
+        eprintln!("NOT RUN: decoder decision: no jpegenc/jpegdec");
+        return;
+    }
+    let pipeline = gst::parse::launch(
+        "videotestsrc ! jpegenc ! jpegdec ! queue name=q ! fakesink videotestsrc ! identity ! queue name=r ! fakesink",
+    )
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let src = |e: &str| pipeline.by_name(e).unwrap().static_pad("src").unwrap();
+    assert!(decoder_upstream_for_test(&src("q")), "jpegdec is upstream");
+    assert!(!decoder_upstream_for_test(&src("r")), "no decoder upstream");
+}
+
+/// Whether decodebin found no decoder for this file (raw video).
+fn input_is_raw(path: &std::path::Path) -> bool {
+    FileInput::open(path).unwrap().info().decoder == "none (raw video)"
+}
+
 /// Files that are not the house format are refused at open, never
 /// converted.
 #[test]

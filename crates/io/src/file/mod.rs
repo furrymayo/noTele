@@ -351,6 +351,80 @@ pub fn element_available(factory: &str) -> Result<bool, IoError> {
     Ok(gst::ElementFactory::find(factory).is_some())
 }
 
+/// What a trace probe puts in a record's `a` (D-069 a): the buffer's byte
+/// offset (a read) or its PTS in ns (every other stage); `u64::MAX` when
+/// the buffer has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeA {
+    Offset,
+    Pts,
+}
+
+/// Adds a read-only buffer probe on `pad` that records `stage` into `trace`
+/// for every buffer (D-069 b): it never changes, holds or drops a buffer
+/// (always `PadProbeReturn::Ok`), and per buffer it takes no lock and
+/// allocates nothing (amendment a): it reads the buffer's offset or PTS and
+/// size and pushes one record. `stream` is the record's stream slot (`None`
+/// for a stage with one stream, whose probe it declares, attached or
+/// refused, for a `probe` row; fifth amendment b). Notes the pad and its
+/// element in the trace's header. `false` if GStreamer refused the probe.
+pub(crate) fn add_trace_probe(
+    pad: &gst::Pad,
+    trace: &crate::trace::Trace,
+    stage: crate::trace::TraceStage,
+    a: ProbeA,
+    stream: Option<u8>,
+    why: &str,
+) -> bool {
+    let t = trace.clone();
+    crate::trace::count_probe();
+    let id = pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(b) = info.buffer() {
+            let av = match a {
+                ProbeA::Offset => b.offset(),
+                ProbeA::Pts => b.pts().map_or(u64::MAX, |p| p.nseconds()),
+            };
+            match stream {
+                Some(s) => t.record_stream(stage, s, av, b.size() as u64),
+                None => t.record(stage, av, b.size() as u64),
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let owner = pad_owner(pad);
+    trace.note(format!(
+        "probe {}{}: {}{}{}",
+        stage.name(),
+        stream.map_or_else(String::new, |s| format!(" stream {s}")),
+        owner,
+        if why.is_empty() { "" } else { "; " },
+        why
+    ));
+    if id.is_none() {
+        trace.note(format!(
+            "probe {} on {owner}: refused by GStreamer",
+            stage.name()
+        ));
+    }
+    if stream.is_none() {
+        trace.declare_probe(stage, id.is_some());
+    }
+    id.is_some()
+}
+
+/// `element:pad (factory)` for notes.
+pub(crate) fn pad_owner(pad: &gst::Pad) -> String {
+    pad.parent_element()
+        .map(|e| {
+            let f = e
+                .factory()
+                .map(|f| f.name().to_string())
+                .unwrap_or_default();
+            format!("{}:{} ({f})", e.name(), pad.name())
+        })
+        .unwrap_or_else(|| pad.name().to_string())
+}
+
 /// The elements the file backend needs, by role: demux and mux (good),
 /// ProRes decode and encode (libav), layout conversion and app source/sink
 /// (base), decodebin (base).

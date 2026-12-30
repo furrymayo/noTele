@@ -839,6 +839,7 @@ fn run_once(a: &Args, p: &Prepared, image: &SceneImage) -> Result<Outcome, Strin
         }),
         sink: Sink::File(sink),
         source: None,
+        trace: None,
     };
     let core = VideoCore::start(&cfg, io).map_err(|e| e.to_string())?;
 

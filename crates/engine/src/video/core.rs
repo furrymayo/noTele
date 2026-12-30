@@ -37,6 +37,7 @@ use notele_core::geometry::ImageSize;
 use notele_core::time::{FrameId, FrameRate, MAX_LATENCY_FRAMES, MonoNs, RunId};
 use notele_core::video::PixelLayout;
 use notele_io::sim::{Scripted, SimInput, SimSpec};
+use notele_io::trace::{Trace, TraceWriter};
 use notele_io::{FrameBuf as IoFrame, FrameBufMut, IoError, SignalStatus, Tick, VideoInput};
 use notele_ipc::frame_ring::{FRAME_RING_SLOTS, FrameBuf as RingBuf, HOUSE_ANC_CAPACITY};
 use notele_ipc::status::STATUS_COUNTERS;
@@ -334,6 +335,23 @@ pub struct CoreIo {
     /// The live input's source control (card M4-07), when the input has
     /// one: the control socket's `LIST_SOURCES` and `SELECT_SOURCE` go here.
     pub source: Option<Arc<dyn SourceControl>>,
+    /// The input trace (D-069), when `[input] trace` is set.
+    pub trace: Option<InputTrace>,
+}
+
+/// A run's input trace (D-069 a): the queue the input's probes and the
+/// capture thread record into, and the running `notele-trace` writer.
+/// The capture thread registers with it before it marks itself real-time,
+/// so its records never allocate; [`VideoCore::wait`] finishes the file.
+pub struct InputTrace {
+    pub trace: Trace,
+    pub writer: TraceWriter,
+}
+
+/// The input trace's clock: the core's own, so its rows line up with
+/// `frames.csv`.
+fn trace_clock() -> u64 {
+    now().0
 }
 
 /// What the control side can do with a live input's source (SPEC §12.3):
@@ -403,6 +421,12 @@ pub fn io_from_config(cfg: &Config) -> Result<CoreIo, CoreError> {
 pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo, CoreError> {
     cfg.validate("config")?;
     let mut source: Option<Arc<dyn SourceControl>> = None;
+    // No `[input] trace`: no queue, probe or thread is made (D-069 a).
+    let trace = cfg
+        .input
+        .trace
+        .as_ref()
+        .map(|_| Trace::new(notele_io::trace::DEFAULT_CAPACITY, trace_clock));
     let input: Box<dyn VideoInput> = match cfg.input.kind {
         InputKind::Sim => {
             let sim = SimInput::new(sim_spec(cfg))?;
@@ -411,9 +435,9 @@ pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo,
                 None => Box::new(sim),
             }
         }
-        InputKind::File => file_input(cfg)?,
+        InputKind::File => file_input(cfg, trace.clone())?,
         InputKind::Ndi => {
-            let (input, handle) = ndi_input(cfg)?;
+            let (input, handle) = ndi_input(cfg, trace.clone())?;
             source = Some(handle);
             input
         }
@@ -442,10 +466,29 @@ pub fn io_with_check_copies(cfg: &Config, check_copies: usize) -> Result<CoreIo,
         OutputKind::File => file_sink(cfg, layout, raster)?,
         OutputKind::Ndi => ndi_sink(cfg, layout, raster)?,
     };
+    let trace = match (trace, &cfg.input.trace) {
+        (Some(t), Some(path)) => {
+            t.note(format!(
+                "video core channel {}, input {}, mode {:?}",
+                cfg.channel.0,
+                match cfg.input.kind {
+                    InputKind::Sim => "sim",
+                    InputKind::File => "file",
+                    InputKind::Ndi => "ndi",
+                },
+                cfg.mode
+            ));
+            t.note("probe pull: the capture thread (notele-cap), one record per capture call");
+            let writer = t.start_writer(path)?;
+            Some(InputTrace { trace: t, writer })
+        }
+        _ => None,
+    };
     Ok(CoreIo {
         input,
         sink,
         source,
+        trace,
     })
 }
 
@@ -456,7 +499,7 @@ type LiveIo = (Box<dyn VideoInput>, Arc<dyn SourceControl>);
 /// or none. Without the NDI runtime the input starts all the same, reports
 /// "NDI unavailable" and delivers `NoSignal` (SPEC §12.3).
 #[cfg(feature = "ndi")]
-fn ndi_input(cfg: &Config) -> Result<LiveIo, CoreError> {
+fn ndi_input(cfg: &Config, trace: Option<Trace>) -> Result<LiveIo, CoreError> {
     use notele_io::ndi::live::{LiveInput, LiveOptions};
     let initial = cfg
         .input
@@ -467,6 +510,7 @@ fn ndi_input(cfg: &Config) -> Result<LiveIo, CoreError> {
     let opts = LiveOptions {
         receiver_name: format!("noTele video core ch{}", cfg.channel.0),
         audio_channels: cfg.input.audio_channels,
+        trace,
         ..LiveOptions::default()
     };
     let (input, handle) = LiveInput::new(initial, opts);
@@ -478,7 +522,7 @@ fn ndi_input(cfg: &Config) -> Result<LiveIo, CoreError> {
 }
 
 #[cfg(not(feature = "ndi"))]
-fn ndi_input(_cfg: &Config) -> Result<LiveIo, CoreError> {
+fn ndi_input(_cfg: &Config, _trace: Option<Trace>) -> Result<LiveIo, CoreError> {
     Err(CoreError::Unsupported(
         "input.kind = \"ndi\": built without the `ndi` feature".into(),
     ))
@@ -511,13 +555,13 @@ fn ndi_sink(_cfg: &Config, _layout: PixelLayout, _raster: ImageSize) -> Result<S
 }
 
 #[cfg(feature = "file")]
-fn file_input(cfg: &Config) -> Result<Box<dyn VideoInput>, CoreError> {
+fn file_input(cfg: &Config, trace: Option<Trace>) -> Result<Box<dyn VideoInput>, CoreError> {
     let path = cfg
         .input
         .path
         .as_deref()
         .ok_or_else(|| CoreError::Unsupported("input.path is required".into()))?;
-    let file = notele_io::file::FileInput::open(path)?;
+    let file = notele_io::file::FileInput::open_traced(path, trace)?;
     Ok(match &cfg.input.faults {
         Some(f) => Box::new(Scripted::new(file, f.clone())),
         None => Box::new(file),
@@ -525,7 +569,7 @@ fn file_input(cfg: &Config) -> Result<Box<dyn VideoInput>, CoreError> {
 }
 
 #[cfg(not(feature = "file"))]
-fn file_input(_cfg: &Config) -> Result<Box<dyn VideoInput>, CoreError> {
+fn file_input(_cfg: &Config, _trace: Option<Trace>) -> Result<Box<dyn VideoInput>, CoreError> {
     Err(CoreError::Unsupported(
         "input.kind = \"file\": built without the `file` feature".into(),
     ))
@@ -840,6 +884,9 @@ struct Capturer {
     prev_seq: Option<u64>,
     period_ns: u64,
     frames_limit: u64,
+    /// The input trace, which the capturing thread registers with before
+    /// its loop (its `pull` records are made inside the input).
+    trace: Option<Trace>,
 }
 
 enum CaptureStep {
@@ -1418,6 +1465,10 @@ fn capture_thread(
     rt_cfg: Config,
 ) -> Result<RtSetup, CoreError> {
     let setup = rt_start(&rt_cfg, "notele-cap").inspect_err(|_| sh.fail())?;
+    // Registering reads the thread's id and allocates: before the RT mark.
+    if let Some(t) = &cap.trace {
+        t.register_current_thread("notele-cap");
+    }
     rt::mark_current_thread_rt();
     let mut n = 0u64;
     let r = loop {
@@ -1668,6 +1719,8 @@ pub struct VideoCore {
     /// The control-socket thread (`video::control`), when configured.
     control: Option<JoinHandle<Result<(), CoreError>>>,
     control_socket: Option<std::path::PathBuf>,
+    /// The input trace's writer, finished after the input is gone.
+    trace: Option<InputTrace>,
 }
 
 fn spawn<T: Send + 'static>(
@@ -1689,6 +1742,7 @@ impl VideoCore {
             input,
             sink,
             source,
+            trace,
         } = io;
         let run = RunId(now().0);
         let names = ShmNames::new(&cfg.shm_prefix)?;
@@ -1775,6 +1829,7 @@ impl VideoCore {
             prev_seq: None,
             period_ns,
             frames_limit: cfg.frames,
+            trace: trace.as_ref().map(|t| t.trace.clone()),
         };
         let mixer = Mixer {
             reader: mix_reader,
@@ -1864,6 +1919,7 @@ impl VideoCore {
             testrender,
             control: None,
             control_socket: cfg.control.socket.clone(),
+            trace,
         };
         match cfg.mode {
             Mode::RealTime => {
@@ -1930,6 +1986,9 @@ impl VideoCore {
     /// Offline mode: one frame after another on this thread.
     fn run_offline(off: &mut Offline, sh: &Shared) -> Result<(), CoreError> {
         sh.state.store(state::RUNNING, Ordering::Release);
+        if let Some(t) = &off.cap.trace {
+            t.register_current_thread("notele-offline");
+        }
         let mut n = 0u64;
         let r = loop {
             if sh.should_abort() {
@@ -2042,6 +2101,15 @@ impl VideoCore {
         notes.extend(report.notes);
         if let Some(src) = &sh.source {
             notes.extend(src.notes());
+        }
+        // The capture thread has ended and dropped the input: the last
+        // records are in the queue. Finished last, so the file has them.
+        if let Some(t) = self.trace.take() {
+            let path = t.writer.path().display().to_string();
+            match t.writer.finish() {
+                Ok(s) => notes.push(format!("input trace {path}: {s}")),
+                Err(e) => notes.push(format!("input trace {path}: not finished cleanly: {e}")),
+            }
         }
         if let Some(e) = first_err {
             return Err(e);

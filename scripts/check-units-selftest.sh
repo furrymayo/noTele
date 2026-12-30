@@ -86,6 +86,22 @@ mutate() {
     echo "$out" >&2
   fi
 }
+# The same on a mutated copy that must leave <rule> OK (and the whole lint
+# passing): an equivalent spelling the rule must not refuse.
+accept() {
+  local rule=$1 unit=$2 what=$3 prog=$4 d
+  d="$work/a$cases"
+  mkdir -p "$d"
+  cp "$repo"/deploy/systemd/* "$d/"
+  awk "$prog" "$repo/deploy/systemd/$unit" > "$d/$unit"
+  out=$(bash "$lint" --dir "$d" --templates --no-verify 2>&1) && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "check-units: $rule: OK"; then
+    pass "$rule passes: $what"
+  else
+    fail "$rule: $what: exit $rc, expected the rule OK"
+    echo "$out" >&2
+  fi
+}
 add_unit() { printf '/^\\[Unit\\]/ { print; print "%s"; next } { print }' "$1"; }
 add_service() { printf '/^\\[Service\\]/ { print; print "%s"; next } { print }' "$1"; }
 drop() { printf '!/^%s/' "$1"; }
@@ -114,6 +130,16 @@ mutate start-limit-0 notele.target "StartLimitIntervalSec=10" "$(swap 'StartLimi
 mutate restart-always notele-video@.service "Restart=on-failure on the video unit" "$(swap 'Restart=always' 'Restart=on-failure')"
 mutate restart-always notele-supervisor.service "Restart=on-failure on the supervisor" "$(swap 'Restart=always' 'Restart=on-failure')"
 mutate restart-always notele-video@.service "RestartSec=1 on the video unit" "$(swap 'RestartSec=0' 'RestartSec=1')"
+mutate keepalive-stop-ok notele-gpu-keepalive.service "no SuccessExitStatus=" "$(drop SuccessExitStatus)"
+mutate keepalive-stop-ok notele-gpu-keepalive.service "SuccessExitStatus=1" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=1')"
+# systemd semantics (review B3): assignments accumulate, an empty one resets
+# the list, list items are split on any whitespace.
+mutate keepalive-stop-ok notele-gpu-keepalive.service "=255, then = (reset), then =0 SIGTERM" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=255\nSuccessExitStatus=\nSuccessExitStatus=0 SIGTERM')"
+mutate keepalive-stop-ok notele-gpu-keepalive.service "=0 SIGTERM" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=0 SIGTERM')"
+mutate keepalive-stop-ok notele-gpu-keepalive.service "=255 then = (reset to empty)" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=255\nSuccessExitStatus=')"
+accept keepalive-stop-ok notele-gpu-keepalive.service "=0 then =255 (accumulated)" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=0\nSuccessExitStatus=255')"
+accept keepalive-stop-ok notele-gpu-keepalive.service "a tab-separated list =0<TAB>255 SIGTERM" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=0\t255 SIGTERM')"
+accept keepalive-stop-ok notele-gpu-keepalive.service "= (reset), then =255" "$(swap 'SuccessExitStatus=255' 'SuccessExitStatus=\nSuccessExitStatus=255')"
 mutate no-private-ipc-dynamic notele-video@.service "PrivateDevices=yes" "$(add_service 'PrivateDevices=yes')"
 mutate no-private-ipc-dynamic notele-supervisor.service "RemoveIPC=yes" "$(add_service 'RemoveIPC=yes')"
 mutate no-private-ipc-dynamic notele-gpu-keepalive.service "DynamicUser=yes" "$(add_service 'DynamicUser=yes')"

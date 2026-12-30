@@ -1,9 +1,10 @@
 //! [`FileInput`]: a file decoded through GStreamer into `Planar16` frames.
 
 use super::{
-    FORMAT, FRAME_BYTES, StreamFormat, clock, frame_index_at, init, is_hardware, klass, make,
-    mono_now, pending_error, plane_rows, wait_state,
+    FORMAT, FRAME_BYTES, ProbeA, StreamFormat, add_trace_probe, clock, frame_index_at, init,
+    is_hardware, klass, make, mono_now, pad_owner, pending_error, plane_rows, wait_state,
 };
+use crate::trace::{STREAM_DECODEBIN_OUT, Selected, StreamIdFn, Trace, TraceStage, pull};
 use crate::{CaptureInfo, FrameBufMut, IoError, SignalStatus, VideoInput};
 use gstreamer as gst;
 use gstreamer::glib;
@@ -53,6 +54,8 @@ pub struct FileInput {
     delivered: u64,
     first_pts: Option<u64>,
     finished: bool,
+    /// The input trace (D-069), when configured: `pull` records here.
+    trace: Option<Trace>,
 }
 
 impl FileInput {
@@ -62,6 +65,16 @@ impl FileInput {
     /// difference; nothing is converted except the memory layout (for
     /// example v210 to `Planar16`, which is lossless).
     pub fn open(path: &Path) -> Result<FileInput, IoError> {
+        FileInput::open_traced(path, None)
+    }
+
+    /// [`FileInput::open`] with the input trace of D-069 (b): read-only
+    /// probes on `filesrc` (`read`), the demuxer's video pad (`demux`), the
+    /// decoder's pads (`dec_in`, `dec_out`; for raw video, which has no
+    /// decoder, `dec_out` is `decodebin`'s output) and `videoconvert`'s
+    /// output (`conv`), and a `pull` record per [`VideoInput::capture`].
+    /// `None` attaches nothing and allocates nothing for a trace.
+    pub fn open_traced(path: &Path, trace: Option<Trace>) -> Result<FileInput, IoError> {
         init()?;
         if !path.is_file() {
             return Err(IoError::Device(format!("no such file: {}", path.display())));
@@ -98,6 +111,10 @@ impl FileInput {
         convert
             .link(&sink)
             .map_err(|e| IoError::Device(format!("linking videoconvert: {e}")))?;
+        let selection = match &trace {
+            Some(t) => Some((t.clone(), attach_file_probes(t, &src, &decode, &convert)?)),
+            None => None,
+        };
 
         // Software decoders only: skip any factory whose class says
         // Hardware, so a file decodes to the same samples on every host.
@@ -184,6 +201,12 @@ impl FileInput {
                 && let Some(sinkpad) = convert.static_pad("sink")
                 && !sinkpad.is_linked()
             {
+                // The trace's probes follow this stream only (review S3),
+                // decided before the first of its buffers reaches
+                // videoconvert.
+                if let Some((t, pads)) = &selection {
+                    select_stream(t, pad, pads);
+                }
                 // A failed link surfaces as a not-linked error on the bus.
                 let _ = pad.link(&sinkpad);
                 return;
@@ -293,6 +316,7 @@ impl FileInput {
             delivered: 0,
             first_pts: None,
             finished: false,
+            trace,
         })
     }
 
@@ -325,6 +349,229 @@ impl FileInput {
         let _ = self.pipeline.set_state(gst::State::Null);
         e
     }
+}
+
+/// The file pipeline's trace probes (D-069 b; amendment b). `filesrc` and
+/// `videoconvert` are ours; the demuxer and the decoder appear inside
+/// `decodebin` while it autoplugs and are found by their element class.
+/// Each demuxer source pad and each decoder gets a stream slot where it
+/// appears (its signal callback), and its probes tag their records with it;
+/// per buffer a probe only pushes. Which slot is the delivered stream is
+/// written when FileInput links decodebin's output to videoconvert
+/// ([`select_stream`]); the report reads that stream's records only.
+/// `decodebin`'s output (videoconvert's input) is traced as `dec_out` on
+/// slot [`STREAM_DECODEBIN_OUT`]: the report uses it when no decoder
+/// carries the selected stream (raw video).
+fn attach_file_probes(
+    t: &Trace,
+    src: &gst::Element,
+    decode: &gst::Element,
+    convert: &gst::Element,
+) -> Result<Arc<StreamPads>, IoError> {
+    let pad = |e: &gst::Element, name: &str| {
+        e.static_pad(name)
+            .ok_or_else(|| IoError::Device(format!("{} has no {name} pad", e.name())))
+    };
+    add_trace_probe(
+        &pad(src, "src")?,
+        t,
+        TraceStage::Read,
+        ProbeA::Offset,
+        None,
+        "the demuxer's thread (it pulls); every track of the file is read through it",
+    );
+    if add_trace_probe(
+        &pad(convert, "sink")?,
+        t,
+        TraceStage::DecOut,
+        ProbeA::Pts,
+        Some(STREAM_DECODEBIN_OUT),
+        "decodebin's output: the selected stream's dec_out when no decoder carries it (raw video)",
+    ) {
+        t.stream_stage(
+            STREAM_DECODEBIN_OUT,
+            TraceStage::DecOut,
+            "decodebin output (videoconvert sink)",
+        );
+    }
+    add_trace_probe(
+        &pad(convert, "src")?,
+        t,
+        TraceStage::Conv,
+        ProbeA::Pts,
+        None,
+        "the appsink's arrival",
+    );
+    // `pull` is the capture call itself, recorded whenever the input has a
+    // trace: declared with the probes (fifth amendment b).
+    t.declare_probe(TraceStage::Pull, true);
+    let pads = Arc::new(StreamPads::default());
+    let tc = t.clone();
+    let pc = Arc::clone(&pads);
+    decode
+        .downcast_ref::<gst::Bin>()
+        .ok_or_else(|| IoError::Device("decodebin is not a bin".into()))?
+        .connect_deep_element_added(move |_, _, element| {
+            let Some(f) = element.factory() else {
+                return;
+            };
+            let k = klass(&f);
+            if k.contains("Demuxer") {
+                let (td, pd) = (tc.clone(), Arc::clone(&pc));
+                element.connect_pad_added(move |_, pad| {
+                    if pad.direction() == gst::PadDirection::Src {
+                        traced_stream(&td, &pd, &[(pad.clone(), TraceStage::Demux)], pad);
+                    }
+                });
+            } else if k.contains("Decoder")
+                && !element.is::<gst::Bin>()
+                && let (Some(sink), Some(src)) =
+                    (element.static_pad("sink"), element.static_pad("src"))
+            {
+                traced_stream(
+                    &tc,
+                    &pc,
+                    &[(sink.clone(), TraceStage::DecIn), (src, TraceStage::DecOut)],
+                    &sink,
+                );
+            }
+        });
+    Ok(pads)
+}
+
+/// Every traced stream slot and its pads, for the selection by pad ancestry
+/// (written where pads appear and read at the link; never per buffer).
+#[derive(Default)]
+pub(crate) struct StreamPads {
+    slots: Mutex<Vec<(u8, Vec<glib::WeakRef<gst::Pad>>)>>,
+}
+
+/// A slot for a demuxer pad or a decoder that just appeared, with probes on
+/// `probes` tagged with it; `id_pad` carries its stream id (read by the
+/// trace's writer once its `stream-start` has passed). A ninth is not
+/// traced (the trace notes it).
+fn traced_stream(
+    t: &Trace,
+    pads: &StreamPads,
+    probes: &[(gst::Pad, TraceStage)],
+    id_pad: &gst::Pad,
+) {
+    let weak = id_pad.downgrade();
+    let resolve: StreamIdFn = Box::new(move || {
+        weak.upgrade()
+            .and_then(|p| p.stream_id())
+            .map(|s| s.to_string())
+    });
+    let Some(slot) = t.stream_slot(pad_owner(id_pad), Some(resolve)) else {
+        return;
+    };
+    for (p, stage) in probes {
+        if add_trace_probe(p, t, *stage, ProbeA::Pts, Some(slot), "") {
+            t.stream_stage(slot, *stage, &pad_owner(id_pad));
+        }
+    }
+    if let Ok(mut s) = pads.slots.lock() {
+        s.push((slot, probes.iter().map(|(p, _)| p.downgrade()).collect()));
+    }
+}
+
+/// The stream id a pad carries (its own sticky `stream-start`, else its
+/// ghost pad's target's).
+fn stream_id_of(pad: &gst::Pad) -> Option<String> {
+    pad.stream_id()
+        .or_else(|| {
+            pad.downcast_ref::<gst::GhostPad>()
+                .and_then(|g| g.target())
+                .and_then(|p| p.stream_id())
+        })
+        .map(|s| s.to_string())
+}
+
+/// The pads upstream of `pad` (through ghost targets, internal links and
+/// peers), `pad` first.
+fn ancestry(pad: &gst::Pad) -> Vec<gst::Pad> {
+    let mut out = Vec::new();
+    let mut cur = pad
+        .downcast_ref::<gst::GhostPad>()
+        .and_then(|g| g.target())
+        .unwrap_or_else(|| pad.clone());
+    out.push(pad.clone());
+    for _ in 0..32 {
+        out.push(cur.clone());
+        let Some(sink) = cur.iterate_internal_links().into_iter().flatten().next() else {
+            break;
+        };
+        out.push(sink.clone());
+        let Some(peer) = sink.peer() else {
+            break;
+        };
+        cur = peer;
+    }
+    out
+}
+
+#[cfg(test)]
+impl StreamPads {
+    pub(crate) fn add_for_test(&self, slot: u8, pads: &[gst::Pad]) {
+        if let Ok(mut s) = self.slots.lock() {
+            s.push((slot, pads.iter().map(|p| p.downgrade()).collect()));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ancestry_slots_for_test(pad: &gst::Pad, pads: &StreamPads) -> Vec<u8> {
+    ancestry_slots(pad, pads)
+}
+
+#[cfg(test)]
+pub(crate) fn decoder_upstream_for_test(pad: &gst::Pad) -> bool {
+    decoder_upstream(pad)
+}
+
+/// The traced slots whose pads are upstream of `pad`.
+fn ancestry_slots(pad: &gst::Pad, pads: &StreamPads) -> Vec<u8> {
+    let up = ancestry(pad);
+    pads.slots
+        .lock()
+        .map(|s| {
+            s.iter()
+                .filter(|(_, ps)| {
+                    ps.iter()
+                        .filter_map(glib::WeakRef::upgrade)
+                        .any(|p| up.contains(&p))
+                })
+                .map(|(slot, _)| *slot)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a decoder (an element of class Decoder that is not a bin, so not
+/// decodebin itself) is upstream of `pad`: the selected stream's decoder
+/// decision (amendment 2 b), whether or not that decoder got a slot.
+fn decoder_upstream(pad: &gst::Pad) -> bool {
+    ancestry(pad).iter().any(|p| {
+        p.parent_element().is_some_and(|e| {
+            !e.is::<gst::Bin>() && e.factory().is_some_and(|f| klass(&f).contains("Decoder"))
+        })
+    })
+}
+
+/// At the link of decodebin's `pad` to videoconvert: which stream reaches
+/// it, by its stream id, else by the traced pads upstream of it, else
+/// unknown (amendment b), with whether a decoder carries it.
+fn select_stream(t: &Trace, pad: &gst::Pad, pads: &StreamPads) {
+    let sel = match stream_id_of(pad) {
+        Some(id) => Selected::Id(id),
+        None => match ancestry_slots(pad, pads) {
+            v if v.is_empty() => Selected::Unknown(
+                "no stream id on decodebin's pad and no traced pad upstream of it".into(),
+            ),
+            v => Selected::Slots(v),
+        },
+    };
+    t.select(sel, Some(decoder_upstream(pad)));
 }
 
 impl Drop for FileInput {
@@ -366,16 +613,30 @@ impl VideoInput for FileInput {
                 into.video.len()
             )));
         }
-        let Some(sample) = self.sink.try_pull_sample(clock(timeout)) else {
+        let t0 = self.trace.as_ref().map(Trace::now);
+        let pulled = self.sink.try_pull_sample(clock(timeout));
+        let pull_done = |outcome: u64| {
+            if let (Some(t), Some(t0)) = (&self.trace, t0) {
+                t.record(TraceStage::Pull, t.now().saturating_sub(t0), outcome);
+            }
+        };
+        let Some(sample) = pulled else {
             if self.sink.is_eos() {
+                pull_done(pull::END);
                 return Err(self.end_of_stream());
             }
             let bus_error = self.pipeline.bus().and_then(|b| pending_error(&b));
+            pull_done(if bus_error.is_some() {
+                pull::ERROR
+            } else {
+                pull::TIMEOUT
+            });
             return Err(match bus_error {
                 Some(e) => self.fail(e),
                 None => IoError::Timeout,
             });
         };
+        pull_done(pull::TAKEN);
         let caps = sample
             .caps()
             .ok_or_else(|| IoError::Device("decoded sample without caps".into()))?;

@@ -957,8 +957,13 @@ def analyse(run):
     if os.path.isfile(p):
         with open(p) as f:
             kind = f.read().strip()
+    # The input's label only (D-069 f): NDI rounds are judged by the same
+    # rules as file rounds. A manifest before D-069 has no input_kind: file.
+    input_kind = (manifest or {}).get("input_kind", "file")
     lines = [
-        "T-CRASH on file I/O under the systemd units (scripts/crash-test.sh, D-068 j)",
+        f"T-CRASH on {'NDI input' if input_kind == 'ndi' else 'file I/O'} under the systemd units (scripts/crash-test.sh, D-068 j"
+        + (", D-069 f)" if input_kind == "ndi" else ")"),
+        f"input_kind = {input_kind}",
         f"host: {platform.system()} {platform.release()}, {os.cpu_count()} CPUs; evidence class: target only when run on the target machine",
         f"output: {kind or 'unknown'}",
         "graphics: the outage (first output frame not fully shown to the first fully shown again, frames.csv) gates at 2 s; "

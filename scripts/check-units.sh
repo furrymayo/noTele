@@ -33,6 +33,11 @@
 #   start-limit-0            StartLimitIntervalSec=0 on every unit
 #   restart-always           Restart=always on the video unit and the
 #                            supervisor; RestartSec=0 on the video unit
+#   keepalive-stop-ok        the keep-alive's final SuccessExitStatus= list
+#                            (assignments accumulate, an empty one resets,
+#                            items split on any whitespace) holds 255:
+#                            ffmpeg exits 255 on SIGTERM, so without it every
+#                            ordinary stop leaves the unit failed (D-069 h)
 #   no-private-ipc-dynamic   no PrivateDevices=, RemoveIPC=yes or DynamicUser=
 #   supervisor-killmode      the supervisor has no KillMode=process (or none)
 #   supervisor-watchdog      the supervisor has Type=notify and WatchdogSec=
@@ -216,6 +221,23 @@ done
 v=$(values "$V" Service RestartSec | tail -n 1)
 case "$v" in 0|0s) ;; *) p="$p $V RestartSec=${v:-(unset)};" ;; esac
 report restart-always "$p"
+
+# --- keepalive-stop-ok
+# systemd's list semantics: assignments accumulate in order, an empty one
+# resets the list, items are separated by any whitespace. 255 must be in
+# the final list.
+p=""
+if [ -f "$dir/$K" ]; then
+  ses=""
+  while IFS= read -r v; do
+    v=$(printf '%s' "$v" | tr '\t' ' ')
+    if [ -z "${v// /}" ]; then ses=""; else ses="$ses $v"; fi
+  done < <(values "$K" Service SuccessExitStatus)
+  found=0
+  for t in $ses; do [ "$t" = 255 ] && found=1; done
+  [ "$found" -eq 1 ] || p=" $K: SuccessExitStatus's final list (${ses# }) lacks 255 (ffmpeg's exit on SIGTERM);"
+fi
+report keepalive-stop-ok "$p"
 
 # --- no-private-ipc-dynamic
 p=""

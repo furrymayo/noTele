@@ -21,6 +21,12 @@
 //! height = 1080               # sim only
 //! audio_channels = 16         # sim and ndi, 0..=16
 //! anc = true                  # sim only
+//! trace = "input-trace.csv"   # file and ndi only, optional: the input trace (D-069):
+//!                             #   per-buffer records at every input stage and the
+//!                             #   scheduling state of their threads, to this CSV;
+//!                             #   appended to, one run per core start, and
+//!                             #   unbounded: for bounded diagnostic runs;
+//!                             #   omit = no trace (no probe, thread or buffer added)
 //! [input.faults]              # optional; wraps the input in notele_io::sim::Scripted
 //! no_signal = [[120, 150]]    # half-open frame ranges [a, b)
 //! wrong_format = [[300, 320]]
@@ -56,7 +62,7 @@
 //! dir = "target/notele-video" # frames.csv and summary.json; omit = summary on stdout only
 //! ```
 //!
-//! A relative `report.dir`, `input.path` or `output.path` is relative to the
+//! A relative `report.dir`, `input.path`, `input.trace` or `output.path` is relative to the
 //! current directory of the process, not to the configuration file.
 
 use std::fmt;
@@ -142,6 +148,9 @@ pub struct InputConfig {
     pub anc: bool,
     /// Wraps the input in `notele_io::sim::Scripted`.
     pub faults: Option<FaultScript>,
+    /// File and NDI only: the input trace's CSV (D-069; `notele_io::trace`).
+    /// `None` = no trace.
+    pub trace: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,6 +236,7 @@ impl Default for Config {
                 audio_channels: MAX_CHANNELS,
                 anc: true,
                 faults: None,
+                trace: None,
             },
             output: OutputConfig {
                 kind: OutputKind::Null,
@@ -807,6 +817,17 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
         if let Some(b) = t.bool("anc", sink) {
             cfg.input.anc = b;
         }
+        if let Some((item, s)) = t.text("trace", sink) {
+            if s.trim().is_empty() {
+                sink.at(
+                    item.span,
+                    "input.trace",
+                    "an empty path; omit the key for no trace",
+                );
+            } else {
+                cfg.input.trace = Some(PathBuf::from(s));
+            }
+        }
         if let Some(fi) = t.get("faults")
             && let Some(mut f) = Table::new(fi, "input.faults", sink)
         {
@@ -1003,6 +1024,12 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
             }
             if cfg.input.source.is_some() {
                 sink.rule("input.source", "only for input.kind = \"ndi\"");
+            }
+            if cfg.input.trace.is_some() {
+                sink.rule(
+                    "input.trace",
+                    "only for input.kind = \"file\" or \"ndi\" (the simulator has no pipeline to trace)",
+                );
             }
         }
         InputKind::File => {
@@ -1347,6 +1374,41 @@ dir = "target/notele-video/t"
                 .contains("output.kind: built without the `file` feature"),
             "{e}"
         );
+    }
+
+    /// `[input] trace` (D-069 a): a path for a file or NDI input, a
+    /// located error otherwise.
+    #[test]
+    fn input_trace_is_parsed_and_checked() {
+        assert_eq!(Config::default().input.trace, None);
+        let e = Config::from_toml_str("[input]\ntrace = \"t.csv\"\n", "c.toml").unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "input.trace: only for input.kind = \"file\" or \"ndi\" (the simulator has no pipeline to trace)"
+            ),
+            "{e}"
+        );
+        let e =
+            Config::from_toml_str("[input]\nkind = \"sim\"\ntrace = 3\n", "c.toml").unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("c.toml:3:9: input.trace: expected a string, found integer"),
+            "{e}"
+        );
+        let e = Config::from_toml_str("[input]\ntrace = \" \"\n", "c.toml").unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("c.toml:2:9: input.trace: an empty path; omit the key for no trace"),
+            "{e}"
+        );
+        if cfg!(feature = "file") {
+            let c = Config::from_toml_str(
+                "[input]\nkind = \"file\"\npath = \"a.mov\"\ntrace = \"t/in.csv\"\n[layers]\nsource = \"none\"\n",
+                "c.toml",
+            )
+            .unwrap();
+            assert_eq!(c.input.trace, Some(PathBuf::from("t/in.csv")));
+        }
     }
 
     #[test]

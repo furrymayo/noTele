@@ -4,9 +4,11 @@ of the engine; nothing at runtime depends on it).
 
 Publishes a 1080p59.94 clip as a live NDI sender, looping, 8-bit UYVY
 BT.709, with a 16-bit frame counter burned into the top-left corner (16
-squares of 20x20 px from x = 20, y = 10, white = 1), and logs the wall-clock
-(CLOCK_REALTIME) send time of every frame, so a receiver on the same machine
-can measure latency frame by frame. Used by scripts/hil/first-use-dryrun.sh
+squares of 20x20 px from x = 20, y = 10, white = 1), and logs, for every
+frame handed to `ndisink`, its scheduled timestamp on the pipeline's
+realtime (CLOCK_REALTIME) clock, `base + pts`: when the frame is due, not a
+measured transmission time. A receiver on the same machine compares it with
+its own arrival times frame by frame. Used by scripts/hil/first-use-dryrun.sh
 to feed the synthetic venue's clip into the engine (docs/RUNBOOK.md §6).
 
   ndi-test-sender.py <clip.mov> <ndi-name> <seconds> [<send-log.csv>]
@@ -120,7 +122,8 @@ def main():
     threading.Thread(target=watch_bus, daemon=True).start()
     dur = Gst.util_uint64_scale(Gst.SECOND, FPS_D, FPS_N)
     total = int(secs * FPS_N / FPS_D) if secs > 0 else None
-    log = open(logp, "w") if logp else None
+    # Line-buffered: a crash run checks that this log keeps growing.
+    log = open(logp, "w", buffering=1) if logp else None
     if log:
         log.write("n,send_ns\n")
     base = None

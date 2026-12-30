@@ -73,6 +73,7 @@ use super::{
     copy_picture, described, judge, senders_of, start_finder,
 };
 use crate::file::{FORMAT, FRAME_BYTES, StreamFormat, frame_index_at, frame_pts_ns};
+use crate::trace::{Trace, TraceStage, pull};
 use crate::{CaptureInfo, FrameBufMut, IoError, SignalStatus, VideoInput};
 
 /// A failed receiver is reopened this long after the failure.
@@ -109,6 +110,10 @@ pub struct LiveOptions {
     pub audio_channels: u16,
     /// How long the first frame of a receiver may take.
     pub connect_timeout: Duration,
+    /// The input trace (D-069 b): probes on every receiver this input
+    /// opens (`recv`, `demux`, `sink`) and a `pull` record per capture.
+    /// `None` adds nothing.
+    pub trace: Option<Trace>,
 }
 
 impl Default for LiveOptions {
@@ -118,6 +123,7 @@ impl Default for LiveOptions {
             hold_frames: 2,
             audio_channels: 2,
             connect_timeout: Duration::from_secs(10),
+            trace: None,
         }
     }
 }
@@ -256,7 +262,7 @@ impl Receiver {
     fn open(source: &Feed, opts: &LiveOptions, id: u64) -> Result<Receiver, IoError> {
         match source {
             Feed::Ndi(sender) => Receiver::open_ndi(sender, opts, id),
-            Feed::Test(desc) => Receiver::open_test(desc, id),
+            Feed::Test(desc) => Receiver::open_test(desc, id, opts.trace.as_ref()),
         }
     }
 
@@ -274,6 +280,7 @@ impl Receiver {
             &open,
             &sinks.video,
             super::AudioTap::Deliver(sinks.audio.clone()),
+            opts.trace.as_ref(),
         )?;
         Ok(Receiver { pipeline, sinks })
     }
@@ -283,7 +290,7 @@ impl Receiver {
     /// `! appsink name=notele_video` and, optionally, raw audio ending in
     /// `! appsink name=notele_audio` ([`TEST_SINK_VIDEO`],
     /// [`TEST_SINK_AUDIO`] are the sink settings to use).
-    fn open_test(desc: &str, id: u64) -> Result<Receiver, IoError> {
+    fn open_test(desc: &str, id: u64, trace: Option<&Trace>) -> Result<Receiver, IoError> {
         crate::file::init()?;
         let bad = |e: &dyn std::fmt::Display| IoError::Device(format!("test source '{desc}': {e}"));
         let pipeline = gst::parse::launch(desc)
@@ -299,6 +306,19 @@ impl Receiver {
         // Without an audio sink in the description an idle one stands in, so
         // the capture path is the same.
         let audio = sink("notele_audio").unwrap_or_else(|| make_sinks(id).audio);
+        // A test source has no ndisrc: only the appsink's arrival is traced.
+        if let Some(t) = trace
+            && let Some(p) = video.static_pad("sink")
+        {
+            crate::file::add_trace_probe(
+                &p,
+                t,
+                TraceStage::Sink,
+                crate::file::ProbeA::Pts,
+                None,
+                "test source (not NDI): the video appsink's arrival",
+            );
+        }
         if pipeline.set_state(gst::State::Playing).is_err() {
             let e = pipeline
                 .bus()
@@ -783,6 +803,10 @@ pub struct LiveInput {
     /// The last judged caps are not yet handed to `Shared::last_caps`.
     caps_unreported: bool,
     audio: Option<AudioGrid>,
+    /// The last capture, for its `pull` record: samples taken from the
+    /// appsink, and whether the picture was a repeat.
+    pulled: u64,
+    repeated: bool,
 }
 
 impl LiveInput {
@@ -792,6 +816,12 @@ impl LiveInput {
     pub fn new(initial: Option<SenderRef>, opts: LiveOptions) -> (LiveInput, SourceHandle) {
         let availability = availability();
         let selected = initial.as_ref().map(SenderRef::describe);
+        // `pull` is the capture call itself, recorded whenever the input has
+        // a trace: declared with the receiver's probes (D-069 sixth
+        // amendment b).
+        if let Some(t) = &opts.trace {
+            t.declare_probe(TraceStage::Pull, true);
+        }
         // Without NDI the selection is remembered and reported, not opened.
         let feed = match availability {
             Availability::Available { .. } => initial.map(Feed::Ndi),
@@ -845,6 +875,8 @@ impl LiveInput {
             judged: None,
             caps_unreported: false,
             audio: (channels > 0).then(|| AudioGrid::new(channels)),
+            pulled: 0,
+            repeated: false,
         };
         (input, SourceHandle { shared })
     }
@@ -993,6 +1025,30 @@ impl VideoInput for LiveInput {
         into: FrameBufMut<'_>,
         _timeout: Duration,
     ) -> Result<CaptureInfo, IoError> {
+        self.pulled = 0;
+        self.repeated = false;
+        let r = self.take_frame(into);
+        if let Some(t) = &self.shared.opts.trace {
+            let outcome = match &r {
+                Ok(i) => match i.signal {
+                    SignalStatus::Valid if self.repeated => pull::REPEATED,
+                    SignalStatus::Valid => pull::TAKEN,
+                    SignalStatus::NoSignal => pull::NO_SIGNAL,
+                    SignalStatus::WrongFormat(_) => pull::WRONG_FORMAT,
+                },
+                Err(_) => pull::ERROR,
+            };
+            let depth = self.pending.len() as u64;
+            t.record(TraceStage::Pull, depth | self.pulled << 32, outcome);
+        }
+        r
+    }
+}
+
+impl LiveInput {
+    /// The body of [`VideoInput::capture`] (the trace's `pull` record is
+    /// made around it).
+    fn take_frame(&mut self, into: FrameBufMut<'_>) -> Result<CaptureInfo, IoError> {
         if into.layout != PixelLayout::Planar16 || into.video.len() < FRAME_BYTES {
             return Err(IoError::Device(format!(
                 "NDI input writes Planar16 frames of {FRAME_BYTES} bytes (SPEC §6.3), got a {:?} buffer of {}",
@@ -1038,6 +1094,7 @@ impl VideoInput for LiveInput {
         // capture thread: the oldest goes as a newer one comes in.
         let mut discarded = 0u64;
         while let Some(s) = sinks.video.try_pull_sample(gst::ClockTime::ZERO) {
+            self.pulled += 1;
             if self.pending.len() >= QUEUE_CAP {
                 self.pending.pop_front();
                 discarded += 1;
@@ -1066,6 +1123,7 @@ impl VideoInput for LiveInput {
                 && self.last_buffer == Some(this_buffer)
             {
                 self.held += 1;
+                self.repeated = true;
                 add(&c.repeats, 1);
                 // The repeat takes the audio of the window that would have
                 // followed, so audio stays continuous through a slip.
@@ -1541,7 +1599,7 @@ mod tests {
             let desc = format!(
                 "videotestsrc is-live=true pattern={pattern} ! video/x-raw,format=UYVY,width=1920,height=1080,framerate=60000/1001 ! {TEST_SINK_VIDEO}"
             );
-            let rx = Receiver::open_test(&desc, 1).unwrap();
+            let rx = Receiver::open_test(&desc, 1, None).unwrap();
             let mut last = None;
             let mut deltas = Vec::new();
             for _ in 0..300 {
@@ -1577,6 +1635,78 @@ mod tests {
     /// A live 59.94 test source captured at host ticks: nearly every tick is
     /// a new frame, no tick blocks, the picture is the
     /// widened UYVY and the audio comes on the 800/801 cadence.
+    /// The input trace on the live path (D-069 b), on a test source (not
+    /// NDI: no `ndisrc`, so only the appsink's arrival and the capture are
+    /// traced): a `sink` record per frame from the source's streaming
+    /// thread, one `pull` per tick from the ticking thread with what the
+    /// synchroniser held and did.
+    #[test]
+    fn traced_live_input_records_sink_and_pull() {
+        use crate::trace::{Trace, TraceStage, pull};
+        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        fn mono() -> u64 {
+            T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
+        }
+        let trace = Trace::new(4096, mono);
+        let me = trace.register_current_thread("ticker");
+        let opts = LiveOptions {
+            audio_channels: 0,
+            trace: Some(trace.clone()),
+            ..LiveOptions::default()
+        };
+        let (mut input, h) = LiveInput::new(None, opts);
+        h.select_test(&live_uyvy("")).unwrap();
+        let mut b = Bufs::new(0);
+        let mut next = Instant::now();
+        let mut ticks = 0u64;
+        let mut valid = 0u64;
+        let t = Instant::now();
+        while valid < 30 {
+            if tick(&mut input, &mut b, &mut next).signal == SignalStatus::Valid {
+                valid += 1;
+            }
+            ticks += 1;
+            assert!(t.elapsed() < Duration::from_secs(20), "no frames");
+        }
+        drop(input);
+        let mut recs = Vec::new();
+        trace.drain(&mut recs);
+        let of = |s: TraceStage| recs.iter().filter(move |r| r.stage == s);
+        let pulls: Vec<_> = of(TraceStage::Pull).collect();
+        assert_eq!(pulls.len() as u64, ticks);
+        assert!(pulls.iter().all(|r| r.tid == me));
+        let taken = pulls.iter().filter(|r| r.b == pull::TAKEN).count() as u64;
+        let held = pulls.iter().filter(|r| r.b == pull::REPEATED).count() as u64;
+        assert_eq!(taken + held, valid);
+        assert!(
+            pulls.iter().any(|r| r.b == pull::NO_SIGNAL),
+            "the queue primes"
+        );
+        assert!(
+            pulls
+                .iter()
+                .all(|r| (r.a & 0xFFFF_FFFF) <= QUEUE_CAP as u64)
+        );
+        let pulled: u64 = pulls.iter().map(|r| r.a >> 32).sum();
+        let sinks: Vec<_> = of(TraceStage::Sink).collect();
+        assert!(
+            pulled >= taken && sinks.len() as u64 >= pulled,
+            "{pulled} {}",
+            sinks.len()
+        );
+        assert!(sinks.iter().all(|r| r.tid != me && r.tid == sinks[0].tid));
+        assert!(sinks.windows(2).all(|w| w[1].a > w[0].a), "PTS advance");
+        assert_eq!(of(TraceStage::Recv).count(), 0, "not NDI: no ndisrc");
+        // Sixth amendment (b): the capture's pull is declared with the
+        // probes, as on the file path.
+        let declared = trace.declared_probes_for_test();
+        assert!(
+            declared.contains(&(TraceStage::Pull, true))
+                && declared.contains(&(TraceStage::Sink, true)),
+            "{declared:?}"
+        );
+    }
+
     #[test]
     fn live_source_paced_at_host_ticks_delivers_pictures_and_audio() {
         let opts = LiveOptions {
