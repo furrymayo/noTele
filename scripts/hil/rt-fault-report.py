@@ -73,6 +73,9 @@ RT_LINE = re.compile(r"(notele-video|notele-render): rt: (.*)")
 RAN = re.compile(r"fault: ran (\w+) (\d+) ms on (.+?): start_ns (\d+) end_ns (\d+)")
 STATE = re.compile(r"state (off|starting|complete|incomplete)\b")
 THREAD = re.compile(r"thread (.+?) tid (\d+) (granted|refused|missing|lost|exited|pending)\b")
+# The monitor repeats a persisting incomplete state every 60 s
+# (`state incomplete - reminder, for 60 s: ...`): not a transition.
+REMINDER = re.compile(r"state \w+ - reminder\b")
 SYSTEMD_EXIT = re.compile(r"(notele-video@\d+)\.service: Main process exited, code=(\w+), status=(\d+)(?:/(\w+))?")
 
 
@@ -551,7 +554,8 @@ def analyse(run):
         t["after_trigger_ms"] = rel_ms(t["t_ns"], ref)
     rep["rt_state"] = {"samples": len(state or []), "transitions": trans, "refused": refused, "xcpu_max": xcpu,
                        "log_states": [{"t_ns": ln["t_ns"], "process": ln["process"], "state": STATE.search(ln["text"]).group(1)}
-                                      for ln in lines if STATE.search(ln["text"]) and ln["text"].startswith("state")]}
+                                      for ln in lines if STATE.search(ln["text"]) and ln["text"].startswith("state")
+                                      and not REMINDER.match(ln["text"])]}
     threads = read_csv(os.path.join(cdir, "rt-threads.csv"))
     if threads is None:
         missing.append("rt-threads.csv")

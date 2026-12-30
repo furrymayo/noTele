@@ -88,6 +88,16 @@ P = 1001 * 1_000_000_000 // 60000
 SAMPLE_HEAD = ["mono_ns", "role", "pid", "run", "state", "count", "last_frame", "at"] + [f"c{k}" for k in range(16)]
 
 
+# The binaries' own SIGXCPU lines (the handler's fixed text, D-075).
+XCPU_CORE = "SIGXCPU: a real-time thread ran 100 ms without blocking (soft RLIMIT_RTTIME); at 200 ms the kernel kills the core"
+XCPU_RENDER = "SIGXCPU: a real-time thread ran 100 ms without blocking (soft RLIMIT_RTTIME); at 200 ms the kernel kills the render"
+
+
+def armed(spec, thread):
+    """The monitor's `fault: armed` line, as notele-ipc's rtmon writes it."""
+    return f"fault: armed {spec} on {thread} (trigger /run/user/1000/notele-fault removed)"
+
+
 def jline(t_ns, unit, msg):
     return {"__MONOTONIC_TIMESTAMP": str(t_ns // 1000), "_SYSTEMD_USER_UNIT": unit, "MESSAGE": msg}
 
@@ -215,7 +225,7 @@ def test_expected():
 
 
 def render_spin(d, **kw):
-    journal = [ren(TRIG + 5 * MS, "fault: armed spin 300 ms on frame"), ren(TRIG + 105 * MS, "SIGXCPU: real-time CPU soft limit"),
+    journal = [ren(TRIG + 5 * MS, armed("spin:300", "notele-render")), ren(TRIG + 105 * MS, XCPU_RENDER),
                jline(W1 + 2000 * MS, "notele-video@1.service", "notele-video@1.service: Main process exited, code=killed, status=15/TERM")]
     events = [{"t_ns": W0 - 10_000 * MS, "event": "spawn", "role": "render", "pid": 300},
               {"t_ns": TRIG + 205 * MS, "event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 9"},
@@ -267,7 +277,7 @@ def test_runs(d):
         elif t >= TRIG + 400 * MS:
             lf = "" if t < TRIG + 600 * MS else 5
             vid.append([t, "vid", 200, 8, 1, k, lf, t - MS] + [0] * 16)
-    journal = [core(TRIG + 3 * MS, "fault: armed spin 300 ms on mix"), core(TRIG + 104 * MS, "SIGXCPU: soft"),
+    journal = [core(TRIG + 3 * MS, armed("spin:300", "notele-mix")), core(TRIG + 104 * MS, XCPU_CORE),
                jline(TRIG + 205 * MS, "notele-video@1.service", "notele-video@1.service: Main process exited, code=killed, status=9/KILL"),
                jline(TRIG + 206 * MS, "notele-video@1.service", "notele-video@1.service: Failed with result 'signal'.")]
     p = build(os.path.join(d, "core-spin"), journal=journal, sample=vid, latency=latency_rows())
@@ -281,8 +291,8 @@ def test_runs(d):
     check("T-VCORE" in out and "T-CRASH" in out and "first heartbeat 194.0 ms" in out, "core spin: the text labels it")
 
     # Core sleep 500: neither; latency during from the ran line.
-    ran = core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")
-    sleep_j = [core(TRIG + 5 * MS, "fault: armed sleep 500 ms on mix"), ran]
+    ran = core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on notele-mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")
+    sleep_j = [core(TRIG + 5 * MS, armed("sleep:500", "notele-mix")), ran]
     p = build(os.path.join(d, "core-sleep"), fault="core:mix:sleep:500", journal=sleep_j,
               latency=latency_rows({(TRIG + 100 * MS, TRIG + 300 * MS): 9.0}))
     rc, out = run(p, "--json", os.path.join(d, "sl.json"))
@@ -294,7 +304,7 @@ def test_runs(d):
     check(rep["fault_lines"][1]["kind"] == "ran" and rep["fault_lines"][1]["start_ns"] == TRIG + 10 * MS, "core sleep: the ran line parsed")
 
     # A sleep with a SIGXCPU: no.
-    p = build(os.path.join(d, "sleep-xcpu"), fault="core:mix:sleep:500", journal=sleep_j + [core(TRIG + 200 * MS, "SIGXCPU: soft")])
+    p = build(os.path.join(d, "sleep-xcpu"), fault="core:mix:sleep:500", journal=sleep_j + [core(TRIG + 200 * MS, XCPU_CORE)])
     rc, out = run(p)
     check(rc == 1 and "sigxcpu: expected no, seen yes" in out, f"core sleep with a SIGXCPU: matches no (rc {rc})")
     # A sleep without its ran line: not shown to have run.
@@ -314,8 +324,8 @@ def test_runs(d):
     rc, out = run(p)
     check(rc == 1 and "the trigger time (fault.txt)" in out, "no fault.txt: the trigger time unavailable, matches no")
     # Spin 150: SIGXCPU, ran, no kill: yes; with a kill: no.
-    j150 = [core(TRIG + 5 * MS, "fault: armed spin 150 ms on cap"), core(TRIG + 106 * MS, "SIGXCPU: soft"),
-            core(TRIG + 400 * MS, f"fault: ran spin 150 ms on cap: start_ns {TRIG + 6 * MS} end_ns {TRIG + 156 * MS}")]
+    j150 = [core(TRIG + 5 * MS, armed("spin:150", "notele-cap")), core(TRIG + 106 * MS, XCPU_CORE),
+            core(TRIG + 400 * MS, f"fault: ran spin 150 ms on notele-cap: start_ns {TRIG + 6 * MS} end_ns {TRIG + 156 * MS}")]
     p = build(os.path.join(d, "spin150"), fault="core:cap:spin:150", journal=j150)
     rc, out = run(p)
     check(rc == 0 and "SIGXCPU, no kill" in out and "matches: yes" in out, f"spin 150 with SIGXCPU and ran: yes", out)
@@ -330,8 +340,8 @@ def test_runs(d):
     check(rc == 1 and "other deaths in the window: notele-render signal 9" in out, "a render killed during a core fault: matches no, named")
 
     # Duty 90 for 30 s: latency over the whole duty window.
-    jd = [core(TRIG + 5 * MS, "fault: armed duty 90 ms on mix"),
-          core(TRIG + 30_020 * MS, f"fault: ran duty 90 ms on mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 30_010 * MS}")]
+    jd = [core(TRIG + 5 * MS, armed("duty:90:30000", "notele-mix")),
+          core(TRIG + 30_020 * MS, f"fault: ran duty 90 ms on notele-mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 30_010 * MS}")]
     p = build(os.path.join(d, "duty"), fault="core:mix:duty:90:30000", journal=jd,
               latency=latency_rows({(TRIG + 1000 * MS, TRIG + 29_000 * MS): 15.0}))
     rc, out = run(p, "--json", os.path.join(d, "du.json"))
@@ -349,7 +359,10 @@ def test_runs(d):
            rt_state(TRIG + 3300 * MS, core_threads=[{"name": "ndir:conn", "tid": 77, "want": 19, "outcome": "refused", "detail": "rate"}]),
            rt_state(TRIG + 4300 * MS, core_threads=[{"name": "ndir:conn", "tid": 77, "want": 19, "outcome": "refused", "detail": "rate"}])]
     jw = journal + [jline(TRIG + 900 * MS, "notele-supervisor.service", "notele-supervisor.service: Watchdog timeout (limit 3s)!"),
-                    core(TRIG + 1000 * MS, "state starting (core)")]
+                    core(TRIG + 1000 * MS, "state starting - policy rtkit, required; 0 granted, 3 pending"),
+                    core(TRIG + 1500 * MS, "state incomplete - policy rtkit, required; 3 granted, 1 refused (ndir:conn tid 77 refused)"),
+                    core(TRIG + 61_500 * MS, "state incomplete - reminder, for 60 s: policy rtkit, required; 3 granted, 1 refused (ndir:conn tid 77 refused)"),
+                    ren(TRIG + 1600 * MS, "state complete - policy rtkit, required; 3 granted")]
     p = build(os.path.join(d, "states"), journal=jw, sample=vid, state=st,
               watchdog="label=idle-start\nNRestarts=2\nWatchdogUSec=3s\n\nlabel=idle-end\nNRestarts=3\nWatchdogUSec=3s\n")
     rc, out = run(p, "--json", os.path.join(d, "st.json"))
@@ -359,7 +372,9 @@ def test_runs(d):
           f"channel.rt: one entry per change ({tr})")
     check(rep["rt_state"]["xcpu_max"]["core"] == 1 and len(rep["rt_state"]["refused"]) == 1 and rep["rt_state"]["refused"][0]["name"] == "ndir:conn",
           "channel.rt: xcpu max and one refused thread (repeats folded)")
-    check(rep["rt_state"]["log_states"][0]["state"] == "starting", "the journal's `rt: state` lines listed")
+    ls = [(x["process"], x["state"]) for x in rep["rt_state"]["log_states"]]
+    check(ls == [("notele-video", "starting"), ("notele-video", "incomplete"), ("notele-render", "complete")],
+          f"the journal's `rt: state` lines listed, the render's through the supervisor's unit, the 60 s reminder not a transition ({ls})")
     check(rep["supervisor"]["nrestarts_delta_window"] == 1 and len(rep["supervisor"]["watchdog_lines"]) == 1 and "Watchdog timeout" in out,
           "supervisor: NRestarts delta 1 and the watchdog line")
 
@@ -381,7 +396,7 @@ def test_runs(d):
     st += [rt_state(start + 3000 * MS, core_threads=granted),
            rt_state(start + 4000 * MS, core_threads=[{"name": "ndir:video", "tid": 21, "want": 19, "outcome": "granted", "detail": ""},
                                                      {"name": "ndisrc:src", "tid": 22, "want": 19, "outcome": "refused", "detail": "rate"}])]
-    jr = [core(start + 3500 * MS, "thread ndisrc:src tid 22 refused (rtkit: rate limit)")]
+    jr = [core(start + 3500 * MS, "thread ndisrc:src tid 22 refused - rtkit: MakeThreadRealtimeWithPID: org.freedesktop.DBus.Error.AccessDenied: rate limit")]
     p = build(os.path.join(d, "reconnect"), fault=None, journal=jr, threads=th, state=st, latency=latency_rows(),
               reconnect={"at_s": 20, "gap_s": 5, "stop_ns": stop, "gone_ns": stop + 100 * MS, "start_ns": start,
                          "sending_ns": start + 1500 * MS})
@@ -618,8 +633,8 @@ def test_qual(d):
     with open(fake, "w") as f:
         f.write(FAKE_CRASH_TEST)
     env = dict(os.environ, PATH=tbin + os.pathsep + os.environ["PATH"], FIXTURES=fx, RT_FAULT_QUAL_CRASH_TEST=fake)
-    sleep_j = [core(TRIG + 5 * MS, "fault: armed sleep 500 ms on mix"),
-               core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")]
+    sleep_j = [core(TRIG + 5 * MS, armed("sleep:500", "notele-mix")),
+               core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on notele-mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")]
 
     def fixture(key, maker, code=0, stdout="PASS: all 1 rounds\n"):
         k = os.path.join(fx, key)
@@ -652,7 +667,7 @@ def test_qual(d):
     check("render restart: spawn 10.0" in summ and "SIGXCPU to kill 100.0 ms" in summ and "expected: sleep 500 ms blocks" in summ
           and "every case ran and matched" in summ and os.path.isfile(os.path.join(d, "q-ok", "render-spin", "rt-fault-report.txt")),
           "rt-fault-qual: qual-summary.txt has each case's numbers; each case's report written", summ)
-    fixture("core_mix_sleep_500", lambda r: build(r, fault="core:mix:sleep:500", journal=sleep_j + [core(TRIG + 200 * MS, "SIGXCPU: soft")]))
+    fixture("core_mix_sleep_500", lambda r: build(r, fault="core:mix:sleep:500", journal=sleep_j + [core(TRIG + 200 * MS, XCPU_CORE)]))
     rc, out, calls, summ, js = qual(os.path.join(d, "q-nomatch"), "--only", "core-sleep")
     check(rc == 1 and "why not: sigxcpu: expected no, seen yes" in summ, f"rt-fault-qual: a case that does not match: exit 1 ({rc})", summ)
     fixture("core_mix_spin_300", None, code=3, stdout="crash-test: NOT RUN: binaries lack fault-inject: needs a build with --features fault-inject\n")

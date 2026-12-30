@@ -267,6 +267,8 @@ fi
 # Needs flock(1): its lock legs are NOT RUN off Linux, and fail on Linux
 # without it.
 python3 scripts/crash-test-loopdir-selftest.py
+# D-075's RT fault report, sampler, probe and qualification runner on synthetic runs.
+python3 scripts/hil/rt-fault-report-selftest.py
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 # --include-ignored: the process feature's plain tests (degraded state,
