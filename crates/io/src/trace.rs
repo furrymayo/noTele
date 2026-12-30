@@ -673,8 +673,8 @@ impl Trace {
         }
     }
 
-    /// The probe declarations not yet written (tests).
-    #[cfg(test)]
+    /// The probe declarations not yet written (the NDI live input's test).
+    #[cfg(all(test, feature = "ndi"))]
     pub(crate) fn declared_probes_for_test(&self) -> Vec<(TraceStage, bool)> {
         self.inner
             .probes
