@@ -23,6 +23,11 @@ Cases:
          a thread gone before a stall, a stall past a thread's last row.
   loss   record loss (review S4): far from a stall (exact), at a stall
          (unknown), and two lossy runs (drops summed by run).
+  stream stream tags (amendment b): a second stream listed apart and never
+         counted; selection by id, by pad ancestry, with the id row late;
+         an unknown selection makes depths and first stops unknown; a loss
+         on the selected stream makes them unknown, one on the other stream
+         does not (amendment e).
   bad    a file that is not a trace exits 2; a killed core's trace (no
          footer, a torn last line) is read and says so.
 """
@@ -144,14 +149,14 @@ def file_case(stall_at, stall_ns, seconds=20, footer=True):
     return lines, frames
 
 
-def lose(lines, point, seqs, full=None, contended=0):
+def lose(lines, point, seqs, full=None, contended=0, slot=None):
     """The lines with the records of `point` whose seq is in `seqs` taken
     out (the queue dropped them), and a drops row after the last one, as
     the writer would add at its next drain."""
     out, last_t = [], None
     for l in lines:
         c = l.split(",")
-        if len(c) == 15 and c[2] == point and int(c[3]) in seqs:
+        if len(c) in (15, 16) and c[2] == point and int(c[3]) in seqs and (slot is None or c[-1] == slot):
             last_t = int(c[0])
             continue
         out.append(l)
@@ -159,6 +164,44 @@ def lose(lines, point, seqs, full=None, contended=0):
         n = len(seqs) if full is None else full
         out.append(f"{last_t + 50_000_000},0,drops,0,{n},{contended},,,,,,,,,")
     return out
+
+
+def tagged(lines, sel=("0", "vid"), other=None, id_late=False):
+    """A 15-column file_case trace as the round-3 writer makes it: a stream
+    column (demux and dec_in on slot 0, dec_out on 8, decodebin's output),
+    stream and stream_id rows, and a selected row: `sel` = (a, text), a "0"
+    by stream id, "1" by pad ancestry (slot 0), "2" unknown. `other` adds a
+    second stream: slots 1 (an audio pad, id "aud") and 2 (its decoder),
+    records every 21 ms with a gap of 600 ms at 3 s. `id_late` writes slot
+    0's stream_id row after the selected row."""
+    out = []
+    for l in lines:
+        c = l.split(",")
+        if l.startswith("#") or l == HEAD:
+            out.append(l + ",stream" if l == HEAD else l)
+            continue
+        if len(c) == 15:
+            slot = {"demux": "0", "dec_in": "0", "dec_out": "8"}.get(c[2], "")
+            out.append(l + "," + slot)
+        else:
+            out.append(l)
+    meta = [f"{T0},0,stream,0,,,,,,,,,,,qtdemux0:video_0,0"]
+    sid = f"{T0 + 2},0,stream_id,0,,,,,,,,,,,vid,0"
+    selrow = f"{T0 + 1},0,selected,0,{sel[0]},,,,,,,,,,{sel[1]},{'0' if sel[0] == '1' else ''}"
+    meta += [selrow, sid] if id_late else [sid, selrow]
+    if other:
+        meta += [f"{T0},0,stream,1,,,,,,,,,,,qtdemux0:audio_0,1", f"{T0},0,stream_id,1,,,,,,,,,,,aud,1",
+                 f"{T0},0,stream,2,,,,,,,,,,,avdec_aac0:sink,2", f"{T0},0,stream_id,2,,,,,,,,,,,aud,2"]
+        t, k = T0, 0
+        while t < T0 + 20_000_000_000:
+            if not (T0 + 3_000_000_000 < t < T0 + 3_600_000_000):
+                meta.append(f"{t},104,demux,{k},{t - T0},1024,,,,,,,,,,1")
+                meta.append(f"{t + 100_000},105,dec_in,{k},{t - T0},1024,,,,,,,,,,2")
+                meta.append(f"{t + 200_000},105,dec_out,{k},{t - T0},4096,,,,,,,,,,2")
+                k += 1
+            t += 21_000_000
+    i = out.index(HEAD + ",stream") + 1
+    return out[:i] + meta + out[i:]
 
 
 def write(d, name, lines, frames=None):
@@ -405,6 +448,63 @@ def main():
         rc, out, j = run(tp, fp)
         check(j and j["dropped"] == 13 and [r.get("dropped") for r in j["runs"]] == [6, 7],
               f"two lossy runs: 6 + 7 dropped, by run ({j and j['dropped']}, {j and [r.get('dropped') for r in j['runs']]})")
+
+        # --- amendment (b): stream tags. A trace with a second stream (an
+        # audio pad and its decoder, with a 600 ms gap of its own): only the
+        # selected stream's records count; the other is listed, makes no
+        # event and no depth; the stall is still found and attributed.
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        for label, kw in (("by stream id", {}), ("by pad ancestry", {"sel": ("1", "ancestry")}),
+                          ("stream id written late", {"id_late": True})):
+            tp, fp = write(d, "streams.csv", tagged(lines, other=True, **kw), frames)
+            rc, out, j = run(tp, fp)
+            ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+            fl = (ev[0].get("in_flight") or {}).get("mid-gap") if ev else None
+            check(j and j["stages"]["demux"]["records"] == len(frames) and j["stages"]["dec_in"]["records"] == 0,
+                  f"streams ({label}): demux counts the selected stream only, dec_in none ({j and (j['stages']['demux']['records'], j['stages']['dec_in']['records'])})")
+            check(j and j["stages"]["dec_out"]["records"] == len(frames), f"streams ({label}): dec_out from decodebin's output (raw)")
+            check(len(ev) == 1 and (ev[0]["first_stopped"] or {}).get("stage") == "read" and fl == {"multiqueue": 0, "appsink": 0},
+                  f"streams ({label}): one gap, read first, exact depths ({[(e['first_stopped'] or {}).get('stage') for e in ev]}, {fl})")
+            check(j and sorted(o["slot"] for o in j["other_streams"]) == [1, 2] and "other stream, slot 1" in out,
+                  f"streams ({label}): the other stream listed apart ({j and j['other_streams']})")
+        # Unknown selection: depths and first stops unknown, not numbers.
+        tp, fp = write(d, "streams-unknown.csv", tagged(lines, sel=("2", "no id and no traced pad upstream"), other=True), frames)
+        rc, out, j = run(tp, fp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        check(ev and all(e.get("first_stopped_unknown") == "selected stream unknown" and e["first_stopped"] is None for e in ev),
+              f"streams (unknown): first stops unknown ({[e.get('first_stopped_unknown') for e in ev]})")
+        check(ev and all(set(e["in_flight"]["mid-gap"].values()) == {"unknown (selected stream unknown)"} for e in ev),
+              "streams (unknown): depths unknown")
+        check("delivered stream UNKNOWN" in out, "streams (unknown): the header says so")
+
+        # --- amendment (e) per stream: a loss on the selected stream at the
+        # stall makes its depths unknown; a loss on the other stream at the
+        # same moment does not.
+        last = max(k for k in range(2000) if T0 + max(0, k * P - 50_000_000) < T0 + 8_000_000_000)
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        sel_loss = lose(tagged(lines, other=True), "demux", {last - 1, last}, slot="0")
+        tp, fp = write(d, "loss-selected.csv", sel_loss, frames)
+        rc, out, j = run(tp, fp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        check(ev and ev[0].get("first_stopped_unknown") == "records lost",
+              f"loss on the selected stream: its first stop is unknown ({ev and ev[0].get('first_stopped_unknown')})")
+        oth = []
+        cut = None
+        for l in tagged(lines, other=True):
+            c = l.split(",")
+            if len(c) == 16 and c[2] == "demux" and c[15] == "1" and T0 + 7_990_000_000 < int(c[0]) < T0 + 8_100_000_000:
+                cut = int(c[0])
+                continue
+            oth.append(l)
+        oth.append(f"{cut + 50_000_000},0,drops,0,{sum(1 for l in tagged(lines, other=True) if len(l.split(',')) == 16 and l.split(',')[2] == 'demux' and l.split(',')[15] == '1' and T0 + 7_990_000_000 < int(l.split(',')[0]) < T0 + 8_100_000_000)},0,,,,,,,,,,")
+        tp, fp = write(d, "loss-other.csv", oth, frames)
+        rc, out, j = run(tp, fp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        fl = (ev[0].get("in_flight") or {}).get("mid-gap") if ev else None
+        check(j and j["lost_other_streams"] > 0 and not j["lost_by_seq"],
+              f"loss on the other stream: counted as the other stream's ({j and (j['lost_other_streams'], j['lost_by_seq'])})")
+        check(ev and (ev[0]["first_stopped"] or {}).get("stage") == "read" and fl == {"multiqueue": 0, "appsink": 0},
+              f"loss on the other stream: the selected stream's first stop and depths stay exact ({ev and ev[0].get('first_stopped_unknown')}, {fl})")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)

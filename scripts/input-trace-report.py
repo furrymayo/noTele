@@ -49,7 +49,10 @@ STAGES = set(FILE_STAGES) | set(NDI_STAGES)
 PULL_OUTCOME = {0: "taken", 1: "timeout", 2: "end", 3: "error", 4: "repeated", 5: "no-signal", 6: "wrong-format"}
 SIGNAL = {0: "valid", 1: "no-signal", 2: "wrong-format", 3: "missing"}
 FLAG = {1: "MIX_LATE", 2: "RING_MISS", 4: "INPUT_BLACK", 8: "OUTPUT_ERROR", 16: "PRESENT_LATE", 32: "SOURCE_8BIT"}
-TRACE_HEAD = "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text"
+TRACE_HEAD_15 = "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text"
+TRACE_HEAD = TRACE_HEAD_15 + ",stream"   # amendment (b): the stream slot appended
+STREAM_DECODEBIN_OUT = 8                 # decodebin's output: the raw-video dec_out
+TAGGED = ("demux", "dec_in", "dec_out")  # the file stages that can carry several streams
 
 
 class Bad(Exception):
@@ -105,7 +108,10 @@ class Trace:
     def __init__(self, path):
         self.notes = []
         self.runs = []       # per run: {"head": first header line, "footer": text or None}
-        self.stage = {}      # point -> list of (t, tid, seq, a, b, run), in time order
+        self.stage = {}      # point -> the selected stream's (t, tid, seq, a, b, run, slot), in time order
+        self.all_stage = {}  # point -> every record, every stream
+        self.streams = {}    # (run, slot) -> {"owner", "id"}
+        self.sel_rows = {}   # run -> [(how 0 id / 1 ancestry / 2 unknown, text, slot)]
         self.lives = []      # Life, in order of appearance
         self.run_end = {}    # run -> last timestamp seen in it
         self.drops = {}      # run -> [(t, full so far, contended so far)]
@@ -129,14 +135,14 @@ class Trace:
                         self.notes.append(text)
                     continue
                 if not head_seen:
-                    if line != TRACE_HEAD:
+                    if line not in (TRACE_HEAD, TRACE_HEAD_15):
                         raise Bad(f"{path}:{n}: not an input trace (header {line[:80]!r})")
                     head_seen = True
                     continue
-                if line == TRACE_HEAD:
+                if line in (TRACE_HEAD, TRACE_HEAD_15):
                     continue  # the next run's header
                 c = line.split(",")
-                if len(c) != 15:
+                if len(c) not in (15, 16):
                     self.bad_lines += 1
                     continue
                 try:
@@ -144,9 +150,16 @@ class Trace:
                     run = len(self.runs)
                     if point in STAGES or point in ("sched", "thread", "gone"):
                         self.run_end[run] = max(self.run_end.get(run, t), t)
+                    slot = int(c[15]) if len(c) == 16 and c[15] != "" else None
                     if point in STAGES:
                         a = int(c[4]) if c[4] else None
-                        self.stage.setdefault(point, []).append((t, tid, int(c[3]), a, int(c[5]), run))
+                        self.all_stage.setdefault(point, []).append((t, tid, int(c[3]), a, int(c[5]), run, slot))
+                    elif point == "stream":
+                        self.streams.setdefault((run, slot), {"owner": c[14], "id": None})["owner"] = c[14]
+                    elif point == "stream_id":
+                        self.streams.setdefault((run, slot), {"owner": "?", "id": None})["id"] = c[14]
+                    elif point == "selected":
+                        self.sel_rows.setdefault(run, []).append((int(c[4] or 2), c[14], slot))
                     elif point == "sched":
                         row = {"t": t, "state": c[6], "minflt": int(c[7]), "majflt": int(c[8]),
                                "utime": int(c[9]), "stime": int(c[10]), "cpu_ns": int(c[11]),
@@ -176,6 +189,9 @@ class Trace:
                     self.bad_lines += 1
             if not head_seen:
                 raise Bad(f"{path}: no header line (an empty or truncated trace)")
+        for v in self.all_stage.values():
+            v.sort(key=lambda r: r[0])
+        self._select()
         for v in self.stage.values():
             v.sort(key=lambda r: r[0])
         self.times = {p: [r[0] for r in v] for p, v in self.stage.items()}
@@ -208,6 +224,60 @@ class Trace:
                 line = line[i:]
             yield n, line
 
+    def _select(self):
+        """Which stream each core run delivered (amendment b), and the
+        pipeline's records: those of a stage with one stream, and of a
+        tagged stage only the selected stream's. `dec_out` is the selected
+        stream's decoder's, or decodebin's output (slot 8) when no decoder
+        carries it (raw video). A run with tagged records and no usable
+        `selected` row has an unknown selection: its records are all kept
+        for the counts, and every depth and first stop in it is unknown."""
+        runs = {r[5] for v in self.all_stage.values() for r in v}
+        self.selection = {}
+        for run in runs:
+            tagged = any(r[6] is not None and r[5] == run for p in TAGGED for r in self.all_stage.get(p, []))
+            if not tagged:
+                self.selection[run] = {"status": "single", "slots": set(), "why": "one stream", "decoders": set()}
+                continue
+            rows = self.sel_rows.get(run, [])
+            slots, ids, how, why = set(), [], set(), ""
+            for h, text, slot in rows:
+                if h == 0:
+                    ids.append(text)
+                    how.add("stream id")
+                    slots |= {sl for (rn, sl), v in self.streams.items() if rn == run and v["id"] == text}
+                elif h == 1 and slot is not None:
+                    how.add("pad ancestry")
+                    slots.add(slot)
+                elif h == 2:
+                    why = text or "unknown"
+            if not slots:
+                why = why or ("no selected row" if not rows else f"no traced stream has the selected id {', '.join(ids)}")
+                self.selection[run] = {"status": "unknown", "slots": set(), "why": why, "decoders": set()}
+                continue
+            dec = {r[6] for r in self.all_stage.get("dec_in", []) if r[5] == run and r[6] in slots}
+            self.selection[run] = {"status": "selected", "slots": slots, "why": " and ".join(sorted(how)),
+                                   "ids": ids, "decoders": dec}
+        self.others = {}  # (run, slot) -> {point: records}
+        for point, v in self.all_stage.items():
+            for r in v:
+                if self.in_pipeline(point, r):
+                    self.stage.setdefault(point, []).append(r)
+                elif r[6] is not None and r[6] != STREAM_DECODEBIN_OUT:
+                    o = self.others.setdefault((r[5], r[6]), {})
+                    o[point] = o.get(point, 0) + 1
+
+    def in_pipeline(self, point, r):
+        sel = self.selection.get(r[5], {"status": "single"})
+        if r[6] is None or sel["status"] in ("single", "unknown"):
+            return True
+        if point == "dec_out":
+            return r[6] in sel["decoders"] if sel["decoders"] else r[6] == STREAM_DECODEBIN_OUT
+        return r[6] in sel["slots"]
+
+    def selection_unknown(self, run):
+        return self.selection.get(run, {}).get("status") == "unknown"
+
     def _losses(self):
         """Record loss (review S4). Per run, the drops (the sum of full and
         contended, each the run's last cumulative value; runs summed) and
@@ -232,20 +302,26 @@ class Trace:
                     self.drop_windows.setdefault(run, []).append((prev_t, t))
                 prev_t, prev_n = t, f + c
         self.dropped = sum(self.dropped_by_run.values())
-        self.seq_gaps = {}   # (run, point) -> [(t before, t after)]
-        self.lost = {}       # point -> records missing by seq
+        self.seq_gaps = {}   # (run, point, slot) -> [(t before, t after)], every stream
+        self.lost = {}       # point -> the pipeline's records missing by seq
+        self.lost_other = 0  # other streams' records missing by seq
         lost_in_run = {}
-        for point, v in self.stage.items():
-            by_run = {}
+        for point, v in self.all_stage.items():
+            by_key = {}
             for r in v:
-                by_run.setdefault(r[5], []).append(r)
-            for run, rs in by_run.items():
+                by_key.setdefault((r[5], r[6]), []).append(r)
+            for (run, slot), rs in by_key.items():
                 rs = sorted(rs, key=lambda r: r[2])
+                piped = self.in_pipeline(point, rs[0])
                 for a, b in zip(rs, rs[1:]):
                     if b[2] - a[2] > 1:
-                        self.seq_gaps.setdefault((run, point), []).append((min(a[0], b[0]), max(a[0], b[0])))
-                        self.lost[point] = self.lost.get(point, 0) + b[2] - a[2] - 1
-                        lost_in_run[run] = lost_in_run.get(run, 0) + b[2] - a[2] - 1
+                        n = b[2] - a[2] - 1
+                        self.seq_gaps.setdefault((run, point, slot), []).append((min(a[0], b[0]), max(a[0], b[0])))
+                        if piped:
+                            self.lost[point] = self.lost.get(point, 0) + n
+                        else:
+                            self.lost_other += n
+                        lost_in_run[run] = lost_in_run.get(run, 0) + n
         # Drops the seq gaps account for are placed by them; drops beyond
         # (lost after a stage's last surviving record, which no seq shows)
         # could be any stage's: their windows count against every stage.
@@ -254,13 +330,19 @@ class Trace:
                 del self.drop_windows[run]
 
     def lossy(self, run, points, t0, t1):
-        """Whether records of `points` in core run `run` may be missing
-        between t0 and t1: a seq discontinuity of one of them, or any drop,
-        overlapping [t0, t1]."""
+        """Whether the pipeline's records of `points` in core run `run` may
+        be missing between t0 and t1: a seq discontinuity of one of them on
+        a stream the pipeline reads (amendment e: a gap on another stream
+        does not count), or a drop the seqs cannot place, overlapping
+        [t0, t1]."""
         over = lambda w: w[0] <= t1 and w[1] >= t0
         if any(over(w) for w in self.drop_windows.get(run, [])):
             return True
-        return any(over(w) for p in points for w in self.seq_gaps.get((run, p), []))
+        for (rn, p, slot), ws in self.seq_gaps.items():
+            if rn == run and p in points and self.in_pipeline(p, (0, 0, 0, 0, 0, rn, slot)):
+                if any(over(w) for w in ws):
+                    return True
+        return False
 
     def _new_life(self, current, run, tid, name, t):
         life = Life(run, tid, name, t)
@@ -310,6 +392,7 @@ class Trace:
 
 
 UNKNOWN = "unknown (records lost)"
+UNKNOWN_SEL = "unknown (selected stream unknown)"
 
 
 def in_flight(tr, t):
@@ -330,13 +413,20 @@ def in_flight(tr, t):
     if not last:
         return None
     run = max(last, key=lambda r: r[0])[5]
+    if tr.selection_unknown(run):
+        return {"multiqueue": UNKNOWN_SEL, "appsink": UNKNOWN_SEL}
 
     def count(point):
+        """Per stream slot the last record's seq + 1, summed; lossy when a
+        slot may have lost records since its last one."""
         rs = [r for r in tr.stage.get(point, [])[:bisect.bisect_right(tr.times.get(point, []), t)] if r[5] == run]
         if not rs:
             return 0, tr.lossy(run, [point], 0, t)
-        r = max(rs, key=lambda r: r[2])
-        return r[2] + 1, tr.lossy(run, [point], r[0], t)
+        by = {}
+        for r in rs:
+            if r[6] not in by or r[2] > by[r[6]][2]:
+                by[r[6]] = r
+        return sum(r[2] + 1 for r in by.values()), any(tr.lossy(run, [point], r[0], t) for r in by.values())
 
     (d, dl), (o, ol), (c, cl) = count("demux"), count("dec_out"), count("conv")
     pulls = [r for r in tr.stage.get("pull", [])[:bisect.bisect_right(tr.times.get("pull", []), t)] if r[5] == run]
@@ -477,16 +567,18 @@ def analyse_window(tr, w0, w1, limit, across_runs=False):
         st["records_lost"] = tr.lossy(st["run"], [st["stage"]], st["last_before"], st["first_after"])
     stopped = [s for s in stages if s["gap_ns"] > 3 * PERIOD_NS]
     first = None
+    if any(tr.selection_unknown(s["run"]) for s in stages):
+        return stages, UNKNOWN_SEL, [(t, a, b) for (t, _tid, _s, a, b, _r, _sl) in tr.stage.get("pull", []) if w0 <= t <= w1]
     if any(s["records_lost"] for s in stages):
         # A gap with records missing in it may be no gap at all, and a stage
         # that lost records may have stopped earlier or later than it shows.
-        return stages, UNKNOWN, [(t, a, b) for (t, _tid, _s, a, b, _r) in tr.stage.get("pull", []) if w0 <= t <= w1]
+        return stages, UNKNOWN, [(t, a, b) for (t, _tid, _s, a, b, _r, _sl) in tr.stage.get("pull", []) if w0 <= t <= w1]
     if stopped:
         # Earliest to stop; on a tie within 1 ms the upstream stage.
         t0 = min(s["last_before"] for s in stopped)
         first = next(s for s in sorted(stopped, key=lambda s: tr.order.index(s["stage"])) if s["last_before"] - t0 <= 1_000_000)
     pulls = []
-    for (t, tid, seq, a, b, _run) in tr.stage.get("pull", []):
+    for (t, tid, seq, a, b, _run, _slot) in tr.stage.get("pull", []):
         if w0 <= t <= w1:
             pulls.append((t, a, b))
     return stages, first, pulls
@@ -496,7 +588,8 @@ def report(tr, frames, args):
     out = []
     period = PERIOD_NS
     gap_limit = args.gap_periods * period
-    j = {"kind": tr.kind, "arrival_stage": tr.arrival, "dropped": tr.dropped, "lost_by_seq": tr.lost, "bad_lines": tr.bad_lines,
+    j = {"kind": tr.kind, "arrival_stage": tr.arrival, "dropped": tr.dropped, "lost_by_seq": tr.lost,
+         "lost_other_streams": tr.lost_other, "bad_lines": tr.bad_lines,
          "stages": {}, "threads": {}, "events": []}
     t_lo, t_hi = tr.span()
     out.append(f"input trace: {args.trace}")
@@ -516,6 +609,25 @@ def report(tr, frames, args):
     if tr.lost:
         out.append("  records missing by their stage's seq: " + ", ".join(f"{p} {n}" for p, n in sorted(tr.lost.items()))
                    + "; a depth or first stop next to them reads unknown (records lost)")
+    if tr.lost_other:
+        out.append(f"  {tr.lost_other} records of other streams missing by seq (not the delivered stream's; no depth is affected)")
+    j["selection"] = {}
+    for run in sorted(tr.selection):
+        sel = tr.selection[run]
+        j["selection"][str(run)] = {"status": sel["status"], "slots": sorted(sel["slots"]), "why": sel["why"],
+                                    "decoders": sorted(sel["decoders"])}
+        if sel["status"] == "selected":
+            names = ", ".join(f"{sl} {tr.streams.get((run, sl), {}).get('owner', '?')}" for sl in sorted(sel["slots"]))
+            out.append(f"  run {run}: delivered stream on slots {names} (by {sel['why']}); dec_out "
+                       + ("from its decoder" if sel["decoders"] else "is decodebin's output (raw video)"))
+        elif sel["status"] == "unknown":
+            out.append(f"  run {run}: delivered stream UNKNOWN ({sel['why']}): every depth and first stop in it reads {UNKNOWN_SEL}")
+    j["other_streams"] = []
+    for (run, slot), counts in sorted(tr.others.items()):
+        info = tr.streams.get((run, slot), {})
+        j["other_streams"].append({"run": run, "slot": slot, "owner": info.get("owner"), "id": info.get("id"), "records": counts})
+        out.append(f"  run {run}: other stream, slot {slot} {info.get('owner', '?')} (id {info.get('id') or 'unknown'}): "
+                   + ", ".join(f"{p} {n}" for p, n in sorted(counts.items())) + " records, not counted in any depth or stop")
     if tr.footer:
         out.append(f"  footer: {tr.footer}")
     else:
@@ -611,7 +723,12 @@ def report(tr, frames, args):
         missing = [p for p in tr.order if p in tr.stage and not any(s["stage"] == p for s in stages)]
         if missing:
             out.append(f"  no records on both sides of the window: {', '.join(missing)}")
-        if first == UNKNOWN:
+        if first == UNKNOWN_SEL:
+            ev["first_stopped_unknown"] = "selected stream unknown"
+            out.append(f"  stopped first: {UNKNOWN_SEL}; the trace does not say which stream reached videoconvert, "
+                       "so its stages cannot be told from the other streams'")
+            ev["in_flight"] = {lbl: {"multiqueue": UNKNOWN_SEL, "appsink": UNKNOWN_SEL} for lbl in ("at its stop", "mid-gap", "at its restart")}
+        elif first == UNKNOWN:
             ev["first_stopped_unknown"] = "records lost"
             out.append(f"  stopped first: {UNKNOWN}; records of one of these stages are missing across the window "
                        "(the queue dropped them), so which stopped first and how deep the queues were is not known")
