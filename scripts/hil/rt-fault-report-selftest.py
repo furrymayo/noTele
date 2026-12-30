@@ -243,6 +243,85 @@ def render_spin(d, **kw):
                           "label=idle-end\nmono_ns=2\nNRestarts=0\nWatchdogUSec=3s\n", **kw)
 
 
+def render_spin_hung(d, events_in_journal=False, **kw):
+    """The box's render spin (review round 3): SIGXCPU 110 ms after armed,
+    then the supervisor's hung watchdog kills the render first (heartbeat
+    253 ms old: hung_kill, exit reason hung, reaped signal 9), it is
+    respawned, its RT is complete again 240 ms after the kill."""
+    kill = TRIG + 253 * MS
+    events = [{"t_ns": W0 - 10_000 * MS, "event": "spawn", "role": "render", "channel": 1, "pid": 300},
+              {"t_ns": kill, "event": "hung_kill", "role": "render", "channel": 1, "pid": 300, "age_ms": 253.0},
+              {"t_ns": kill, "event": "exit", "role": "render", "channel": 1, "pid": 300, "reason": "hung",
+               "exit": "heartbeat 253 ms old", "run_ms": 30000.0, "next_start_ms": 0.0},
+              {"t_ns": kill + 1 * MS, "event": "reaped", "role": "render", "channel": 1, "pid": 300, "exit": "signal 9"},
+              {"t_ns": kill + 10 * MS, "event": "spawn", "role": "render", "channel": 1, "pid": 301},
+              {"t_ns": kill + 160 * MS, "event": "ready", "role": "render", "channel": 1, "pid": 301, "start_ms": 150.0},
+              {"t_ns": W1 + 1000 * MS, "event": "exit", "role": "render", "pid": 301, "reason": "exited", "exit": "signal 15"}]
+    journal = [ren(TRIG + 3 * MS, armed("spin:300", "notele-render")), ren(TRIG + 113 * MS, XCPU_RENDER),
+               ren(kill + 240 * MS, "state complete - policy rtkit, required; 3 granted")]
+    if events_in_journal:
+        journal += [jline(e["t_ns"], "notele-supervisor.service", json.dumps(e)) for e in events]
+        events = ()
+    frames = []
+    t = TRIG - 1000 * MS
+    while t < TRIG + 3000 * MS:
+        frames.append((t, 0 if t < kill or t >= kill + 900 * MS else 2))
+        t += P
+    return build(d, fault="render:spin:300", journal=journal, events=events, frames=frames,
+                 latency=latency_rows({(TRIG, kill): 4.0}), **kw)
+
+
+def test_render_killers(d):
+    # The supervisor's hung watchdog first (the box, review round 3).
+    p = render_spin_hung(os.path.join(d, "render-hung"))
+    rc, out = run(p, "--json", os.path.join(d, "rh.json"))
+    rep = json.load(open(os.path.join(d, "rh.json")))
+    check(rc == 0 and rep["matches"], f"render spin, hung watchdog first: matches yes (rc {rc})", out)
+    dth = rep["death"] or {}
+    check(dth.get("process") == "notele-render" and dth.get("killer") == "supervisor hung watchdog (heartbeat 253 ms)"
+          and dth.get("t_ns") == TRIG + 253 * MS and dth.get("signal") == "9",
+          f"render spin: killed by the supervisor's hung watchdog at the hung_kill, signal 9 reaped ({dth})")
+    r = rep["recovery"] or {}
+    check(r.get("spawn_ms") == 10.0 and r.get("ready_ms") == 160.0 and r.get("rt_complete_ms") == 240.0
+          and r.get("graphics_back_ms") is not None and 900 <= r["graphics_back_ms"] <= 920,
+          f"render spin: kill -> respawn 10, ready 160, RT complete 240, graphics back about 900 ms ({r})")
+    check("killed by supervisor hung watchdog (heartbeat 253 ms)" in out and "RT complete 240.0 ms" in out,
+          "render spin: the text names the killer and the RT step", out)
+    check(len(rep["deaths"]) == 1, "render spin: one death for the pid's hung_kill, exit and reaped")
+    # The same with the supervisor's events only in the journal.
+    p = render_spin_hung(os.path.join(d, "render-hung-journal"), events_in_journal=True, omit=("events",))
+    rc, out = run(p, "--json", os.path.join(d, "rhj.json"))
+    rep = json.load(open(os.path.join(d, "rhj.json")))
+    check(rep["matches"] and (rep["death"] or {}).get("killer", "").startswith("supervisor hung watchdog")
+          and (rep["recovery"] or {}).get("rt_complete_ms") == 240.0,
+          f"render spin: the supervisor's events read from journal-rt.json when the events file is missing ({rep['death']})", out)
+    # The kernel's hard limit first: the supervisor reaps a signal 9 it did
+    # not send (an exit, or a reaped line), with no hung_kill before it.
+    for shape in ("exit", "reaped"):
+        kill = TRIG + 205 * MS
+        ev = [{"t_ns": W0 - 10_000 * MS, "event": "spawn", "role": "render", "pid": 300},
+              ({"t_ns": kill, "event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 9"} if shape == "exit"
+               else {"t_ns": kill, "event": "reaped", "role": "render", "pid": 300, "exit": "signal 9"}),
+              {"t_ns": kill + 10 * MS, "event": "spawn", "role": "render", "pid": 301},
+              {"t_ns": kill + 300 * MS, "event": "ready", "role": "render", "pid": 301}]
+        jr = [ren(TRIG + 5 * MS, armed("spin:300", "notele-render")), ren(TRIG + 105 * MS, XCPU_RENDER),
+              ren(kill + 400 * MS, "state complete - policy rtkit, required; 3 granted")]
+        p = build(os.path.join(d, f"render-kernel-{shape}"), fault="render:spin:300", journal=jr, events=ev)
+        rc, out = run(p, "--json", os.path.join(d, f"rk{shape}.json"))
+        rep = json.load(open(os.path.join(d, f"rk{shape}.json")))
+        check(rep["matches"] and (rep["death"] or {}).get("killer") == "kernel RLIMIT_RTTIME hard limit (SIGKILL)"
+              and (rep["recovery"] or {}).get("rt_complete_ms") == 400.0,
+              f"render spin, kernel hard limit first ({shape}): matches, killer named, RT complete 400 ms ({rep['death']})", out)
+    # A render killed by something else (a TERM) is not what a spin expects.
+    ev = [{"t_ns": TRIG + 205 * MS, "event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 15"}]
+    p = build(os.path.join(d, "render-term"), fault="render:spin:300",
+              journal=[ren(TRIG + 5 * MS, armed("spin:300", "notele-render")), ren(TRIG + 105 * MS, XCPU_RENDER)], events=ev)
+    rc, out = run(p, "--json", os.path.join(d, "rterm.json"))
+    rep = json.load(open(os.path.join(d, "rterm.json")))
+    check(not rep["matches"] and any("signal 15" in w for w in rep["why_not"]),
+          f"render spin killed by a TERM: matches no, said so ({rep['why_not']})")
+
+
 def test_runs(d):
     # Render spin 300: SIGXCPU, killed by the hard limit, restarted.
     p = render_spin(os.path.join(d, "render-spin"))
@@ -664,7 +743,7 @@ def test_qual(d):
     base = "--rounds 1 --systemd --input ndi --only idle --idle-s 60 --output-kind null --render-records --rt rtkit"
     check(calls.count(base) == 2 and "--rt-fault render:spin:300" in calls and "--rt-fault core:mix:sleep:500" in calls
           and "--port 8799 --prefix q1" in calls, "rt-fault-qual: each case is crash-test.sh with the matrix's arguments", calls)
-    check("render restart: spawn 10.0" in summ and "SIGXCPU to kill 100.0 ms" in summ and "expected: sleep 500 ms blocks" in summ
+    check("render restart: respawn 10.0" in summ and "SIGXCPU to kill 100.0 ms" in summ and "expected: sleep 500 ms blocks" in summ
           and "every case ran and matched" in summ and os.path.isfile(os.path.join(d, "q-ok", "render-spin", "rt-fault-report.txt")),
           "rt-fault-qual: qual-summary.txt has each case's numbers; each case's report written", summ)
     fixture("core_mix_sleep_500", lambda r: build(r, fault="core:mix:sleep:500", journal=sleep_j + [core(TRIG + 200 * MS, XCPU_CORE)]))
@@ -695,6 +774,7 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         test_expected()
         test_runs(os.path.join(d, "runs"))
+        test_render_killers(os.path.join(d, "killers"))
         test_summary_note(os.path.join(d, "notes"))
         test_sampler(os.path.join(d, "sampler"))
         test_probe(os.path.join(d, "probe"))

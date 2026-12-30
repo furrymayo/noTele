@@ -157,11 +157,11 @@ for c in cases:
         lines.append(f"{'':16}why not: {'; '.join(c['why_not'])}")
     d = c.get("death")
     lines.append(f"{'':16}SIGXCPU {len(c['sigxcpu_after_trigger_ms'])}" + (f" (first {ms(c['sigxcpu_after_trigger_ms'][0])} ms after the trigger)" if c["sigxcpu_after_trigger_ms"] else "")
-                 + (f", death {d['process']} signal {d['signal']} {ms(d['after_trigger_ms'])} ms after the trigger" if d else ", no death")
+                 + (f", death {d['process']} signal {d['signal']} {ms(d['after_trigger_ms'])} ms after the trigger, killed by {d.get('killer')}" if d else ", no death")
                  + (f", SIGXCPU to kill {ms(c['warning_to_kill_ms'])} ms" if c["warning_to_kill_ms"] is not None else ""))
     r = c.get("recovery")
     if r and "spawn_ms" in r:
-        lines.append(f"{'':16}render restart: spawn {ms(r['spawn_ms'])}, ready {ms(r['ready_ms'])}, graphics back {ms(r['graphics_back_ms'])} ms after the exit")
+        lines.append(f"{'':16}render restart: respawn {ms(r['spawn_ms'])}, ready {ms(r['ready_ms'])}, RT complete {ms(r.get('rt_complete_ms'))}, graphics back {ms(r['graphics_back_ms'])} ms after the kill")
     elif r:
         lines.append(f"{'':16}T-VCORE (reported, no threshold): first heartbeat {ms(r['first_heartbeat_ms'])}, first frame {ms(r['first_frame_ms'])} ms after the kill")
     lines.append(f"{'':16}{lat(c.get('control_latency'))}")

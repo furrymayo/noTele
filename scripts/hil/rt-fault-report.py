@@ -13,12 +13,19 @@ short text summary (and writes the JSON with --json):
   - the `rt: fault: armed` and `rt: fault: ran` lines, every `rt: SIGXCPU`
     line, each with its time after the trigger (journal-rt.json, the
     journal's own CLOCK_MONOTONIC stamp);
-  - the target's death: the core's from systemd's "Main process exited,
-    code=killed, status=9/KILL" in the journal, a render's from the
-    supervisor's `exit` event (supervisor-events.jsonl); the gap from the
-    first SIGXCPU to it;
-  - recovery: a render's exit -> spawn -> ready -> the first frame the core
-    used the render's layer on again (frames.csv, graphics back); the core's
+  - the target's death and who killed it: the core's from systemd's "Main
+    process exited, code=killed, status=9/KILL" in the journal (the
+    kernel's RLIMIT_RTTIME hard limit); a render's from any of the
+    supervisor's events for its pid (supervisor-events.jsonl, else the same
+    lines in journal-rt.json): `hung_kill` / `exit` reason `hung` (the
+    supervisor's 250 ms heartbeat watchdog), or a signal 9 it did not send
+    (`exit` reason `exited`, or `reaped`, without a `hung_kill`: the
+    kernel's hard limit); a render spin over 200 ms matches with either
+    killer; the gap from the first SIGXCPU to it;
+  - recovery: a render's kill -> respawn (spawn, ready) -> its RT
+    `complete` again (`notele-render: rt: state complete`) -> the first
+    frame the core used the render's layer on again (frames.csv, graphics
+    back), each in ms after the kill; the core's
     kill -> the new core's first heartbeat and first frame (sample.csv),
     labelled T-VCORE (reported, no threshold), never T-CRASH;
   - control's GET /health latency p50/p99/max before the fault, during it
@@ -63,6 +70,8 @@ ctr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ctr)
 
 SOFT_MS, HARD_MS = 100, 200  # RLIMIT_RTTIME (the contract's constants)
+# The supervisor's heartbeat watchdog for the render (SPEC §3.3, HUNG_FRAME_PROCESS_NS).
+RENDER_HUNG_MS = 250
 NDI_NAMES = ("ndir:video", "ndisrc:src", "ndir:conn")
 PROC = {"core": "notele-video", "render": "notele-render"}
 RT_CLASSES = ("RR", "FF")
@@ -193,6 +202,11 @@ def expected(f):
                 "text": f"sleep {ms} ms blocks, and RLIMIT_RTTIME counts CPU time without a blocking call: neither SIGXCPU nor a kill"}
     what = "spin" if mode == "spin" else f"duty bursts of {ms} ms (1 ms sleep between)"
     edge = " (at the limit: borderline)" if ms in (SOFT_MS, HARD_MS) else ""
+    if ms > HARD_MS and f.get("process") == "notele-render":
+        # The render has two watchdogs; whichever comes first kills it.
+        return {"sigxcpu": True, "kill": True,
+                "text": f"{what} over {HARD_MS} ms: SIGXCPU at the {SOFT_MS} ms soft limit, then a kill by whichever comes first: "
+                        f"the supervisor's {RENDER_HUNG_MS} ms heartbeat watchdog or the kernel's {HARD_MS} ms hard limit"}
     if ms > HARD_MS:
         return {"sigxcpu": True, "kill": True, "text": f"{what} over {HARD_MS} ms: SIGXCPU at the {SOFT_MS} ms soft limit, then the kill at the {HARD_MS} ms hard limit"}
     if ms > SOFT_MS:
@@ -210,24 +224,91 @@ def rt_lines(journal, after=None):
     return out
 
 
-def deaths(journal, events, after, until=None):
+KERNEL_KILL = "kernel RLIMIT_RTTIME hard limit (SIGKILL)"
+
+
+def events_from_journal(journal):
+    """The supervisor's event lines as it also writes them to stderr (its
+    unit's journal): [event dict], by time."""
+    out = []
+    for _t, _unit, msg in journal or []:
+        if not msg.startswith("{"):
+            continue
+        try:
+            e = json.loads(msg)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and "event" in e and "t_ns" in e:
+            out.append(e)
+    out.sort(key=lambda e: e.get("t_ns", 0))
+    return out
+
+
+def signal_of(e):
+    m = re.match(r"signal (\d+)", str(e.get("exit", "")))
+    return m.group(1) if m else None
+
+
+def render_deaths(events, after, until, source):
+    """One death per render pid from the supervisor's events in
+    [after, until]: its `hung_kill` (the supervisor's heartbeat watchdog),
+    `grace_kill`, an `exit` with reason `hung` or a signal, or a `reaped`
+    with a signal. Who killed it: the watchdog when a hung_kill (or
+    grace_kill) came first; else a signal 9 the supervisor did not send is
+    the kernel's RLIMIT_RTTIME hard limit (run.rs logs it as an `exit` with
+    reason `exited`, exit `signal 9`, reaped by its try_wait; a `reaped`
+    signal 9 without a hung_kill is read the same)."""
+    by = {}
+    for e in events or []:
+        if e.get("role") != "render" or not (after <= e.get("t_ns", 0) <= until):
+            continue
+        if e.get("event") in ("hung_kill", "grace_kill", "exit", "reaped"):
+            by.setdefault(e.get("pid"), []).append(e)
+    out = []
+    for pid, evs in by.items():
+        evs.sort(key=lambda e: e.get("t_ns", 0))
+        hk = first(evs, lambda e: e["event"] == "hung_kill")
+        gk = first(evs, lambda e: e["event"] == "grace_kill")
+        sig_e = first(evs, lambda e: e["event"] in ("exit", "reaped") and signal_of(e))
+        hung_exit = first(evs, lambda e: e["event"] == "exit" and e.get("reason") in ("hung", "no_first_beat"))
+        sig = signal_of(sig_e) if sig_e else None
+        if hk or (hung_exit and hung_exit.get("reason") == "hung"):
+            at = hk or hung_exit
+            age = (hk or {}).get("age_ms")
+            if age is None:
+                m = re.search(r"heartbeat (\d+) ms", str((hung_exit or {}).get("exit", "")))
+                age = float(m.group(1)) if m else None
+            killer = f"supervisor hung watchdog (heartbeat {age:.0f} ms)" if age is not None else "supervisor hung watchdog"
+            sig = sig or "9"
+        elif gk or hung_exit:
+            at = gk or hung_exit
+            killer = "supervisor start grace (no first heartbeat)"
+            sig = sig or "9"
+        elif sig:
+            at = sig_e
+            killer = KERNEL_KILL if sig == "9" else f"signal {sig}"
+        else:
+            continue
+        out.append({"process": "notele-render", "signal": sig, "t_ns": at["t_ns"], "killer": killer,
+                    "source": source, "text": json.dumps(at), "pid": pid})
+    return out
+
+
+def deaths(journal, events, after, until=None, events_source="supervisor-events.jsonl"):
     """Every death by a signal of a core (journal) or a render (supervisor
     events) from `after` to `until` (the window's end: the target's stop
-    after it kills everything): [{process, signal, t_ns, source, text}]."""
+    after it kills everything): [{process, signal, t_ns, killer, source,
+    text}]."""
     out = []
     until = float("inf") if until is None else until
     for t, _unit, msg in journal or []:
         m = SYSTEMD_EXIT.search(msg)
         if m and after <= t <= until and m.group(2) in ("killed", "dumped"):
-            out.append({"process": "notele-video", "signal": m.group(4) or m.group(3), "t_ns": t,
+            sig = m.group(4) or m.group(3)
+            out.append({"process": "notele-video", "signal": sig, "t_ns": t,
+                        "killer": KERNEL_KILL if m.group(3) == "9" else f"signal {sig}",
                         "source": "journal (systemd)", "text": msg})
-    for e in events or []:
-        if e.get("event") == "exit" and e.get("role") == "render" and after <= e.get("t_ns", 0) <= until:
-            ex = str(e.get("exit", ""))
-            m = re.match(r"signal (\d+)", ex)
-            if m:
-                out.append({"process": "notele-render", "signal": m.group(1), "t_ns": e["t_ns"],
-                            "source": "supervisor-events.jsonl", "text": json.dumps(e), "pid": e.get("pid")})
+    out += render_deaths(events, after, until, events_source)
     out.sort(key=lambda d: d["t_ns"])
     return out
 
@@ -239,21 +320,30 @@ def first(seq, pred):
     return None
 
 
-def render_recovery(cdir, events, death):
+def render_recovery(cdir, events, death, journal=None):
+    """From the kill: the respawn (supervisor spawn, ready), the render's RT
+    complete again (its journal `rt: state complete` after the spawn), and
+    the first frame the core used the render's layer again; ms after the
+    kill each."""
     t = death["t_ns"]
     ev = events or []
     spawn = first(ev, lambda e: e.get("event") == "spawn" and e.get("role") == "render" and e.get("t_ns", 0) >= t)
     ready = first(ev, lambda e: e.get("event") == "ready" and e.get("role") == "render" and e.get("t_ns", 0) >= (spawn or {}).get("t_ns", t))
+    since = (spawn or {}).get("t_ns", t)
+    rt_ok = first(rt_lines(journal, since), lambda ln: ln["process"] == "notele-render" and ln["text"].startswith("state complete"))
     frames = ctr.read_frames(os.path.join(cdir, "report", "frames.csv"))
     back = first(frames, lambda r: r["tick_ideal"] > t and r["layer_result"] == ctr.LAYER_USED) if frames else None
-    out = {"label": "render restart (the supervisor's, SPEC §3.3)", "exit_ns": t,
+    out = {"label": "render restart (the supervisor's, SPEC §3.3)", "exit_ns": t, "killer": death.get("killer"),
            "spawn_ms": rel_ms(spawn["t_ns"], t) if spawn else None,
            "ready_ms": rel_ms(ready["t_ns"], t) if ready else None,
+           "rt_complete_ms": rel_ms(rt_ok["t_ns"], t) if rt_ok else None,
            "graphics_back_ms": rel_ms(back["tick_ideal"], t) if back else None, "unavailable": []}
     if not spawn:
-        out["unavailable"].append("no render spawn after the exit in supervisor-events.jsonl")
+        out["unavailable"].append("no render spawn after the kill in the supervisor's events")
     if not ready:
-        out["unavailable"].append("no render ready after the spawn in supervisor-events.jsonl")
+        out["unavailable"].append("no render ready after the spawn in the supervisor's events")
+    if not rt_ok:
+        out["unavailable"].append("no `notele-render: rt: state complete` after the respawn in journal-rt.json")
     if not frames:
         out["unavailable"].append("no frames.csv: graphics back not measured")
     elif not back:
@@ -449,6 +539,12 @@ def analyse(run):
     f = parse_fault(fault_kv, manifest)
     journal = read_journal(os.path.join(cdir, "journal-rt.json"))
     events = ctr.read_events(os.path.join(cdir, "supervisor-events.jsonl")) if os.path.isfile(os.path.join(cdir, "supervisor-events.jsonl")) else None
+    events_source = "supervisor-events.jsonl"
+    if events is None and journal is not None:
+        # The supervisor writes the same event lines to its stderr.
+        jev = events_from_journal(journal)
+        if jev:
+            events, events_source = jev, "journal-rt.json (the supervisor's events)"
     raw = read_csv(os.path.join(cdir, "rounds-raw.csv")) or []
     idle = first(raw, lambda r: r.get("case") == "idle") or {}
     w0, w1 = to_int(idle.get("t_event_ns")), to_int(idle.get("t_ref_ns"))
@@ -482,7 +578,7 @@ def analyse(run):
     xc = [{"t_ns": ln["t_ns"], "after_trigger_ms": rel_ms(ln["t_ns"], trig), "process": ln["process"], "text": ln["text"]}
           for ln in lines if ln["text"].startswith("SIGXCPU") and after <= ln["t_ns"] <= (w1 if w1 is not None else float("inf"))]
     rep["sigxcpu"] = xc
-    ds = deaths(journal, events, after, w1)
+    ds = deaths(journal, events, after, w1, events_source)
     for d in ds:
         d["after_trigger_ms"] = rel_ms(d["t_ns"], trig)
     rep["deaths"] = ds
@@ -493,7 +589,7 @@ def analyse(run):
     rep["warning_to_kill_ms"] = rel_ms(death["t_ns"], xc_t[0]["t_ns"]) if death and xc_t else None
     # Recovery.
     if death and target == "notele-render":
-        rep["recovery"] = render_recovery(cdir, events, death)
+        rep["recovery"] = render_recovery(cdir, events, death, journal)
     elif death and target == "notele-video":
         rep["recovery"] = core_recovery(cdir, death, to_int(idle.get("core_pid_before")))
     else:
@@ -515,6 +611,11 @@ def analyse(run):
     for k in ("sigxcpu", "kill"):
         if observed[k] != rep["expected"][k]:
             why.append(f"{k}: expected {'yes' if rep['expected'][k] else 'no'}, seen {'yes' if observed[k] else 'no'}")
+    if death and rep["expected"]["kill"]:
+        ok = [KERNEL_KILL] + (["supervisor hung watchdog"] if target == "notele-render" else [])
+        if not any(death["killer"].startswith(k) for k in ok):
+            why.append(f"killed by {death['killer']}, not by " + (
+                "the supervisor's hung watchdog or the kernel's hard limit" if target == "notele-render" else "the kernel's hard limit"))
     others = [d for d in ds if d["process"] != target]
     if others:
         why.append("other deaths in the window: " + ", ".join(f"{d['process']} signal {d['signal']}" for d in others))
@@ -582,7 +683,7 @@ def text(rep):
     out.append(f"expected: {rep['expected']['text']}")
     xc, d = rep["sigxcpu"], rep["death"]
     out.append(f"observed: SIGXCPU {len(xc)}" + (f" (first {fmt_ms(xc[0]['after_trigger_ms'])} ms after the trigger, {xc[0]['process']})" if xc else "")
-               + (f"; death {d['process']} signal {d['signal']} {fmt_ms(d['after_trigger_ms'])} ms after the trigger ({d['source']})" if d else "; no death of the target"))
+               + (f"; death {d['process']} signal {d['signal']} {fmt_ms(d['after_trigger_ms'])} ms after the trigger, killed by {d['killer']} ({d['source']})" if d else "; no death of the target"))
     out.append("matches: " + ("yes" if rep["matches"] else "no (" + "; ".join(rep["why_not"]) + ")"))
     for x in rep["fault_lines"]:
         out.append(f"  {x['process']} rt: {x['text']} ({fmt_ms(x['after_trigger_ms'])} ms after the trigger)")
@@ -590,7 +691,8 @@ def text(rep):
         out.append(f"SIGXCPU to kill: {rep['warning_to_kill_ms']:.1f} ms")
     r = rep["recovery"]
     if r and "spawn_ms" in r:
-        out.append(f"recovery, {r['label']}: exit -> spawn {fmt_ms(r['spawn_ms'])} ms -> ready {fmt_ms(r['ready_ms'])} ms -> graphics back {fmt_ms(r['graphics_back_ms'])} ms (all from the exit)")
+        out.append(f"recovery, {r['label']}: kill ({r.get('killer')}) -> respawn {fmt_ms(r['spawn_ms'])} ms -> ready {fmt_ms(r['ready_ms'])} ms "
+                   f"-> RT complete {fmt_ms(r.get('rt_complete_ms'))} ms -> graphics back {fmt_ms(r['graphics_back_ms'])} ms (all from the kill)")
     elif r:
         out.append(f"recovery, {r['label']}: kill -> first heartbeat {fmt_ms(r['first_heartbeat_ms'])} ms, first frame {fmt_ms(r['first_frame_ms'])} ms (core pid {r['old_pid']} -> {r['new_pid']})")
     if r and r["unavailable"]:
