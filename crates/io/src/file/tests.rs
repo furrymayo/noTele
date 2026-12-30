@@ -486,6 +486,20 @@ fn traced_file_input_records_every_stage() {
             declared, want,
             "{name}: the selected stream's slots and their stages"
         );
+        // Fifth amendment (b): the untagged stages declare their probes
+        // (`probe` rows: text the stage, a = 1 attached), pull with them.
+        let probes: std::collections::BTreeMap<String, String> = rows
+            .iter()
+            .filter(|r| r[2] == "probe")
+            .map(|r| (r[14].clone(), r[4].clone()))
+            .collect();
+        for stage in ["read", "conv", "pull"] {
+            assert_eq!(
+                probes.get(stage).map(String::as_str),
+                Some("1"),
+                "{name}: {stage} declared attached ({probes:?})"
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&d);
 }

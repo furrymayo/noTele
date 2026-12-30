@@ -53,6 +53,7 @@ TRACE_HEAD_15 = "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_n
 TRACE_HEAD = TRACE_HEAD_15 + ",stream"   # amendment (b): the stream slot appended
 STREAM_DECODEBIN_OUT = 8                 # decodebin's output: the raw-video dec_out
 TAGGED = ("demux", "dec_in", "dec_out")  # the file stages that can carry several streams
+ONE_STREAM = ("read", "conv", "pull")    # the file stages with one stream, declared by probe rows (fifth amendment b)
 
 
 class Bad(Exception):
@@ -121,6 +122,7 @@ class Trace:
         self.streams = {}    # (run, slot) -> {"owner", "id"}
         self.sel_rows = {}   # run -> [(how 0 id / 1 ancestry / 2 unknown, text, slot, decoder "1"/"0"/"")]
         self.slot_stages = {}  # (run, slot) -> the stages it carries probes for (second amendment b)
+        self.probes = {}     # (run, stage) -> attached (probe rows; fifth amendment b), False if any row refused
         self.run_cols = {}   # run -> 16 with the stream column, 15 a legacy trace
         self.lives = []      # Life, in order of appearance
         self.run_end = {}    # run -> last timestamp seen in it
@@ -176,6 +178,10 @@ class Trace:
                     elif point == "slot":
                         # The stages a slot carries probes for; its last row wins.
                         self.slot_stages[(run, slot)] = {x for x in c[14].split("+") if x}
+                    elif point == "probe":
+                        # A one-stream stage's probe: a = 1 attached, 0
+                        # refused; a refusal is never undone.
+                        self.probes[(run, c[14])] = self.probes.get((run, c[14]), True) and c[4] == "1"
                     elif point == "sched":
                         row = {"t": t, "state": c[6], "minflt": int(c[7]), "majflt": int(c[8]),
                                "utime": int(c[9]), "stime": int(c[10]), "cpu_ns": int(c[11]),
@@ -250,9 +256,14 @@ class Trace:
         selected row is unknown. The decoder decision is the selected row's
         declaration: `dec_out` is the selected decoder slot's, or decodebin's
         output (slot 8) when the selection declares no decoder. Each stage
-        the selected stream needs and its slots do not declare (slot rows)
-        is listed as missing: every depth and first stop that needs it is
-        unknown (stage not traced)."""
+        the selected stream needs and its slots do not declare (slot rows),
+        and each one-stream stage (read, conv, pull) its probe row does not
+        declare attached (fifth amendment b), is listed as missing: every
+        depth and first stop that needs it is unknown (stage not traced). A
+        first stop needs every stage of the pipeline (an untraced stage,
+        upstream or down, may have stopped first); the multiqueue depth
+        demux, dec_out and the decoder decision; the appsink's conv and
+        pull; a stage the stream does not pass (dec_in for raw video) none."""
         file_kind = any(p in self.all_stage for p in ("read", "conv"))
         runs = {r[5] for v in self.all_stage.values() for r in v} | set(self.sel_rows)
         self.selection = {}
@@ -289,6 +300,7 @@ class Trace:
                 missing += [st for st in ("dec_in", "dec_out") if st not in avail]
             elif "dec_out" not in stages(STREAM_DECODEBIN_OUT):
                 missing.append("dec_out (decodebin output)")
+            missing += [st for st in ONE_STREAM if not self.probes.get((run, st), False)]
             decoders = {sl for sl in slots if {"dec_in", "dec_out"} & stages(sl)} if decoder else set()
             self.selection[run] = {"status": "selected", "slots": slots, "why": " and ".join(sorted(how)),
                                    "ids": ids, "decoders": decoders, "decoder": decoder, "missing": missing}
@@ -459,6 +471,7 @@ def in_flight(tr, t):
     # demux - dec_out needs both stages and the decoder decision (second
     # amendment b); conv - pulls needs only the untagged stages.
     mq_untraced = bool(set(tr.stages_missing(run)) & {"demux", "dec_out", "dec_out (decodebin output)", "decoder decision"})
+    as_untraced = bool(set(tr.stages_missing(run)) & {"conv", "pull"})
 
     def count(point):
         """Per stream slot the last record's seq + 1, summed; lossy when a
@@ -477,7 +490,7 @@ def in_flight(tr, t):
     p = sum(1 for r in pulls if r[4] == 0)
     pl = tr.lossy(run, ["pull"], 0, t)
     return {"multiqueue": UNKNOWN_STAGE if mq_untraced else (UNKNOWN if dl or ol else d - o),
-            "appsink": UNKNOWN if cl or pl else c - p}
+            "appsink": UNKNOWN_STAGE if as_untraced else (UNKNOWN if cl or pl else c - p)}
 
 
 def thread_state(tr, life, g0, g1):
@@ -614,8 +627,8 @@ def analyse_window(tr, w0, w1, limit, across_runs=False):
     pulls_in = [(t, a, b) for (t, _tid, _s, a, b, _r, _sl) in tr.stage.get("pull", []) if w0 <= t <= w1]
     if any(tr.selection_unknown(s["run"]) for s in stages):
         return stages, UNKNOWN_SEL, pulls_in
-    # A stage the selected stream has no probe for may be the one that
-    # stopped first (second amendment b).
+    # A stage the selected stream has no probe for, upstream or down, may
+    # be the one that stopped first (second and fifth amendments b).
     if any(tr.stages_missing(s["run"]) for s in stages):
         return stages, UNKNOWN_STAGE, pulls_in
     if any(s["records_lost"] for s in stages):

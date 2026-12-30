@@ -172,7 +172,7 @@ def lose(lines, point, seqs, full=None, contended=0, slot=None):
     return out
 
 
-def tagged(lines, sel=("0", "vid"), other=None, id_late=False, decoder="0", slots=True):
+def tagged(lines, sel=("0", "vid"), other=None, id_late=False, decoder="0", slots=True, probes=None):
     """A 15-column file_case trace as the round-4 writer makes it: a stream
     column (demux and dec_in on slot 0, dec_out on 8, decodebin's output),
     stream, stream_id and slot rows (slot 0 demux, slot 8 dec_out; none with
@@ -181,7 +181,10 @@ def tagged(lines, sel=("0", "vid"), other=None, id_late=False, decoder="0", slot
     `decoder` its b, the decoder declaration ("0" raw, "1", "" unknown). `other` adds a
     second stream: slots 1 (an audio pad, id "aud") and 2 (its decoder),
     records every 21 ms with a gap of 600 ms at 3 s. `id_late` writes slot
-    0's stream_id row after the selected row."""
+    0's stream_id row after the selected row. `probes`: {stage: a} for the
+    probe rows of the one-stream stages (fifth amendment b; a "1" attached,
+    "0" refused); by default read, conv and pull attached as the round-7
+    writer declares them, none with `slots` False."""
     out = []
     for l in lines:
         c = l.split(",")
@@ -194,6 +197,9 @@ def tagged(lines, sel=("0", "vid"), other=None, id_late=False, decoder="0", slot
         else:
             out.append(l)
     meta = [f"{T0},0,stream,0,,,,,,,,,,,qtdemux0:video_0,0"]
+    if probes is None:
+        probes = {"read": "1", "conv": "1", "pull": "1"} if slots else {}
+    meta += [f"{T0},0,probe,0,{a},,,,,,,,,,{st}," for st, a in probes.items()]
     if slots:
         meta += [f"{T0},0,slot,0,,,,,,,,,,,demux,0", f"{T0},0,stream,8,,,,,,,,,,,decodebin output,8",
                  f"{T0},0,slot,8,,,,,,,,,,,dec_out,8"]
@@ -557,6 +563,7 @@ def main():
                   f"{T0},0,slot,0,,,,,,,,,,,dec_in+dec_out,0",
                   f"{T0},0,stream,8,,,,,,,,,,,decodebin output,8", f"{T0},0,slot,8,,,,,,,,,,,dec_out,8",
                   f"{T0 + 1},0,selected,0,0,1,,,,,,,,,sel,"]
+        lines += [f"{T0},0,probe,0,1,,,,,,,,,,{st}," for st in ("read", "conv", "pull")]
         for k in range(1, 8):
             lines += [f"{T0},0,stream,{k},,,,,,,,,,,other pad {k},{k}", f"{T0},0,stream_id,{k},,,,,,,,,,,other,{k}",
                       f"{T0},0,slot,{k},,,,,,,,,,,demux,{k}"]
@@ -606,6 +613,41 @@ def main():
         ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
         check(ev and ev[0].get("first_stopped_unknown") == "stage not traced",
               f"no slot rows: stages not declared, first stop unknown ({ev and ev[0].get('first_stopped_unknown')})")
+
+        # --- fifth amendment (b), review r4 B5: the one-stream stages declare
+        # their probes (probe rows); a depth or first stop that needs a stage
+        # not declared traced is unknown (stage not traced), one that does not
+        # need it is not affected. The reviewer's two (the normal selected
+        # raw stall with conv, then read, refused and none of its records),
+        # and a round-6 writer's trace (slot rows, no probe rows).
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        drop_ = lambda ls, point: [l for l in ls if not (len(l.split(",")) == 16 and l.split(",")[2] == point)]
+        mid = T0 + 8_200_000_000
+        U = "unknown (stage not traced)"
+        for label, ls, need, appsink in (
+            ("conv refused", drop_(tagged(lines, probes={"read": "1", "conv": "0", "pull": "1"}), "conv"), "conv", U),
+            ("read refused", drop_(tagged(lines, probes={"read": "0", "conv": "1", "pull": "1"}), "read"), "read", 0),
+            ("no probe rows", tagged(lines, probes={}), "read", U),
+        ):
+            tp, fp = write(d, "probe-" + label.replace(" ", "-") + ".csv", ls, frames)
+            tr = itr.Trace(tp)
+            fl = itr.in_flight(tr, mid)
+            first = itr.analyse_window(tr, T0 + 8_000_000_000, T0 + 8_400_000_000, 8)[1]
+            check(first == U and need in tr.stages_missing(1) and (fl or {}).get("appsink") == appsink
+                  and (fl or {}).get("multiqueue") == 0,
+                  f"{label}: first stop unknown (stage not traced), {need} missing; appsink {appsink}, multiqueue "
+                  f"exact ({first}, {tr.stages_missing(1)}, {fl})")
+            rc, out, j = run(tp, fp)
+            ev = (j or {}).get("events", [])
+            check(ev and all(e.get("first_stopped_unknown") == "stage not traced" for e in ev) and f"no probe for {need}" in out,
+                  f"{label}: the report says the first stop is unknown and names {need} ({[e.get('first_stopped_unknown') for e in ev]})")
+        # A raw-video trace (no dec_in) with every probe declared: exact.
+        tp, fp = write(d, "probe-all.csv", tagged(lines), frames)
+        tr = itr.Trace(tp)
+        first = itr.analyse_window(tr, T0 + 8_000_000_000, T0 + 8_400_000_000, 8)[1]
+        check(isinstance(first, dict) and first["stage"] == "read" and itr.in_flight(tr, mid) == {"multiqueue": 0, "appsink": 0}
+              and tr.stages_missing(1) == [],
+              f"raw video, every probe declared, no dec_in: read first, exact depths ({first if not isinstance(first, dict) else first['stage']}, {tr.stages_missing(1)})")
 
         # --- review r3 S2: an explicit unknown selection wins even with no
         # tagged record; only a trace without the stream column is legacy.

@@ -402,6 +402,9 @@ fn attach_file_probes(
         None,
         "the appsink's arrival",
     );
+    // `pull` is the capture call itself, recorded whenever the input has a
+    // trace: declared with the probes (fifth amendment b).
+    t.declare_probe(TraceStage::Pull, true);
     let pads = Arc::new(StreamPads::default());
     let tc = t.clone();
     let pc = Arc::clone(&pads);

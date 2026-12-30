@@ -365,8 +365,9 @@ pub(crate) enum ProbeA {
 /// (always `PadProbeReturn::Ok`), and per buffer it takes no lock and
 /// allocates nothing (amendment a): it reads the buffer's offset or PTS and
 /// size and pushes one record. `stream` is the record's stream slot (`None`
-/// for a stage with one stream). Notes the pad and its element in the
-/// trace's header. `false` if GStreamer refused the probe.
+/// for a stage with one stream, whose probe it declares, attached or
+/// refused, for a `probe` row; fifth amendment b). Notes the pad and its
+/// element in the trace's header. `false` if GStreamer refused the probe.
 pub(crate) fn add_trace_probe(
     pad: &gst::Pad,
     trace: &crate::trace::Trace,
@@ -404,6 +405,9 @@ pub(crate) fn add_trace_probe(
             "probe {} on {owner}: refused by GStreamer",
             stage.name()
         ));
+    }
+    if stream.is_none() {
+        trace.declare_probe(stage, id.is_some());
     }
     id.is_some()
 }

@@ -44,7 +44,11 @@
 //! ([`STREAM_SLOTS`]; a ninth is not traced and the file says so), with its
 //! own count per stage and slot. The writer names each slot (`stream`), its
 //! stream id once known (`stream_id`), and which stream reached
-//! `videoconvert` (`selected`); the report reads that stream only.
+//! `videoconvert` (`selected`); the report reads that stream only. A stage
+//! with one stream declares its probe (`probe`: attached, or refused by
+//! GStreamer; the capture call's `pull` with them), as a slot row declares
+//! a tagged stage's (fifth amendment b): the report reads a stage that is
+//! not declared as not traced.
 //!
 //! **The file** ([`Trace::start_writer`]) is appended to, never truncated:
 //! a core that restarts with the same configuration (systemd restarts one
@@ -320,6 +324,9 @@ struct Inner {
     streams: Mutex<Vec<StreamEntry>>,
     /// Selections not yet written, with the decoder declaration.
     selections: Mutex<Vec<(u64, Selected, Option<bool>)>>,
+    /// Probe declarations of the one-stream stages not yet written: the
+    /// stage, and whether its probe is attached.
+    probes: Mutex<Vec<(TraceStage, bool)>>,
     /// Notes not yet written to the file (probe placement and the like).
     notes: Mutex<Vec<String>>,
 }
@@ -456,6 +463,7 @@ impl Trace {
                 streams_untraced: AtomicU64::new(0),
                 streams: Mutex::new(Vec::new()),
                 selections: Mutex::new(Vec::new()),
+                probes: Mutex::new(Vec::new()),
                 notes: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 hooks: test_hooks::Hooks::default(),
@@ -654,6 +662,17 @@ impl Trace {
         }
     }
 
+    /// Declares a probe of a stage with one stream (fifth amendment b):
+    /// `attached`, or refused by GStreamer, for a `probe` row (text the
+    /// stage, a = 1 attached, 0 refused). Called where the probe is attached
+    /// (the input's open or a signal callback), never per buffer.
+    #[cfg_attr(not(feature = "file"), allow(dead_code))]
+    pub(crate) fn declare_probe(&self, stage: TraceStage, attached: bool) {
+        if let Ok(mut q) = self.inner.probes.lock() {
+            q.push((stage, attached));
+        }
+    }
+
     /// A line for the file's header (or, after the writer started, a `#`
     /// line at the next drain): which element a probe sits on, and the
     /// like. Not for a real-time thread.
@@ -672,6 +691,7 @@ impl Trace {
             MutexGuard<'a, Vec<(u64, String)>>,
             MutexGuard<'a, Vec<StreamEntry>>,
             MutexGuard<'a, Vec<(u64, Selected, Option<bool>)>>,
+            MutexGuard<'a, Vec<(TraceStage, bool)>>,
             MutexGuard<'a, Vec<String>>,
             test_hooks::Held<'a>,
         );
@@ -683,6 +703,7 @@ impl Trace {
             i.threads.names.lock().unwrap_or_else(|e| e.into_inner()),
             i.streams.lock().unwrap_or_else(|e| e.into_inner()),
             i.selections.lock().unwrap_or_else(|e| e.into_inner()),
+            i.probes.lock().unwrap_or_else(|e| e.into_inner()),
             i.notes.lock().unwrap_or_else(|e| e.into_inner()),
             i.hooks.hold(),
         )
@@ -879,7 +900,7 @@ impl Trace {
             writeln!(w, "# tid: {TID_KIND}")?;
             writeln!(
                 w,
-                "# stream (last column): a record's stream slot, 0 to {} a demuxer source pad or a decoder (its stream row names it, its stream_id row gives its stream id), {STREAM_DECODEBIN_OUT} decodebin's output (the raw-video dec_out); empty for a stage with one stream. slot rows list the stages a slot carries probes for (text, + separated). selected rows name the stream that reaches videoconvert: a = 0 by stream id (text), 1 by pad ancestry (stream column), 2 unknown (text says why); b = 1 a decoder carries it, 0 none (raw video), empty not known",
+                "# stream (last column): a record's stream slot, 0 to {} a demuxer source pad or a decoder (its stream row names it, its stream_id row gives its stream id), {STREAM_DECODEBIN_OUT} decodebin's output (the raw-video dec_out); empty for a stage with one stream. slot rows list the stages a slot carries probes for (text, + separated). selected rows name the stream that reaches videoconvert: a = 0 by stream id (text), 1 by pad ancestry (stream column), 2 unknown (text says why); b = 1 a decoder carries it, 0 none (raw video), empty not known. probe rows declare a stage with one stream (text the stage, a = 1 its probe attached, 0 refused by GStreamer; pull is the capture call): a stage neither a slot row nor a probe row declares is not traced",
                 STREAM_SLOTS - 1
             )?;
             writeln!(w, "# sampler: {}", sampler::DESCRIPTION)?;
@@ -1080,8 +1101,23 @@ fn resolve_ids(st: &mut [StreamEntry]) {
     }
 }
 
-/// `stream`, `stream_id` and `selected` rows for what is new.
+/// `stream`, `stream_id`, `slot`, `selected` and `probe` rows for what is
+/// new.
 fn write_streams(trace: &Trace, now: u64, w: &mut impl Write) -> io::Result<()> {
+    let probes = trace
+        .inner
+        .probes
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    for (stage, attached) in probes {
+        writeln!(
+            w,
+            "{now},0,probe,0,{},,,,,,,,,,{},",
+            u8::from(attached),
+            stage.name()
+        )?;
+    }
     if let Ok(mut st) = trace.inner.streams.lock() {
         resolve_ids(&mut st);
         for e in st.iter_mut() {
@@ -1998,6 +2034,38 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("# stream (last column)"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Fifth amendment (b): a stage with one stream declares its probe, a
+    /// refused one as such (`probe` rows: text the stage, a = 1 attached,
+    /// 0 refused; the stream column empty), before or after the writer
+    /// starts. GStreamer cannot be made to refuse a buffer probe here (it
+    /// returns no id only for an idle probe that ran at once), so the
+    /// refusal is declared directly: this tests the row and its writer,
+    /// `file::add_trace_probe` passes its `add_probe` result to it.
+    #[test]
+    fn one_stream_probes_are_declared_attached_or_refused() {
+        let dir = std::env::temp_dir().join(format!("notele-trace-probes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.csv");
+        let _ = std::fs::remove_file(&path);
+        let t = Trace::new(256, tick);
+        t.declare_probe(TraceStage::Read, true);
+        let w = t.start_writer(&path).unwrap();
+        t.declare_probe(TraceStage::Conv, false);
+        t.declare_probe(TraceStage::Pull, true);
+        w.finish().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            rows_of(&text, "probe")
+                .iter()
+                .map(|c| (c[14], c[4], c[15]))
+                .collect::<Vec<_>>(),
+            vec![("read", "1", ""), ("conv", "0", ""), ("pull", "1", "")],
+            "{text}"
+        );
+        assert!(text.contains("probe rows declare a stage with one stream"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
