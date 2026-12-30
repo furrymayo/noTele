@@ -148,16 +148,29 @@ impl FixedShot {
         })
     }
 
-    /// The gate of `graphic` on this pose with `thresholds`.
+    /// The gate of `graphic` on this pose with `thresholds`, made no looser
+    /// than the graphic's own limit ([`graphic_thresholds`]).
     pub fn gate(&self, graphic: &Graphic, thresholds: GateThresholds) -> FixedGraphicGate {
         FixedGraphicGate::new(
-            thresholds,
+            graphic_thresholds(graphic, thresholds),
             self.stillness.clone(),
             self.verifier_groups.clone(),
             self.contrast_codes,
             graphic_e95(self.floor_e95.as_ref(), graphic),
             self.revision,
         )
+    }
+}
+
+/// The thresholds one graphic is gated at (SPEC §8.4; card MB-01): the
+/// frame's `thresholds` (the sport's, or stricter from control) made no
+/// looser than `GateThresholds::for_limit` of the graphic's own limit, so
+/// the distances follow the smaller of its limit and the sport's. A graphic
+/// without a limit of its own gets `thresholds` unchanged.
+pub fn graphic_thresholds(graphic: &Graphic, thresholds: GateThresholds) -> GateThresholds {
+    match graphic.wrong_limit_m {
+        None => thresholds,
+        Some(w) => no_looser_than(thresholds, GateThresholds::for_limit(w)).0,
     }
 }
 
@@ -641,5 +654,32 @@ mod tests {
         };
         assert!(graphic_e95(Some(&map), &ground).is_finite());
         assert_eq!(graphic_e95(Some(&map), &plane), f64::INFINITY);
+    }
+
+    /// Card MB-01: a graphic with its own limit is gated at the smaller of
+    /// it and the sport's; without one, exactly at the frame's thresholds.
+    #[test]
+    fn graphics_are_gated_at_their_own_tighter_limit() {
+        let court = GateThresholds::for_limit(0.0762);
+        let mut g = graphic(
+            field_anchor(0.0, 0.0, 0.0),
+            Shape::Stripe {
+                a: SurfacePoint::new(0.0, 0.0),
+                b: SurfacePoint::new(1.0, 0.0),
+                width_m: 0.1,
+            },
+        );
+        assert_eq!(graphic_thresholds(&g, court), court);
+        g.wrong_limit_m = Some(0.0381);
+        assert_eq!(
+            graphic_thresholds(&g, court),
+            GateThresholds::for_limit(0.0381)
+        );
+        g.wrong_limit_m = Some(0.1524);
+        assert_eq!(graphic_thresholds(&g, court), court, "never looser");
+        // A stricter request from control stays.
+        let strict = GateThresholds::for_limit(0.0254);
+        g.wrong_limit_m = Some(0.0381);
+        assert_eq!(graphic_thresholds(&g, strict), strict);
     }
 }

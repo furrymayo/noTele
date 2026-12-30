@@ -33,10 +33,18 @@
 //! Each output vertex carries its field-frame vector from the projection
 //! centre in `f64` (SPEC §4.8: made camera-relative on the CPU before the
 //! `f32` upload) and its `f64` reference image position.
+//!
+//! On a surface plane (SPEC §11.2; card MB-01) the same steps run in the
+//! plane's `(u, v)` ([`Sheet::Plane`]): the outline is mapped to field
+//! points exactly (a plane needs no draping), and chords are refined
+//! against the projection of the plane's points. The ground entry points
+//! are unchanged ([`Sheet::Ground`]).
 
 use notele_core::camera::{CameraModel, Projection};
 use notele_core::conformance::ErrorStats;
-use notele_core::field::{ArcBand, ArcError, ArcSide, OutlineBand, OutlineError, Surface};
+use notele_core::field::{
+    ArcBand, ArcError, ArcSide, OutlineBand, OutlineError, Surface, SurfacePlane,
+};
 use notele_core::geometry::{CameraPoint, FieldPoint, ImagePoint, Rotation, SurfacePoint};
 use notele_core::scene::{Anchor, Shape};
 use std::f64::consts::{PI, TAU};
@@ -639,24 +647,43 @@ pub fn drape(
     drape_outline(cam, surface, region, &o)
 }
 
-/// Lifts field points onto the surface, camera-relative.
+/// What an outline lies on: the ground, whose `(x, y)` are field `(x, y)`
+/// and whose height comes from the surface (draped), or a surface plane,
+/// whose `(x, y)` are the plane's `(u, v)` (flat, mapped exactly).
+#[derive(Clone, Copy)]
+pub enum Sheet<'a> {
+    Ground(&'a dyn Surface),
+    Plane(&'a SurfacePlane),
+}
+
+impl Sheet<'_> {
+    /// The field point at sheet coordinates `p`.
+    pub fn point(&self, p: SurfacePoint) -> FieldPoint {
+        match self {
+            Sheet::Ground(s) => s.point(p),
+            Sheet::Plane(pl) => pl.point(p),
+        }
+    }
+}
+
+/// Lifts sheet points onto the surface, camera-relative.
 struct Lift<'a> {
-    surface: &'a dyn Surface,
+    sheet: Sheet<'a>,
     centre: FieldPoint,
     rot: Rotation,
 }
 
 impl<'a> Lift<'a> {
-    fn new(cam: &CameraModel, surface: &'a dyn Surface) -> Lift<'a> {
+    fn new(cam: &CameraModel, sheet: Sheet<'a>) -> Lift<'a> {
         Lift {
-            surface,
+            sheet,
             centre: cam.centre(),
             rot: cam.rotation(),
         }
     }
 
     fn on_surface(&self, p: SurfacePoint) -> ClipVertex {
-        let f = self.surface.point(p);
+        let f = self.sheet.point(p);
         let rel = [
             f.x - self.centre.x,
             f.y - self.centre.y,
@@ -668,8 +695,18 @@ impl<'a> Lift<'a> {
         }
     }
 
+    /// The sheet coordinates of a camera-relative point (a point of the
+    /// sheet, or a chord between two): field `(x, y)` on the ground, the
+    /// plane's `(u, v)` on a plane.
     fn xy_of(&self, rel: [f64; 3]) -> SurfacePoint {
-        SurfacePoint::new(rel[0] + self.centre.x, rel[1] + self.centre.y)
+        match self.sheet {
+            Sheet::Ground(_) => SurfacePoint::new(rel[0] + self.centre.x, rel[1] + self.centre.y),
+            Sheet::Plane(pl) => pl.coords(FieldPoint::new(
+                rel[0] + self.centre.x,
+                rel[1] + self.centre.y,
+                rel[2] + self.centre.z,
+            )),
+        }
     }
 
     fn rel_of(&self, f: FieldPoint) -> [f64; 3] {
@@ -701,14 +738,26 @@ fn on_curve(curve: &EdgeCurve, p: SurfacePoint) -> SurfacePoint {
     }
 }
 
-/// Steps 2 to 4 for one outline and one frame.
+/// Steps 2 to 4 for one outline on the ground and one frame.
 pub fn drape_outline(
     cam: &CameraModel,
     surface: &dyn Surface,
     region: &ViewRegion,
     outline: &ShapeOutline,
 ) -> Result<DrapedOutline, ShapeError> {
-    let lift = Lift::new(cam, surface);
+    drape_outline_on(cam, Sheet::Ground(surface), region, outline)
+}
+
+/// Steps 2 to 4 for one outline on `sheet` (the ground or a plane, whose
+/// outline is in plane coordinates) and one frame. The result's `xy` are
+/// sheet coordinates.
+pub fn drape_outline_on(
+    cam: &CameraModel,
+    sheet: Sheet<'_>,
+    region: &ViewRegion,
+    outline: &ShapeOutline,
+) -> Result<DrapedOutline, ShapeError> {
+    let lift = Lift::new(cam, sheet);
     // Step 2: straight edges are cut into metre pieces; arc edges were
     // pre-subdivided in angle by shape_outline and stay as they are.
     let n = outline.xy.len();
@@ -806,7 +855,7 @@ pub fn drape_outline(
             let mut extra = Vec::new();
             refine(
                 cam,
-                surface,
+                sheet,
                 &tags[i].curve,
                 (lift.xy_of(v.rel), images[i]),
                 (lift.xy_of(verts[j].rel), images[j]),
@@ -869,7 +918,7 @@ type Refined = (SurfacePoint, FieldPoint, ImagePoint);
 #[allow(clippy::too_many_arguments)]
 fn refine(
     cam: &CameraModel,
-    surface: &dyn Surface,
+    surface: Sheet<'_>,
     curve: &EdgeCurve,
     a: (SurfacePoint, ImagePoint),
     b: (SurfacePoint, ImagePoint),
@@ -958,7 +1007,7 @@ type Piece = ((SurfacePoint, ImagePoint), (SurfacePoint, ImagePoint));
 /// Measures one piece of `curve` at `samples` interior points.
 fn chord_piece(
     cam: &CameraModel,
-    surface: &dyn Surface,
+    surface: Sheet<'_>,
     curve: &EdgeCurve,
     (a, b): Piece,
     samples: u32,
@@ -993,6 +1042,17 @@ pub fn chord_error_by_curve(
 pub fn chord_errors_into(
     cam: &CameraModel,
     surface: &dyn Surface,
+    d: &DrapedOutline,
+    samples: u32,
+    out: &mut ChordErrors,
+) {
+    chord_errors_into_on(cam, Sheet::Ground(surface), d, samples, out);
+}
+
+/// [`chord_errors_into`] for an outline draped on `sheet`.
+pub fn chord_errors_into_on(
+    cam: &CameraModel,
+    surface: Sheet<'_>,
     d: &DrapedOutline,
     samples: u32,
     out: &mut ChordErrors,
@@ -1058,6 +1118,7 @@ pub fn tessellate_curve(
     a: SurfacePoint,
     b: SurfacePoint,
 ) -> (Vec<CurveRun>, DrapeStats) {
+    let surface = Sheet::Ground(surface);
     let lift = Lift::new(cam, surface);
     let mut stats = DrapeStats::default();
     // Pre-subdivision as for an outline edge.
@@ -1192,6 +1253,7 @@ pub fn chord_error_runs(
     stats: &mut ErrorStats,
 ) -> u64 {
     let mut skipped = 0;
+    let surface = Sheet::Ground(surface);
     for run in runs {
         for i in 0..run.xy.len().saturating_sub(1) {
             chord_piece(

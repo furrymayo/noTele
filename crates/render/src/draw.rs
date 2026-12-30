@@ -13,21 +13,23 @@
 //! share of its alpha that the occlusion matte applies to (`Plane`).
 
 use crate::drape::{
-    DrapeStats, DrapedOutline, EdgeKind, ShapeError, ViewRegion, drape_outline, shape_outline,
+    DrapeStats, DrapedOutline, EdgeKind, ShapeError, Sheet, ViewRegion, drape_outline,
+    drape_outline_on, shape_outline,
 };
 use crate::gpu::{
     GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform_with, u32_bytes,
 };
 use crate::image::{ANISOTROPY, IMAGE_FORMAT, ImageStore};
-use notele_core::camera::CameraModel;
-use notele_core::field::Surface;
+use notele_core::camera::{CameraModel, Projection};
+use notele_core::field::{Surface, SurfaceRef};
 use notele_core::geometry::{ImagePoint, ImageSize};
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Style};
 use std::fmt;
 use wgpu::util::DeviceExt;
 
-/// `Paint` uniform of `field.wgsl`: six `vec4<f32>`.
-const PAINT_FLOATS: usize = 24;
+/// `Paint` uniform of `field.wgsl`: ten `vec4<f32>` (the last four are the
+/// surface plane of an image fill on a plane, zero on the ground).
+const PAINT_FLOATS: usize = 40;
 /// The T-LOGO texel debug target (`fs_cover_texel`).
 const TEXEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
@@ -121,6 +123,30 @@ pub struct ItemStats {
     /// Why an image-filled item was left undrawn, if it was (SPEC §9.4:
     /// never a guess, never a block; the caller raises the alarm).
     pub image_skip: Option<ImageSkip>,
+    /// Why an item on a surface plane was refused this frame, if it was
+    /// (SPEC §11.2): nothing of it is drawn.
+    pub plane_skip: Option<PlaneSkip>,
+}
+
+/// Why a graphic on a surface plane was not drawn this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneSkip {
+    /// The surface passed to the draw carries no plane with the graphic's
+    /// id (for example a bare ground model).
+    NoSuchPlane,
+    /// The camera centre is behind the plane or in it: the face is seen
+    /// from its back side, so the graphic is refused like a point behind
+    /// the camera (SPEC §11.2 back-face refusal).
+    BackFace,
+}
+
+impl fmt::Display for PlaneSkip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlaneSkip::NoSuchPlane => write!(f, "the surface carries no such plane"),
+            PlaneSkip::BackFace => write!(f, "the camera is behind the plane (back face)"),
+        }
+    }
 }
 
 /// Why an image-filled area was not drawn this frame.
@@ -638,13 +664,29 @@ impl FieldGraphicsRenderer {
     }
 
     /// Drapes, clips and tessellates every item for `cam` on `surface`
-    /// (CPU, `f64`) without touching the GPU.
+    /// (CPU, `f64`) without touching the GPU. An item on a surface plane is
+    /// tessellated in the plane's `(u, v)` (`surface` must carry the plane,
+    /// [`Surface::plane`]); one refused this frame ([`PlaneSkip`]) has an
+    /// empty outline.
     pub fn prepare(
         &self,
         cam: &CameraModel,
         surface: &dyn Surface,
         items: &[DrawItem<'_>],
     ) -> Result<Vec<DrapedOutline>, DrawError> {
+        Ok(self
+            .prepare_items(cam, surface, items)?
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect())
+    }
+
+    fn prepare_items(
+        &self,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+    ) -> Result<Vec<(DrapedOutline, Option<PlaneSkip>)>, DrawError> {
         if cam.raster != self.raster {
             return Err(DrawError::RasterMismatch {
                 renderer: self.raster,
@@ -663,13 +705,23 @@ impl FieldGraphicsRenderer {
                 error,
             };
             let o = shape_outline(&g.anchor, &g.shape).map_err(shape)?;
-            if g.surface().is_some_and(|s| !s.is_ground()) {
-                // Plane drawing arrives with the plane tessellation; until
-                // then a plane graphic is never draped on the ground.
-                out.push(DrapedOutline::default());
-                continue;
+            match g.surface() {
+                Some(SurfaceRef::Plane(id)) => match surface.plane(&id) {
+                    None => out.push((DrapedOutline::default(), Some(PlaneSkip::NoSuchPlane))),
+                    // Back-face refusal: n . (C - p) <= 0.
+                    Some(pl) if !pl.faces(cam.centre()) => {
+                        out.push((DrapedOutline::default(), Some(PlaneSkip::BackFace)));
+                    }
+                    Some(pl) => out.push((
+                        drape_outline_on(cam, Sheet::Plane(pl), &region, &o).map_err(shape)?,
+                        None,
+                    )),
+                },
+                _ => out.push((
+                    drape_outline(cam, surface, &region, &o).map_err(shape)?,
+                    None,
+                )),
             }
-            out.push(drape_outline(cam, surface, &region, &o).map_err(shape)?);
         }
         Ok(out)
     }
@@ -873,7 +925,7 @@ impl FieldGraphicsRenderer {
         images: &ImageStore,
         texel_target: Option<&wgpu::TextureView>,
     ) -> Result<Vec<ItemStats>, DrawError> {
-        let prepared = self.prepare(cam, surface, items)?;
+        let prepared = self.prepare_items(cam, surface, items)?;
         let device = &gpu.device;
         let quadric = surface.quadric();
         gpu.queue.write_buffer(
@@ -883,9 +935,10 @@ impl FieldGraphicsRenderer {
         );
         let (w, h) = (f64::from(self.raster.width), f64::from(self.raster.height));
         let mut stats = Vec::with_capacity(items.len());
-        for (item, d) in items.iter().zip(&prepared) {
+        for (item, (d, plane_skip)) in items.iter().zip(&prepared) {
             let mut st = ItemStats {
                 drape: d.stats,
+                plane_skip: *plane_skip,
                 ..Default::default()
             };
             let style = item.graphic.style;
@@ -910,12 +963,16 @@ impl FieldGraphicsRenderer {
             // Image fill (SPEC §9.1, §11.2): the texture, the anchor frame
             // and the rectangle; or the reasons the item is left undrawn.
             let mut fill_rows = [[0.0f32; 4], [0.0; 4], [1.0, 1.0, 0.0, 0.0]];
+            // The plane of an image fill on a plane (SPEC §11.2): its base
+            // point relative to the projection centre (made camera-relative
+            // in f64, w = 1 marks a plane), e_u, e_v and the visible normal.
+            let mut plane_rows = [[0.0f32; 4]; 4];
             let mut image_group: Option<wgpu::BindGroup> = None;
             if let Some(ai) = item.graphic.shape.image() {
                 let Anchor::Field {
                     origin,
                     heading_rad,
-                    ..
+                    surface: on,
                 } = item.graphic.anchor
                 else {
                     stats.push(st);
@@ -926,10 +983,24 @@ impl FieldGraphicsRenderer {
                     stats.push(st);
                     continue;
                 }
-                if quadric.is_none() {
+                let plane = on.plane().and_then(|id| surface.plane(id));
+                if on.is_ground() && quadric.is_none() {
                     st.image_skip = Some(ImageSkip::SurfaceUnsupported);
                     stats.push(st);
                     continue;
+                }
+                if let Some(pl) = plane {
+                    let c = cam.centre();
+                    let o = pl.origin().minus(c);
+                    let v = |f: notele_core::geometry::FieldVector, w: f32| {
+                        [f.x as f32, f.y as f32, f.z as f32, w]
+                    };
+                    plane_rows = [
+                        v(o, 1.0),
+                        v(pl.e_u(), 0.0),
+                        v(pl.e_v(), 0.0),
+                        v(pl.normal(), 0.0),
+                    ];
                 }
                 let Some(tex) = images.get(ai.image) else {
                     st.image_skip = Some(ImageSkip::NotLoaded);
@@ -998,7 +1069,7 @@ impl FieldGraphicsRenderer {
                 bounds[2] as f32,
                 bounds[3] as f32,
             ]);
-            for row in &fill_rows {
+            for row in fill_rows.iter().chain(&plane_rows) {
                 paint.extend_from_slice(row);
             }
             debug_assert_eq!(paint.len(), PAINT_FLOATS);

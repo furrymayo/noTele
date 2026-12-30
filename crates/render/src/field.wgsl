@@ -57,6 +57,15 @@ struct Paint {
     // Image fill: width and height in texels, 1 when this item has an
     // image fill (0: flat colour), unused.
     image: vec4<f32>,
+    // Image fill on a surface plane (SPEC §11.2; card MB-01): the plane's
+    // base point minus the projection centre, m (xyz, made camera-relative
+    // on the CPU in f64), w = 1 on a plane, 0 on the ground (then the rows
+    // below are unused and the ground path runs unchanged).
+    plane_o: vec4<f32>,
+    // e_u (along the base), e_v (up the face) and the visible normal n.
+    plane_u: vec4<f32>,
+    plane_v: vec4<f32>,
+    plane_n: vec4<f32>,
 };
 
 // Field-frame vector from the projection centre to a point -> distorted
@@ -149,11 +158,44 @@ fn local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(ch * hx + sh * hy, -sh * hx + ch * hy, select(0.0, 1.0, hit));
 }
 
+// Where the ray through the pixel centre `p` meets the item's surface
+// plane, as the anchor-local point and a hit flag (z). With D = R^T (n, 1)
+// and o = (plane base point - C), the plane n . (C + t D - base) = 0 gives
+// t = (n . o) / (n . D). The ray must reach the face from its visible
+// side (n . D < 0, the camera above it: n . o < 0) and in front of the
+// camera (t > 0); a ray that would meet it from behind is no hit, so that
+// pixel is never drawn (SPEC §11.2 back-face refusal, per pixel).
+fn plane_local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
+    let n = undistort_normalised(f, p);
+    let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
+    let o = paint.plane_o.xyz;
+    let nn = paint.plane_n.xyz;
+    let dn = dot(d, nn);
+    let on = dot(o, nn);
+    var t = -1.0;
+    if (dn < 0.0 && on < 0.0) {
+        t = on / dn;
+    }
+    let hit = t > 0.0;
+    let q = max(t, 0.0) * d - o;
+    let hx = dot(q, paint.plane_u.xyz) - paint.anchor.x;
+    let hy = dot(q, paint.plane_v.xyz) - paint.anchor.y;
+    let ch = paint.anchor.z;
+    let sh = paint.anchor.w;
+    return vec3<f32>(ch * hx + sh * hy, -sh * hx + ch * hy, select(0.0, 1.0, hit));
+}
+
 // Texel coordinates of the image under pixel `p` (SPEC §9.1: column u
 // along local +x, row v toward local -y), z = 1 when inside the rectangle
-// on a surface hit.
+// on a surface hit. On a plane the hit is the ray-plane intersection, on
+// the ground the surface quadric's (the branch is uniform per draw).
 fn texel_under_pixel(p: vec2<f32>) -> vec3<f32> {
-    let l = local_under_pixel(frame, p);
+    var l: vec3<f32>;
+    if (paint.plane_o.w > 0.5) {
+        l = plane_local_under_pixel(frame, p);
+    } else {
+        l = local_under_pixel(frame, p);
+    }
     let r = paint.rect;
     let s = (l.x - r.x) / (r.y - r.x);
     let t = (r.w - l.y) / (r.w - r.z);
