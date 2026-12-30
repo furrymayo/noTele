@@ -11,10 +11,13 @@ measured transmission time. A receiver on the same machine compares it with
 its own arrival times frame by frame. Used by scripts/hil/first-use-dryrun.sh
 to feed the synthetic venue's clip into the engine (docs/RUNBOOK.md §6).
 
-  ndi-test-sender.py <clip.mov> <ndi-name> <seconds> [<send-log.csv>]
+  ndi-test-sender.py <clip.mov> <ndi-name> <seconds> [<send-log.csv> [append]]
 
 The whole clip is decoded into memory first (about 4 MB a frame), so the
 sender does no decoding while it runs. <seconds> 0 sends until stopped.
+`append` adds to an existing send log instead of replacing it (the header
+only when it is empty): crash-test.sh --ndi-reconnect-at-s restarts the
+sender on the same log, so its checks see one log that keeps growing.
 Needs GStreamer's Python bindings (PyGObject) and the NDI plugin (ndisink).
 """
 import signal
@@ -79,6 +82,10 @@ def main():
         return 2
     clip, name, secs = sys.argv[1], sys.argv[2], float(sys.argv[3])
     logp = sys.argv[4] if len(sys.argv) > 4 else None
+    append = len(sys.argv) > 5 and sys.argv[5] == "append"
+    if len(sys.argv) > 5 and not append:
+        print(__doc__, file=sys.stderr)
+        return 2
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     Gst.init(None)
@@ -123,8 +130,8 @@ def main():
     dur = Gst.util_uint64_scale(Gst.SECOND, FPS_D, FPS_N)
     total = int(secs * FPS_N / FPS_D) if secs > 0 else None
     # Line-buffered: a crash run checks that this log keeps growing.
-    log = open(logp, "w", buffering=1) if logp else None
-    if log:
+    log = open(logp, "a" if append else "w", buffering=1) if logp else None
+    if log and log.tell() == 0:
         log.write("n,send_ns\n")
     base = None
     n = 0
