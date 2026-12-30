@@ -722,10 +722,11 @@ mod tests {
 
     #[test]
     fn delivery_policy_per_kind() {
-        for k in 1..=7 {
+        // 8: RENDER_RT (D-075).
+        for k in 1..=8 {
             assert_eq!(MsgKind(k).delivery(), Delivery::NewestWins, "kind {k}");
         }
-        for k in [0, 8, 15, 16, 17, 18, 999, u16::MAX] {
+        for k in [0, 9, 15, 16, 17, 18, 999, u16::MAX] {
             assert_eq!(MsgKind(k).delivery(), Delivery::Ordered, "kind {k}");
         }
     }
