@@ -6,12 +6,13 @@ Tiny clips made with FFmpeg and remuxed as crash-test.sh remuxes the clip
 (`-an -c copy`): v210 (constant sample size), v210 with variable frame
 durations, ProRes 422 HQ (a size per sample), MPEG-4 Part 2 with B-frames
 (stss, ctts and an edit at a media time), v210 at 2 frames a second, v210
-without an edit list. Each is cycled to N frames and compared with
-`ffmpeg -stream_loop K -i <remux> -an -c copy` cut to the same N frames,
-by FFmpeg itself: framemd5 of the packets (time base, dts, pts, duration,
-size, hash), ffprobe's packets of that loop written to a file (time base,
-pts, dts, duration, size, keyframe and discard flags) and the decoded
-frames of both files (framemd5 after decoding). The cycled file's mvhd,
+without an edit list. Each, and each byte surgery of one, is cycled to N
+frames and compared with `ffmpeg -stream_loop K -i <that same file> -an -c
+copy` cut to the same N frames, by FFmpeg itself: framemd5 of the packets
+(time base, dts, pts, duration, size, hash), ffprobe's packets of that loop
+written to a file (time base, pts, dts, duration, size, keyframe and
+discard flags, payload hash) and the decoded frames of both files
+(framemd5 after decoding). The cycled file's mvhd,
 tkhd, mdhd and elst (version 0 or 1) are read here, without mov-cycle.py,
 and must say what this test works out from the source's own stts, ctts and
 edit: mdhd the repeated durations' sum, the others the presentation from
@@ -21,8 +22,11 @@ to the movie tick.
 The cuts: v210 below, at and above one cycle; B-frame cuts before, inside
 and after a reordered group, one short of the clip, the clip and partial
 later cycles; movie timescales of 1000 and 600 against a media timescale
-of 60000 (version 0 and 1), and of 1 tick a second with an edit that
-rounds the presentation's end up; and the header forms the tool must read,
+of 60000 (version 0 and 1); at 2 frames a second, edits just inside both
+effective bounds of the edit rule with movie timescales of 1, 4 and 100000
+(the end in media ticks rounded down after the last start; the end no
+later than the presentation's end rounded up to a movie tick); ctts
+version 1 with nonnegative offsets; and the header forms the tool must read,
 by byte surgery: a 64-bit mdat size, a moov of size 0, version-1 headers,
 co64 in place of stco, stsc of several entries.
 
@@ -31,11 +35,15 @@ nor its .tmp: the shapes D-071 names (a second track, a moov first, two
 edits, an unknown stbl child, a second sample description) and the others
 mov-cycle.py names, among them edits that would trim, skip or add time (a
 coarse movie timescale trimming the last frame, media times off the first
-presentation, an edit a tick too long), ctts without an edit list or with
-negative offsets, and mvhd, tkhd, mdhd and elst too short for their
-version. N = 0, an output or .tmp that exists and a missing input exit 2;
+presentation, an edit a tick too long, and edits just outside both bounds,
+among them one ending a fraction of a media tick after the last start),
+ctts without an edit list, version 1 with negative offsets or version 0
+with an offset of 2^31 or more (cuts of 2, 3, 5 and 22, and constant
+offsets 2^31 and 2^32 - 1), and mvhd, tkhd, mdhd and elst too short for
+their version. N = 0, an output or .tmp that exists and a missing input exit 2;
 a .tmp that exists is left as it was. SIGTERM and SIGINT at the .tmp's
-fsync exit 143 and 130 with no output and no .tmp.
+fsync and just as its exclusive open returns exit 143 and 130 with no
+output and no .tmp, and say so.
 
 Where python3 can load GStreamer (gi, with qtdemux), one cycled v210 file is
 also read through `filesrc ! decodebin ! appsink`: N frames, then end of
@@ -99,11 +107,12 @@ def probe(path):
 
 
 def packets(path):
-    """The stream's time base, then (pts, dts, duration, size, flags) of
-    every video packet, by ffprobe: the flags carry the keyframe and
-    discard marks that framemd5 does not."""
+    """The stream's time base, then (pts, dts, duration, size, flags,
+    payload hash) of every video packet, by ffprobe: the flags carry the
+    keyframe and discard marks that framemd5 does not."""
     tb = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=time_base", "-of", "csv=p=0", path])
-    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts,duration,size,flags", "-of", "csv=p=0", path])
+    r = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts,duration,size,flags,data_hash",
+             "-show_data_hash", "sha256", "-of", "csv=p=0", path])
     if r.returncode != 0 or tb.returncode != 0:
         return None
     return [("time_base", tb.stdout.strip())] + [tuple(line.split(",")) for line in r.stdout.splitlines() if line]
@@ -302,16 +311,27 @@ def set_edit(moov, segment=None, media_time=None, movie_ticks=None):
         h[1] = bytes(p)
 
 
-SIGNAL_HOOK = """import importlib.util, os, signal, sys
+# Loads mov-cycle.py and sends itself <signal> at <point>: "fsync", the
+# .tmp's first fsync, or "open", the moment its exclusive open returns
+# (review r2, S5: between the creation and its being marked as this run's).
+SIGNAL_HOOK = """import builtins, importlib.util, os, signal, sys
 spec = importlib.util.spec_from_file_location("mc", sys.argv[1])
 mc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mc)
-real, sig = os.fsync, getattr(signal, sys.argv[2])
+sig, point = getattr(signal, sys.argv[2]), sys.argv[3]
+real_fsync, real_open = os.fsync, builtins.open
 def fsync(fd):
-    real(fd)
-    os.kill(os.getpid(), sig)
+    real_fsync(fd)
+    if point == "fsync":
+        os.kill(os.getpid(), sig)
+def open_(path, mode="r", *a, **kw):
+    f = real_open(path, mode, *a, **kw)
+    if point == "open" and mode == "xb":
+        os.kill(os.getpid(), sig)
+    return f
 os.fsync = fsync
-sys.exit(mc.main(sys.argv[3:]))
+mc.open = open_
+sys.exit(mc.main(sys.argv[4:]))
 """
 
 
@@ -384,9 +404,10 @@ def expected_headers(src, frames):
 
 # --- the legs -------------------------------------------------------------------
 
-def same_as_stream_loop(what, remux, src, n, frames, tmp, tag):
-    """Cycle <src> (the remux, or a surgery of it) to <frames> and compare
-    with -stream_loop of <remux>."""
+def same_as_stream_loop(what, src, n, frames, tmp, tag):
+    """Cycle <src> (a remux, or a surgery of one) to <frames> and compare
+    with -stream_loop of that same <src> (review r2, B4: a reference from an
+    unmodified remux would assume the very edit equivalence under test)."""
     out = os.path.join(tmp, f"cycled-{tag}.mov")
     r = cycle(src, out, frames)
     ok = r.returncode == 0 and os.path.isfile(out)
@@ -401,13 +422,13 @@ def same_as_stream_loop(what, remux, src, n, frames, tmp, tag):
         return next(((i, a, b) for i, (a, b) in enumerate(zip(got or [], want or [])) if a != b), (len(got or []), len(want or [])))
 
     got, err = framemd5("-i", out)
-    want, err2 = framemd5("-stream_loop", str(frames // n + 1), "-i", remux, frames=frames)
+    want, err2 = framemd5("-stream_loop", str(frames // n + 1), "-i", src, frames=frames)
     check(f"{what}: framemd5 (time base, dts, pts, duration, size, hash) equals -stream_loop {frames // n + 1} cut to {frames}",
           got is not None and got == want and len(got) == frames + 1, err or err2 or first_diff(got, want))
     ref = os.path.join(tmp, f"loop-{tag}.mov")
-    ffmpeg("-stream_loop", str(frames // n + 1), "-i", remux, "-an", "-c", "copy", "-frames:v", str(frames), ref)
+    ffmpeg("-stream_loop", str(frames // n + 1), "-i", src, "-an", "-c", "copy", "-frames:v", str(frames), ref)
     got, want = packets(out), packets(ref)
-    check(f"{what}: ffprobe's packets (time base, pts, dts, duration, size, keyframe and discard flags) equal the -stream_loop file's",
+    check(f"{what}: ffprobe's packets (time base, pts, dts, duration, size, keyframe and discard flags, payload hash) equal the -stream_loop file's",
           got is not None and got == want and len(got) == frames + 1, first_diff(got, want))
     got, err = framemd5("-i", out, decode=True)
     want, err2 = framemd5("-i", ref, decode=True)
@@ -513,11 +534,11 @@ def main():
         check("fixture: the variable-duration remux has unequal durations", vfr_rows and len({r[2] for r in vfr_rows[1:]}) > 1, vfr_rows)
 
         # FFmpeg's loop, packet for packet.
-        cycled = same_as_stream_loop("v210, 5 frames to 17 (a partial last cycle)", v210, v210, 5, 17, tmp, "v210-17")
-        same_as_stream_loop("v210, 5 frames to 3 (less than one cycle)", v210, v210, 5, 3, tmp, "v210-3")
-        same_as_stream_loop("v210, 5 frames to 5 (one whole cycle)", v210, v210, 5, 5, tmp, "v210-5")
-        same_as_stream_loop("v210 with variable durations, 5 frames to 13", j("vfr-remux.mov"), j("vfr-remux.mov"), 5, 13, tmp, "vfr-13")
-        same_as_stream_loop("ProRes (stsz per sample), 7 frames to 31", j("prores-remux.mov"), j("prores-remux.mov"), 7, 31, tmp, "prores-31")
+        cycled = same_as_stream_loop("v210, 5 frames to 17 (a partial last cycle)", v210, 5, 17, tmp, "v210-17")
+        same_as_stream_loop("v210, 5 frames to 3 (less than one cycle)", v210, 5, 3, tmp, "v210-3")
+        same_as_stream_loop("v210, 5 frames to 5 (one whole cycle)", v210, 5, 5, tmp, "v210-5")
+        same_as_stream_loop("v210 with variable durations, 5 frames to 13", j("vfr-remux.mov"), 5, 13, tmp, "vfr-13")
+        same_as_stream_loop("ProRes (stsz per sample), 7 frames to 31", j("prores-remux.mov"), 7, 31, tmp, "prores-31")
         # MPEG-4 with B-frames (stss, ctts, an edit at media time 1001), in
         # decode order I0 P3 B1 B2 P6 B4 B5 I8 P7: cuts before, inside and
         # after a reordered group, one short of the clip, the clip, and
@@ -525,18 +546,18 @@ def main():
         # presented frame, not its last decoded one (review r1, B2).
         bf = j("bframes-remux.mov")
         for frames in (1, 2, 3, 4, 5, 8, 9, 10, 22):
-            same_as_stream_loop(f"MPEG-4 with B-frames (stss, ctts, edit media time), 9 frames to {frames}", bf, bf, 9, frames, tmp, f"bf-{frames}")
+            same_as_stream_loop(f"MPEG-4 with B-frames (stss, ctts, edit media time), 9 frames to {frames}", bf, 9, frames, tmp, f"bf-{frames}")
 
         # A movie timescale that is not the media's, the rescale not whole
         # (review r1, S1): 1000 and 600 against the media's 60000.
         for ts in (1000, 600):
             edit_moov(v210, j(f"s-ts{ts}.mov"), lambda m, ts=ts: movie_ts(m, ts))
-            same_as_stream_loop(f"v210, movie timescale {ts}, 5 frames to 17", v210, j(f"s-ts{ts}.mov"), 5, 17, tmp, f"ts{ts}")
+            same_as_stream_loop(f"v210, movie timescale {ts}, 5 frames to 17", j(f"s-ts{ts}.mov"), 5, 17, tmp, f"ts{ts}")
         edit_moov(v210, j("s-ts1000-v1.mov"), lambda m: (movie_ts(m, 1000), to_v1(m)))
-        same_as_stream_loop("v210, movie timescale 1000, version-1 headers, 5 frames to 17", v210, j("s-ts1000-v1.mov"), 5, 17, tmp, "ts1000-v1")
+        same_as_stream_loop("v210, movie timescale 1000, version-1 headers, 5 frames to 17", j("s-ts1000-v1.mov"), 5, 17, tmp, "ts1000-v1")
         edit_moov(bf, j("s-bf-ts1000.mov"), lambda m: movie_ts(m, 1000))
         for frames in (2, 10):
-            same_as_stream_loop(f"MPEG-4 with B-frames, movie timescale 1000, 9 frames to {frames}", bf, j("s-bf-ts1000.mov"),
+            same_as_stream_loop(f"MPEG-4 with B-frames, movie timescale 1000, 9 frames to {frames}", j("s-bf-ts1000.mov"),
                                 9, frames, tmp, f"bf-ts1000-{frames}")
         # A clip at 2 frames a second with a movie timescale of 1 tick a
         # second: its 2.5 s shown by an edit of 3 ticks (the end rounded up
@@ -544,27 +565,47 @@ def main():
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=128x72:rate=2", "-frames:v", "5", "-c:v", "v210", j("two.mov"))
         ffmpeg("-i", j("two.mov"), "-an", "-c", "copy", j("two-remux.mov"))
         edit_moov(j("two-remux.mov"), j("s-two-3.mov"), lambda m: set_edit(m, segment=3, movie_ticks=1))
-        same_as_stream_loop("2 fps, movie timescale 1, an edit of 3 ticks over 2.5 s, 5 frames to 17", j("two-remux.mov"), j("s-two-3.mov"),
+        same_as_stream_loop("2 fps, movie timescale 1, an edit of 3 ticks over 2.5 s, 5 frames to 17", j("s-two-3.mov"),
                             5, 17, tmp, "two-3")
+        # The edit's end at both effective bounds (review r2, B4), a movie
+        # timescale coarser (1, 4) and finer (100000) than the 2 fps clip's
+        # media timescale (16384; its last sample starts at 32768 and ends at
+        # 40960): the end in media ticks, rounded down, must be after 32768,
+        # and the end no later than 40960 rounded up to a movie tick. Each
+        # accepted edit against -stream_loop of that same edited source;
+        # the refused ones are below.
+        def two_edit(name, ts, seg, v1=False):
+            edit_moov(j("two-remux.mov"), j(name), lambda m: (set_edit(m, segment=seg, movie_ticks=ts), to_v1(m) if v1 else None))
+            return j(name)
+        for ts, seg, v1 in ((4, 9, False), (4, 10, False), (100000, 200007, False), (100000, 200007, True), (100000, 249999, False),
+                            (100000, 250000, False), (100000, 250000, True)):
+            form = "version 1" if v1 else "version 0"
+            same_as_stream_loop(f"2 fps, movie timescale {ts}, an edit of {seg} ticks ({form}), 5 frames to 17",
+                                two_edit(f"s-two-{ts}-{seg}-{int(v1)}.mov", ts, seg, v1), 5, 17, tmp, f"two-{ts}-{seg}-{int(v1)}")
         # No edit list at all, without ctts.
         ffmpeg(*lavfi, "-frames:v", "5", "-c:v", "v210", "-use_editlist", "0", j("v210-noedit.mov"))
         check("fixture: the no-edit v210 clip has no edts", b"edts" not in [t for t, _ in find(moov_of(j("v210-noedit.mov")), b"trak")[1]])
-        same_as_stream_loop("v210 without an edit list, 5 frames to 17", j("v210-noedit.mov"), j("v210-noedit.mov"), 5, 17, tmp, "noedit")
+        same_as_stream_loop("v210 without an edit list, 5 frames to 17", j("v210-noedit.mov"), 5, 17, tmp, "noedit")
+        # ctts version 1 with offsets that are all nonnegative: accepted.
+        edit_moov(bf, j("s-bf-v1.mov"), lambda m: find(stbl(m), b"ctts").__setitem__(1, b"\1" + find(stbl(m), b"ctts")[1][1:]))
+        for frames in (2, 3, 22):
+            same_as_stream_loop(f"MPEG-4 with B-frames, ctts version 1, nonnegative, 9 frames to {frames}", j("s-bf-v1.mov"), 9, frames, tmp,
+                                f"bf-v1-{frames}")
 
         # The header forms the tool must read, by surgery on the v210 remux.
         edit_moov(v210, j("s-mdat64.mov"), lambda m: None, prefix_fn=mdat64)
-        same_as_stream_loop("a 64-bit mdat size", v210, j("s-mdat64.mov"), 5, 17, tmp, "mdat64")
+        same_as_stream_loop("a 64-bit mdat size", j("s-mdat64.mov"), 5, 17, tmp, "mdat64")
         shutil.copy(v210, j("s-size0.mov"))
         moov_size0(j("s-size0.mov"))
-        same_as_stream_loop("a moov of size 0 (to the end of the file)", v210, j("s-size0.mov"), 5, 17, tmp, "size0")
+        same_as_stream_loop("a moov of size 0 (to the end of the file)", j("s-size0.mov"), 5, 17, tmp, "size0")
         edit_moov(v210, j("s-v1.mov"), to_v1)
-        same_as_stream_loop("version-1 mvhd, tkhd, mdhd and elst", v210, j("s-v1.mov"), 5, 17, tmp, "v1")
+        same_as_stream_loop("version-1 mvhd, tkhd, mdhd and elst", j("s-v1.mov"), 5, 17, tmp, "v1")
         edit_moov(v210, j("s-co64.mov"), to_co64)
-        same_as_stream_loop("co64 in the input", v210, j("s-co64.mov"), 5, 17, tmp, "co64")
+        same_as_stream_loop("co64 in the input", j("s-co64.mov"), 5, 17, tmp, "co64")
         edit_moov(v210, j("s-chunks.mov"), lambda m: to_chunks(m, [2, 2, 1]))
-        same_as_stream_loop("an stsc of two entries (chunks of 2, 2 and 1 samples)", v210, j("s-chunks.mov"), 5, 17, tmp, "chunks")
+        same_as_stream_loop("an stsc of two entries (chunks of 2, 2 and 1 samples)", j("s-chunks.mov"), 5, 17, tmp, "chunks")
         edit_moov(j("prores-remux.mov"), j("s-prores-chunks.mov"), lambda m: (to_chunks(m, [3, 1, 1, 2]), to_co64(m)))
-        same_as_stream_loop("ProRes in chunks of 3, 1, 1 and 2 samples, co64", j("prores-remux.mov"), j("s-prores-chunks.mov"),
+        same_as_stream_loop("ProRes in chunks of 3, 1, 1 and 2 samples, co64", j("s-prores-chunks.mov"),
                             7, 31, tmp, "prores-chunks")
 
         # Every refusal fires, and leaves nothing behind.
@@ -621,6 +662,52 @@ def main():
         refused("ctts without an edit list", j("bf-noedit.mov"), tmp, "bf-noedit", "ctts without an edit list")
         ffmpeg(*lavfi, "-frames:v", "9", "-c:v", "mpeg4", "-bf", "2", "-g", "4", "-movflags", "+negative_cts_offsets", j("bf-signed.mov"))
         refused("ctts version 1 with negative offsets", j("bf-signed.mov"), tmp, "bf-signed", "negative composition offsets", frames=2)
+        # The same offsets as version 0, the high bit set (review r2, B5):
+        # headers and edit consistent with the unsigned reading (version 1,
+        # 64-bit), the edit at its first presentation; and version 0 tables
+        # of one constant offset at 2^31 and at 2^32 - 1.
+
+        def highbit(m):
+            c = find(stbl(m), b"ctts")
+            c[1] = b"\0" + c[1][1:]
+            to_v1(m)
+            durs, offs = sample_times(m)
+            dts = end = 0
+            first = None
+            for d, o in zip(durs, offs):
+                first = dts + o if first is None else min(first, dts + o)
+                end = max(end, dts + o + d)
+                dts += d
+            for path, off in (((b"mvhd",), 24), ((b"trak", b"tkhd"), 28), ((b"trak", b"edts", b"elst"), 8)):
+                h = find(m, *path)
+                q = bytearray(h[1])
+                struct.pack_into(">Q", q, off, end - first)
+                h[1] = bytes(q)
+            h = find(m, b"trak", b"edts", b"elst")
+            q = bytearray(h[1])
+            struct.pack_into(">q", q, 16, first)
+            h[1] = bytes(q)
+        edit_moov(j("bf-signed.mov"), j("r-highbit.mov"), highbit)
+        check("fixture: the high-bit clip's ctts is version 0 with an offset of 2^31 or more",
+              find(stbl(moov_of(j("r-highbit.mov"))), b"ctts")[1][0] == 0 and max(sample_times(moov_of(j("r-highbit.mov")))[1]) >= 1 << 31)
+        for frames in (2, 3, 5, 22):
+            refused(f"ctts version 0 with high-bit offsets, consistent headers, 9 frames to {frames}", j("r-highbit.mov"), tmp, f"highbit-{frames}",
+                    "2^31 or more", frames=frames)
+        for c in (0x80000000, 0xFFFFFFFF):
+            edit_moov(bf, j(f"r-ctts-{c:x}.mov"),
+                      lambda m, c=c: find(stbl(m), b"ctts").__setitem__(1, b"\0\0\0\0" + struct.pack(">III", 1, 9, c)))
+            refused(f"ctts version 0, one offset 0x{c:x} for every sample", j(f"r-ctts-{c:x}.mov"), tmp, f"ctts-{c:x}", "2^31 or more")
+        # The edit's end past either effective bound (B4 above): at or below
+        # the last start in media ticks rounded down, the reviewer's
+        # 200001/100000 s in both header versions, or a tick past the
+        # rounded-up end.
+        for ts, seg, v1, word in ((1, 4, False, "would add time after"), (4, 8, False, "would trim sample 5"),
+                                  (4, 11, False, "would add time after"), (100000, 200000, False, "would trim sample 5"),
+                                  (100000, 200001, False, "once read in the media timescale"),
+                                  (100000, 200001, True, "once read in the media timescale"),
+                                  (100000, 200006, False, "once read in the media timescale"), (100000, 250001, False, "would add time after")):
+            refused(f"2 fps, movie timescale {ts}, an edit of {seg} ticks ({'version 1' if v1 else 'version 0'})",
+                    two_edit(f"r-two-{ts}-{seg}-{int(v1)}.mov", ts, seg, v1), tmp, f"two-{ts}-{seg}-{int(v1)}", word)
 
         # Headers too short for their version (review r1, S2): empty, and
         # one byte short of the last field read.
@@ -700,11 +787,13 @@ def main():
         hook = j("signal-hook.py")
         with open(hook, "w") as f:
             f.write(SIGNAL_HOOK)
-        for sig, code in (("SIGTERM", 143), ("SIGINT", 130)):
-            out = j(f"sig-{sig}.mov")
-            r = run([sys.executable, hook, TOOL, sig, v210, out, "--frames", "17"])
-            check(f"{sig} at the .tmp's fsync: exit {code}, no output and no .tmp",
-                  r.returncode == code and not os.path.exists(out) and not os.path.exists(out + ".tmp"), (r.returncode, r.stderr.strip()[-300:]))
+        for point, where in (("fsync", "at the .tmp's fsync"), ("open", "just as the .tmp's exclusive open returns")):
+            for sig, code in (("SIGTERM", 143), ("SIGINT", 130)):
+                out = j(f"sig-{point}-{sig}.mov")
+                r = run([sys.executable, hook, TOOL, sig, point, v210, out, "--frames", "17"])
+                check(f"{sig} {where}: exit {code}, no output and no .tmp, and it says so",
+                      r.returncode == code and not os.path.exists(out) and not os.path.exists(out + ".tmp")
+                      and f"no {out} and no {out}.tmp" in r.stderr, (r.returncode, r.stderr.strip()[-300:]))
         for what, src in (("a good input", v210), ("a missing input", j("missing.mov"))):
             out = j(f"u-tmp-{len(what)}.mov")
             with open(out + ".tmp", "wb") as f:

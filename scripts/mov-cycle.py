@@ -26,14 +26,16 @@ It refuses (exit 3) any input it cannot rewrite exactly, naming the reason:
 - not exactly one track, or that track not video; more than one sample
   description, or a chunk naming another;
 - an `stbl` child other than those above, or one of them twice; `ctts`
-  version 1 with a negative offset (FFmpeg's demuxer then reads a cut with
-  other decode times); `ctts` without an edit list;
+  version 1 with a negative offset, or version 0 with an offset of 2^31 or
+  more (FFmpeg's demuxer then reads a cut with other decode times); `ctts`
+  without an edit list;
 - an edit list with other than one entry, an empty edit, a rate other than
   1, or an edit that does not present every sample once: its media time
   must be the earliest sample's presentation start (0 without `ctts`) and
-  its end, computed exactly, after the latest sample's start and no later
-  than the presentation's end rounded up to the next movie tick (the
-  refusal names the sample it would trim, skip or add time to);
+  its end, computed exactly, after the latest sample's start, also when
+  read in media ticks rounded down, and no later than the presentation's
+  end rounded up to the next movie tick (the refusal names the sample it
+  would trim, skip or add time to);
 - a `moov` that is not the last top-level box, is over 4 GiB, or holds
   `mvex` (a fragmented file); more or fewer than one `mdat`;
 - sample tables that disagree on the sample count or place a sample outside
@@ -48,7 +50,8 @@ each equal to clip sample k mod n and inside the one `mdat`, `stsd`
 byte-identical to the input's, and every header duration recomputed from
 the written tables, not from the plan), and only then renamed to <out.mov>.
 On a refusal, an error, SIGTERM or SIGINT the .tmp this run created is
-removed and <out.mov> is not made (a signal after the rename leaves the
+removed (the two signals are held while it is created, so none falls
+between its creation and its being marked as this run's) and <out.mov> is not made (a signal after the rename leaves the
 finished, verified <out.mov>). SIGKILL or a power loss while writing can
 leave <out.mov>.tmp; this tool never takes it for output and never writes
 or removes a .tmp it did not create: the next run with that output exits 2
@@ -376,6 +379,13 @@ class Movie:
                     # on a negative offset reads with other decode times
                     # than -stream_loop's cut (t_09bad2e3 review r1, B2).
                     raise Refused("ctts version 1 with negative composition offsets: a cut can demux with other decode times")
+            else:
+                high = [pairs[i] for i in range(1, len(pairs), 2) if pairs[i] >= 1 << 31]
+                if high:
+                    # FFmpeg reads a version-0 offset with the high bit set
+                    # as negative, with the same cut-dependent decode
+                    # times as version 1 (t_09bad2e3 review r2, B5).
+                    raise Refused(f"ctts version 0 with an offset of 2^31 or more ({high[0]}): a reader can take it as negative")
             self.ctts = expand(pairs, n, b"ctts", S32 if p[0] == 1 else U32)
         self.sync = None
         if b"stss" in st:
@@ -449,7 +459,10 @@ def edit_problem(mv):
     them, or None. The edit starts at the earliest sample's presentation
     (0 without ctts; the composition shift with it) and ends after the
     latest sample's start, no later than the presentation's end rounded up
-    to the next movie tick. No edit at all presents every sample."""
+    to the next movie tick. "After" holds in media ticks too: the end read
+    in the media timescale, rounded down, is still after that start (a
+    reader that converts the edit to media ticks must not lose the sample;
+    sub-tick margins are refused). No edit at all presents every sample."""
     if mv.elst is None:
         return None
     (c0, k0), (c1, k1), end = mv.first, mv.last, mv.end
@@ -462,6 +475,10 @@ def edit_problem(mv):
     if seg * mv.media_ts <= (c1 - mt) * mv.movie_ts:
         return (f"the edit ends at media time {mt} + {seg}/{mv.movie_ts} s, at or before sample {k1 + 1}'s presentation "
                 f"at {c1}/{mv.media_ts} s: it would trim sample {k1 + 1}")
+    if mt + seg * mv.media_ts // mv.movie_ts <= c1:
+        return (f"the edit ends at media tick {mt + seg * mv.media_ts // mv.movie_ts} once read in the media timescale "
+                f"(rounded down from {mt} + {seg}/{mv.movie_ts} s), at or before sample {k1 + 1}'s presentation at {c1}: "
+                f"it would trim sample {k1 + 1}")
     if seg > movie_duration(mv, end):
         return (f"the edit runs {seg} movie ticks of 1/{mv.movie_ts} s, past the presentation's end at {end}/{mv.media_ts} s "
                 f"rounded up to a movie tick ({movie_duration(mv, end)}): it would add time after sample {k1 + 1}")
@@ -619,11 +636,19 @@ def write(src, out, n_out):
     tmp = out + ".tmp"
     created = False
     try:
+        # SIGINT and SIGTERM wait while the .tmp is created and marked as
+        # this run's, so no signal falls between the two; one that came
+        # meanwhile unwinds through the cleanup below once unblocked.
+        held = {signal.SIGINT, signal.SIGTERM}
+        signal.pthread_sigmask(signal.SIG_BLOCK, held)
         try:
-            fo = open(tmp, "xb")
-        except FileExistsError as e:
-            raise TmpExists(f"{tmp} already exists (an interrupted run's?): remove it first") from e
-        created = True
+            try:
+                fo = open(tmp, "xb")
+            except FileExistsError as e:
+                raise TmpExists(f"{tmp} already exists (an interrupted run's?): remove it first") from e
+            created = True
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
         with open(src, "rb") as fi, fo:
             left = mv.moov_off
             while left:
@@ -673,8 +698,13 @@ def main(argv=None):
     try:
         mv, size, moov = write(a.src, a.out, a.frames)
     except Interrupted as e:
-        print(f"mov-cycle: interrupted by signal {e.signum}; "
-              + (f"{a.out} was already complete" if os.path.exists(a.out) else "nothing of this run left"), file=sys.stderr)
+        if os.path.exists(a.out):
+            left = f"{a.out} was already complete"
+        elif os.path.lexists(a.out + ".tmp"):
+            left = f"{a.out}.tmp is still there"
+        else:
+            left = f"no {a.out} and no {a.out}.tmp"
+        print(f"mov-cycle: interrupted by signal {e.signum}; {left}", file=sys.stderr)
         return 128 + e.signum
     except TmpExists as e:
         print(f"mov-cycle: {e}", file=sys.stderr)
