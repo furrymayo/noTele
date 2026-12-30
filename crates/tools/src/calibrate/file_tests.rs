@@ -123,6 +123,8 @@ fn fixture() -> TestFiles {
     };
     let m = &cam.mount;
     let v = VenueFile {
+        planes: Vec::new(),
+        venue_markings: Vec::new(),
         revision: 4,
         written_by: "test".into(),
         sport: binding,

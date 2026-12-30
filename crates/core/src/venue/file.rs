@@ -6,7 +6,7 @@
 use super::{CrownFit, FixedPoseFit, LensFit};
 use crate::CameraId;
 use crate::camera::{CameraMount, LensProfile, MountAttitude, Ptz, RadialDistortion};
-use crate::field::SurfaceModel;
+use crate::field::{MarkingClass, MarkingGeometry, SurfaceModel, SurfacePlane, SurfaceRef};
 pub use crate::gate::fixed::FloorE95Map;
 use crate::geometry::{FieldPoint, ImagePoint, ImageSize};
 use crate::tracking::{PoseCovariance, SolveQuality};
@@ -15,11 +15,20 @@ use std::fmt;
 
 mod codec;
 mod lens;
+mod merge;
 mod plan;
 mod venue;
 
 /// SPEC §4.1: the reference sideline is on the negative-y side.
 pub const REFERENCE_SIDELINE: &str = "reference-sideline-minus-y";
+/// Venue schema 2 (card MB-01, SPEC §4.1, §9.2): the sport file fixes `+x`
+/// and `+y` (`[frame] convention = "stated"`), so the venue has no
+/// sideline to choose.
+pub const SPORT_FRAME: &str = "sport-frame";
+/// The venue-file schemas this build reads; 1 is written whenever the
+/// content needs nothing of 2 (so a schema-1 file writes back byte for
+/// byte).
+pub const VENUE_SCHEMA_VERSIONS: [u64; 2] = [1, 2];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileError {
@@ -57,6 +66,65 @@ pub struct VenueFile {
     pub cameras: Vec<CameraEntry>,
     pub fixed_poses: Vec<FixedPoseEntry>,
     pub calibration: CalibrationSummary,
+    /// Schema 2: venue planes and overrides of sport planes by id.
+    pub planes: Vec<VenuePlane>,
+    /// Schema 2: markings the rule books do not describe.
+    pub venue_markings: Vec<VenueMarking>,
+}
+
+/// Where a venue plane's parameters come from (SPEC §9.2, schema 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    /// Fitted at calibration from the image.
+    Image,
+    /// Entered by an operator (a prior with its sigma).
+    Entered,
+    /// Measured on site (a prior with its sigma).
+    Measured,
+}
+
+impl Provenance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provenance::Image => "image",
+            Provenance::Entered => "entered",
+            Provenance::Measured => "measured",
+        }
+    }
+}
+
+/// A venue `[[plane]]` (schema 2, SPEC §9.2): a plane of its own or an
+/// override of the sport's plane with the same id, how it was obtained and
+/// its 6 x 6 covariance over `[a_x, a_y, b_x, b_y, z0, tilt]` (metres,
+/// radians), symmetric within 1e-12 relative and positive semi-definite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VenuePlane {
+    pub plane: SurfacePlane,
+    pub provenance: Provenance,
+    /// What the value was obtained from (prose: frames, an entered
+    /// distance, an inclinometer reading).
+    pub evidence: String,
+    pub covariance: [[f64; 6]; 6],
+    /// `[[plane.net]]`: where a net hangs in front of the face.
+    pub nets: Vec<NetPolygon>,
+}
+
+/// A net polygon in a plane's `(u, v)`, 3 to 64 vertices inside its extent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetPolygon {
+    pub vertices: Vec<crate::geometry::SurfacePoint>,
+}
+
+/// A `[[venue_marking]]` (schema 2, SPEC §9.2): a painted or physical edge
+/// the rule books do not describe, on the ground or a plane (in its
+/// `(u, v)`), with the geometry of a marking in metres.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VenueMarking {
+    pub id: String,
+    pub class: MarkingClass,
+    pub surface: SurfaceRef,
+    pub geometry: MarkingGeometry,
+    pub verify: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,6 +429,8 @@ mod tests {
             half_width_m: 7.62,
         });
         VenueFile {
+            planes: Vec::new(),
+            venue_markings: Vec::new(),
             revision: 1,
             written_by: "test\n\"\\\t\u{0001} λ".into(),
             sport: SportEntry {
@@ -493,6 +563,12 @@ mod tests {
                 &v.calibration,
             )
         );
+        // Card MB-01: present only in a schema-2 file that has them.
+        let text = if v.planes.is_empty() && v.venue_markings.is_empty() {
+            text
+        } else {
+            format!("{text} {:?} {:?}", v.planes, v.venue_markings)
+        };
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in text.bytes() {
             h ^= u64::from(b);
@@ -716,7 +792,8 @@ mod tests {
             VenueFile::parse as fn(&str) -> Result<VenueFile, FileError>,
         )] {
             for (from, to, key) in [
-                ("schema_version = 1", "schema_version = 2", "schema_version"),
+                // Venue schema 2 is read since card MB-01; 3 is not.
+                ("schema_version = 1", "schema_version = 3", "schema_version"),
                 ("format = \"notele-venue\"", "format = \"other\"", "format"),
                 ("revision = 1", "revision = \"1\"", "revision"),
                 ("revision = 1\n", "", "revision"),
@@ -1110,5 +1187,377 @@ mod tests {
         assert!(v.to_toml().is_err());
         l.principal_point.v = f64::INFINITY;
         assert!(l.to_toml().is_err());
+    }
+
+    // ----- venue schema 2 (card MB-01) ------------------------------------
+
+    fn identity6(k: f64) -> [[f64; 6]; 6] {
+        let mut m = [[0.0; 6]; 6];
+        for (i, row) in m.iter_mut().enumerate() {
+            row[i] = k;
+        }
+        m
+    }
+
+    fn wall_plane() -> VenuePlane {
+        VenuePlane {
+            plane: crate::field::SurfacePlane {
+                id: crate::field::PlaneId::new("wall").unwrap(),
+                base_a: crate::geometry::SurfacePoint::new(-14.0, -6.0),
+                base_b: crate::geometry::SurfacePoint::new(-14.0, 6.0),
+                base_z_m: 0.0,
+                tilt_rad: std::f64::consts::FRAC_PI_2,
+                v_min_m: 0.0,
+                v_max_m: 2.0,
+            },
+            provenance: Provenance::Image,
+            evidence: "foot line on the calibrated ground; top edge in 40 frames".into(),
+            covariance: identity6(1e-4),
+            nets: vec![NetPolygon {
+                vertices: vec![
+                    crate::geometry::SurfacePoint::new(1.0, 0.5),
+                    crate::geometry::SurfacePoint::new(3.0, 0.5),
+                    crate::geometry::SurfacePoint::new(3.0, 1.5),
+                ],
+            }],
+        }
+    }
+
+    fn wall_marking() -> VenueMarking {
+        VenueMarking {
+            id: "wall_top".into(),
+            class: MarkingClass::Line,
+            surface: SurfaceRef::Plane(crate::field::PlaneId::new("wall").unwrap()),
+            geometry: MarkingGeometry::Stripe {
+                a: crate::geometry::SurfacePoint::new(0.0, 1.95),
+                b: crate::geometry::SurfacePoint::new(12.0, 1.95),
+                width_m: 0.05,
+            },
+            verify: true,
+        }
+    }
+
+    fn venue2() -> VenueFile {
+        let mut v = venue();
+        v.reference_sideline = SPORT_FRAME.into();
+        v.planes = vec![wall_plane()];
+        v.venue_markings = vec![
+            wall_marking(),
+            VenueMarking {
+                id: "corner_pad".into(),
+                class: MarkingClass::Region,
+                surface: SurfaceRef::Ground,
+                geometry: MarkingGeometry::Polygon {
+                    vertices: vec![
+                        crate::geometry::SurfacePoint::new(0.0, 0.0),
+                        crate::geometry::SurfacePoint::new(0.0, 1.0),
+                        crate::geometry::SurfacePoint::new(1.0, 0.0),
+                    ],
+                },
+                verify: false,
+            },
+            VenueMarking {
+                id: "seam".into(),
+                class: MarkingClass::Line,
+                surface: SurfaceRef::Ground,
+                geometry: MarkingGeometry::Arc {
+                    centre: crate::geometry::SurfacePoint::new(2.0, 2.0),
+                    radius_m: 1.0,
+                    start_rad: 0.5,
+                    sweep_rad: -1.0,
+                    width_m: 0.05,
+                },
+                verify: true,
+            },
+        ];
+        v
+    }
+
+    #[test]
+    fn schema2_venue_round_trips_and_schema1_content_stays_schema1() {
+        let v = venue2();
+        assert_eq!(v.schema_version(), 2);
+        let text = v.to_toml().unwrap();
+        assert!(text.starts_with("format = \"notele-venue\"\nschema_version = 2\n"));
+        assert!(text.contains("[[plane.net]]"));
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        assert_eq!(v.to_toml().unwrap(), text);
+        // No plane, no venue marking, the schema-1 token: written as 1.
+        let mut one = v.clone();
+        one.planes.clear();
+        one.venue_markings.clear();
+        one.reference_sideline = REFERENCE_SIDELINE.into();
+        assert_eq!(one, venue());
+        assert_eq!(one.schema_version(), 1);
+        // Empty lists at schema 2 are explicit keys.
+        let mut empty = venue2();
+        empty.planes.clear();
+        empty.venue_markings.clear();
+        let t = empty.to_toml().unwrap();
+        assert!(t.contains("\nplane = []\n") && t.contains("\nvenue_marking = []\n"));
+        assert_eq!(VenueFile::parse(&t).unwrap(), empty);
+    }
+
+    #[test]
+    fn schema2_keys_and_token_are_refused_at_schema1() {
+        let one = venue().to_toml().unwrap();
+        let with_plane = one.replacen("\n[sport]", "plane = []\n\n[sport]", 1);
+        let e = VenueFile::parse(&with_plane).unwrap_err();
+        assert_eq!(e.key, "plane");
+        assert!(e.message.contains("needs schema_version 2"), "{e}");
+        let frame = one.replace(REFERENCE_SIDELINE, SPORT_FRAME);
+        let e = VenueFile::parse(&frame).unwrap_err();
+        assert_eq!(e.key, "reference_sideline");
+        assert!(
+            e.message.contains("sport-frame needs schema_version 2"),
+            "{e}"
+        );
+        let three = one.replace("schema_version = 1", "schema_version = 3");
+        let e = VenueFile::parse(&three).unwrap_err();
+        assert_eq!(e.message, "unsupported 3; this build reads 1 and 2");
+        let text = venue2().to_toml().unwrap();
+        let e = VenueFile::parse(&text.replace(SPORT_FRAME, "sport-frames")).unwrap_err();
+        assert_eq!(e.key, "reference_sideline");
+    }
+
+    #[track_caller]
+    fn refuses2(v: &VenueFile, key: &str, needle: &str) {
+        let text = v
+            .to_toml()
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        assert!(
+            text.starts_with(key) && text.contains(needle),
+            "wanted {key}: ...{needle}..., got {text:?}"
+        );
+    }
+
+    #[test]
+    fn venue_planes_check_covariance_provenance_and_nets() {
+        let mut v = venue2();
+        v.planes[0].covariance[0][1] = 1e-6;
+        refuses2(&v, "plane[0].covariance", "symmetric");
+        let mut v = venue2();
+        v.planes[0].covariance[2][2] = -1e-6;
+        refuses2(&v, "plane[0].covariance", "non-negative");
+        // Not PSD: a correlation of 2.
+        let mut v = venue2();
+        v.planes[0].covariance[0][1] = 2e-4;
+        v.planes[0].covariance[1][0] = 2e-4;
+        refuses2(&v, "plane[0].covariance", "not positive semi-definite");
+        // A zero variance needs a zero row.
+        let mut v = venue2();
+        v.planes[0].covariance[5][5] = 0.0;
+        v.planes[0].covariance[5][0] = 1e-6;
+        v.planes[0].covariance[0][5] = 1e-6;
+        refuses2(&v, "plane[0].covariance", "zero row");
+        // Positive semi-definite but singular (perfectly correlated, a
+        // fixed tilt) is accepted, at very different scales per entry.
+        let mut v = venue2();
+        v.planes[0].covariance = identity6(1e-4);
+        v.planes[0].covariance[4][4] = 1e-10;
+        v.planes[0].covariance[0][2] = 1e-4;
+        v.planes[0].covariance[2][0] = 1e-4;
+        v.planes[0].covariance[5] = [0.0; 6];
+        for row in &mut v.planes[0].covariance {
+            row[5] = 0.0;
+        }
+        let text = v.to_toml().unwrap();
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        // Nets: inside the extent, 3 to 64 vertices.
+        let mut v = venue2();
+        v.planes[0].nets[0].vertices[1].y = 2.5;
+        refuses2(&v, "plane[0].net[0].vertices", "outside the plane's extent");
+        let mut v = venue2();
+        v.planes[0].nets[0].vertices.truncate(2);
+        refuses2(&v, "plane[0].net[0].vertices", "3 to 64");
+        // Plane geometry and ids.
+        let mut v = venue2();
+        v.planes[0].plane.base_b = v.planes[0].plane.base_a;
+        refuses2(&v, "plane[0]", "shorter than");
+        let mut v = venue2();
+        v.planes[0].plane.tilt_rad = 1.6;
+        refuses2(&v, "plane[0]", "tilt");
+        let mut v = venue2();
+        v.planes.push(wall_plane());
+        refuses2(&v, "plane[1].id", "already used");
+        let text = venue2().to_toml().unwrap();
+        let e =
+            VenueFile::parse(&text.replace("provenance = \"image\"", "provenance = \"survey\""))
+                .unwrap_err();
+        assert_eq!(e.key, "plane[0].provenance");
+        let e = VenueFile::parse(&text.replace("id = \"wall\"", "id = \"Wall\"")).unwrap_err();
+        assert_eq!(e.key, "plane[0].id");
+        let e = VenueFile::parse(&text.replace("evidence = ", "evidence_note = ")).unwrap_err();
+        assert_eq!(e.key, "plane[0].evidence");
+    }
+
+    #[test]
+    fn venue_markings_check_shape_and_ids() {
+        let mut v = venue2();
+        v.venue_markings.push(wall_marking());
+        refuses2(&v, "venue_marking[3].id", "already used");
+        let mut v = venue2();
+        if let MarkingGeometry::Stripe { width_m, .. } = &mut v.venue_markings[0].geometry {
+            *width_m = 0.0;
+        }
+        refuses2(&v, "venue_marking[0].width_m", "width > 0");
+        let mut v = venue2();
+        v.venue_markings[1].geometry = MarkingGeometry::Polygon {
+            vertices: vec![
+                crate::geometry::SurfacePoint::new(0.0, 0.0),
+                crate::geometry::SurfacePoint::new(1.0, 0.0),
+                crate::geometry::SurfacePoint::new(2.0, 0.0),
+            ],
+        };
+        refuses2(&v, "venue_marking[1].vertices", "no area");
+        let text = venue2().to_toml().unwrap();
+        let e = VenueFile::parse(&text.replace("surface = \"ground\"", "surface = \"Ground\""))
+            .unwrap_err();
+        assert_eq!(e.key, "venue_marking[1].surface");
+        let e = VenueFile::parse(&text.replace("shape = \"arc\"", "shape = \"ring\"")).unwrap_err();
+        assert_eq!(e.key, "venue_marking[2].shape");
+    }
+
+    const STATED_SPORT: &str = r#"
+format = "notele-sport"
+schema_version = 2
+id = "stated-test"
+name = "Stated frame test"
+
+[[source]]
+id = "invented"
+edition = "invented"
+
+[units]
+m = 1.0
+
+[constants]
+half = { value = "20 m", basis = "choice", note = "test" }
+
+[frame]
+extent = { x_min = "-half", x_max = "half", y_min = "-half", y_max = "half" }
+convention = "stated"
+origin_note = "origin at an invented point"
+
+[[plane]]
+id = "wall"
+base_a = { x = "-14 m", y = "-5 m" }
+base_b = { x = "-14 m", y = "5 m" }
+base_z = "0 m"
+tilt = "pi / 2"
+v_min = "0 m"
+v_max = "1.5 m"
+
+[[family]]
+id = "line_a"
+label = "line_a"
+class = "line"
+shape = "stripe"
+a = { x = "0 m", y = "-5 m" }
+b = { x = "0 m", y = "5 m" }
+width = "0.05 m"
+"#;
+
+    fn stated_sport() -> crate::sport::SportDefinition {
+        crate::sport::SportDefinition::from_toml_str("stated.toml", STATED_SPORT).unwrap()
+    }
+
+    fn centre_sport() -> crate::sport::SportDefinition {
+        let text = STATED_SPORT
+            .replace("convention = \"stated\"\n", "")
+            .replace("origin_note = \"origin at an invented point\"\n", "");
+        crate::sport::SportDefinition::from_toml_str("centre.toml", &text).unwrap()
+    }
+
+    #[test]
+    fn the_sport_frame_token_meets_only_a_stated_sport() {
+        let v = venue2();
+        assert!(v.field_model(&stated_sport()).is_ok());
+        let e = v.field_model(&centre_sport()).unwrap_err();
+        assert_eq!(e.key, "reference_sideline");
+        assert!(
+            e.message
+                .contains("sport-frame needs a sport whose [frame] convention is \"stated\""),
+            "{e}"
+        );
+        let mut minus_y = venue2();
+        minus_y.reference_sideline = REFERENCE_SIDELINE.into();
+        let e = minus_y.field_model(&stated_sport()).unwrap_err();
+        assert_eq!(e.key, "reference_sideline");
+        assert!(e.message.contains("expected sport-frame"), "{e}");
+        // A schema-1 venue with a centre-lines sport: exactly the sport's
+        // nominal model on the venue's surface.
+        let one = venue();
+        let sport = centre_sport();
+        assert_eq!(
+            one.field_model(&sport).unwrap(),
+            sport.field_model(one.surface.clone(), one.revision)
+        );
+    }
+
+    #[test]
+    fn venue_planes_override_by_id_and_venue_markings_join_their_surface() {
+        let sport = stated_sport();
+        let f = venue2().field_model(&sport).unwrap();
+        assert_eq!(f.planes.len(), 1, "the venue's wall replaced the sport's");
+        assert_eq!(f.planes[0], wall_plane().plane);
+        assert_eq!(sport.planes()[0].length_m(), 10.0);
+        let ground: Vec<&str> = f.markings.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ground, ["line_a", "corner_pad", "seam"]);
+        assert!(!f.markings[1].verify);
+        let MarkingGeometry::Polygon { vertices } = &f.markings[1].geometry else {
+            panic!("polygon");
+        };
+        let a2: f64 = (0..3)
+            .map(|k| {
+                let (a, b) = (vertices[k], vertices[(k + 1) % 3]);
+                a.x * b.y - b.x * a.y
+            })
+            .sum();
+        assert!(a2 > 0.0, "stored counter-clockwise");
+        let MarkingGeometry::Arc { sweep_rad, .. } = f.markings[2].geometry else {
+            panic!("arc");
+        };
+        assert!(sweep_rad > 0.0, "stored with a positive sweep");
+        assert_eq!(f.plane_markings.len(), 1);
+        assert_eq!(f.plane_markings[0].id, "wall_top");
+        // A new venue plane is added beside the sport's.
+        let mut v = venue2();
+        v.planes[0].plane.id = crate::field::PlaneId::new("pad_face").unwrap();
+        v.venue_markings[0].surface = SurfaceRef::Plane(v.planes[0].plane.id);
+        let f = v.field_model(&sport).unwrap();
+        let ids: Vec<&str> = f.planes.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["wall", "pad_face"]);
+        // On the sport's own wall (10 m long, 1.5 m high) the 12 m line at
+        // 1.95 m is off the face.
+        let mut v = venue2();
+        v.planes.clear();
+        let e = v.field_model(&sport).unwrap_err();
+        assert_eq!(e.key, "venue_marking[0].shape");
+        assert!(e.message.contains("leaves its surface's extent"), "{e}");
+        let mut v = venue2();
+        v.venue_markings[0].surface =
+            SurfaceRef::Plane(crate::field::PlaneId::new("roof").unwrap());
+        let e = v.field_model(&sport).unwrap_err();
+        assert_eq!(e.key, "venue_marking[0].surface");
+        let mut v = venue2();
+        v.venue_markings[1].id = "line_a".into();
+        let e = v.field_model(&sport).unwrap_err();
+        assert_eq!(e.key, "venue_marking[1].id");
+    }
+
+    #[test]
+    fn non_default_venue_fields_change_the_golden_digest() {
+        let base = venue_digest(&venue());
+        let mut with_plane = venue();
+        with_plane.planes.push(wall_plane());
+        let mut with_marking = venue();
+        with_marking.venue_markings.push(wall_marking());
+        let mut frame = venue();
+        frame.reference_sideline = SPORT_FRAME.into();
+        for v in [with_plane, with_marking, frame] {
+            assert_ne!(venue_digest(&v), base);
+        }
     }
 }

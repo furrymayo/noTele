@@ -1,19 +1,31 @@
 use super::codec::{Decode, Table, Value, Writer, filename, hash, quote, relative, require};
 use super::*;
-use crate::field::CrownProfile;
+use crate::field::{CrownProfile, PlaneId};
+use crate::geometry::SurfacePoint;
+
+/// Keys that exist only from venue schema 2 (card MB-01).
+const SCHEMA2_KEYS: [&str; 2] = ["plane", "venue_marking"];
 
 impl VenueFile {
     pub fn parse(text: &str) -> Result<Self, FileError> {
-        let mut t = Table::root(text, "notele-venue")?;
+        let (mut t, schema) = Table::root_versions(text, "notele-venue", &VENUE_SCHEMA_VERSIONS)?;
         let revision = t.get("revision")?;
         require(revision >= 1, "revision", "expected revision >= 1")?;
         let written_by = t.get("written_by")?;
         let reference_sideline: String = t.get("reference_sideline")?;
-        require(
-            reference_sideline == REFERENCE_SIDELINE,
-            "reference_sideline",
-            "expected reference-sideline-minus-y (SPEC 4.1)",
-        )?;
+        if schema >= 2 {
+            require(
+                reference_sideline == REFERENCE_SIDELINE || reference_sideline == SPORT_FRAME,
+                "reference_sideline",
+                "expected reference-sideline-minus-y or sport-frame (SPEC 4.1)",
+            )?;
+        } else {
+            require(
+                reference_sideline == REFERENCE_SIDELINE,
+                "reference_sideline",
+                "expected reference-sideline-minus-y (SPEC 4.1; sport-frame needs schema_version 2)",
+            )?;
+        }
         let sport = parse_sport(t.get("sport")?)?;
         let (surface, crown_fit) = parse_surface(t.get("surface")?)?;
         let survey_corrections = t.get::<Vec<SurveyCorrection>>("survey_correction")?;
@@ -22,7 +34,31 @@ impl VenueFile {
         let cameras = t.get::<Vec<CameraEntry>>("camera")?;
         let fixed_poses = t.get::<Vec<FixedPoseEntry>>("fixed_pose")?;
         let calibration = parse_calibration(t.get("calibration")?)?;
+        let (planes, venue_markings) = if schema >= 2 {
+            (
+                t.get::<Vec<VenuePlane>>("plane")?,
+                t.get::<Vec<VenueMarking>>("venue_marking")?,
+            )
+        } else {
+            if let Some(k) = SCHEMA2_KEYS.iter().find(|k| t.has(k)) {
+                return Err(FileError::new(
+                    *k,
+                    "needs schema_version 2 (this file is schema_version 1)",
+                ));
+            }
+            (Vec::new(), Vec::new())
+        };
         t.finish()?;
+        check_unique(
+            planes.iter().map(|p| p.plane.id.to_string()),
+            "plane",
+            "plane id",
+        )?;
+        check_unique(
+            venue_markings.iter().map(|m| m.id.clone()),
+            "venue_marking",
+            "venue marking id",
+        )?;
         Ok(Self {
             revision,
             written_by,
@@ -36,7 +72,22 @@ impl VenueFile {
             cameras,
             fixed_poses,
             calibration,
+            planes,
+            venue_markings,
         })
+    }
+
+    /// The schema this file is written with: 1 unless it has schema-2
+    /// content (planes, venue markings or the `sport-frame` token).
+    pub fn schema_version(&self) -> u64 {
+        if self.planes.is_empty()
+            && self.venue_markings.is_empty()
+            && self.reference_sideline == REFERENCE_SIDELINE
+        {
+            1
+        } else {
+            2
+        }
     }
 
     pub fn to_toml(&self) -> Result<String, FileError> {
@@ -45,7 +96,8 @@ impl VenueFile {
             "surface.crown_fit",
             "fit surface must equal the adopted surface",
         )?;
-        let mut w = Writer::new("notele-venue");
+        let schema = self.schema_version();
+        let mut w = Writer::with_schema("notele-venue", schema);
         w.raw("revision", self.revision);
         w.string("written_by", &self.written_by);
         w.string("reference_sideline", &self.reference_sideline);
@@ -54,6 +106,10 @@ impl VenueFile {
         w.empty("lens", self.lenses.is_empty());
         w.empty("camera", self.cameras.is_empty());
         w.empty("fixed_pose", self.fixed_poses.is_empty());
+        if schema >= 2 {
+            w.empty("plane", self.planes.is_empty());
+            w.empty("venue_marking", self.venue_markings.is_empty());
+        }
         w.table("sport");
         w.string("file", &self.sport.file);
         w.string("id", &self.sport.id);
@@ -143,6 +199,12 @@ impl VenueFile {
             if let Some(shot) = &s.shot {
                 w.string("shot", shot);
             }
+        }
+        for p in &self.planes {
+            write_plane(&mut w, p);
+        }
+        for m in &self.venue_markings {
+            write_marking(&mut w, m);
         }
         // Refuse malformed in-memory entries too, including every non-finite
         // scalar/array element, before any bytes are returned to the caller.
@@ -538,5 +600,308 @@ fn write_pose(w: &mut Writer, p: &FixedPoseEntry) {
         w.raw("size_px", patch.size_px);
         w.float("texture", patch.texture);
         w.string("luma", &patch.luma);
+    }
+}
+
+fn check_unique(ids: impl Iterator<Item = String>, key: &str, what: &str) -> Result<(), FileError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, id) in ids.enumerate() {
+        if !seen.insert(id.clone()) {
+            return Err(FileError::new(
+                format!("{key}[{i}].id"),
+                format!("{what} '{id}' is already used"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn point2(v: [f64; 2]) -> SurfacePoint {
+    SurfacePoint::new(v[0], v[1])
+}
+
+/// Most vertices of a net polygon or a venue marking's polygon.
+const MAX_VERTICES: usize = 64;
+
+impl Decode for NetPolygon {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let vertices: Vec<[f64; 2]> = t.get("vertices")?;
+        require(
+            (3..=MAX_VERTICES).contains(&vertices.len()),
+            &t.key("vertices"),
+            "expected 3 to 64 vertices",
+        )?;
+        t.finish()?;
+        Ok(Self {
+            vertices: vertices.into_iter().map(point2).collect(),
+        })
+    }
+}
+
+impl Decode for Provenance {
+    fn decode(value: Value, key: &str) -> Result<Self, FileError> {
+        match String::decode(value, key)?.as_str() {
+            "image" => Ok(Self::Image),
+            "entered" => Ok(Self::Entered),
+            "measured" => Ok(Self::Measured),
+            _ => Err(FileError::new(key, "expected image, entered or measured")),
+        }
+    }
+}
+
+impl Decode for VenuePlane {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let id: String = t.get("id")?;
+        let id = PlaneId::new(&id).ok_or_else(|| {
+            FileError::new(
+                t.key("id"),
+                "expected a plane id ([a-z0-9_]+, at most 32 characters)",
+            )
+        })?;
+        let plane = SurfacePlane {
+            id,
+            base_a: point2(t.get("base_a")?),
+            base_b: point2(t.get("base_b")?),
+            base_z_m: t.get("base_z_m")?,
+            tilt_rad: t.get("tilt_rad")?,
+            v_min_m: t.get("v_min_m")?,
+            v_max_m: t.get("v_max_m")?,
+        };
+        plane
+            .check()
+            .map_err(|e| FileError::new(key, e.to_string()))?;
+        let p = Self {
+            plane,
+            provenance: t.get("provenance")?,
+            evidence: t.get("evidence")?,
+            covariance: t.get("covariance")?,
+            nets: t.get("net")?,
+        };
+        check_covariance6(&p.covariance, &t.key("covariance"))?;
+        let e = p.plane.extent();
+        for (i, n) in p.nets.iter().enumerate() {
+            require(
+                n.vertices.iter().all(|q| {
+                    q.x >= e.x_min_m && q.x <= e.x_max_m && q.y >= e.y_min_m && q.y <= e.y_max_m
+                }),
+                &format!("{}[{i}].vertices", t.key("net")),
+                "net vertex outside the plane's extent (u 0..length, v v_min..v_max)",
+            )?;
+        }
+        t.finish()?;
+        Ok(p)
+    }
+}
+
+/// Symmetric within `1e-12 * max(|a_ij|, |a_ji|)` and positive
+/// semi-definite: a zero variance needs a zero row and column; the rest,
+/// scaled to a unit diagonal, must pass Cholesky after a `1e-9` jitter on
+/// the diagonal (so only a negative eigenvalue below `-1e-9` of the
+/// correlation scale is refused). Order `[a_x, a_y, b_x, b_y, z0, tilt]`.
+fn check_covariance6(m: &[[f64; 6]; 6], key: &str) -> Result<(), FileError> {
+    const JITTER: f64 = 1e-9;
+    for i in 0..6 {
+        require(
+            m[i][i] >= 0.0,
+            key,
+            "covariance diagonal must be non-negative",
+        )?;
+        for j in 0..i {
+            require(
+                (m[i][j] - m[j][i]).abs() <= 1e-12 * m[i][j].abs().max(m[j][i].abs()),
+                key,
+                "covariance must be symmetric within 1e-12 relative",
+            )?;
+        }
+    }
+    let live: Vec<usize> = (0..6).filter(|&i| m[i][i] > 0.0).collect();
+    for i in (0..6).filter(|i| !live.contains(i)) {
+        require(
+            (0..6).all(|j| m[i][j] == 0.0 && m[j][i] == 0.0),
+            key,
+            "covariance with a zero variance needs a zero row (not positive semi-definite)",
+        )?;
+    }
+    let n = live.len();
+    let mut l = vec![vec![0.0; n]; n];
+    for a in 0..n {
+        for b in 0..=a {
+            let (i, j) = (live[a], live[b]);
+            let s = if a == b {
+                1.0 + JITTER
+            } else {
+                0.5 * (m[i][j] + m[j][i]) / (m[i][i].sqrt() * m[j][j].sqrt())
+            };
+            let sum = s - (0..b).map(|k| l[a][k] * l[b][k]).sum::<f64>();
+            if a == b {
+                require(
+                    sum.is_finite() && sum > 0.0,
+                    key,
+                    "covariance is not positive semi-definite (Cholesky failed)",
+                )?;
+                l[a][b] = sum.sqrt();
+            } else {
+                l[a][b] = sum / l[b][b];
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Decode for VenueMarking {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let id: String = t.get("id")?;
+        require(
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()),
+            &t.key("id"),
+            "expected a non-empty id without spaces",
+        )?;
+        let class_s: String = t.get("class")?;
+        let class = match class_s.as_str() {
+            "line" => MarkingClass::Line,
+            "short_mark" => MarkingClass::ShortMark,
+            "glyph" => MarkingClass::Glyph,
+            "region" => MarkingClass::Region,
+            _ => {
+                return Err(FileError::new(
+                    t.key("class"),
+                    "expected line, short_mark, glyph or region",
+                ));
+            }
+        };
+        let surface_s: String = t.get("surface")?;
+        let surface =
+            if surface_s == "ground" {
+                SurfaceRef::Ground
+            } else {
+                SurfaceRef::Plane(PlaneId::new(&surface_s).ok_or_else(|| {
+                    FileError::new(t.key("surface"), "expected ground or a plane id")
+                })?)
+            };
+        let verify = t.get("verify")?;
+        let shape: String = t.get("shape")?;
+        let geometry = match shape.as_str() {
+            "stripe" => {
+                let (a, b) = (point2(t.get("a")?), point2(t.get("b")?));
+                let width_m: f64 = t.get("width_m")?;
+                require(width_m > 0.0, &t.key("width_m"), "expected width > 0")?;
+                require(a.distance(b) > 0.0, &t.key("b"), "stripe has zero length")?;
+                MarkingGeometry::Stripe { a, b, width_m }
+            }
+            "polygon" => {
+                let vertices: Vec<[f64; 2]> = t.get("vertices")?;
+                require(
+                    (3..=MAX_VERTICES).contains(&vertices.len()),
+                    &t.key("vertices"),
+                    "expected 3 to 64 vertices",
+                )?;
+                let vertices: Vec<SurfacePoint> = vertices.into_iter().map(point2).collect();
+                let n = vertices.len();
+                let area2: f64 = (0..n)
+                    .map(|k| {
+                        let (a, b) = (vertices[k], vertices[(k + 1) % n]);
+                        a.x * b.y - b.x * a.y
+                    })
+                    .sum();
+                require(
+                    (area2 / 2.0).abs() >= 1e-9,
+                    &t.key("vertices"),
+                    "polygon encloses no area",
+                )?;
+                MarkingGeometry::Polygon { vertices }
+            }
+            "arc" => {
+                let g = MarkingGeometry::Arc {
+                    centre: point2(t.get("centre")?),
+                    radius_m: t.get("radius_m")?,
+                    start_rad: t.get("start_rad")?,
+                    sweep_rad: t.get("sweep_rad")?,
+                    width_m: t.get("width_m")?,
+                };
+                if let Some(Err(e)) = g.arc_band() {
+                    return Err(FileError::new(key, e.to_string()));
+                }
+                g
+            }
+            _ => {
+                return Err(FileError::new(
+                    t.key("shape"),
+                    "expected stripe, polygon or arc",
+                ));
+            }
+        };
+        t.finish()?;
+        Ok(Self {
+            id,
+            class,
+            surface,
+            geometry,
+            verify,
+        })
+    }
+}
+
+fn write_plane(w: &mut Writer, p: &VenuePlane) {
+    let q = &p.plane;
+    w.entry("plane");
+    w.string("id", q.id.as_str());
+    w.array("base_a", &[q.base_a.x, q.base_a.y]);
+    w.array("base_b", &[q.base_b.x, q.base_b.y]);
+    w.float("base_z_m", q.base_z_m);
+    w.float("tilt_rad", q.tilt_rad);
+    w.float("v_min_m", q.v_min_m);
+    w.float("v_max_m", q.v_max_m);
+    w.string("provenance", p.provenance.as_str());
+    w.string("evidence", &p.evidence);
+    w.array("covariance", &p.covariance);
+    w.empty("net", p.nets.is_empty());
+    for n in &p.nets {
+        w.entry("plane.net");
+        let v: Vec<[f64; 2]> = n.vertices.iter().map(|q| [q.x, q.y]).collect();
+        w.array("vertices", &v);
+    }
+}
+
+fn write_marking(w: &mut Writer, m: &VenueMarking) {
+    w.entry("venue_marking");
+    w.string("id", &m.id);
+    w.string("class", crate::field::digest::class_name(m.class));
+    w.string(
+        "surface",
+        match &m.surface {
+            SurfaceRef::Ground => "ground",
+            SurfaceRef::Plane(id) => id.as_str(),
+        },
+    );
+    w.raw("verify", m.verify);
+    match &m.geometry {
+        MarkingGeometry::Stripe { a, b, width_m } => {
+            w.string("shape", "stripe");
+            w.array("a", &[a.x, a.y]);
+            w.array("b", &[b.x, b.y]);
+            w.float("width_m", *width_m);
+        }
+        MarkingGeometry::Polygon { vertices } => {
+            w.string("shape", "polygon");
+            let v: Vec<[f64; 2]> = vertices.iter().map(|q| [q.x, q.y]).collect();
+            w.array("vertices", &v);
+        }
+        MarkingGeometry::Arc {
+            centre,
+            radius_m,
+            start_rad,
+            sweep_rad,
+            width_m,
+        } => {
+            w.string("shape", "arc");
+            w.array("centre", &[centre.x, centre.y]);
+            w.float("radius_m", *radius_m);
+            w.float("start_rad", *start_rad);
+            w.float("sweep_rad", *sweep_rad);
+            w.float("width_m", *width_m);
+        }
     }
 }

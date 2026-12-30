@@ -123,7 +123,9 @@ impl FixedShot {
         camera.pose.distortion = entry.distortion();
 
         let sport = venue_sport(&venue, dir)?;
-        let field = sport.field_model(venue.surface.clone(), venue.revision);
+        let field = venue
+            .field_model(&sport)
+            .map_err(|e| format!("{}: {e}", venue_path.display()))?;
         let not_verifiable: BTreeSet<String> = venue
             .not_verifiable
             .iter()
@@ -259,12 +261,21 @@ pub fn venue_sport(venue: &VenueFile, dir: &Path) -> Result<SportDefinition, Str
             def.id()
         ));
     }
+    // Venue schema 2 (card MB-01): the venue's sideline token must match
+    // the sport's frame convention (SPEC §4.1).
+    venue
+        .check_frame(&def)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(def)
 }
 
-/// The venue's field model ([`venue_sport`] on the venue's surface).
+/// The venue's field model: [`venue_sport`] on the venue's surface with
+/// the venue's planes and markings applied (`VenueFile::field_model`; a
+/// schema-1 venue gives exactly the sport's nominal model).
 pub fn venue_field(venue: &VenueFile, dir: &Path) -> Result<FieldModel, String> {
-    Ok(venue_sport(venue, dir)?.field_model(venue.surface.clone(), venue.revision))
+    venue
+        .field_model(&venue_sport(venue, dir)?)
+        .map_err(|e| e.to_string())
 }
 
 /// Anchor-local `(x, y)` to the field frame. Ground anchors only: the

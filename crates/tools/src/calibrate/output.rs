@@ -286,6 +286,8 @@ pub fn save(
     let out = o.out.as_deref().ok_or("missing output path")?;
     let m = &fit.mount.mount;
     let mut v = VenueFile {
+        planes: Vec::new(),
+        venue_markings: Vec::new(),
         revision: revision(out, o.revision)?,
         written_by: "notele-tools calibrate venue (M2-03)".into(),
         sport: binding,
