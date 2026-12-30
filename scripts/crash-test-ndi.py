@@ -38,7 +38,9 @@ next round's t_event; a row that fails makes the case `unavailable` with
 the reason. Non-valid runs that begin in
 a window, and sink gaps that overlap one (fourth amendment f: the last sink
 record lands just before t_event), are that round's own fault gap, listed
-per round with their length, start offset and codes and never counted; of a
+per round with their length, start offset and codes and never counted,
+except a run's frames past its window's end, which count as non-valid
+frames outside the windows (fifth amendment f); of a
 sink gap that overlaps a window, its part before t_event and its part past
 the window's end each count as a gap when over 50 ms; its summary.json counters
 cover the faults and are reported, not judged; no rounds-raw.csv or no
@@ -255,7 +257,8 @@ def fault_windows(cdir, name, m):
 
 def non_valid_runs(rows):
     """Runs of consecutive ticks whose signal is not valid: [(first tick
-    time, last tick time, frames, codes in order of appearance)]."""
+    time, last tick time, frames, codes in order of appearance, and each
+    frame's (tick time, code))]."""
     runs, cur = [], None
     for r in sorted(rows, key=lambda r: int(r["tick"])):
         sig, tick, t = int(r["signal"]), int(r["tick"]), int(r["tick_ideal"])
@@ -268,8 +271,9 @@ def non_valid_runs(rows):
             if code not in cur["codes"]:
                 cur["codes"].append(code)
             cur["by_code"][code] = cur["by_code"].get(code, 0) + 1
+            cur["items"].append((t, code))
         else:
-            cur = {"tick": tick, "t0": t, "t1": t, "frames": 1, "codes": [code], "by_code": {code: 1}}
+            cur = {"tick": tick, "t0": t, "t1": t, "frames": 1, "codes": [code], "by_code": {code: 1}, "items": [(t, code)]}
             runs.append(cur)
     return runs
 
@@ -304,7 +308,13 @@ def signals(cdir):
     for r in non_valid_runs(rows):
         w = in_window(r["t0"]) if core else None
         if w is not None:
+            # Fifth amendment (f): a run that begins inside a window owns
+            # only the window; its frames past the window's end count.
             rounds[w[0]]["runs"].append(r)
+            tail = [c for t, c in r["items"] if t > w[2]]
+            r["tail"] = len(tail)
+            for c in tail:
+                codes[c] = codes.get(c, 0) + 1
             continue
         for k, v in r["by_code"].items():
             codes[k] = codes.get(k, 0) + v
@@ -350,7 +360,8 @@ def signals(cdir):
             ev["sink_unavailable"] = val
     if core:
         ev["windows"] = [{"round": k, "t_event_ns": v["window"][1], "window_end_ns": v["window"][2],
-                          "runs": [{"frames": r["frames"], "codes": r["codes"], "from_event_ms": (r["t0"] - v["window"][1]) / 1e6}
+                          "runs": [{"frames": r["frames"], "codes": r["codes"], "from_event_ms": (r["t0"] - v["window"][1]) / 1e6,
+                                    "past_window_end": r["tail"]}
                                    for r in v["runs"]],
                           "sink_gaps_ms": [(b - a) / 1e6 for a, b in v["sink_gaps"]]} for k, v in rounds.items()]
     bad = {k: v for k, v in codes.items() if v}
@@ -392,7 +403,8 @@ def signals(cdir):
     for k, v in rounds.items():
         w0, w1 = v["window"][1], v["window"][2]
         parts = [f"{r['frames']} frames from {(r['t0'] - w0) / 1e6:+.1f} ms "
-                 f"({(r['t1'] - r['t0']) / 1e6 + PERIOD_MS:.1f} ms), codes {', '.join(r['codes'])}" for r in v["runs"]]
+                 f"({(r['t1'] - r['t0']) / 1e6 + PERIOD_MS:.1f} ms), codes {', '.join(r['codes'])}"
+                 + (f", {r['tail']} past the window's end, counted" if r["tail"] else "") for r in v["runs"]]
         parts += [f"sink gap {(b - a) / 1e6:.1f} ms from {(a - w0) / 1e6:+.1f} ms" for a, b in v["sink_gaps"]]
         sep = f" ({len(v['runs'])} separate non-valid runs)" if len(v["runs"]) > 1 else ""
         lines.append(f"  round {k}: fault window {(w1 - w0) / 1e6:.1f} ms from t_event{sep}: "

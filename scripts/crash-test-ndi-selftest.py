@@ -397,6 +397,18 @@ def main():
         check(ev.get("status") == "NOT clean" and ev.get("counts", {}).get("sink_gaps_over_50ms") == 3,
               f"a sink gap starting 60 ms before t_event in each of 3 rounds: 3 gaps, NOT clean ({ev.get('status')}, {ev.get('counts')})")
 
+        # Fifth amendment (f), review r4 B1: a run that begins inside a
+        # window owns only the window; its frames past the window's end
+        # count. The reviewer's case: round 1's run carried on to 141 frames.
+        windows, _ = stop_rounds()
+        end = windows[0][1] + 500_000_000
+        tail = sum(1 for k in range(100, 241) if T0 + (k + 3) * P > end)
+        ev, line, txt = core_case("tail-overrun", extra={k: 3 for k in range(161, 241)})
+        check(ev.get("status") == "NOT clean" and ev.get("non_valid") == {"missing": tail} and tail > 50
+              and f"{tail} past the window's end, counted" in txt,
+              f"a run beginning in its window and running {tail} frames past its end: those counted, NOT clean "
+              f"({ev.get('status')}, {ev.get('non_valid')}, {[l for l in txt.splitlines() if 'round 1' in l][:1]})")
+
         # Fifth amendment (f): windows are validated and capped, never
         # stretched; any row failing makes the case unavailable, the reason
         # named. The reviewer's four (r4 B2) and a missing round, an attempt
