@@ -225,6 +225,25 @@ def main():
         check(line and line[0].startswith("NDI receive evidence: clean") and "sink gaps not measured" in line[0],
               f"no --trace: clean, sink gaps said not measured ({line})")
 
+        # A 120 ms sink gap that straddles a core restart inside the span
+        # (review r3, exploratory): counted, so NOT clean.
+        rs = os.path.join(d, "restart-gap")
+        run_dir(rs, "ndi", trace=True)
+        cdir = case_dir(rs, "idle")
+        t0 = 10_000_000_000
+        head = "mono_ns,tid,point,seq,a,b,state,minflt,majflt,utime,stime,cpu_ns,wait_ns,slices,text,stream\n"
+        with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
+            f.write("# notele input trace (D-069); pid 1\n" + head)
+            for k in range(300):
+                f.write(f"{t0 + k * P},5,sink,{k},0,1,,,,,,,,,,\n")
+            f.write("# notele input trace (D-069); pid 2\n" + head)
+            for k in range(320):
+                f.write(f"{t0 + 299 * P + 120_000_000 + k * P},6,sink,{k},0,1,,,,,,,,,,\n")
+        tool("signals", cdir)
+        ev = json.load(open(os.path.join(cdir, "input-signal.json")))
+        check(not ev["clean"] and ev.get("sink_gaps_over_50ms") == 1,
+              f"a 120 ms sink gap across a core restart is counted ({ev.get('sink')}, {ev.get('sink_gaps_over_50ms')})")
+
         # A sink gap over 50 ms in a covering trace.
         gp = os.path.join(d, "gap")
         run_dir(gp, "ndi", trace=True)
