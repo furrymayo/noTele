@@ -217,6 +217,65 @@ fn shift(ax: f64, ay: f64) -> Option<(usize, Similarity)> {
 }
 
 #[test]
+fn segmentation_return_comes_back_to_the_framing_it_left() {
+    // A, out and back to A, reframe to B, reframe back to A (a batter
+    // change to an earlier framing: not a return), out and back to A.
+    let dt = 1001.0 / 60000.0;
+    let mut t: segment::Track = Vec::new();
+    let ramp = |n: usize, a: (f64, f64), b: (f64, f64), t: &mut segment::Track| {
+        for i in 0..n {
+            let s = 0.5 * (1.0 - (std::f64::consts::PI * (i as f64 + 0.5) / n as f64).cos());
+            t.push(shift(a.0 + (b.0 - a.0) * s, a.1 + (b.1 - a.1) * s));
+        }
+    };
+    let hold = |n: usize, a: (f64, f64), t: &mut segment::Track| {
+        for _ in 0..n {
+            t.push(shift(a.0, a.1));
+        }
+    };
+    let excursion = |a: (f64, f64), b: (f64, f64), t: &mut segment::Track| {
+        let out = (a.0 + 300.0, a.1);
+        ramp(24, a, out, t);
+        hold(15, out, t);
+        ramp(24, out, b, t);
+    };
+    let (a, a1, a2, a3, b) = (
+        (0.0, 0.0),
+        (20.0, -10.0),
+        (-15.0, 5.0),
+        (10.0, 15.0),
+        (700.0, 80.0),
+    );
+    hold(70, a, &mut t);
+    excursion(a, a1, &mut t);
+    hold(70, a1, &mut t);
+    ramp(36, a1, b, &mut t);
+    hold(70, b, &mut t);
+    ramp(36, b, a2, &mut t);
+    hold(70, a2, &mut t);
+    excursion(a2, a3, &mut t);
+    hold(70, a3, &mut t);
+    let s = segment::label(&t, dt);
+    let groups: Vec<usize> = s.holds.iter().map(|h| h.group).collect();
+    assert_eq!(groups, [0, 0, 1, 0, 0]);
+    let labels: Vec<(Label, Option<usize>, Option<usize>)> = s
+        .transitions
+        .iter()
+        .map(|tr| (tr.label, tr.from_hold, tr.to_hold))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            (Label::Return, Some(0), Some(1)),
+            (Label::Reframe, Some(1), Some(2)),
+            (Label::Reframe, Some(2), Some(3)),
+            (Label::Return, Some(3), Some(4)),
+        ],
+        "B -> A ends at a framing seen before but not the one it left"
+    );
+}
+
+#[test]
 fn segmentation_labels_holds_reframes_returns_whips_and_cuts() {
     let dt = 1001.0 / 60000.0;
     let mut t: segment::Track = Vec::new();

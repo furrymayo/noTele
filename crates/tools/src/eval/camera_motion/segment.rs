@@ -22,9 +22,11 @@
 //! - **Transitions** (everything between holds): a **whip** if any frame in
 //!   it is faster than [`V_WHIP`], or it holds a gap that is not a cut and
 //!   whose sides are in different components or jump faster than
-//!   [`V_WHIP`]; else a **return** if the hold it ends at joins a group an
-//!   earlier hold is in, else a **reframe** (also frames before the first
-//!   hold and after the last).
+//!   [`V_WHIP`]; else a **return** if the hold it ends at is in the group
+//!   of the hold it starts from (out and back to the framing it left), else
+//!   a **reframe**, also when it ends at a framing seen before (a batter
+//!   change back to an earlier batter's framing), and for the frames before
+//!   the first hold and after the last.
 
 use crate::synth::motion::similarity::Similarity;
 use serde_json::{Value, json};
@@ -169,7 +171,7 @@ pub fn thresholds_json() -> Value {
         "framing_scale": FRAMING_SCALE,
         "speed_baseline_frames": SPEED_BASELINE,
         "speed_definition": "centre displacement plus (|ln scale| + |roll|) * 1101.4 px between the registered frames up to 6 frames either side, per second",
-        "rules": "hold: registered frames slower than v_hold for at least min_hold_s; cut: an unregistered gap with still frames on both sides in the same framing (they join one hold); framing: a hold joins the nearest earlier hold's group within framing_offset_fw of the frame width and framing_scale; transition: whip if a frame is faster than v_whip or a gap (not a cut) joins different components or jumps faster than v_whip; else return if it ends at a hold whose group an earlier hold has, else reframe",
+        "rules": "hold: registered frames slower than v_hold for at least min_hold_s; cut: an unregistered gap with still frames on both sides in the same framing (they join one hold); framing: a hold joins the nearest earlier hold's group within framing_offset_fw of the frame width and framing_scale; transition: whip if a frame is faster than v_whip or a gap (not a cut) joins different components or jumps faster than v_whip; else return if it ends at a hold in the group of the hold it starts from, else reframe (also back to an earlier framing)",
     })
 }
 
@@ -305,9 +307,8 @@ pub fn label(track: &Track, dt: f64) -> Segmentation {
         let whip = peak > V_WHIP || (a..=b).any(|f| whip_gap[f]);
         let lab = if whip {
             Label::Whip
-        } else if let Some(t) = to
-            && from.is_some()
-            && holds[..t].iter().any(|g| g.group == holds[t].group)
+        } else if let (Some(f), Some(t)) = (from, to)
+            && holds[f].group == holds[t].group
         {
             Label::Return
         } else {
