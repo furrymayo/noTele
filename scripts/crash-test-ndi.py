@@ -23,7 +23,9 @@ with a signal other than valid, by code; `repeated`, `dropped` and the
 for --trace (the manifest's input_trace), the `sink` arrival gaps over 50 ms
 in <case>/input-trace.csv, which must cover the span (a sink record no later
 than 50 ms after its first tick and one no earlier than 50 ms before its
-last; second amendment f). Zero of all of them is `clean`; a nonzero count
+last; second amendment f) and have a sink record inside it, each gap formed
+with the records just outside the span and clipped to it (fifth amendment
+f). Zero of all of them is `clean`; a nonzero count
 or a missing frames.csv/summary.json is `NOT clean`; a requested trace that
 is missing, empty, header-only or short is `unavailable`, never clean;
 without --trace the sink gaps are `not measured`. A case whose target is the
@@ -168,11 +170,13 @@ def frames_span(path):
 
 def sink_evidence(path, t0, t1):
     """What an input trace says about `sink` arrivals over [t0, t1] (second
-    amendment f): ("measured", gaps over 50 ms between consecutive sink
-    records inside the span, across core runs, as (last before, first
-    after) pairs), or ("unavailable", why)
-    when the trace is missing, has no sink record, or does not cover the
-    span (no sink record within 50 ms after t0, or within 50 ms before t1)."""
+    and fifth amendments f): ("measured", gaps over 50 ms as (start, end)
+    pairs), or ("unavailable", why) when the trace is missing, has no sink
+    record, has none inside the span, or does not cover it (no sink record
+    within 50 ms after t0, or within 50 ms before t1). The gaps are formed
+    from every pair of consecutive sink records, across core runs, whose
+    interval meets the span, the records just outside it included, and
+    clipped to the span: a gap across either edge counts like any other."""
     if not os.path.isfile(path):
         return "unavailable", "the requested trace is missing"
     ts = []
@@ -190,8 +194,15 @@ def sink_evidence(path, t0, t1):
     if ts[0] > t0 + GAP_50_MS or ts[-1] < t1 - GAP_50_MS:
         return "unavailable", (f"the requested trace's sink records ({(ts[0] - t0) / 1e9:+.3f} s to "
                                f"{(ts[-1] - t1) / 1e9:+.3f} s from the span's ends) do not cover the case's span")
-    inside = [t for t in ts if t0 - GAP_50_MS <= t <= t1 + GAP_50_MS]
-    return "measured", [(a, b) for a, b in zip(inside, inside[1:]) if b - a > GAP_50_MS]
+    if not any(t0 <= t <= t1 for t in ts):
+        return "unavailable", "the requested trace has no sink record inside the case's span"
+    gaps = []
+    for a, b in zip(ts, ts[1:]):
+        if b >= t0 and a <= t1:
+            a, b = max(a, t0), min(b, t1)
+            if b - a > GAP_50_MS:
+                gaps.append((a, b))
+    return "measured", gaps
 
 
 def manifest_of(run):

@@ -321,6 +321,33 @@ def main():
         ev = json.load(open(os.path.join(cdir, "input-signal.json")))
         check(not ev["clean"] and ev["counts"].get("sink_gaps_over_50ms") == 1,
               f"signals: a 120 ms sink gap is NOT clean ({ev['counts']})")
+        # Fifth amendment (f), review r4 B3: sink coverage is judged with its
+        # bracketing records, gaps clipped to the span. The reviewer's three:
+        # no sink record inside the span (one 1 s before, one 1 s after) is
+        # unavailable; a 300 ms gap across the span's start (200 ms inside)
+        # and one across its end are NOT clean.
+        f0, f1 = T0 + 3 * P, T0 + 602 * P
+        for label, ts, want in (
+            ("no-in-span", [f0 - 1_000_000_000, f1 + 1_000_000_000], "unavailable"),
+            ("prefix-gap", [f0 - 100_000_000] + list(range(f0 + 200_000_000, f1 + P, P)), "NOT clean"),
+            ("suffix-gap", list(range(f0, f1 - 200_000_000, P)) + [f1 + 100_000_000], "NOT clean"),
+        ):
+            r = os.path.join(d, f"edge-{label}")
+            run_dir(r, "ndi", trace=True)
+            record(r, [("case idle: bring-up", True), ("case idle: end", True)])
+            cdir = case_dir(r, "idle")
+            with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
+                f.write("# notele input trace (D-069); pid 1\n" + head)
+                for k, t in enumerate(ts):
+                    f.write(f"{t},5,sink,{k},0,1,,,,,,,,,,\n")
+            tool("signals", cdir)
+            ev = json.load(open(os.path.join(cdir, "input-signal.json")))
+            tool("finalise", r)
+            line = next((l for l in open(os.path.join(r, "summary.txt")).read().splitlines() if l.startswith("NDI receive evidence")), "")
+            check(ev.get("status") == want and line.startswith(f"NDI receive evidence: {want}")
+                  and (want != "NOT clean" or ev.get("sink_gaps_over_50ms") == 1),
+                  f"sink edge {label}: {want} ({ev.get('status')}, {ev.get('sink')}, {ev.get('sink_gaps_over_50ms')}, {ev.get('sink_unavailable')})")
+
         # Third amendment (f): a case whose target is the core is judged
         # outside its fault windows [t_event, t_ref + 500 ms].
         def core_case(label, extra=None, raw=True, frames=True, trace=None, target="core", name="vcore-stop", lead_ms=0,
