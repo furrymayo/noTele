@@ -69,7 +69,7 @@ mod video {
     use super::{RT_ALLOCS, RT_DEALLOCS, SERIAL};
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use notele_core::geometry::ImageSize;
@@ -508,6 +508,8 @@ mod video {
     struct TracedInput {
         inner: Box<dyn notele_io::VideoInput>,
         trace: notele_io::trace::Trace,
+        /// The capture thread's id-read count at each call: lowest, highest.
+        tid_reads: std::sync::Arc<(AtomicU64, AtomicU64)>,
     }
 
     impl notele_io::VideoInput for TracedInput {
@@ -522,6 +524,11 @@ mod video {
             into: notele_io::FrameBufMut<'_>,
             timeout: Duration,
         ) -> Result<notele_io::CaptureInfo, notele_io::IoError> {
+            // Amendment 2 (a): the capture thread read its id before its
+            // steady loop; no capture call reads it again.
+            let n = notele_io::trace::tid_reads_on_this_thread();
+            self.tid_reads.0.fetch_min(n, Ordering::Relaxed);
+            self.tid_reads.1.fetch_max(n, Ordering::Relaxed);
             let t0 = self.trace.now();
             let r = self.inner.capture(into, timeout);
             let wait = self.trace.now() - t0;
@@ -561,6 +568,7 @@ mod video {
         let trace = Trace::new(1024, mono);
         let writer = trace.start_writer(&csv).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let tid_reads = Arc::new((AtomicU64::new(u64::MAX), AtomicU64::new(0)));
         let noise = {
             let (t, stop) = (trace.clone(), Arc::clone(&stop));
             std::thread::spawn(move || {
@@ -582,6 +590,7 @@ mod video {
             input: Box::new(TracedInput {
                 inner: io.input,
                 trace: trace.clone(),
+                tid_reads: std::sync::Arc::clone(&tid_reads),
             }),
             sink: io.sink,
             source: io.source,
@@ -598,6 +607,15 @@ mod video {
         eprintln!("{}", s.text());
         assert_eq!(s.counters[counter::FRAMES_OUTPUT], 180, "{}", s.text());
         assert!(trace.dropped() > 0, "the queue was full at times");
+        let reads = (
+            tid_reads.0.load(Ordering::Relaxed),
+            tid_reads.1.load(Ordering::Relaxed),
+        );
+        assert_eq!(
+            reads,
+            (1, 1),
+            "the capture thread read its id once, before its loop, never in it (amendment 2 a)"
+        );
         assert_no_rt_allocations(before, after);
         let text = std::fs::read_to_string(&csv).unwrap();
         let cap = trace

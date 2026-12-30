@@ -24,12 +24,19 @@
 //! read once per thread, when it registers, and cached in a thread-local
 //! (never read per record). GStreamer's threads register on their first
 //! record by claiming an entry in a fixed table ([`MAX_THREADS`]) with
-//! atomics: no lock and no heap allocation, so no probe callback ever waits
-//! (amendment a); the writer names them from the kernel. A real-time thread
-//! registers itself (with its name) with [`Trace::register_current_thread`]
-//! before its steady loop starts, so its records take the cached path only.
-//! On Linux the id is the kernel's thread id (`/proc/thread-self/stat`); on
-//! other hosts it is a registration number and the file's header says so.
+//! atomics: no lock and no heap allocation; the writer names them from the
+//! kernel. **Where the id is read** (D-069 second amendment, a): once, from
+//! procfs (`/proc/thread-self/stat`, no disk), on the thread's first traced
+//! record, and cached; every later record of that thread uses the cache.
+//! That one read is allowed on GStreamer streaming threads: they are not RT
+//! threads (SPEC §3.4 binds the RT threads) and they already block in reads
+//! and pushes of their own. It is never done on the RT capture thread's
+//! steady loop: the capture thread registers (with its name) through
+//! [`Trace::register_current_thread`] before it marks itself RT, and a test
+//! keeps it so ([`tid_reads_on_this_thread`]). "No probe ever waits" means
+//! no lock, no allocation per buffer and no unbounded loop; it does not
+//! cover this one-time procfs read. On other hosts the id is a registration
+//! number and the file's header says so.
 //!
 //! **Streams** (amendment b). A record of a stage that can carry several
 //! streams (the file input's `demux`, `dec_in`, `dec_out`) carries a stream
@@ -884,10 +891,25 @@ const TID_KIND: &str = "kernel thread id (/proc/thread-self)";
 const TID_KIND: &str =
     "a registration number, not a kernel thread id (this host has no /proc/thread-self)";
 
-/// The calling thread's kernel id (Linux: `/proc/thread-self` links to
-/// `<pid>/task/<tid>`), else a registration number. Allocates; called once
-/// per thread.
+thread_local! {
+    /// How many times this thread read its id ([`tid_reads_on_this_thread`]).
+    static TID_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times the calling thread has read its kernel id (from procfs on
+/// Linux). A thread reads it once, on its first traced record or at its
+/// explicit registration; the RT capture thread registers before its steady
+/// loop, so this count never moves inside that loop (amendment 2 a; the
+/// video core's allocation test checks it).
+pub fn tid_reads_on_this_thread() -> u64 {
+    TID_READS.try_with(Cell::get).unwrap_or(0)
+}
+
+/// The calling thread's kernel id (Linux: the first field of
+/// `/proc/thread-self/stat`, a procfs read, no disk), else a registration
+/// number. No heap allocation; called once per thread and counted.
 fn current_tid() -> u32 {
+    let _ = TID_READS.try_with(|c| c.set(c.get() + 1));
     #[cfg(target_os = "linux")]
     {
         // `/proc/thread-self/stat` starts with the thread id. A short path
