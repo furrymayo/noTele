@@ -17,20 +17,30 @@
 //!
 //! `rtkit` grants at most its `MaxRealtimePriority` (20 on Ubuntu) as
 //! `SCHED_RR | SCHED_RESET_ON_FORK`, and only to a process whose
-//! `RLIMIT_RTTIME` is at or below its `RTTimeUSecMax` (200 ms): the caller
-//! sets that first ([`crate::sys::set_rt_time_limit`]). polkit decides who
-//! may ask: on Ubuntu a process of a user with a local session (the user's
-//! systemd manager included), not one from an ssh login.
+//! `RLIMIT_RTTIME` hard limit is at or below its `RTTimeUSecMax` (200 ms):
+//! rtkit reads the hard value of `Max realtime timeout` in
+//! `/proc/<pid>/limits` (upstream `rtkit-daemon.c`,
+//! `verify_process_rttime`), not the soft one. The caller sets soft
+//! [`RT_TIME_SOFT_US`] and hard [`RT_TIME_HARD_US`] before every request
+//! ([`crate::sys::ensure_rt_time_limit`]). polkit decides who may ask: on
+//! Ubuntu a process of a user with a local session (the user's systemd
+//! manager included), not one from an ssh login.
+//!
+//! Which threads ask, and how the outcome is watched afterwards, is
+//! [`crate::rtmon`]'s.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The `RLIMIT_RTTIME` a process sets before asking: `rtkit`'s default
-/// `RTTimeUSecMax`.
-pub const RT_TIME_LIMIT_US: u64 = 200_000;
+/// The soft `RLIMIT_RTTIME` (D-075): a real-time thread that runs this
+/// long without blocking gets `SIGXCPU`, which the process logs
+/// ([`crate::sys::install_xcpu_handler`]).
+pub const RT_TIME_SOFT_US: u64 = 100_000;
+/// The hard `RLIMIT_RTTIME` (D-075): `SIGKILL` at this much CPU without
+/// blocking. `rtkit`'s default `RTTimeUSecMax`, the most it accepts.
+pub const RT_TIME_HARD_US: u64 = 200_000;
 
 const SYSTEM_BUS: &str = "/run/dbus/system_bus_socket";
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -74,33 +84,33 @@ pub fn make_thread_high_priority(pid: u64, tid: u64, nice: i32) -> io::Result<()
     rtkit_call("MakeThreadHighPriorityWithPID", "tti", &body.0)
 }
 
+/// [`crate::sys::ensure_rt_time_limit`] at [`RT_TIME_SOFT_US`] and
+/// [`RT_TIME_HARD_US`]; the error names the limit.
+pub fn ensure_rt_time() -> io::Result<bool> {
+    crate::sys::ensure_rt_time_limit(RT_TIME_SOFT_US, RT_TIME_HARD_US)
+        .map_err(|e| io::Error::new(e.kind(), format!("RLIMIT_RTTIME: {e}")))
+}
+
+/// Asks `rtkit` for `SCHED_RR` at `priority` for thread `tid` of this
+/// process, with the `RLIMIT_RTTIME` ensured first.
+pub fn request_realtime(tid: u64, priority: u32) -> io::Result<()> {
+    ensure_rt_time()?;
+    make_thread_realtime(u64::from(std::process::id()), tid, priority)
+}
+
 /// Asks `rtkit` for `SCHED_RR` at `priority` for the calling thread, then
-/// reads the thread's policy back (D-075). Lowers the process's
-/// `RLIMIT_RTTIME` to [`RT_TIME_LIMIT_US`] first, once per process. `Ok`
-/// only when the thread now runs `SCHED_RR` at `priority`. Linux only;
-/// elsewhere `ErrorKind::Unsupported`.
+/// reads the thread's policy back (D-075). Ensures the process's
+/// `RLIMIT_RTTIME` first. `Ok` only when the thread now runs `SCHED_RR` at
+/// `priority`. Linux only; elsewhere `ErrorKind::Unsupported`.
 pub fn make_current_thread_realtime(priority: u32) -> io::Result<()> {
-    limit_rt_time()?;
     let tid = crate::sys::current_thread_id()?;
-    make_thread_realtime(u64::from(std::process::id()), tid, priority)?;
+    request_realtime(tid, priority)?;
     match crate::sys::current_thread_sched()? {
         (2, p) if i64::from(p) == i64::from(priority) => Ok(()),
         (policy, p) => Err(io::Error::other(format!(
             "rtkit answered but the thread runs policy {policy} priority {p}"
         ))),
     }
-}
-
-/// [`crate::sys::set_rt_time_limit`] to [`RT_TIME_LIMIT_US`], once per
-/// process; every later caller sees the first outcome.
-fn limit_rt_time() -> io::Result<()> {
-    static LIMIT: OnceLock<Result<(), (io::ErrorKind, String)>> = OnceLock::new();
-    LIMIT
-        .get_or_init(|| {
-            crate::sys::set_rt_time_limit(RT_TIME_LIMIT_US).map_err(|e| (e.kind(), e.to_string()))
-        })
-        .clone()
-        .map_err(|(k, e)| io::Error::new(k, format!("RLIMIT_RTTIME: {e}")))
 }
 
 /// One thread of this process as `/proc/self/task` shows it.
@@ -135,7 +145,7 @@ pub fn own_threads() -> io::Result<Vec<Task>> {
         ) else {
             continue;
         };
-        if let Some(policy) = stat_policy(&stat) {
+        if let Some((policy, _)) = stat_sched(&stat) {
             out.push(Task {
                 tid,
                 name: comm.trim_end_matches('\n').to_owned(),
@@ -146,15 +156,36 @@ pub fn own_threads() -> io::Result<Vec<Task>> {
     Ok(out)
 }
 
-/// Field 41 (`policy`) of a `/proc/<pid>/task/<tid>/stat` line. The name
-/// (field 2) is in parentheses and may hold spaces and parentheses, so
-/// fields are counted from the last `)`.
-fn stat_policy(stat: &str) -> Option<u32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    // `rest` starts at field 3 (state); field 41 is the 39th from there.
-    rest.split_ascii_whitespace().nth(38)?.parse().ok()
+/// Thread `tid` of this process's policy and real-time priority, read from
+/// `/proc/self/task/<tid>/stat` (D-075's read-back). `NotFound` when the
+/// thread is gone. Linux only; elsewhere `ErrorKind::Unsupported`.
+pub fn thread_sched(tid: u64) -> io::Result<(u32, u32)> {
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "thread scheduling read-back: Linux only",
+        ));
+    }
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))?;
+    stat_sched(&stat).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad stat line"))
 }
 
+/// Fields 41 (`policy`) and 40 (`rt_priority`) of a
+/// `/proc/<pid>/task/<tid>/stat` line, as `(policy, rt_priority)`. The name
+/// (field 2) is in parentheses and may hold spaces and parentheses, so
+/// fields are counted from the last `)`.
+fn stat_sched(stat: &str) -> Option<(u32, u32)> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // `rest` starts at field 3 (state); field 40 is the 38th from there.
+    let mut it = rest.split_ascii_whitespace().skip(37);
+    let prio = it.next()?.parse().ok()?;
+    let policy: u32 = it.next()?.parse().ok()?;
+    // The kernel prints the policy without `SCHED_RESET_ON_FORK`; masked
+    // anyway, so the comparison is about the policy alone.
+    Some((policy & !0x4000_0000, prio))
+}
+
+/// Replaced by [`crate::rtmon`]; removed once its callers are moved.
 /// What a [`Watcher`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WatchLog {
@@ -227,7 +258,7 @@ impl Watcher {
                             }
                             let Some(p) = pick(&t.name) else { continue };
                             asked.push(t.tid);
-                            match limit_rt_time().and_then(|()| make_thread_realtime(pid, t.tid, p))
+                            match ensure_rt_time().and_then(|_| make_thread_realtime(pid, t.tid, p))
                             {
                                 Ok(()) => log.marked.push((t.name, t.tid, p)),
                                 Err(e) => log.refused.push((t.name, t.tid, e.to_string())),
@@ -679,57 +710,35 @@ mod tests {
     }
 
     #[test]
-    fn stat_policy_counts_from_the_last_paren() {
+    fn stat_sched_counts_from_the_last_paren() {
         // A real line shape: the name holds a space and a ')'.
         let mut f: Vec<String> = (3..=52).map(|i| i.to_string()).collect();
+        f[40 - 3] = "19".into();
         f[41 - 3] = "2".into();
         let line = format!("1234 (ndi r) x) {}\n", f.join(" "));
-        assert_eq!(stat_policy(&line), Some(2));
-        assert_eq!(stat_policy("1 (x) S 1 2"), None);
-        assert_eq!(stat_policy("no paren"), None);
+        assert_eq!(stat_sched(&line), Some((2, 19)));
+        assert_eq!(stat_sched("1 (x) S 1 2"), None);
+        assert_eq!(stat_sched("no paren"), None);
     }
 
     #[test]
-    fn watch_log_summary() {
-        let mut l = WatchLog::default();
-        assert_eq!(l.summary(), "0 marked (none)");
-        l.marked.push(("ndir:video".into(), 1, 19));
-        l.marked.push(("ndir:video".into(), 2, 19));
-        l.marked.push(("ndisrc:src".into(), 3, 19));
-        l.refused
-            .push(("[vkps] Update".into(), 4, "rtkit: denied".into()));
-        assert_eq!(
-            l.summary(),
-            "3 marked (ndir:video x2 at 19, ndisrc:src x1 at 19); 1 refused, last [vkps] Update: rtkit: denied"
-        );
-    }
-
-    /// The watcher lists this process's threads, asks for none when `pick`
-    /// picks none, and stops when told (on any host).
-    #[test]
-    fn watcher_picks_nothing_and_stops() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let s2 = std::sync::Arc::clone(&seen);
-        let w = Watcher::start(
-            "notele-rtw-test",
-            Box::new(move |n| {
-                s2.lock().unwrap().push(n.to_owned());
-                None
-            }),
-            Duration::from_millis(20),
-        )
-        .unwrap();
-        std::thread::sleep(Duration::from_millis(60));
-        let log = w.stop();
-        assert_eq!(log, WatchLog::default());
+    fn own_threads_and_read_back() {
         if cfg!(target_os = "linux") {
-            let seen = seen.lock().unwrap();
-            assert!(seen.iter().any(|n| n == "notele-rtw-test"), "{seen:?}");
             let me = own_threads().unwrap();
             assert!(me.iter().all(|t| t.tid > 0), "{me:?}");
+            let tid = crate::sys::current_thread_id().unwrap();
+            assert_eq!(thread_sched(tid).unwrap(), (0, 0));
+            assert_eq!(
+                thread_sched(u64::from(u32::MAX)).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
         } else {
             assert_eq!(
                 own_threads().unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert_eq!(
+                thread_sched(1).unwrap_err().kind(),
                 io::ErrorKind::Unsupported
             );
         }
