@@ -22,7 +22,7 @@ use super::expr::eval::Env;
 use super::expr::{Node, Slot, Ty};
 use super::layout::inside;
 use super::rules::evaluate_template;
-use crate::field::{ArcBand, OutlineBand, SurfacePlane, SurfaceRef};
+use crate::field::{ArcBand, OutlineBand, PlaneId, SurfacePlane, SurfaceRef};
 use crate::geometry::SurfacePoint;
 use crate::scene::{Anchor, Graphic, Shape};
 
@@ -265,7 +265,22 @@ impl SportDefinition {
     /// Load-time check of every rule graphic on a plane (module docs): one
     /// located error per graphic that leaves its plane.
     pub(crate) fn check_plane_graphics(&self, sink: &mut Sink<'_>) {
-        for t in self.graphics.iter().filter(|t| !t.surface.is_ground()) {
+        for (i, msg) in self.plane_graphic_problems() {
+            let t = &self.graphics[i];
+            sink.span(t.span, &t.key, msg);
+        }
+    }
+}
+
+impl SportDefinition {
+    /// `(template index, message)` of every rule graphic on a plane that
+    /// leaves it at one of [`corner_states`](Self::corner_states).
+    fn plane_graphic_problems(&self) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        for (i, t) in self.graphics.iter().enumerate() {
+            if t.surface.is_ground() {
+                continue;
+            }
             for values in self.corner_states(t) {
                 let derived = self.eval_derived(&values);
                 let env = Env {
@@ -289,10 +304,55 @@ impl SportDefinition {
                     } else {
                         format!(" with {}", at.join(", "))
                     };
-                    sink.span(t.span, &t.key, format!("graphic '{}' {e}{with}", t.name));
+                    out.push((i, format!("graphic '{}' {e}{with}", t.name)));
                     break;
                 }
             }
         }
+        out
+    }
+
+    /// This sport with `planes` replacing its planes of the same id or
+    /// added (a venue's planes, SPEC §9.2), and the problems the change
+    /// makes: `(plane id, message)` for every plane marking (its whole
+    /// painted footprint) and every rule graphic (over the loader's state
+    /// sampling) on a replaced or added plane that leaves it. The returned
+    /// sport carries the new planes, so a graphics file loaded against it
+    /// and its run-time graphics are checked against them.
+    pub fn with_planes(
+        &self,
+        planes: &[SurfacePlane],
+    ) -> (SportDefinition, Vec<(PlaneId, String)>) {
+        let mut d = self.clone();
+        for p in planes {
+            match d.planes.iter_mut().find(|q| q.id == p.id) {
+                Some(q) => *q = p.clone(),
+                None => d.planes.push(p.clone()),
+            }
+        }
+        let changed: BTreeSet<PlaneId> = planes.iter().map(|p| p.id).collect();
+        let mut problems = Vec::new();
+        for m in &d.plane_markings {
+            let SurfaceRef::Plane(id) = m.surface else {
+                continue;
+            };
+            if !changed.contains(&id) {
+                continue;
+            }
+            let fits = d
+                .plane(&id)
+                .is_some_and(|p| m.geometry.footprint_inside(&p.extent(), true));
+            if !fits {
+                problems.push((id, format!("marking '{}' leaves it", m.id)));
+            }
+        }
+        for (i, msg) in d.plane_graphic_problems() {
+            if let SurfaceRef::Plane(id) = d.graphics[i].surface
+                && changed.contains(&id)
+            {
+                problems.push((id, msg));
+            }
+        }
+        (d, problems)
     }
 }

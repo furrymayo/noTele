@@ -247,6 +247,15 @@ impl Graphic {
         }
     }
 
+    /// Why this graphic does not lie inside `plane`'s extent (its whole
+    /// footprint: a stripe's corners, an area's vertices, an arc band's
+    /// bounds, an outline band's loops); `None` when it does (SPEC §9.3.1).
+    /// The renderer refuses a plane graphic whose plane it is drawn on says
+    /// it leaves it (review B3).
+    pub fn plane_extent_error(&self, plane: &crate::field::SurfacePlane) -> Option<String> {
+        crate::sport::planes::extent_error(self, plane)
+    }
+
     /// The limit the gate judges this graphic against: the smaller of its
     /// own and the sport's `sport_limit_m` (SPEC §8.4).
     pub fn effective_limit_m(&self, sport_limit_m: f64) -> f64 {

@@ -1850,6 +1850,7 @@ impl Loader<'_, '_> {
             let name = name_item
                 .and_then(|v| as_ident(v, &t.key_path("name"), self.sink))
                 .map(str::to_owned);
+            let plane_item = t.get("plane");
             let plane = t
                 .require("plane", self.sink)
                 .and_then(|v| {
@@ -2022,6 +2023,19 @@ impl Loader<'_, '_> {
             let texture_through = self.unit_number(&mut t, "texture_through", &scope);
             let edge_px = self.unit_number(&mut t, "edge_px", &scope);
             let surface = self.surface(&mut t);
+            // Matte on surface planes is not built (SPEC §21.6, card MB-08):
+            // a graphic on a plane is drawn over everything until it is.
+            let plane = match (surface, plane, plane_item) {
+                (Some(SurfaceRef::Plane(_)), Some(Plane::UnderForeground), Some(v)) => {
+                    self.sink.span(
+                        v.span,
+                        &t.key_path("plane"),
+                        "matte on surface planes is not built yet (SPEC §21.6, card MB-08): a graphic on a plane must be plane = \"over_all\"",
+                    );
+                    None
+                }
+                (_, p, _) => p,
+            };
             let wrong_limit = self.graphic_limit(&mut t);
             t.finish(self.sink);
             let (Some(id), Some(name)) = (id, name) else {

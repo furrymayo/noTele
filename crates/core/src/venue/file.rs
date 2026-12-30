@@ -1560,4 +1560,228 @@ width = "0.05 m"
             assert_ne!(venue_digest(&v), base);
         }
     }
+
+    // ----- round 2 (review S3, B3, B4) --------------------------------------
+
+    /// S3: the 6 x 6 check scales each entry by its two standard deviations
+    /// before averaging the pair, so a positive semi-definite matrix is
+    /// accepted at any finite scale.
+    #[test]
+    fn covariance6_is_scale_free() {
+        // A positive definite pattern with correlations 0.5.
+        let base = |k: f64| {
+            let mut m = [[0.5 * k; 6]; 6];
+            for (i, row) in m.iter_mut().enumerate() {
+                row[i] = k;
+            }
+            m
+        };
+        let mut v = venue2();
+        for e in [-300i32, -200, -100, -20, 0, 20, 100, 200, 300] {
+            v.planes[0].covariance = base(10f64.powi(e));
+            let t = v.to_toml().unwrap_or_else(|e2| panic!("scale 1e{e}: {e2}"));
+            assert_eq!(VenueFile::parse(&t).unwrap(), v, "scale 1e{e}");
+        }
+        // Subnormal entries.
+        v.planes[0].covariance = base(4e-320);
+        assert!(v.to_toml().is_ok(), "subnormal scale");
+        // Large disparities between parameters (m^2 next to rad^2 and
+        // 1e200 next to 1e-200), still correlation 0.5.
+        let sd = [1e100, 1e-100, 3.0, 1e-3, 1e150, 1e-150];
+        let mut m = [[0.0; 6]; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                m[i][j] = if i == j {
+                    sd[i] * sd[i]
+                } else {
+                    0.5 * sd[i] * sd[j]
+                };
+            }
+        }
+        v.planes[0].covariance = m;
+        assert!(v.to_toml().is_ok(), "disparate scales");
+        // The review's rank-one matrix of 1e308s.
+        v.planes[0].covariance = [[1e308; 6]; 6];
+        assert!(v.to_toml().is_ok(), "rank-one 1e308");
+        // Still refused: correlation 2 at a huge scale.
+        let mut bad = base(1e300);
+        bad[0][1] = 2e300;
+        bad[1][0] = 2e300;
+        v.planes[0].covariance = bad;
+        refuses2(&v, "plane[0].covariance", "not positive semi-definite");
+    }
+
+    const TOY: &str = include_str!("../../../../data/sports/toy.toml");
+    const TOY_PLANES: &str = include_str!("../../../../data/graphics/toy-planes.toml");
+
+    fn toy() -> crate::sport::SportDefinition {
+        crate::sport::SportDefinition::from_toml_str("toy.toml", TOY).unwrap()
+    }
+
+    /// A schema-2 venue of the toy (centre-lines frame) overriding one plane.
+    fn toy_venue(plane: crate::field::SurfacePlane) -> VenueFile {
+        let mut v = venue_flat_empty();
+        v.planes = vec![VenuePlane {
+            plane,
+            provenance: Provenance::Image,
+            evidence: "synthetic".into(),
+            covariance: identity6(1e-6),
+            nets: Vec::new(),
+        }];
+        VenueFile::parse(&v.to_toml().unwrap()).unwrap()
+    }
+
+    fn toy_plane(id: &str) -> crate::field::SurfacePlane {
+        let t = toy();
+        t.planes()
+            .iter()
+            .find(|p| p.id.as_str() == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[track_caller]
+    fn merge_refused(v: &VenueFile, needles: &[&str]) {
+        let e = v
+            .field_model(&toy())
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        for n in needles {
+            assert!(e.contains(n), "wanted '{n}' in {e:?}");
+        }
+    }
+
+    /// B3: an override that shrinks a plane along u leaves an inherited
+    /// marking off it: a located error naming the override and the item.
+    #[test]
+    fn an_override_shrinking_u_is_refused_naming_the_marking() {
+        let mut wall = toy_plane("end_wall");
+        // 12 m -> 10 m: wall_cap runs to u = 11.8 m.
+        wall.base_b = crate::geometry::SurfacePoint::new(23.0, -4.0);
+        merge_refused(&toy_venue(wall), &["plane[0]", "end_wall", "wall_cap"]);
+    }
+
+    /// B3: shrinking v leaves the wall cap and the wall outline off it.
+    #[test]
+    fn an_override_shrinking_v_is_refused_naming_marking_and_graphic() {
+        let mut wall = toy_plane("end_wall");
+        wall.v_max_m = 1.0;
+        merge_refused(&toy_venue(wall), &["plane[0]", "end_wall", "wall_cap"]);
+        let mut wall = toy_plane("end_wall");
+        // The cap (v 2.4) still fits; the outline's band (v up to 1.72) not.
+        wall.v_min_m = 0.6;
+        merge_refused(&toy_venue(wall), &["plane[0]", "end_wall", "wall_frame"]);
+    }
+
+    /// B3: a state-driven rule graphic that fits the nominal bank over the
+    /// marker's range (u 0.95..7.05) but not a 6.5 m override (the bank's
+    /// chalk leaves it too; the error lists every item).
+    #[test]
+    fn an_override_is_checked_over_the_rule_graphics_state_range() {
+        let mut bank = toy_plane("bank");
+        bank.base_b = crate::geometry::SurfacePoint::new(2.5, 12.0);
+        merge_refused(
+            &toy_venue(bank),
+            &["plane[0]", "bank", "bank_marker", "marker = 20 m"],
+        );
+    }
+
+    /// B3: moving the base so the plane is shorter leaves a diagonal stripe
+    /// marking's painted corner off the face, though its centre line fits.
+    #[test]
+    fn an_override_moving_the_base_refuses_a_diagonal_stripe() {
+        let text = TOY.replace(
+            "a = { x = \"0.2 m\", y = \"0.1 m\" }\nb = { x = \"3.8 m\", y = \"0.1 m\" }",
+            "a = { x = \"0.2 m\", y = \"0.2 m\" }\nb = { x = \"3.0 m\", y = \"2.8 m\" }",
+        );
+        let sport = crate::sport::SportDefinition::from_toml_str("diag.toml", &text).unwrap();
+        let mut dais = sport.planes()[2].clone();
+        // 4 m -> 3.01 m: the stripe's end (u 3.0) fits, its painted corner
+        // (u 3.017) does not.
+        dais.base_b = crate::geometry::SurfacePoint::new(-26.0, -1.01);
+        let e = toy_venue(dais)
+            .field_model(&sport)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(e.contains("plane[0]") && e.contains("dais_edge"), "{e:?}");
+    }
+
+    /// B4: a venue stripe marking on a plane is checked over its painted
+    /// width (the review's 0.2 m stripe centred on v_max), and a zero-length
+    /// one is refused; ground venue markings keep the endpoint rule.
+    #[test]
+    fn venue_plane_stripes_are_checked_over_their_width() {
+        let sport = toy();
+        let wall = SurfaceRef::Plane(crate::field::PlaneId::new("end_wall").unwrap());
+        let stripe = |a: (f64, f64), b: (f64, f64), w: f64, surface| VenueMarking {
+            id: "off_width".into(),
+            class: MarkingClass::Line,
+            surface,
+            verify: true,
+            geometry: MarkingGeometry::Stripe {
+                a: crate::geometry::SurfacePoint::new(a.0, a.1),
+                b: crate::geometry::SurfacePoint::new(b.0, b.1),
+                width_m: w,
+            },
+        };
+        let mut v = venue_flat_empty();
+        v.venue_markings = vec![stripe((1.0, 2.5), (2.0, 2.5), 0.2, wall)];
+        let v = VenueFile::parse(&v.to_toml().unwrap()).unwrap();
+        assert!(v.field_model(&sport).is_err(), "width over v_max accepted");
+        let mut v = venue_flat_empty();
+        v.venue_markings = vec![stripe((0.0, 1.0), (0.0, 2.0), 0.1, wall)];
+        let v = VenueFile::parse(&v.to_toml().unwrap()).unwrap();
+        assert!(v.field_model(&sport).is_err(), "width over u = 0 accepted");
+        let mut v = venue_flat_empty();
+        v.venue_markings = vec![stripe((1.0, 1.0), (2.0, 1.0), 0.1, wall)];
+        let v = VenueFile::parse(&v.to_toml().unwrap()).unwrap();
+        assert!(v.field_model(&sport).is_ok(), "inside");
+        // The ground keeps its endpoint rule (half the width may lie past the
+        // extent's edge, as for every schema-1 marking).
+        let mut v = venue_flat_empty();
+        v.venue_markings = vec![stripe((-5.0, 10.05), (5.0, 10.05), 0.2, SurfaceRef::Ground)];
+        let v = VenueFile::parse(&v.to_toml().unwrap()).unwrap();
+        assert!(v.field_model(&sport).is_ok(), "ground endpoint rule");
+    }
+
+    /// B3: a graphics file loaded against the venue's sport is checked
+    /// against the final planes (the wall logo, u 7..9 m, on a wall the
+    /// venue shortens to 8.5 m), and its rule graphics evaluate on them.
+    #[test]
+    fn graphics_files_against_a_venue_use_its_final_planes() {
+        use crate::sport::graphics::GraphicsFile;
+        let nominal = toy();
+        assert!(GraphicsFile::from_toml_str("g.toml", TOY_PLANES, &nominal).is_ok());
+        let mut wall = toy_plane("end_wall");
+        wall.base_b = crate::geometry::SurfacePoint::new(23.0, -2.5);
+        // The cap (u up to 11.8 m) also leaves an 8.5 m wall: the venue's
+        // sport refuses it and names it.
+        let e = toy_venue(wall).sport(&nominal).unwrap_err().to_string();
+        assert!(
+            e.starts_with("plane[0]: plane 'end_wall'") && e.contains("wall_cap"),
+            "{e}"
+        );
+        // With the cap moved in, the venue's sport loads and the graphics
+        // file is refused against its wall.
+        let text = TOY.replace(
+            "b = { x = \"11.8 m\", y = \"2.4 m\" }",
+            "b = { x = \"8 m\", y = \"2.4 m\" }",
+        );
+        let sport = crate::sport::SportDefinition::from_toml_str("toy8.toml", &text).unwrap();
+        let mut wall = sport.planes()[0].clone();
+        wall.base_b = crate::geometry::SurfacePoint::new(23.0, -2.5);
+        let venued = toy_venue(wall).sport(&sport).unwrap();
+        assert_eq!(venued.planes()[0].length_m(), 8.5);
+        let errs = match GraphicsFile::from_toml_str("g.toml", TOY_PLANES, &venued) {
+            Ok(_) => Vec::new(),
+            Err(e) => e.errors.iter().map(|x| x.to_string()).collect(),
+        };
+        assert!(
+            errs.iter()
+                .any(|m| m.contains("graphic 'wall_logo' leaves plane 'end_wall'")),
+            "{errs:?}"
+        );
+    }
 }

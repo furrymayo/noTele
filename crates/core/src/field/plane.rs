@@ -26,6 +26,12 @@ use std::fmt;
 /// usable direction (a located load error).
 pub const MIN_PLANE_BASE_M: f64 = 1e-3;
 
+/// The side test's tolerance, metres per metre of distance from the plane's
+/// base point (at least 1 m): an eye or ray origin whose signed distance
+/// from the face is at most `PLANE_SIDE_EPSILON * max(1, |p - (a, z0)|)`
+/// is treated as in the face and refused, never classified by rounding.
+pub const PLANE_SIDE_EPSILON: f64 = 1e-9;
+
 /// Longest plane id, characters.
 pub const MAX_PLANE_ID_LEN: usize = 32;
 
@@ -210,14 +216,14 @@ impl SurfacePlane {
 
     /// `e_v = cos(tilt) l + sin(tilt) z`: up the face.
     pub fn e_v(&self) -> FieldVector {
-        let (s, c) = self.tilt_rad.sin_cos();
+        let (s, c) = self.tilt_sin_cos();
         let l = self.left();
         FieldVector::new(c * l.x, c * l.y, s)
     }
 
     /// The visible normal `n = e_u x e_v = cos(tilt) z - sin(tilt) l`.
     pub fn normal(&self) -> FieldVector {
-        let (s, c) = self.tilt_rad.sin_cos();
+        let (s, c) = self.tilt_sin_cos();
         let l = self.left();
         FieldVector::new(-s * l.x, -s * l.y, c)
     }
@@ -251,26 +257,48 @@ impl SurfacePlane {
         }
     }
 
-    /// The visible side faces a camera centred at `eye`: `n . (eye - p) >
-    /// 0`. False when the eye is behind the face or in its plane (SPEC
+    /// The visible side faces a camera centred at `eye`: `n . (eye - p)`
+    /// above the side tolerance ([`PLANE_SIDE_EPSILON`]). False when the eye
+    /// is behind the face, in its plane or within the tolerance of it (SPEC
     /// §11.2 back-face refusal).
     pub fn faces(&self, eye: FieldPoint) -> bool {
-        self.height_above(eye) > 0.0
+        self.height_above(eye) > self.side_epsilon(eye)
+    }
+
+    /// `(sin, cos)` of the tilt, exact at the inclusive endpoints: 0 gives
+    /// `(0, 1)` and π/2 gives `(1, 0)` (a library `sin_cos(π/2)` leaves a
+    /// cosine of about 6e-17, which would tilt a wall's normal).
+    pub fn tilt_sin_cos(&self) -> (f64, f64) {
+        if self.tilt_rad == 0.0 {
+            (0.0, 1.0)
+        } else if self.tilt_rad == FRAC_PI_2 {
+            (1.0, 0.0)
+        } else {
+            self.tilt_rad.sin_cos()
+        }
+    }
+
+    /// The side tolerance at `p`, metres ([`PLANE_SIDE_EPSILON`]).
+    pub fn side_epsilon(&self, p: FieldPoint) -> f64 {
+        PLANE_SIDE_EPSILON * p.distance(self.origin()).max(1.0)
     }
 
     /// Where `ray` meets the plane from its visible side, as plane
-    /// coordinates and the field point; `None` when the ray starts on or
-    /// behind the face, runs parallel to it or away from it. The extent is
-    /// not checked.
+    /// coordinates and the field point; `None` when the ray starts behind
+    /// the face, in it or within the side tolerance of it, runs parallel to
+    /// it (or meets it farther than `MAX_RAY_RANGE_M`) or away from it. The
+    /// extent is not checked.
     pub fn intersect(&self, ray: &FieldRay) -> Option<(SurfacePoint, FieldPoint)> {
         let n = self.normal();
         let h = self.height_above(ray.origin);
         let dn = ray.direction.dot(n);
-        if !(h > 0.0 && dn < 0.0) {
+        if !(h > self.side_epsilon(ray.origin) && dn < 0.0) {
             return None;
         }
+        // Like every surface hit, at most MAX_RAY_RANGE_M away: a ray that
+        // is parallel to the face up to rounding has no hit.
         let t = -h / dn;
-        if !(t.is_finite() && t > 0.0) {
+        if !(t.is_finite() && t > 0.0 && t <= super::MAX_RAY_RANGE_M) {
             return None;
         }
         let p = ray.at(t);
@@ -491,5 +519,103 @@ mod tests {
             Some("w")
         );
         assert!(!r.is_ground());
+    }
+
+    // ----- round 2 (review S2): the eye in or next to the face -------------
+
+    /// The endpoint tilts are exact: a wall's normal is horizontal and its
+    /// rise vertical, a level face's normal vertical, with no trig residue,
+    /// for several base directions.
+    #[test]
+    fn endpoint_tilts_are_exact_for_every_base_direction() {
+        for k in 0..12 {
+            let t = f64::from(k) * std::f64::consts::FRAC_PI_6 + 0.1;
+            let (a, b) = ((1.0, -2.0), (1.0 + 3.0 * t.cos(), -2.0 + 3.0 * t.sin()));
+            let wall = plane(a, b, 0.7, FRAC_PI_2);
+            assert_eq!(wall.normal().z, 0.0, "wall normal, base {k}");
+            assert_eq!(
+                wall.e_v().to_array(),
+                [0.0, 0.0, 1.0],
+                "wall rise, base {k}"
+            );
+            let level = plane(a, b, 0.7, 0.0);
+            assert_eq!(
+                level.normal().to_array(),
+                [0.0, 0.0, 1.0],
+                "level normal, base {k}"
+            );
+            assert_eq!(level.e_v().z, 0.0, "level rise, base {k}");
+        }
+    }
+
+    /// An eye in the face (or within the side epsilon of it) is refused, on
+    /// walls and level faces at a non-zero base height and for several base
+    /// directions; just in front is seen, just behind is not.
+    #[test]
+    fn an_eye_in_the_face_is_refused_and_a_ray_from_it_never_hits() {
+        for k in 0..12 {
+            let t = f64::from(k) * std::f64::consts::FRAC_PI_6 + 0.1;
+            let (a, b) = ((1.0, -2.0), (1.0 + 3.0 * t.cos(), -2.0 + 3.0 * t.sin()));
+            for (tilt, name) in [(FRAC_PI_2, "wall"), (0.0, "level"), (0.3, "slope")] {
+                let p = plane(a, b, 0.7, tilt);
+                let on = p.point(SurfacePoint::new(1.3, 0.9));
+                assert!(!p.faces(on), "{name} {k}: eye in the face");
+                let n = p.normal();
+                let along = FieldRay {
+                    origin: on,
+                    direction: p.e_u(),
+                };
+                assert!(p.intersect(&along).is_none(), "{name} {k}: ray in the face");
+                let toward = FieldRay {
+                    origin: on,
+                    direction: n.scaled(-1.0),
+                };
+                assert!(p.intersect(&toward).is_none(), "{name} {k}: from the face");
+                let behind = on.offset(n, -1e-6);
+                assert!(!p.faces(behind), "{name} {k}: just behind");
+                let front = on.offset(n, 1e-6);
+                assert!(p.faces(front), "{name} {k}: just in front");
+                let d = (p.e_u().scaled(1.0)).cross(n);
+                let near_parallel = FieldRay {
+                    origin: on.offset(n, 0.5),
+                    direction: FieldVector::new(
+                        d.x - 1e-3 * n.x,
+                        d.y - 1e-3 * n.y,
+                        d.z - 1e-3 * n.z,
+                    )
+                    .normalised()
+                    .unwrap(),
+                };
+                let (_, hit) = p
+                    .intersect(&near_parallel)
+                    .expect("near-parallel from the front");
+                assert!(
+                    p.height_above(hit).abs() < 1e-9,
+                    "{name} {k}: hit on the face"
+                );
+                let parallel = FieldRay {
+                    origin: on.offset(n, 0.5),
+                    direction: d.normalised().unwrap(),
+                };
+                assert!(
+                    p.intersect(&parallel).is_none(),
+                    "{name} {k}: exactly parallel"
+                );
+            }
+        }
+    }
+
+    /// The review's case: base (0,0) -> (1,0), z0 = 0, tilt = pi/2, eye at
+    /// (0.5, 0, 1), a ray along +y.
+    #[test]
+    fn the_review_eye_in_a_wall_is_refused() {
+        let p = plane((0.0, 0.0), (1.0, 0.0), 0.0, FRAC_PI_2);
+        let eye = FieldPoint::new(0.5, 0.0, 1.0);
+        assert!(!p.faces(eye));
+        let ray = FieldRay {
+            origin: eye,
+            direction: FieldVector::new(0.0, 1.0, 0.0),
+        };
+        assert!(p.intersect(&ray).is_none());
     }
 }

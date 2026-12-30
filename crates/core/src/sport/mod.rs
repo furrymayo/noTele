@@ -18,7 +18,7 @@ mod expr;
 pub mod graphics;
 mod layout;
 mod load;
-mod planes;
+pub(crate) mod planes;
 mod reader;
 mod rules;
 mod tree;

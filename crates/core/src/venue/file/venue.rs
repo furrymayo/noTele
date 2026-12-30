@@ -732,7 +732,11 @@ fn check_covariance6(m: &[[f64; 6]; 6], key: &str) -> Result<(), FileError> {
             let s = if a == b {
                 1.0 + JITTER
             } else {
-                0.5 * (m[i][j] + m[j][i]) / (m[i][i].sqrt() * m[j][j].sqrt())
+                // Each entry scaled by both deviations before the pair is
+                // averaged (as the 3 x 3 check does), so no intermediate
+                // overflows or underflows at any finite scale.
+                let (si, sj) = (m[i][i].sqrt(), m[j][j].sqrt());
+                (m[i][j] / si / sj + m[j][i] / si / sj) * 0.5
             };
             let sum = s - (0..b).map(|k| l[a][k] * l[b][k]).sum::<f64>();
             if a == b {

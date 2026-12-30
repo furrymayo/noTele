@@ -9,7 +9,9 @@
 # the +x end, a bank rising at 9 degrees beyond the +y side and a raised
 # level dais beyond the -x end, each with a marking family and a rule
 # graphic (an outline with its own wrong_limit on the wall, a stripe that
-# follows the marker on the bank, a ring on the dais). The image areas on
+# follows the marker on the bank, a ring on the dais), all drawn over
+# everything: matte on surface planes is not built yet (SPEC §21.6, card
+# MB-08), so a plane graphic under the foreground is a load error. The image areas on
 # the planes are in data/graphics/toy-planes.toml (a sport file carries no
 # images, §9.5). Every schema-1 item below is unchanged; the frozen copy in
 # crates/core/src/sport/tests/toy-schema1.toml proves it.
@@ -238,7 +240,7 @@ edge_px = 1.0
 [[graphic]]
 id = 5
 name = "bank_marker"
-plane = "under_foreground"
+plane = "over_all"
 visible = true
 take_fade_frames = 4
 surface = "bank"
@@ -254,7 +256,7 @@ edge_px = 1.0
 [[graphic]]
 id = 6
 name = "dais_ring"
-plane = "under_foreground"
+plane = "over_all"
 visible = true
 take_fade_frames = 4
 surface = "dais"

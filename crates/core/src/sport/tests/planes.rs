@@ -146,7 +146,7 @@ edge_px = 1
 [[graphic]]
 id = 2
 name = "deck_stripe"
-plane = "under_foreground"
+plane = "over_all"
 visible = true
 take_fade_frames = 4
 surface = "deck"
@@ -163,7 +163,7 @@ edge_px = 1
 [[graphic]]
 id = 3
 name = "ramp_arc"
-plane = "under_foreground"
+plane = "over_all"
 visible = true
 take_fade_frames = 4
 surface = "ramp"
@@ -181,7 +181,7 @@ edge_px = 1
 [[graphic]]
 id = 4
 name = "ramp_area"
-plane = "under_foreground"
+plane = "over_all"
 visible = true
 take_fade_frames = 4
 surface = "ramp"
@@ -559,7 +559,7 @@ sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 [[graphic]]
 id = 100
 name = "wall_logo"
-plane = "under_foreground"
+plane = "over_all"
 visible = true
 take_fade_frames = 10
 surface = "wall"
@@ -673,4 +673,113 @@ fn the_toy_sport_has_planes_as_data() {
         .filter_map(|g| g.surface().and_then(|s| s.plane().map(|p| p.to_string())))
         .collect();
     assert_eq!(planes.len(), 3, "an image area on every plane: {planes:?}");
+}
+
+// ----- round 2 (review B4, B5, docs item 9) ----------------------------------
+
+/// B4: a stripe family on a plane is checked over its painted width (its
+/// four width-offset corners), on v and u boundaries and diagonally; a
+/// zero-length plane stripe is an error; the ground keeps its endpoint rule.
+#[test]
+fn plane_stripe_markings_are_checked_over_their_width() {
+    // The review's case: the wall cap's centre line on v_max (2.5 m).
+    let t = TOY.replace("y = \"2.4 m\"", "y = \"2.5 m\"");
+    has(&errs_of("cap.toml", &t), "family[3]");
+    // Centre line on u = 0 of the wall, running up the face.
+    let t = TOY.replace(
+        "a = { x = \"0.2 m\", y = \"2.4 m\" }\nb = { x = \"11.8 m\", y = \"2.4 m\" }",
+        "a = { x = \"0 m\", y = \"0.5 m\" }\nb = { x = \"0 m\", y = \"2 m\" }",
+    );
+    has(&errs_of("u0.toml", &t), "family[3]");
+    // A diagonal stripe whose end fits and whose corner does not.
+    let t = TOY.replace(
+        "a = { x = \"0.2 m\", y = \"0.1 m\" }\nb = { x = \"3.8 m\", y = \"0.1 m\" }",
+        "a = { x = \"0.2 m\", y = \"0.2 m\" }\nb = { x = \"4 m\", y = \"2.9 m\" }",
+    );
+    has(&errs_of("diag.toml", &t), "family[5]");
+    // Zero length on a plane.
+    let t = TOY.replace(
+        "a = { x = \"0.2 m\", y = \"0.1 m\" }\nb = { x = \"3.8 m\", y = \"0.1 m\" }",
+        "a = { x = \"1 m\", y = \"1 m\" }\nb = { x = \"1 m\", y = \"1 m\" }",
+    );
+    has(&errs_of("zero.toml", &t), "zero length");
+    // The ground's boundary lines are painted half outside the extent and
+    // load as before.
+    assert!(SportDefinition::from_toml_str("toy.toml", TOY).is_ok());
+}
+
+fn errs_of(origin: &str, text: &str) -> Vec<String> {
+    match SportDefinition::from_toml_str(origin, text) {
+        Ok(_) => Vec::new(),
+        Err(e) => e.errors.iter().map(|x| x.to_string()).collect(),
+    }
+}
+
+/// B5: matte on surface planes is not built (SPEC §21.6, card MB-08): any
+/// graphic on a plane drawn under the foreground is a located load error,
+/// for every shape, in sport files and graphics files.
+#[test]
+fn matted_graphics_on_planes_are_refused() {
+    for (id, shape) in [(4, "outline"), (5, "stripe"), (6, "arc")] {
+        let name = ["wall_frame", "bank_marker", "dais_ring"][id - 4];
+        let start = TOY.find(&format!("name = \"{name}\"")).unwrap();
+        let end = start + TOY[start..].find("\n\n").unwrap();
+        let block = &TOY[start..end];
+        let t = TOY.replacen(
+            block,
+            &block.replace("plane = \"over_all\"", "plane = \"under_foreground\""),
+            1,
+        );
+        let e = errs_of("matted.toml", &t);
+        assert!(
+            e.iter()
+                .any(|m| m.contains(&format!("graphic[{}].plane", id - 1))
+                    && m.contains("matte on surface planes is not built yet")),
+            "{shape}: {e:#?}"
+        );
+    }
+    // An area on a plane in a graphics file.
+    let toy = toy();
+    let text = include_str!("../../../../../data/graphics/toy-planes.toml");
+    let matted = text.replacen("plane = \"over_all\"", "plane = \"under_foreground\"", 1);
+    let e = match GraphicsFile::from_toml_str("g.toml", &matted, &toy) {
+        Ok(_) => Vec::new(),
+        Err(e) => e.errors.iter().map(|x| x.to_string()).collect(),
+    };
+    has(&e, "graphic[0].plane");
+    has(&e, "matte on surface planes is not built yet");
+    // A ground graphic under the foreground stays fine.
+    assert!(
+        toy.graphics(&toy.initial_state(), &BTreeSet::new())
+            .graphics
+            .iter()
+            .any(|g| {
+                g.surface() == Some(SurfaceRef::Ground) && g.plane == Plane::UnderForeground
+            })
+    );
+}
+
+/// Docs item 9 (review): the load-time check samples the initial state and
+/// the range ends, not the whole range. A non-monotonic graphic that fits
+/// there loads, and at a state where it leaves its plane the runtime omits
+/// it with a named failure (fail closed).
+#[test]
+fn a_non_monotonic_graphic_is_omitted_at_run_time_where_it_leaves() {
+    let t = TOY.replace(
+        "4 m + 0.15 * marker",
+        "4 m + 10 m * sin(marker / (20 m) * pi)",
+    );
+    let d = load("nonmonotonic.toml", &t);
+    let s = d
+        .with_value(&d.initial_state(), "marker", Value::Length(10.0))
+        .unwrap();
+    let b = d.graphics(&s, &BTreeSet::new());
+    assert!(!b.graphics.iter().any(|g| g.id.0 == 5), "never returned");
+    assert_eq!(b.failures.len(), 1);
+    assert_eq!(b.failures[0].name, "bank_marker");
+    assert!(
+        b.failures[0].message.contains("leaves plane 'bank'"),
+        "{:?}",
+        b.failures
+    );
 }

@@ -575,7 +575,57 @@ pub enum MarkingGeometry {
     },
 }
 
+/// Tolerance of the inside-the-extent test of a marking footprint, metres
+/// (the sport loader's).
+pub const MARKING_EXTENT_TOLERANCE_M: f64 = 1e-9;
+
+/// The four corners of a stripe's painted band (`width_m` across
+/// `a -> b`); `None` when `a` and `b` coincide.
+pub fn stripe_band(a: SurfacePoint, b: SurfacePoint, width_m: f64) -> Option<[SurfacePoint; 4]> {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len = dx.hypot(dy);
+    if len.is_nan() || len <= 0.0 {
+        return None;
+    }
+    let (nx, ny) = (-dy / len * width_m / 2.0, dx / len * width_m / 2.0);
+    Some([
+        SurfacePoint::new(a.x + nx, a.y + ny),
+        SurfacePoint::new(b.x + nx, b.y + ny),
+        SurfacePoint::new(b.x - nx, b.y - ny),
+        SurfacePoint::new(a.x - nx, a.y - ny),
+    ])
+}
+
 impl MarkingGeometry {
+    /// The marking lies inside `e` (within [`MARKING_EXTENT_TOLERANCE_M`]):
+    /// a polygon's vertices, an arc band's bounds, and a stripe's centre-line
+    /// ends on the ground (schema 1) or, with `painted`, its four
+    /// width-offset corners (a marking on a plane; a zero-length stripe is
+    /// never inside).
+    pub fn footprint_inside(&self, e: &FieldExtent, painted: bool) -> bool {
+        let t = MARKING_EXTENT_TOLERANCE_M;
+        let inside = |p: &SurfacePoint| {
+            p.x >= e.x_min_m - t
+                && p.x <= e.x_max_m + t
+                && p.y >= e.y_min_m - t
+                && p.y <= e.y_max_m + t
+        };
+        match self {
+            MarkingGeometry::Stripe { a, b, width_m } if painted => {
+                stripe_band(*a, *b, *width_m).is_some_and(|c| c.iter().all(inside))
+            }
+            MarkingGeometry::Stripe { a, b, .. } => inside(a) && inside(b),
+            MarkingGeometry::Polygon { vertices } => vertices.iter().all(inside),
+            MarkingGeometry::Arc { .. } => self.arc_band().is_some_and(|b| {
+                b.is_ok_and(|b| {
+                    let x = b.bounds();
+                    inside(&SurfacePoint::new(x.x_min_m, x.y_min_m))
+                        && inside(&SurfacePoint::new(x.x_max_m, x.y_max_m))
+                })
+            }),
+        }
+    }
+
     /// The arc as an [`ArcBand`], `None` for other shapes.
     pub fn arc_band(&self) -> Option<Result<ArcBand, ArcError>> {
         match self {

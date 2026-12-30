@@ -1505,7 +1505,7 @@ sport = "face-test"
 [[graphic]]
 id = 7
 name = "box"
-plane = "under_foreground"
+plane = "over_all"
 visible = true
 take_fade_frames = 1
 {surface}

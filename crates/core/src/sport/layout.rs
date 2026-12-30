@@ -289,6 +289,38 @@ pub(crate) fn generate(
                     if !(ok_a && ok_b) {
                         continue;
                     }
+                    // On a plane the painted band must lie on the face: its
+                    // four width-offset corners (as for a graphic stripe);
+                    // a zero-length stripe has no band. The ground keeps its
+                    // centre-line rule (schema 1).
+                    if let Bounds::Plane(..) = extent {
+                        match crate::field::stripe_band(pa, pb, w) {
+                            None => {
+                                let ctx = g.context();
+                                let msg = format!(
+                                    "marking '{id}' {ctx}: a stripe on a plane has zero length"
+                                );
+                                g.once(&b.key, |sink| sink.span(b.span, &b.key, msg.clone()));
+                                continue;
+                            }
+                            Some(corners) => {
+                                if let Some(c) =
+                                    corners.iter().find(|c| !inside(extent.extent(), **c))
+                                {
+                                    let msg = format!(
+                                        "marking '{id}' has a painted corner ({:.4}, {:.4}) of its {w} m width outside {}",
+                                        c.x,
+                                        c.y,
+                                        extent.describe()
+                                    );
+                                    g.once(&width.key, |sink| {
+                                        sink.span(width.span, &width.key, msg.clone())
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     MarkingGeometry::Stripe {
                         a: pa,
                         b: pb,
