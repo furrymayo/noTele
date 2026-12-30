@@ -42,9 +42,14 @@ per round with their length, start offset and codes and never counted,
 except a run's frames past its window's end, which count as non-valid
 frames outside the windows (fifth amendment f); of a
 sink gap that overlaps a window, its part before t_event and its part past
-the window's end each count as a gap when over 50 ms; its summary.json counters
-cover the faults and are reported, not judged; no rounds-raw.csv or no
-frames.csv makes it `unavailable`. It writes <case>/input-signal.txt (the
+the window's end each count as a gap when over 50 ms. Its summary.json
+counters cover the faults and are reported, not judged; its repeats and
+drops are judged per tick outside the windows instead, from frames.csv by
+the summary's own definitions (report.rs: a tick whose frame is not
+tick - D repeats; an input frame 0..frames_in - 1 no tick presented is
+dropped, placed at the tick that would have presented it, frame + D), with
+D, the mode and frames_in from summary.json (without them, `unavailable`);
+no rounds-raw.csv or no frames.csv makes it `unavailable`. It writes <case>/input-signal.txt (the
 line, then one line per round) and .json and prints them.
 
 `finalise` reads them after crash-test-report.py has written summary.txt,
@@ -278,6 +283,49 @@ def non_valid_runs(rows):
     return runs
 
 
+def repeats_and_drops(rows, sj):
+    """Per tick, by the definitions of the core's summary
+    (crates/engine/src/video/report.rs, summarize): ([tick_ideal of each
+    tick that presented a frame other than the expected one], [tick_ideal of
+    each input frame no tick presented], None), or (None, None, why) when
+    frames.csv or summary.json lacks what they need. Expected is `tick - D`
+    (`tick` in offline mode), D summary.json's handoff_ticks; the input
+    frames are 0..frames_in - 1. A dropped frame is placed at the tick that
+    would have presented it, `frame + D` (offline `frame`): that tick's
+    tick_ideal from its frames.csv record, or, for a tick frames.csv has no
+    record of, on the line through its first and last records (tick_ideal
+    is the host clock's origin plus tick times one period)."""
+    if sj is None:
+        return None, None, "no summary.json (handoff_ticks, mode, frames_in)"
+    try:
+        d, mode, n_in = int(sj["handoff_ticks"]), sj["mode"], int(sj["frames_in"])
+    except (KeyError, TypeError, ValueError):
+        return None, None, "summary.json has no handoff_ticks, mode or frames_in"
+    if mode not in ("realtime", "offline"):
+        return None, None, f"summary.json mode {mode!r}"
+    try:
+        recs = sorted((int(r["tick"]), int(r["frame"]), int(r["tick_ideal"])) for r in rows)
+    except (KeyError, TypeError, ValueError):
+        return None, None, "frames.csv has no frame, tick or tick_ideal"
+    offline = mode == "offline"
+    repeats = [t for k, f, t in recs if f != (k if offline else max(k - d, 0))]
+    at = {k: t for k, _f, t in recs}
+    presented = {f for _k, f, _t in recs}
+    (k0, _f0, t0), (k1, _f1, t1) = recs[0], recs[-1]
+    drops = []
+    for n in range(n_in):
+        if n in presented:
+            continue
+        k = n if offline else n + d
+        if k in at:
+            drops.append(at[k])
+        elif k1 > k0:
+            drops.append(t0 + (k - k0) * (t1 - t0) // (k1 - k0))
+        else:
+            return None, None, "frames.csv has too few records to place a dropped frame"
+    return repeats, drops, None
+
+
 def signals(cdir):
     name = os.path.basename(os.path.normpath(cdir))
     ev = {"case": name, "missing": []}
@@ -304,7 +352,7 @@ def signals(cdir):
         rows, t0, t1 = span
         ev["frames"] = len(rows)
     in_window = lambda t: next((w for w in (windows or []) if w[1] <= t <= w[2]), None)
-    codes, rounds = {}, {w[0]: {"window": w, "runs": [], "sink_gaps": []} for w in (windows or [])}
+    codes, rounds = {}, {w[0]: {"window": w, "runs": [], "sink_gaps": [], "repeated": 0, "dropped": 0} for w in (windows or [])}
     for r in non_valid_runs(rows):
         w = in_window(r["t0"]) if core else None
         if w is not None:
@@ -319,6 +367,7 @@ def signals(cdir):
         for k, v in r["by_code"].items():
             codes[k] = codes.get(k, 0) + v
     ev["non_valid"] = codes
+    sj = None
     try:
         with open(os.path.join(cdir, "report", "summary.json")) as f:
             sj = json.load(f)
@@ -328,9 +377,32 @@ def signals(cdir):
         for k in ("repeated", "dropped", "input_no_signal"):
             if ev[k] is None and not core:
                 ev["missing"].append(f"summary.json {k}")
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
+        sj = None
         if not core:
             ev["missing"].append("summary.json")
+    if core and span is not None:
+        # Fifth amendment (f): in a core-targeted case the summary's
+        # counters hold the faults, so repeats and drops are judged per tick
+        # outside the windows, by the summary's own definitions.
+        reps, drops, why = repeats_and_drops(rows, sj)
+        if why:
+            unavailable.append(f"case {name}: repeats and drops not judged: {why}")
+        else:
+            out_rep = out_drop = 0
+            for t in reps:
+                w = in_window(t)
+                if w is None:
+                    out_rep += 1
+                else:
+                    rounds[w[0]]["repeated"] += 1
+            for t in drops:
+                w = in_window(t)
+                if w is None:
+                    out_drop += 1
+                else:
+                    rounds[w[0]]["dropped"] += 1
+            ev["repeated_outside_windows"], ev["dropped_outside_windows"] = out_rep, out_drop
     gaps = []
     if not requested:
         ev["sink"] = "not measured"
@@ -363,12 +435,13 @@ def signals(cdir):
                           "runs": [{"frames": r["frames"], "codes": r["codes"], "from_event_ms": (r["t0"] - v["window"][1]) / 1e6,
                                     "past_window_end": r["tail"]}
                                    for r in v["runs"]],
-                          "sink_gaps_ms": [(b - a) / 1e6 for a, b in v["sink_gaps"]]} for k, v in rounds.items()]
+                          "sink_gaps_ms": [(b - a) / 1e6 for a, b in v["sink_gaps"]],
+                          "repeated": v["repeated"], "dropped": v["dropped"]} for k, v in rounds.items()]
     bad = {k: v for k, v in codes.items() if v}
     # The counters cover the whole case: in a core-targeted case they hold
     # the faults and cannot be split by window, so they are reported there,
     # not judged; frames.csv judges every tick.
-    for k in ("repeated", "dropped", "input_no_signal") if not core else ():
+    for k in ("repeated", "dropped", "input_no_signal") if not core else ("repeated_outside_windows", "dropped_outside_windows"):
         if ev.get(k):
             bad[k] = ev[k]
     if ev.get("sink_gaps_over_50ms"):
@@ -395,7 +468,9 @@ def signals(cdir):
             + (f"judged outside {len(windows or [])} fault windows (target: the core), " if core else "")
             + f"non-valid {sum(codes.values())}, repeated {ev.get('repeated')}, "
             f"dropped {ev.get('dropped')}, input_no_signal {ev.get('input_no_signal')}"
-            + (" (whole case, faults included: reported, not judged)" if core else "")
+            + (" (whole case, faults included: reported, not judged); outside the windows, per tick: repeated "
+               f"{ev.get('repeated_outside_windows', 'unavailable')}, dropped {ev.get('dropped_outside_windows', 'unavailable')}"
+               if core else "")
             + {"measured": f", sink gaps over 50 ms {ev.get('sink_gaps_over_50ms')}",
                "unavailable": f", sink gaps unavailable ({ev.get('sink_unavailable')})",
                "not measured": ", sink gaps not measured (no --trace)"}[ev["sink"]])
@@ -406,6 +481,8 @@ def signals(cdir):
                  f"({(r['t1'] - r['t0']) / 1e6 + PERIOD_MS:.1f} ms), codes {', '.join(r['codes'])}"
                  + (f", {r['tail']} past the window's end, counted" if r["tail"] else "") for r in v["runs"]]
         parts += [f"sink gap {(b - a) / 1e6:.1f} ms from {(a - w0) / 1e6:+.1f} ms" for a, b in v["sink_gaps"]]
+        if v["repeated"] or v["dropped"]:
+            parts.append(f"{v['repeated']} repeated, {v['dropped']} dropped")
         sep = f" ({len(v['runs'])} separate non-valid runs)" if len(v["runs"]) > 1 else ""
         lines.append(f"  round {k}: fault window {(w1 - w0) / 1e6:.1f} ms from t_event{sep}: "
                      + ("; ".join(parts) if parts else "no non-valid frame and no sink gap"))
@@ -421,7 +498,8 @@ def core_note(core_cases):
     if not core_cases:
         return ""
     return ("; outside each round's fault window for the core-targeted " + ", ".join(core_cases)
-            + ", whose summary.json counters include the faults and are reported, not judged")
+            + ", repeats and drops per tick from frames.csv; their summary.json counters include the faults"
+            " and are reported, not judged")
 
 
 def finalise(run, runner_failed=0):

@@ -94,20 +94,33 @@ def record(d, labels):
             w.writerow([str(k), label, "9", "1", str(100 * (k + 1)), "0.04", "1", "1" if ok else "0", "" if ok else "stalled"])
 
 
-def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_gap_ms=None, trace_frames=610):
-    """A case's report: 600 frames, `signals` = {index: code}; with
-    `trace_gap_ms` an input trace of sink records every period from the
-    case's start for `trace_frames` periods, one gap of that length at 300."""
+def case_dir(run, name, signals=None, repeated=0, dropped=0, no_signal=0, trace_gap_ms=None, trace_frames=610,
+             frame_of=None, n=600, summary_extra=None):
+    """A case's report: `n` frames at D = 3 (realtime: frame k at tick k + 3,
+    as the core records every tick), `signals` = {index: code}, `frame_of`
+    = {index: the frame that tick presented instead}; summary.json with the
+    given counters and what report.rs writes beside them (mode,
+    handoff_ticks, frames_in; `summary_extra` overrides, None removes);
+    with `trace_gap_ms` an input trace of sink records every period from
+    the case's start for `trace_frames` periods, one gap of that length at
+    300."""
     cdir = os.path.join(run, "cases", name)
     os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
     t0 = 10_000_000_000
     with open(os.path.join(cdir, "report", "frames.csv"), "w") as f:
         f.write("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal\n")
-        for k in range(600):
+        for k in range(n):
             sig = (signals or {}).get(k, 0)
-            f.write(f"{k},{k + 3},0,0,0,0,0,{t0 + (k + 3) * P},0,0,{4 if sig else 0},{sig}\n")
+            f.write(f"{(frame_of or {}).get(k, k)},{k + 3},0,0,0,0,0,{t0 + (k + 3) * P},0,0,{4 if sig else 0},{sig}\n")
+    sj = {"mode": "realtime", "handoff_ticks": 3, "frames_in": n,
+          "repeated": repeated, "dropped": dropped, "counters": {"input_no_signal": no_signal}}
+    for k, v in (summary_extra or {}).items():
+        if v is None:
+            sj.pop(k, None)
+        else:
+            sj[k] = v
     with open(os.path.join(cdir, "report", "summary.json"), "w") as f:
-        json.dump({"repeated": repeated, "dropped": dropped, "counters": {"input_no_signal": no_signal}}, f)
+        json.dump(sj, f)
     if trace_gap_ms is not None:
         with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
             f.write("# notele input trace (D-069); pid 1\n")
@@ -311,7 +324,7 @@ def main():
         # Third amendment (f): a case whose target is the core is judged
         # outside its fault windows [t_event, t_ref + 500 ms].
         def core_case(label, extra=None, raw=True, frames=True, trace=None, target="core", name="vcore-stop", lead_ms=0,
-                      edit=None, holds=None):
+                      edit=None, holds=None, frame_of=None, summary_extra=None, repeated=4):
             """`trace`: per window, the length of a sink gap whose last record
             before it lands `lead_ms` before the window's t_event (0: within
             the first period after it). `edit` changes rounds-raw.csv's rows,
@@ -323,7 +336,7 @@ def main():
             if name == "vcore-kill":
                 windows = [(e, e) for e, _ in windows]  # crash-test.sh: t_ref = t_event
             sig.update(extra or {})
-            cdir = case_dir(r, name, signals=sig, no_signal=6, repeated=4)
+            cdir = case_dir(r, name, signals=sig, no_signal=6, repeated=repeated, frame_of=frame_of, summary_extra=summary_extra)
             if raw:
                 rounds_raw(cdir, windows, edit=edit)
             if not frames:
@@ -408,6 +421,73 @@ def main():
               and f"{tail} past the window's end, counted" in txt,
               f"a run beginning in its window and running {tail} frames past its end: those counted, NOT clean "
               f"({ev.get('status')}, {ev.get('non_valid')}, {[l for l in txt.splitlines() if 'round 1' in l][:1]})")
+
+        # Fifth amendment (f), review r4 B4: repeats and drops are judged per
+        # tick outside the windows, by report.rs's definitions (a tick whose
+        # frame is not tick - D repeats; an input frame no tick presented is
+        # dropped, placed at tick frame + D). The reviewer's case: tick 53
+        # (frames.csv index 50, well before round 1) presents frame 49.
+        ev, line, txt = core_case("repeat-drop-before-fault", frame_of={50: 49}, repeated=1)
+        check(ev.get("status") == "NOT clean"
+              and ev.get("counts", {}).get("repeated_outside_windows") == 1 and ev.get("counts", {}).get("dropped_outside_windows") == 1,
+              f"a repeat and a drop before the fault: NOT clean ({ev.get('status')}, {ev.get('counts')})")
+        # Inside round 1's window (index 130, tick 133): the fault's own.
+        ev, line, txt = core_case("repeat-in-window", frame_of={130: 129}, repeated=1)
+        check(ev.get("status") == "clean" and "1 repeated, 1 dropped" in txt,
+              f"a repeat and its drop inside a window: listed with the round, clean ({ev.get('status')}, {ev.get('counts')}, "
+              f"{[l for l in txt.splitlines() if 'round 1' in l][:1]})")
+        # The same frames in a case not targeting the core: its summary.json
+        # counters are judged as before.
+        ev, line, txt = core_case("repeat-noncore", frame_of={130: 129}, repeated=1, target="control", name="control-kill")
+        check(ev.get("status") == "NOT clean" and ev.get("counts", {}).get("repeated") == 1,
+              f"the same repeat in a case not targeting the core: NOT clean by summary.json ({ev.get('status')}, {ev.get('counts')})")
+        # Without what the definitions need: that part unavailable.
+        ev, line, txt = core_case("no-handoff", summary_extra={"handoff_ticks": None})
+        check(ev.get("status") == "unavailable" and "handoff_ticks" in ev.get("why", ""),
+              f"summary.json without handoff_ticks: repeats and drops unavailable ({ev.get('status')}, {ev.get('why')})")
+        # Shaped like the real vcore-stop case (D-069 third amendment's
+        # 9cccf56 proof): 20 rounds 9 s apart, each one non-valid run of 59
+        # to 61 missing frames (the 1017-1024 ms fault gap) then 2 to 16
+        # no-signal while NDI re-syncs, its first frame 2 to 4 ticks after
+        # t_event, every tick frame = tick - D, t_ref 1000 to 1018 ms after
+        # t_event, the sink trace's last record 0.6 to 16 ms before each
+        # t_event and its gap 1017 to 1024 ms: clean.
+        rl = os.path.join(d, "core-real-shaped")
+        run_dir(rl, "ndi", cases=("vcore-stop",), trace=True, targets={"vcore-stop": "core"}, rounds=20)
+        record(rl, [("case vcore-stop: bring-up", True), ("case vcore-stop: end", True)])
+        windows, sig, holes = [], {}, []
+        for r in range(20):
+            first = 300 + 540 * r
+            ev_t = T0 + (first + 3) * P - (2 + r % 3) * P + 5_000_000
+            windows.append((ev_t, ev_t + 1_000_000_000 + (r % 7) * 3_000_000))
+            missing, ns_ = 59 + r % 3, 2 + r % 15
+            for k in range(first, first + missing + ns_):
+                sig[k] = 3 if k < first + missing else 1
+            holes.append((ev_t - 600_000 - (r * 811_000) % 15_400_000, 1_017_000_000 + (r * 389_000) % 7_000_000))
+        n = 300 + 540 * 20
+        cdir = case_dir(rl, "vcore-stop", signals=sig, no_signal=sum(1 for v in sig.values() if v == 1), n=n)
+        rounds_raw(cdir, windows)
+        with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
+            f.write("# notele input trace (D-069); pid 1\n" + head)
+            t, k = T0, 0
+            todo = list(holes)
+            while t < T0 + (n + 10) * P:
+                if todo and t + P > todo[0][0]:
+                    t = todo[0][0]
+                    f.write(f"{t},5,sink,{k},0,1,,,,,,,,,,\n")
+                    k += 1
+                    t += todo.pop(0)[1]
+                    continue
+                f.write(f"{t},5,sink,{k},0,1,,,,,,,,,,\n")
+                k += 1
+                t += P
+        tool("signals", cdir)
+        rc, out = tool("finalise", rl)
+        ev = json.load(open(os.path.join(cdir, "input-signal.json")))
+        line = next((l for l in open(os.path.join(rl, "summary.txt")).read().splitlines() if l.startswith("NDI receive evidence")), "")
+        check(ev.get("status") == "clean" and line.startswith("NDI receive evidence: clean") and len(ev.get("windows", [])) == 20
+              and all(len(w["runs"]) == 1 and len(w["sink_gaps_ms"]) == 1 for w in ev["windows"]),
+              f"real-shaped vcore-stop, 20 rounds: one run and one sink gap per window, clean ({ev.get('status')}, {ev.get('counts')}, {ev.get('why')})")
 
         # Fifth amendment (f): windows are validated and capped, never
         # stretched; any row failing makes the case unavailable, the reason
