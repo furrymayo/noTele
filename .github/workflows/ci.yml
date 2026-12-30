@@ -121,6 +121,12 @@ jobs:
           cargo test -p notele-io --features ndi --locked ndi:: -- --nocapture
           cargo test -p notele-tools --features ndi --locked record_ndi -- --nocapture
 
+      - name: NDI live input real-time tests (serial, D-070)
+        run: |
+          set -o pipefail
+          cargo test -p notele-io --features ndi --locked --lib ndi::live:: -- --ignored --test-threads=1 --nocapture --skip test_source_arrival_jitter 2>&1 | tee "$RUNNER_TEMP/ndi-rt.log"
+          grep -q "test result: ok. 3 passed" "$RUNNER_TEMP/ndi-rt.log"
+
       - name: Video core on NDI (notele-engine --features ndi, M4-07; no NDI runtime here)
         run: |
           cargo clippy -p notele-engine --features ndi --all-targets --locked -- -D warnings

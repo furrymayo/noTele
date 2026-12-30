@@ -143,7 +143,10 @@ pub struct LiveCounts {
     pub wrong_format: u64,
     /// Queued frames discarded because the queue was over its depth.
     pub discarded: u64,
-    /// Jumps of more than one frame in the sender's own timestamps.
+    /// Jumps of more than one frame in the sender's own timestamps, counted
+    /// as frames arrive, before the synchroniser's discards (`discarded`):
+    /// the sender's own gaps, or frames the receiver's sink dropped while
+    /// the capture thread was away for more than four frames (D-070).
     pub sender_gaps: u64,
     /// Audio buffers received.
     pub audio_buffers: u64,
@@ -974,6 +977,35 @@ impl LiveInput {
         }
     }
 
+    /// Counts a jump in the sender's timestamps as a frame arrives, before
+    /// the synchroniser may discard it (D-070). `sender_gaps` so describes
+    /// the stream as the receiver's sink delivered it: the sender's own
+    /// jumps, and frames the sink dropped while the capture thread was away
+    /// for more than [`VIDEO_QUEUE`] frames. The synchroniser's own discards
+    /// are `discarded` and never a sender gap (they were, when the check ran
+    /// on the frame taken: a discard skipped one timestamp).
+    fn note_arrival(&mut self, s: &gst::Sample, c: &Counters) {
+        let Some(pts) = s.buffer().and_then(|b| b.pts()).map(|p| p.nseconds()) else {
+            return;
+        };
+        let first = *self.first_pts.get_or_insert(pts);
+        if let Some(rel) = pts.checked_sub(first) {
+            let idx = frame_index_at(rel, FORMAT.rate);
+            if let Some(last) = self.last_index
+                && idx > last + 1
+            {
+                add(&c.sender_gaps, 1);
+            }
+            self.last_index = Some(idx);
+        } else {
+            // The sender's clock went back past its first frame (a
+            // restart): count from here, so later gaps still count.
+            add(&c.sender_gaps, 1);
+            self.first_pts = Some(pts);
+            self.last_index = Some(0);
+        }
+    }
+
     /// Forgets everything held from the previous receiver.
     fn reset_for(&mut self, id: u64) {
         self.sinks_id = Some(id);
@@ -1095,6 +1127,7 @@ impl LiveInput {
         let mut discarded = 0u64;
         while let Some(s) = sinks.video.try_pull_sample(gst::ClockTime::ZERO) {
             self.pulled += 1;
+            self.note_arrival(&s, c);
             if self.pending.len() >= QUEUE_CAP {
                 self.pending.pop_front();
                 discarded += 1;
@@ -1165,24 +1198,6 @@ impl LiveInput {
                 .unwrap_or_else(|| frame_pts_ns(1, FORMAT.rate));
             (p, p + d)
         });
-        if let Some(pts) = pts {
-            let first = *self.first_pts.get_or_insert(pts);
-            if let Some(rel) = pts.checked_sub(first) {
-                let idx = frame_index_at(rel, FORMAT.rate);
-                if let Some(last) = self.last_index
-                    && idx > last + 1
-                {
-                    add(&c.sender_gaps, 1);
-                }
-                self.last_index = Some(idx);
-            } else {
-                // The sender's clock went back past its first frame (a
-                // restart): count from here, so later gaps still count.
-                add(&c.sender_gaps, 1);
-                self.first_pts = Some(pts);
-                self.last_index = Some(0);
-            }
-        }
         let judged = self.judge_caps(caps)?;
         match judged.samples {
             None => {
@@ -1553,18 +1568,90 @@ mod tests {
         }
     }
 
-    /// One host tick: sleeps to `next`, captures, returns the info and how
-    /// long the capture call itself took.
+    /// A tick already this far past its deadline when the ticker goes to
+    /// sleep counts as overdue on entry (D-070 (d) revised): the first tick
+    /// of a loop always starts a few microseconds late.
+    const OVERDUE_SLACK: Duration = Duration::from_millis(1);
+
+    /// How long this thread has waited, runnable, for a CPU since it
+    /// started (run-queue wait, `/proc/thread-self/schedstat`); zero where
+    /// there is none (macOS).
+    fn runq_wait() -> Duration {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map(Duration::from_nanos)
+            .unwrap_or_default()
+    }
+
+    /// One judged tick's timing, for the real-time tests' diagnosis
+    /// (D-070 (d)).
+    #[derive(Clone, Copy, Debug, Default)]
+    struct TickTime {
+        /// How far past its deadline the tick already was when the ticker
+        /// went to sleep: the previous capture overran (or the backlog
+        /// from an earlier overrun).
+        overdue: Duration,
+        /// How far past its deadline the tick woke (includes `overdue`).
+        late: Duration,
+        /// How long the capture call took.
+        call: Duration,
+        /// How long the ticker waited for a CPU over the whole tick.
+        waited: Duration,
+        /// How long it waited for a CPU inside the capture call.
+        call_waited: Duration,
+    }
+
+    impl TickTime {
+        /// Sleeps to `next`, runs `capture` and measures the tick.
+        fn run<T>(next: Instant, capture: impl FnOnce() -> T) -> (T, TickTime) {
+            let r0 = runq_wait();
+            let overdue = Instant::now().saturating_duration_since(next);
+            sleep_to(next);
+            let late = next.elapsed();
+            let r1 = runq_wait();
+            let t0 = Instant::now();
+            let out = capture();
+            let call = t0.elapsed();
+            let r2 = runq_wait();
+            let tt = TickTime {
+                overdue,
+                late,
+                call,
+                waited: r2.saturating_sub(r0),
+                call_waited: r2.saturating_sub(r1),
+            };
+            (out, tt)
+        }
+
+        fn is_overdue(&self) -> bool {
+            self.overdue > OVERDUE_SLACK
+        }
+
+        /// The host's own scheduling: how much later than it went to sleep
+        /// the tick woke past its deadline.
+        fn wake_delay(&self) -> Duration {
+            self.late.saturating_sub(self.overdue)
+        }
+
+        /// The capture call's time less its wait for a CPU: what the
+        /// receive path itself took (computing, sleeping or blocking).
+        fn own_call(&self) -> Duration {
+            self.call.saturating_sub(self.call_waited)
+        }
+    }
+
+    /// One host tick: sleeps to `next`, captures, returns the info and the
+    /// tick's timing (for the real-time tests' diagnosis).
     fn tick_timed(
         input: &mut LiveInput,
         b: &mut Bufs,
         next: &mut Instant,
-    ) -> (CaptureInfo, Duration) {
-        sleep_to(*next);
+    ) -> (CaptureInfo, TickTime) {
+        let at = *next;
         *next += P;
-        let t0 = Instant::now();
-        let info = input
-            .capture(
+        let (info, tt) = TickTime::run(at, || {
+            input.capture(
                 FrameBufMut {
                     layout: PixelLayout::Planar16,
                     video: &mut b.video,
@@ -1573,12 +1660,305 @@ mod tests {
                 },
                 2 * P,
             )
-            .unwrap();
-        (info, t0.elapsed())
+        });
+        (info.unwrap(), tt)
     }
 
     fn tick(input: &mut LiveInput, b: &mut Bufs, next: &mut Instant) -> CaptureInfo {
         tick_timed(input, b, next).0
+    }
+
+    /// What the sender did, read from the input trace's sink-pad records,
+    /// which see every frame before the `appsink` can drop one.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct SenderTrace {
+        /// How late a frame reached the sink against the sender's own
+        /// clock, at worst, relative to the earliest frame of the window
+        /// (the spread of arrival minus PTS).
+        late: Duration,
+        /// Jumps in the sender's PTS at the sink pad: the sender's own
+        /// gaps, never the receive side's.
+        gaps: u64,
+    }
+
+    /// Which side of a real-time test fell behind (D-070 (d)).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Verdict {
+        /// Capture overran by itself while the host kept time.
+        ReceivePath,
+        /// Capture overran by itself, and the host fell behind too.
+        ReceivePathAndScheduling,
+        /// Only the host fell behind (or gaps at the pull, unexplained).
+        HostLoad,
+        HostKeptTime,
+    }
+
+    /// The host's timekeeping during a real-time test, for its messages
+    /// (D-070 (c), (d) revised). Pure: `pull_gaps` is
+    /// `LiveCounts::sender_gaps` (gaps at the pull, which include the
+    /// `appsink`'s own drops while capture was away for more than four
+    /// frames), `period` the ticks' period.
+    /// - The host fell behind when the sender was more than half a frame
+    ///   late or had a gap at the sink pad, a tick woke more than half a
+    ///   frame after it went to sleep past its deadline, or the ticker
+    ///   waited more than half a frame in total for a CPU.
+    /// - Capture overran by itself when a call, less its wait for a CPU,
+    ///   took longer than `period`, or when ticks were overdue on entry
+    ///   while the host kept time. A call that ran long only while it
+    ///   waited for a CPU is the host's.
+    ///
+    /// Only reports; judges nothing.
+    fn timekeeping(
+        pull_gaps: u64,
+        sender: SenderTrace,
+        ticks: &[TickTime],
+        period: Duration,
+    ) -> (Verdict, String) {
+        let overdue = ticks.iter().filter(|t| t.is_overdue()).count();
+        let late_wakes = ticks.iter().filter(|t| t.wake_delay() > P / 2).count();
+        let worst_wake = ticks
+            .iter()
+            .map(TickTime::wake_delay)
+            .max()
+            .unwrap_or_default();
+        let longest = ticks.iter().map(|t| t.call).max().unwrap_or_default();
+        let longest_own = ticks
+            .iter()
+            .map(TickTime::own_call)
+            .max()
+            .unwrap_or_default();
+        let waited: Duration = ticks.iter().map(|t| t.waited).sum();
+        let sender_kept = sender.late <= P / 2 && sender.gaps == 0;
+        let host_behind = !sender_kept || late_wakes > 0 || waited > P / 2;
+        let overran_alone = longest_own > period || (overdue > 0 && !host_behind);
+        let v = match (overran_alone, host_behind) {
+            (true, false) => Verdict::ReceivePath,
+            (true, true) => Verdict::ReceivePathAndScheduling,
+            (false, true) => Verdict::HostLoad,
+            (false, false) if pull_gaps > 0 => Verdict::HostLoad,
+            (false, false) => Verdict::HostKeptTime,
+        };
+        let text = match v {
+            Verdict::ReceivePath => {
+                "RECEIVE PATH: capture overran by itself while the sender kept time, every tick woke on time and the ticker got its CPU; gaps at the pull with none at the sink pad are the appsink dropping behind the overrun, not the sender"
+            }
+            Verdict::ReceivePathAndScheduling => {
+                "RECEIVE PATH AND HOST SCHEDULING: capture overran by itself (beyond its wait for a CPU), and the host fell behind too; look at the receive path first, then rerun on a quiet Linux host"
+            }
+            Verdict::HostLoad if longest > period || overdue > 0 => {
+                "HOST LOAD OR SCHEDULING: the test's sender or ticker fell behind, and capture ran long only while the host held it back, so this run says nothing of the receive path; run the serial step on a quiet Linux host"
+            }
+            Verdict::HostLoad => {
+                "HOST LOAD OR SCHEDULING: the test's sender or ticker fell behind, so this run says nothing of the receive path; run the serial step on a quiet Linux host"
+            }
+            Verdict::HostKeptTime => {
+                "host kept time: the sender delivered whole and on its clock, every tick woke on time and no capture overran, so look at the receive path first"
+            }
+        };
+        (
+            v,
+            format!(
+                "{text} (gaps at the pull {pull_gaps}, at the sink pad {}; sender late by up to {:?}; ticks overdue on entry {overdue}, woke late {late_wakes}, latest wake {worst_wake:?}; ticker waited for a CPU {waited:?}; longest call {longest:?}, {longest_own:?} by itself)",
+                sender.gaps, sender.late
+            ),
+        )
+    }
+
+    /// [`timekeeping`]'s message for a tick at `period`, reading the
+    /// sender's side from `t` (drains it).
+    fn host_timekeeping(
+        c: &LiveCounts,
+        t: &crate::trace::Trace,
+        ticks: &[TickTime],
+        period: Duration,
+    ) -> String {
+        timekeeping(c.sender_gaps, sender_trace(t), ticks, period).1
+    }
+
+    /// A trace for a real-time test's diagnosis (D-070): it records the
+    /// video appsink's arrival time and PTS of every frame.
+    fn diag_trace() -> crate::trace::Trace {
+        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        fn mono() -> u64 {
+            T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
+        }
+        crate::trace::Trace::new(8192, mono)
+    }
+
+    /// The sender's side since the last call, from the sink-pad records
+    /// (drains the trace). A sender that keeps time stays within a
+    /// fraction of a millisecond of its clock; one that fell behind
+    /// delivers late and then in a burst, which no stream gap and no late
+    /// tick shows.
+    fn sender_trace(t: &crate::trace::Trace) -> SenderTrace {
+        let mut recs = Vec::new();
+        t.drain(&mut recs);
+        let sink: Vec<_> = recs
+            .iter()
+            .filter(|r| r.stage == crate::trace::TraceStage::Sink)
+            .collect();
+        let (lo, hi) = sink
+            .iter()
+            .map(|r| i128::from(r.mono_ns) - i128::from(r.a))
+            .fold((i128::MAX, i128::MIN), |(lo, hi), o| (lo.min(o), hi.max(o)));
+        let late = if lo > hi {
+            Duration::ZERO
+        } else {
+            Duration::from_nanos(u64::try_from(hi - lo).unwrap_or(u64::MAX))
+        };
+        let gaps = sink
+            .windows(2)
+            .filter(|w| {
+                let idx = |pts: u64| frame_index_at(pts, FORMAT.rate);
+                w[1].a < w[0].a || idx(w[1].a) > idx(w[0].a) + 1
+            })
+            .count() as u64;
+        SenderTrace { late, gaps }
+    }
+
+    /// The verdict's rules on pure inputs (D-070 (d) revised), so a
+    /// receive-path fault never reads as host load (rayleigh's r1 probe:
+    /// capture sleeping 90 ms in every 15th call, sender 22-44 µs late)
+    /// and a starved ticker never reads as the receive path (the first
+    /// heavy-load series at 5e68d47).
+    #[test]
+    fn timekeeping_verdict_names_the_side_that_fell_behind() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let on_time = TickTime {
+            overdue: Duration::ZERO,
+            late: us(40),
+            call: ms(4),
+            waited: us(20),
+            call_waited: us(5),
+        };
+        let clean = SenderTrace {
+            late: us(30),
+            gaps: 0,
+        };
+        // r1's probe: a 95 ms capture that waited for no CPU, then the
+        // backlog: four ticks already overdue on entry, each waking at once.
+        let mut overrun = vec![on_time; 14];
+        overrun.push(TickTime {
+            call: ms(95),
+            ..on_time
+        });
+        for d in [78, 62, 45, 28] {
+            overrun.push(TickTime {
+                overdue: ms(d),
+                late: ms(d) + us(5),
+                ..on_time
+            });
+        }
+        overrun.extend([on_time; 10]);
+        let (v, text) = timekeeping(8, clean, &overrun, P);
+        assert_eq!(v, Verdict::ReceivePath, "{text}");
+        assert!(text.starts_with("RECEIVE PATH:"), "{text}");
+        assert!(
+            text.contains("longest call 95ms, 94.995ms by itself"),
+            "{text}"
+        );
+        assert!(text.contains("overdue on entry 4, woke late 0"), "{text}");
+        // The overrun is the receive path's even if the sender was late too.
+        let late_sender = SenderTrace {
+            late: ms(25),
+            gaps: 0,
+        };
+        assert_eq!(
+            timekeeping(8, late_sender, &overrun, P).0,
+            Verdict::ReceivePathAndScheduling
+        );
+        // Heavy load at 5e68d47: every tick overdue, 30 ms calls of which
+        // 24 ms waiting for a CPU, the sender 7 ms late (under half a
+        // frame), no late wake. The host's, not the receive path's.
+        let starved = TickTime {
+            overdue: ms(10),
+            late: ms(10) + us(5),
+            call: ms(30),
+            waited: ms(24),
+            call_waited: ms(24),
+        };
+        let slowish = SenderTrace {
+            late: ms(7),
+            gaps: 0,
+        };
+        let (v, text) = timekeeping(0, slowish, &[starved; 120], P);
+        assert_eq!(v, Verdict::HostLoad, "{text}");
+        assert!(text.contains("only while the host held it back"), "{text}");
+        assert!(text.contains("overdue on entry 120, woke late 0"), "{text}");
+        // The first tick of a loop starts microseconds past its deadline:
+        // within the slack, not overdue.
+        let mut first = vec![on_time; 30];
+        first[0].overdue = us(3);
+        first[0].late = us(45);
+        assert_eq!(
+            timekeeping(0, clean, &first, 2 * P).0,
+            Verdict::HostKeptTime
+        );
+        // Overdue ticks with no host signal are the receive path's (time
+        // went somewhere on the ticking thread), short calls or not.
+        let mut backlog = vec![on_time; 30];
+        for t in &mut backlog[10..14] {
+            t.overdue = ms(5);
+            t.late = ms(5);
+        }
+        assert_eq!(timekeeping(0, clean, &backlog, P).0, Verdict::ReceivePath);
+        // A long call alone; the half-rate test's 2P period absorbs a short
+        // one. Without schedstat (macOS) the CPU wait reads zero and the
+        // wall-clock call decides.
+        let mut long_call = vec![on_time; 10];
+        long_call[3].call = ms(25);
+        assert_eq!(
+            timekeeping(0, clean, &long_call, 2 * P).0,
+            Verdict::HostKeptTime
+        );
+        assert_eq!(timekeeping(0, clean, &long_call, P).0, Verdict::ReceivePath);
+        long_call[3].call = ms(70);
+        assert_eq!(
+            timekeeping(0, clean, &long_call, 2 * P).0,
+            Verdict::ReceivePath
+        );
+        // Late wakes with no overrun: the host's scheduling.
+        let mut late = vec![on_time; 30];
+        for t in late.iter_mut().step_by(7) {
+            t.late = ms(20);
+        }
+        let (v, text) = timekeeping(0, clean, &late, P);
+        assert_eq!(v, Verdict::HostLoad, "{text}");
+        assert!(text.starts_with("HOST LOAD OR SCHEDULING:"), "{text}");
+        assert!(text.contains("woke late 5"), "{text}");
+        // An overrun with late wakes as well names both.
+        let mut both = overrun.clone();
+        both[2].late = ms(20);
+        assert_eq!(
+            timekeeping(8, clean, &both, P).0,
+            Verdict::ReceivePathAndScheduling
+        );
+        // The ticker starved of a CPU, calls short: the host's.
+        let mut waiting = vec![on_time; 30];
+        waiting[5].waited = ms(9);
+        assert_eq!(timekeeping(0, clean, &waiting, P).0, Verdict::HostLoad);
+        // The sender fell behind (late, or its own gaps at the sink pad)
+        // with captures on time: host load.
+        for sender in [
+            late_sender,
+            SenderTrace {
+                late: us(30),
+                gaps: 2,
+            },
+        ] {
+            let (v, text) = timekeeping(0, sender, &[on_time; 30], P);
+            assert_eq!(v, Verdict::HostLoad, "{text}");
+        }
+        // Gaps at the pull with nothing else wrong still never read as clean.
+        assert_eq!(
+            timekeeping(1, clean, &[on_time; 30], P).0,
+            Verdict::HostLoad
+        );
+        // All clean.
+        let (v, text) = timekeeping(0, clean, &[on_time; 120], P);
+        assert_eq!(v, Verdict::HostKeptTime, "{text}");
+        assert!(text.starts_with("host kept time"), "{text}");
     }
 
     fn wait_receiving(h: &SourceHandle) {
@@ -1707,10 +2087,16 @@ mod tests {
         );
     }
 
+    /// Real-time (D-070): judged on how many host ticks got a new frame, so
+    /// it runs alone in ci-local's serial step, never beside the parallel
+    /// suite that starves its sender and ticker.
     #[test]
+    #[ignore = "real-time: run serially, see ci-local step"]
     fn live_source_paced_at_host_ticks_delivers_pictures_and_audio() {
+        let trace = diag_trace();
         let opts = LiveOptions {
             audio_channels: 2,
+            trace: Some(trace.clone()),
             ..LiveOptions::default()
         };
         let (mut input, h) = LiveInput::new(None, opts);
@@ -1731,13 +2117,15 @@ mod tests {
         // Ticks before the first picture are `NoSignal` by design (the
         // queue primes); only the steady state is judged below.
         let primed = h.counts();
+        // The sender's timekeeping is judged over the same window.
+        let _ = sender_trace(&trace);
         let mut valid = 0;
-        let mut calls: Vec<Duration> = Vec::with_capacity(120);
+        let mut ticks: Vec<TickTime> = Vec::with_capacity(120);
         let mut audio_total = 0u64;
         let mut seqs = Vec::new();
         for _ in 0..120 {
-            let (info, took) = tick_timed(&mut input, &mut b, &mut next);
-            calls.push(took);
+            let (info, tt) = tick_timed(&mut input, &mut b, &mut next);
+            ticks.push(tt);
             if info.signal == SignalStatus::Valid {
                 valid += 1;
                 assert_eq!(info.source_bit_depth, 8);
@@ -1746,12 +2134,21 @@ mod tests {
             seqs.push(info.device_sequence);
         }
         let c = h.counts();
+        let mut calls: Vec<Duration> = ticks.iter().map(|t| t.call).collect();
         calls.sort();
         let (median_call, max_call) = (calls[calls.len() / 2], calls[calls.len() - 1]);
+        let host = host_timekeeping(&c, &trace, &ticks, P);
         println!(
-            "120 ticks: {valid} valid, counts {c:?}, call median {median_call:?} longest {max_call:?}"
+            "120 ticks: {valid} valid, counts {c:?}, call median {median_call:?} longest {max_call:?}; {host}"
         );
-        assert!(valid >= 110, "{valid} valid of 120: {c:?}");
+        // D-070: a gap at the pull means the sender fell behind, or capture
+        // was away for more than four frames (the ticker late, or capture
+        // overran: D-070 (d)). Checked first so such a run fails under the
+        // verdict's name, never passes or fails as a count result.
+        if strict() {
+            assert_eq!(c.sender_gaps, 0, "gaps at the pull: {host}: {c:?}");
+        }
+        assert!(valid >= 110, "{valid} valid of 120: {c:?}; {host}");
         assert!(c.frames_8bit >= 1 && c.frames_10bit == 0, "{c:?}");
         assert!(seqs.windows(2).all(|w| w[1] > w[0]), "{seqs:?}");
         // The picture is the widened test pattern: every sample a multiple of 4.
@@ -1767,30 +2164,36 @@ mod tests {
         if strict() {
             // Equal rates: the synchroniser absorbs the jitter; a few slips
             // from the host's own scheduling are allowed, a flapping edge is not.
-            assert!(c.repeats + c.discarded <= 12, "{c:?}");
-            assert_eq!(c.no_signal, primed.no_signal, "{c:?}");
+            assert!(c.repeats + c.discarded <= 12, "{c:?}; {host}");
+            assert_eq!(c.no_signal, primed.no_signal, "{c:?}; {host}");
             // Audio arrives in 800-sample buffers: one window per tick,
             // 4004 per five frames.
             assert!(
                 (118 * 800..=121 * 801).contains(&audio_total),
-                "{audio_total} {c:?}"
+                "{audio_total} {c:?}; {host}"
             );
-            assert!(c.audio_underruns <= 4, "{c:?}");
+            assert!(c.audio_underruns <= 4, "{c:?}; {host}");
             // The call never waits (structural: no timed wait in `capture`);
             // what it costs is widening plus bookkeeping. The median is the
             // gate; the longest call is host scheduling, reported above.
-            assert!(median_call < Duration::from_millis(8), "{median_call:?}");
+            assert!(
+                median_call < Duration::from_millis(8),
+                "median call {median_call:?}; {host}"
+            );
         }
     }
 
     /// The sender stops (V2): the last picture is held for `hold_frames`
     /// ticks, then `NoSignal`, no error, no crash; a new selection brings
-    /// pictures back.
+    /// pictures back. Real-time (D-070): the serial step runs it.
     #[test]
+    #[ignore = "real-time: run serially, see ci-local step"]
     fn sender_stopping_holds_then_no_signal_and_reselect_recovers() {
+        let trace = diag_trace();
         let opts = LiveOptions {
             hold_frames: 2,
             audio_channels: 0,
+            trace: Some(trace.clone()),
             ..LiveOptions::default()
         };
         let (mut input, h) = LiveInput::new(None, opts);
@@ -1799,8 +2202,11 @@ mod tests {
         let mut b = Bufs::new(0);
         let mut next = Instant::now();
         let mut seen: Vec<SignalStatus> = Vec::new();
+        let mut ticks: Vec<TickTime> = Vec::with_capacity(120);
         for _ in 0..120 {
-            seen.push(tick(&mut input, &mut b, &mut next).signal);
+            let (info, tt) = tick_timed(&mut input, &mut b, &mut next);
+            seen.push(info.signal);
+            ticks.push(tt);
         }
         let valid = seen.iter().filter(|s| **s == SignalStatus::Valid).count();
         let first_valid = seen.iter().position(|s| *s == SignalStatus::Valid).unwrap();
@@ -1809,28 +2215,31 @@ mod tests {
             .rposition(|s| *s == SignalStatus::Valid)
             .unwrap();
         let c = h.counts();
-        println!("stop: {valid} valid, {c:?}");
+        let host = host_timekeeping(&c, &trace, &ticks, P);
+        println!("stop: {valid} valid, {c:?}; {host}");
         // 30 frames (fewer ticks in a slow debug build, where several arrive
         // per tick) plus two held ticks, then black to the end.
-        assert!((3..=40).contains(&valid), "{valid}: {seen:?}");
+        assert!((3..=40).contains(&valid), "{valid}: {seen:?}; {host}");
         if strict() {
-            assert!(valid >= 30, "{valid}: {seen:?} {c:?}");
+            assert!(valid >= 30, "{valid}: {seen:?} {c:?}; {host}");
         }
         if strict() {
             // A steady sender: no black in the middle of the run.
             assert!(
                 seen[first_valid..=last_valid]
                     .iter()
-                    .all(|s| *s == SignalStatus::Valid)
+                    .all(|s| *s == SignalStatus::Valid),
+                "{seen:?}; {host}"
             );
         }
         assert!(
             seen[last_valid + 1..]
                 .iter()
-                .all(|s| *s == SignalStatus::NoSignal)
+                .all(|s| *s == SignalStatus::NoSignal),
+            "{seen:?}; {host}"
         );
-        assert!(c.repeats >= 2, "{c:?}");
-        assert!(c.no_signal > 50, "{c:?}");
+        assert!(c.repeats >= 2, "{c:?}; {host}");
+        assert!(c.no_signal > 50, "{c:?}; {host}");
         // Re-select: pictures return.
         h.select_test(&live_uyvy("")).unwrap();
         let t = Instant::now();
@@ -1899,11 +2308,16 @@ mod tests {
     }
 
     /// A sender faster than the host: the newest frame wins, the older ones
-    /// are discarded and show as a gap in `device_sequence`.
+    /// are discarded and show as a gap in `device_sequence`, never as a
+    /// sender gap (D-070: the stream itself arrived whole). Real-time: the
+    /// serial step runs it.
     #[test]
+    #[ignore = "real-time: run serially, see ci-local step"]
     fn faster_sender_is_discarded_down_to_depth_with_gaps() {
+        let trace = diag_trace();
         let opts = LiveOptions {
             audio_channels: 0,
+            trace: Some(trace.clone()),
             ..LiveOptions::default()
         };
         let (mut input, h) = LiveInput::new(None, opts);
@@ -1914,15 +2328,17 @@ mod tests {
         let mut b = Bufs::new(0);
         wait_receiving(&h);
         std::thread::sleep(Duration::from_millis(200));
+        let _ = sender_trace(&trace);
         // Ticks at half rate: every capture finds about two frames queued.
         let mut seqs = Vec::new();
         let mut valid = 0;
+        let mut ticks = Vec::with_capacity(30);
         let mut next = Instant::now();
         for _ in 0..30 {
-            sleep_to(next);
+            let at = next;
             next += 2 * P;
-            let info = input
-                .capture(
+            let (info, tt) = TickTime::run(at, || {
+                input.capture(
                     FrameBufMut {
                         layout: PixelLayout::Planar16,
                         video: &mut b.video,
@@ -1931,7 +2347,9 @@ mod tests {
                     },
                     P,
                 )
-                .unwrap();
+            });
+            let info = info.unwrap();
+            ticks.push(tt);
             if info.signal == SignalStatus::Valid {
                 valid += 1;
             }
@@ -1939,18 +2357,49 @@ mod tests {
         }
         let c = h.counts();
         let s = h.status();
-        println!("half-rate ticks: {valid} valid, {seqs:?} {c:?} {s:?}");
+        let host = host_timekeeping(&c, &trace, &ticks, 2 * P);
+        println!("half-rate ticks: {valid} valid, {seqs:?} {c:?} {s:?}; {host}");
+        if strict() {
+            // The synchroniser's discards are not sender gaps (D-070).
+            assert_eq!(c.sender_gaps, 0, "gaps at the pull: {host}: {c:?}");
+        }
         // One frame in two is discarded and shows as a sequence gap.
-        assert!(c.discarded >= 15, "{c:?}");
+        assert!(c.discarded >= 15, "{c:?}; {host}");
         assert!(
             seqs.windows(2).filter(|w| w[1] > w[0] + 1).count() >= 15,
-            "{seqs:?}"
+            "{seqs:?}; {host}"
         );
-        assert!(valid >= 25, "{valid} {c:?}");
+        assert!(valid >= 25, "{valid} {c:?}; {host}");
         if strict() {
-            assert_eq!(valid, 30, "{c:?}");
-            assert!(c.discarded >= 25, "{c:?}");
+            assert_eq!(valid, 30, "{c:?}; {host}");
+            assert!(c.discarded >= 25, "{c:?}; {host}");
         }
+    }
+
+    /// Frames lost before the receiver's sink are sender gaps, counted as
+    /// they arrive (D-070): a test source that drops about half its frames
+    /// upstream. Only needs one gap, so it is not real-time and runs in the
+    /// parallel suite.
+    #[test]
+    fn upstream_drops_count_as_sender_gaps() {
+        let opts = LiveOptions {
+            audio_channels: 0,
+            ..LiveOptions::default()
+        };
+        let (mut input, h) = LiveInput::new(None, opts);
+        h.select_test(&format!(
+            "videotestsrc is-live=true ! video/x-raw,format=UYVY,width=1920,height=1080,framerate=60000/1001 ! identity drop-probability=0.5 ! {TEST_SINK_VIDEO}"
+        ))
+        .unwrap();
+        let mut b = Bufs::new(0);
+        let mut next = Instant::now();
+        let t = Instant::now();
+        while h.counts().sender_gaps == 0 && t.elapsed() < Duration::from_secs(10) {
+            tick(&mut input, &mut b, &mut next);
+        }
+        let c = h.counts();
+        println!("upstream drops: {c:?}");
+        assert!(c.sender_gaps >= 1 && c.frames >= 1, "{c:?}");
     }
 
     /// Feeds `frames` host frames of mono audio stamped from grid index
