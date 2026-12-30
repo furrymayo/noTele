@@ -111,9 +111,10 @@ impl FileInput {
         convert
             .link(&sink)
             .map_err(|e| IoError::Device(format!("linking videoconvert: {e}")))?;
-        if let Some(t) = &trace {
-            attach_file_probes(t, &src, &decode, &convert)?;
-        }
+        let selection = match &trace {
+            Some(t) => Some(attach_file_probes(t, &src, &decode, &convert)?),
+            None => None,
+        };
 
         // Software decoders only: skip any factory whose class says
         // Hardware, so a file decodes to the same samples on every host.
@@ -200,6 +201,12 @@ impl FileInput {
                 && let Some(sinkpad) = convert.static_pad("sink")
                 && !sinkpad.is_linked()
             {
+                // The trace's probes follow this stream only (review S3),
+                // decided before the first of its buffers reaches
+                // videoconvert.
+                if let Some(sel) = &selection {
+                    sel.decide(pad);
+                }
                 // A failed link surfaces as a not-linked error on the bus.
                 let _ = pad.link(&sinkpad);
                 return;
@@ -347,12 +354,18 @@ impl FileInput {
 /// The file pipeline's trace probes (D-069 b). `filesrc` and
 /// `videoconvert` are ours; the demuxer and the decoder appear inside
 /// `decodebin` while it autoplugs and are found by their element class.
+/// Every demuxer source pad and every decoder is a candidate; only those
+/// carrying the stream that reaches `videoconvert` record (review S3), told
+/// by the stream id of their `stream-start` event once FileInput links that
+/// stream ([`Selection::decide`]). Until then a candidate holds its records
+/// (non-RT GStreamer threads only) and then pushes them, with their own
+/// times and threads, or drops them.
 fn attach_file_probes(
     t: &Trace,
     src: &gst::Element,
     decode: &gst::Element,
     convert: &gst::Element,
-) -> Result<(), IoError> {
+) -> Result<Arc<Selection>, IoError> {
     let pad = |e: &gst::Element, name: &str| {
         e.static_pad(name)
             .ok_or_else(|| IoError::Device(format!("{} has no {name} pad", e.name())))
@@ -363,19 +376,25 @@ fn attach_file_probes(
         TraceStage::Read,
         ProbeA::Offset,
         None,
-        "the demuxer's thread (it pulls)",
+        "the demuxer's thread (it pulls); every track of the file is read through it",
     );
-    // A decoder appears before any buffer reaches videoconvert; until one
-    // has, decodebin's output (videoconvert's input) stands for `dec_out`,
-    // which is what a raw stream (no decoder) keeps.
-    let has_decoder = Arc::new(AtomicBool::new(false));
+    // decodebin's output (videoconvert's input) stands for `dec_out` when
+    // the delivered stream has no decoder (raw video): decided with the
+    // stream, before its first buffer gets here.
+    let not_raw = Arc::new(AtomicBool::new(true));
+    let sel = Arc::new(Selection {
+        trace: t.clone(),
+        candidates: Mutex::new(Vec::new()),
+        not_raw: Arc::clone(&not_raw),
+        decided: AtomicBool::new(false),
+    });
     add_trace_probe(
         &pad(convert, "sink")?,
         t,
         TraceStage::DecOut,
         ProbeA::Pts,
-        Some(Arc::clone(&has_decoder)),
-        "decodebin's output, recorded only while no decoder is in the pipeline (raw video)",
+        Some(Arc::clone(&not_raw)),
+        "decodebin's output, recorded only when the delivered stream has no decoder (raw video)",
     );
     add_trace_probe(
         &pad(convert, "src")?,
@@ -385,7 +404,7 @@ fn attach_file_probes(
         None,
         "the appsink's arrival",
     );
-    let tc = t.clone();
+    let sc = Arc::clone(&sel);
     decode
         .downcast_ref::<gst::Bin>()
         .ok_or_else(|| IoError::Device("decodebin is not a bin".into()))?
@@ -395,23 +414,173 @@ fn attach_file_probes(
             };
             let k = klass(&f);
             if k.contains("Demuxer") {
-                let td = tc.clone();
+                let sd = Arc::clone(&sc);
                 element.connect_pad_added(move |_, pad| {
-                    if pad.name().starts_with("video") {
-                        add_trace_probe(pad, &td, TraceStage::Demux, ProbeA::Pts, None, "");
+                    if pad.direction() == gst::PadDirection::Src {
+                        sd.candidate(pad, TraceStage::Demux);
                     }
                 });
             } else if k.contains("Decoder") && !element.is::<gst::Bin>() {
-                has_decoder.store(true, Ordering::Relaxed);
                 if let Some(p) = element.static_pad("sink") {
-                    add_trace_probe(&p, &tc, TraceStage::DecIn, ProbeA::Pts, None, "");
+                    sc.candidate(&p, TraceStage::DecIn);
                 }
                 if let Some(p) = element.static_pad("src") {
-                    add_trace_probe(&p, &tc, TraceStage::DecOut, ProbeA::Pts, None, "");
+                    sc.candidate(&p, TraceStage::DecOut);
                 }
             }
         });
-    Ok(())
+    Ok(sel)
+}
+
+/// A candidate's decision.
+const UNDECIDED: u8 = 0;
+const TAKEN: u8 = 1;
+const REFUSED: u8 = 2;
+/// Records a candidate holds before the decision; more are lost (counted).
+const HELD_MAX: usize = 256;
+
+/// A record held until its stream is decided: (time, thread, a, b).
+type Held = (u64, u32, u64, u64);
+
+/// One probe on a demuxer or decoder pad that may or may not carry the
+/// delivered stream.
+struct Candidate {
+    pad: glib::WeakRef<gst::Pad>,
+    stage: TraceStage,
+    owner: String,
+    state: std::sync::atomic::AtomicU8,
+    /// Records before the decision, and how many did not fit.
+    held: Mutex<(Vec<Held>, u64)>,
+}
+
+/// The trace's choice of stream (review S3); see [`attach_file_probes`].
+pub(crate) struct Selection {
+    trace: Trace,
+    candidates: Mutex<Vec<Arc<Candidate>>>,
+    /// The videoconvert-sink probe's gate: `true` = do not record. Starts
+    /// `true`; cleared when the delivered stream has no decoder.
+    not_raw: Arc<AtomicBool>,
+    decided: AtomicBool,
+}
+
+impl Selection {
+    /// A probe on `pad` that records `stage` for the delivered stream only.
+    fn candidate(self: &Arc<Self>, pad: &gst::Pad, stage: TraceStage) {
+        let owner = pad
+            .parent_element()
+            .map(|e| {
+                let f = e
+                    .factory()
+                    .map(|f| f.name().to_string())
+                    .unwrap_or_default();
+                format!("{}:{} ({f})", e.name(), pad.name())
+            })
+            .unwrap_or_else(|| pad.name().to_string());
+        let cand = Arc::new(Candidate {
+            pad: pad.downgrade(),
+            stage,
+            owner: owner.clone(),
+            state: std::sync::atomic::AtomicU8::new(if self.decided.load(Ordering::Acquire) {
+                REFUSED
+            } else {
+                UNDECIDED
+            }),
+            held: Mutex::new((Vec::new(), 0)),
+        });
+        if let Ok(mut c) = self.candidates.lock() {
+            c.push(Arc::clone(&cand));
+        }
+        let t = self.trace.clone();
+        crate::trace::count_probe();
+        let c = Arc::clone(&cand);
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let Some(b) = info.buffer() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let a = b.pts().map_or(u64::MAX, |p| p.nseconds());
+            let size = b.size() as u64;
+            match c.state.load(Ordering::Acquire) {
+                TAKEN => t.record(c.stage, a, size),
+                REFUSED => {}
+                _ => {
+                    // Under the lock the decision cannot slip in between.
+                    if let Ok(mut h) = c.held.lock() {
+                        match c.state.load(Ordering::Acquire) {
+                            TAKEN => t.record(c.stage, a, size),
+                            REFUSED => {}
+                            _ if h.0.len() < HELD_MAX => {
+                                h.0.push((t.now(), t.caller_tid(), a, size))
+                            }
+                            _ => h.1 += 1,
+                        }
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+        self.trace.note(format!(
+            "probe {} candidate: {owner}; records only if its stream is the one delivered",
+            stage.name()
+        ));
+    }
+
+    /// `pad` (decodebin's source pad being linked to videoconvert) carries
+    /// the delivered stream: every candidate on the same stream id records
+    /// (its held records first), every other is refused, and the
+    /// raw-video fallback is on when no decoder carries it.
+    fn decide(&self, pad: &gst::Pad) {
+        let id = pad.stream_id().or_else(|| {
+            pad.downcast_ref::<gst::GhostPad>()
+                .and_then(|g| g.target())
+                .and_then(|p| p.stream_id())
+        });
+        let cands = self
+            .candidates
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let mut taken = Vec::new();
+        let mut decoder = false;
+        for c in &cands {
+            let mine = match (&id, c.pad.upgrade().and_then(|p| p.stream_id())) {
+                (Some(want), Some(have)) => *want == have,
+                // Without stream ids nothing can be told apart: record all.
+                _ => id.is_none(),
+            };
+            if let Ok(mut h) = c.held.lock() {
+                c.state
+                    .store(if mine { TAKEN } else { REFUSED }, Ordering::Release);
+                if mine {
+                    for (t, tid, a, b) in h.0.drain(..) {
+                        self.trace.record_at(c.stage, t, tid, a, b);
+                    }
+                    if h.1 > 0 {
+                        self.trace.note(format!(
+                            "{}: {} records before the stream was decided did not fit ({HELD_MAX} held) and are lost",
+                            c.owner, h.1
+                        ));
+                    }
+                } else {
+                    h.0.clear();
+                }
+            }
+            if mine {
+                decoder |= c.stage == TraceStage::DecIn;
+                taken.push(format!("{} on {}", c.stage.name(), c.owner));
+            }
+        }
+        self.decided.store(true, Ordering::Release);
+        // The videoconvert-sink probe's gate: off (record) only for raw video.
+        self.not_raw.store(decoder, Ordering::Release);
+        self.trace.note(match &id {
+            Some(id) => format!(
+                "selected stream: {id}; {}{}",
+                if taken.is_empty() { "no demux or decoder probe on it".to_owned() } else { taken.join(", ") },
+                if decoder { "" } else { "; no decoder (raw video): dec_out is decodebin's output" }
+            ),
+            None => "selected stream: no stream id on decodebin's pad; demux and decoder probes are not filtered (every stream recorded)".to_owned(),
+        });
+    }
 }
 
 impl Drop for FileInput {

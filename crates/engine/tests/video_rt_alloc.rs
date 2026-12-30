@@ -719,7 +719,7 @@ mod video {
         assert!(count("pull") >= frames);
         assert!(text.contains(",notele-cap\n"));
         assert!(
-            text.contains("# probe dec_in: avdec_prores"),
+            text.contains("# probe dec_in candidate: avdec_prores"),
             "{text:.2000}"
         );
         assert!(text.lines().last().unwrap_or("").starts_with("# end: "));

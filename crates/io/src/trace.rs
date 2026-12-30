@@ -476,6 +476,30 @@ impl Trace {
         });
     }
 
+    /// The calling thread's id, as [`Trace::record`] stamps it (registers
+    /// the thread on first use). For a record made later on its behalf
+    /// ([`Trace::record_at`]).
+    #[cfg_attr(not(feature = "file"), allow(dead_code))]
+    pub(crate) fn caller_tid(&self) -> u32 {
+        self.cached_tid()
+    }
+
+    /// A record of `stage` made at `mono_ns` by thread `tid`, pushed now:
+    /// a probe that held it until it knew whether its stream was the one
+    /// delivered (review S3). The stage's seq is given now.
+    #[cfg_attr(not(feature = "file"), allow(dead_code))]
+    pub(crate) fn record_at(&self, stage: TraceStage, mono_ns: u64, tid: u32, a: u64, b: u64) {
+        let seq = self.inner.stage_seq[stage.index()].fetch_add(1, Ordering::Relaxed);
+        self.push(TraceRecord {
+            mono_ns,
+            tid,
+            stage,
+            seq,
+            a,
+            b,
+        });
+    }
+
     /// The calling thread's id: from the thread-local cache, or registered
     /// now under the name the kernel or std knows it by (the first record
     /// of a GStreamer thread).

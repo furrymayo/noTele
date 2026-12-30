@@ -382,9 +382,123 @@ fn traced_file_input_records_every_stage() {
             notes.contains("probe conv: convert:src (videoconvert)"),
             "{notes}"
         );
-        assert!(notes.contains("probe demux: qtdemux"), "{notes}");
+        assert!(notes.contains("probe demux candidate: qtdemux"), "{notes}");
+        assert!(notes.contains("# selected stream: "), "{notes}");
+        assert_eq!(notes.contains("dec_out is decodebin's output"), raw, "{notes}");
     }
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review S3: a file with streams besides the one FileInput delivers. The
+/// trace's demux, dec_in and dec_out records must be the delivered video
+/// stream's alone: here raw v210, so no dec_in, and dec_out (decodebin's
+/// output) once per frame, PTS in order. `extra` are FFmpeg arguments for
+/// the other input and its stream (an AAC audio track, or a second,
+/// ProRes video track).
+fn traced_selected_stream_only(name: &str, extra_input: &str, extra_args: &[&str], need: &[&str]) {
+    use crate::trace::{Trace, TraceStage};
+    if !ffmpeg_present() {
+        assert!(
+            !ffmpeg_required(),
+            "NOTELE_REQUIRE_FFMPEG=1 but ffmpeg is not on PATH (scripts/bootstrap.sh)"
+        );
+        eprintln!("NOT RUN: {name}: ffmpeg not on PATH (bootstrap tier 2)");
+        return;
+    }
+    if let Some(m) = need.iter().find(|f| !element_available(f).unwrap_or(false)) {
+        eprintln!("NOT RUN: {name}: GStreamer has no {m}");
+        return;
+    }
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    fn mono() -> u64 {
+        T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+    const N: usize = 30;
+    let d = scratch(name);
+    let path = d.join(format!("{name}.mov"));
+    let st = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1920x1080:rate=60000/1001")
+        .args(["-f", "lavfi", "-i", extra_input])
+        .args(["-map", "0:v"])
+        .args(extra_args)
+        .args([
+            "-frames:v",
+            &N.to_string(),
+            "-pix_fmt",
+            "yuv422p10le",
+            "-c:v:0",
+            "v210",
+        ])
+        .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
+        .args(["-colorspace", "bt709", "-color_range", "tv"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(st.success(), "{name}: ffmpeg encode failed");
+    let trace = Trace::new(4096, mono);
+    trace.register_current_thread("test");
+    let mut input = FileInput::open_traced(&path, Some(trace.clone())).unwrap();
+    assert_eq!(read_all(&mut input, |_, _| {}).unwrap(), N as u64, "{name}");
+    drop(input);
+    let mut recs = Vec::new();
+    trace.drain(&mut recs);
+    let of = |s: TraceStage| {
+        recs.iter()
+            .filter(move |r| r.stage == s)
+            .collect::<Vec<_>>()
+    };
+    let n = |s: TraceStage| of(s).len();
+    eprintln!("{name}: {:?}", TraceStage::ALL.map(|s| (s.name(), n(s))));
+    assert_eq!(
+        n(TraceStage::Demux),
+        N,
+        "{name}: demux of the delivered stream only"
+    );
+    assert_eq!(
+        n(TraceStage::DecIn),
+        0,
+        "{name}: no decoder on the delivered (raw) stream"
+    );
+    assert_eq!(
+        n(TraceStage::DecOut),
+        N,
+        "{name}: decodebin's output of the delivered stream"
+    );
+    assert_eq!(n(TraceStage::Conv), N, "{name}");
+    for s in [TraceStage::Demux, TraceStage::DecOut, TraceStage::Conv] {
+        let pts: Vec<u64> = of(s).iter().map(|r| r.a).collect();
+        let want: Vec<u64> = (0..N as u64)
+            .map(|k| frame_pts_ns(k, FORMAT.rate))
+            .collect();
+        assert_eq!(
+            pts, want,
+            "{name}: {s:?} carries the delivered stream's frames, in order"
+        );
+    }
+    let notes = trace_notes(&trace, &d.join(format!("{name}.csv")));
+    assert!(notes.contains("# selected stream: "), "{notes}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn traced_raw_video_with_compressed_audio_records_the_video_only() {
+    traced_selected_stream_only(
+        "trace-raw-aac",
+        "sine=frequency=1000:sample_rate=48000:duration=0.4",
+        &["-map", "1:a", "-c:a", "aac"],
+        &["avdec_aac"],
+    );
+}
+
+#[test]
+fn traced_first_of_two_video_tracks_records_that_track_only() {
+    traced_selected_stream_only(
+        "trace-two-video",
+        "smptehdbars=size=1920x1080:rate=60000/1001",
+        &["-map", "1:v", "-c:v:1", "prores_ks", "-profile:v:1", "3"],
+        &["avdec_prores"],
+    );
 }
 
 /// Whether decodebin found no decoder for this file (raw video).
