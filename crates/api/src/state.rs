@@ -187,7 +187,9 @@ impl RtView {
                 let bad: Vec<String> = r
                     .threads
                     .iter()
-                    .filter(|t| t.outcome.is_bad())
+                    .filter(|t| {
+                        t.outcome.is_bad() || t.outcome == notele_ipc::rtmon::Outcome::Exited
+                    })
                     .take(4)
                     .map(|t| {
                         if t.detail.is_empty() {

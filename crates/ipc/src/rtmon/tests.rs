@@ -288,14 +288,17 @@ fn absence_reconnect_and_missing_after_5_s() {
 }
 
 /// Verification: a granted thread that no longer runs its grant is lost
-/// (external and own), and stays lost.
+/// (external and own); the process is incomplete until the regrant, which
+/// comes 20 s later (rtkit's canary demotes every real-time thread and
+/// keeps granting afterwards) and is logged as a transition.
 #[test]
-fn a_changed_read_back_is_lost() {
+fn a_lost_grant_is_asked_again_after_20_s_and_regranted() {
     let fake = FakeRt::new(PID);
     let regs = regs_granted(&fake);
     fake.spawn(501, "ndir:video");
-    let mut m = Monitor::new(core_cfg(false, &["ndir:video"]), PID, Some(ME), fake.now());
+    let mut m = Monitor::new(core_cfg(true, &["ndir:video"]), PID, Some(ME), fake.now());
     assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
+    fake.take_lines();
     // rtkit's canary demotes every real-time thread.
     fake.with(|s| {
         s.sched.insert(501, (0, 0));
@@ -306,15 +309,129 @@ fn a_changed_read_back_is_lost() {
     assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Lost));
     assert_eq!(outcome(&r, "notele-mix", 202), Some(Outcome::Lost));
     assert_eq!(r.state, State::Incomplete);
-    let n = fake.with(|s| s.requests.len());
-    fake.advance(RETRY_AFTER * 2);
-    let r = m.pass(&*fake, &regs).clone();
-    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Lost));
-    assert_eq!(
-        fake.with(|s| s.requests.len()),
-        n,
-        "a lost grant is not asked again"
+    let lines = fake.take_lines();
+    assert!(
+        lines.iter().any(|l| l.starts_with(
+            "notele-video: rt: thread ndir:video tid 501 lost - now runs policy 0 priority 0"
+        )),
+        "{lines:?}"
     );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("notele-video: rt: thread notele-mix tid 202 lost - ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("notele-video: rt: state incomplete - ")),
+        "{lines:?}"
+    );
+    let asked = |t: u64| fake.with(|s| s.requests.iter().filter(|(x, _)| *x == t).count());
+    let (a501, a202) = (asked(501), asked(202));
+    // Not before 20 s: still incomplete, nothing asked, nothing logged.
+    let mut t = Duration::ZERO;
+    while t + PERIOD < RETRY_AFTER {
+        fake.advance(PERIOD);
+        t += PERIOD;
+        assert_eq!(m.pass(&*fake, &regs).state, State::Incomplete, "at {t:?}");
+    }
+    assert_eq!((asked(501), asked(202)), (a501, a202));
+    assert!(fake.take_lines().is_empty());
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!((asked(501), asked(202)), (a501 + 1, a202 + 1));
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Granted));
+    assert_eq!(outcome(&r, "notele-mix", 202), Some(Outcome::Granted));
+    assert_eq!(r.state, State::Complete);
+    let lines = fake.take_lines();
+    assert_eq!(
+        lines,
+        vec![
+            "notele-video: rt: thread notele-mix tid 202 granted - rr 20 (asked again by the monitor)".to_owned(),
+            "notele-video: rt: thread ndir:video tid 501 granted - rr 19".to_owned(),
+            "notele-video: rt: state complete - policy rtkit, required; 4 granted".to_owned(),
+        ]
+    );
+}
+
+/// A lost grant asked again and refused stays incomplete (refused), and is
+/// asked again 20 s later.
+#[test]
+fn a_lost_grant_refused_again_stays_incomplete() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    fake.spawn(501, "ndir:conn");
+    let mut m = Monitor::new(core_cfg(true, &["ndir:conn"]), PID, Some(ME), fake.now());
+    assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
+    fake.with(|s| {
+        s.sched.insert(501, (0, 0));
+        s.sched.insert(203, (0, 0));
+        s.refuse_all = true;
+    });
+    fake.advance(PERIOD);
+    assert_eq!(m.pass(&*fake, &regs).state, State::Incomplete);
+    fake.advance(RETRY_AFTER);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Incomplete);
+    assert_eq!(outcome(&r, "ndir:conn", 501), Some(Outcome::Refused));
+    assert_eq!(outcome(&r, "notele-out", 203), Some(Outcome::Refused));
+    let n = fake.with(|s| s.requests.len());
+    fake.advance(RETRY_AFTER);
+    assert_eq!(m.pass(&*fake, &regs).state, State::Incomplete);
+    assert_eq!(fake.with(|s| s.requests.len()), n + 2, "asked again, both");
+}
+
+/// An own thread that ends while the process runs is a lost protected
+/// thread: incomplete, logged once. One that marked the end of its run
+/// first is not.
+#[test]
+fn an_own_thread_that_exits_is_incomplete() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    let ended: Vec<AtomicBool> = (0..3).map(|_| AtomicBool::new(false)).collect();
+    let mut m = Monitor::new(core_cfg(true, &[]), PID, Some(ME), fake.now());
+    assert_eq!(m.pass_with(&*fake, &regs, &ended).state, State::Complete);
+    fake.take_lines();
+    fake.end(202);
+    fake.advance(PERIOD);
+    let r = m.pass_with(&*fake, &regs, &ended).clone();
+    assert_eq!(outcome(&r, "notele-mix", 202), Some(Outcome::Exited));
+    assert_eq!(r.state, State::Incomplete);
+    assert!(
+        r.summary().contains("notele-mix tid 202 exited"),
+        "{}",
+        r.summary()
+    );
+    for _ in 0..4 {
+        fake.advance(PERIOD);
+        assert_eq!(m.pass_with(&*fake, &regs, &ended).state, State::Incomplete);
+    }
+    let lines = fake.take_lines();
+    assert_eq!(
+        lines,
+        vec![
+            "notele-video: rt: thread notele-mix tid 202 exited - the thread ended while the process runs: a protected thread is gone".to_owned(),
+            "notele-video: rt: state incomplete - policy rtkit, required; 2 granted, 1 exited (notele-mix tid 202 exited)".to_owned(),
+        ]
+    );
+    // The end of a run: each thread marks it, then exits.
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    let mut m = Monitor::new(core_cfg(true, &[]), PID, Some(ME), fake.now());
+    assert_eq!(m.pass_with(&*fake, &regs, &ended).state, State::Complete);
+    for (i, tid) in [201, 202, 203].into_iter().enumerate() {
+        ended[i].store(true, Ordering::Release);
+        fake.end(tid);
+    }
+    fake.advance(PERIOD);
+    let r = m.pass_with(&*fake, &regs, &ended).clone();
+    assert!(
+        r.threads.iter().all(|t| t.outcome == Outcome::Exited),
+        "{r:?}"
+    );
+    assert_ne!(r.state, State::Incomplete);
 }
 
 /// A refused thread that still exists is asked again after 20 s, not

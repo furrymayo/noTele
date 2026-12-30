@@ -1479,6 +1479,16 @@ struct RtLink {
     fault: Option<Arc<FaultCell>>,
 }
 
+impl RtLink {
+    /// The thread ends its run on purpose: its exit is not a lost
+    /// protected thread to the RT monitor.
+    fn ended(&self) {
+        if let Some(s) = &self.slots {
+            s.ended(self.index);
+        }
+    }
+}
+
 /// Applies `[rt]` to the calling thread and registers the outcome with the
 /// RT monitor, which logs it at once and keeps checking it (D-075). A
 /// refusal stops the core only for `fifo` (and a pin or memory lock
@@ -1540,6 +1550,8 @@ fn capture_thread(
     sh.finish_capture(n);
     if r.is_err() {
         sh.fail();
+    } else {
+        link.ended();
     }
     r.map(|()| setup)
 }
@@ -1557,6 +1569,8 @@ fn mix_thread(
     rt::unmark_current_thread_rt();
     if r.is_err() {
         sh.fail();
+    } else {
+        link.ended();
     }
     r.map(|()| setup)
 }
@@ -1715,6 +1729,7 @@ fn output_thread(
         sh.state.store(state::STOPPED, Ordering::Release);
     }
     p.beat(&sh, None);
+    link.ended();
     Ok((p.sink, setup))
 }
 

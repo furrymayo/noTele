@@ -24,16 +24,23 @@
 //! - **Verification**: every pass reads each granted thread's policy and
 //!   real-time priority back from `/proc/self/task/<tid>/stat` and marks it
 //!   `lost` when it no longer runs what was granted (`rtkit`'s canary can
-//!   demote; so can anything else). A lost grant is not asked again: a
-//!   demotion means something is starving the host, and the restart that
-//!   fixes the report is the operator's call.
+//!   demote; so can anything else). A lost grant is asked again after
+//!   [`RETRY_AFTER`], like a refused one (own threads through `rtkit`
+//!   only): the canary demotes every real-time thread when it sees
+//!   starvation and keeps granting afterwards, so waiting for a restart
+//!   would cost the core a video gap to air again. The process stays
+//!   `incomplete` until the regrant.
+//! - **Own threads that end**: an own thread that exits while the process
+//!   runs is a protected thread gone, and the process is `incomplete`; one
+//!   that marked the end of its run first ([`RtSlots::ended`]: the end of
+//!   the input, a stop) is not.
 //! - **Names** never seen within [`FIRST_SEEN_WITHIN`] of the monitor's
 //!   start, or seen and then absent for [`ABSENT_FOR`], are `missing`;
 //!   inside those windows they are `pending` and the process is `starting`.
 //!
 //! The process's state is `off` (nothing requested), `starting`, `complete`
 //! (every requested grant held) or `incomplete` (any missing, refused or
-//! lost). It is never `complete` while a requested thread lacks its grant.
+//! lost, or an own thread gone). It is never `complete` while a requested thread lacks its grant.
 //! The monitor logs every per-thread and per-process transition once, with
 //! the stable prefixes `<process>: rt: thread ...` and `<process>: rt:
 //! state ...`, and repeats an `incomplete` state every [`REMINDER_EVERY`].
@@ -318,7 +325,7 @@ impl RtReport {
         let bad: Vec<String> = self
             .threads
             .iter()
-            .filter(|t| t.outcome.is_bad())
+            .filter(|t| t.outcome.is_bad() || t.outcome == Outcome::Exited)
             .map(|t| format!("{} tid {} {}", t.name, t.tid, t.outcome.as_str()))
             .collect();
         if !bad.is_empty() {
@@ -717,6 +724,12 @@ struct OwnState {
     outcome: Outcome,
     detail: String,
     asked_at: Duration,
+    /// The scheduling can be asked again by the monitor (it alone was
+    /// refused, or the grant was lost).
+    sched_retry: bool,
+    /// The thread marked its end ([`RtSlots::ended`]) before it exited:
+    /// the end of the run, not a lost thread.
+    ended_ok: bool,
 }
 
 #[derive(Debug)]
@@ -765,6 +778,8 @@ impl Monitor {
             .iter()
             .map(|_| OwnState {
                 reg: None,
+                sched_retry: false,
+                ended_ok: false,
                 outcome: Outcome::Pending,
                 detail: "not registered yet".to_owned(),
                 asked_at: now,
@@ -825,6 +840,16 @@ impl Monitor {
     /// One pass: limits, own threads, external threads, the fault, then the
     /// report and its log lines. Returns the report.
     pub fn pass(&mut self, sys: &dyn RtSys, regs: &[OnceLock<OwnReg>]) -> &RtReport {
+        self.pass_with(sys, regs, &[])
+    }
+
+    /// [`Monitor::pass`] with the own threads' end marks ([`RtSlots::ended`]).
+    pub fn pass_with(
+        &mut self,
+        sys: &dyn RtSys,
+        regs: &[OnceLock<OwnReg>],
+        ended: &[AtomicBool],
+    ) -> &RtReport {
         let now = sys.now();
         if self.cfg.policy == Policy::Rtkit {
             match sys.ensure_rt_time() {
@@ -853,7 +878,7 @@ impl Monitor {
                 ),
             );
         }
-        self.own_pass(sys, regs, now);
+        self.own_pass(sys, regs, ended, now);
         let exited = self.external_pass(sys, now);
         self.fault_pass(sys);
         let report = self.snapshot(now, exited, xcpu);
@@ -862,7 +887,13 @@ impl Monitor {
         &self.last
     }
 
-    fn own_pass(&mut self, sys: &dyn RtSys, regs: &[OnceLock<OwnReg>], now: Duration) {
+    fn own_pass(
+        &mut self,
+        sys: &dyn RtSys,
+        regs: &[OnceLock<OwnReg>],
+        ended: &[AtomicBool],
+        now: Duration,
+    ) {
         let kernel = self.cfg.policy.kernel();
         for (i, st) in self.own.iter_mut().enumerate() {
             let want = self.cfg.own.get(i).map_or(0, |s| s.want);
@@ -876,6 +907,7 @@ impl Monitor {
                         };
                         st.detail = r.detail.clone();
                         st.asked_at = now;
+                        st.sched_retry = !r.sched_ok && r.others_ok;
                         st.reg = Some(r.clone());
                     }
                     None => {
@@ -891,6 +923,22 @@ impl Monitor {
                 }
             }
             let Some(reg) = st.reg.clone() else { continue };
+            if st.outcome == Outcome::Exited {
+                continue;
+            }
+            // An own thread that ends while the process runs is a lost
+            // protected thread (incomplete), unless it marked the end of
+            // its run first.
+            if reg.tid != 0 && !sys.tid_exists(reg.tid) {
+                st.ended_ok = ended.get(i).is_some_and(|e| e.load(Ordering::Acquire));
+                st.outcome = Outcome::Exited;
+                st.detail = if st.ended_ok {
+                    "ended with the run".to_owned()
+                } else {
+                    "the thread ended while the process runs: a protected thread is gone".to_owned()
+                };
+                continue;
+            }
             let (Some(k), true) = (kernel, reg.tid != 0 && want > 0) else {
                 continue;
             };
@@ -899,30 +947,24 @@ impl Monitor {
                     Ok((p, q)) if p == k && q == want => {}
                     Ok((p, q)) => {
                         st.outcome = Outcome::Lost;
+                        st.asked_at = now;
+                        st.sched_retry = true;
                         st.detail = format!(
                             "now runs policy {p} priority {q}, was granted policy {k} priority {want}"
                         );
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        st.outcome = Outcome::Exited;
-                        st.detail = "the thread ended".to_owned();
-                    }
                     Err(_) => {}
                 },
-                // A refused scheduling (and nothing else refused) is asked
-                // again by the monitor, through rtkit only.
-                Outcome::Refused
+                // A refused scheduling (and nothing else refused) or a lost
+                // grant is asked again by the monitor, through rtkit only:
+                // rtkit's canary demotes every real-time thread when it sees
+                // starvation and keeps granting afterwards.
+                Outcome::Refused | Outcome::Lost
                     if self.cfg.policy == Policy::Rtkit
-                        && !reg.sched_ok
-                        && reg.others_ok
+                        && st.sched_retry
                         && now.saturating_sub(st.asked_at) >= RETRY_AFTER =>
                 {
                     st.asked_at = now;
-                    if !sys.tid_exists(reg.tid) {
-                        st.outcome = Outcome::Exited;
-                        st.detail = "the thread ended".to_owned();
-                        continue;
-                    }
                     let (o, d) = ask(sys, reg.tid, want, None);
                     st.outcome = o;
                     st.detail = if o == Outcome::Granted {
@@ -974,12 +1016,17 @@ impl Monitor {
                         Ok((p, q)) if p == SCHED_RR && q == want => {}
                         Ok((p, q)) => {
                             e.outcome = Outcome::Lost;
+                            e.asked_at = now;
                             e.detail =
                                 format!("now runs policy {p} priority {q}, was granted rr {want}");
                         }
                         Err(_) => {}
                     },
-                    Outcome::Refused if now.saturating_sub(e.asked_at) >= RETRY_AFTER => {
+                    // A refused thread, or a lost grant (rtkit's canary
+                    // demotes on starvation and grants again afterwards).
+                    Outcome::Refused | Outcome::Lost
+                        if now.saturating_sub(e.asked_at) >= RETRY_AFTER =>
+                    {
                         let (o, d) = ask(sys, t.tid, want, Some(t.policy));
                         e.outcome = o;
                         e.detail = d;
@@ -1110,9 +1157,13 @@ impl Monitor {
             }
         }
         threads.extend(exited);
+        let own_lost = self
+            .own
+            .iter()
+            .any(|o| o.outcome == Outcome::Exited && !o.ended_ok);
         let state = if self.cfg.own.is_empty() && self.names.is_empty() {
             State::Off
-        } else if threads.iter().any(|t| t.outcome.is_bad()) {
+        } else if own_lost || threads.iter().any(|t| t.outcome.is_bad()) {
             State::Incomplete
         } else if threads.iter().any(|t| t.outcome == Outcome::Pending) {
             State::Starting
@@ -1218,6 +1269,7 @@ fn ask(sys: &dyn RtSys, tid: u64, want: u32, policy: Option<u32>) -> (Outcome, S
 
 struct Shared {
     regs: Vec<OnceLock<OwnReg>>,
+    ended: Vec<AtomicBool>,
     latest: Mutex<RtReport>,
     stop: AtomicBool,
     thread: OnceLock<std::thread::Thread>,
@@ -1265,6 +1317,15 @@ impl RtSlots {
         }
     }
 
+    /// Own thread `index` (the calling thread) ends its run on purpose
+    /// (the end of the input, a stop): its exit is not a lost thread. One
+    /// atomic store; call right before the thread returns.
+    pub fn ended(&self, index: usize) {
+        if let Some(e) = self.0.ended.get(index) {
+            e.store(true, Ordering::Release);
+        }
+    }
+
     /// The newest report (non-real-time readers only).
     pub fn latest(&self) -> RtReport {
         match self.0.latest.lock() {
@@ -1290,11 +1351,13 @@ impl RtMonitor {
         subscriber: Option<mpsc::Sender<RtReport>>,
     ) -> io::Result<RtMonitor> {
         let regs = cfg.own.iter().map(|_| OnceLock::new()).collect();
+        let ended = cfg.own.iter().map(|_| AtomicBool::new(false)).collect();
         let initial = Monitor::new(cfg.clone(), sys.pid(), None, sys.now())
             .report()
             .clone();
         let shared = Arc::new(Shared {
             regs,
+            ended,
             latest: Mutex::new(initial),
             stop: AtomicBool::new(false),
             thread: OnceLock::new(),
@@ -1342,7 +1405,7 @@ fn run(cfg: MonitorConfig, sh: &Shared, mut subscriber: Option<mpsc::Sender<RtRe
     let mut sent_at: Option<Duration> = None;
     let mut sent: Option<RtReport> = None;
     while !sh.stop.load(Ordering::Acquire) {
-        let r = m.pass(sys, &sh.regs).clone();
+        let r = m.pass_with(sys, &sh.regs, &sh.ended).clone();
         if let Ok(mut l) = sh.latest.lock() {
             *l = r.clone();
         }
