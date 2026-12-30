@@ -458,6 +458,82 @@ mod tests {
         }
     }
 
+    /// [`venue`] with a flat surface and every list that may be empty
+    /// empty (the second frozen schema-1 fixture).
+    fn venue_flat_empty() -> VenueFile {
+        let mut v = venue();
+        v.surface = SurfaceModel::Flat;
+        v.crown_fit.surface = SurfaceModel::Flat;
+        v.crown_fit.adopted = false;
+        v.survey_corrections.clear();
+        v.not_verifiable.clear();
+        v.fixed_poses.clear();
+        v.cameras.clear();
+        v.lenses.clear();
+        v.calibration.sources.clear();
+        v
+    }
+
+    /// FNV-1a 64 over the `Debug` text of a venue file's schema-1 fields.
+    fn venue_digest(v: &VenueFile) -> u64 {
+        let text = format!(
+            "{:?}",
+            (
+                &v.revision,
+                &v.written_by,
+                &v.sport,
+                &v.reference_sideline,
+                &v.surface,
+                &v.crown_fit,
+                &v.survey_corrections,
+                &v.not_verifiable,
+                &v.lenses,
+                &v.cameras,
+                &v.fixed_poses,
+                &v.calibration,
+            )
+        );
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in text.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Card MB-01 (docs/ACCEPTANCE.md T-PLANE, "Schema"): the schema-1
+    /// venue fixtures, frozen on main `93cd6b4` from [`venue`] and
+    /// [`venue_flat_empty`], parse to the recorded models (digests taken
+    /// there) and are written back byte for byte.
+    const GOLDEN_VENUES: [(&str, &str, u64); 2] = [
+        (
+            "venue-schema1-crown.toml",
+            include_str!("tests/venue-schema1-crown.toml"),
+            0x8770_f428_42d7_59de,
+        ),
+        (
+            "venue-schema1-flat-empty.toml",
+            include_str!("tests/venue-schema1-flat-empty.toml"),
+            0x50ed_8880_72d0_c90a,
+        ),
+    ];
+
+    #[test]
+    fn schema1_venue_fixtures_are_unchanged() {
+        let models = [venue(), venue_flat_empty()];
+        for ((name, text, want), model) in GOLDEN_VENUES.iter().zip(models) {
+            let v = VenueFile::parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(v, model, "{name}");
+            assert_eq!(
+                venue_digest(&v),
+                *want,
+                "{name}: got {:#018x}",
+                venue_digest(&v)
+            );
+            assert_eq!(v.to_toml().unwrap(), *text, "{name}: written back");
+        }
+    }
+
     #[test]
     fn venue_exact_round_trip_and_helpers() {
         let v = venue();
