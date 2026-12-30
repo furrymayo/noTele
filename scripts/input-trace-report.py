@@ -271,10 +271,17 @@ class Trace:
         pull; a stage the stream does not pass (dec_in for raw video) none."""
         runs = {r[5] for v in self.all_stage.values() for r in v} | set(self.sel_rows)
         self.selection = {}
+        # Sixth amendment (b): a trace with no declaration row at all (no
+        # probe or slot row: made before round 7) is read as before, its
+        # stage availability undeclared; in one that carries declarations,
+        # an NDI stage (still one stream) not declared attached is missing.
+        self.undeclared = not self.probes and not self.slot_stages
         for run in runs:
             if self.kind != "file" or self.run_cols.get(run, 15) == 15:
+                missing = [] if self.kind == "file" or self.undeclared else \
+                    [st for st in NDI_STAGES if not self.probes.get((run, st), False)]
                 self.selection[run] = {"status": "single", "slots": set(), "why": "one stream", "decoders": set(),
-                                       "decoder": None, "missing": []}
+                                       "decoder": None, "missing": missing}
                 continue
             rows = self.sel_rows.get(run, [])
             slots, ids, how, why, decs = set(), [], set(), "", set()
@@ -693,6 +700,12 @@ def report(tr, frames, args):
                            f"every depth and first stop that needs it reads {UNKNOWN_STAGE}")
         elif sel["status"] == "unknown":
             out.append(f"  run {run}: delivered stream UNKNOWN ({sel['why']}): every depth and first stop in it reads {UNKNOWN_SEL}")
+        elif sel["missing"]:
+            out.append(f"  run {run}: no probe for {', '.join(sel['missing'])} (refused, or not declared): "
+                       f"every first stop that needs it reads {UNKNOWN_STAGE}")
+    if tr.undeclared:
+        out.append("  stage availability undeclared (trace made before round 7): no probe or slot row says which "
+                   "stages were traced; read as before, from the records alone")
     j["other_streams"] = []
     for (run, slot), counts in sorted(tr.others.items()):
         info = tr.streams.get((run, slot), {})
@@ -803,8 +816,8 @@ def report(tr, frames, args):
             miss = sorted({m for s in stages for m in tr.stages_missing(s["run"])})
             ev["first_stopped_unknown"] = "stage not traced"
             ev["stages_not_traced"] = miss
-            out.append(f"  stopped first: {UNKNOWN_STAGE}; the selected stream has no probe for {', '.join(miss)}, "
-                       "and that stage may be the one that stopped")
+            out.append(f"  stopped first: {UNKNOWN_STAGE}; the {'selected stream' if tr.kind == 'file' else 'trace'} "
+                       f"has no probe for {', '.join(miss)}, and that stage may be the one that stopped")
             occ = [(lbl, in_flight(tr, t)) for lbl, t in (("at the window's start", e["w0"]), ("mid-window", (e["w0"] + e["w1"]) // 2), ("at its end", e["w1"]))]
             if occ[0][1] is not None:
                 ev["in_flight"] = {lbl: o for lbl, o in occ}

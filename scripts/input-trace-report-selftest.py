@@ -223,6 +223,28 @@ def tagged(lines, sel=("0", "vid"), other=None, id_late=False, decoder="0", slot
     return out[:i] + meta + out[i:]
 
 
+def ndi16(probes=None):
+    """A 16-column NDI trace as the round-8 writer makes it: empty stream
+    column, a probe row per stage of `probes` ({stage: 1 attached, 0
+    refused}; default all four attached), no selected row; recv, demux and
+    sink on the receiver's thread every period (a refused stage writes
+    none) with a 120 ms gap at 1 s, pull every period on the capture
+    thread."""
+    probes = {"recv": 1, "demux": 1, "sink": 1, "pull": 1} if probes is None else probes
+    nd = ["# notele input trace (D-069); pid 3", HEAD + ",stream"] + [f"{T0},0,probe,0,{a},,,,,,,,,,{st}," for st, a in probes.items()]
+    nd += [f"# probe {st} on source:src: refused by GStreamer" for st, a in probes.items() if not a]
+    t, k = T0, 0
+    while t < T0 + 2_000_000_000:
+        if not (T0 + 1_000_000_000 < t < T0 + 1_120_000_000):
+            for st, dt in (("recv", 0), ("demux", 50_000), ("sink", 60_000)):
+                if probes.get(st, 1):
+                    nd.append(rec(t + dt, 201, st, k, k * P, 4) + ",")
+            k += 1
+        nd.append(rec(t + 10_000, 203, "pull", k, 2 | (1 << 32), 0) + ",")
+        t += P
+    return nd
+
+
 def write(d, name, lines, frames=None):
     p = os.path.join(d, name)
     with open(p, "w") as f:
@@ -693,22 +715,40 @@ def main():
         first = itr.analyse_window(tr, T0 + 8_000_000_000, T0 + 8_400_000_000, 8)[1]
         check(tr.kind == "file" and tr.selection[1]["status"] == "single" and isinstance(first, dict) and first["stage"] == "read",
               f"legacy 15-column file trace: one stream, read first ({tr.kind}, {tr.selection[1]['status']})")
-        nd = ["# notele input trace (D-069); pid 3", HEAD + ",stream"] + [f"{T0},0,probe,0,1,,,,,,,,,,{st}," for st in ("recv", "sink", "demux")]
-        t, k = T0, 0
-        while t < T0 + 2_000_000_000:
-            if not (T0 + 1_000_000_000 < t < T0 + 1_120_000_000):
-                nd += [rec(t, 201, "recv", k, k * P, 4) + ",", rec(t + 50_000, 201, "demux", k, k * P, 4) + ",",
-                       rec(t + 60_000, 201, "sink", k, k * P, 4) + ","]
-                k += 1
-            nd.append(rec(t + 10_000, 203, "pull", k, 2 | (1 << 32), 0) + ",")
-            t += P
-        tp, _ = write(d, "ndi-16.csv", nd)
+        tp, _ = write(d, "ndi-16.csv", ndi16())
         tr = itr.Trace(tp)
         rc, out, j = run(tp)
         ev = (j or {}).get("events", [])
         check(tr.kind == "ndi" and tr.selection[1]["status"] == "single" and len(ev) == 1
               and (ev[0].get("first_stopped") or {}).get("stage") == "recv",
               f"a 16-column NDI trace with probe rows: NDI, recv first ({tr.kind}, {[(e.get('first_stopped') or {}).get('stage') for e in ev]})")
+
+        # --- sixth amendment (b), review r5 B1: stage availability applies
+        # to NDI traces too (still one stream). The reviewer's three: every
+        # stage declared attached (recv first, definite), recv refused and
+        # demux refused (no records of it: unknown, stage not traced); a
+        # round-7 NDI trace (recv, demux, sink declared, pull not) is unknown
+        # too; a trace with no declaration row at all (before round 7) is
+        # read as before and says its stage availability is undeclared.
+        for label, probes, want in (
+            ("all attached", {"recv": 1, "demux": 1, "sink": 1, "pull": 1}, "recv"),
+            ("recv refused", {"recv": 0, "demux": 1, "sink": 1, "pull": 1}, "recv"),
+            ("demux refused", {"recv": 1, "demux": 0, "sink": 1, "pull": 1}, "demux"),
+            ("pull undeclared (round 7)", {"recv": 1, "demux": 1, "sink": 1}, "pull"),
+            ("no declaration rows", {}, "recv"),
+        ):
+            tp, _ = write(d, "ndi-" + re.sub(r"[^a-z0-9]+", "-", label) + ".csv", ndi16(probes))
+            rc, out, j = run(tp)
+            ev = (j or {}).get("events", [])
+            fs = [(e.get("first_stopped") or {}).get("stage") for e in ev]
+            unk = [e.get("first_stopped_unknown") for e in ev]
+            if label in ("all attached", "no declaration rows"):
+                ok = len(ev) == 1 and fs == ["recv"] and (("stage availability undeclared (trace made before round 7)" in out)
+                                                          == (label == "no declaration rows"))
+            else:
+                ok = len(ev) == 1 and unk == ["stage not traced"] and ev[0].get("stages_not_traced") == [want]
+            definite = label in ("all attached", "no declaration rows")
+            check(ok, f"NDI, {label}: {'recv first' if definite else want + ' not traced, first stop unknown'} ({fs}, {unk}, {[e.get('stages_not_traced') for e in ev]})")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)
@@ -744,7 +784,9 @@ def main():
         lines.append("# end: x")
         tp, _ = write(d, "ndi.csv", lines)
         rc, out, j = run(tp)
-        check(rc == 0 and j and j["kind"] == "ndi" and j["arrival_stage"] == "sink", "ndi: read as an NDI trace")
+        check(rc == 0 and j and j["kind"] == "ndi" and j["arrival_stage"] == "sink"
+              and "stage availability undeclared (trace made before round 7)" in out,
+              "ndi: read as an NDI trace, its stage availability said undeclared")
         ev = j["events"] if j else []
         check(len(ev) == 1 and ev[0]["first_stopped"] and ev[0]["first_stopped"]["stage"] == "recv",
               f"ndi: one sink gap, recv stopped first ({[(e['what'], e['first_stopped'] and e['first_stopped']['stage']) for e in ev]})")

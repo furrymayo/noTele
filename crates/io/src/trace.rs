@@ -673,6 +673,16 @@ impl Trace {
         }
     }
 
+    /// The probe declarations not yet written (tests).
+    #[cfg(test)]
+    pub(crate) fn declared_probes_for_test(&self) -> Vec<(TraceStage, bool)> {
+        self.inner
+            .probes
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default()
+    }
+
     /// A line for the file's header (or, after the writer started, a `#`
     /// line at the next drain): which element a probe sits on, and the
     /// like. Not for a real-time thread.

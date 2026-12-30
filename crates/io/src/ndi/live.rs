@@ -816,6 +816,12 @@ impl LiveInput {
     pub fn new(initial: Option<SenderRef>, opts: LiveOptions) -> (LiveInput, SourceHandle) {
         let availability = availability();
         let selected = initial.as_ref().map(SenderRef::describe);
+        // `pull` is the capture call itself, recorded whenever the input has
+        // a trace: declared with the receiver's probes (D-069 sixth
+        // amendment b).
+        if let Some(t) = &opts.trace {
+            t.declare_probe(TraceStage::Pull, true);
+        }
         // Without NDI the selection is remembered and reported, not opened.
         let feed = match availability {
             Availability::Available { .. } => initial.map(Feed::Ndi),
@@ -1691,6 +1697,14 @@ mod tests {
         assert!(sinks.iter().all(|r| r.tid != me && r.tid == sinks[0].tid));
         assert!(sinks.windows(2).all(|w| w[1].a > w[0].a), "PTS advance");
         assert_eq!(of(TraceStage::Recv).count(), 0, "not NDI: no ndisrc");
+        // Sixth amendment (b): the capture's pull is declared with the
+        // probes, as on the file path.
+        let declared = trace.declared_probes_for_test();
+        assert!(
+            declared.contains(&(TraceStage::Pull, true))
+                && declared.contains(&(TraceStage::Sink, true)),
+            "{declared:?}"
+        );
     }
 
     #[test]
