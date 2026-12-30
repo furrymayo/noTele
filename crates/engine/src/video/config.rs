@@ -1018,6 +1018,12 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
     if let Some(item) = top.get("fault")
         && let Some(mut t) = Table::new(item, "fault", sink)
     {
+        // Reported with the file's other problems, not only as a rule
+        // after a clean parse: a file with any other problem still says
+        // that this build takes no faults (fault-inject-probe.sh).
+        if !cfg!(feature = "fault-inject") {
+            sink.at(item.span, "fault", notele_ipc::rtmon::FAULT_FEATURE_REFUSAL);
+        }
         if let Some((it, v)) = t.text("rt", sink) {
             match notele_ipc::rtmon::parse_core_fault(v) {
                 Ok(f) => cfg.fault.rt = Some(f),
@@ -1768,7 +1774,11 @@ dir = "target/notele-video/t"
         for (bad, want) in [
             (
                 "[fault]\nrt = \"out:spin:150\"\n",
-                "needs both rt and trigger",
+                if cfg!(feature = "fault-inject") {
+                    "needs both rt and trigger"
+                } else {
+                    "needs a build with --features fault-inject"
+                },
             ),
             (
                 "[fault]\nrt = \"gpu:spin:1\"\ntrigger = \"/t\"\n",
@@ -1790,5 +1800,19 @@ dir = "target/notele-video/t"
             assert!(e.contains(want), "{bad}: {e}");
         }
         assert_eq!(Config::default().fault, FaultConfig::default());
+        // Beside another problem of the file the refusal is still reported
+        // (scripts/hil/fault-inject-probe.sh relies on it).
+        let e = Config::from_toml_str(
+            "never_valid = 1\n[fault]\nrt = \"mix:sleep:1\"\ntrigger = \"/t\"\n",
+            "c.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("never_valid"), "{e}");
+        assert_eq!(
+            e.contains("needs a build with --features fault-inject"),
+            !cfg!(feature = "fault-inject"),
+            "{e}"
+        );
     }
 }
