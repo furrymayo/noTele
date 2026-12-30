@@ -2243,6 +2243,8 @@ All three PASSED their one idle round. Moving only the CPUs a thread runs on bro
 
 **Harness output selection:** `auto` chose `file` in file-cycle-a because its baseline judges output timing only, and with this encoder the output's timing passes while the render does not keep up (the file sink drops encoder frames off the output thread, D-041 b). On this host `auto` is close to a coin toss: one flagged frame in the baseline makes it choose `null`. D-073 records the proposed selection rule; it is not implemented here, and the D-071 proofs, which forced `null`, are unaffected.
 
+**Implemented by card t_370d0d6a (2026-12-30):** `auto` now also needs the render's layer used on at least 80 % of the baseline's output frames (D-073 a); under that figure it chooses `null`, and `output-kind.txt` and the summary give the share and the reason. A forced `--output-kind file` under that figure gets one `WARNING:` line in the summary (D-073 c). This changes the harness's choice of output and the labels only. No gate, threshold or round verdict changed, and nothing was run on the first-use workstation for it. The proof is `crash-test-report-selftest.py`, which passes on Python 3.9 and 3.15; 9 of its checks fail against `main`'s report.
+
 ## MB-01: surface planes in the engine (card MB-01, 2026-12-30; D-074)
 
 Built (docs/SPEC.md §4.1, §4.2, §8.4, §9.1 to §9.3, §9.5, §11.2; §21 keeps pointers):

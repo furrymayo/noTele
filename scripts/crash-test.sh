@@ -34,10 +34,14 @@
 #      evict.csv, stream only);
 #   3. a baseline: 60 s with no event and the output a ProRes HQ file in
 #      --out. With --output-kind auto (default): zero late or missed output
-#      frames and every case writes its output to a file (deleted after the
-#      case); otherwise the output is `null` and summary.txt says why. With
-#      --output-kind null or file, that is every case's output whatever the
-#      baseline said; the baseline's verdict is still recorded (D-071 h);
+#      frames and the render's layer used on at least 80 % of the output
+#      frames (D-073 a), and every case writes its output to a file
+#      (deleted after the case); otherwise the output is `null` and
+#      output-kind.txt and summary.txt say why. With --output-kind null or
+#      file, that is every case's output whatever the baseline said; the
+#      baseline's verdict is still recorded (D-071 h), and a forced file
+#      output whose baseline used the layer on under 80 % gets one warning
+#      line in summary.txt (D-073 c);
 #   4. every case: `systemctl --user start notele.target` (the GPU
 #      keep-alive and the go-live gate come up as units, never by hand),
 #      wait until control would accept TAKE, TAKE the logo through the
@@ -118,7 +122,12 @@
 #              baseline's verdict as before, then "forced: <kind>"), the
 #              manifest (output_kind, output_kind_source baseline or forced)
 #              and summary.txt (D-071 h: the first-use workstation's proofs
-#              use null, the output every earlier proof there used)
+#              use null, the output every earlier proof there used). auto
+#              picks file only when the baseline kept time and used the
+#              render's layer on at least 80 % of its output frames (D-073
+#              a: beside a file encoder that starves the render, a file
+#              output measures the host's CPU, not the crash); forced file
+#              under that figure: one WARNING line in summary.txt (D-073 c)
 #   --input    file (default): the looped clip above. ndi (D-069 f): every
 #              case on live NDI from scripts/hil/ndi-test-sender.py on this
 #              host, sending the same clip from memory (8-bit UYVY, looping),
@@ -1043,6 +1052,8 @@ log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1]));
 baseline_frames=$(( 90 * 60000 / 1001 ))
 run_case baseline "$baseline_frames" file || { log "crash-test: the baseline did not come up; see $out/cases/baseline"; exit 4; }
 kind=$(python3 "$repo/scripts/crash-test-report.py" baseline "$out/cases/baseline" || true)
+# Line 1 starts "file" only when the baseline kept time and the render's
+# layer was used on at least 80 % of its frames (D-073 a); "null" says why.
 case "$kind" in
   file*) out_kind=file ;;
   *) out_kind=null ;;
