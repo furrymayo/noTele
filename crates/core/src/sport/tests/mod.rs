@@ -7,6 +7,7 @@ mod expr;
 mod fuzz;
 mod golden;
 mod params;
+mod planes;
 mod presets;
 mod rules;
 

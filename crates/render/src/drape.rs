@@ -36,7 +36,7 @@
 
 use notele_core::camera::{CameraModel, Projection};
 use notele_core::conformance::ErrorStats;
-use notele_core::field::{ArcBand, ArcError, ArcSide, Surface};
+use notele_core::field::{ArcBand, ArcError, ArcSide, OutlineBand, OutlineError, Surface};
 use notele_core::geometry::{CameraPoint, FieldPoint, ImagePoint, Rotation, SurfacePoint};
 use notele_core::scene::{Anchor, Shape};
 use std::f64::consts::{PI, TAU};
@@ -88,6 +88,8 @@ pub enum ShapeError {
     /// The shape has curved edges, which [`outline`] cannot describe as a
     /// polygon; use [`shape_outline`].
     Curved,
+    /// An outline's polygon or width cannot make a band (SPEC §9.1).
+    Outline(OutlineError),
 }
 
 impl fmt::Display for ShapeError {
@@ -108,6 +110,7 @@ impl fmt::Display for ShapeError {
                 write!(f, "arc sweep must be non-zero and at most a full turn")
             }
             ShapeError::Curved => write!(f, "shape has curved edges; use shape_outline"),
+            ShapeError::Outline(e) => write!(f, "{e}"),
         }
     }
 }
@@ -161,10 +164,15 @@ pub struct ShapeOutline {
 }
 
 /// The field-frame placement of an anchor: `local -> field`.
+///
+/// On a surface plane the same formula places the shape in the plane's
+/// `(u, v)` (SPEC §9.1: the origin is `(u, v)`, the heading turns within
+/// the plane).
 fn placement(anchor: &Anchor) -> Result<impl Fn(SurfacePoint) -> SurfacePoint, ShapeError> {
     let Anchor::Field {
         origin,
         heading_rad,
+        ..
     } = *anchor
     else {
         return Err(ShapeError::AnchorNotDrawn);
@@ -287,7 +295,40 @@ pub fn shape_outline(anchor: &Anchor, shape: &Shape) -> Result<ShapeOutline, Sha
             };
             arc_outline(&band)
         }
+        Shape::Outline { vertices, width_m } => {
+            let band = OutlineBand::new(vertices, *width_m).map_err(ShapeError::Outline)?;
+            Ok(outline_band_outline(&band, &place))
+        }
     }
+}
+
+/// An outline band as one closed outline (step 1), the keyhole of a full
+/// ring with straight edges: the outer loop counter-clockwise from its
+/// first point all the way round (its first and last vertex coincide), a
+/// [`EdgeKind::Seam`] edge in to the inner loop, the inner loop clockwise
+/// all the way back and a second seam out, coincident with the first. The
+/// seams cancel in the even-odd fill, leaving the band; every loop edge is
+/// an outline edge (anti-aliased), bevels included.
+fn outline_band_outline(
+    band: &OutlineBand,
+    place: &impl Fn(SurfacePoint) -> SurfacePoint,
+) -> ShapeOutline {
+    let (o, i) = (&band.outer, &band.inner);
+    let mut out = ShapeOutline::default();
+    out.xy.extend(o.iter().map(|p| place(*p)));
+    out.xy.push(place(o[0]));
+    out.kinds
+        .extend(std::iter::repeat_n(EdgeKind::Outline, o.len()));
+    out.kinds.push(EdgeKind::Seam);
+    out.xy.push(place(i[0]));
+    out.xy.extend(i.iter().skip(1).rev().map(|p| place(*p)));
+    out.xy.push(place(i[0]));
+    out.kinds
+        .extend(std::iter::repeat_n(EdgeKind::Outline, i.len()));
+    out.kinds.push(EdgeKind::Seam);
+    out.curves = vec![EdgeCurve::Line; out.xy.len()];
+    debug_assert_eq!(out.xy.len(), out.kinds.len());
+    out
 }
 
 /// Pieces an arc edge of radius `r` over `sweep` radians is pre-subdivided

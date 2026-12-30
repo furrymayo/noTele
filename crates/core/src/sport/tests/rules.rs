@@ -100,7 +100,8 @@ fn initial_state_and_graphics() {
         los.anchor,
         Anchor::Field {
             origin: Default::default(),
-            heading_rad: 0.0
+            heading_rad: 0.0,
+            surface: Default::default(),
         }
     );
     match &los.shape {
@@ -633,7 +634,8 @@ fn arc_graphic_follows_state_and_keeps_its_signed_sweep() {
         g.anchor,
         Anchor::Field {
             origin: Default::default(),
-            heading_rad: 0.0
+            heading_rad: 0.0,
+            surface: Default::default(),
         }
     );
     // The band accessor normalises it.
@@ -721,7 +723,8 @@ fn value_display_and_types() {
     );
     assert_eq!(ValueType::Enum("d".into()).to_string(), "enumeration d");
     assert_eq!(Basis::Inferred.to_string(), "inferred");
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(READ_SCHEMA_VERSIONS, [1, 2]);
     let d = toy();
     assert_eq!(d.name(), "Toy lanes (test sport)");
     assert!(d.description().unwrap().contains("T-ONE-ENGINE"));

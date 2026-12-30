@@ -15,7 +15,7 @@
 //! file was given, an option is malformed or a file could not be read
 //! (`Err`).
 
-use notele_core::sport::{Basis, LoadOptions, SCHEMA_VERSION, SportDefinition, Value};
+use notele_core::sport::{Basis, LoadOptions, SportDefinition, Value};
 use std::io::Write;
 
 pub fn main(args: &[String]) -> Result<bool, String> {
@@ -156,8 +156,9 @@ fn summary(what: &str, d: &SportDefinition) -> String {
     let literal: Vec<_> = d.constants().iter().filter(|c| c.literal).collect();
     let count = |b: Basis| literal.iter().filter(|c| c.basis == Some(b)).count();
     let mut line = format!(
-        "ok {what}: {} (schema {SCHEMA_VERSION}): {} markings in {} families, {} state, {} derived, {} rule graphics, {} actions; {} literal constants ({} documented, {} inferred, {} choice)",
+        "ok {what}: {} (schema {}): {} markings in {} families, {} state, {} derived, {} rule graphics, {} actions; {} literal constants ({} documented, {} inferred, {} choice)",
         d.id(),
+        d.schema_version(),
         d.markings().len(),
         d.families().len(),
         d.state_names().count(),
@@ -183,6 +184,20 @@ fn summary(what: &str, d: &SportDefinition) -> String {
             } else {
                 params.join(", ")
             }
+        ));
+    }
+    if !d.planes().is_empty() {
+        // Schema 2 (card MB-01): the markings above are the ground's.
+        let unverified = d.families().iter().filter(|f| !f.verify).count();
+        line.push_str(&format!(
+            "; {} planes ({}), {} plane markings; {unverified} families calibration only (verify = false)",
+            d.planes().len(),
+            d.planes()
+                .iter()
+                .map(|p| format!("{} tilt {:.4} rad", p.id, p.tilt_rad))
+                .collect::<Vec<_>>()
+                .join(", "),
+            d.plane_markings().len()
         ));
     }
     line.push_str(&format!("; wrong_limit {:.4} m", d.wrong_limit_m()));

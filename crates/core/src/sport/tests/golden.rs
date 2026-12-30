@@ -16,11 +16,11 @@
 
 use super::{NCAA, NFHS, NFL, TOY, load};
 use crate::field::digest::field_digest;
-use crate::field::{Marking, SurfaceModel};
+use crate::field::{Marking, SurfaceModel, SurfaceRef};
 use crate::gate::WRONG_LINE_LIMIT_M;
 use crate::scene::{Anchor, Graphic};
 use crate::sport::graphics::GraphicsFile;
-use crate::sport::{GameState, LoadOptions, SportDefinition, Value};
+use crate::sport::{FrameConvention, GameState, LoadOptions, SportDefinition, Value};
 use std::collections::BTreeSet;
 
 pub(crate) const BASKETBALL: &str = include_str!("../../../../../data/sports/basketball.toml");
@@ -55,24 +55,46 @@ fn fnv(text: &str) -> u64 {
 }
 
 /// One marking as the derived `Debug` of a schema-1 marking printed it.
+/// Fields added by card MB-01 are printed only when they differ from their
+/// schema-1 default (`surface` ground, `verify` true), so a schema-1
+/// marking's text is unchanged.
 pub(crate) fn marking_text(m: &Marking) -> String {
+    let mut extra = String::new();
+    if m.surface != SurfaceRef::Ground {
+        extra.push_str(&format!(", surface: {:?}", m.surface));
+    }
+    if !m.verify {
+        extra.push_str(", verify: false");
+    }
     format!(
-        "Marking {{ id: {:?}, class: {:?}, label: {:?}, ordinal: {:?}, geometry: {:?} }}",
+        "Marking {{ id: {:?}, class: {:?}, label: {:?}, ordinal: {:?}{extra}, geometry: {:?} }}",
         m.id, m.class, m.label, m.ordinal, m.geometry
     )
 }
 
 /// One graphic as the derived `Debug` of a schema-1 graphic printed it.
+/// Fields added by card MB-01 are printed only when they differ from their
+/// schema-1 default (the anchor's `surface` ground, no `wrong_limit_m`).
 pub(crate) fn graphic_text(g: &Graphic) -> String {
     let anchor = match &g.anchor {
         Anchor::Field {
             origin,
             heading_rad,
-        } => format!("Field {{ origin: {origin:?}, heading_rad: {heading_rad:?} }}"),
+            surface,
+        } => {
+            let on = match surface {
+                SurfaceRef::Ground => String::new(),
+                other => format!(", surface: {other:?}"),
+            };
+            format!("Field {{ origin: {origin:?}, heading_rad: {heading_rad:?}{on} }}")
+        }
         other => format!("{other:?}"),
     };
+    let limit = g
+        .wrong_limit_m
+        .map_or(String::new(), |w| format!(", wrong_limit_m: {w:?}"));
     format!(
-        "Graphic {{ id: {:?}, anchor: {anchor}, plane: {:?}, shape: {:?}, style: {:?}, taken: {:?}, take_fade_frames: {:?} }}",
+        "Graphic {{ id: {:?}, anchor: {anchor}, plane: {:?}, shape: {:?}, style: {:?}, taken: {:?}, take_fade_frames: {:?}{limit} }}",
         g.id, g.plane, g.shape, g.style, g.taken, g.take_fade_frames
     )
 }
@@ -91,6 +113,17 @@ pub(crate) fn digest(d: &SportDefinition) -> u64 {
     }
     for (name, variants) in d.enums() {
         text.push_str(&format!("enum {name} = {variants:?}\n"));
+    }
+    // Card MB-01: present only in schema-2 files that use them.
+    if let FrameConvention::Stated { origin_note } = d.frame_convention() {
+        text.push_str(&format!("frame stated {origin_note:?}\n"));
+    }
+    for p in d.planes() {
+        text.push_str(&format!("{p:?}\n"));
+    }
+    for m in d.plane_markings() {
+        text.push_str(&marking_text(m));
+        text.push('\n');
     }
     fnv(&text)
 }
@@ -356,5 +389,49 @@ fn every_shipped_graphics_file_is_unchanged() {
             .map(|(n, p, d)| format!("(\"{n}\", \"{p}\", {d:#018x}),"))
             .collect::<Vec<_>>()
             .join("\n")
+    );
+}
+
+/// The digest functions above ignore a new field only at its schema-1
+/// default: a non-default value of each field card MB-01 added changes
+/// them (so the recorded digests can never be kept by hiding a change).
+#[test]
+fn non_default_new_fields_change_the_digest_text() {
+    use crate::field::PlaneId;
+    let d = load("toy-schema1.toml", TOY_SCHEMA1);
+    let m = d.markings()[0].clone();
+    let base = marking_text(&m);
+    let on_plane = Marking {
+        surface: SurfaceRef::Plane(PlaneId::new("face").unwrap()),
+        ..m.clone()
+    };
+    let no_verify = Marking {
+        verify: false,
+        ..m.clone()
+    };
+    assert_ne!(marking_text(&on_plane), base);
+    assert_ne!(marking_text(&no_verify), base);
+    assert_eq!(
+        marking_text(&m),
+        format!("{:?}", m).replace(", surface: Ground, verify: true", "")
+    );
+
+    let g = d.graphics(&d.initial_state(), &BTreeSet::new()).graphics[0].clone();
+    let base = graphic_text(&g);
+    let mut moved = g.clone();
+    if let Anchor::Field { surface, .. } = &mut moved.anchor {
+        *surface = SurfaceRef::Plane(PlaneId::new("face").unwrap());
+    }
+    let limited = Graphic {
+        wrong_limit_m: Some(0.05),
+        ..g.clone()
+    };
+    assert_ne!(graphic_text(&moved), base);
+    assert_ne!(graphic_text(&limited), base);
+    assert_eq!(
+        graphic_text(&g),
+        format!("{:?}", g)
+            .replace(", surface: Ground", "")
+            .replace(", wrong_limit_m: None", "")
     );
 }

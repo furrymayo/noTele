@@ -709,8 +709,10 @@ const IMAGE_ID: ImageId = ImageId(1);
 
 fn graphic(id: u32, shape: Shape, colour: Rgb709) -> Graphic {
     Graphic {
+        wrong_limit_m: None,
         id: GraphicId(id),
         anchor: Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(0.0, 0.0),
             heading_rad: 0.0,
         },

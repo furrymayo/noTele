@@ -5,8 +5,12 @@
 
 pub mod arc;
 pub mod digest;
+pub mod outline;
+pub mod plane;
 
 pub use arc::{ArcBand, ArcError, ArcSide};
+pub use outline::{OutlineBand, OutlineError};
+pub use plane::{PlaneError, PlaneId, SurfacePlane, SurfaceRef};
 
 use crate::geometry::{FieldPoint, FieldRay, SurfacePoint};
 use std::fmt;
@@ -54,6 +58,14 @@ pub trait Surface {
     /// grid). Where it is `Some`, it must equal `height_m` inside the
     /// venue's extent; the per-pixel unprojection is only used there.
     fn quadric(&self) -> Option<SurfaceQuadric> {
+        None
+    }
+
+    /// The surface plane `id` this surface carries (SPEC §4.2): a
+    /// [`FieldModel`] returns its planes; the bare ground models carry none
+    /// (the default), so a graphic on a plane is refused on them.
+    fn plane(&self, id: &PlaneId) -> Option<&SurfacePlane> {
+        let _ = id;
         None
     }
 }
@@ -465,6 +477,10 @@ impl Surface for FieldModel {
         self.extent.check().ok()?;
         self.surface.quadric()
     }
+
+    fn plane(&self, id: &PlaneId) -> Option<&SurfacePlane> {
+        FieldModel::plane(self, id)
+    }
 }
 
 /// The surface shape of one venue (SPEC §4.2). A flat field is
@@ -591,6 +607,12 @@ pub struct Marking {
     /// identical share a `label` and differ only in `ordinal`. `None` for
     /// unique markings.
     pub ordinal: Option<i32>,
+    /// On the ground or on a surface plane (SPEC §4.2, §9.1). On a plane
+    /// the geometry's `(x, y)` are the plane's `(u, v)`.
+    pub surface: SurfaceRef,
+    /// The live line verifier may sample it (SPEC §8.3). `false` for
+    /// markings that wear during play: they serve calibration only.
+    pub verify: bool,
     pub geometry: MarkingGeometry,
 }
 
@@ -604,7 +626,25 @@ pub struct FieldModel {
     pub venue_revision: u64,
     pub extent: FieldExtent,
     pub surface: SurfaceModel,
+    /// The markings on the ground (every `surface` is
+    /// [`SurfaceRef::Ground`]). Every consumer that assumes the ground
+    /// (synthetic rendering, the line verifier, annotation snapping, the
+    /// calibration solve) reads this list and only this list.
     pub markings: Vec<Marking>,
+    /// The surface planes (SPEC §4.2): the sport's, with any venue
+    /// overrides applied by id.
+    pub planes: Vec<SurfacePlane>,
+    /// The markings on planes, in plane coordinates (every `surface` is a
+    /// [`SurfaceRef::Plane`] naming one of `planes`). Kept apart from
+    /// `markings` so that no ground consumer can read one as ground.
+    pub plane_markings: Vec<Marking>,
+}
+
+impl FieldModel {
+    /// The surface plane with this id.
+    pub fn plane(&self, id: &PlaneId) -> Option<&SurfacePlane> {
+        self.planes.iter().find(|p| p.id == *id)
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 use super::error::Span;
 use super::expr::{Compiled, Node, Ty};
 use super::{Basis, Citation};
-use crate::field::MarkingClass;
+use crate::field::{MarkingClass, SurfaceRef};
 use crate::scene::{GraphicId, Plane};
 
 /// A compiled expression plus where it came from, so runtime and load-time
@@ -127,6 +127,10 @@ pub(crate) struct FamilyDef {
     pub when: Option<Comp>,
     pub ordinal: Option<Comp>,
     pub shape: FamilyShape,
+    /// Ground, or a plane whose `(u, v)` the shape is written in.
+    pub surface: SurfaceRef,
+    /// The live verifier may sample these markings (default true).
+    pub verify: bool,
     pub key: String,
     pub span: Span,
     pub id_span: Span,
@@ -214,6 +218,14 @@ pub(crate) enum TemplateShape {
         image: Option<Box<ImageComp>>,
     },
     Arc(Box<ArcComp>),
+    Outline(Box<OutlineTemplate>),
+}
+
+/// `shape = "outline"` (schema 2): the polygon and the band width.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OutlineTemplate {
+    pub vertices: Vec<PointComp>,
+    pub width: Comp,
 }
 
 /// `image = { id, x_min, x_max, y_min, y_max }` on an area (docs/SPEC.md
@@ -232,7 +244,16 @@ pub(crate) struct ImageComp {
 pub(crate) struct GraphicTemplate {
     pub id: GraphicId,
     pub name: String,
+    /// `graphic[i]`, and the span of the table, where errors found after
+    /// evaluation are located.
+    pub key: String,
+    pub span: Span,
     pub plane: Plane,
+    /// Ground, or the plane the anchor and shape are on (schema 2).
+    pub surface: SurfaceRef,
+    /// The graphic's own `wrong_limit`, metres (schema 2), at most the
+    /// sport's.
+    pub wrong_limit_m: Option<f64>,
     pub visible: Comp,
     pub take_fade_frames: u32,
     pub anchor: Option<AnchorComp>,

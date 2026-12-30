@@ -18,6 +18,7 @@ mod expr;
 pub mod graphics;
 mod layout;
 mod load;
+mod planes;
 mod reader;
 mod rules;
 mod tree;
@@ -39,11 +40,32 @@ pub use error::{LoadError, LoadErrors};
 pub use expr::eval::EvalError;
 pub use rules::{ActionError, StateError};
 
-use crate::field::{FieldExtent, FieldModel, Marking, MarkingClass, SurfaceModel};
+use crate::field::{
+    FieldExtent, FieldModel, Marking, MarkingClass, PlaneId, SurfaceModel, SurfacePlane, SurfaceRef,
+};
 use crate::scene::GraphicId;
 
-/// The schema version this build reads (`schema_version` in the file).
-pub const SCHEMA_VERSION: u32 = 1;
+/// The newest sport-file schema (`schema_version`): 2 adds surface planes,
+/// the frame convention, `surface`, `verify`, the outline shape and
+/// per-graphic limits (card MB-01, docs/SPEC.md §9.3.1).
+pub const SCHEMA_VERSION: u32 = 2;
+/// Every schema this build reads. A schema-1 file loads exactly as before
+/// (golden digests, `sport/tests/golden.rs`); a schema-2 key in it is a
+/// located error naming the key.
+pub const READ_SCHEMA_VERSIONS: [u32; 2] = [1, 2];
+
+/// Where the field frame's origin and `+x` are (`[frame] convention`,
+/// docs/SPEC.md §4.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FrameConvention {
+    /// The default: origin where the two centre lines cross, `+x` along
+    /// the length, the reference sideline on `-y` (recorded per venue).
+    #[default]
+    CentreLines,
+    /// The sport file fixes the origin and `+x`; `origin_note` says where
+    /// (prose). A venue then records no reference-sideline choice.
+    Stated { origin_note: String },
+}
 
 /// A rule book or other source a constant cites (`[[source]]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +124,10 @@ pub struct FamilyInfo {
     pub label: String,
     pub class: MarkingClass,
     pub markings: usize,
+    /// Ground or the plane the family is on.
+    pub surface: SurfaceRef,
+    /// `false`: calibration only, never the live verifier.
+    pub verify: bool,
 }
 
 /// The type of a state variable, parameter or value.
@@ -300,6 +326,9 @@ pub struct SportDefinition {
     id: String,
     name: String,
     description: Option<String>,
+    /// The file's `schema_version`.
+    schema_version: u32,
+    frame: FrameConvention,
     sources: Vec<Source>,
     units: Vec<(String, f64)>,
     enums: Vec<expr::check::EnumDecl>,
@@ -316,8 +345,12 @@ pub struct SportDefinition {
     /// sets none (docs/SPEC.md §8.4, §9.3.1; D-031 d).
     wrong_limit_m: f64,
     extent: FieldExtent,
+    planes: Vec<SurfacePlane>,
     families: Vec<FamilyInfo>,
+    /// Ground markings only.
     markings: Vec<Marking>,
+    /// Markings on planes, in plane coordinates.
+    plane_markings: Vec<Marking>,
     state: Vec<def::StateDecl>,
     derived: Vec<def::DerivedDef>,
     /// Derived indices in dependency order.
@@ -354,6 +387,8 @@ impl SportDefinition {
             id: String::new(),
             name: String::new(),
             description: None,
+            schema_version: SCHEMA_VERSION,
+            frame: FrameConvention::CentreLines,
             sources: Vec::new(),
             units: Vec::new(),
             enums: Vec::new(),
@@ -369,8 +404,10 @@ impl SportDefinition {
                 y_min_m: 0.0,
                 y_max_m: 0.0,
             },
+            planes: Vec::new(),
             families: Vec::new(),
             markings: Vec::new(),
+            plane_markings: Vec::new(),
             state: Vec::new(),
             derived: Vec::new(),
             derived_order: Vec::new(),
@@ -389,6 +426,32 @@ impl SportDefinition {
 
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
+    }
+
+    /// The file's `schema_version` (1 or 2).
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// `[frame] convention` (docs/SPEC.md §4.1).
+    pub fn frame_convention(&self) -> &FrameConvention {
+        &self.frame
+    }
+
+    /// The `[[plane]]` entries, in file order (docs/SPEC.md §4.2).
+    pub fn planes(&self) -> &[SurfacePlane] {
+        &self.planes
+    }
+
+    /// The plane with this id.
+    pub fn plane(&self, id: &PlaneId) -> Option<&SurfacePlane> {
+        self.planes.iter().find(|p| p.id == *id)
+    }
+
+    /// The markings on surface planes, in plane coordinates; never part of
+    /// [`markings`](Self::markings).
+    pub fn plane_markings(&self) -> &[Marking] {
+        &self.plane_markings
     }
 
     /// The `[[source]]` entries.
@@ -450,7 +513,8 @@ impl SportDefinition {
         &self.families
     }
 
-    /// The nominal layout: every marking the families generate.
+    /// The nominal layout on the ground: every marking the ground families
+    /// generate. Markings on planes are [`plane_markings`](Self::plane_markings).
     pub fn markings(&self) -> &[Marking] {
         &self.markings
     }
@@ -469,6 +533,8 @@ impl SportDefinition {
             extent: self.extent,
             surface,
             markings: self.markings.clone(),
+            planes: self.planes.clone(),
+            plane_markings: self.plane_markings.clone(),
         }
     }
 

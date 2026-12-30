@@ -1005,8 +1005,10 @@ fn marking_graphics(field: &FieldModel, first_id: u32) -> Vec<Graphic> {
                 MarkingGeometry::Polygon { .. } => return None,
             };
             Some(Graphic {
+                wrong_limit_m: None,
                 id: GraphicId(first_id + k as u32),
                 anchor: Anchor::Field {
+                    surface: notele_core::field::SurfaceRef::Ground,
                     origin: SurfacePoint::new(0.0, 0.0),
                     heading_rad: 0.0,
                 },

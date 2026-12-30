@@ -61,7 +61,9 @@ pub use sys::{lock_memory, now, pin_thread, set_thread_fifo};
 /// crate. Bumped by any change a process built from an older commit could
 /// misread; a process seeing another value refuses to attach (§15 row S2).
 /// 3: `GraphicGate` carries the graphic's image load state (M4-04).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: the scene carries a field anchor's surface, `Shape::Outline` and a
+/// graphic's own wrong-graphic limit (MB-01).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// What a shared-memory object is. Stored in its header, so a reader opening
 /// the wrong object by mistake is refused instead of misreading it.

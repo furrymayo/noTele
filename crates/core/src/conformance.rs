@@ -246,6 +246,8 @@ fn venue(surface: SurfaceModel) -> FieldModel {
         extent: EXTENT,
         surface,
         markings: Vec::new(),
+        planes: Vec::new(),
+        plane_markings: Vec::new(),
     }
 }
 

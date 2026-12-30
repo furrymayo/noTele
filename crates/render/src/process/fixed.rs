@@ -21,7 +21,7 @@ use std::path::Path;
 
 use notele_core::camera::CameraModel;
 use notele_core::field::digest::field_digest;
-use notele_core::field::{FieldModel, SurfaceModel};
+use notele_core::field::{FieldModel, OutlineBand, SurfaceModel, SurfaceRef};
 use notele_core::gate::GateThresholds;
 use notele_core::gate::fixed::{
     FloorE95Map, OUTLINE_STEP_M, area_samples, calibration_revision, graphic_e95_m,
@@ -267,25 +267,38 @@ pub fn venue_field(venue: &VenueFile, dir: &Path) -> Result<FieldModel, String> 
     Ok(venue_sport(venue, dir)?.field_model(venue.surface.clone(), venue.revision))
 }
 
-/// Anchor-local `(x, y)` to the field frame.
+/// Anchor-local `(x, y)` to the field frame. Ground anchors only: the
+/// fixed-pose e95 is a floor map (D-054), so a graphic on a surface plane
+/// has no samples here, an infinite `e95_m` and is never shown on a fixed
+/// pose (plane e95 maps are card MB-04's).
 fn to_field(anchor: &Anchor, p: SurfacePoint) -> Option<[f64; 2]> {
     match anchor {
         Anchor::Field {
             origin,
             heading_rad,
+            surface: SurfaceRef::Ground,
         } => {
             let (s, c) = heading_rad.sin_cos();
             Some([origin.x + c * p.x - s * p.y, origin.y + s * p.x + c * p.y])
         }
-        Anchor::Screen { .. } | Anchor::Tracked { .. } => None,
+        Anchor::Field {
+            surface: SurfaceRef::Plane(_),
+            ..
+        }
+        | Anchor::Screen { .. }
+        | Anchor::Tracked { .. } => None,
     }
 }
 
 /// The graphic's outline as a polygon in anchor-local coordinates: an
 /// area's vertices, a stripe's four corners, an arc band's outer edge then
-/// its inner edge (every [`OUTLINE_STEP_M`] along the outer edge).
+/// its inner edge (every [`OUTLINE_STEP_M`] along the outer edge), an
+/// outline band's outer loop (its hole sampled too: conservative).
 fn local_outline(shape: &Shape) -> Option<Vec<SurfacePoint>> {
     match shape {
+        Shape::Outline { vertices, width_m } => {
+            OutlineBand::new(vertices, *width_m).ok().map(|b| b.outer)
+        }
         Shape::Area { vertices, .. } => Some(vertices.clone()),
         Shape::Stripe { a, b, width_m } => {
             let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -352,6 +365,7 @@ mod tests {
 
     fn graphic(anchor: Anchor, shape: Shape) -> Graphic {
         Graphic {
+            wrong_limit_m: None,
             id: GraphicId(1),
             anchor,
             plane: Plane::UnderForeground,
@@ -373,6 +387,7 @@ mod tests {
 
     fn field_anchor(x: f64, y: f64, heading: f64) -> Anchor {
         Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(x, y),
             heading_rad: heading,
         }

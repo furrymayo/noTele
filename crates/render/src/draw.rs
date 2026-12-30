@@ -663,6 +663,12 @@ impl FieldGraphicsRenderer {
                 error,
             };
             let o = shape_outline(&g.anchor, &g.shape).map_err(shape)?;
+            if g.surface().is_some_and(|s| !s.is_ground()) {
+                // Plane drawing arrives with the plane tessellation; until
+                // then a plane graphic is never draped on the ground.
+                out.push(DrapedOutline::default());
+                continue;
+            }
             out.push(drape_outline(cam, surface, &region, &o).map_err(shape)?);
         }
         Ok(out)
@@ -909,6 +915,7 @@ impl FieldGraphicsRenderer {
                 let Anchor::Field {
                     origin,
                     heading_rad,
+                    ..
                 } = item.graphic.anchor
                 else {
                     stats.push(st);
