@@ -14,17 +14,24 @@
 #      as the autoload show, the supervisor with the render argv of the
 #      first-use dry run), the units rendered by install-units.sh into
 #      --out/units and linked into the user manager (unlinked on exit);
-#   2. the input: the clip looped with `ffmpeg -stream_loop K -i clip -c
-#      copy` to the longest case, deleted on exit. The synthetic clips are
-#      30 frames of v210 (5.5 MB a frame: about 75 GB for 2 rounds, 200 GB
-#      for 20); --loop-codec prores transcodes the clip once to ProRes 422
-#      HQ first (1 MB a frame), at the price of the core decoding it;
-#      with --evict on (default) the loop is dropped from the page cache
-#      once written and an eviction sidecar (crash-test-sys.py evict) drops
-#      what the core has read, 2 s behind its read offset, so the loop
-#      cannot fill the page cache and push the engine's memory out; host
-#      evidence once a second in --out/sys (sys.csv: memory and io pressure,
-#      reclaim, disk rates; vmstat.log; evict.csv);
+#   2. the input, as long as the longest case, deleted on exit. The
+#      synthetic clips are 30 frames of v210 (5.5 MB a frame); --loop-codec
+#      prores transcodes the clip once to ProRes 422 HQ first (1 MB a
+#      frame), at the price of the core decoding it. --loop-layout cycle
+#      (default, D-071): the clip remuxed once (`ffmpeg -i clip -an -c
+#      copy`) into a directory on tmpfs ($XDG_RUNTIME_DIR, else /dev/shm;
+#      any other file system is NOT RUN), and scripts/mov-cycle.py gives
+#      that remux a new sample table that plays clip frame k mod 30 as
+#      frame k: the clip's size plus about 0.4 MB, no input read from the
+#      disk, no eviction sidecar. --loop-layout stream: the clip looped
+#      with `ffmpeg -stream_loop K -i clip -c copy` into --out (about 75
+#      GB for 2 rounds, 200 GB for 20); with --evict on (default) the loop
+#      is dropped from the page cache once written and an eviction sidecar
+#      (crash-test-sys.py evict) drops what the core has read, 2 s behind
+#      its read offset, so the loop cannot fill the page cache and push the
+#      engine's memory out; host evidence once a second in --out/sys
+#      (sys.csv: memory and io pressure, reclaim, disk rates; vmstat.log;
+#      evict.csv, stream only);
 #   3. a baseline: 60 s with no event and the output a ProRes HQ file in
 #      --out. Zero late or missed output frames: every case writes its
 #      output to a file (deleted after the case); otherwise the output is
@@ -72,7 +79,7 @@
 # Usage: scripts/crash-test.sh --rounds <n> --systemd [--only <group>]
 #          [--input file|ndi] [--trace] [--bin-dir <dir>] [--clip <clip.mov>]
 #          [--out <dir>] [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
-#          [--evict on|off] [--idle-s <s>]
+#          [--loop-layout cycle|stream] [--evict on|off] [--idle-s <s>]
 #        scripts/crash-test.sh --reanalyse <run dir>
 #   --reanalyse  only the report again on a finished run directory (any
 #              host; starts nothing); a run made before manifest.json existed
@@ -87,18 +94,27 @@
 #   --port     the control API port (default 8790)
 #   --prefix   the shared-memory prefix (default crash)
 #   --loop-codec  copy (default): the clip's own frames, no decode in the
-#              core; prores: a ProRes HQ loop, a fifth of the disk, but on
+#              core; prores: a ProRes HQ loop, a fifth of the size, but on
 #              the first-use workstation its decode made the render late on
 #              about 1 % of frames (2026-12-28 development runs)
-#   --evict    on (default) or off: the eviction sidecar (step 2); off is the
-#              rig as it was before M4-05 round 4
+#   --loop-layout  cycle (default) or stream (step 2, D-071). cycle needs
+#              tmpfs room for twice the clip's remux plus 64 MB and no disk
+#              for the loop; stream needs the loop's size free under --out
+#              and is the layout before D-071, kept for a storage test run
+#              on purpose. The manifest records loop_layout, loop_bytes,
+#              loop_frames and loop_on_tmpfs; summary.txt says which
+#   --evict    on (default) or off: the eviction sidecar of --loop-layout
+#              stream (step 2); off is the rig as it was before M4-05 round
+#              4. It does not apply to cycle (tmpfs pages are not dropped):
+#              no sidecar, and the log says so
 #   --idle-s   the idle case's window in seconds (default 600)
 #   --input    file (default): the looped clip above. ndi (D-069 f): every
 #              case on live NDI from scripts/hil/ndi-test-sender.py on this
 #              host, sending the same clip from memory (8-bit UYVY, looping),
 #              started before the units and stopped on exit, its send log in
 #              --out/ndi-send.csv; no loop file and no eviction sidecar
-#              (--loop-codec and --evict do not apply); the video unit gets
+#              (--loop-codec, --loop-layout and --evict do not apply; the
+#              manifest's loop_layout is null); the video unit gets
 #              the NDI runtime directory (NDI_RUNTIME_DIR_V6, else ~/ndi)
 #              through install-units.sh --ndi-dir, and notele-video must be
 #              built with --features ndi. Its rounds are judged by the same
@@ -144,12 +160,13 @@
 # evidence (rounds.csv says which), or the run does not hold the manifest's
 # rounds (exit 4 from the report: INCOMPLETE);
 # 2 usage (a non-empty --out included); 3 NOT RUN (not Linux, no user systemd, a binary, tool or data
-# file missing, another notele process or unit present, too little disk);
+# file missing, another notele process or unit present, too little disk or
+# tmpfs, --loop-layout cycle without tmpfs, a loop mov-cycle.py refused);
 # 4 infrastructure failure (the engine did not come up, TAKE was never
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy reanalyse="" idle_s=600 evict=on trace=0
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy loop_layout=cycle reanalyse="" idle_s=600 evict=on trace=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -162,6 +179,7 @@ while [ $# -gt 0 ]; do
     --port) port="$2"; shift 2 ;;
     --prefix) prefix="$2"; shift 2 ;;
     --loop-codec) loop_codec="$2"; shift 2 ;;
+    --loop-layout) loop_layout="$2"; shift 2 ;;
     --reanalyse) reanalyse="$2"; shift 2 ;;
     --idle-s) idle_s="$2"; shift 2 ;;
     --evict) evict="$2"; shift 2 ;;
@@ -190,6 +208,7 @@ fi
 [[ "$prefix" =~ ^[a-z0-9]{1,8}$ ]] || { echo "crash-test: --prefix: 1 to 8 of [a-z0-9]" >&2; exit 2; }
 case "$loop_codec" in copy|prores) ;; *) echo "crash-test: --loop-codec: copy or prores" >&2; exit 2 ;; esac
 case "$evict" in on|off) ;; *) echo "crash-test: --evict: on or off" >&2; exit 2 ;; esac
+case "$loop_layout" in cycle|stream) ;; *) echo "crash-test: --loop-layout: cycle or stream" >&2; exit 2 ;; esac
 case "$input" in file|ndi) ;; *) echo "crash-test: --input: file or ndi" >&2; exit 2 ;; esac
 cases=""
 for g in $(echo "${only:-default}" | tr ',' ' '); do
@@ -262,6 +281,9 @@ not_run() { echo "crash-test: NOT RUN: $1"; exit 3; }
 for t in systemctl ffmpeg ffprobe python3 curl awk pgrep ps df; do
   command -v "$t" > /dev/null 2>&1 || not_run "$t is not on PATH"
 done
+if [ "$input" = file ] && [ "$loop_layout" = cycle ]; then
+  command -v findmnt > /dev/null 2>&1 || not_run "findmnt is not on PATH (--loop-layout cycle checks that its directory is on tmpfs)"
+fi
 systemctl --user show-environment > /dev/null 2>&1 || not_run "no user systemd manager for this account (systemctl --user does not answer)"
 for b in notele-video notele-supervisor notele-control notele-render; do
   [ -x "$bin_dir/$b" ] || not_run "$bin_dir/$b missing (build: cargo build --release -p notele-engine --features file --bin notele-video --bin notele-supervisor; -p notele-render --features process --bin notele-render; -p notele-api --bin notele-control)"
@@ -311,6 +333,8 @@ else
 fi
 loop_gb=$(( loop_frames * frame_kb / 1048576 + 1 ))
 [ "$input" = file ] || loop_gb=0   # NDI: no loop file
+disk_loop_gb=$loop_gb
+[ "$loop_layout" = stream ] || disk_loop_gb=0   # cycle: the loop is on tmpfs (D-071 c)
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
 # A new run starts in an empty directory (review r5 R7): old evidence there
@@ -321,9 +345,38 @@ if [ -n "$(ls -A "$out")" ]; then
 fi
 attempt="$run_id-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 free_gb=$(df -Pk "$out" | awk 'NR == 2 { print int($4 / 1048576) }')
-# The loop, one case's ProRes output file (about 60 MB/s while it runs) and room.
-need_gb=$(( loop_gb + longest * 60 / 1024 + 20 ))
-[ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (the looped input and one case's output file); --loop-codec prores needs about a fifth"
+# The loop (--loop-layout stream only), one case's ProRes output file (about
+# 60 MB/s while it runs) and room.
+need_gb=$(( disk_loop_gb + longest * 60 / 1024 + 20 ))
+if [ "$disk_loop_gb" -gt 0 ]; then
+  [ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (the looped input and one case's output file); --loop-codec prores needs about a fifth, --loop-layout cycle none for the loop"
+else
+  [ "$free_gb" -ge "$need_gb" ] || not_run "$free_gb GB free under $out; this run needs about $need_gb GB (one case's output file)"
+fi
+# --loop-layout cycle (D-071 a, c): the loop's directory on tmpfs, never
+# anywhere else; room there for the remux and the cycled file at once (both
+# exist briefly) plus 64 MB, checked before anything is written. A
+# directory of the same prefix left by a run that was killed is removed.
+loop_file="$out/loop.mov" loop_dir="" stale_loop=""
+if [ "$input" = file ] && [ "$loop_layout" = cycle ]; then
+  loop_parent="${XDG_RUNTIME_DIR:-/dev/shm}"
+  loop_fs=$(findmnt -n -o FSTYPE -T "$loop_parent" 2> /dev/null || true)
+  [ "$loop_fs" = tmpfs ] || not_run "--loop-layout cycle: $loop_parent is on ${loop_fs:-no file system findmnt knows}, not tmpfs (D-071 a; --loop-layout stream writes the loop under --out)"
+  loop_dir="$loop_parent/notele-crash-$prefix.loop"
+  loop_file="$loop_dir/loop.mov"
+  if [ -e "$loop_dir" ]; then
+    rm -rf "$loop_dir"
+    stale_loop="input: removed $loop_dir, left by an earlier run of prefix $prefix"
+  fi
+  if [ "$loop_codec" = copy ]; then
+    remux_mb=$(( $(stat -c %s "$clip") / 1048576 + 1 ))
+  else
+    remux_mb=$(( clip_frames * frame_kb / 1024 + 1 ))
+  fi
+  tmpfs_need_mb=$(( 2 * remux_mb + 64 ))
+  tmpfs_free_mb=$(df -Pk "$loop_parent" | awk 'NR == 2 { print int($4 / 1024) }')
+  [ "$tmpfs_free_mb" -ge "$tmpfs_need_mb" ] || not_run "$tmpfs_free_mb MB free on tmpfs at $loop_parent; --loop-layout cycle needs about $tmpfs_need_mb MB (twice the clip's remux plus 64 MB, D-071 c)"
+fi
 
 # --- the run directory -------------------------------------------------------------
 mkdir -p "$out/config" "$out/units" "$out/sock" "$out/gfx" "$out/shows" "$out/cases"
@@ -331,6 +384,14 @@ log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$out/crash-test.l
 log "crash-test: run $run_id, attempt $attempt, $(git -C "$repo" rev-parse --short=12 HEAD 2> /dev/null || echo "revision unknown"), $rounds rounds of: $cases"
 log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
 log "  input $input$([ "$input" = ndi ] && echo " (NDI runtime $ndi_dir)"); input trace $([ "$trace" -eq 1 ] && echo "on (<case>/input-trace.csv)" || echo off)"
+if [ "$input" = file ]; then
+  if [ "$loop_layout" = cycle ]; then
+    log "  loop layout cycle (D-071): $loop_file on tmpfs, $tmpfs_free_mb MB free there, about $tmpfs_need_mb MB needed"
+  else
+    log "  loop layout stream: $loop_file under --out, about $loop_gb GB, eviction sidecar $evict"
+  fi
+  [ -z "$stale_loop" ] || log "  $stale_loop"
+fi
 token="$out/control.token"
 (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$token"; echo >> "$token")
 base="http://127.0.0.1:$port"
@@ -418,7 +479,7 @@ source = \"$ndi_src\"
 audio_channels = 2"
   else
     input_toml="kind = \"file\"
-path = \"$out/loop.mov\""
+path = \"$loop_file\""
   fi
   [ "$trace" -eq 0 ] || input_toml="$input_toml
 trace = \"$cdir/input-trace.csv\""
@@ -522,6 +583,7 @@ cleanup() {
     systemctl --user reset-failed 'notele*' > /dev/null 2>&1 || true
   fi
   rm -f "$out/loop.mov" "$out/clip-prores.mov" "$out"/cases/*/output.mov "$state_token"
+  [ -z "$loop_dir" ] || rm -rf "$loop_dir"
   log "crash-test: ended (exit $rc); units unlinked, input and output files removed"
   exit "$rc"
 }
@@ -561,6 +623,34 @@ if [ "$input" = ndi ]; then
   done
   [ -n "$ndi_src" ] || not_run "the NDI test sender never appeared in NDI discovery"
   log "input: NDI source \"$ndi_src\" (1080p59.94 8-bit UYVY, the clip looping); no loop file, no eviction sidecar"
+elif [ "$loop_layout" = cycle ]; then
+  # D-071: one remux of the clip (or of its ProRes transcode, made here
+  # too) on tmpfs, then mov-cycle.py writes the loop next to it: the
+  # remux's bytes, unchanged, and a new moov whose loop_frames samples are
+  # clip frame k mod clip_frames. The remux and the transcode go as soon as
+  # they have been used; the trap removes the directory on every exit.
+  t_loop=$SECONDS
+  mkdir -m 700 "$loop_dir"
+  src="$clip"
+  if [ "$loop_codec" = prores ]; then
+    log "input: the clip transcoded to ProRes 422 HQ on tmpfs ($loop_dir)"
+    ff_rc=0
+    ff_out=$(ffmpeg -hide_banner -loglevel error -nostdin -y -i "$clip" -an -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le "$loop_dir/clip-prores.mov" 2>&1) || ff_rc=$?
+    [ "$ff_rc" -eq 0 ] || not_run "--loop-layout cycle: the ProRes transcode failed (ffmpeg exit $ff_rc): $(tail -n 3 <<< "$ff_out" | tr '\n' ' ')"
+    src="$loop_dir/clip-prores.mov"
+  fi
+  ff_rc=0
+  ff_out=$(ffmpeg -hide_banner -loglevel error -nostdin -y -i "$src" -an -c copy "$loop_dir/remux.mov" 2>&1) || ff_rc=$?
+  [ "$ff_rc" -eq 0 ] || not_run "--loop-layout cycle: the remux of $src failed (ffmpeg exit $ff_rc): $(tail -n 3 <<< "$ff_out" | tr '\n' ' ')"
+  rm -f "$loop_dir/clip-prores.mov"
+  mc_rc=0
+  mc_out=$(python3 "$repo/scripts/mov-cycle.py" "$loop_dir/remux.mov" "$loop_file" --frames "$loop_frames" 2>&1) || mc_rc=$?
+  [ "$mc_rc" -eq 0 ] || not_run "--loop-layout cycle: mov-cycle.py exit $mc_rc: $(tail -n 3 <<< "$mc_out" | tr '\n' ' ')"
+  rm -f "$loop_dir/remux.mov"
+  loop_bytes=$(stat -c %s "$loop_file")
+  loop_made=$loop_frames
+  log "input: loop layout cycle: $loop_file, $loop_bytes bytes ($(( loop_bytes / 1048576 )) MB), $loop_made frames over the clip's $clip_frames, made in $((SECONDS - t_loop)) s"
+  log "input: $mc_out"
 elif [ "$loop_codec" = copy ]; then
   log "input: the clip looped as it is (-c copy) to ${loop_frames} frames (about $loop_gb GB)"
   src="$clip"
@@ -570,21 +660,30 @@ else
   src="$out/clip-prores.mov"
 fi
 t_loop=$SECONDS
-if [ "$input" = file ]; then
+if [ "$input" = file ] && [ "$loop_layout" = stream ]; then
   ffmpeg -hide_banner -loglevel error -nostdin -y -stream_loop $(( loop_frames / clip_frames + 1 )) -i "$src" -an -c copy "$out/loop.mov"
   # The size from stat, not `wc -c`: uutils' wc (Ubuntu 26.04) reads the
   # whole file, about 15 minutes for a 360 GB loop, filling the page cache
   # with it before the eviction below (t_863c40bd, measured).
-  log "input: $(( $(stat -c %s "$out/loop.mov") / 1048576 )) MB written in $((SECONDS - t_loop)) s"
+  loop_bytes=$(stat -c %s "$out/loop.mov")
+  # -stream_loop K plays the clip K + 1 times; counted, not read back (the
+  # loop is far larger than memory).
+  loop_made=$(( (loop_frames / clip_frames + 2) * clip_frames ))
+  log "input: loop layout stream: $(( loop_bytes / 1048576 )) MB written in $((SECONDS - t_loop)) s ($loop_made frames)"
 fi
-# The loop is far larger than memory and read once front to back. Left to
-# the kernel, its pages fill the page cache and every other process's memory
-# is reclaimed around them (M4-05 round 4). With --evict on (the default) the
-# written loop leaves the cache, and a sidecar drops the pages the core has
-# read, 2 s behind the slowest of its descriptors that read steadily, every
-# 250 ms, and stops when this shell does (D-068 j, review r5 R9).
+# The streamed loop is far larger than memory and read once front to back.
+# Left to the kernel, its pages fill the page cache and every other
+# process's memory is reclaimed around them (M4-05 round 4). With --evict on
+# (the default) the written loop leaves the cache, and a sidecar drops the
+# pages the core has read, 2 s behind the slowest of its descriptors that
+# read steadily, every 250 ms, and stops when this shell does (D-068 j,
+# review r5 R9). The cycled loop is on tmpfs, whose pages cannot be dropped,
+# and its reader seeks back every clip length, so the sidecar's read-offset
+# rule has nothing to follow (D-071 d).
 if [ "$input" = ndi ]; then
   :
+elif [ "$loop_layout" = cycle ]; then
+  log "input: --evict $evict does not apply to --loop-layout cycle (tmpfs pages are not dropped, and the reader seeks back every $clip_frames frames): no eviction sidecar"
 elif [ "$evict" = on ]; then
   python3 "$repo/scripts/crash-test-sys.py" drop --file "$out/loop.mov"
   python3 "$repo/scripts/crash-test-sys.py" evict --file "$out/loop.mov" --unit notele-video@1.service \
@@ -874,9 +973,21 @@ for c in $cases; do
   h=$(case_hold_ms "$c")
   [ -n "$h" ] && case_holds="${case_holds:+$case_holds,}$c=$h"
 done
-python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" "$attempt" "$input" "$trace" "$case_targets" "$case_holds" $cases <<'PYEOF'
+# The loop as made (D-071 d): its layout, bytes, frames and whether its
+# directory is on tmpfs (findmnt's answer; empty when it cannot say). NDI:
+# none of them.
+m_layout="" m_tmpfs=""
+if [ "$input" = file ]; then
+  m_layout=$loop_layout
+  m_tmpfs=$(findmnt -n -o FSTYPE -T "$(dirname "$loop_file")" 2> /dev/null || true)
+fi
+python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" "$attempt" "$input" "$trace" "$case_targets" "$case_holds" \
+  "$m_layout" "${loop_bytes:-}" "${loop_made:-}" "$m_tmpfs" $cases <<'PYEOF'
 import datetime, hashlib, json, os, sys
-path, rounds, head, bins, attempt, input_kind, trace, targets, holds, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7] == "1", sys.argv[8], sys.argv[9], sys.argv[10:]
+path, rounds, head, bins, attempt, input_kind, trace, targets, holds, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7] == "1", sys.argv[8], sys.argv[9], sys.argv[14:]
+layout, loop_bytes, loop_frames, loop_fs = sys.argv[10:14]
+loop = {"loop_layout": layout or None, "loop_bytes": int(loop_bytes) if loop_bytes else None,
+        "loop_frames": int(loop_frames) if loop_frames else None, "loop_on_tmpfs": (loop_fs == "tmpfs") if loop_fs else None}
 case_targets = dict(t.split("=", 1) for t in targets.split(",") if "=" in t)
 case_holds_ms = {k: int(v) for k, v in (t.split("=", 1) for t in holds.split(",") if "=" in t)}
 sha = {}
@@ -885,7 +996,7 @@ for b in ("notele-video", "notele-supervisor", "notele-control", "notele-render"
         sha[b] = hashlib.sha256(f.read()).hexdigest()
 with open(path, "w") as f:
     json.dump({"cases": cases, "rounds": rounds, "attempt": attempt, "case_rounds": {"idle": 1}, "head": head, "binaries": sha,
-               "input_kind": input_kind, "input_trace": trace, "case_targets": case_targets, "case_holds_ms": case_holds_ms,
+               "input_kind": input_kind, "input_trace": trace, "case_targets": case_targets, "case_holds_ms": case_holds_ms, **loop,
                "start": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=1)
 PYEOF
 log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["cases"]), "cases x", m["rounds"], "rounds at", m["head"][:12])' "$out/manifest.json")"
