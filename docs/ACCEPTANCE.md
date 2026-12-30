@@ -332,12 +332,12 @@ T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI 
     - plate to pad 40 to 65 ft, pad 3 to 10 ft tall, in several plain colours, with and without a net and a wall above;
     - dirt and grass colours, a few plate-circle and cut-line shapes, chalk 2 to 3 in wide with box lines up to 3 in off the book;
     - mound back slope 7° to 11°;
-    - day with hard sun shadows, and night under several light towers.
+    - day with hard sun shadows, and night under several light towers; on some venues a game that starts in daylight and ends under the towers (the lighting-drift axis below).
 
     Each venue has a pre-game segment (fresh chalk, nobody on the field) and game segments.
   - **`SYN-BSB-OPCAM`**: the operated CF camera as **ranges of motion models** (MB-06a), every parameter configurable and its values written in the suite manifest. Starting ranges (assumed, not measured; MB-06 re-tunes them on real clips at deployment):
 
-    | Motion | Parameter | Range swept |
+    | Motion or light | Parameter | Range swept |
     |---|---|---|
     | Reframe between batters (left- and right-handed) | pan offset at the plate | 0 to 8 ft |
     | | tilt offset at the plate | 0 to 2 ft |
@@ -353,8 +353,11 @@ T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI 
     | Heat shimmer (day) | local displacement | 0 to 1.5 px RMS |
     | | correlation length | 20 to 200 px |
     | | frequency | 0.5 to 5 Hz |
+    | Lighting drift against the pre-game references (MB-03a renders it) | time since the references were captured, with the sun moving about 15° an hour: shadow edges of the stands, the wall and the light towers sweeping across the pad, the wall and the grass | 0 to 3.5 h |
+    | | dusk: sky light falling, then the towers switched on (a step in level and colour temperature) | over 20 to 60 min, towers on in one step |
+    | | cloud step: the sun covered or uncovered, shadow contrast collapsing or returning | up to 2 stops either way, over 0.5 to 5 s |
 
-    Each axis is swept at five levels with the others at mid-range, plus a joint worst-case corner. Motion blur follows from the motion at a stated shutter.
+    Each axis is swept at five levels with the others at mid-range, plus a joint worst-case corner. Motion blur follows from the motion at a stated shutter. The lighting axis is swept like the motion axes, with the references always taken from the venue's pre-game segment (they are never updated, SPEC §18).
   - **`SYN-BSB-GATEOFF`**, things that must cut:
     - a whip pan after contact, and a cut to another camera;
     - an extender step;
@@ -362,6 +365,7 @@ T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI 
     - a framing no reference covers;
     - a bump, and box chalk wearing away over an at-bat;
     - shimmer and shake beyond the sweep's upper end;
+    - lighting beyond the sweep's upper end: a hard shadow edge lying across most of a reference's patches, and the towers coming on at dusk with a colour step; no frame may publish a wrong pose, and frames left with too few patches cut;
     - a scene change that breaks the warp model (a moved camera position).
   - **`SYN-BSB-OCCL`**: batter, catcher, umpire, pitcher and fielders in front of the pad and the mound, with uniforms in pad and dirt colours.
   - **`SYN-BSB-NET`**: net coverage, twine width and sag in front of the pad.
@@ -410,7 +414,9 @@ If T-CONFCAL fails at height, MB-04 records a narrower rule in DECISIONS, with t
 
 - **Accuracy.** On `SYN-BSB-OPCAM`, the projected error of the registered pose at the zone's corners and the pad graphic's samples, against truth, is covered by its `e95_m`: >= 95 % coverage, none above 2x.
 - **Refusal before error.** On every sweep level and on `SYN-BSB-GATEOFF`, no frame publishes a pose whose error at any graphic sample exceeds that graphic's cut threshold (so T-WRONG = 0 by construction, and that is what is checked).
-- **Breakdown points.** Per motion axis, the report names the sweep level where accepted frames fall below 50 % and 10 %, and the reason: search range, patch count, residual or model check.
+- **Breakdown points.** Per motion axis and per lighting-drift axis (time since the references, dusk, cloud step), the report names the sweep level where accepted frames fall below 50 % and 10 %, and the reason: search range, patch count, residual, NCC floor or model check. On the lighting axis it also reports the accepted share against time since the references were captured, over a whole synthetic game.
+- **Lighting is availability, not error.** On the lighting axis and its `SYN-BSB-GATEOFF` case, no partly shadowed patch makes a frame publish a pose beyond any graphic's cut threshold (checked as "refusal before error" above).
+- **Static references (SPEC §18, US 8,599,317 row).** A test that the render process opens the venue's references and patches read-only and that no live-path code adds, refines, re-weights or replaces one; plus a review check of MB-04r against the §18 note.
 - **Verifier change.** Every injected wrong pose that the line verifier would cut is also cut by the registration's patch consensus (SPEC §21.4).
 - **Time.** Time per frame on the first-use workstation against RenderLayer (D-058).
 - **Evidence:** developer, synthetic. Built by MB-04r.
@@ -435,6 +441,7 @@ If T-CONFCAL fails at height, MB-04 records a narrower rule in DECISIONS, with t
 `eval camera-motion` measures, on any clip and with no calibration, each frame's motion against reference frames chosen from the clip:
 - the per-frame pan, tilt, roll, focal ratio and residual;
 - segments: hold, reframe, return, whip and cut;
-- spreads per segment type, the shake and shimmer spectra, and where the clip falls on the `SYN-BSB-OPCAM` ranges.
+- spreads per segment type, the shake and shimmer spectra, and where the clip falls on the `SYN-BSB-OPCAM` ranges;
+- the lighting drift over the recording: for frames that return to a pitch framing, the share of patch-sized regions whose NCC against the clip's first such frame falls below 0.5, against time (a measure of how fast fixed references would go stale; still no calibration needed).
 
-On `SYN-BSB-OPCAM` it must recover the generated parameters within stated tolerances (developer, synthetic). On the first real clips it is the **first real measurement** of the milestone (MB-06). If real motion falls outside a range, the range is widened, the sweep is re-run, and the result is recorded in DECISIONS.
+On `SYN-BSB-OPCAM` it must recover the generated parameters within stated tolerances (developer, synthetic). On the first real clips it is the **first real measurement** of the milestone (MB-06). If real motion or lighting drift falls outside a range, the range is widened, the sweep is re-run, and the result is recorded in DECISIONS.

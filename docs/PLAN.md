@@ -543,8 +543,9 @@ Headings only.
 **MB-06a Operated-camera motion models and the camera-motion report** (tools; synthetic; ACCEPTANCE §11.1, §11.4)
 - Outcome:
   - **Motion models.** `notele-tools synth` gains operated-camera motion models for a camera on a fixed head: reframes between batters (left- and right-handed), zoom steps, the return-to-pitch-shot spread, small corrections during the pitch, long-lens shake and heat shimmer (a local, time-varying warp). Every parameter is configurable in the suite manifest, with the starting ranges of ACCEPTANCE §11.1, and sweepable one axis at a time and as a joint worst case.
-  - **The report.** `notele-tools eval camera-motion <clip>` measures any clip's per-frame motion against reference frames picked from the clip, with no calibration. It segments the clip and reports where the clip falls on those ranges.
-  - It is validated on motion rendered over the existing synthetic generator, so it does not wait for the ballpark (MB-03a renders ballparks with these models).
+  - **The report.** `notele-tools eval camera-motion <clip>` measures any clip's per-frame motion against reference frames picked from the clip, with no calibration. It segments the clip and reports where the clip falls on those ranges, and how fast the light drifts against the clip's first pitch framings (ACCEPTANCE §11.4).
+  - It is validated on motion rendered over the existing synthetic generator, so it does not wait for the ballpark (MB-03a renders ballparks with these models, and its lighting axis checks the drift measure).
+  - **The first rehearsal's stand-in.** The same render, passed through the dry-run script as camera files, is MB-06p's first stand-in (`$NOTELE_DATA/synth/opcam-standin`): one clip inside every range and one outside a stated range.
 - Accept:
   - the report recovers the generated parameters within stated tolerances on every sweep level;
   - deterministic per seed;
@@ -558,15 +559,16 @@ Headings only.
 **MB-06p Deployment-day checklist, rehearsed on a synthetic stand-in** (the dress rehearsal; RUNBOOK "Baseball deployment day")
 - Outcome:
   - the RUNBOOK checklist for the deployment day: record the first clips, the camera-motion report as the first real measurement, re-tune the motion ranges if the real motion falls outside them, calibrate the venue from the same clips, the zone offline on the real clips, and annotation;
-  - a script that runs the steps that exist on a synthetic stand-in clip passed through the intake as camera files (`scripts/hil/bsb-deploy-dryrun.sh`);
-  - one full rehearsal before the camera is deployed;
-  - a second rehearsal of the calibration and zone steps when MB-04 and MB-05 land.
+  - a script that runs the steps that exist on a synthetic stand-in clip passed through the intake as camera files (`scripts/hil/bsb-deploy-dryrun.sh`), in two stages;
+  - **the first rehearsal, before the camera is deployed (stage 1):** the stand-in is **MB-06a's operated-motion render over the existing synthetic generator** (`$NOTELE_DATA/synth/opcam-standin`), encoded as camera files by the script. It rehearses the recording hand-off, `ingest`, `check-testdata.sh --require-footage` on a scratch footage root, `eval camera-motion`, the range check, and the out-of-range path. It needs nothing that lands after MB-06a;
+  - **the second rehearsal (stage 2), when MB-03a, MB-04 and MB-05 land:** the stand-in is MB-03a's `SYN-BSB-VENUES` stand-in venue (`$NOTELE_DATA/synth/SYN-BSB/stand-in`), and it rehearses the calibration, zone and annotation steps (RUNBOOK steps 4 to 6) before they touch the real clips.
 - Accept:
-  - the rehearsal's log, the motion report and its range check, and the out-of-range path exercised (a stand-in clip generated outside one range produces the DECISIONS-entry draft and keeps the zone off);
+  - stage 1, before deployment: the rehearsal's log, the motion report and its range check, and the out-of-range path exercised (the stand-in clip generated outside one range produces the DECISIONS-entry draft and keeps the zone off);
+  - stage 2, later: the calibration and zone steps' log on the `SYN-BSB-VENUES` stand-in;
   - Caleb reads the checklist.
-- Prove: `bash scripts/hil/bsb-deploy-dryrun.sh --stand-in "$NOTELE_DATA/synth/SYN-BSB/stand-in"`.
+- Prove: stage 1 `bash scripts/hil/bsb-deploy-dryrun.sh --stage 1 --stand-in "$NOTELE_DATA/synth/opcam-standin"`; stage 2 `bash scripts/hil/bsb-deploy-dryrun.sh --stage 2 --stand-in "$NOTELE_DATA/synth/SYN-BSB/stand-in"`.
 - Crates / SPEC: scripts, docs/RUNBOOK.md / §21.4.
-- After: MB-06a. Lane: eng. Effort: about 1.5 eng-days, plus about half a day per later re-rehearsal. **Caleb: reads the checklist; the deployment date.**
+- After: MB-06a for stage 1; MB-03a, MB-04 and MB-05 for stage 2. Lane: eng. Effort: about 1.5 eng-days for stage 1, plus about half a day for stage 2 and for each later re-rehearsal. **Caleb: reads the checklist; the deployment date.**
 
 **MB-01 Surface planes in the engine: vertical, tilted and raised level faces, the outline shape, per-graphic limits** (shared engine work; SPEC §21.1 to §21.5)
 - Outcome:
@@ -605,11 +607,12 @@ Headings only.
 - Outcome: `notele-tools synth` renders a ballpark from a baseball preset and a synthetic venue.
   - **The park.** Dirt, grass with mowing stripes, the mound with its table, slopes and skirt, chalk lines with wear, and the pad.
   - **Cameras.** An **operated CF camera** driven by MB-06a's motion models (340 to 400 ft from the mound, 15 to 40 ft up, 0 to 20 ft off the axis, long lens) and a high-home camera.
-  - **Light.** Day (hard sun shadows, heat shimmer) and night (several light towers).
-  - **Suites.** `SYN-BSB-VENUES` (eight or more venues, ACCEPTANCE §11.1), `SYN-BSB-OPCAM` and `SYN-BSB-GATEOFF`, with a manifest and checksums; a stand-in venue for MB-06p.
+  - **Light.** Day (hard sun shadows, heat shimmer) and night (several light towers), and the **lighting-drift axis** of ACCEPTANCE §11.1: the sun moving over a three-hour game, a dusk transition with the towers coming on, and cloud steps, always against references from the venue's pre-game segment.
+  - **Suites.** `SYN-BSB-VENUES` (eight or more venues, ACCEPTANCE §11.1), `SYN-BSB-OPCAM` (motion and lighting axes) and `SYN-BSB-GATEOFF` (with its lighting case), with a manifest and checksums; the stand-in venue for **MB-06p's second rehearsal** (stage 2; the first rehearsal uses MB-06a's render and does not wait for this card).
 - Accept:
   - the ground-truth camera re-projects rendered marking and plane-marking centres within 0.05 px on noise-free frames;
   - the true motion against each reference framing is in the ground truth;
+  - `eval camera-motion`'s lighting-drift measure follows the generated drift on the lighting axis;
   - deterministic per seed;
   - T-FILEIO on the output;
   - a contact sheet of each preset from both cameras.
@@ -630,7 +633,7 @@ Headings only.
 
 **MB-04 Calibration without a survey: reference framings from recordings** (synthetic proof, then real after deployment; SPEC §21.4)
 - Outcome:
-  - **The calibration.** `calibrate venue` with the baseball preset on recordings of the CF camera, with **no survey file**. Reference framings are chosen from the recording. Markings are accumulated across registered frames of each reference. All references are solved jointly (one camera position and principal point; per reference its rotation, focal and distortion; D-049's bias floor).
+  - **The calibration.** `calibrate venue` with the baseball preset on a calibration recording of the CF camera made before the show (normally the pre-game segment), offline, with **no survey file**. Reference framings are chosen from that recording. Markings are accumulated across registered frames of each reference, inside `calibrate venue` and only from that recording; the live path accumulates nothing (SPEC §18, the US 8,599,317 row). All references are solved jointly (one camera position and principal point; per reference its rotation, focal and distortion; D-049's bias floor).
   - **Planes from the image.** The pad from its foot line and edges, and the back slope from the rule-book table and its image edges. Optional extras (an entered distance, an inclinometer reading, a known pole) go in as priors.
   - **Confidence.** Per-reference floor and plane e95 maps, and the height rule of SPEC §21.4, with `eval confcal` on references.
   - **Availability.** For the zone at 1.5 in and 3 in, and for the logo regions, per framing width.
@@ -638,6 +641,7 @@ Headings only.
   - **Synthetic:** T-CONFCAL on `SYN-BSB-VENUES` (coverage >= 95 %, none above 2x) at ground and zone-height nodes, with the injected model errors of ACCEPTANCE §11.3; §11.2a's pad independence on every venue.
   - **Planning check:** the zone-top e95 reproduces the SPEC §21.4 table within ±25 %; a larger gap is explained in the DECISIONS entry.
   - If the height rule fails, a narrower rule in DECISIONS.
+  - The SPEC §18 US 8,599,317 note re-read before merge, and the card's DECISIONS entry says how the calibration stays on its static side.
   - **Real, after deployment:** T-ACC-REAL and T-CONFCAL on `REAL-ANN-BSB` held-out, labelled real.
 - Prove: `cargo test -p notele-core venue:: confidence::`; `cargo run -p notele-tools --release -- calibrate venue --sport data/sports/baseball.toml --preset ncaa --recording <clip> --references auto --out <venue.toml>`; `cargo run -p notele-tools --release -- eval confcal --pose registered --venue <venue.toml> --annotations <dir> --graphics data/graphics/bsb-test.toml`.
 - Crates / SPEC: core (venue, confidence), tools (calibrate, eval), data/graphics / §7.6, §8.2, §8.3, §21.4.
@@ -647,11 +651,14 @@ Headings only.
 - Outcome:
   - **The pose source.** `PoseSource::Registered` in the render process, beside the stillness search: reference choice by geometry (never a shot classifier); NCC patch matching against fixed reference patches; a robust 4-parameter fit with covariance; the 8-parameter model check; the refusal rules; `CutReason::NotRegistered`.
   - **Error and gate.** `e95_m` from the reference maps plus the registration covariance; the line verifier on visible markings; the patch-consensus change for the verifier, proposed and tested.
-  - **The report.** `eval reg` on `SYN-BSB-OPCAM` reports where on each motion axis registration stops working.
+  - **Static references.** The render process loads references and patches read-only from the venue file; nothing on the live path adds, refines, re-weights or replaces one, and the previous frame is only a search seed (SPEC §18, the US 8,599,317 row: registration is the element closest to that claim).
+  - **The report.** `eval reg` on `SYN-BSB-OPCAM` reports where on each motion axis, and on the lighting-drift axis, registration stops working.
+  - **The lighting-drift decision.** From that report, the card decides in DECISIONS whether late-game availability needs a remedy, and which (SPEC §21.4 lists the candidates; not decided before the evidence). A remedy that takes references from frames during the show re-reads the §18 note first.
   - **Time.** Measured per frame on the first-use workstation.
 - Accept:
-  - T-REG and T-WRONG = 0 on the full `SYN-BSB-OPCAM` sweep and `SYN-BSB-GATEOFF`;
-  - the breakdown point per axis in the report and in the DECISIONS entry;
+  - T-REG and T-WRONG = 0 on the full `SYN-BSB-OPCAM` sweep (motion and lighting axes) and `SYN-BSB-GATEOFF` (with its lighting case);
+  - the breakdown point per axis in the report and in the DECISIONS entry, with the lighting-drift decision;
+  - the SPEC §18 US 8,599,317 note re-read before merge, T-REG's static-reference test, and the design-around restated in the card's DECISIONS entry;
   - time per frame within the frame budget beside RenderLayer, or the shortfall decided in DECISIONS;
   - every result labelled synthetic.
   - Real, after deployment: T-REG's accuracy rows on `REAL-ANN-BSB` and the breakdown table against the real motion report.
@@ -688,7 +695,7 @@ Headings only.
   - **Then:** the clips ingested with the M2-13a tools and in the manifest (ordinary school recordings are supported input, no bit-rate floor, D-051), and annotated with the baseball preset (ground markings, pad edges, occluder masks over the pad and mound, net areas) into `REAL-ANN-BSB`, with its split.
 - Accept:
   - `check-testdata.sh --require-footage` passes;
-  - the motion report per clip, with its place on the `SYN-BSB-OPCAM` ranges, labelled **real**;
+  - the motion report per clip, with its place on the `SYN-BSB-OPCAM` ranges and the lighting drift over the recording, labelled **real**;
   - the re-tune entry if needed;
   - the split fixed before anything is tuned on real frames;
   - Caleb's spot-check of the annotations.
@@ -756,12 +763,12 @@ Headings only.
 - the result is counted in working days (Monday to Friday, no holidays) from Monday 2027-01-04;
 - each date is the day that card finishes.
 
-**The deployment week is an assumption:** "about a month" from 2026-12-30 is taken as the week of **Monday 2027-02-01**. No real row can start before it, and if it moves, only rows 3 and 9 and what follows them move. The 80 % column leaves basketball one day in five. It is an upper bound to show the sensitivity, not a recommendation. Any slip moves every later date by about two working days per eng-day at half the lane.
+**The deployment week is an assumption:** "about a month" from 2026-12-30 is taken as the week of **Monday 2027-02-01**. No real row can start before it, and if it moves, only rows 3 and 9 and what follows them move. Row 1 is MB-06p's first rehearsal (stage 1), on MB-06a's render, so it finishes before the deployment. Its second rehearsal (stage 2, about half a day after MB-05) is not in the cumulative: it moves row 9 and what follows by about one working day at half the lane. The 80 % column leaves basketball one day in five. It is an upper bound to show the sensitivity, not a recommendation. Any slip moves every later date by about two working days per eng-day at half the lane.
 
 | Order | Card | Effort (eng-days) | Needs | Cumulative | Finishes, half the lane | Finishes, 80 % of the lane |
 |---|---|---|---|---|---|---|
 | 0 | MB-06a motion models, camera-motion report (synthetic) | 3 | approval | 3 | 01-11 | 01-07 |
-| 1 | MB-06p deployment-day checklist, rehearsed on a synthetic stand-in | 1.5 | MB-06a | 4.5 | 01-14 | 01-11 |
+| 1 | MB-06p deployment-day checklist, first rehearsal (stage 1) on MB-06a's synthetic stand-in | 1.5 | MB-06a | 4.5 | 01-14 | 01-11 |
 | 2 | MB-01 surface planes | 6 | approval | 10.5 | 02-01 | 01-21 |
 | 3 | **Deployment week: first real clips; MB-06 camera-motion report (the first real measurement); ranges re-tuned if needed** | 1 | the deployed CF camera | 11.5 | **02-03** | 02-02 |
 | 4 | MB-02 baseball presets | 2.5 (2 to 3) | MB-01 | 14 | 02-10 | 01-26 (before the deployment row) |
@@ -792,7 +799,7 @@ Headings only.
 
 **Riskiest item: how the real CF camera moves.** Every graphic rides registration against the venue's reference framings. Until deployment, the only test basis is synthetic motion, swept over stated ranges (MB-06a). MB-04r reports where on those ranges registration stops working.
 
-**Synthetic motion cannot prove the real camera's behaviour, so the zone's go-live depends on the deployment-day measurement (MB-06).** If the real camera moves outside the ranges where registration works (heavier shimmer, constant small corrections, a longer lens than modelled), the box shows on fewer pitches, and the gate keeps every wrong frame off air. That is rule 1 working. The fix is then more engineering in MB-04r, not a wider gate.
+**Synthetic motion cannot prove the real camera's behaviour, so the zone's go-live depends on the deployment-day measurement (MB-06).** If the real camera moves outside the ranges where registration works (heavier shimmer, constant small corrections, a longer lens than modelled), or the light drifts faster against the pre-game references than modelled, the box shows on fewer pitches, and the gate keeps every wrong frame off air. That is rule 1 working. The fix is then more engineering in MB-04r, not a wider gate.
 
 The riskiest **engineering** item is still the mound keyer (MB-09).
 

@@ -455,8 +455,9 @@ The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (
   - Have the operator go through the framings used in the game: the pitch shot for a right-handed and for a left-handed batter, at each zoom normally used, holding each for 20 to 30 s.
   - Then sweep slowly once across the infield at the widest pitch zoom.
   - These frames calibrate the venue's reference framings and make the plates for the pad and the mound.
-  - If possible, record another 30 s at the pitch framings between innings after the infield is dragged.
+  - If possible, record another 30 s at the pitch framings between innings after the infield is dragged (for the mound plate's re-capture and the lighting-drift measurement; the references are made from the pre-game part).
 - **Day and night.** A day game shows the hard sun shadows and heat shimmer; a night game the light-tower lighting. Record both if the schedule allows, and label which.
+- **Late in the game as well as early.** The references come from the pre-game recording and are never updated during the show, so the light's drift over a game matters (sun shadows moving across the pad and grass, dusk and the towers coming on, clouds). Keep the two innings spread out (one early, one late), or record 30 s of the pitch framings every few innings, and keep recording through dusk if the game crosses it.
 - **What to note (no measuring needed).**
   - Whether the pad behind the plate is solid padding (not LED panels), and its colour.
   - Whether a net hangs in front of it, and roughly where.
@@ -480,15 +481,16 @@ The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (
 2. **Measure how the CF camera moves (MB-06's first real measurement).**
    - Run `notele-tools eval camera-motion <clip>`. It needs no calibration.
    - It reports the reframes, the zoom steps, the return-to-pitch-shot spread, the corrections during the pitch, the shake and the shimmer, and where each falls on the `SYN-BSB-OPCAM` ranges (docs/ACCEPTANCE.md §11.1).
+   - It also reports how fast the light drifts against the first pitch framings over the recording (sun shadows moving, dusk, clouds), which says how fast the pre-game references go stale.
    - This is the first real number of the baseball milestone. Before it, every baseball result is labelled synthetic.
-3. **If the real motion falls outside a synthetic range:**
+3. **If the real motion or lighting drift falls outside a synthetic range:**
    - widen the range in the suite manifest;
    - re-run the sweep (`synth suite SYN-BSB --part opcam` and `eval reg`, MB-04r);
    - record the new ranges and where registration now breaks down in a DECISIONS entry.
 
    Until that entry lands, the zone does not go live.
 4. **Calibrate the venue from the same clips.**
-   - Choose the reference framings from the pre-game segment.
+   - Choose the reference framings from the pre-game segment (or an earlier calibration recording at the same venue). The references are never made from, or updated with, frames of the show they serve (docs/SPEC.md §18, the US 8,599,317 row).
    - Run `calibrate venue` with the baseball preset on those frames (no survey file; optional extras as priors).
    - Read the per-reference residuals and e95 maps, and the zone's availability per framing at 1.5 in and at 3 in (revised Q22).
    - The venue file stays outside git.
@@ -497,7 +499,11 @@ The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (
    - The share of pitches with the box shown, per framing, is the go-live number for Caleb (MB-05's real rows, then MB-07).
 6. **Annotate for `REAL-ANN-BSB`** (MB-06) and fix the tuning and held-out split before anything is tuned on real frames.
 
-The rehearsal on the synthetic stand-in runs these same commands on a `SYN-BSB-VENUES` venue, with its clips passed through the intake as if they were camera files. Steps 4 and 5 run the moment MB-04 and MB-05 exist. Until then they are rehearsed on the tools as they stand, and the real clips wait for them, so recording on deployment day never waits for the build.
+The rehearsal runs these same commands on a synthetic stand-in, with its clips passed through the intake as if they were camera files (`scripts/hil/bsb-deploy-dryrun.sh`, MB-06p), in two stages:
+- **Stage 1, before the camera is deployed:** the stand-in is MB-06a's operated-motion render over the existing synthetic generator (`$NOTELE_DATA/synth/opcam-standin`: one clip inside every range, one outside a stated range). It rehearses steps 1 to 3: the hand-off of the recording, `ingest`, `check-testdata.sh --require-footage` on a scratch footage root, `eval camera-motion`, the range check, and the out-of-range path (the DECISIONS-entry draft, the zone kept off). It needs nothing that lands after MB-06a.
+- **Stage 2, once MB-03a, MB-04 and MB-05 exist:** the stand-in is MB-03a's `SYN-BSB-VENUES` stand-in venue (`$NOTELE_DATA/synth/SYN-BSB/stand-in`), and it rehearses steps 4 to 6 (calibration, the zone offline, annotation) before they touch the real clips.
+
+Until stage 2, the real clips wait for steps 4 to 6, so recording on deployment day never waits for the build.
 
 ### Bringing camera files in (M2-13a, `notele-tools ingest`)
 
