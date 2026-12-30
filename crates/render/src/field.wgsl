@@ -216,6 +216,7 @@ fn plane_g_slope(f: Frame, r: f32) -> f32 {
 // `certified` is false when no bound holds (the pixel is never painted).
 struct PlaneRay {
     d: vec3<f32>,
+    n: vec2<f32>,
     err_n: f32,
     e_dn: f32,
     certified: bool,
@@ -287,7 +288,7 @@ fn plane_ray(f: Frame, p: vec2<f32>) -> PlaneRay {
     // |y|); e_dn takes 32.
     let e_dn = 2.0 * err_n + 32.0 * F32_U * (1.0 + abs(n.x) + abs(n.y));
     let certified = slope_min > 0.0 && bracketed && r >= 0.0 && r <= r_hi && err_n < 1.0;
-    return PlaneRay(d, err_n, e_dn, certified);
+    return PlaneRay(d, n, err_n, e_dn, certified);
 }
 
 // The one plane-hit predicate (SPEC §11.2; card MB-01, reviews R2-B1,

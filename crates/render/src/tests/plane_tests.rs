@@ -1187,14 +1187,17 @@ fn gpu_plane_distorted_grazing_never_paints_without_a_front_hit() {
 }
 
 /// Review R3-B1 (MB-01 round 4): a sweep over lens profiles that
-/// `LensProfile::check` accepts (k1 in {-0.2, 0, 0.3}, k2 in {0, 0.05, 1},
-/// focal 8, 60, 500 and 56 000 px, valid radius the conditioned radius up
-/// to 20; a profile the check refuses is skipped and counted), each seen
-/// grazing (the eye 1 mm in front of the wall, its horizon 30 px left of
-/// the centre) and from 6 m off it; a flat area. No painted pixel without
-/// a front-side core hit. Then the largest certified error of the plane
-/// inverse over every certified pixel, read through a test copy of the
-/// shader whose plane texel target writes the certificate.
+/// `LensProfile::check` accepts (k1 in {-0.2, 0, 0.3} with k2 in
+/// {0, 0.05, 1}, and since round 5 (review R4-S1) k1 = 3 with k2 = -1 and
+/// k1 = -3; focal 8, 60, 500 and 56 000 px, valid radius the conditioned
+/// radius up to 20; a profile the check refuses is skipped and counted),
+/// each seen grazing (the eye 1 mm in front of the wall, its horizon 30 px
+/// left of the centre) and from 6 m off it; a flat area. No painted pixel
+/// without a front-side core hit. Then, through a test copy of the shader
+/// whose plane texel target writes the certificate and the shader's
+/// undistorted point: every certified pixel's point is within its
+/// certified bound of the core's f64 inverse (review R4: the bound against
+/// the actual error, not only its size).
 #[test]
 #[ignore = "needs a GPU adapter (lavapipe in CI)"]
 fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
@@ -1225,8 +1228,12 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
     area.anchor = on("wall", (0.0, 0.0), 0.0);
     let (mut cases, mut refused, mut painted_total, mut no_hit_total) = (Vec::new(), 0, 0, 0);
     let mut bad: Vec<String> = Vec::new();
-    for k1 in [-0.2, 0.0, 0.3] {
-        for k2 in [0.0, 0.05, 1.0] {
+    let grid = [-0.2, 0.0, 0.3]
+        .into_iter()
+        .flat_map(|k1| [0.0, 0.05, 1.0].map(|k2| (k1, k2)))
+        .chain([(3.0, -1.0), (-3.0, 0.0)]);
+    for (k1, k2) in grid {
+        {
             let k = RadialDistortion { k1, k2 };
             let valid = k.conditioned_radius().min(20.0);
             for focal in [8.0, 60.0, 500.0, 56_000.0] {
@@ -1278,7 +1285,9 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(cases.len() >= 40 && painted_total > 20_000);
     // The certificate: the plane texel target of a test copy of the shader
-    // writes (coordinate error bound, ray-side margin, certified, hit).
+    // writes (certified coordinate error bound, the shader's undistorted
+    // point x and y, 1 + certified + 2 hit). Every certified pixel's point
+    // is within its bound of the core's f64 inverse.
     use crate::gpu::{GpuContext, SHADER_SOURCE};
     let texel = "let tex = plane_texel_of_hit(plane_local_under_pixel(frame, pos.xy));\n    \
          return vec4<f32>(tex.x, tex.y, tex.z, coverage(pos.xy, true));";
@@ -1286,12 +1295,15 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
     let cert = GpuContext::with_shader_source(&SHADER_SOURCE.replace(
         texel,
         "let ray = plane_ray(frame, pos.xy);\n    \
-         return vec4<f32>(ray.err_n, ray.e_dn, select(0.0, 1.0, ray.certified), \
-         plane_local_under_pixel(frame, pos.xy).z);",
+         let hit = plane_local_under_pixel(frame, pos.xy).z;\n    \
+         return vec4<f32>(ray.err_n, ray.n.x, ray.n.y, \
+         1.0 + select(0.0, 1.0, ray.certified) + 2.0 * hit);",
     ))
     .unwrap();
     let rc = FieldGraphicsRenderer::new(&cert, raster).unwrap();
-    let (mut worst_err, mut worst_margin, mut certified, mut uncertified) = (0.0f32, 0.0f32, 0, 0);
+    let (mut worst_err, mut worst_ratio, mut certified, mut uncertified) =
+        (0.0f64, 0.0f64, 0usize, 0usize);
+    let mut bad: Vec<String> = Vec::new();
     for cam in &cases {
         let (map, _) = rc
             .draw_texel_map(
@@ -1305,24 +1317,45 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
                 &ImageStore::new(),
             )
             .unwrap();
-        for px in &map.texels {
-            // Written pixels (inside the area) all carry a positive margin.
-            if px[1] <= 0.0 {
+        let w = raster.width as usize;
+        for (k, px) in map.texels.iter().enumerate() {
+            // Written pixels (inside the area) carry a flag of at least 1.
+            if px[3] < 0.5 {
                 continue;
             }
-            if px[2] > 0.5 {
-                certified += 1;
-                worst_err = worst_err.max(px[0]);
-                worst_margin = worst_margin.max(px[1]);
-            } else {
+            if px[3] < 1.5 {
                 uncertified += 1;
+                continue;
             }
+            certified += 1;
+            let centre = ImagePoint::new((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+            let err = f64::from(px[0]);
+            let Some(core) = cam.undistort(centre) else {
+                bad.push(format!(
+                    "{centre:?}: certified, but the core has no inverse"
+                ));
+                continue;
+            };
+            let actual = (f64::from(px[1]) - core.x).hypot(f64::from(px[2]) - core.y);
+            if actual > err {
+                bad.push(format!(
+                    "{centre:?}: error {actual:.3e} over its bound {err:.3e}"
+                ));
+            }
+            worst_err = worst_err.max(err);
+            worst_ratio = worst_ratio.max(actual / err);
         }
     }
     eprintln!(
         "lens sweep certificate: {certified} certified pixels inside the area, {uncertified} \
          refused as uncertified; largest coordinate error bound {worst_err:.3e}, largest \
-         ray-side margin {worst_margin:.3e}"
+         actual error / bound {worst_ratio:.3}"
+    );
+    assert!(
+        bad.is_empty(),
+        "{} of {certified}:\n{}",
+        bad.len(),
+        bad[..bad.len().min(10)].join("\n")
     );
     assert!(certified > 20_000);
 }
@@ -1356,7 +1389,11 @@ fn the_plane_lens_bounds_cover_the_raster_and_refuse_what_they_cannot_certify() 
     cam.max_valid_radius = 20.0;
     let [r_hi, slope] = plane_lens(&cam).unwrap();
     assert!((f64::from(r_hi) - cam.valid_radius()).abs() < 1e-6);
-    assert!((f64::from(slope) - 0.1).abs() < 1e-6 && f64::from(slope) <= 0.1);
+    // (The endpoint is the f32 at or below the valid radius, where the
+    // slope is just above 0.1; the bound is below the exact slope there.)
+    let hi = f64::from(r_hi);
+    let exact = 1.0 - 0.6 * hi * hi;
+    assert!(f64::from(slope) <= exact && (f64::from(slope) - 0.1).abs() < 1e-5);
     // g' = 1 - 0.9 q + q^2: its minimum 0.7975 at q = 0.45.
     cam.pose.distortion = RadialDistortion { k1: -0.3, k2: 0.2 };
     let [_, slope] = plane_lens(&cam).unwrap();
@@ -1401,4 +1438,155 @@ fn gpu_a_plane_item_on_an_uncertified_lens_is_refused() {
         stats[0]
     );
     assert!(!stats[0].drawn && layer.rgba.iter().all(|p| p[3] == 0.0));
+}
+
+/// Review R4-B1 (MB-01 round 5): the uploaded bracket is the analysed one.
+/// The endpoint the shader receives is an `f32`; it must not exceed the
+/// frame's valid radius, and the uploaded slope minimum must be at most
+/// the exact slope at that endpoint (and at the quadratic's vertex inside
+/// it). The review's case: 192 x 108, k1 = 3, k2 = -1, valid radius the
+/// conditioned radius, the focal length putting the farthest corner at
+/// 1 - 2e-5 of it (the round-4 upload rounded the endpoint up, past the
+/// valid radius, where the slope is below the uploaded minimum); and
+/// near-cap profiles of a seeded sweep (corner at 1 - 1e-4 down to exactly
+/// the valid radius).
+#[test]
+fn the_uploaded_lens_bracket_is_the_analysed_one() {
+    use crate::draw::plane_lens;
+    use notele_core::camera::RadialDistortion;
+    let raster = notele_core::geometry::ImageSize {
+        width: 192,
+        height: 108,
+    };
+    let check = |k: RadialDistortion, valid: f64, margin: f64| -> Option<(f64, f64)> {
+        let rd = k.distorted_radius(valid * (1.0 - margin));
+        let focal = 96.0f64.hypot(54.0) / rd;
+        let (cam, profile) = lens_camera(
+            FieldPoint::new(20.0, -6.0, 10.0),
+            (0.0, 1.0),
+            focal,
+            (k.k1, k.k2),
+            raster,
+            valid,
+        );
+        if profile.check().is_err() || crate::drape::ViewRegion::for_frame(&cam).is_none() {
+            return None;
+        }
+        let [hi, min] = plane_lens(&cam)?;
+        let (hi, min) = (f64::from(hi), f64::from(min));
+        let slope = |q: f64| 1.0 + q * (3.0 * k.k1 + 5.0 * k.k2 * q);
+        let mut exact = slope(0.0).min(slope(hi * hi));
+        if k.k2 != 0.0 {
+            let vertex = -3.0 * k.k1 / (10.0 * k.k2);
+            if vertex > 0.0 && vertex < hi * hi {
+                exact = exact.min(slope(vertex));
+            }
+        }
+        assert!(
+            hi <= cam.valid_radius(),
+            "k {k:?} margin {margin}: uploaded endpoint {hi:.17e} beyond the valid radius {:.17e}",
+            cam.valid_radius()
+        );
+        assert!(
+            min <= exact,
+            "k {k:?} margin {margin}: uploaded minimum {min:.17e} above the exact slope \
+             minimum {exact:.17e} over [0, {hi:.17e}]"
+        );
+        Some((hi, min))
+    };
+    let review = RadialDistortion { k1: 3.0, k2: -1.0 };
+    let (hi, min) = check(review, review.conditioned_radius(), 2e-5).unwrap();
+    eprintln!("review case: endpoint {hi:.17e}, minimum {min:.17e}");
+    // Near-cap profiles: seeded k1 in [-3, 3], k2 in [-1, 1].
+    let mut seed = 0x6e6f_5465_6c65_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut checked = 0;
+    for _ in 0..400 {
+        let k = RadialDistortion {
+            k1: -3.0 + 6.0 * next(),
+            k2: -1.0 + 2.0 * next(),
+        };
+        let valid = k.conditioned_radius().min(20.0);
+        for margin in [1e-4, 2e-5, 1e-7, 1e-9, 0.0] {
+            if check(k, valid, margin).is_some() {
+                checked += 1;
+            }
+        }
+    }
+    eprintln!("near-cap profiles: {checked} uploaded brackets checked");
+    assert!(checked >= 500, "{checked}");
+}
+
+/// Review R4-S1 (MB-01 round 5): the renderer and the core agree where the
+/// core's inverse converges on its last update. The review's case: k1 = 3,
+/// k2 = -1 at the conditioned radius, focal 60 px, 192 x 108, principal
+/// point (96.1250001, 54.4999999), a wall 0..20 m seen from (20, -6, 10),
+/// an area over most of it with a 2 px ramp; the round-4 core returned no
+/// ray for four painted pixels: two whose twentieth update had converged,
+/// (28.5, 17.5) among them, and two where Newton cycles (now bisected). Every painted
+/// pixel has a core ray and a front-side core hit.
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_plane_paints_only_where_the_core_inverts() {
+    let g = gpu();
+    let raster = notele_core::geometry::ImageSize {
+        width: 192,
+        height: 108,
+    };
+    let k = notele_core::camera::RadialDistortion { k1: 3.0, k2: -1.0 };
+    let (mut cam, profile) = lens_camera(
+        FieldPoint::new(20.0, -6.0, 10.0),
+        (0.0, 1.0),
+        60.0,
+        (3.0, -1.0),
+        raster,
+        k.conditioned_radius().min(20.0),
+    );
+    cam.principal_point = ImagePoint::new(96.125_000_1, 54.499_999_9);
+    let profile = notele_core::camera::LensProfile {
+        principal_point: cam.principal_point,
+        ..profile
+    };
+    assert_eq!(profile.check(), Ok(()));
+    let mut plane = distortion_wall();
+    plane.v_max_m = 20.0;
+    let mut f = field();
+    f.planes = vec![plane.clone()];
+    let mut gr = graphic(
+        9,
+        Shape::Area {
+            vertices: vec![
+                SurfacePoint::new(1.0, 0.1),
+                SurfacePoint::new(39.0, 0.1),
+                SurfacePoint::new(39.0, 19.9),
+                SurfacePoint::new(1.0, 19.9),
+            ],
+            image: None,
+        },
+        2.0,
+        WHITE,
+    );
+    gr.anchor = on("wall", (0.0, 0.0), 0.0);
+    let r = FieldGraphicsRenderer::new(&g, raster).unwrap();
+    let (layer, _) = r
+        .draw(
+            &g,
+            &cam,
+            &f,
+            &[DrawItem {
+                graphic: &gr,
+                gain: 1.0,
+            }],
+        )
+        .unwrap();
+    let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
+    eprintln!("core parity: {painted} painted, {no_hit} without a core ray or hit");
+    assert!(cam.pixel_ray(ImagePoint::new(28.5, 17.5)).is_some());
+    assert_eq!(no_hit, 0, "{painted} painted");
+    assert!(painted > 15_000);
 }

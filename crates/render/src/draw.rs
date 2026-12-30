@@ -277,17 +277,21 @@ pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel, lens: [f32; 2]
 }
 
 /// The plane path's lens bounds (`Paint::plane_lens`, `field.wgsl`
-/// `plane_ray`; review R3-B1): `r_hi`, an undistorted radius whose
+/// `plane_ray`; reviews R3-B1, R4-B1): `r_hi`, an undistorted radius whose
 /// distorted radius covers every pixel of the raster (the inverse of the
 /// farthest raster corner, slightly enlarged, at most the frame's valid
-/// radius), and `g'_min`, the exact minimum of the radial map's slope
-/// `g'(r) = 1 + 3 k1 r^2 + 5 k2 r^4` over `[0, r_hi]` (a quadratic in
-/// `r^2`: its ends and its vertex), scaled down by 1e-6 so its f32 value is
-/// below it. Inside the valid radius `g'_min >= MIN_RADIAL_SLOPE` (0.1) by
-/// the valid radius's definition. `None` when the frame's lens cannot be
-/// certified: no finite positive valid radius or focal length, a raster
-/// beyond 1e6 normalised units, terms of `g` at `r_hi` beyond 1e30, or a
-/// slope minimum that is not positive and finite.
+/// radius), taken as the largest `f32` at or below that value, so the
+/// endpoint the shader receives never passes the valid radius; and
+/// `g'_min`, the exact minimum of the radial map's slope
+/// `g'(r) = 1 + 3 k1 r^2 + 5 k2 r^4` over exactly `[0, r_hi]` (a quadratic
+/// in `r^2`: its ends and its vertex), less its f64 evaluation error and
+/// rounded down to an `f32`. Inside the valid radius
+/// `g'_min >= MIN_RADIAL_SLOPE` (0.1) by the valid radius's definition.
+/// `None` when the frame's lens cannot be certified: no finite positive
+/// valid radius or focal length, a raster beyond 1e6 normalised units,
+/// terms of `g` at `r_hi` beyond 1e30, or a slope minimum that is not
+/// positive and finite. (A frame with no view region at all, for example a
+/// non-finite lens, is refused earlier, `DrawError::NoViewRegion`.)
 pub(crate) fn plane_lens(cam: &CameraModel) -> Option<[f32; 2]> {
     let valid = cam.valid_radius();
     let f = cam.pose.ptz.focal_px;
@@ -309,6 +313,15 @@ pub(crate) fn plane_lens(cam: &CameraModel) -> Option<[f32; 2]> {
         Some(r) => (r * (1.0 + 1e-4) + 1e-6).min(valid),
         None => valid,
     };
+    // The endpoint the shader receives is an f32: pick it first, at or
+    // below `r_hi` (so never above the valid radius), and analyse exactly
+    // that value (review R4-B1: a cast rounding up enlarged the bracket
+    // past the analysed interval). The per-pixel `bracketed` check covers
+    // any slack lost to the rounding.
+    let r_hi = f64::from(f32_at_or_below(r_hi)?);
+    if r_hi <= 0.0 {
+        return None;
+    }
     let q = r_hi * r_hi;
     let size = r_hi * (1.0 + q * (k.k1.abs() + k.k2.abs() * q));
     if !(r_hi.is_finite() && r_hi <= 1e6 && size.is_finite() && size <= 1e30) {
@@ -322,11 +335,26 @@ pub(crate) fn plane_lens(cam: &CameraModel) -> Option<[f32; 2]> {
             slope_min = slope_min.min(slope(vertex));
         }
     }
-    let slope_min = slope_min * (1.0 - 1e-6);
+    // Less the f64 rounding of the quadratic's evaluation (4 ulps of the
+    // size of its terms), then rounded down to an f32.
+    let terms = 1.0 + q * (3.0 * k.k1.abs() + 5.0 * k.k2.abs() * q);
+    let slope_min = slope_min - 4.0 * f64::EPSILON * terms;
     if !(slope_min.is_finite() && slope_min > 0.0) {
         return None;
     }
-    Some([r_hi as f32, slope_min as f32])
+    let slope_min = f32_at_or_below(slope_min)?;
+    if slope_min <= 0.0 {
+        return None;
+    }
+    Some([r_hi as f32, slope_min])
+}
+
+/// The largest `f32` at or below `x` (round toward negative infinity);
+/// `None` for a non-finite `x` or one beyond the `f32` range.
+fn f32_at_or_below(x: f64) -> Option<f32> {
+    let y = x as f32;
+    let y = if f64::from(y) > x { y.next_down() } else { y };
+    y.is_finite().then_some(y)
 }
 
 fn style_ok(s: &Style, gain: f32) -> bool {
