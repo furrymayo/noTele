@@ -573,11 +573,15 @@ snd_pid=""
 cleanup() {
   local rc=$? gone
   # Best effort from here on (review r2, S4): errexit off, so no failed step
-  # (a log that cannot be written included) stops the ones after it; INT
-  # and TERM cannot cut it short; the run's exit status is kept.
+  # (a log that cannot be written included) stops the ones after it; the
+  # run's exit status is kept. INT and TERM are caught by a no-op, not
+  # ignored (review r3, B7): a caught signal goes back to its default in
+  # every child, so a signal to the process group still ends a blocked
+  # systemctl, tee or rm, and this shell goes on to the next step and the
+  # loop directory's release.
   set +e
   trap - EXIT
-  trap '' INT TERM
+  trap ':' INT TERM
   if [ "$installed" -eq 1 ]; then
     systemctl --user stop notele.target 'notele-*' > /dev/null 2>&1 || true
   fi

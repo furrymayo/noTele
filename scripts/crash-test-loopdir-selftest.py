@@ -20,10 +20,15 @@ release, each failure NOT RUN (exit 3) as crash-test.sh does it.
 - An owner marker that is a FIFO, or a symlink to one, is refused at once
   without being read (a bounded wait), everything left as it was.
 - A run that made no directory removes none on release.
-- crash-test.sh's own cleanup() and log(), cut from it: after a normal
-  NOT RUN, a SIGTERM and a log that cannot be written (crash-test.log a
-  directory), the run's directory is gone, the lock free and the exit
-  status the run's; when the directory was renamed and another made in its
+- crash-test.sh's own cleanup() and log(), cut from it: after exits 0, 1,
+  3, 4, 130 and 143, a SIGTERM and a log that cannot be written
+  (crash-test.log a directory), the run's directory is gone, the lock free
+  and the exit status the run's; with a teardown step that blocks (a
+  stalled systemctl, a log tee blocked on a FIFO), TERM, INT and TERM to
+  the process group end it within 10 s with the same result and no
+  process left (review r3, B7); a TERM or INT inside loop_make, before its
+  mkdir or after it, leaves no directory, exits 143 or 130, and the next
+  run goes ahead (review r3, B8); when the directory was renamed and another made in its
   place, replaced by a symlink, or its marker rewritten, cleanup leaves
   what stands there (and the renamed original), says so, and frees the
   lock (review r2, B6, S4).
@@ -120,7 +125,7 @@ def reap():
         if p.poll() is None:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except OSError:
                 pass
             p.wait()
 
@@ -180,9 +185,22 @@ state_token="$root/commit-$mode" uid=0 installed=0 snd_pid="" sampler_pid="" sys
 pgrep() { return 1; }
 @LOG@
 @CLEANUP@
+case "$mode" in
+  # A signal sent once, from inside the token's od (before the mkdir) or
+  # from inside the stat that records the new directory's identity (inside
+  # loop_make's window).
+  od-*) od() { command od "$@"; [ -e "$root/signalled" ] || { : > "$root/signalled"; kill -s "${mode#od-}" $$; }; } ;;
+  stat-*) stat() { command stat "$@"; [ -e "$root/signalled" ] || { : > "$root/signalled"; kill -s "${mode#stat-}" $$; }; } ;;
+esac
 loop_make "$dir" || exit 3
 printf remux > "$dir/remux.mov"
 case "$mode" in
+  exit-*) exit "${mode#exit-}" ;;
+  # A teardown step that blocks: systemctl's stop stalls in a real sleep, or
+  # the log's tee blocks opening a FIFO that nothing reads.
+  hung-systemctl) installed=1
+    systemctl() { [ -e "$root/entered" ] && return 0; : > "$root/entered"; sleep 120; } ;;
+  fifo-log) mkfifo "$out/crash-test.log"; : > "$root/entered" ;;
   term) kill -TERM $$; sleep 5 ;;
   rename) mv "$dir" "$dir.saved"; mkdir "$dir"; echo foreign > "$dir/foreign.txt" ;;
   symlink) mv "$dir" "$dir.saved"; mkdir "$root/target"; echo keep > "$root/target/keep"; ln -s "$root/target" "$dir" ;;
@@ -190,6 +208,55 @@ case "$mode" in
 esac
 exit 3
 '''
+
+
+def signalled(script, root, mode, limit=10.0):
+    """Run <script> in <mode> in its own process group; once it says it has
+    reached the blocking step, send TERM, INT and TERM to the group, 0.15 s
+    apart. (exit status, seconds from the first signal to the end, whether
+    any process of the group is left)."""
+    env = {**os.environ, "HELPER": HELPER}
+    entered = os.path.join(root, "entered")
+    if os.path.exists(entered):
+        os.unlink(entered)
+    p = subprocess.Popen(["bash", "-c", script, "prepare", root, mode], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                         start_new_session=True)
+    CHILDREN.append(p)
+    if not wait_for(entered):
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        return None, None, True
+    time.sleep(0.15)
+    t0 = time.monotonic()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGTERM):
+        try:
+            os.killpg(p.pid, sig)
+        except OSError:          # the group has ended (macOS: EPERM)
+            pass
+        time.sleep(0.15)
+    try:
+        p.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        # Still blocked: killed here so it holds no lock for the legs after.
+        took = time.monotonic() - t0
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        return None, took, True
+    took = time.monotonic() - t0
+    try:
+        os.killpg(p.pid, 0)
+        left = True
+    except (ProcessLookupError, PermissionError):
+        # ESRCH on Linux; macOS answers EPERM for a group with no process
+        # left (one of ours still alive could be signalled).
+        left = False
+    return p.returncode, took, left
 
 
 def cleanup_legs(root):
@@ -202,7 +269,47 @@ def cleanup_legs(root):
     def lock_free():
         return bash('. "$HELPER"\nloop_lock "$1" c "probe"', root).returncode == 0
 
+    def fresh():
+        """Each leg starts from a clean root: what a failed leg left (a
+        directory its killed run could not remove) is not the next leg's."""
+        for q in (d, d + ".saved", os.path.join(root, "target")):
+            if os.path.islink(q) or os.path.isfile(q):
+                os.unlink(q)
+            elif os.path.isdir(q):
+                shutil.rmtree(q)
+        for q in ("entered", "signalled"):
+            if os.path.exists(os.path.join(root, q)):
+                os.unlink(os.path.join(root, q))
+
+    for code in (0, 1, 3, 4, 130, 143):
+        fresh()
+        rc, out, _ = bounded(script, root, f"exit-{code}", limit=30)
+        check(f"cleanup after exit {code}: the status kept, the run's directory gone, the lock free",
+              rc == code and not os.path.lexists(d) and lock_free(), (rc, out, os.path.lexists(d)))
+    # A blocked teardown step (review r3, B7): a signal to the process group
+    # ends it, and cleanup goes on to release the directory and the lock.
+    for mode, what in (("hung-systemctl", "systemctl stalled before the release"), ("fifo-log", "the final log blocked on a FIFO")):
+        fresh()
+        rc, took, left = signalled(script, root, mode)
+        check(f"cleanup with {what}: after TERM, INT, TERM to the group it ends within 10 s ({took if took is None else round(took, 2)} s), "
+              "status 3 kept, the run's directory gone, the lock free, no process left",
+              rc == 3 and not os.path.lexists(d) and lock_free() and not left, (rc, took, left, os.path.lexists(d)))
+    # A signal while loop_make runs (review r3, B8): before the mkdir, or
+    # inside its window; either way no directory is left and the next run
+    # goes ahead.
+    for where in ("od", "stat"):
+        for sig, code in (("TERM", 143), ("INT", 130)):
+            if os.path.exists(os.path.join(root, "signalled")):
+                os.unlink(os.path.join(root, "signalled"))
+            fresh()
+            rc, out, _ = bounded(script, root, f"{where}-{sig}", limit=30)
+            nxt = bash(PREPARE, root, "c", "done")
+            check(f"SIG{sig} {'in the token before the mkdir' if where == 'od' else 'inside loop_make, after the mkdir'}: exit {code}, "
+                  "no loop directory left, the lock free, the next run goes ahead",
+                  rc == code and os.path.exists(os.path.join(root, "signalled")) and not os.path.lexists(d) and lock_free()
+                  and nxt.returncode == 0, (rc, out, os.path.lexists(d), nxt.returncode, nxt.stdout))
     for mode, what, code in (("exit", "a NOT RUN", 3), ("term", "a SIGTERM", 143), ("badlog", "a log that cannot be written", 3)):
+        fresh()
         rc, out, _ = bounded(script, root, mode, limit=30)
         check(f"cleanup after {what}: exit {code}, the run's directory gone, the lock free",
               rc == code and not os.path.lexists(d) and lock_free(), (rc, out, os.path.lexists(d)))
@@ -211,6 +318,7 @@ def cleanup_legs(root):
     for mode, what, left in (("rename", "the directory renamed and another made in its place", "another directory now"),
                              ("symlink", "the directory replaced by a symlink", "no longer the directory this run made"),
                              ("marker", "the owner marker rewritten by someone else", "not this run's")):
+        fresh()
         rc, out, _ = bounded(script, root, mode, limit=30)
         stays = {"rename": os.path.isfile(os.path.join(d, "foreign.txt")),
                  "symlink": os.path.islink(d) and os.path.isfile(os.path.join(root, "target", "keep")),

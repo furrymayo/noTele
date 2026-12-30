@@ -19,7 +19,9 @@
 #   log line when a directory was removed, else empty.
 # loop_make <dir>: makes <dir> (mode 700) and its owner marker, whose one
 #   line is this run's token (pid, UTC start, 64 random bits); records the
-#   directory's device:inode. From then on loop_dir_owned is <dir>.
+#   directory's device:inode. From then on loop_dir_owned is <dir>. INT
+#   and TERM are held from the mkdir until then and delivered after; if the
+#   marker cannot be made, the directory this call made is removed.
 # loop_release: removes loop_dir_owned only if it is still the directory
 #   this shell made (t_09bad2e3 review r2, B6): a real directory, not a
 #   symlink, of the recorded device:inode, whose owner marker is a regular
@@ -28,7 +30,7 @@
 #   releases the lock. loop_release_note says what it did.
 
 LOOP_FILES="owner clip-prores.mov remux.mov loop.mov loop.mov.tmp"
-loop_lock_file="" loop_dir_owned="" loop_dir_id="" loop_token="" loop_error="" loop_stale="" loop_release_note=""
+loop_lock_file="" loop_dir_owned="" loop_dir_id="" loop_token="" loop_error="" loop_stale="" loop_release_note="" loop_pending=""
 
 # loop_ident <path>: the device:inode of <path> itself, not of a symlink's
 # target (GNU or uutils `stat -c` on Linux; BSD `stat -f` elsewhere).
@@ -97,16 +99,37 @@ loop_clear_stale() {
 }
 
 loop_make() {
-  mkdir -m 700 "$1" 2> /dev/null || { loop_error="cannot make $1"; return 1; }
+  local saved rc=0
+  # The token first, outside the window below (it runs od and date).
   loop_token="crash-test.sh pid $$ since $(date -u +%Y-%m-%dT%H:%M:%SZ) token $(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
-  loop_dir_id=$(loop_ident "$1")
-  if [ -z "$loop_dir_id" ] || ! printf '%s\n' "$loop_token" > "$1/owner"; then
-    rm -f "$1/owner"
-    rmdir "$1" 2> /dev/null
-    loop_error="cannot mark $1 as this run's"
-    return 1
+  # INT and TERM wait from the mkdir until the directory is this run's
+  # (its device:inode, its marker, loop_dir_owned), so no signal finds a
+  # directory the cleanup cannot recognise (review r3, B8); the caller's
+  # traps come back afterwards and a signal that came meanwhile is sent
+  # again, through them.
+  saved=$(trap -p INT TERM)
+  loop_pending=""
+  trap 'loop_pending=INT' INT
+  trap 'loop_pending=TERM' TERM
+  if ! mkdir -m 700 "$1" 2> /dev/null; then
+    loop_error="cannot make $1"
+    rc=1
+  else
+    loop_dir_id=$(loop_ident "$1")
+    if [ -z "$loop_dir_id" ] || ! printf '%s\n' "$loop_token" > "$1/owner"; then
+      # Still empty but for a partial marker: this call's, so it goes.
+      rm -f "$1/owner"
+      rmdir "$1" 2> /dev/null
+      loop_error="cannot mark $1 as this run's"
+      rc=1
+    else
+      loop_dir_owned=$1
+    fi
   fi
-  loop_dir_owned=$1
+  trap - INT TERM
+  eval "$saved"
+  [ -z "$loop_pending" ] || kill -s "$loop_pending" $$
+  return "$rc"
 }
 
 loop_release() {
