@@ -618,3 +618,59 @@ fn graphics_files_put_image_areas_on_planes_with_their_own_limit() {
         "unsupported schema_version 3 (this build reads 1 and 2)",
     );
 }
+
+/// T-ONE-ENGINE (card MB-01): the toy sport carries, purely as data, a
+/// wall, a tilted bank and a raised level dais, a marking family on each,
+/// a `verify = false` family, an outline with its own limit below the
+/// sport's, and (in its graphics file) an image area on every plane.
+#[test]
+fn the_toy_sport_has_planes_as_data() {
+    let d = toy();
+    assert_eq!(d.schema_version(), 2);
+    assert_eq!(d.frame_convention(), &FrameConvention::CentreLines);
+    let tilts: Vec<(&str, f64, f64)> = d
+        .planes()
+        .iter()
+        .map(|p| (p.id.as_str(), p.tilt_rad, p.base_z_m))
+        .collect();
+    assert_eq!(tilts.len(), 3);
+    assert_eq!(tilts[0].0, "end_wall");
+    assert!((tilts[0].1 - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+    assert_eq!(tilts[1].0, "bank");
+    assert!((tilts[1].1 - 9.0_f64.to_radians()).abs() < 1e-15);
+    assert_eq!((tilts[2].0, tilts[2].1), ("dais", 0.0));
+    assert!(tilts[2].2 > 0.0, "raised");
+    let on: BTreeSet<String> = d
+        .plane_markings()
+        .iter()
+        .filter_map(|m| m.surface.plane().map(|p| p.to_string()))
+        .collect();
+    assert_eq!(on.len(), 3, "a marking family on every plane: {on:?}");
+    assert!(
+        d.families()
+            .iter()
+            .any(|f| !f.verify && !f.surface.is_ground())
+    );
+    let b = d.graphics(&d.initial_state(), &BTreeSet::new());
+    let frame = b.graphics.iter().find(|g| g.id.0 == 4).unwrap();
+    assert!(matches!(frame.shape, Shape::Outline { .. }));
+    assert_eq!(frame.plane, Plane::OverAll);
+    assert!(frame.wrong_limit_m.unwrap() < d.wrong_limit_m());
+    for (id, plane) in [(4, "end_wall"), (5, "bank"), (6, "dais")] {
+        let g = b.graphics.iter().find(|g| g.id.0 == id).unwrap();
+        assert_eq!(g.surface(), Some(SurfaceRef::Plane(plane_id(plane))));
+    }
+    let file = GraphicsFile::from_toml_str(
+        "toy-planes.toml",
+        include_str!("../../../../../data/graphics/toy-planes.toml"),
+        &d,
+    )
+    .unwrap();
+    let planes: BTreeSet<String> = file
+        .graphics()
+        .iter()
+        .filter(|g| g.shape.image().is_some())
+        .filter_map(|g| g.surface().and_then(|s| s.plane().map(|p| p.to_string())))
+        .collect();
+    assert_eq!(planes.len(), 3, "an image area on every plane: {planes:?}");
+}

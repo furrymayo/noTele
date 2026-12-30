@@ -190,14 +190,15 @@ fn summary(what: &str, d: &SportDefinition) -> String {
         // Schema 2 (card MB-01): the markings above are the ground's.
         let unverified = d.families().iter().filter(|f| !f.verify).count();
         line.push_str(&format!(
-            "; {} planes ({}), {} plane markings; {unverified} families calibration only (verify = false)",
+            "; {} planes ({}), {} plane markings; verify = false (calibration only) on {unverified} of {} families",
             d.planes().len(),
             d.planes()
                 .iter()
                 .map(|p| format!("{} tilt {:.4} rad", p.id, p.tilt_rad))
                 .collect::<Vec<_>>()
                 .join(", "),
-            d.plane_markings().len()
+            d.plane_markings().len(),
+            d.families().len()
         ));
     }
     line.push_str(&format!("; wrong_limit {:.4} m", d.wrong_limit_m()));
@@ -254,7 +255,9 @@ mod tests {
             "{}",
             lines[2]
         );
-        assert!(lines[3].contains("toy-lanes (schema 1): 15 markings in 3 families, 2 state, 0 derived, 3 rule graphics, 2 actions; 7 literal constants (0 documented, 0 inferred, 7 choice)"), "{}", lines[3]);
+        // Card MB-01: the toy is schema 2 with three planes; its 15 ground
+        // markings, state, actions and constants are the schema-1 toy's.
+        assert!(lines[3].contains("toy-lanes (schema 2): 15 markings in 6 families, 2 state, 0 derived, 6 rule graphics, 2 actions; 7 literal constants (0 documented, 0 inferred, 7 choice); 3 planes (end_wall tilt 1.5708 rad, bank tilt 0.1571 rad, dais tilt 0.0000 rad), 3 plane markings; verify = false (calibration only) on 1 of 6 families"), "{}", lines[3]);
         for l in &lines[..3] {
             assert!(
                 l.contains("literal constants (") && !l.contains("(0 documented"),

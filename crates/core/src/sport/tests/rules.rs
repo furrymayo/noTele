@@ -462,6 +462,15 @@ fn actions_are_listed_with_their_parameters() {
     assert!(actions[0].params.is_empty());
 }
 
+/// Ground rule graphics in a build (the toy also has plane graphics since
+/// card MB-01).
+fn ground(b: &GraphicsBuild) -> usize {
+    b.graphics
+        .iter()
+        .filter(|g| g.surface() == Some(crate::field::SurfaceRef::Ground))
+        .count()
+}
+
 #[test]
 fn toy_sport_runs_with_no_code_change() {
     let d = toy();
@@ -469,7 +478,9 @@ fn toy_sport_runs_with_no_code_change() {
     assert_eq!(s.get("marker"), Some(&Value::Length(0.0)));
     assert_eq!(s.get("zone_on"), Some(&Value::Bool(false)));
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 2, "marker line and marker arc");
+    assert_eq!(ground(&b), 2, "marker line and marker arc");
+    // Card MB-01: plus the wall outline, the bank stripe and the dais ring.
+    assert_eq!(b.graphics.len() - ground(&b), 3, "the three plane graphics");
     assert!(b.failures.is_empty());
     assert_close(stripe_x(graphic(&b, 1)), 0.0, "marker at the centre");
     let (cx, cy, r, start, sweep, w) = arc_shape(graphic(&b, 3));
@@ -483,7 +494,7 @@ fn toy_sport_runs_with_no_code_change() {
     let s = d.apply(&s, "toggle_zone", &[]).unwrap();
     assert_eq!(s.get("zone_on"), Some(&Value::Bool(true)));
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 3);
+    assert_eq!(ground(&b), 3);
     match &graphic(&b, 2).shape {
         Shape::Area { vertices, .. } => {
             let (x0, x1) = vertices
@@ -536,7 +547,7 @@ fn degenerate_area_fails_closed() {
     let s = d.apply(&s, "toggle_zone", &[]).unwrap();
     let s = d.with_value(&s, "marker", Value::Length(-20.0)).unwrap();
     let b = d.graphics(&s, &none());
-    assert_eq!(b.graphics.len(), 2, "marker line and marker arc only");
+    assert_eq!(ground(&b), 2, "marker line and marker arc only");
     assert!(has(&b, 1) && has(&b, 3) && !has(&b, 2));
     assert_eq!(b.failures.len(), 1);
     assert_eq!(b.failures[0].id, GraphicId(2));

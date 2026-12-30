@@ -13,6 +13,12 @@
 //! on main at `93cd6b4` (before MB-01 changed a type) and must never change:
 //! a later commit may change how the text below is written only so that a
 //! new field at its schema-1 default contributes nothing.
+//!
+//! The shipped toy file moved to schema 2 in card MB-01 (it gained surface
+//! planes). Its schema-1 part, the ground (extent, ground markings,
+//! constants, enums, the ground rule graphics and the ground field text),
+//! is checked against the values recorded for it; the frozen schema-1 copy
+//! is checked whole against the same values.
 
 use super::{NCAA, NFHS, NFL, TOY, load};
 use crate::field::digest::field_digest;
@@ -102,6 +108,16 @@ pub(crate) fn graphic_text(g: &Graphic) -> String {
 /// FNV-1a 64 over the `Debug` text of what a sport file produces. `Debug` of
 /// an `f64` is its shortest round-trip form, so the digest is exact.
 pub(crate) fn digest(d: &SportDefinition) -> u64 {
+    fnv(&model_text(d, false))
+}
+
+/// [`digest`] of the ground part only (no frame convention, planes or
+/// plane markings).
+pub(crate) fn ground_digest(d: &SportDefinition) -> u64 {
+    fnv(&model_text(d, true))
+}
+
+fn model_text(d: &SportDefinition, ground_only: bool) -> String {
     let mut text = String::new();
     text.push_str(&format!("{:?}\n", d.extent()));
     for m in d.markings() {
@@ -114,6 +130,9 @@ pub(crate) fn digest(d: &SportDefinition) -> u64 {
     for (name, variants) in d.enums() {
         text.push_str(&format!("enum {name} = {variants:?}\n"));
     }
+    if ground_only {
+        return text;
+    }
     // Card MB-01: present only in schema-2 files that use them.
     if let FrameConvention::Stated { origin_note } = d.frame_convention() {
         text.push_str(&format!("frame stated {origin_note:?}\n"));
@@ -125,7 +144,7 @@ pub(crate) fn digest(d: &SportDefinition) -> u64 {
         text.push_str(&marking_text(m));
         text.push('\n');
     }
-    fnv(&text)
+    text
 }
 
 /// The states the rule graphics are digested at: the initial state, then
@@ -165,22 +184,40 @@ fn states(d: &SportDefinition) -> Vec<(String, GameState)> {
 /// FNV-1a 64 over the rule graphics (templates, then every visible graphic
 /// and every failure at each of [`states`], nothing taken).
 pub(crate) fn graphics_digest(d: &SportDefinition) -> u64 {
+    fnv(&graphics_text(d, false))
+}
+
+/// [`graphics_digest`] of the ground rule graphics only.
+pub(crate) fn ground_graphics_digest(d: &SportDefinition) -> u64 {
+    fnv(&graphics_text(d, true))
+}
+
+fn graphics_text(d: &SportDefinition, ground_only: bool) -> String {
+    let ground: BTreeSet<u32> = d
+        .graphics
+        .iter()
+        .filter(|t| !ground_only || t.surface.is_ground())
+        .map(|t| t.id.0)
+        .collect();
     let mut text = String::new();
-    for (id, name) in d.graphic_templates() {
+    for (id, name) in d
+        .graphic_templates()
+        .filter(|(id, _)| ground.contains(&id.0))
+    {
         text.push_str(&format!("template {} {name}\n", id.0));
     }
     for (label, s) in states(d) {
         text.push_str(&format!("state {label} {s:?}\n"));
         let b = d.graphics(&s, &BTreeSet::new());
-        for g in &b.graphics {
+        for g in b.graphics.iter().filter(|g| ground.contains(&g.id.0)) {
             text.push_str(&graphic_text(g));
             text.push('\n');
         }
-        for f in &b.failures {
+        for f in b.failures.iter().filter(|f| ground.contains(&f.id.0)) {
             text.push_str(&format!("failure {f:?}\n"));
         }
     }
-    fnv(&text)
+    text
 }
 
 /// FNV-1a 64 over a loaded graphics file: images, names and graphics.
@@ -196,12 +233,16 @@ pub(crate) fn graphics_file_digest(f: &GraphicsFile) -> u64 {
 }
 
 fn check(origin: &str, text: &str, want: u64) {
+    check_with(origin, text, want, digest);
+}
+
+fn check_with(origin: &str, text: &str, want: u64, f: fn(&SportDefinition) -> u64) {
     let d = load(origin, text);
     assert_eq!(
-        digest(&d),
+        f(&d),
         want,
         "{origin}: markings, extent or constants changed (got {:#018x})",
-        digest(&d)
+        f(&d)
     );
     assert_eq!(
         d.wrong_limit_m(),
@@ -228,9 +269,12 @@ fn nfhs_is_unchanged() {
     check("nfhs.toml", NFHS, GOLDEN_NFHS);
 }
 
+/// The shipped toy is schema 2 since card MB-01: its ground part is the
+/// recorded schema-1 toy's.
 #[test]
 fn toy_is_unchanged() {
-    check("toy.toml", TOY, GOLDEN_TOY);
+    check_with("toy.toml", TOY, GOLDEN_TOY, ground_digest);
+    assert_eq!(load("toy.toml", TOY).schema_version(), 2);
 }
 
 #[test]
@@ -252,6 +296,9 @@ struct Golden {
     model: u64,
     graphics: u64,
     field: &'static str,
+    /// Check only the ground part (a shipped file that moved to schema 2
+    /// with planes; its frozen schema-1 copy is checked whole).
+    ground_view: bool,
 }
 
 fn load_golden(g: &Golden) -> SportDefinition {
@@ -272,6 +319,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: GOLDEN_NCAA,
         graphics: 0xfc19_c549_fbeb_7674,
         field: "e513360733a9a9fd28ee73be91be9b6f1c883baed028e16bf7485b777ef0b4b0",
+        ground_view: false,
     },
     Golden {
         origin: "nfl.toml",
@@ -280,6 +328,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: GOLDEN_NFL,
         graphics: 0xfc19_c549_fbeb_7674,
         field: "8141ad034424e429cc0a6d1b399e26ee36a6ca3823868b408bd7cadb37ee723a",
+        ground_view: false,
     },
     Golden {
         origin: "nfhs.toml",
@@ -288,6 +337,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: GOLDEN_NFHS,
         graphics: 0xfc19_c549_fbeb_7674,
         field: "2f33a116b0baa7a7f7348d41aa8583d705617528749c1579904dc19f3bac5763",
+        ground_view: false,
     },
     Golden {
         origin: "basketball.toml",
@@ -296,6 +346,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: 0x4e4e_bcff_1c64_4412,
         graphics: 0x3d74_3a21_5895_bfab,
         field: "cc6012e73954be71419f64421ecb70d81d1f8eae60192c6166fdbf3d40f9cf3a",
+        ground_view: false,
     },
     Golden {
         origin: "basketball.toml",
@@ -304,6 +355,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: 0x299d_6ec1_ad08_bd3b,
         graphics: 0x3d74_3a21_5895_bfab,
         field: "b68641b3d839f06af10e533106820961ac9b0b64edb7ccdbc9d2a60e58ec1ecd",
+        ground_view: false,
     },
     Golden {
         origin: "basketball.toml",
@@ -312,6 +364,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: 0x5bbb_c08e_569b_79d1,
         graphics: 0x3d74_3a21_5895_bfab,
         field: "2c7deddc8f1face7df7d61026396ae886445e9a62c0eae05b1642a9675c7dfc2",
+        ground_view: false,
     },
     Golden {
         origin: "toy.toml",
@@ -320,6 +373,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: GOLDEN_TOY,
         graphics: 0x7ba4_f2b1_0930_07f2,
         field: "6faf7856dfc59725719a3d7e09b6d7f2a955bac81b611f9db4d3d1a59ed8fdcd",
+        ground_view: true,
     },
     Golden {
         origin: "toy-schema1.toml",
@@ -328,6 +382,7 @@ const GOLDEN_PRESETS: [Golden; 8] = [
         model: GOLDEN_TOY,
         graphics: 0x7ba4_f2b1_0930_07f2,
         field: "6faf7856dfc59725719a3d7e09b6d7f2a955bac81b611f9db4d3d1a59ed8fdcd",
+        ground_view: false,
     },
 ];
 
@@ -338,8 +393,15 @@ fn every_shipped_preset_model_and_graphics_are_unchanged() {
     let mut bad = Vec::new();
     for g in &GOLDEN_PRESETS {
         let d = load_golden(g);
-        let (m, gr) = (digest(&d), graphics_digest(&d));
-        let f = field_digest(&d.field_model(SurfaceModel::Flat, 0));
+        let mut field = d.field_model(SurfaceModel::Flat, 0);
+        let (m, gr) = if g.ground_view {
+            field.planes.clear();
+            field.plane_markings.clear();
+            (ground_digest(&d), ground_graphics_digest(&d))
+        } else {
+            (digest(&d), graphics_digest(&d))
+        };
+        let f = field_digest(&field);
         if (m, gr, f.as_str()) != (g.model, g.graphics, g.field) {
             bad.push(format!(
                 "{} {:?}: model {m:#018x} graphics {gr:#018x} field {f}",

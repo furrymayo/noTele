@@ -3,9 +3,19 @@
 # circle, a movable marker stripe, a marker arc and a zone tint. It exists to
 # prove that a second sport is data, not a code path (docs/SPEC.md §9.3).
 # Nothing here is a real sport.
+#
+# Schema 2 (card MB-01, docs/SPEC.md §4.2, §9.3.1) adds three invented
+# surface planes off the ground rectangle, purely as data: a wall beyond
+# the +x end, a bank rising at 9 degrees beyond the +y side and a raised
+# level dais beyond the -x end, each with a marking family and a rule
+# graphic (an outline with its own wrong_limit on the wall, a stripe that
+# follows the marker on the bank, a ring on the dais). The image areas on
+# the planes are in data/graphics/toy-planes.toml (a sport file carries no
+# images, §9.5). Every schema-1 item below is unchanged; the frozen copy in
+# crates/core/src/sport/tests/toy-schema1.toml proves it.
 
 format = "notele-sport"
-schema_version = 1
+schema_version = 2
 id = "toy-lanes"
 name = "Toy lanes (test sport)"
 description = "Invented rectangular field with lane lines; used by T-ONE-ENGINE"
@@ -29,6 +39,42 @@ marker_width = { value = "10 cm", basis = "choice", note = "on-air width of the 
 
 [frame]
 extent = { x_min = "-(half_length + line_width)", x_max = "half_length + line_width", y_min = "-(half_width + line_width)", y_max = "half_width + line_width" }
+convention = "centre-lines"
+
+# A wall 3 m beyond the +x end, 12 m wide and 2.5 m high. A wall (tilt
+# pi/2) rises straight up; its base direction fixes its visible side, the
+# right of the base seen from above: with the base toward -y, that is -x,
+# the field.
+[[plane]]
+id = "end_wall"
+base_a = { x = "23 m", y = "6 m" }
+base_b = { x = "23 m", y = "-6 m" }
+base_z = "0 m"
+tilt = "pi / 2"
+v_min = "0 m"
+v_max = "2.5 m"
+
+# A bank 2 m beyond the +y side, 8 m long, rising at 9 degrees away from
+# the field (toward +y, the left of its base) and seen from the -y side.
+[[plane]]
+id = "bank"
+base_a = { x = "-4 m", y = "12 m" }
+base_b = { x = "4 m", y = "12 m" }
+base_z = "0 m"
+tilt = "9 * pi / 180"
+v_min = "0 m"
+v_max = "3 m"
+
+# A raised level dais 30 cm up beyond the -x end: base along -y, so its
+# depth (v) runs toward +x, from x = -26 m to -23 m.
+[[plane]]
+id = "dais"
+base_a = { x = "-26 m", y = "2 m" }
+base_b = { x = "-26 m", y = "-2 m" }
+base_z = "30 cm"
+tilt = 0
+v_min = "0 m"
+v_max = "3 m"
 
 [[family]]
 id = "lane_line"
@@ -67,6 +113,39 @@ centre = { x = "if i == 0 then 0 m else -half_length", y = "0 m" }
 radius = "if i == 0 then ring_radius else end_arc_radius"
 start = "if i == 0 then 0 else -pi / 2"
 sweep = "if i == 0 then 2 * pi else pi"
+width = "line_width"
+
+# Markings on the planes (in each plane's u along the base, v up the face).
+[[family]]
+id = "wall_cap"
+label = "wall_cap"
+class = "line"
+surface = "end_wall"
+shape = "stripe"
+a = { x = "0.2 m", y = "2.4 m" }
+b = { x = "11.8 m", y = "2.4 m" }
+width = "line_width"
+
+# Chalk on the bank wears during play: calibration only, never verified.
+[[family]]
+id = "bank_chalk"
+label = "bank_chalk"
+class = "line"
+surface = "bank"
+verify = false
+shape = "stripe"
+a = { x = "0.5 m", y = "0.3 m" }
+b = { x = "7.5 m", y = "0.3 m" }
+width = "line_width"
+
+[[family]]
+id = "dais_edge"
+label = "dais_edge"
+class = "line"
+surface = "dais"
+shape = "stripe"
+a = { x = "0.2 m", y = "0.1 m" }
+b = { x = "3.8 m", y = "0.1 m" }
 width = "line_width"
 
 [state.marker]
@@ -125,6 +204,66 @@ radius = "2 m"
 start = "-pi / 2"
 sweep = "pi"
 width = "marker_width"
+colour = [0.20, 0.85, 0.40]
+opacity = 0.9
+texture_through = 0.2
+edge_px = 1.0
+
+# An outline on the wall, drawn over everything and judged against its own
+# tighter limit (7.62 cm, 3 in; below the sport's default 6 in).
+[[graphic]]
+id = 4
+name = "wall_frame"
+plane = "over_all"
+visible = true
+take_fade_frames = 4
+surface = "end_wall"
+shape = "outline"
+vertices = [
+  { x = "2 m", y = "0.5 m" },
+  { x = "5 m", y = "0.5 m" },
+  { x = "5 m", y = "1.7 m" },
+  { x = "2 m", y = "1.7 m" },
+]
+width = "4 cm"
+wrong_limit = "7.62 cm"
+colour = [1.0, 1.0, 1.0]
+opacity = 1
+texture_through = 0
+edge_px = 1.0
+
+# A stripe across the bank that follows the marker: u = 4 m + 0.15 marker
+# stays on the bank (1 m to 7 m) over the marker's whole range, which the
+# loader checks at the range's ends.
+[[graphic]]
+id = 5
+name = "bank_marker"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 4
+surface = "bank"
+shape = "stripe"
+a = { x = "4 m + 0.15 * marker", y = "0.5 m" }
+b = { x = "4 m + 0.15 * marker", y = "2.5 m" }
+width = "marker_width"
+colour = [0.95, 0.60, 0.10]
+opacity = 0.9
+texture_through = 0.2
+edge_px = 1.0
+
+[[graphic]]
+id = 6
+name = "dais_ring"
+plane = "under_foreground"
+visible = true
+take_fade_frames = 4
+surface = "dais"
+shape = "arc"
+centre = { x = "2 m", y = "1.5 m" }
+radius = "0.8 m"
+start = 0
+sweep = "2 * pi"
+width = "6 cm"
 colour = [0.20, 0.85, 0.40]
 opacity = 0.9
 texture_through = 0.2
