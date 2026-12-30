@@ -1027,7 +1027,7 @@ Hosts: the Mac worker host (macOS, Apple silicon; GStreamer's NDI plugin install
 | `cargo test -p notele-engine --features ndi --test video_ndi` (release) | 4 passed | 4 passed |
 | `cargo test -p notele-engine --features ndi --lib` | not run | 53 passed |
 | `cargo clippy --workspace --all-targets -- -D warnings`, and `-p notele-engine --features ndi`, `-p notele-io --features ndi` | not run | clean |
-| test-source loop in the io crate, 120 host ticks at 59.94 (`live_source_paced_at_host_ticks_delivers_pictures_and_audio`): valid / frames / repeats / discarded / no-signal (2 of those are the priming ticks) | 120 / 121 / 0 / 0 / 2 | 120 / 113 / 8 / 8 / 3 (exact counts gated to Linux release) |
+| test-source loop in the io crate, 120 host ticks at 59.94 (`live_source_paced_at_host_ticks_delivers_pictures_and_audio`; since D-070 it is `#[ignore]`d out of the parallel suite and runs alone in ci-local's and CI's serial real-time step): valid / frames / repeats / discarded / no-signal (2 of those are the priming ticks) | 120 / 121 / 0 / 0 / 2 | 120 / 113 / 8 / 8 / 3 (exact counts gated to Linux release) |
 | audio in that run: buffers / underruns / skipped samples | 123 / 0 / 109 (start-up alignment) | 123 / 31 / 12,809 (burst arrival, below) |
 | `capture` call, median / longest (widening a 1080p UYVY frame to Planar16 included) | 2.40 ms / 3.56 ms | 3.22 ms / 5.17 ms |
 | test-source loop through the video core (`test_source_loopback_through_the_core`, 120 frames, null output, control client selecting the source mid-run): frames out / 8-bit frames / repeats / discarded / no-signal | 120 / 120 / 0 / 1 / 0 | 120 / 116 / 4 / 5 / 0 |

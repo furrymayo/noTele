@@ -17,7 +17,8 @@
 #      CI installs it and passes --require-ffmpeg, D-025); with GStreamer,
 #      clippy and the tests of the file backend (--features file, M2-06)
 #      and of the NDI input and record-ndi (--features ndi, M2-01; no NDI
-#      runtime on CI, so the "NDI unavailable" path is what runs there)
+#      runtime on CI, so the "NDI unavailable" path is what runs there),
+#      the NDI live input's real-time tests alone, serially (D-070)
 #   6. workspace gates, each writing a JSON report (docs/SPEC.md §16, docs/ACCEPTANCE.md §1):
 #      lint-crates (T-CRATES), lint-types (T-CONV static), lint-sport
 #      (T-ONE-ENGINE static), lint-licences (T-LICENCE), conv (T-CONV maths),
@@ -303,6 +304,18 @@ if [ "$fileio" -eq 1 ]; then
   cargo clippy -p notele-io --features ndi --all-targets --locked -- -D warnings
   cargo clippy -p notele-tools --features ndi --all-targets --locked -- -D warnings
   NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-io --features ndi --locked ndi:: -- --nocapture
+  # The live input's real-time tests (D-070) are judged on how many host
+  # ticks got a new frame, so they are #[ignore]d out of the parallel suite
+  # above (which starves their test sender and ticker) and run here alone.
+  # The jitter probe is a diagnostic, not a gate. All three must run: a
+  # rename that filters one out fails this step instead of passing it.
+  rt_rc=0
+  rt_out=$(cargo test -p notele-io --features ndi --locked --lib ndi::live:: -- --ignored --test-threads=1 --nocapture --skip test_source_arrival_jitter 2>&1) || rt_rc=$?
+  echo "$rt_out"
+  case "$rt_rc:$rt_out" in
+    0:*"test result: ok. 3 passed"*) ;;
+    *) echo "ci-local: NDI real-time tests (serial): exit $rt_rc, or not the 3 tests run" >&2; exit 1 ;;
+  esac
   NOTELE_REQUIRE_FFMPEG=1 cargo test -p notele-tools --features ndi --locked record_ndi -- --nocapture
   ndi_rc=0
   ndi_out=$(cargo run -q -p notele-tools --features ndi --locked -- record-ndi --list --wait 1 2>&1) || ndi_rc=$?

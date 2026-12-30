@@ -143,7 +143,10 @@ pub struct LiveCounts {
     pub wrong_format: u64,
     /// Queued frames discarded because the queue was over its depth.
     pub discarded: u64,
-    /// Jumps of more than one frame in the sender's own timestamps.
+    /// Jumps of more than one frame in the sender's own timestamps, counted
+    /// as frames arrive, before the synchroniser's discards (`discarded`):
+    /// the sender's own gaps, or frames the receiver's sink dropped while
+    /// the capture thread was away for more than four frames (D-070).
     pub sender_gaps: u64,
     /// Audio buffers received.
     pub audio_buffers: u64,
@@ -974,6 +977,35 @@ impl LiveInput {
         }
     }
 
+    /// Counts a jump in the sender's timestamps as a frame arrives, before
+    /// the synchroniser may discard it (D-070). `sender_gaps` so describes
+    /// the stream as the receiver's sink delivered it: the sender's own
+    /// jumps, and frames the sink dropped while the capture thread was away
+    /// for more than [`VIDEO_QUEUE`] frames. The synchroniser's own discards
+    /// are `discarded` and never a sender gap (they were, when the check ran
+    /// on the frame taken: a discard skipped one timestamp).
+    fn note_arrival(&mut self, s: &gst::Sample, c: &Counters) {
+        let Some(pts) = s.buffer().and_then(|b| b.pts()).map(|p| p.nseconds()) else {
+            return;
+        };
+        let first = *self.first_pts.get_or_insert(pts);
+        if let Some(rel) = pts.checked_sub(first) {
+            let idx = frame_index_at(rel, FORMAT.rate);
+            if let Some(last) = self.last_index
+                && idx > last + 1
+            {
+                add(&c.sender_gaps, 1);
+            }
+            self.last_index = Some(idx);
+        } else {
+            // The sender's clock went back past its first frame (a
+            // restart): count from here, so later gaps still count.
+            add(&c.sender_gaps, 1);
+            self.first_pts = Some(pts);
+            self.last_index = Some(0);
+        }
+    }
+
     /// Forgets everything held from the previous receiver.
     fn reset_for(&mut self, id: u64) {
         self.sinks_id = Some(id);
@@ -1095,6 +1127,7 @@ impl LiveInput {
         let mut discarded = 0u64;
         while let Some(s) = sinks.video.try_pull_sample(gst::ClockTime::ZERO) {
             self.pulled += 1;
+            self.note_arrival(&s, c);
             if self.pending.len() >= QUEUE_CAP {
                 self.pending.pop_front();
                 discarded += 1;
@@ -1165,24 +1198,6 @@ impl LiveInput {
                 .unwrap_or_else(|| frame_pts_ns(1, FORMAT.rate));
             (p, p + d)
         });
-        if let Some(pts) = pts {
-            let first = *self.first_pts.get_or_insert(pts);
-            if let Some(rel) = pts.checked_sub(first) {
-                let idx = frame_index_at(rel, FORMAT.rate);
-                if let Some(last) = self.last_index
-                    && idx > last + 1
-                {
-                    add(&c.sender_gaps, 1);
-                }
-                self.last_index = Some(idx);
-            } else {
-                // The sender's clock went back past its first frame (a
-                // restart): count from here, so later gaps still count.
-                add(&c.sender_gaps, 1);
-                self.first_pts = Some(pts);
-                self.last_index = Some(0);
-            }
-        }
         let judged = self.judge_caps(caps)?;
         match judged.samples {
             None => {
@@ -1553,14 +1568,16 @@ mod tests {
         }
     }
 
-    /// One host tick: sleeps to `next`, captures, returns the info and how
-    /// long the capture call itself took.
+    /// One host tick: sleeps to `next`, captures, returns the info, how
+    /// long the capture call itself took and how late the tick woke (the
+    /// host's own scheduling, for the real-time tests' diagnosis).
     fn tick_timed(
         input: &mut LiveInput,
         b: &mut Bufs,
         next: &mut Instant,
-    ) -> (CaptureInfo, Duration) {
+    ) -> (CaptureInfo, Duration, Duration) {
         sleep_to(*next);
+        let late = next.elapsed();
         *next += P;
         let t0 = Instant::now();
         let info = input
@@ -1574,11 +1591,29 @@ mod tests {
                 2 * P,
             )
             .unwrap();
-        (info, t0.elapsed())
+        (info, t0.elapsed(), late)
     }
 
     fn tick(input: &mut LiveInput, b: &mut Bufs, next: &mut Instant) -> CaptureInfo {
         tick_timed(input, b, next).0
+    }
+
+    /// The host's timekeeping during a real-time test, for its messages
+    /// (D-070): stream gaps (the sender, or the ticker for more than four
+    /// frames, fell behind) and ticks that woke more than half a period
+    /// late. Either one is host load. Only reports; judges nothing.
+    fn host_timekeeping(c: &LiveCounts, lates: &[Duration]) -> String {
+        let late = lates.iter().filter(|l| **l > P / 2).count();
+        let worst = lates.iter().max().copied().unwrap_or_default();
+        let verdict = if c.sender_gaps > 0 || late > 0 {
+            "HOST LOAD: the test's sender or ticker fell behind, so this run says nothing of the receive path; run the serial step on a quiet host"
+        } else {
+            "host kept time: the stream arrived whole and every tick woke on time, so look at the receive path first"
+        };
+        format!(
+            "{verdict} (sender gaps {}, ticks woke over P/2 late {late}, latest {worst:?})",
+            c.sender_gaps
+        )
     }
 
     fn wait_receiving(h: &SourceHandle) {
@@ -1707,7 +1742,11 @@ mod tests {
         );
     }
 
+    /// Real-time (D-070): judged on how many host ticks got a new frame, so
+    /// it runs alone in ci-local's serial step, never beside the parallel
+    /// suite that starves its sender and ticker.
     #[test]
+    #[ignore = "real-time: run serially, see ci-local step"]
     fn live_source_paced_at_host_ticks_delivers_pictures_and_audio() {
         let opts = LiveOptions {
             audio_channels: 2,
@@ -1733,11 +1772,13 @@ mod tests {
         let primed = h.counts();
         let mut valid = 0;
         let mut calls: Vec<Duration> = Vec::with_capacity(120);
+        let mut lates: Vec<Duration> = Vec::with_capacity(120);
         let mut audio_total = 0u64;
         let mut seqs = Vec::new();
         for _ in 0..120 {
-            let (info, took) = tick_timed(&mut input, &mut b, &mut next);
+            let (info, took, late) = tick_timed(&mut input, &mut b, &mut next);
             calls.push(took);
+            lates.push(late);
             if info.signal == SignalStatus::Valid {
                 valid += 1;
                 assert_eq!(info.source_bit_depth, 8);
@@ -1748,10 +1789,18 @@ mod tests {
         let c = h.counts();
         calls.sort();
         let (median_call, max_call) = (calls[calls.len() / 2], calls[calls.len() - 1]);
+        let host = host_timekeeping(&c, &lates);
         println!(
-            "120 ticks: {valid} valid, counts {c:?}, call median {median_call:?} longest {max_call:?}"
+            "120 ticks: {valid} valid, counts {c:?}, call median {median_call:?} longest {max_call:?}; {host}"
         );
-        assert!(valid >= 110, "{valid} valid of 120: {c:?}");
+        // D-070: a stream gap means the sender, or the ticker for more than
+        // four frames, fell behind, which is host load and says nothing of
+        // the synchroniser. Checked first so such a run fails with that
+        // name, never passes or fails as a receive-path result.
+        if strict() {
+            assert_eq!(c.sender_gaps, 0, "{host}: {c:?}");
+        }
+        assert!(valid >= 110, "{valid} valid of 120: {c:?}; {host}");
         assert!(c.frames_8bit >= 1 && c.frames_10bit == 0, "{c:?}");
         assert!(seqs.windows(2).all(|w| w[1] > w[0]), "{seqs:?}");
         // The picture is the widened test pattern: every sample a multiple of 4.
@@ -1767,8 +1816,8 @@ mod tests {
         if strict() {
             // Equal rates: the synchroniser absorbs the jitter; a few slips
             // from the host's own scheduling are allowed, a flapping edge is not.
-            assert!(c.repeats + c.discarded <= 12, "{c:?}");
-            assert_eq!(c.no_signal, primed.no_signal, "{c:?}");
+            assert!(c.repeats + c.discarded <= 12, "{c:?}; {host}");
+            assert_eq!(c.no_signal, primed.no_signal, "{c:?}; {host}");
             // Audio arrives in 800-sample buffers: one window per tick,
             // 4004 per five frames.
             assert!(
@@ -1785,8 +1834,9 @@ mod tests {
 
     /// The sender stops (V2): the last picture is held for `hold_frames`
     /// ticks, then `NoSignal`, no error, no crash; a new selection brings
-    /// pictures back.
+    /// pictures back. Real-time (D-070): the serial step runs it.
     #[test]
+    #[ignore = "real-time: run serially, see ci-local step"]
     fn sender_stopping_holds_then_no_signal_and_reselect_recovers() {
         let opts = LiveOptions {
             hold_frames: 2,
@@ -1899,8 +1949,11 @@ mod tests {
     }
 
     /// A sender faster than the host: the newest frame wins, the older ones
-    /// are discarded and show as a gap in `device_sequence`.
+    /// are discarded and show as a gap in `device_sequence`, never as a
+    /// sender gap (D-070: the stream itself arrived whole). Real-time: the
+    /// serial step runs it.
     #[test]
+    #[ignore = "real-time: run serially, see ci-local step"]
     fn faster_sender_is_discarded_down_to_depth_with_gaps() {
         let opts = LiveOptions {
             audio_channels: 0,
@@ -1950,7 +2003,37 @@ mod tests {
         if strict() {
             assert_eq!(valid, 30, "{c:?}");
             assert!(c.discarded >= 25, "{c:?}");
+            assert_eq!(
+                c.sender_gaps, 0,
+                "the synchroniser's discards are not sender gaps: {c:?}"
+            );
         }
+    }
+
+    /// Frames lost before the receiver's sink are sender gaps, counted as
+    /// they arrive (D-070): a test source that drops about half its frames
+    /// upstream. Only needs one gap, so it is not real-time and runs in the
+    /// parallel suite.
+    #[test]
+    fn upstream_drops_count_as_sender_gaps() {
+        let opts = LiveOptions {
+            audio_channels: 0,
+            ..LiveOptions::default()
+        };
+        let (mut input, h) = LiveInput::new(None, opts);
+        h.select_test(&format!(
+            "videotestsrc is-live=true ! video/x-raw,format=UYVY,width=1920,height=1080,framerate=60000/1001 ! identity drop-probability=0.5 ! {TEST_SINK_VIDEO}"
+        ))
+        .unwrap();
+        let mut b = Bufs::new(0);
+        let mut next = Instant::now();
+        let t = Instant::now();
+        while h.counts().sender_gaps == 0 && t.elapsed() < Duration::from_secs(10) {
+            tick(&mut input, &mut b, &mut next);
+        }
+        let c = h.counts();
+        println!("upstream drops: {c:?}");
+        assert!(c.sender_gaps >= 1 && c.frames >= 1, "{c:?}");
     }
 
     /// Feeds `frames` host frames of mono audio stamped from grid index
