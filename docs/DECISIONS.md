@@ -886,7 +886,7 @@ Append-only log. Each entry has a date, a decider and a reason. A later entry ma
 
 ## D-074: Surface planes in the engine: the names, the plane id, the sport, graphics-file and venue schema 2, the outline's joins, the covariance check, the frame cross-check and how ground consumers are kept off planes (card MB-01)
 
-- Date: 2026-12-30. Decider: the MB-01 worker under franky's settled design (brief decisions 1 to 14), within D-072 (e) and SPEC §21.1 to §21.3 and §21.5. Number provisional: D-073 is the last on `main` (cf0fa40, a proposed crash-test entry); franky renumbers before push if another branch lands first.
+- Date: 2026-12-30. Decider: the MB-01 worker under franky's settled design (brief decisions 1 to 14), within D-072 (e) and SPEC §21.1 to §21.3 and §21.5. Number provisional: D-073 is the last on `main` (bdf0540, the crash-test entry); franky renumbers before push if another branch lands first.
 - Sources: docs/SPEC.md §4.1, §4.2, §8.4, §9.1 to §9.3, §9.5, §11.2 (where MB-01 moved the built parts of §21); docs/ACCEPTANCE.md T-PLANE; docs/STATUS.md "MB-01".
 - Decisions:
   - (a) **Names.** `SurfacePlane`, `SurfaceRef { Ground (default), Plane(PlaneId) }`, `Shape::Outline { vertices, width_m }` (geometry in `OutlineBand`), `Graphic::wrong_limit_m: Option<f64>` (`None` = the sport's), `Anchor::Field { origin, heading_rad, surface }`, `Marking::{surface, verify}`, `FieldModel::{planes, plane_markings}`, `FrameConvention { CentreLines, Stated { origin_note } }`, `PlaneSkip { NoSuchPlane, BackFace }`, `GateThresholds::for_graphic`. `Plane` keeps its meaning (the compositing layer).
