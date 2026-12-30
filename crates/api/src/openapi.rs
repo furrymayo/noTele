@@ -105,7 +105,7 @@ fn schemas() -> Value {
             "type": "object",
             "required": ["error"],
             "properties": { "error": { "type": "object", "required": ["code", "message"], "properties": {
-                "code": { "type": "string", "enum": ["bad_request", "unauthorized", "forbidden_origin", "not_found", "method_not_allowed", "revision_mismatch", "no_show", "no_such_graphic", "clean_on", "superseded_by_clean", "gpu_slow", "gpu_settling", "gpu_unread", "show_refused", "video_core_unavailable", "not_available", "upgrade_required"] },
+                "code": { "type": "string", "enum": ["bad_request", "unauthorized", "forbidden_origin", "not_found", "method_not_allowed", "revision_mismatch", "no_show", "no_such_graphic", "clean_on", "superseded_by_clean", "gpu_slow", "gpu_settling", "gpu_unread", "rt_incomplete", "rt_starting", "show_refused", "video_core_unavailable", "not_available", "upgrade_required"] },
                 "message": { "type": "string" },
                 "where": { "type": "string", "description": "file:line:col of a refused show file, when applicable." }
             } } }
@@ -229,8 +229,31 @@ fn schemas() -> Value {
                     "gr_clock_mhz": { "type": ["integer", "null"] }, "pstate": { "type": ["string", "null"] },
                     "power_w": { "type": ["number", "null"] }, "util_pct": { "type": ["integer", "null"] },
                     "age_ms": { "type": ["integer", "null"] }, "last_error": { "type": ["string", "null"] } } } ] },
+                "rt": { "type": "object", "description": "Real-time protection of the video core and the render (D-075): their RT monitor reports (the core's RT_STATUS, asked every 1 s; the render's RENDER_RT). A report not received is null (unknown: an older peer, a render not connected) and gates nothing.", "properties": {
+                    "state": { "type": "string", "enum": ["unknown", "off", "starting", "complete", "incomplete"], "description": "incomplete if either report is, else starting if either is, else unknown if one is missing, else complete if either asked for anything, else off." },
+                    "required": { "type": "boolean", "description": "Either report is required ([rt] require, --rt-require): the go-live posture." },
+                    "take_block": { "type": ["string", "null"], "enum": ["rt_incomplete", "rt_starting", null], "description": "The 409 code TAKE would get now: a required report incomplete (every taken graphic is also taken out) or starting; null when TAKE is allowed." },
+                    "core": { "oneOf": [ { "type": "null" }, { "$ref": "#/components/schemas/RtReport" } ] },
+                    "render": { "oneOf": [ { "type": "null" }, { "$ref": "#/components/schemas/RtReport" } ] } } },
                 "thresholds": { "type": "object", "description": "GateThresholds in force (SPEC §8.4)." },
                 "graphics": { "type": "array", "items": { "$ref": "#/components/schemas/Graphic" } }
+            }
+        },
+        "RtReport": {
+            "type": "object",
+            "description": "One process's RT monitor report (D-075). Never complete while a requested thread lacks its grant.",
+            "properties": {
+                "policy": { "type": "string", "enum": ["none", "fifo", "rtkit"] },
+                "required": { "type": "boolean" },
+                "state": { "type": "string", "enum": ["off", "starting", "complete", "incomplete"] },
+                "threads": { "type": "array", "maxItems": 32, "items": { "type": "object", "properties": {
+                    "name": { "type": "string" },
+                    "tid": { "type": "integer", "description": "0 = not found (not registered, not seen)." },
+                    "want": { "type": "integer", "description": "The wanted priority; 0 = a pin or memory lock only." },
+                    "outcome": { "type": "string", "enum": ["granted", "refused", "missing", "lost", "exited", "pending"] },
+                    "detail": { "type": "string", "maxLength": 200 } } } },
+                "xcpu": { "type": "integer", "description": "SIGXCPU signals in the process (a real-time thread ran 100 ms without blocking)." },
+                "transitions": { "type": "integer", "description": "Changes of state since the process's monitor started." }
             }
         },
         "Sources": {
@@ -246,7 +269,7 @@ fn schemas() -> Value {
             "properties": {
                 "count": { "type": "integer" }, "unseen": { "type": "integer" },
                 "alarms": { "type": "array", "items": { "type": "object", "properties": {
-                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held", "image_refused", "render_degraded", "gpu_slow", "gpu_unread", "state_not_restored", "state_not_saved"] },
+                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held", "image_refused", "render_degraded", "gpu_slow", "gpu_unread", "rt_incomplete", "state_not_restored", "state_not_saved"] },
                     "severity": { "type": "string", "enum": ["red", "amber"] },
                     "message": { "type": "string" }, "seen": { "type": "boolean" } } } }
             }
@@ -262,7 +285,10 @@ fn schemas() -> Value {
                 "render_missed_pct": { "type": ["number", "null"], "description": "As channel.render.missed_pct." },
                 "gpu_mem_clock_mhz": { "type": ["integer", "null"], "description": "Last GPU memory clock reading; null without a GPU watch." },
                 "gpu_slow": { "type": "boolean", "description": "The GPU watch measures the memory clock below the host threshold (alarm gpu_slow)." },
-                "gpu_take_block": { "type": ["string", "null"], "enum": ["gpu_slow", "gpu_settling", "gpu_unread", null], "description": "As channel.gpu.take_block: why TAKE would be refused by the GPU watch now; null when it would not." }
+                "gpu_take_block": { "type": ["string", "null"], "enum": ["gpu_slow", "gpu_settling", "gpu_unread", null], "description": "As channel.gpu.take_block: why TAKE would be refused by the GPU watch now; null when it would not." },
+                "rt_state": { "type": "string", "enum": ["unknown", "off", "starting", "complete", "incomplete"], "description": "As channel.rt.state." },
+                "rt_required": { "type": "boolean", "description": "As channel.rt.required." },
+                "rt_take_block": { "type": ["string", "null"], "enum": ["rt_incomplete", "rt_starting", null], "description": "As channel.rt.take_block." }
             }
         },
         "Event": {

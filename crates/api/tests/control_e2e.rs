@@ -128,7 +128,8 @@ mod e2e {
         }
     }
 
-    /// The stand-in video core: records commands, answers status and mix.
+    /// The stand-in video core: records commands, answers status and mix;
+    /// `RT_STATUS` as a core that predates it.
     /// `delay` is added before every mix reply (a slow core, for the order
     /// test); status is answered at once.
     fn fake_core(
@@ -155,6 +156,17 @@ mod e2e {
                     }
                     for m in &msgs {
                         let req = decode_request(&m.payload).unwrap();
+                        // Answered as a core older than RT_STATUS answers it
+                        // (D-075), and not recorded: control polls it every
+                        // second, and its RT state stays unknown.
+                        if req.command == command::RT_STATUS {
+                            let reply = Reply::new(req.request_id, result::BAD_REQUEST);
+                            conns[i]
+                                .send(MsgKind::VCORE_REPLY, &encode_reply(&reply))
+                                .unwrap();
+                            conns[i].flush().unwrap();
+                            continue;
+                        }
                         seen.push((req.command, req.arg.clone()));
                         let (res, with_status) = match req.command {
                             command::MIX_ENABLE => {
@@ -556,6 +568,14 @@ mod e2e {
         let (_, a) = http.get("/api/v1/alarms");
         assert_eq!(a["count"], 0, "{a}");
         assert_eq!(http.get("/health").1["status"], "ok");
+        // This core predates RT_STATUS and this render sends no RENDER_RT:
+        // RT is unknown, with no alarm and no gate (D-075).
+        let rt = &http.get("/api/v1/channels/1").1["rt"];
+        assert_eq!(
+            (rt["state"].as_str(), &rt["take_block"]),
+            (Some("unknown"), &serde_json::Value::Null),
+            "{rt}"
+        );
 
         // Idempotent take; if_revision mismatch.
         let (_, v) = http.post("/api/v1/graphics/1001/take", None);

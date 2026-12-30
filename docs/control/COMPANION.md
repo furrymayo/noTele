@@ -82,7 +82,13 @@ curl -s -H "Authorization: Bearer $(cat /path/to/control.token)" http://HOST:875
 
 `/health` answers `{"status":"ok"|"alarm", "output":"normal"|"clean", "taken":N,
 "video_core_connected":…, "render_connected":…, "render_missed_pct":…,
-"gpu_mem_clock_mhz":…, "gpu_slow":…, "gpu_take_block":…}`. A show file for the floor
+"gpu_mem_clock_mhz":…, "gpu_slow":…, "gpu_take_block":…, "rt_state":…, "rt_required":…,
+"rt_take_block":…}`. `rt_state` is the channel's real-time protection (D-075):
+`unknown`, `off`, `starting`, `complete` or `incomplete`; `rt_take_block` is `null`, or
+the 409 code TAKE gets (`rt_incomplete`, `rt_starting`) while a required process is not
+`complete`. Alarm `rt_incomplete`: red when the core's or the render's required
+real-time protection is incomplete (TAKE refused, every graphic taken out), amber when
+it is not required. A show file for the floor
 logo:
 
 ```toml
@@ -224,7 +230,7 @@ not race a human may send `{"if_revision": N}` in the body and get **409
 `revision_mismatch`** if the state moved; the Companion keys send `{}` and
 never do. Errors are `{"error": {"code", "message"}}`: `unauthorized` (401),
 `not_found` (404, no such route), `no_such_graphic` (404), `bad_request`
-(400), `clean_on` (409), `gpu_slow` (409), `gpu_settling` (409), `gpu_unread` (409), `no_show` (409), `revision_mismatch` (409),
+(400), `clean_on` (409), `gpu_slow` (409), `gpu_settling` (409), `gpu_unread` (409), `rt_incomplete` (409), `rt_starting` (409), `no_show` (409), `revision_mismatch` (409),
 `show_refused` (422, with `problems` and `where`), `video_core_unavailable`
 (503), `not_available` (503, NDI listing before M4-07), `busy` (503, more than
 the connection limit).

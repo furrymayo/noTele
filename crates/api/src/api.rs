@@ -13,6 +13,7 @@
 //! that needs it and the core commands queued behind it, never a
 //! `GET /health` or the render's all-out scene on CLEAN.
 
+use notele_ipc::rtmon::RtReport;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -625,6 +626,24 @@ impl Hub {
         if let Some(track) = self.live.as_mut() {
             let (g, r) = track.announce_with(-1);
             self.control.note_unlink(now_ms, g, r);
+        }
+    }
+
+    /// Records the video core's RT report (`None` = unknown; D-075). When
+    /// a required report is incomplete every taken graphic is taken out;
+    /// that is announced and published like an OUT.
+    pub fn note_core_rt(&mut self, now_ms: u64, report: Option<RtReport>) {
+        if self.control.note_core_rt(now_ms, report) {
+            self.announce(now_ms);
+            self.publish_scene();
+        }
+    }
+
+    /// Records the render's RT report, as [`Hub::note_core_rt`].
+    pub fn note_render_rt(&mut self, now_ms: u64, report: Option<RtReport>) {
+        if self.control.note_render_rt(now_ms, report) {
+            self.announce(now_ms);
+            self.publish_scene();
         }
     }
 

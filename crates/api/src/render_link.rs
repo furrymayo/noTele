@@ -4,7 +4,8 @@
 //! sends the current `SceneSnapshot` and `GateThresholds` ("resent on
 //! reconnect"); after that, every change. The render answers with
 //! `GATE_STATUS` reports (`GateReport`, newest wins) at 10 Hz and on change,
-//! and `RENDER_HEALTH` frame counters (newest wins) at 10 Hz.
+//! `RENDER_HEALTH` frame counters (newest wins) at 10 Hz, and `RENDER_RT`
+//! (its RT monitor's report, newest wins; D-075) on change and every second.
 //!
 //! One render per channel is expected; more connections are accepted (a
 //! monitoring tool may listen) up to [`MAX_CLIENTS`]. A client whose queue
@@ -16,6 +17,7 @@ use std::path::Path;
 use notele_core::gate::GateThresholds;
 use notele_core::scene::SceneSnapshot;
 use notele_ipc::msg::Msg;
+use notele_ipc::rtmon::RtReport;
 use notele_ipc::scene::{GateReport, RenderHealth};
 use notele_ipc::wire::{from_slice, to_vec};
 use notele_ipc::{Conn, Error, Listener, MsgKind};
@@ -39,6 +41,8 @@ pub struct Polled {
     pub report: Option<GateReport>,
     /// The newest frame counters (`RENDER_HEALTH`), if any arrived.
     pub health: Option<RenderHealth>,
+    /// The newest RT report (`RENDER_RT`), if any arrived.
+    pub rt: Option<RtReport>,
 }
 
 impl RenderLink {
@@ -92,6 +96,14 @@ impl RenderLink {
                     // Newest wins: the last report of this client; across
                     // clients the last one polled (one render is expected).
                     out.report = Some(r);
+                    break;
+                }
+            }
+            for m in self.scratch.iter().rev() {
+                if m.kind == MsgKind::RENDER_RT
+                    && let Ok(r) = from_slice::<RtReport>(&m.payload)
+                {
+                    out.rt = Some(r);
                     break;
                 }
             }
@@ -193,11 +205,15 @@ mod tests {
         render
             .send(MsgKind::RENDER_HEALTH, &to_vec(&health))
             .unwrap();
+        let mut rt = RtReport::off();
+        rt.required = true;
+        render.send(MsgKind::RENDER_RT, &to_vec(&rt)).unwrap();
         render.flush().unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let p = link.poll(&scene, &th).unwrap();
         assert_eq!(p.report, Some(report));
         assert_eq!(p.health, Some(health));
+        assert_eq!(p.rt, Some(rt));
         // A new scene is published.
         let scene2 = SceneSnapshot {
             revision: 5,

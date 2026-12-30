@@ -38,6 +38,8 @@ pub const VCORE_PERIOD: Duration = Duration::from_millis(100);
 pub const RENDER_PERIOD: Duration = Duration::from_millis(10);
 /// Event socket `metrics` period.
 pub const METRICS_PERIOD: Duration = Duration::from_secs(1);
+/// How often the video core's RT report is asked for (D-075).
+pub const RT_PERIOD: Duration = Duration::from_secs(1);
 /// How often a failed live-state write is tried again (D-068 i).
 pub const STATE_RETRY: Duration = Duration::from_secs(1);
 
@@ -657,6 +659,7 @@ fn poll_loop(
 ) {
     let mut last_state_try = Instant::now();
     let mut last_vcore = Instant::now() - VCORE_PERIOD;
+    let mut last_rt = Instant::now() - RT_PERIOD;
     let mut last_metrics = Instant::now();
     let mut last_status = Instant::now() - Duration::from_millis(100);
     let run = RunId(u64::from(std::process::id()));
@@ -676,12 +679,22 @@ fn poll_loop(
         // never queues behind it.
         let mut vcore_result: Option<Result<notele_ipc::vcore::Reply, crate::vcore::VcoreError>> =
             None;
+        let mut rt_result: Option<Result<notele_ipc::vcore::Reply, crate::vcore::VcoreError>> =
+            None;
         if let Some(vc) = &vcore
             && let Ok(mut vc) = vc.lock()
         {
             if last_vcore.elapsed() >= VCORE_PERIOD {
                 last_vcore = Instant::now();
                 vcore_result = Some(vc.status());
+                // The RT report once a second (D-075), in the same
+                // round trip window, outside the hub lock.
+                if last_rt.elapsed() >= RT_PERIOD
+                    && vcore_result.as_ref().is_some_and(Result::is_ok)
+                {
+                    last_rt = Instant::now();
+                    rt_result = Some(vc.rt_status());
+                }
             } else {
                 // Counters pushes refresh nothing yet; a full status comes
                 // at the next tick.
@@ -695,6 +708,15 @@ fn poll_loop(
             match vcore_result {
                 Some(Ok(r)) => h.control.note_vcore(now, r.status),
                 Some(Err(e)) => h.control.note_vcore_error(now, e.to_string()),
+                None => {}
+            }
+            match rt_result {
+                Some(Ok(r)) => h.note_core_rt(now, r.rt),
+                // A connection failure keeps the last report (the core is
+                // alarmed unreachable anyway); an older core that does not
+                // know RT_STATUS, or any refusal, is unknown.
+                Some(Err(e)) if e.is_connection() => {}
+                Some(Err(_)) => h.note_core_rt(now, None),
                 None => {}
             }
             // Render link: accept, read reports, publish on connect.
@@ -713,6 +735,9 @@ fn poll_loop(
                 }
                 if let Some(health) = p.health {
                     h.control.note_render_health(now, health);
+                }
+                if let Some(rt) = p.rt {
+                    h.note_render_rt(now, Some(rt));
                 }
             }
             if let Some(s) = &sampler {
@@ -735,7 +760,9 @@ fn poll_loop(
                 let mut counters = [0u64; STATUS_COUNTERS];
                 // 0 revision, 1 taken, 2 clean, 3 alarms, 4 video core
                 // connected, 5 render connected, 6 GPU slow, 7 GPU memory
-                // clock in MHz (0 = no reading; card t_18ac951a).
+                // clock in MHz (0 = no reading; card t_18ac951a), 8 the
+                // channel's RT state (0 unknown, 1 off, 2 starting, 3
+                // complete, 4 incomplete; D-075).
                 counters[0] = h.control.revision();
                 counters[1] = h.control.taken().len() as u64;
                 counters[2] = u64::from(h.control.output() == crate::state::OutputMode::Clean);
@@ -749,6 +776,7 @@ fn poll_loop(
                     .last
                     .as_ref()
                     .map_or(0, |s| u64::from(s.mem_clock_mhz));
+                counters[8] = h.control.rt().state_code();
                 let _ = w.beat(run, 1, None, &counters);
             }
             // Once a second while the newest announced generation is not
