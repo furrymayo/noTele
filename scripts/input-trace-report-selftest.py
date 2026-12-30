@@ -661,6 +661,55 @@ def main():
         check(tr.selection[1]["status"] == "unknown" and first == "unknown (selected stream unknown)",
               f"explicit unknown with no tagged record: unknown, not one stream ({tr.selection[1]['status']}, {first})")
 
+        # --- fifth amendment (b), review r4 B6: an explicit unknown dominates.
+        # Selection rows come before any inference of the input kind: a trace
+        # with a selected row is a file trace, and any unknown row in a run
+        # makes that run unknown, whatever other rows say. The reviewer's two:
+        # an explicit unknown with only pull records left, and the normal
+        # selected stream plus an explicit unknown row.
+        lines = list(hdr)
+        lines[1] = HEAD + ",stream"
+        lines += [f"{T0},0,selected,0,2,,,,,,,,,,unknown,", f"{T0 + 100 * ms_},5,pull,0,50000,0,,,,,,,,,,",
+                  f"{T0 + 500 * ms_},5,pull,1,50000,0,,,,,,,,,,"]
+        tp, _ = write(d, "unknown-only-pull.csv", lines)
+        tr = itr.Trace(tp)
+        first = itr.analyse_window(tr, T0 + 100 * ms_, T0 + 500 * ms_, 8)[1]
+        check(tr.kind == "file" and tr.selection[1]["status"] == "unknown" and first == "unknown (selected stream unknown)",
+              f"explicit unknown, only pull records: a file trace, unknown ({tr.kind}, {tr.selection[1]['status']}, {first})")
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        mixed = tagged(lines) + [f"{T0 + 1},0,selected,0,2,,,,,,,,,,explicit unknown,"]
+        tp, fp = write(d, "unknown-with-known.csv", mixed, frames)
+        tr = itr.Trace(tp)
+        first = itr.analyse_window(tr, T0 + 8_000_000_000, T0 + 8_400_000_000, 8)[1]
+        fl = itr.in_flight(tr, T0 + 8_200_000_000)
+        check(tr.selection[1]["status"] == "unknown" and first == "unknown (selected stream unknown)"
+              and fl == {"multiqueue": "unknown (selected stream unknown)", "appsink": "unknown (selected stream unknown)"},
+              f"an explicit unknown beside a usable selected row: unknown ({tr.selection[1]['status']}, {first}, {fl})")
+        # Controls: a legacy 15-column file trace and a 16-column NDI trace as
+        # the round-7 writer makes it (empty stream column, probe rows, no
+        # selected row) are still attributed.
+        tp, fp = write(d, "legacy-15.csv", lines, frames)
+        tr = itr.Trace(tp)
+        first = itr.analyse_window(tr, T0 + 8_000_000_000, T0 + 8_400_000_000, 8)[1]
+        check(tr.kind == "file" and tr.selection[1]["status"] == "single" and isinstance(first, dict) and first["stage"] == "read",
+              f"legacy 15-column file trace: one stream, read first ({tr.kind}, {tr.selection[1]['status']})")
+        nd = ["# notele input trace (D-069); pid 3", HEAD + ",stream"] + [f"{T0},0,probe,0,1,,,,,,,,,,{st}," for st in ("recv", "sink", "demux")]
+        t, k = T0, 0
+        while t < T0 + 2_000_000_000:
+            if not (T0 + 1_000_000_000 < t < T0 + 1_120_000_000):
+                nd += [rec(t, 201, "recv", k, k * P, 4) + ",", rec(t + 50_000, 201, "demux", k, k * P, 4) + ",",
+                       rec(t + 60_000, 201, "sink", k, k * P, 4) + ","]
+                k += 1
+            nd.append(rec(t + 10_000, 203, "pull", k, 2 | (1 << 32), 0) + ",")
+            t += P
+        tp, _ = write(d, "ndi-16.csv", nd)
+        tr = itr.Trace(tp)
+        rc, out, j = run(tp)
+        ev = (j or {}).get("events", [])
+        check(tr.kind == "ndi" and tr.selection[1]["status"] == "single" and len(ev) == 1
+              and (ev[0].get("first_stopped") or {}).get("stage") == "recv",
+              f"a 16-column NDI trace with probe rows: NDI, recv first ({tr.kind}, {[(e.get('first_stopped') or {}).get('stage') for e in ev]})")
+
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)
         tp, fp = write(d, "clean.csv", lines, frames)

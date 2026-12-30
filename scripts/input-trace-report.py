@@ -213,6 +213,11 @@ class Trace:
                 raise Bad(f"{path}: no header line (an empty or truncated trace)")
         for v in self.all_stage.values():
             v.sort(key=lambda r: r[0])
+        # Fifth amendment (b): the selection rows before any inference: a
+        # trace with a selected row is a file trace (an NDI trace has none);
+        # else a read or conv record makes it one.
+        file_kind = bool(self.sel_rows) or "conv" in self.all_stage or "read" in self.all_stage
+        self.kind = "file" if file_kind else "ndi"
         self._select()
         for v in self.stage.values():
             v.sort(key=lambda r: r[0])
@@ -226,7 +231,6 @@ class Trace:
             n_key[life.key] = n_key.get(life.key, 0) + 1
             if n_key[life.key] > 1:
                 life.key = f"{life.key}#{n_key[life.key]}"
-        self.kind = "file" if "conv" in self.stage or "read" in self.stage else "ndi"
         self.order = FILE_STAGES if self.kind == "file" else NDI_STAGES
         self.arrival = "conv" if self.kind == "file" else "sink"
 
@@ -252,8 +256,9 @@ class Trace:
         stream, and of a tagged stage only the selected stream's. Only a
         file trace without the stream column (or an NDI trace, one stream by
         construction) is read as one legacy stream; in any other, the
-        selected rows decide, an explicit unknown one included, and no
-        selected row is unknown. The decoder decision is the selected row's
+        selected rows decide, and no selected row is unknown. An explicit
+        unknown row dominates (fifth amendment b): any in a run makes that
+        run unknown, whatever its other rows say. The decoder decision is the selected row's
         declaration: `dec_out` is the selected decoder slot's, or decodebin's
         output (slot 8) when the selection declares no decoder. Each stage
         the selected stream needs and its slots do not declare (slot rows),
@@ -264,11 +269,10 @@ class Trace:
         upstream or down, may have stopped first); the multiqueue depth
         demux, dec_out and the decoder decision; the appsink's conv and
         pull; a stage the stream does not pass (dec_in for raw video) none."""
-        file_kind = any(p in self.all_stage for p in ("read", "conv"))
         runs = {r[5] for v in self.all_stage.values() for r in v} | set(self.sel_rows)
         self.selection = {}
         for run in runs:
-            if not file_kind or self.run_cols.get(run, 15) == 15:
+            if self.kind != "file" or self.run_cols.get(run, 15) == 15:
                 self.selection[run] = {"status": "single", "slots": set(), "why": "one stream", "decoders": set(),
                                        "decoder": None, "missing": []}
                 continue
@@ -285,7 +289,7 @@ class Trace:
                     slots.add(slot)
                 elif h == 2:
                     why = text or "unknown"
-            if not slots:
+            if why or not slots:
                 why = why or ("no selected row" if not rows else f"no traced stream has the selected id {', '.join(ids)}")
                 self.selection[run] = {"status": "unknown", "slots": set(), "why": why, "decoders": set(),
                                        "decoder": None, "missing": []}
