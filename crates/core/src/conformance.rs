@@ -156,6 +156,41 @@ const EXTENT: FieldExtent = FieldExtent {
     y_max_m: 40.0,
 };
 
+/// A level camera (no roll or pitch of the head, no nodal offset) at
+/// `centre` aimed exactly at `target`, 1080p, principal point at the raster
+/// centre (for tests and tools that place a camera by eye).
+pub fn aimed_camera(
+    centre: FieldPoint,
+    target: FieldPoint,
+    focal_px: f64,
+    distortion: RadialDistortion,
+) -> CameraModel {
+    let v = target.minus(centre);
+    let len = v.norm();
+    CameraModel {
+        mount: CameraMount {
+            camera: CameraId("aimed".into()),
+            rotation_centre: centre,
+            attitude: MountAttitude {
+                roll_rad: 0.0,
+                pitch_rad: 0.0,
+            },
+            nodal_offset_m: 0.0,
+        },
+        raster: ImageSize::HD_1080,
+        principal_point: ImagePoint::new(960.0, 540.0),
+        max_valid_radius: distortion.conditioned_radius().min(3.0),
+        pose: CameraPose {
+            ptz: Ptz {
+                pan_rad: v.x.atan2(v.y),
+                tilt_rad: (-v.z / len).clamp(-1.0, 1.0).asin(),
+                focal_px,
+            },
+            distortion,
+        },
+    }
+}
+
 /// A random broadcast-like camera aimed at a random point of the field.
 pub fn random_camera(rng: &mut SplitMix64) -> CameraModel {
     let attitude = MountAttitude {

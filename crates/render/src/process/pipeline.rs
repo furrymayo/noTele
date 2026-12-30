@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use notele_core::gate::{GateState, GateThresholds};
 use notele_core::geometry::ImageSize;
-use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, SceneSnapshot};
+use notele_core::scene::{Graphic, GraphicId, Plane, SceneSnapshot};
 use notele_core::time::FrameId;
 use notele_core::video::PixelLayout;
 use notele_ipc::scene::{GraphicGate, ImageLoad};
@@ -570,7 +570,7 @@ impl Pipeline {
                 (s.fade - 1.0 / n).max(target)
             };
             let mut gain = item_gain(&step.output, s.fade);
-            if !matches!(s.graphic.anchor, Anchor::Field { .. }) {
+            if !super::fixed::fixed_pose_draws(&s.graphic) {
                 gain = 0.0;
             }
             if let Some(img) = s.graphic.shape.image()

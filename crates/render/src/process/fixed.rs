@@ -278,6 +278,20 @@ pub fn venue_field(venue: &VenueFile, dir: &Path) -> Result<FieldModel, String> 
         .map_err(|e| e.to_string())
 }
 
+/// Whether the fixed-pose path draws `graphic` at all: a field-anchored
+/// graphic on the ground. A screen or tracked anchor is a later card, and
+/// a graphic on a surface plane has no fixed-pose evidence (a floor e95
+/// map, D-054; plane maps are card MB-04's), so its gain is zero.
+pub fn fixed_pose_draws(graphic: &Graphic) -> bool {
+    matches!(
+        graphic.anchor,
+        Anchor::Field {
+            surface: SurfaceRef::Ground,
+            ..
+        }
+    )
+}
+
 /// Anchor-local `(x, y)` to the field frame. Ground anchors only: the
 /// fixed-pose e95 is a floor map (D-054), so a graphic on a surface plane
 /// has no samples here, an infinite `e95_m` and is never shown on a fixed
@@ -593,5 +607,39 @@ mod tests {
             },
         );
         assert!(graphic_samples(&bad).is_empty());
+    }
+    /// Card MB-01: a graphic on a surface plane gets no floor-map samples
+    /// (an infinite e95) and no gain on the fixed-pose path; the same
+    /// graphic on the ground does.
+    #[test]
+    fn plane_graphics_are_never_shown_on_a_fixed_pose() {
+        let shape = Shape::Stripe {
+            a: SurfacePoint::new(0.0, 0.0),
+            b: SurfacePoint::new(1.0, 0.0),
+            width_m: 0.1,
+        };
+        let ground = graphic(field_anchor(0.0, 0.0, 0.0), shape.clone());
+        let plane = graphic(
+            Anchor::Field {
+                origin: SurfacePoint::new(0.0, 0.0),
+                heading_rad: 0.0,
+                surface: SurfaceRef::Plane(notele_core::field::PlaneId::new("face").unwrap()),
+            },
+            shape,
+        );
+        assert!(!graphic_samples(&ground).is_empty());
+        assert!(fixed_pose_draws(&ground));
+        assert!(graphic_samples(&plane).is_empty());
+        assert!(!fixed_pose_draws(&plane));
+        let map = FloorE95Map {
+            x0_m: -5.0,
+            y0_m: -5.0,
+            step_m: 0.5,
+            nx: 21,
+            ny: 21,
+            e95_m: vec![0.001; 441],
+        };
+        assert!(graphic_e95(Some(&map), &ground).is_finite());
+        assert_eq!(graphic_e95(Some(&map), &plane), f64::INFINITY);
     }
 }
