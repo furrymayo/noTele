@@ -5,7 +5,11 @@ never on the live path.
 
   crash-test-report.py png <file>          the test's floor logo (64x64 RGBA)
   crash-test-report.py baseline <case dir> "file: ..." or "null: ..." (the
-                                           output kind the cases use)
+                                           output kind the cases use: file
+                                           only when the output kept time
+                                           and the render's layer was used
+                                           on at least 80 % of the frames,
+                                           D-073 a; otherwise null and why)
   crash-test-report.py analyse <run dir>   rounds.csv and summary.txt; exit 0
                                            every round passed, 1 a round failed
                                            a threshold or lacked evidence, 4 the
@@ -79,6 +83,12 @@ FLAG_PRESENT_LATE = 1 << 4
 BAD_FLAGS = FLAG_RING_MISS | FLAG_OUTPUT_ERROR | FLAG_PRESENT_LATE
 LAYER_USED = 0
 GRAPHICS_BACK_MS = 2000.0
+# D-073 a, b: `auto` picks a file output only when the baseline used the
+# render's layer on at least this share of its output frames. The harness's
+# choice of output kind, not a gate: no round's verdict reads it.
+LAYER_USE_MIN_PCT = 80
+LAYER_USE_WHY = ("beside this file output the render does not keep up on this host, "
+                 "so a file output would measure the host's CPU, not the crash")
 # Render status counters (crates/render/src/process/mod.rs status_counters).
 R_COMMITTED, R_LATE, R_DEGRADED_ENTRIES, R_FULL, R_LAST_FULL = 1, 2, 7, 9, 10
 # Video-core counters (crates/engine/src/video/core.rs `counter`).
@@ -133,7 +143,38 @@ def bad_frames(records):
     return gaps, flagged, latency
 
 
+def layer_use(cdir):
+    """(used, of): the output frames of a case's frames.csv on which the core
+    used the render's layer, and how many it holds; None without one."""
+    recs = read_frames(os.path.join(cdir, "report", "frames.csv"))
+    if not recs:
+        return None
+    return sum(1 for r in recs if r["layer_result"] == LAYER_USED), len(recs)
+
+
+def layer_use_ok(used, of):
+    """D-073 a: the render's layer used on at least LAYER_USE_MIN_PCT % of the
+    output frames (whole numbers: 80 % of 5394 frames needs 4316)."""
+    return of > 0 and used * 100 >= LAYER_USE_MIN_PCT * of
+
+
+def pct_floor(used, of):
+    """A share in % to one decimal, rounded down, so a share under the
+    minimum never prints as the minimum."""
+    return f"{math.floor(used * 1000 / of) / 10:.1f}" if of else "0.0"
+
+
+def layer_share(used, of):
+    """The share as the baseline line and the warning give it:
+    <used> of <of> (<pct> %, at least|under 80 %)."""
+    return f"{used} of {of} ({pct_floor(used, of)} %, {'at least' if layer_use_ok(used, of) else 'under'} {LAYER_USE_MIN_PCT} %)"
+
+
 def baseline(cdir):
+    """The output kind the cases use, one line: "file: ..." only when the
+    baseline's output kept time (no missing tick, no flagged frame, one
+    latency) and the render's layer was used on at least 80 % of its output
+    frames (D-073 a); otherwise "null: ..." and why."""
     recs = read_frames(os.path.join(cdir, "report", "frames.csv"))
     if not recs:
         print("null: the baseline wrote no frames.csv, so the output could not be shown to keep up")
@@ -141,15 +182,38 @@ def baseline(cdir):
     gaps, flagged, latency = bad_frames(recs)
     late = sum(1 for r in recs if r["flags"] & FLAG_PRESENT_LATE)
     used = sum(1 for r in recs if r["layer_result"] == LAYER_USED)
-    layers = f"; the render's layer was used on {used} of them"
-    if gaps == 0 and flagged == 0 and len(latency) == 1:
-        print(f"file: the 60 s baseline with a ProRes HQ file output had 0 late or missed of {len(recs)} output frames{layers}")
+    of = len(recs)
+    share = layer_share(used, of)
+    timing_ok = gaps == 0 and flagged == 0 and len(latency) == 1
+    if timing_ok and layer_use_ok(used, of):
+        print(f"file: the 60 s baseline with a ProRes HQ file output had 0 late or missed of {len(recs)} output frames; "
+              f"the render's layer was used on {share}")
+    elif timing_ok:
+        print(
+            f"null: the 60 s baseline with a ProRes HQ file output had 0 late or missed of {len(recs)} output frames, "
+            f"but the render's layer was used on {share}: {LAYER_USE_WHY}"
+        )
     else:
         print(
             f"null: the baseline with a ProRes HQ file output had {gaps} missing ticks and {flagged} flagged frames "
-            f"({late} present late) of {len(recs)}, latency values {latency}{layers}; a file output would be measured, not the crash"
+            f"({late} present late) of {len(recs)}, latency values {latency}; the render's layer was used on {share}; "
+            "a file output would be measured, not the crash"
         )
     return 0
+
+
+def forced_file_warning(run):
+    """D-073 c: the summary's one line for a run forced to a file output whose
+    baseline did not show the render keeping up beside it; "" otherwise."""
+    got = layer_use(os.path.join(run, "cases", "baseline"))
+    if got is None:
+        return ("WARNING: output forced to file, and the baseline wrote no frames.csv, so whether the render keeps up "
+                "beside this file output on this host is unknown")
+    used, of = got
+    if layer_use_ok(used, of):
+        return ""
+    return (f"WARNING: output forced to file, but in the baseline the render's layer was used on {layer_share(used, of)}: "
+            "this run measures the file encoder's CPU load, not the crash")
 
 
 SAMPLE_HEAD = ["mono_ns", "role", "pid", "run", "state", "count", "last_frame", "at"] + [f"c{k}" for k in range(16)]
@@ -978,6 +1042,13 @@ def analyse(run):
         f"host: {platform.system()} {platform.release()}, {os.cpu_count()} CPUs; evidence class: target only when run on the target machine",
         f"output: {forced.split()[0]} (forced by --output-kind, D-071 h; the baseline said: {kind or 'unknown'})" if forced
         else f"output: {kind or 'unknown'}",
+    ]
+    # D-073 c: a forced file output whose baseline's render did not keep up
+    # beside it gets one warning line (a label only: no rule reads it).
+    warn = forced_file_warning(run) if forced.split()[:1] == ["file"] else ""
+    if warn:
+        lines.append(warn)
+    lines += [
         "graphics: the outage (first output frame not fully shown to the first fully shown again, frames.csv) gates at 2 s; "
         "fully shown = the core used the layer and the render's counters prove it full, to the render's 100 ms beat",
         "stale or frozen layers: refused by the core's FrameId and RunId check on every layer (T-IPC), not measured here",

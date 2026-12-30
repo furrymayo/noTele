@@ -16,8 +16,10 @@ an older commit). Exit 0 when every case gives the expected result, 1
 otherwise.
 """
 
+import contextlib
 import csv
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -639,6 +641,90 @@ def main():
             rc = m.analyse(d)
             lines = [ln for ln in open(os.path.join(d, "summary.txt")).read().splitlines() if ln.startswith("output: ")]
             check(f"D-071 h the output line, {tag}: {want[:60]}..., and the run still passes", rc == 0 and lines == [want], (rc, lines))
+
+        # D-073 a: `auto` picks file only when the baseline kept time and
+        # used the render's layer on at least 80 % of its output frames;
+        # otherwise null, with the reason on the line the shell writes to
+        # output-kind.txt and the summary repeats.
+        def baseline_dir(tag, n, used, late=()):
+            cdir = os.path.join(tmp, f"src-{tag}", "cases", "baseline")
+            os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
+            with open(os.path.join(cdir, "report", "frames.csv"), "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal".split(","))
+                for k in range(n):
+                    t = t_of(k)
+                    # The layer unused on the first n - used frames (the
+                    # render's start-up, then starved), used on the rest.
+                    w.writerow([k, k + 3, t, t, 0 if k >= n - used else 2, t, t, t, t, t, m.FLAG_PRESENT_LATE if k in late else 0, 0])
+            return cdir
+
+        def said_by(cdir):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = m.baseline(cdir)
+            return rc, buf.getvalue().strip()
+
+        why = "beside this file output the render does not keep up on this host, so a file output would measure the host's CPU, not the crash"
+        for tag, n, used, late, want_kind, want_in in (
+                ("under-80", 5394, 51, (), "null", ["0 late or missed of 5394", "the render's layer was used on 51 of 5394 (0.9 %, under 80 %)", why]),
+                ("isolated-42", 5394, 2286, (), "null", ["used on 2286 of 5394 (42.3 %, under 80 %)", why]),
+                ("over-80", 5394, 4893, (), "file", ["0 late or missed of 5394", "used on 4893 of 5394 (90.7 %, at least 80 %)"]),
+                ("at-80", 5394, 4316, (), "file", ["used on 4316 of 5394 (80.0 %, at least 80 %)"]),
+                ("just-under-80", 5394, 4315, (), "null", ["used on 4315 of 5394 (79.9 %, under 80 %)", why]),
+                ("late-over-80", 5394, 4893, (100,), "null", ["1 flagged frames (1 present late)", "used on 4893 of 5394 (90.7 %, at least 80 %)",
+                                                               "a file output would be measured, not the crash"])):
+            rc, line = said_by(baseline_dir(tag, n, used, late))
+            ok = rc == 0 and "\n" not in line and line.split(":", 1)[0] == want_kind and all(s in line for s in want_in)
+            check(f"D-073 a baseline {tag} ({used} of {n} layer used{', one frame late' if late else ''}): {want_kind}, reason given", ok, line)
+            if tag == "late-over-80":
+                check("D-073 a timing failure: the layer clause is not the CPU reason", why not in line, line)
+
+        # D-073 a, the reason in the summary: an auto run whose baseline used
+        # the layer on under 80 % reports null with the reason, and its
+        # rounds' verdict is unchanged.
+        d = run_dir(tmp, "bl-auto-summary", ["control-kill"], 1)
+        _, line = said_by(baseline_dir("auto-summary", 5394, 51))
+        with open(os.path.join(d, "output-kind.txt"), "w") as f:
+            f.write(line + "\n")
+        Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                   [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+        rc = m.analyse(d)
+        lines = open(os.path.join(d, "summary.txt")).read().splitlines()
+        out_lines = [ln for ln in lines if ln.startswith("output: ")]
+        check("D-073 a auto under 80 %: the summary's output line is null with the reason, no warning, the run still passes",
+              rc == 0 and out_lines == [f"output: {line}"] and why in out_lines[0] and not any(ln.startswith("WARNING") for ln in lines),
+              (rc, out_lines))
+
+        # D-073 c: --output-kind file stays, reported as forced; a baseline
+        # under 80 % (or none to read) adds exactly one warning line, and no
+        # verdict changes. Forced null and a baseline over 80 % add none.
+        cpu = "this run measures the file encoder's CPU load, not the crash"
+        for tag, used, forced_kind, want_warn in (
+                ("file-under-80", 51, "file", ["WARNING: output forced to file", "used on 51 of 5394 (0.9 %, under 80 %)", cpu]),
+                ("file-over-80", 4893, "file", None),
+                ("null-under-80", 51, "null", None),
+                ("file-no-baseline", None, "file", ["WARNING: output forced to file", "no frames.csv", "unknown"])):
+            d = run_dir(tmp, f"bl-forced-{tag}", ["control-kill"], 1)
+            with open(os.path.join(d, "manifest.json"), "w") as f:
+                json.dump({"cases": ["control-kill"], "rounds": 1, "attempt": ATTEMPT, "output_kind": forced_kind, "output_kind_source": "forced"}, f)
+            first = "null: the baseline wrote no frames.csv, so the output could not be shown to keep up"
+            if used is not None:
+                cdir = os.path.join(d, "cases", "baseline")
+                shutil.copytree(baseline_dir(f"forced-{tag}", 5394, used), cdir)
+                _, first = said_by(cdir)
+            with open(os.path.join(d, "output-kind.txt"), "w") as f:
+                f.write(f"{first}\nforced: {forced_kind} (--output-kind {forced_kind}, D-071 h)\n")
+            Run(ev_k + 400, ren1, always, always).write(os.path.join(d, "cases", "control-kill"), "control-kill",
+                                                       [{"round": 1, "t_event_ns": EV, "t_ref_ns": EV, "render_pid": 200}])
+            rc = m.analyse(d)
+            lines = open(os.path.join(d, "summary.txt")).read().splitlines()
+            out_lines = [ln for ln in lines if ln.startswith("output: ")]
+            warns = [ln for ln in lines if ln.startswith("WARNING")]
+            forced_ok = out_lines == [f"output: {forced_kind} (forced by --output-kind, D-071 h; the baseline said: {first})"]
+            warn_ok = (warns == []) if want_warn is None else (len(warns) == 1 and all(s in warns[0] for s in want_warn))
+            check(f"D-073 c forced {tag}: reported as forced, {'one warning line' if want_warn else 'no warning'}, the run still passes",
+                  rc == 0 and forced_ok and warn_ok, (rc, out_lines, warns))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if FAILS:
