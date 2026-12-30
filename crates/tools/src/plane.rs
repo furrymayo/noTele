@@ -37,8 +37,12 @@
 //!   the f64 ray-plane hit, the front-side mask); a sample is measurable
 //!   when it projects inside the raster with the window's margin, its image
 //!   curvature is at least 20 px, and the modelled profile is clear outside
-//!   the edge and crosses half the opacity within 0.5 px of it. The error
-//!   is the render's crossing against the modelled one (0.1 px).
+//!   the edge, crosses half the opacity within 0.5 px of it and crosses
+//!   steeply: the render's half floats (alpha and edge distance, 2^-11 of
+//!   their size) can move the crossing by at most 0.01 px (a flat crossing
+//!   near a thin band's peak is excluded, its residual would be precision,
+//!   not placement). The error is the render's crossing against the
+//!   modelled one (0.1 px).
 //! - Texels (T-LOGO (a) on a plane): every pixel the GPU filled, its texel
 //!   mapped back through the plane to image pixels in f64 against the pixel
 //!   centre (0.05 px); and an interior grid every 4 px (the pixel's ray
@@ -206,6 +210,14 @@ const TEXEL_GRID_PX: u32 = 4;
 /// with the 3 px ramp (linear within 1.5 px) and the bilinear read's 1.42
 /// px reach, the ends are saturated on a clean edge.
 const PROFILE_PX: f64 = 3.0;
+/// The render's targets are half floats: the edge distance `R16Float`, the
+/// layer `Rgba16Float` (`notele-render` `draw.rs`). An 11-bit significand
+/// keeps a stored value within 2^-11 of its own size.
+const HALF_REL: f64 = 1.0 / 2048.0;
+/// A sample's crossing is measured only when the render's half floats alone
+/// cannot move it by more than this, px: a tenth of the 0.1 px edge limit
+/// (review R2-N1).
+const CONDITION_PX: f64 = 0.01;
 
 /// One measure (texels, edges or fiducials) of one graphic in one pose
 /// family: every sample attempted is excluded (from the analytic geometry,
@@ -863,6 +875,29 @@ fn crossing(at: &dyn Fn(f64) -> Option<f64>, half: f64) -> Option<f64> {
     best
 }
 
+/// The alpha error the render's half floats allow at a crossing `s` px
+/// from the edge: the layer's alpha within 2^-11 (alpha <= 1), plus the
+/// cover moved by the rounding of the stored edge distance (2^-11 of a
+/// distance of at most `|s| + 1.5` px at the bilinear read's pixel centres)
+/// through the ramp (`opacity / edge_px` per px).
+fn alpha_budget(s: f64, opacity: f64, edge_px: f64) -> f64 {
+    HALF_REL * (1.0 + opacity * (s.abs() + 1.5) / edge_px)
+}
+
+/// Whether the modelled profile `at` crosses at `s` steeply enough that
+/// the render's precision moves the crossing by at most [`CONDITION_PX`]:
+/// its slope there (central difference over 0.2 px) is at least
+/// [`alpha_budget`] / [`CONDITION_PX`]. A flat crossing (near a thin
+/// band's peak, say) is excluded from the geometry, before the render is
+/// read: the precision, not the placement, would dominate its residual.
+fn well_conditioned(at: &dyn Fn(f64) -> Option<f64>, s: f64, opacity: f64, edge_px: f64) -> bool {
+    let (Some(lo), Some(hi)) = (at(s - 0.1), at(s + 0.1)) else {
+        return false;
+    };
+    let slope = ((hi - lo) / 0.2).abs();
+    slope * CONDITION_PX >= alpha_budget(s, opacity, edge_px)
+}
+
 /// One edge sample: the point in plane coordinates, the outward normal, the
 /// edge's direction there, and for an arc edge its circle `(centre, radius,
 /// angle of the point)`.
@@ -1036,15 +1071,23 @@ fn measure_edges(
         }
         let segs = model.near(q, PROFILE_PX + 2.0 * model.edge_px + 4.0);
         let at = |s: f64| Some(model.alpha(ImagePoint::new(q.u + s * d.0, q.v + s * d.1), &segs));
-        // Measurable when the modelled profile is clear outside this edge
-        // and crosses half the opacity within 0.5 px of it (a band thinner
-        // than the window is fine: its far edge is in the model too).
+        // Measurable when the modelled profile is clear outside this edge,
+        // crosses half the opacity within 0.5 px of it (a band thinner
+        // than the window is fine: its far edge is in the model too) and
+        // crosses steeply enough for the render's half floats.
         if at(PROFILE_PX).is_none_or(|hi| hi > 0.002) {
             cov.edges.exclude("another edge outside the profile window");
             continue;
         }
         match crossing(&at, half) {
-            Some(s_model) if s_model.abs() <= 0.5 => measurable.push((q, d, s_model)),
+            Some(s_model) if s_model.abs() <= 0.5 => {
+                if well_conditioned(&at, s_model, model.opacity, model.edge_px) {
+                    measurable.push((q, d, s_model));
+                } else {
+                    cov.edges
+                        .exclude("crossing too flat for the half-float render");
+                }
+            }
             _ => cov.edges.exclude("band too thin for the profile window"),
         }
     }
@@ -1763,6 +1806,40 @@ fn default_graphics(sport: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review R2-N1 (MB-01 round 3): a crossing near a thin band's flat
+    /// peak is excluded before the render is read; an ordinary 3 px ramp
+    /// is measured. The review's diagnostic sample: alpha slope 0.003165
+    /// per px at a crossing 0.479 px inside the edge (its 0.0472 px
+    /// residual came from an alpha difference of 0.000205), here as a band
+    /// whose peak is just above half the opacity.
+    #[test]
+    fn a_flat_crossing_near_a_thin_band_peak_is_excluded() {
+        let edge = f64::from(EDGE_MEASURE_PX);
+        let ramp = |s: f64| Some((0.5 - s / edge).clamp(0.0, 1.0));
+        let s = crossing(&ramp, 0.5).unwrap();
+        assert!(s.abs() < 1e-9);
+        assert!(well_conditioned(&ramp, s, 1.0, edge));
+        // The ramp at 20 % opacity is still well conditioned.
+        let faint = |s: f64| ramp(s).map(|a| 0.2 * a);
+        assert!(well_conditioned(
+            &faint,
+            crossing(&faint, 0.1).unwrap(),
+            0.2,
+            edge
+        ));
+        // Peak 0.000475 above half at -0.779 px, so the crossing nearest
+        // the edge is at -0.479 px with slope 2 sqrt(0.000475 x 0.005275).
+        let band = |s: f64| Some(0.5 + 0.000475 - 0.005275 * (s + 0.779).powi(2));
+        let s = crossing(&band, 0.5).unwrap();
+        assert!((s + 0.479).abs() < 0.01, "crossing {s}");
+        let slope = (band(s + 0.1).unwrap() - band(s - 0.1).unwrap()) / 0.2;
+        assert!((slope.abs() - 0.003165).abs() < 0.0005, "slope {slope}");
+        assert!(!well_conditioned(&band, s, 1.0, edge));
+        // The budget: an alpha error of 2^-11 (1 + (|s| + 1.5) / 3) moves a
+        // crossing with that slope by about 0.2 px, not under 0.01.
+        assert!(alpha_budget(s, 1.0, edge) / slope.abs() > 0.1);
+    }
 
     fn cov(measured: usize, max_px: f64) -> Coverage {
         let mut c = Coverage::default();
