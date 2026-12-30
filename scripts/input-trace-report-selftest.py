@@ -155,6 +155,76 @@ def file_case(stall_at, stall_ns, seconds=20, footer=True):
     return lines, frames
 
 
+def status_stall():
+    """The stall measured on the first-use box (docs/STATUS.md, r863-file-b,
+    control-stop; D-069 g), its numbers taken as measured, not simulated:
+    the demuxer thread (101, qtdemux0:sink) makes no read progress for 233
+    ms, in D on folio_wait_bit_common at every sched row, not scheduled in
+    (on-CPU time unchanged), 0 major faults, then resumes and catches up;
+    the multiqueue holds 0 frames and the appsink 1 when it stops; the
+    capture thread takes that frame, then 5 calls time out after 33.4 ms
+    each, the next takes the first frame read after the gap; frames.csv has
+    16 black frames (missing, RING_MISS | INPUT_BLACK). Lines and frames
+    rows; read the last record before the gap at S, returned."""
+    lines = ["# notele input trace (D-069); clock CLOCK_MONOTONIC ns; queue 65536 records",
+             "# probe read: src:src (filesrc); the demuxer's thread (it pulls)",
+             HEAD,
+             thread(T0, 101, "qtdemux0:sink"), thread(T0, 102, "multiqueue0:src"), thread(T0, 103, "notele-cap")]
+    n, F, gap = 600, 300, 233_000_000
+    S = T0 + F * P - 5_000_000
+    read_t, t = [], 0
+    for k in range(n):
+        want = T0 + k * P - 5_000_000          # one frame read ahead of its capture
+        t = want if k <= F else max(t + 1_000_000, want, S + gap)
+        read_t.append(t)
+    for k, t in enumerate(read_t):
+        lines.append(rec(t, 101, "read", k, k * 5_529_600 + 4096, 5_529_600))
+        lines.append(rec(t + 100_000, 101, "demux", k, k * P, 5_529_600))
+        lines.append(rec(t + 200_000, 102, "dec_out", k, k * P, 5_529_600))
+        lines.append(rec(t + 300_000, 102, "conv", k, k * P, 8_294_400))
+    # Capture: frame k taken at T0 + (k + 1) P (the appsink one frame
+    # deep), five timeouts from the call after frame F, then the first frame
+    # after the gap, then caught up.
+    last = 0
+    for k in range(n):
+        if k == F + 1:
+            c = T0 + (F + 2) * P
+            for i in range(5):
+                lines.append(rec(c + 33_400_000, 103, "pull", 0, 33_400_000, 1))
+                c += 33_400_000
+            at = read_t[k] + 350_000
+            lines.append(rec(at, 103, "pull", 0, at - c, 0))
+        else:
+            at = max(T0 + (k + 1) * P, read_t[k] + 350_000, last + 50_000)
+            lines.append(rec(at, 103, "pull", 0, 50_000, 0))
+        last = at
+    seq = 0
+    for i, l in enumerate(lines):
+        c = l.split(",")
+        if len(c) == 15 and c[2] == "pull":
+            c[3] = str(seq)
+            seq += 1
+            lines[i] = ",".join(c)
+    frames = []
+    for k in range(n):
+        black = F + 1 <= k <= F + 16
+        frames.append({"frame": k, "tick": k + 3, "captured_at": 0 if black else T0 + (k + 1) * P,
+                       "tick_ideal": T0 + (k + 3) * P, "flags": 6 if black else 0, "signal": 3 if black else 0})
+    sd, sm, sc = Sched(101), Sched(102), Sched(103)
+    t = T0
+    while t < T0 + n * P:
+        if S <= t < S + gap:
+            sd.sample(t, "D", "folio_wait_bit_common", lines)
+        else:
+            sd.cpu += 100_000
+            sd.sample(t, "S", "pipe_read" if (t // 7_000_000) % 2 else "0", lines)
+        sm.sample(t, "S", "futex_wait_queue", lines)
+        sc.sample(t, "S", "hrtimer_nanosleep", lines)
+        t += 1_000_000
+    lines.append("# end: records, 0 dropped (queue full), sched rows, 3 threads")
+    return lines, frames, S
+
+
 def lose(lines, point, seqs, full=None, contended=0, slot=None):
     """The lines with the records of `point` whose seq is in `seqs` taken
     out (the queue dropped them), and a drops row after the last one, as
@@ -749,6 +819,46 @@ def main():
                 ok = len(ev) == 1 and unk == ["stage not traced"] and ev[0].get("stages_not_traced") == [want]
             definite = label in ("all attached", "no declaration rows")
             check(ok, f"NDI, {label}: {'recv first' if definite else want + ' not traced, first stop unknown'} ({fs}, {unk}, {[e.get('stages_not_traced') for e in ev]})")
+
+        # --- sixth amendment (b), review r5 B2: a first stop needs every stage
+        # it compares observed around the event (a record in the window's
+        # lead-in and one after the event). The reviewer's case: the normal
+        # selected raw stall, every probe declared, read's records ending at
+        # 7.9 s, never resuming: unknown, the observed gaps and threads
+        # still listed.
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        cut = [l for l in tagged(lines) if not (len(l.split(",")) == 16 and l.split(",")[2] == "read" and int(l.split(",")[0]) > T0 + 7_900_000_000)]
+        tp, fp = write(d, "read-ends-before-window.csv", cut, frames)
+        rc, out, j = run(tp, fp)
+        ev = (j or {}).get("events", [])
+        check(ev and all(e.get("first_stopped") is None and e.get("first_stopped_unknown") == "stage not observed around the event"
+                         and e.get("stages_not_observed") == ["read"] for e in ev)
+              and "stopped first: unknown (stage not observed around the event)" in out
+              and all(any(s["stage"] == "demux" for s in e["stages"]) and e.get("threads") for e in ev),
+              f"read silent from before the window: first stop unknown, read named, the gaps and threads listed "
+              f"({[(e.get('first_stopped') or {}).get('stage') for e in ev]}, {[e.get('first_stopped_unknown') for e in ev]})")
+        # The stall as measured (docs/STATUS.md): read first on the demuxer's
+        # thread, its 233 ms in D on folio_wait_bit_common, 0 major faults;
+        # multiqueue 0 and appsink 1 at its stop; the capture's 5 timeouts.
+        sl, sf, S = status_stall()
+        for label, ls in (("legacy", sl), ("modern", tagged(sl))):
+            tp, fp = write(d, f"status-stall-{label}.csv", ls, sf)
+            rc, out, j = run(tp, fp)
+            ev = (j or {}).get("events", [])
+            fr = [e for e in ev if e["kind"] == "frames"]
+            gp = [e for e in ev if e["kind"] == "gap"]
+            ok = len(fr) == 1 and fr[0]["frames"] == 16 and len(gp) == 1 and 232e6 < gp[0]["w1"] - gp[0]["w0"] < 234e6
+            for e in fr + gp:
+                fs = e.get("first_stopped") or {}
+                st = fs.get("state") or {}
+                top = max(st.get("spans", [["", "", 0]]), key=lambda x: x[2])
+                ok = ok and fs.get("stage") == "read" and fs.get("tid") == 101 and 232e6 < fs.get("gap_ns", 0) < 234e6 \
+                    and top[0:2] == ["D", "folio_wait_bit_common"] and st.get("delta", {}).get("majflt") == 0 \
+                    and (e.get("in_flight") or {}).get("at its stop") == {"multiqueue": 0, "appsink": 1}
+            check(ok and "5 timeout" in out,
+                  f"the measured stall ({label}): read first on thread 101 for 233 ms in D on folio_wait_bit_common, "
+                  f"mq 0 / appsink 1 at its stop, 5 capture timeouts "
+                  f"({[((e.get('first_stopped') or {}).get('stage'), e.get('first_stopped_unknown'), (e.get('in_flight') or {}).get('at its stop')) for e in fr + gp]})")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)

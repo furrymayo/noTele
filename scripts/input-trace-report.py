@@ -26,7 +26,9 @@ What it prints:
     file input, `sink` for NDI) longer than --gap-periods frame periods
     (default 3, 50 ms). For each event: every stage's own gap across it
     (its last record before, its first after, and the thread), which stage
-    stopped first and on which thread, that thread's sampled state through
+    stopped first and on which thread (named only when every stage it
+    compares is traced and has a record in the LEAD_IN_NS before the window
+    and one after it; else unknown, with the reason), that thread's sampled state through
     the gap (time in each state and wait channel; minor and major fault,
     on-CPU and run-queue-wait deltas; an excerpt of its sched rows, at most
     --excerpt lines), the other threads' states in one line each, and the
@@ -80,6 +82,14 @@ ROW_SLACK_NS = 10_000_000  # sampler wake-up and writer slack on top of it
 # A row tells a thread's state from its time to the next row, at most this
 # long (amendment c): a longer gap between two rows is a hole, not observed.
 ROW_COVER_NS = SCHED_ROW_NS + ROW_SLACK_NS
+# An event's lead-in (sixth amendment b): a first stop needs each stage it
+# compares to have a record at most this long before the event's window
+# (and one after it). New here, no earlier lead-in existed: the pipeline
+# holds about 100 ms (2 frames in decodebin's multiqueue, 4 in the
+# appsink; docs/STATUS.md), so a stage upstream of a stop has its last
+# record at most that long before the output runs dry; 250 ms is that
+# with margin. A stage silent for longer is not observed around the event.
+LEAD_IN_NS = 250_000_000
 
 
 class Life:
@@ -334,6 +344,44 @@ class Trace:
             return r[6] == STREAM_DECODEBIN_OUT if sel["decoder"] is False else r[6] in sel["slots"]
         return r[6] in sel["slots"]
 
+    def needed(self, run):
+        """The stages a first stop in core run `run` compares (sixth
+        amendment b): every stage the delivered stream passes. A selected
+        file stream: read, demux, dec_in when a decoder carries it, dec_out,
+        conv, pull; an NDI trace with declarations: all four; otherwise (a
+        legacy trace, or one without declarations) every stage with a record
+        in the run."""
+        sel = self.selection.get(run, {})
+        if self.kind == "file" and sel.get("status") == "selected":
+            return [p for p in FILE_STAGES if p != "dec_in" or sel.get("decoder")]
+        if self.kind == "ndi" and not self.undeclared:
+            return list(NDI_STAGES)
+        return [p for p in self.order if any(r[5] == run for r in self.stage.get(p, []))]
+
+    def observed(self, point, w0, w1, across_runs=False):
+        """Whether the stage has a record in the window's lead-in, [w0 -
+        LEAD_IN_NS, w0], and one at or after w1, of the same core run unless
+        `across_runs` (sixth amendment b)."""
+        ts, rs = self.times.get(point, []), self.stage.get(point, [])
+        i = bisect.bisect_right(ts, w0) - 1
+        j = bisect.bisect_left(ts, w1)
+        if i < 0 or ts[i] < w0 - LEAD_IN_NS or j >= len(ts):
+            return False
+        return across_runs or rs[i][5] == rs[j][5]
+
+    def run_at(self, t):
+        """The core run of the last pipeline record at or before t (else the
+        first after)."""
+        best = None
+        for p, ts in self.times.items():
+            i = bisect.bisect_right(ts, t) - 1
+            if i >= 0 and (best is None or ts[i] > best[0]):
+                best = (ts[i], self.stage[p][i][5])
+        if best is None:
+            firsts = [(v[0][0], v[0][5]) for v in self.stage.values() if v]
+            return min(firsts)[1] if firsts else None
+        return best[1]
+
     def stages_missing(self, run):
         """The stages the selected stream needs and has no probe for."""
         return self.selection.get(run, {}).get("missing", [])
@@ -457,6 +505,7 @@ class Trace:
 UNKNOWN = "unknown (records lost)"
 UNKNOWN_SEL = "unknown (selected stream unknown)"
 UNKNOWN_STAGE = "unknown (stage not traced)"
+UNKNOWN_OBS = "unknown (stage not observed around the event)"
 
 
 def in_flight(tr, t):
@@ -646,6 +695,13 @@ def analyse_window(tr, w0, w1, limit, across_runs=False):
         # A gap with records missing in it may be no gap at all, and a stage
         # that lost records may have stopped earlier or later than it shows.
         return stages, UNKNOWN, [(t, a, b) for (t, _tid, _s, a, b, _r, _sl) in tr.stage.get("pull", []) if w0 <= t <= w1]
+    # Sixth amendment (b): only among closed gaps. A stage the first stop
+    # compares that has no record in the lead-in or none after the window
+    # (one gone silent, or not yet heard from) may be the one that stopped.
+    run = tr.run_at(w0)
+    unseen = [p for p in tr.needed(run) if not tr.observed(p, w0, w1, across_runs)] if run is not None else []
+    if unseen:
+        return stages, (UNKNOWN_OBS, unseen), pulls_in
     if stopped:
         # Earliest to stop; on a tie within 1 ms the upstream stage.
         t0 = min(s["last_before"] for s in stopped)
@@ -822,6 +878,23 @@ def report(tr, frames, args):
             if occ[0][1] is not None:
                 ev["in_flight"] = {lbl: o for lbl, o in occ}
                 out.append("  frames in flight (multiqueue / appsink): " + "; ".join(f"{lbl} {o['multiqueue']} / {o['appsink']}" for lbl, o in occ))
+        elif isinstance(first, tuple) and first[0] == UNKNOWN_OBS:
+            ev["first_stopped_unknown"] = "stage not observed around the event"
+            ev["stages_not_observed"] = first[1]
+            out.append(f"  stopped first: {UNKNOWN_OBS}; {', '.join(first[1])} had no record in the "
+                       f"{LEAD_IN_NS // 1_000_000} ms before the window or none after it, so it may be the one that "
+                       "stopped; the gaps above and the threads below are what was observed")
+            occ = [(lbl, in_flight(tr, t)) for lbl, t in (("at the window's start", e["w0"]), ("mid-window", (e["w0"] + e["w1"]) // 2), ("at its end", e["w1"]))]
+            if occ[0][1] is not None:
+                ev["in_flight"] = {lbl: o for lbl, o in occ}
+                out.append("  frames in flight (multiqueue / appsink): " + "; ".join(f"{lbl} {o['multiqueue']} / {o['appsink']}" for lbl, o in occ))
+            ev["threads"] = {}
+            for lf in tr.lives:
+                st = thread_state(tr, lf, e["w0"], e["w1"])
+                if st is None or not st["spans"]:
+                    continue
+                ev["threads"][lf.key] = state_json(st)
+                out.append(f"  thread {lf.tid} {lf.name}: {state_line(st)}")
         elif first == UNKNOWN_SEL:
             ev["first_stopped_unknown"] = "selected stream unknown"
             out.append(f"  stopped first: {UNKNOWN_SEL}; the trace does not say which stream reached videoconvert, "
