@@ -221,3 +221,95 @@ Modelling rules for the presets (from the report): keep the edge reference of ev
 ### 7.5 Datasets and code
 
 No commercially usable basketball court-registration or player-mask dataset was found. Not usable: the DeepSport dataset (CC BY-NC-ND 4.0 or BY-NC-SA, non-commercial either way), DeepSportradar Basketball Instants (CC BY-NC-SA 4.0 or BY-NC-ND, non-commercial), the DeepSportradar calibration-challenge code (no licence), the calib3d and deepsport libraries (GPL-3.0 and non-commercial), KaliCalib (CeCILL-2.1 copyleft: paper only), SportsMOT (CC BY-NC 4.0). The DeepSportradar instance-segmentation code is Apache-2.0 but its data is non-commercial: design reference only. Community-labelled court sets on hosted dataset sites have per-set licences that must be checked one by one before any use. Recommendation adopted (D-032 d): synthetic courts from the presets plus Caleb's own footage.
+
+## 8. Baseball (D-072; baseball research report, 2026-12-30)
+
+Restated in our own words from the baseball research report by Robin (Head of Research, 2026-12-30), kept outside this public repo in the org research library as `research/notele-baseball-2026-12.md`; it read the rule books below, the pitch-tracking vendor's public feed documentation and the US patent claims. No rule text or diagram is reproduced, and no school, team, conference or venue is named. Basis: **R** the rule text states it; **D** read from the official diagram; **C** computed from R and D values; **I** inferred (a reading, a derivation or a value the books do not give). Order of the presets mirrors D-036 (b) for basketball: **NCAA first and fully tested, NFHS must work, MLB as data only**. Softball is out of scope (D-072). The values feed `data/sports/baseball.toml` (card MB-02), where each constant carries the same citation and a `documented`, `inferred` or `choice` basis (SPEC §9.3.6).
+
+### 8.1 Sources
+
+| Code | Edition | Source | Rule references |
+|---|---|---|---|
+| NCAA | 2027-28 NCAA Baseball Rules (Oct 2026 edition; primary). The 2025-26 book (Oct 2024) was used for its diagrams | https://ncaaorg.s3.amazonaws.com/championships/sports/baseball/rules/PRMBA_RulesBook.pdf | Rule 1 (Sections 1-2, 1-3, 1-5, 1-6 to 1-9, 1-18), 2-75 (strike zone) |
+| NFHS | NFHS Baseball Rules 2023 (newer editions are sold and were not read; later secondary sources agree with the 2023 numbers) | https://www.nfhs.org/ (publisher; the report read a 2023 copy) | Rule 1-1, 1-2, Diagram 2; 2-7-2, 2-9-3, 2-35 |
+| MLB | Official Baseball Rules 2026 | https://mktg.mlbstatic.com/mlb/official-information/2026-official-baseball-rules.pdf | 2.01 to 2.04, Appendix 2 and 3, Definitions ("Strike Zone") |
+
+All three books are copyrighted; NFHS sells its book. We cite edition and rule number only.
+
+### 8.2 Dimensions
+
+| Value | NCAA (2027-28) | NFHS (2023) | MLB (2026) |
+|---|---|---|---|
+| Home plate | five-sided: a 17 in front edge, two 8 1/2 in sides, two 12 in edges meeting at the back point on the foul lines; flush with the ground (R, 1-6) | same (R, 1-2, Diagram 2) | same: a 17 in square with two corners cut off (R, 2.02) |
+| Plate depth, back point to front edge | 17 in (C: the 12 in edges are the hypotenuses of 8 1/2 in legs; 8 1/2 x sqrt 2 = 12.02 in, which the books round to 12 in) | same (C) | same (C) |
+| Pitcher's plate | 24 x 6 in (R, 1-8) | same (R) | same (R, 2.04) |
+| Front edge of the pitcher's plate to the back point of home plate | 60 ft 6 in (R, 1-8) | same (R) | same (R, 2.04) |
+| Mound | an 18 ft diameter circle (D, 1-9); centre 59 ft from the back point of home plate (**I** for NCAA: the NCAA diagram's centre value is not legible; MLB and NFHS give 59 ft) | 18 ft, centre 59 ft (R) | 18 ft, centre 59 ft; front of the pitcher's plate 18 in behind the mound centre (D, Appendix 3) |
+| Mound height | top of the pitcher's plate 10 in above home plate (R, 1-9) | 10 in (R) | 10 in (R, 2.01) |
+| Level table | 5 ft wide x 34 in deep around the pitcher's plate: 6 in in front of it, 22 in behind it, 18 in to each side (R, 1-9) | — | 5 ft x 34 in (D, Appendix 3) |
+| Front slope | 1 in per ft for 6 ft toward home, starting 6 in in front of the pitcher's plate, then blending to grade (R, 1-9) | 1 in per ft (R, 1-2) | 1 in per ft over 6 ft (R, 2.01) |
+| Back slope | not dimensioned. If the back edge of the table meets grade at the circle's edge, it drops 10 in over about 5.2 ft, about 1.9 in per ft or **about 9°** (I, research report's arithmetic) | not dimensioned | not dimensioned |
+| Base paths | 90 ft square; home to second 127 ft 3 3/8 in (R, 1-2, 1-5) | 90 ft (R) | 90 ft; 127 ft 3 3/8 in (R, 2.01) |
+| Bases | 15 in square standard, 18 in permitted (2027-28 change); a double first base required (R, 1-7) | — | 18 in (R, 2.03) |
+| Batter's box | 4 x 6 ft, all four sides lined, 6 in from the plate (R, 1-3; D) | 4 x 6 ft (R, 2-7-2) | 4 x 6 ft (D, Appendix 2) |
+| Catcher's box | must be lined; **size not dimensioned** in the NCAA book (R, 1-3) | 43 in x 8 ft (R, 2-9-3) | 43 in x 8 ft (D, Appendix 2) |
+| Line width | 2 to 3 in, chalk or another non-burning white (R, 1-3) | 2 1/2 in recommended (R) | not given |
+| Home plate to backstop | **45 ft recommended** for new fields (R, 1-5-b) | an unlabelled 60 ft on the diagram (D, I) | 60 ft or more recommended (R, 2.01) |
+| Backstop height | not given; padding on backstops recommended (R, 1-2-e) | not given | not given (a league field guide describes netting as normally about 80 x 24 ft: a guide, not a rule) |
+| Infield grass line | not given (a venue item) | 95 ft radius (D) | 95 ft radius from the centre of the pitcher's plate (R, 2.01) |
+
+Modelling rules for the presets (MB-02): keep every edge reference explicit, as for the court (`_front`, `_back_point`, `_centre`); derive the plate depth and the mound's table and slope positions from the rule values, never from a diagram's printed figure; the mound centre for NCAA is `inferred` and flagged; the catcher's box is a parameter on NCAA with no default length taken from another book (`inferred`, low confidence, never a calibration point); home plate to backstop, backstop height, pad height, net coverage, the infield grass line and every mowed or cut line are **venue** values, not sport data. The batter's-box position along the home-to-second axis is not in the report: MB-02 reads it from the diagrams and marks it `inferred`.
+
+**Softball (not built, one line):** no mound (a flat pitching circle), a shorter pitching distance and base paths, and a backstop much closer to the plate, so it fills more of the frame; a softball file would be another sport file, not engine work.
+
+### 8.3 Strike zone (paraphrased)
+
+| Body | Width | Top | Bottom | Stance |
+|---|---|---|---|---|
+| NCAA (2027-28, 2-75; unchanged from 2025-26) | over home plate (17 in) | midpoint between the top of the shoulders and the top of the uniform pants | bottom of the kneecaps | as the batter is prepared to swing |
+| MLB (2026, Definitions) | over home plate | same midpoint | the hollow just below the kneecap | as prepared to swing |
+| NFHS (2023, 2-35) | over home plate | halfway between the shoulders and the waistline | the knees | natural stance; a crouch does not lower it |
+| MLB automated-zone convention (2026, operational, not a rule book) | the plate | **53.5 % of the batter's standing height** | **27 % of standing height** | measured standing, without shoes |
+
+For a broadcast box the NCAA and MLB definitions differ by about an inch at the bottom, inside what the box resolves on air. The percentage convention is a documented default that needs only a roster height, which is why the box in this plan is sized from it (D-072).
+
+Pitch-location data: the tracking systems in college parks report where the ball crosses the **front plane of home plate**. The dominant vendor's in-stadium broadcast feed is JSON over UDP, one message per pitch, first message under 300 ms after the ball crosses the plate, with the crossing point and speeds but **no zone bounds**; its licence sits with each school's baseball operation and is limited to coaching use unless amended. That data path is not in this plan's February scope (D-072, Q20). A CC BY 4.0 table of one season's college pitch data (no video) is usable for a feed parser's tests if that card opens.
+
+### 8.4 How broadcasts use baseball virtual graphics (functional descriptions only; no code, assets, UI or names are reused)
+
+- **Two families.** (1) A **strike-zone box over the centre-field pitch shot**, drawn over everything and never keyed under the batter, usually paired with a pitch-location dot from a tracking system. Every documented on-air zone is an overlay on the CF image or a 3D replay; none is keyed. (2) **Virtual signage keyed under the players**: on the wall behind home plate (seen from the CF camera, sometimes also a tighter CF camera), on the batter's eye (seen from high home) and, since 2020 at the professional level, on the back of the mound and in foul-territory grass. Tracers, home-run trajectories, defensive-shift and runner-lead graphics need full ball or player tracking and appear mostly in replays at the national professional level; none was found running live in college.
+- **Zone sizing.** Since the first broadcast zone (2001) an operator has set the top and bottom per batter, from a camera on the batter or from presets; the box height varies from hitter to hitter. The expired zone patent (US 7,341,530, expired 2024-04-14) teaches the operator-preset box and an edge-offset correction. The zone is always shown on the CF pitch camera, usually offset from dead centre; no source gives the offset.
+- **Behind the plate.** Backstop padding was the original insertion target (expired US 5,953,076 names it). Early systems used a physical blank green or blue panel as a chroma target. A current software-only system at the professional level runs on two cameras (CF and high home) and keys players, umpire, bat and ball in front of the virtual ad. College backstops increasingly carry live LED panels beside the batter; replacing a moving LED board is far harder for a colour keyer than keying a **solid pad**, so the target is solid padding (D-072).
+- **College reality.** One graphics product lists "pitcher's mound / virtual backstop" in its collegiate brief (a capability claim, not a named deployment). No public case study of virtual backstop or field-logo insertion in a college broadcast was found. A physical back-of-mound logo became legal for NCAA Division I regular-season and conference play from 2026-08-01 (§8.5).
+
+### 8.5 Field logos and ads
+
+- **NCAA (new for 2027-28, 1-18):** up to four commercial or non-profit logos in foul territory and two in the outfield, recommended up to 15 x 15 ft; the colour must contrast with the ball and must not interfere with field markings; no logos inside the infield **except one on the back of the mound**. Approved for non-championship competition from 2026-08-01. A virtual back-of-mound logo mirrors what is now legal physically.
+- **NCAA championships:** the host manual bars unapproved signage, electronic signage included, in preliminary rounds. No NCAA rule on virtual broadcast insertion was found. **Treated as off-limits for sponsor inserts unless the rights holder agrees** (D-072; a business permission, not a code issue).
+- **NFHS:** no national field-logo or virtual-ad rule found. **MLB:** any virtual or augmented-reality signage is an advertising enhancement subject to league or club approval (data only here; no MLB-specific work).
+- **Rights deals:** whether a college broadcaster may insert virtual sponsors is set by media-rights terms that are not public. It is an open business item for whoever books the show (D-072), not engineering.
+
+### 8.6 Surfaces and keying (engineering notes)
+
+- **Mound geometry (I, research report's geometry).** The back of an NCAA mound faces the CF camera and drops about 10 in over about 5.2 ft (about 9°). From a CF camera 15 to 40 ft up and about 340 to 380 ft from the mound, the ground is seen at only 2.3° to 6.7°, so a logo on the back slope appears **2.3 to 5 times taller than a flat-ground model predicts**. A flat ground with a crown (SPEC §4.2) cannot hold it: the graphic needs its own tilted plane at the measured slope, or the mound is calibrated from four or more surveyed points (SPEC §21.2).
+- **Dirt.** No public engineering source covers cleat marks, raking, watering or the rosin bag. Wet and dry clay differ a lot in luminance, so a fixed colour key on dirt drifts: re-sample the reference between innings or use the clean-plate difference key (SPEC §10.4), with its lighting correction.
+- **Net in front of the backstop.** No vendor, paper or patent describes net handling for insertion. On a tight 1080p CF shot the backstop is about 7 to 12 px per inch, so 3 mm twine is about 0.8 to 1.4 px wide: the net reads as a faint semi-transparent veil, not a clean occluder. Workable: render the logo and add back the measured live-minus-clean-plate residual (the R1/R2 approach already screened for floor reflections, inside D-032), or draw a matching synthetic net texture over the logo. A per-strand matte is not practical at that resolution. On many fields the net starts at the top of the wall and covers the seats, not the pad: net coverage is a venue item.
+
+### 8.7 Patent notes (US; engineering notes, not legal advice)
+
+- **Free prior art:** US 7,341,530 (the operator-preset zone box, edge-offset correction, a keyer; expired 2024-04-14); US 5,912,700 (object enhancement in sports video; expired); US 7,116,342 (insertion via a trained view model; expired about 2024); US 5,953,076 (backstop padding as a target, difference key against a reference; expired 2016).
+- **Live, avoid the claimed combination:** one family (US 10,076,698 and continuations to US 12,290,737, plus two pending publications; nominal expiry about 2036) claims a zone **determined from images of the batter**, plus **tracking the ball** (two or more cameras in most claims), **deciding ball or strike**, and in later claims **saving the per-batter zone for reuse**. US 12,616,891 (to about 2043) claims zone limits from **batter limb lengths measured in calibrated camera images**. US 9,855,481 (to about 2030-02) claims a **radar-measured trajectory drawn into a camera image**: high for any tracer or trajectory from radar data; a plate-crossing dot alone is lower because no trajectory is drawn (our reading). Also seen, low for this design: a multi-camera plane-crossing patent and an install-cameras-and-auto-umpire patent (both to about 2044; no own tracking here), and a multi-exposure composite patent (only for stroboscopic images).
+- **Already tracked (D-032, SPEC §18):** US 10,080,066 and US 11,887,289. The baseball keyers follow the same guard-rails.
+- The design rules that follow from these notes are D-072 (c) and SPEC §21.8.
+
+### 8.8 Datasets and code
+
+| Dataset | What | Licence (as stated) | Use here |
+|---|---|---|---|
+| A published college pitch-tracking table (21 games, 3,344 pitches, no video) | pitch-level data | CC BY 4.0 | **allowed** for a feed parser, unit tests and sign conventions, if the pitch-dot card opens |
+| A player and umpire instance-segmentation set (731 professional-league broadcast frames) | masks | MIT stated; footage rights not stated; unverified | evaluation only, at most; never training |
+| A baseball computer-vision model and image collection from professional broadcasts | detection models and images | **AGPL-3.0** community edition plus commercial | **not used** (AGPL, D-072) |
+| Called-pitch metadata with links to league video; league stat-site data | metadata | MIT on metadata, video is the league's; individual non-commercial use only | field definitions only |
+| Activity-clip sets | clips | no licence or non-commercial | not used |
+
+Recommendation adopted (D-072): synthetic ballparks from the presets (MB-03) plus footage Caleb records at a home venue; ordinary school recordings are supported input with no bit-rate floor (D-051).

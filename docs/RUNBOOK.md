@@ -443,6 +443,16 @@ Before rolling:
 
 After: camera files come in through `ingest` and are checked and annotated as in "Footage day" below.
 
+### Shooting baseball footage (proposal, D-072; for MB-04, MB-05, MB-06, MB-08, MB-09)
+
+**Proposal:** the baseball milestone is not approved yet (docs/PLAN.md, "Baseball"). This list is here so that footage recorded early in the season is usable. Everything in "Shooting court footage" above applies (exposure locked, files as the camera wrote them, any bit rate, labels without venue or team names); below is what differs at a ballpark.
+
+- **The CF pitch camera is the one that matters.** v1 uses one locked CF camera for the zone box and both logos (D-072 h). Record it clean, from its game position, with the head locked and the zoom on the game's pitch framing, for at least one full inning. Note the lens, the zoom position and whether the head was truly locked. A recorded school game from the CF position is useful even if the camera was operated: it shows how still (or not) the shot is, which is the first thing MB-06 measures.
+- **Empty field first.** With the head locked at the pitch framing, record at least 30 s with nobody between the mound and the backstop (lights at game level for a night game): those frames make the plates for the pad and the mound and the stillness reference. If possible, another 30 s between innings after the infield is dragged.
+- **Day and night.** A day game shows the hard sun shadows and heat shimmer; a night game the light-tower lighting. Both, if the schedule allows; label which.
+- **Survey (tape or laser measure).** From the back point of home plate: the distance to the pad face along the line toward second base and at each end of the pad, the pad's height and any corners or angle changes, whether a net hangs in front of the pad and where it starts and ends; and four or more points on the back of the mound (distance from the plate and height above the plate). Write the numbers down with what each is measured from; they go in the venue file outside git.
+- **Not needed for v1:** the high-home camera (batter's eye is a later card), zoom sweeps on the CF lens (the shot is calibrated at its fixed focal, D-052), or any pitch-tracking data.
+
 ### Bringing camera files in (M2-13a, `notele-tools ingest`)
 
 Camera recordings (a card or SSD from the camera, a recorder, a server export) come into the footage set through `ingest`, so every clip the tools see is in one internal format: 1920x1080p59.94 (exactly 60000/1001), ProRes 422 HQ 10-bit 4:2:2, BT.709 limited range. Clips from `record-ndi` are already in it and skip this section.

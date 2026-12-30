@@ -317,3 +317,43 @@ T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI 
 - Thresholds: the graphic starts its fade no later than the first frame on which the true median patch displacement exceeds **0.75 px**, and is cut no later than the first frame on which it exceeds **2.0 px** (the SPEC §7.6 thresholds of 0.5 and 1.5 px plus measurement margin); with fewer than 8 usable patches for more than 15 frames it is cut; with the camera truly still (displacement below 0.2 px) and players crossing the patches, **0 cuts**, and fade frames reported (target under 0.1 % of frames). Every event also counts in T-WRONG (0 wrong-graphic frames).
 - Reported: measured against true displacement per frame (bias and spread), and the share of frames each patch was usable.
 - Evidence: CI (reduced synthetic), developer (full synthetic), target (M4-12 live). Built by M3-07; live part M4-12. Gates the first use.
+
+## 11. Baseball (proposal, D-072; not built)
+
+**Status: proposal** (card MB-00). Nothing here gates anything until Caleb approves the baseball milestone (docs/PLAN.md, "Baseball"); each MB card then lands its rows with the thresholds below or with a DECISIONS entry that changes them on evidence. Football's and the court's tests and thresholds above are unchanged. Design: docs/SPEC.md §21; facts: docs/RESEARCH.md §8.
+
+### 11.1 Baseball datasets
+
+- `SYN-BSB`: the ballpark synthetic suite (MB-03a, MB-03b) over `bsb-ncaa`, `bsb-nfhs` and `bsb-mlb`, from a CF camera (about 340 to 380 ft from the mound, 15 to 40 ft up, long lens, offset from dead centre) and a high-home camera. Sub-suites: `SYN-BSB-STATIC` (locked shots, day with hard sun shadows, night under several light towers, long-lens shake and heat shimmer at stated amplitudes), `SYN-BSB-GATEOFF` (bumps, drifts, zoom moved, an operated CF camera reframing and returning, box chalk wearing away over an at-bat), `SYN-BSB-OCCL` (batter, catcher, umpire, pitcher and fielders in front of the pad and the mound, uniforms in pad and dirt colours), `SYN-BSB-NET` (net coverage, twine width and sag in front of the pad), `SYN-BSB-DIRT` (wet and dry clay, cleat marks, raking between innings, the rosin bag, cast shadows). Ground truth as `SYN-BB`, plus per frame the true 3D position of every plane graphic.
+- `REAL-ANN-BSB`: Caleb's baseball clips (MB-06, with the M2-13a tools; ordinary school recordings, no bit-rate floor, D-051), annotated with ground markings, venue markings on the pad, occluder masks over the pad and mound regions, and net-covered areas. Tuning and held-out split fixed before MB-04 tunes anything. A site survey (pad distance and corners, four or more points on the mound's back slope) is part of the set.
+
+### 11.2 Wrong-graphic limits (pending Caleb, Q22)
+
+Proposed: sport `wrong_limit = 3 in` (as the court, D-036 a) for the pad and mound logos; **1.5 in** for the zone box (per-graphic limit, SPEC §21.2), because the box is judged against the plate's 17 in front edge directly below it. Gate ratios unchanged (§8.4): for 1.5 in, show at `e95_m` <= 0.5 in, fade above 0.75 in, cut above 1 in. Arithmetic, not a measurement: a tight CF shot sees the backstop at about 7 to 12 px per inch (RESEARCH §8.6; slightly more at the plate), so 1.5 in is about 10 to 18 px and 3 in about 21 to 36 px. On the mound's back slope the CF camera looks along the slope at about 11° to 16° (2.3° to 6.7° ground grazing plus the 9° slope), so an image error maps to about 3.7 to 5.1 times as much distance along the slope as across it: availability there is reported per shot, and the metric is not changed without evidence and Caleb.
+
+### 11.3 Baseball variants of the tests above
+
+| Test | Baseball variant | Dataset | Threshold | Built by |
+|---|---|---|---|---|
+| T-ONE-ENGINE | the baseball file draws planes, an outline and image areas on planes with no code change; `lint-sport` with the baseball words finds none in engine crates | CI | pass | MB-01, MB-02 |
+| T-ACC-REAL | ground markings, pad venue markings and the zone's plane corners; error in 2D inches in each surface | `REAL-ANN-BSB` held-out | RMS <= 2.5 px | MB-04 |
+| T-CONFCAL | fixed pose, plane e95 grids, 3D evidence rule (SPEC §21.4) | `SYN-BSB-STATIC` with injected calibration error; `REAL-ANN-BSB` held-out | coverage >= 95 %; above 2 x `e95_m` on none | MB-04 |
+| T-WRONG | in-plane 2D error against each graphic's limit; fault injection as the court row plus long-lens shake, heat shimmer, an operated CF camera, worn box chalk | `SYN-BSB` all sub-suites, `REAL-ANN-BSB` | **0** wrong-graphic frames; availability per shot reported | MB-04, MB-05, MB-08, MB-09 |
+| T-STILL | as §10.4, on CF clips with shake and shimmer | `SYN-BSB-STATIC`, `SYN-BSB-GATEOFF`, real CF clips | as §10.4 | MB-04, MB-06 (real report) |
+| T-MATTE | footprint = the pad graphic or mound graphic plus 0.5 m; net-covered pixels and cast shadows reported separately | `SYN-BSB-OCCL`, `-NET`, `-DIRT`; `REAL-ANN-BSB` masks | provisional as the court's (0.5 % occluder-painted, 2 % field holes), fixed with MB-08 and MB-09 evidence; **Caleb's sign-off** on each contact sheet | MB-08, MB-09 |
+
+### 11.4 New tests (proposal)
+
+#### T-PLANE: graphics on a surface plane are where they belong
+
+- Placement: as T-LOGO (a) to (c) and T-CONV, for stripes, outlines, arcs and image areas on vertical and tilted planes, from `SYN-BSB` CF and high-home poses: GPU texel coordinate against the CPU `f64` ray-plane reference max <= 0.05 px; fiducial centroids and edges max <= 0.1 px on noise-free frames; a graphic on the back side of a plane is never drawn; a graphic that leaves its plane's extent is refused at load.
+- Schema: every schema-1 sport and venue file loads to bit-identical models and graphics (golden hashes from before MB-01).
+- Evidence: CI (reduced set), developer (full). Built by MB-01.
+
+#### T-ZONE: the strike-zone box is the operator's box, on the plate
+
+- Sizing: for every preset in a test show file and every trim, the drawn outline's bottom and top in the plate's front plane equal 27 % and 53.5 % of the preset height plus the trims, and its width the plate's front edge, within 0.01 in (CPU `f64` against the sport expressions).
+- Placement: on `SYN-BSB` CF poses the drawn outline against its true projection, max <= 0.1 px on noise-free frames.
+- Behaviour: drawn over everything (no matte term; a test with an occluder over the box); never shown without an applied preset; take, out and preset apply land on the next frame boundary; gate behaviour as T-FADE with the zone's limit.
+- Guard-rails (SPEC §21.8): no code path writes a preset or a zone value from an image (review check plus a test that the preset file is the only source of `batter_height` on the live path).
+- Evidence: CI, developer; real CF clips reported. Built by MB-05.

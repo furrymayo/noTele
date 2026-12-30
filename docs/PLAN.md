@@ -36,6 +36,8 @@ M4  M1-01 ─ M4-01* ─ M4-02* ─┬─ M4-04* (needs M2-12, M3-07) ─ M4-05*
     M2-07, M4-05, M4-07, M5-10 ─ M4-12* (locked camera live over NDI: the first live floor logo)
 M5  M4-02, M2-12 ─ M5-10* control core ─ M5-01 ─ M5-02 ─ M5-03 ─ M5-04..M5-08 ─ M5-09 (M5 tag);  M5-00 (design, done)
 M6  M6-01 ─ M6-02 ─ M6-03 ─ M6-04 ─ M6-05 (v1.0 tag);  M4-12 ─ M6-06* first-use runbook ─ M6-04
+MB  baseball (proposal, D-072, Caleb gate): MB-01 planes ─ MB-02 presets ─ MB-03a synth ─ MB-04 calibration ─ MB-05 zone box (+ MB-05d design) ─ MB-07 zone live (needs M4-12)
+    MB-06 CF footage, stillness report first;  MB-03b ─ MB-08 backstop logo (needs M2-15) ─ MB-09 mound logo;  MB-10 pitch dot (optional, not February)
 ```
 
 Parallelism: M2 runs in three lanes after M2-08 (the M2 section's crate gate gives the order inside each crate): the preset and synthetic lane (M2-09, M2-10, M2-11, M2-14), the picture lane (M2-05, which can start now, then M2-12), and the footage lane (M2-13a, M2-03), whose tooling and synthetic proof run now and whose real-footage acceptance waits for Caleb's clips (M2-13b, D-042). M4-01 and M4-02 do not depend on M2 or M3 and can run alongside the M2 lanes; M4-07 (NDI backend) can start once M4-02 is merged; M5-10 once M4-02 and M2-12 are merged. M3-01 to M3-04 (tracking) are off the first-use path and can run after it or between its cards; M3-01 waits for the court data (M2-13b, M2-14). M5-00 (design) is done (D-020). The engineering lane is one profile, so serial throughput is the main schedule risk (org plan); the first-use path below is the order to work in.
@@ -464,7 +466,7 @@ Applies to every crate, library, model, dataset and asset, recorded in `THIRD_PA
 
 ## Phase 2: field-tied toolkit and telestrator
 
-Headings only; specified after Phase 1 (brief §7). One item is pulled forward by D-030: an image-filled field area (the floor logo, M2-12). The rest of "logos ... and virtual ads on the field" (animated or video fills, ads that track sponsors' schedules, perspective-correct ads on non-floor surfaces) stays here.
+Headings only; specified after Phase 1 (brief §7). One item is pulled forward by D-030: an image-filled field area (the floor logo, M2-12). The rest of "logos ... and virtual ads on the field" (animated or video fills, ads that track sponsors' schedules, perspective-correct ads on non-floor surfaces) stays here, except flat non-floor surfaces (walls, slopes), which the baseball proposal pulls forward (D-072, "Baseball (MB)" below).
 
 ## Phase 3: player-aware effects
 
@@ -473,6 +475,142 @@ Headings only.
 ## Phase 4: 3D, data and reach
 
 Headings only.
+
+## Baseball (MB): the strike-zone box, then sponsor logos on the backstop and the mound (D-072; proposal, pending Caleb's approval)
+
+*Card MB-00 (this plan, docs only).* Caleb's ask (2026-12-30, D-072 a): baseball is the next sport, for the coming college season (NCAA Division I openers mid-February 2027), with two uses: **sponsor logos on the pitcher's mound and/or the backstop behind home plate**, and **a strike-zone box**. Facts: docs/RESEARCH.md §8. Design: docs/SPEC.md §21 (proposal). Tests: docs/ACCEPTANCE.md §11 (proposal). **These blocks are on paper only** (D-002): no MB card opens until Caleb approves the milestone (Q18 to Q25 below carry the defaults this plan assumes, each pending Caleb). Basketball keeps priority (M2-15, M2-07, M4-12 and the first-use path); no MB card takes the build lock ahead of them.
+
+*Done when* (first graphic): the strike-zone box is live on one locked CF camera over NDI with 0 wrong-graphic frames in a 1-hour run (MB-07). *Then* a sponsor logo on the backstop pad (MB-08) and on the back of the mound (MB-09), each with Caleb's contact-sheet sign-off. A pitch-location dot (MB-10) is optional and outside the February scope.
+
+**What changed from the card's suggested shape, and why:**
+
+- **One camera, the CF pitch camera, for all three graphics in v1** (the card's default put the mound on high home). The back of the mound faces the CF camera, and the physical back-of-mound logo that NCAA allows is placed for that camera (RESEARCH §8.4, §8.6). One locked camera means one calibration, one venue survey and one live path. High home (batter's eye) is a later card.
+- **The strike-zone box is itself a vertical-plane graphic** (it stands on the plate's front plane), so the shared engine work (surface planes, MB-01) comes first and the box is its cheap proving ground: no keyer, a small, well-evidenced area.
+- **The zone needs the backstop calibrated** as evidence, even before any backstop logo exists: points up to 4 ft above the plate are only evidenced when the shot's calibration includes observations at height, which in the CF shot are the pad's edges behind the batter (SPEC §21.4).
+- **The generator splits in two** (MB-03a geometry and light, MB-03b occluders, net and dirt), so the zone path does not wait for the keyer-only parts.
+- **A stillness check on real CF footage comes first** (MB-06's early report), because the riskiest assumption of the milestone is that a CF camera on a long lens outdoors stays still enough for a fixed pose (below).
+
+**Shared engine work vs sport data (T-ONE-ENGINE holds).** Engine, generic, sport-free: surface planes (vertical and tilted) and markings and graphics on them, the outline shape, per-graphic wrong-graphic limits, plane e95 maps and the 3D evidence rule, plates and keying on planes, state presets and their API, the sport and venue schema bumps (MB-01, MB-04, MB-05, MB-08, MB-09). Sport data: `data/sports/baseball.toml` (presets, planes, markings, the zone as a rule graphic, its state and actions; MB-02). Venue data, outside git: the pad face, net coverage, the measured mound slope, survey points, plates. Tools: the ballpark generator, annotation, calibration and evaluation (MB-03a, MB-03b, MB-04, MB-06). `lint-sport` gains the baseball words, so a leak into an engine crate fails CI.
+
+**Crate gate (cards that touch the same crate are ordered by `After:`).**
+
+| Crate / area | Cards, in merge order |
+|---|---|
+| `notele-core` scene, field, sport, venue | MB-01 -> MB-02 (data and tests) -> MB-04 (plane e95, evidence) -> MB-05 (state presets) |
+| `notele-render` | MB-01 (plane draw, image fill) -> MB-08 (plane plates) -> MB-09; rebases on M2-15 (keyer, plate) whichever merges first |
+| `notele-matte` | M2-15 -> MB-08 -> MB-09 |
+| `notele-api` | MB-05 (state presets) -> MB-10 (feed listener, optional) |
+| `notele-tools` synth | MB-03a -> MB-03b |
+| `notele-tools` annotate, calibrate, ingest, eval | MB-06 (annotation with the baseball preset) and MB-04 (survey input, calibration on planes): MB-04 after MB-06's tool part |
+| `data/sports` | MB-02 |
+
+**MB-00 Baseball plan and design (docs)** (this card; D-072)
+- Outcome: docs/RESEARCH.md §8, this section, docs/SPEC.md §21 and docs/ACCEPTANCE.md §11 as proposals, DECISIONS D-072, a RUNBOOK shooting list; no code.
+- Accept: Rayleigh's review; Caleb approves the milestone (phase plans are his gate) and answers Q18 to Q25 or accepts their defaults.
+- Prove: `bash scripts/check-hygiene.sh`; the docs-only diff (`git diff --stat origin/main`).
+- After: the baseball research report (2026-12-30). Lane: eng. **Caleb: approve the milestone; Q18 to Q25.**
+
+**MB-01 Surface planes in the engine: vertical and tilted faces, the outline shape, per-graphic limits** (shared engine work; SPEC §21.1 to §21.5)
+- Outcome: `SurfacePlane` and `SurfaceRef` in `notele-core` (SPEC §21.2); `Anchor::Field` with a surface; every shape on a plane in plane coordinates; `Shape::Outline`; markings on planes; per-graphic `wrong_limit` (never above the sport's); the sport format's `[[plane]]`, `surface`, `verify`, `[frame] convention` (sport schema 2) and the venue file's planes, venue markings, net polygons and `"sport-frame"` token (next venue schema); render: plane tessellation and the per-pixel ray-plane image fill, back-face refusal; the toy sport gains a vertical plane with an image area and an outline (T-ONE-ENGINE); `lint-sport` gains the baseball words (SPEC §21.9).
+- Accept: T-PLANE (ACCEPTANCE §11.4); every schema-1 sport and venue file loads to bit-identical models and graphics (golden hashes); graphics leaving a plane's extent and per-graphic limits above the sport's are located load errors; T-LOGO, T-CONV and T-PASS unchanged on `SYN-BB`; `lint-types`, `lint-sport`, `lint-crates`, `lint-licences` all 0.
+- Prove: `cargo test -p notele-core scene:: field:: sport:: venue::`; `cargo test -p notele-render -- --include-ignored plane`; `cargo run -p notele-tools -- sport check data/sports/*.toml`; `cargo run -p notele-tools --release -- eval plane --sport data/sports/toy.toml`; `cargo run -p notele-tools -- lint-sport`.
+- Crates / SPEC: core, render, tools (eval), data/sports (toy only) / §4.1, §4.2, §8.4, §9.1 to §9.3, §11.2, §21.
+- After: MB-00 approved. Lane: eng. Effort: about 6 eng-days. Caleb: —
+
+**MB-02 Baseball presets: NCAA, NFHS, MLB** (sport data; RESEARCH §8.2, §8.3)
+- Outcome: `data/sports/baseball.toml`, one parametric file with presets `ncaa` (first, fully tested), `nfhs` (must work) and `mlb` (data only, no MLB-specific acceptance work), restated from RESEARCH §8 in our own words with edition, rule and basis per constant (`documented`, `inferred`, `choice`); command-line names `bsb-ncaa`, `bsb-nfhs`, `bsb-mlb`; the stated frame of SPEC §21.1; markings: home plate (front edge, sides, the two back edges), the pitcher's plate on the mound-table plane, batter's boxes and the catcher's box (`verify = false`: chalk wears during play), foul lines, bases; planes: the plate's front plane, the mound table, front slope and nominal back slope (about 9°, `inferred`); the NCAA mound centre `inferred` and flagged; the NCAA catcher's box a parameter with no default borrowed from another book; the zone as an outline rule graphic on the plate's front plane, `over_all`, bottom and top at 27 % and 53.5 % of state `batter_height` plus trims, width the plate's front edge plus a `choice` edge margin (default 0), visible only once a batter is set; trim and reset actions; `[gate] wrong_limit = 3 in` and the zone's `wrong_limit = 1.5 in`, **both pending Caleb (Q22)** and commented so; nothing that is a venue value (backstop distance, pad height, net, cut lines) as sport data.
+- Accept: unit tests check every RESEARCH §8.2 value per preset, including the computed plate depth (17 in, within 0.01 in) and the table and slope positions; every marking inside the extent; the zone's corners equal the percentage expressions for a sweep of heights and trims; `lint-sport` clean.
+- Prove: `cargo test -p notele-core sport::baseball`; `cargo run -p notele-tools -- sport check --preset ncaa --preset nfhs --preset mlb data/sports/baseball.toml`.
+- Crates / SPEC: data/sports, core (tests only) / §9.3, §21.3; RESEARCH §8.
+- After: MB-01. Lane: eng. Effort: about 2 to 3 eng-days. Caleb: Q22.
+
+**MB-03a Ballpark generator: geometry and light** (tools)
+- Outcome: `notele-tools synth` renders a ballpark from a baseball preset and a synthetic venue (backstop distance, pad faces and height, cut lines): dirt, grass with mowing stripes, the mound with its table, slopes and skirt, chalk lines with wear, the pad; a CF camera (about 340 to 380 ft from the mound, 15 to 40 ft up, long lens, offset from dead centre) and a high-home camera; day (hard sun shadows) and night (several light towers); long-lens shake and heat shimmer at stated amplitudes; `SYN-BSB-STATIC` and `SYN-BSB-GATEOFF` (ACCEPTANCE §11.1) with a manifest and checksums.
+- Accept: ground-truth camera re-projects rendered marking and plane-marking centres within 0.05 px on noise-free frames; deterministic per seed; T-FILEIO on the output; contact sheet of each preset from both cameras.
+- Prove: `cargo test -p notele-tools synth::ballpark`; `cargo run -p notele-tools --release -- synth --preset bsb-ncaa --camera cf --seed 1 --frames 120 --out "$NOTELE_DATA/synth/bsb-smoke" --contact-sheet <file.ppm>`; `cargo run -p notele-tools --release -- synth suite SYN-BSB --part static,gateoff --out "$NOTELE_DATA/synth/SYN-BSB"` (wrapped in the host's disk guard, as every suite run).
+- Crates / SPEC: tools (synth) / §4, §6, §21.
+- After: MB-02. Lane: eng. Effort: about 3 to 4 eng-days. Caleb: —
+
+**MB-03b Ballpark generator: players, net and dirt** (tools; only the keyed logos need it)
+- Outcome: batter, catcher, umpire, pitcher and fielders as occluders (uniforms in pad and dirt colours on some seeds), bat and ball; the net in front of the pad (coverage, twine width, sag); wet and dry clay, cleat marks, raking between innings, the rosin bag, cast shadows; `SYN-BSB-OCCL`, `SYN-BSB-NET`, `SYN-BSB-DIRT` with masks (net and shadow masks separate from the occluder matte).
+- Accept: as MB-03a; the net and shadow masks are never part of the occluder matte; contact sheet.
+- Prove: `cargo test -p notele-tools synth::ballpark`; `cargo run -p notele-tools --release -- synth suite SYN-BSB --part occl,net,dirt --out "$NOTELE_DATA/synth/SYN-BSB"`.
+- Crates / SPEC: tools (synth) / §10, §21.6.
+- After: MB-03a. Lane: eng. Effort: about 4 eng-days. Caleb: —
+
+**MB-04 Calibration and confidence for the locked CF camera** (synthetic proof, then real; SPEC §21.4)
+- Outcome: `calibrate venue` with the baseball preset and a survey file (pad face and corners, mound points) on the long-lens CF geometry, fixed-focal per locked shot (D-052): residuals per ground, plane and venue marking; plane e95 grids per fixed pose and the 3D evidence rule; the verifier without wearing markings; stillness patches on planes and the operator's exclusion regions; `eval confcal --pose fixed` and `eval acc-real` on planes; an availability report for the zone and the logo regions at the limits pending Caleb.
+- Accept: synthetic: recovered pose and e95 against truth on `SYN-BSB-STATIC` (T-CONFCAL coverage >= 95 %, none above 2x), with the honest result for a shot without pad observations (the zone unevidenced); the verifier's coverage on a tight CF shot reported, any shortfall decided in DECISIONS with evidence; real (after MB-06): T-ACC-REAL and T-CONFCAL on `REAL-ANN-BSB` held-out.
+- Prove: `cargo test -p notele-core venue:: confidence::`; `cargo run -p notele-tools --release -- calibrate venue --sport data/sports/baseball.toml --preset ncaa --annotations <dir> --survey <survey.toml> --out <venue.toml>`; `cargo run -p notele-tools --release -- eval confcal --pose fixed --venue <venue.toml> --annotations <dir> --graphics data/graphics/bsb-test.toml`.
+- Crates / SPEC: core (venue, confidence), render (verifier, stillness), tools (calibrate, eval), data/graphics / §7.6, §8.2, §8.3, §21.4.
+- After: MB-01, MB-02, MB-03a; MB-06 for the real-footage part. Lane: eng. Effort: about 5 eng-days. Caleb: —
+
+**MB-05d Zone operator controls: Companion button set and flow** (design)
+- Outcome: the design lead's approved layout for the zone: show and hide per pitch, batter preset select (by an opaque label), top and bottom trims, reset, and feedback (taken, shown, why not), built on the API of SPEC §21.7.
+- Accept: Caleb approves the mockup.
+- After: MB-00 approved. Lane: **design (usopp)**. Caleb: review and approve.
+
+**MB-05 Strike-zone box, offline** (the first baseball graphic; SPEC §21.5, §21.7)
+- Outcome: state presets in core and control (`GET /game/presets`, `POST /game/presets/{name}/apply`) loaded from a show-side file outside git; the zone taken and cleared, trimmed and re-sized through the API and the MB-05d button set; `composite` of the zone on `SYN-BSB` and on Caleb's CF clips with the calibrated fixed pose; contact sheet; the RUNBOOK steps for loading a lineup.
+- Accept: T-ZONE (ACCEPTANCE §11.4); T-WRONG (zone, 0 wrong frames) and T-STILL on `SYN-BSB-STATIC`/`-GATEOFF` and real CF clips; availability per shot reported; the button set drives a recorded clip end to end in a scripted test; the SPEC §21.8 rules hold (review check); **Caleb's sign-off on the contact sheet**.
+- Prove: `cargo test -p notele-api presets::`; `cargo test -p notele-core sport::baseball`; `bash scripts/api-smoke.sh --subset zone`; `cargo run -p notele-tools --release -- composite <CF clip> --sport data/sports/baseball.toml --preset ncaa --venue <venue.toml> --graphics <show graphics.toml> --presets <lineup.toml> --out <file.mov> --contact-sheet <file.ppm>`.
+- Crates / SPEC: core (state presets), api, tools / §9.4, §14, §21.7.
+- After: MB-04, MB-05d. Lane: eng. Effort: about 4 eng-days. **Caleb: sign-off on the zone contact sheet.**
+
+**MB-06 Baseball footage: intake, survey and annotation; real stillness report first**
+- Outcome: Caleb's CF clips (and high home if he has them) ingested with the M2-13a tools and in the manifest (ordinary school recordings are supported input, no bit-rate floor, D-051); **first deliverable: a stillness report on the real CF clips** (frame-to-frame and drift displacement over an at-bat and an inning, measured with M3-07's patch correlation against a frame of the clip; no calibration needed) so the locked-camera assumption is tested before MB-05 finishes; then annotation with the baseball preset (ground markings, pad edges, occluder masks over the pad and mound, net areas) into `REAL-ANN-BSB` with its split; a RUNBOOK "Shooting baseball footage" checklist (proposed in MB-00; MB-06 adds the survey file format).
+- Accept: `check-testdata.sh --require-footage` passes; the stillness report states, per clip, the share of frames under 0.5 px and 1.5 px from the reference; split fixed before MB-04 tunes; Caleb's spot-check of the annotations.
+- Prove: `bash scripts/check-testdata.sh --require-footage`; `cargo run -p notele-tools --release -- eval still --reference-frame <n> <CF clip>` (MB-06 adds the reference-frame mode: patches from one frame of the clip, no venue file); `cargo run -p notele-tools --release -- annotate --sport bsb-ncaa <clip>`.
+- Crates / SPEC: tools (annotate, eval), testdata, docs/RUNBOOK.md / §6.1, §7.6, §21.
+- After: MB-02 for the annotation part (the stillness report needs only that small reference-frame mode and can run as soon as clips exist). Lane: eng. Effort: about 2 to 3 eng-days. **Caleb: CF footage (any recorded school game or scrimmage from the CF camera position), the site survey, the annotation spot-check.**
+
+**MB-07 Strike-zone box live on the locked CF camera over NDI**
+- Outcome: the zone on the first-use live path (M4-12's engine, render, control and supervisor) with the baseball show: CF camera's NDI source in, NDI out to the switcher; Companion buttons; a 1-hour run with fault injection (bump, zoom, people across the stillness patches).
+- Accept: as M4-12 (T-LAT NDI, T-CRASH, T-INPUT, T-LAYER on the first-use workstation), and **0 wrong-graphic frames** in the recorded output (T-WRONG, zone, live, checked offline against a re-annotated sample); labelled "input: NDI, 8-bit source".
+- Prove: `bash scripts/hil/fixed-live.sh --venue <venue.toml> --graphics <show graphics.toml> --presets <lineup.toml> --minutes 60`.
+- Crates / SPEC: engine, render, api, scripts / §7.6, §8.4, §12.3, §21.
+- After: MB-05, M4-12. Lane: eng. Effort: about 2 to 3 eng-days plus Caleb's run. **Caleb: the locked CF camera on an NDI path at the park, the run.**
+
+**MB-08 Backstop logo: the first keyed vertical-plane graphic** (SPEC §21.6)
+- Outcome: an image logo on the pad face, keyed under batter, catcher and umpire: plate capture on the plane, the difference key plus the colour keyer per pad colour, the net handled by residual re-add or a synthetic net texture inside the venue's net polygons (chosen with evidence; no per-strand matte), solid pad only (no LED panels); contact sheet on synthetic and real CF frames.
+- Accept: T-MATTE (backstop) on `SYN-BSB-OCCL` and `SYN-BSB-NET` with net-covered pixels reported separately; real T-MATTE on `REAL-ANN-BSB` masks; T-PLANE and T-WRONG (logo) unchanged; the D-032 and R1 to R10 rules re-read and the choice recorded in this card's DECISIONS entry; **Caleb's sign-off** ("keeps the batter, catcher and umpire in front of the logo; the net reads in front of it").
+- Prove: `cargo test -p notele-matte`; `cargo test -p notele-render -- --ignored keyer plate plane`; `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-BSB/SYN-BSB-NET"`; `cargo run -p notele-tools --release -- contact-sheet matte --clips "$NOTELE_DATA/real" --venue <venue.toml> --out <file.ppm>`.
+- Crates / SPEC: matte, render, tools / §10, §18, §21.6, §21.8.
+- After: MB-04, MB-03b, **M2-15 merged** (its plate key is the base). Lane: eng. Effort: about 6 to 8 eng-days. **Caleb: sign-off; a pad logo he is cleared to air (Q15's rule).**
+
+**MB-09 Mound logo: a tilted plane and a keyer on dirt** (SPEC §21.6)
+- Outcome: an image logo on the back slope, from the measured plane (four or more survey points) or the nominal 9°; plate on the slope, re-captured between innings, with the lighting correction; cast shadows and the rosin bag handled as decided with evidence (R2 ratio form or a reported hole); availability on the grazing view reported against the surface-distance limit.
+- Accept: T-MATTE (mound) on `SYN-BSB-DIRT` and `SYN-BSB-OCCL` (pitcher over the logo), cast-shadow pixels reported separately; real T-MATTE; `MatteStats` alarm on a drifted plate; **Caleb's sign-off**.
+- Prove: `cargo run -p notele-tools --release -- eval matte "$NOTELE_DATA/synth/SYN-BSB/SYN-BSB-DIRT"`; `contact-sheet matte` on real mound frames.
+- Crates / SPEC: matte, render, tools / §10, §21.6.
+- After: MB-08. Lane: eng. Effort: about 6 to 8 eng-days. **Caleb: sign-off; the mound logo.**
+
+**MB-10 Plate-location dot from a licensed pitch-tracking feed** (optional; **not in the February scope**)
+- Outcome: a listener in the control process for the in-stadium broadcast feed (JSON over UDP, RESEARCH §8.3), the feed's plate-crossing point mapped onto the plate's front plane (axis signs and origin confirmed in a live test), a timed over-everything dot; video stamped in UTC for alignment; parser tests on the CC BY table. No tracer, no trajectory, no ball/strike verdict (SPEC §21.8).
+- Accept: parser tests; dot placement against the feed's point on synthetic poses; a live test session's sign check.
+- After: MB-05, Caleb's decision (Q20) and a school's written permission. Lane: eng. Effort: about 4 to 6 eng-days. **Caleb: the decision; the permission.**
+
+### Baseball build order and what is realistic by mid-February
+
+From 2027-01-04 to the openers (about 2027-02-12) is about six working weeks. The engineering lane is one profile and basketball keeps priority, so the plan assumes baseball gets about half of it until M2-15 and M4-12 land.
+
+| Order | Card | Effort (eng-days, rough) | Needs | Realistic date (half the lane) |
+|---|---|---|---|---|
+| 0 | MB-06 stillness report on real CF clips | 1 | Caleb's CF clips | as soon as clips exist (January) |
+| 1 | MB-01 surface planes | 6 | approval | mid-January |
+| 2 | MB-02 baseball presets | 2 to 3 | MB-01 | late January |
+| 3 | MB-03a generator, geometry and light | 3 to 4 | MB-02 | late January |
+| 4 | MB-04 calibration and confidence (synthetic) | 5 | MB-03a | early to mid-February |
+| 5 | MB-05d + MB-05 zone offline | 4 | MB-04, design | mid to late February |
+| 6 | MB-06 annotation + MB-04 real part | 3 | footage, survey | February |
+| 7 | MB-07 zone live | 2 to 3 + run | MB-05, **M4-12** | late February to March |
+| 8 | MB-03b, MB-08 backstop logo | 10 to 12 | **M2-15** merged | conference play (late March to April) at the earliest |
+| 9 | MB-09 mound logo | 6 to 8 | MB-08 | April at the earliest; possibly after the season |
+| — | MB-10 pitch dot | 4 to 6 | Q20, permission | not before Caleb's decision |
+
+**Plainly:** by mid-February the realistic result is the **zone box proven offline** on synthetic ballparks and, if Caleb's CF clips arrive in January, on his footage. **On air for opening weekend is a stretch**: it needs a locked CF camera (Q23), M4-12 done by early February and most of the lane on baseball in January. The realistic first live zone is the first two to four weeks of the season. **No logo is realistic by mid-February**: the backstop logo waits on M2-15's plate key, which is still in review, and the mound logo is the hardest keyer in the plan.
+
+**Riskiest item: the locked CF camera.** Every graphic here rides a fixed pose, and the gate fades it as soon as the floor moves more than 0.5 px against the calibrated view (cut at 1.5 px). A CF camera on a long lens, 400 ft out, on an outdoor platform (wind, heat shimmer on day games) may never be that still, and an operated CF camera that reframes between batters never returns to within 0.5 px: the zone would then almost never show. That is rule 1 working, not a bug to tune away. The fix for an operated camera is re-registering a returning camera, which is tracking work (M3) and would not land this season. Hence MB-06's stillness report on real CF clips comes first, before MB-05 is built out. The riskiest **engineering** item is the mound keyer (MB-09): dirt changes with moisture, cleats and raking, the mound is rarely empty for a plate refresh, and day-game shadows fall on it.
 
 ## Open questions for Caleb
 
@@ -530,3 +668,21 @@ D-002 keeps later phases off the board until Caleb approves. Recommendation: app
 
 **Q17. Counsel on US 11,979,620 before the floor logo airs.**
 The research rates this patent high for floor ads and recommends a counsel look before the floor-ad work (docs/RESEARCH.md §7.4). The design-around (D-032: geometric camera solve, no trained shot classifier gating the ad) is an engineering note, not a legal opinion. Recommendation: the engineering work goes ahead (it is offline and does not air anything); before M4-12's live run airs a logo outside a test, Caleb decides whether counsel looks at it.
+
+Q18 to Q25 come from the baseball plan (card MB-00, D-072; 2026-12-30). **All pending Caleb.** Each states the default this plan is written on; the card's Q1 to Q5 are Q18 to Q22 here.
+
+**Q18. The first baseball graphic.** — **Pending Caleb.** Default: **the strike-zone box first** (an over-everything overlay, no keyer, least risk), then the backstop logo, then the mound logo. The research's order is the same (RESEARCH §8.4).
+
+**Q19. Cameras.** — **Pending Caleb.** Default, changed from the card's: **the CF pitch camera, locked, for all three graphics in v1** (the card had high home for the mound). The back of the mound faces the CF camera, and NCAA's physical back-of-mound logo is placed for it, so one calibrated camera serves the zone, the backstop and the mound. High home (batter's eye) is a later card.
+
+**Q20. Pitch data.** — **Pending Caleb.** Default: **no live pitch-tracking feed in v1**; the box is static per batter. A plate-location dot from the in-stadium tracking feed is MB-10, outside the February scope, and needs Caleb's decision plus a school's written permission (the feed's licence is the school's and limited to coaching use unless amended, RESEARCH §8.3).
+
+**Q21. Level.** — **Pending Caleb.** Default: **NCAA first, NFHS must work, MLB data only** (mirrors D-036 b); softball out of scope.
+
+**Q22. Wrong-graphic limits.** — **Pending Caleb.** Proposal: **3 in** for the backstop and mound logos (as the court, D-036 a) and **1.5 in** for the zone box, which is judged against the plate's 17 in edge right under it (ACCEPTANCE §11.2: about 10 to 18 px and 21 to 36 px in a tight CF shot). Cost: a tighter limit shows the box less often on a shot that is not well evidenced.
+
+**Q23. The CF pitch camera: locked or operated?** — **Pending Caleb; the riskiest assumption of the milestone.** v1 shows graphics only while the CF camera has not moved since calibration (more than 0.5 px fades, 1.5 px cuts). Is the CF pitch camera hard-locked (pan, tilt and zoom) for the whole game at the first venue, on what lens, and about how far from the plate? If it is operated and reframes between batters, v1 will rarely show the box, and the fix (re-registering a returning camera) is tracking work that would not land this season.
+
+**Q24. Footage.** — **Pending Caleb.** Which CF recordings exist or can be made in January (a recorded school game or scrimmage from the CF position is enough to start; any bit rate, D-051), and can an empty-field locked segment be recorded (RUNBOOK "Shooting baseball footage")? The first use of the footage is MB-06's stillness report, before most of the build.
+
+**Q25. The backstop and the mound at the first venue.** — **Pending Caleb.** Is the pad behind the plate solid padding (not LED panels), what colour, and does a net hang in front of it? Can someone tape-measure the pad (distance, height, corners) and four points on the back of the mound on a survey day? Without the pad measured, the zone box is unevidenced above the ground and never shows (SPEC §21.4).
