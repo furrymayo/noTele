@@ -108,7 +108,7 @@ class Trace:
         self.stage = {}      # point -> list of (t, tid, seq, a, b, run), in time order
         self.lives = []      # Life, in order of appearance
         self.run_end = {}    # run -> last timestamp seen in it
-        self.dropped = 0
+        self.drops = {}      # run -> [(t, full so far, contended so far)]
         self.bad_lines = 0
         try:
             f = open(path, newline="")
@@ -167,7 +167,9 @@ class Trace:
                         if life is not None:
                             life.end = t
                     elif point == "drops":
-                        self.dropped = max(self.dropped, int(c[4]))
+                        # Cumulative within the run: a = queue full, b =
+                        # contended (b empty in traces before review B1).
+                        self.drops.setdefault(run, []).append((t, int(c[4] or 0), int(c[5] or 0)))
                     else:
                         self.bad_lines += 1
                 except ValueError:
@@ -177,6 +179,7 @@ class Trace:
         for v in self.stage.values():
             v.sort(key=lambda r: r[0])
         self.times = {p: [r[0] for r in v] for p, v in self.stage.items()}
+        self._losses()
         self.footer = self.runs[-1]["footer"] if self.runs else None
         n_key = {}
         for life in self.lives:
@@ -204,6 +207,60 @@ class Trace:
                 self.bad_lines += 1
                 line = line[i:]
             yield n, line
+
+    def _losses(self):
+        """Record loss (review S4). Per run, the drops (the sum of full and
+        contended, each the run's last cumulative value; runs summed) and
+        the windows they fell in (from the previous drops row, or the run's
+        first record, to the row). Per run and stage, every discontinuity
+        in the stage's own seq: the window between the records around it
+        and the records missing."""
+        self.dropped_by_run = {}
+        self.drop_windows = {}
+        run_start = {}
+        for v in self.stage.values():
+            for r in v:
+                run_start[r[5]] = min(run_start.get(r[5], r[0]), r[0])
+        for run, rows in self.drops.items():
+            rows.sort()
+            full = max(r[1] for r in rows)
+            cont = max(r[2] for r in rows)
+            self.dropped_by_run[run] = full + cont
+            prev_t, prev_n = run_start.get(run, rows[0][0]), 0
+            for t, f, c in rows:
+                if f + c > prev_n:
+                    self.drop_windows.setdefault(run, []).append((prev_t, t))
+                prev_t, prev_n = t, f + c
+        self.dropped = sum(self.dropped_by_run.values())
+        self.seq_gaps = {}   # (run, point) -> [(t before, t after)]
+        self.lost = {}       # point -> records missing by seq
+        lost_in_run = {}
+        for point, v in self.stage.items():
+            by_run = {}
+            for r in v:
+                by_run.setdefault(r[5], []).append(r)
+            for run, rs in by_run.items():
+                rs = sorted(rs, key=lambda r: r[2])
+                for a, b in zip(rs, rs[1:]):
+                    if b[2] - a[2] > 1:
+                        self.seq_gaps.setdefault((run, point), []).append((min(a[0], b[0]), max(a[0], b[0])))
+                        self.lost[point] = self.lost.get(point, 0) + b[2] - a[2] - 1
+                        lost_in_run[run] = lost_in_run.get(run, 0) + b[2] - a[2] - 1
+        # Drops the seq gaps account for are placed by them; drops beyond
+        # (lost after a stage's last surviving record, which no seq shows)
+        # could be any stage's: their windows count against every stage.
+        for run in list(self.drop_windows):
+            if lost_in_run.get(run, 0) >= self.dropped_by_run.get(run, 0):
+                del self.drop_windows[run]
+
+    def lossy(self, run, points, t0, t1):
+        """Whether records of `points` in core run `run` may be missing
+        between t0 and t1: a seq discontinuity of one of them, or any drop,
+        overlapping [t0, t1]."""
+        over = lambda w: w[0] <= t1 and w[1] >= t0
+        if any(over(w) for w in self.drop_windows.get(run, [])):
+            return True
+        return any(over(w) for p in points for w in self.seq_gaps.get((run, p), []))
 
     def _new_life(self, current, run, tid, name, t):
         life = Life(run, tid, name, t)
@@ -252,12 +309,19 @@ class Trace:
         return best
 
 
+UNKNOWN = "unknown (records lost)"
+
+
 def in_flight(tr, t):
     """Frames between the stages at time t, within the core run that is
     running then: file `demux - dec_out` (in decodebin's multiqueue, and the
     decoder) and `conv - taken pulls` (in the appsink); NDI `sink - taken
     or repeated pulls` is not a depth (the synchroniser repeats), so only the
-    file's two are given. None before the first record."""
+    file's two are given. None before the first record. A stage's count is
+    its last record's seq + 1 (immune to loss before it); a depth is
+    `unknown (records lost)` when its stage's records may be missing between
+    that record and t, and the appsink's whenever a pull may be missing
+    before t (taken pulls are a filtered count, review S4)."""
     if tr.kind != "file":
         return None
     last = [tr.stage[p][bisect.bisect_right(tr.times[p], t) - 1]
@@ -267,13 +331,18 @@ def in_flight(tr, t):
         return None
     run = max(last, key=lambda r: r[0])[5]
 
-    def count(point, pred=None):
-        rs = tr.stage.get(point, [])
-        i = bisect.bisect_right(tr.times.get(point, []), t)
-        return sum(1 for r in rs[:i] if r[5] == run and (pred is None or pred(r)))
-    d, o, c = count("demux"), count("dec_out"), count("conv")
-    p = count("pull", lambda r: r[4] == 0)
-    return {"multiqueue": d - o, "appsink": c - p}
+    def count(point):
+        rs = [r for r in tr.stage.get(point, [])[:bisect.bisect_right(tr.times.get(point, []), t)] if r[5] == run]
+        if not rs:
+            return 0, tr.lossy(run, [point], 0, t)
+        r = max(rs, key=lambda r: r[2])
+        return r[2] + 1, tr.lossy(run, [point], r[0], t)
+
+    (d, dl), (o, ol), (c, cl) = count("demux"), count("dec_out"), count("conv")
+    pulls = [r for r in tr.stage.get("pull", [])[:bisect.bisect_right(tr.times.get("pull", []), t)] if r[5] == run]
+    p = sum(1 for r in pulls if r[4] == 0)
+    pl = tr.lossy(run, ["pull"], 0, t)
+    return {"multiqueue": UNKNOWN if dl or ol else d - o, "appsink": UNKNOWN if cl or pl else c - p}
 
 
 def thread_state(tr, life, g0, g1):
@@ -404,8 +473,14 @@ def analyse_window(tr, w0, w1, limit, across_runs=False):
         g = tr.stage_gap(p, w0, w1, across_runs)
         if g:
             stages.append({"stage": p, "last_before": g[0], "first_after": g[1], "gap_ns": g[1] - g[0], "tid": g[2], "run": g[3]})
+    for st in stages:
+        st["records_lost"] = tr.lossy(st["run"], [st["stage"]], st["last_before"], st["first_after"])
     stopped = [s for s in stages if s["gap_ns"] > 3 * PERIOD_NS]
     first = None
+    if any(s["records_lost"] for s in stages):
+        # A gap with records missing in it may be no gap at all, and a stage
+        # that lost records may have stopped earlier or later than it shows.
+        return stages, UNKNOWN, [(t, a, b) for (t, _tid, _s, a, b, _r) in tr.stage.get("pull", []) if w0 <= t <= w1]
     if stopped:
         # Earliest to stop; on a tie within 1 ms the upstream stage.
         t0 = min(s["last_before"] for s in stopped)
@@ -421,18 +496,26 @@ def report(tr, frames, args):
     out = []
     period = PERIOD_NS
     gap_limit = args.gap_periods * period
-    j = {"kind": tr.kind, "arrival_stage": tr.arrival, "dropped": tr.dropped, "bad_lines": tr.bad_lines,
+    j = {"kind": tr.kind, "arrival_stage": tr.arrival, "dropped": tr.dropped, "lost_by_seq": tr.lost, "bad_lines": tr.bad_lines,
          "stages": {}, "threads": {}, "events": []}
     t_lo, t_hi = tr.span()
     out.append(f"input trace: {args.trace}")
     out.append(f"  {tr.kind} input; arrival stage {tr.arrival}; span {ms(t_hi - t_lo)}; "
-               f"{sum(len(v) for v in tr.stage.values())} records, {tr.dropped} dropped (queue full), "
+               f"{sum(len(v) for v in tr.stage.values())} records, {tr.dropped} dropped (all runs; full or contended), "
                f"{sum(len(lf.rows) for lf in tr.lives)} sched rows, {tr.bad_lines} unreadable lines")
     if len(tr.runs) > 1:
         out.append(f"  {len(tr.runs)} core runs in this file (a core restarted on the same path):")
         for k, r in enumerate(tr.runs, 1):
             out.append(f"    run {k}: {r['head']}; {'footer: ' + r['footer'] if r['footer'] else 'no footer (killed, or stopped by a signal)'}")
-    j["runs"] = [{"head": r["head"], "footer": r["footer"]} for r in tr.runs]
+    j["runs"] = [{"head": r["head"], "footer": r["footer"], "dropped": tr.dropped_by_run.get(k, 0)}
+                 for k, r in enumerate(tr.runs, 1)]
+    for k in sorted(tr.dropped_by_run):
+        f_ = max(r[1] for r in tr.drops[k])
+        c_ = max(r[2] for r in tr.drops[k])
+        out.append(f"  run {k}: {f_} records dropped because the queue was full, {c_} because a push lost its compare-exchanges")
+    if tr.lost:
+        out.append("  records missing by their stage's seq: " + ", ".join(f"{p} {n}" for p, n in sorted(tr.lost.items()))
+                   + "; a depth or first stop next to them reads unknown (records lost)")
     if tr.footer:
         out.append(f"  footer: {tr.footer}")
     else:
@@ -452,7 +535,7 @@ def report(tr, frames, args):
         d = sorted(b[0] - a[0] for a, b in zip(rs, rs[1:]) if a[5] == b[5])
         tids = sorted({(r[5], r[1]) for r in tr.stage.get(p, [])})
         g50 = sum(1 for x in d if x > GAP_50_MS)
-        row = {"records": len(ts), "p50_ns": pct(d, 0.5), "p99_ns": pct(d, 0.99), "max_ns": d[-1] if d else None,
+        row = {"records": len(ts), "lost": tr.lost.get(p, 0), "p50_ns": pct(d, 0.5), "p99_ns": pct(d, 0.99), "max_ns": d[-1] if d else None,
                "gaps_over_50ms": g50, "tids": sorted({t for _, t in tids})}
         j["stages"][p] = row
         if not ts:
@@ -520,13 +603,20 @@ def report(tr, frames, args):
         ev = {"kind": e["kind"], "what": e["what"], "w0": e["w0"], "w1": e["w1"], "frames": e["frames"],
               "stages": stages, "first_stopped": None}
         for s in stages:
-            mark = " <- stopped first" if first and s is first else ""
+            mark = " <- stopped first" if isinstance(first, dict) and s is first else ""
+            if s["records_lost"]:
+                mark += " (records lost in this gap)"
             out.append(f"  {s['stage']:8} last before {s['last_before']} first after {s['first_after']} gap {ms(s['gap_ns'])} "
                        f"(tid {s['tid']} {tr.name(s['tid'], s['run'], s['last_before'])}){mark}")
         missing = [p for p in tr.order if p in tr.stage and not any(s["stage"] == p for s in stages)]
         if missing:
             out.append(f"  no records on both sides of the window: {', '.join(missing)}")
-        if first:
+        if first == UNKNOWN:
+            ev["first_stopped_unknown"] = "records lost"
+            out.append(f"  stopped first: {UNKNOWN}; records of one of these stages are missing across the window "
+                       "(the queue dropped them), so which stopped first and how deep the queues were is not known")
+            ev["in_flight"] = {lbl: {"multiqueue": UNKNOWN, "appsink": UNKNOWN} for lbl in ("at its stop", "mid-gap", "at its restart")}
+        elif first:
             g0, g1, tid = first["last_before"], first["first_after"], first["tid"]
             life = tr.life_at(first["run"], tid, g0)
             st = thread_state(tr, life, g0, g1)

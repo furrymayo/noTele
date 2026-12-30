@@ -21,6 +21,8 @@ Cases:
          the torn row or after an empty line (review S1).
   lives  thread lifetimes (review S2): a kernel id reused across runs,
          a thread gone before a stall, a stall past a thread's last row.
+  loss   record loss (review S4): far from a stall (exact), at a stall
+         (unknown), and two lossy runs (drops summed by run).
   bad    a file that is not a trace exits 2; a killed core's trace (no
          footer, a torn last line) is read and says so.
 """
@@ -140,6 +142,23 @@ def file_case(stall_at, stall_ns, seconds=20, footer=True):
     if footer:
         lines.append("# end: records, 0 dropped (queue full), sched rows, 3 threads")
     return lines, frames
+
+
+def lose(lines, point, seqs, full=None, contended=0):
+    """The lines with the records of `point` whose seq is in `seqs` taken
+    out (the queue dropped them), and a drops row after the last one, as
+    the writer would add at its next drain."""
+    out, last_t = [], None
+    for l in lines:
+        c = l.split(",")
+        if len(c) == 15 and c[2] == point and int(c[3]) in seqs:
+            last_t = int(c[0])
+            continue
+        out.append(l)
+    if last_t is not None:
+        n = len(seqs) if full is None else full
+        out.append(f"{last_t + 50_000_000},0,drops,0,{n},{contended},,,,,,,,,")
+    return out
 
 
 def write(d, name, lines, frames=None):
@@ -351,6 +370,41 @@ def main():
         check(fs.get("tid") == 31 and st.get("spans") == [] and st.get("observed_ns") == 0,
               f"past the last sample: the state is not observed, not extrapolated ({st})")
         check("not observed in this window" in out, "past the last sample: the text says it was not observed")
+
+        # --- review S4: record loss. (a) five demux records lost at 1.7 s,
+        # far from the 400 ms stall at 8 s: the stall's depths and its first
+        # stage stay numbers, and the multiqueue is not short by five.
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        tp, fp = write(d, "loss-far.csv", lose(lines, "demux", set(range(100, 105))), frames)
+        rc, out, j = run(tp, fp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        fl = (ev[0].get("in_flight") or {}).get("mid-gap") if ev else None
+        check(j and j["dropped"] == 5 and j["stages"]["demux"].get("lost") == 5,
+              f"loss far: 5 dropped, 5 demux records missing by seq ({j and j['dropped']}, {j and j['stages']['demux'].get('lost')})")
+        check(ev and (ev[0]["first_stopped"] or {}).get("stage") == "read" and fl == {"multiqueue": 0, "appsink": 0},
+              f"loss far: the stall's first stage and depths are exact ({ev and (ev[0]['first_stopped'] or {}).get('stage')}, {fl})")
+
+        # (b) the two demux records just before the stall lost: the stall's
+        # first stage and its depths are unknown, not numbers.
+        last = max(k for k in range(2000) if T0 + max(0, k * P - 50_000_000) < T0 + 8_000_000_000)
+        lines, frames = file_case(8_000_000_000, 400_000_000)
+        tp, fp = write(d, "loss-at.csv", lose(lines, "demux", {last - 1, last}), frames)
+        rc, out, j = run(tp, fp)
+        ev = [e for e in (j or {}).get("events", []) if e["kind"] == "gap"]
+        e0 = ev[0] if ev else {}
+        check(e0 and e0.get("first_stopped") is None and e0.get("first_stopped_unknown") == "records lost",
+              f"loss at the stall: the first stage is unknown ({e0.get('first_stopped') and e0['first_stopped'].get('stage')}, {e0.get('first_stopped_unknown')})")
+        check(e0 and set((e0.get("in_flight") or {}).get("mid-gap", {}).values()) <= {"unknown (records lost)"} and e0.get("in_flight"),
+              f"loss at the stall: the depths are unknown ({e0.get('in_flight')})")
+        check("stopped first: unknown (records lost)" in out, "loss at the stall: the text says unknown (records lost)")
+
+        # (c) two lossy runs: the drops of both are counted, per run.
+        a2 = lose(a_lines[:-1], "conv", {10, 11, 12, 13, 14}, full=5, contended=1) + [a_lines[-1]]
+        b2 = lose(b_lines, "conv", set(range(20, 27)), full=7)
+        tp, fp = write(d, "two-lossy.csv", a2 + b2, a_frames)
+        rc, out, j = run(tp, fp)
+        check(j and j["dropped"] == 13 and [r.get("dropped") for r in j["runs"]] == [6, 7],
+              f"two lossy runs: 6 + 7 dropped, by run ({j and j['dropped']}, {j and [r.get('dropped') for r in j['runs']]})")
 
         # --- clean: no stall.
         lines, frames = file_case(100_000_000_000, 0, seconds=5)
