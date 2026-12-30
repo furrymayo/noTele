@@ -2153,7 +2153,7 @@ NDI (r863-ndi-a, `--input ndi --only idle,control --rounds 6 --idle-s 900 --trac
 | default (9 cases) | NDI | 180 | PASS 180/180 | 0 of 317,736 (0 repeated, 0 dropped, 0 no-signal, 0 timeouts) | `sink` 23.0 ms |
 | vcore (kill, stop) | NDI | 40 | PASS 40/40 | vcore-stop: exactly one 61–63-frame run inside each of the 20 SIGSTOP windows (the core holds the receiver), nothing outside; per-tick repeats/drops 0 outside the windows | fault gaps only (~1.02 s, the hold) |
 | clean-restore, idle | NDI | 6 | PASS 6/6 | 0 (idle 41,358 frames) | `sink` 19.9 ms |
-| default (9 cases) | file | 180 | **FAIL 2/180** (control-kill rounds 5, 6: 1 and 2 black frames in-window, ring miss) | 138 black in 14 runs across 4 cases (control-kill 55, supervisor-kill 40, systemctl-restart 22, render-kill 21) | `read` 333 ms; 46 `read` gaps over 50 ms |
+| default (9 cases) | file | 180 | **FAIL 2/180** (render-kill rounds 5, 6: 1 and 2 black frames in-window, ring miss; corrected by t_09bad2e3 from the proof's `rounds.csv`, earlier written as control-kill) | 138 black in 14 runs across 4 cases (control-kill 55, supervisor-kill 40, systemctl-restart 22, render-kill 21) | `read` 333 ms; 46 `read` gaps over 50 ms |
 
 The round-8 `input-trace-report.py` over the file run's traces names `read` on the demuxer thread as the first stage to stop in 41 analysed events (a stall that also made black is analysed twice, as an arrival gap and as a black-frame run), with the reader in D on `folio_wait_bit_common` through them (the longest, 333 ms in supervisor-kill: D 95 % of the gap, 0 major faults), all in exactly the four cases with black frames; the five clean cases have no such event and no D row. The 9cccf56 NDI default run re-read with the final `crash-test-ndi.py` (on a copy, with the manifest fields it now needs added): `NDI receive evidence: clean` over all 9 cases. vcore-kill leaves no frames.csv (the killed core is the one that writes it), so its receive side is `unavailable` by D-069's rule, judged instead from the render side by the unchanged report (core gap 181–190 ms). Baseline cases (ProRes file output, CPU-bound) keep their known black frames on both inputs (30–71 NDI, 385 file) and are not this class.
 
@@ -2163,10 +2163,31 @@ Needs root (Caleb's approval, D-069 d), to name the device-side cause: drive SMA
 
 ## t_09bad2e3: the crash test's file input as a cycled MOV on tmpfs (D-071, 2026-12-30)
 
-Built (D-071 a to d; no rule, threshold, verdict or crate changed, f):
+Built (D-071 a to d; no rule, threshold, verdict or crate changed, f), with review r1's changes:
 
-- `scripts/mov-cycle.py` (standard library only): `<in.mov> <out.mov> --frames N` keeps the clip's bytes before its `moov` and writes a new `moov` whose one video track lists N samples, sample k the bytes, duration, composition offset and sync flag of clip sample k mod n (`stts` run-length coded, `stsz`, one sample per chunk, `co64`, `stss` / `ctts` when present; `mvhd`, `tkhd`, `mdhd` and the one `elst` segment the new length; every other box, `stsd` included, byte for byte). It reads only box headers and the `moov`, syncs, reads its output back and verifies it, then renames; inputs it cannot rewrite exactly are refused (exit 3) with the reason. On a 1080p 30-frame v210 clip (166 MB) the 47,353-frame loop of the idle case took 0.12 s on the worker host, with a 0.38 MB `moov`.
-- `scripts/mov-cycle-selftest.py` (in `ci-local.sh`, part `unit`; NOT RUN without FFmpeg unless `--require-ffmpeg`): v210, variable-duration v210, ProRes and MPEG-4 B-frame clips cycled with a partial last cycle give FFmpeg's `framemd5` and ffprobe's packets (keyframe flags too) of `-stream_loop` exactly, over a 64-bit `mdat` size, a size-0 `moov`, version-1 headers, `co64` input and multi-entry `stsc`; every refusal fires and leaves nothing; where python3 loads GStreamer, a cycled file read through `filesrc ! decodebin ! appsink` gives N frames at k·1001/60000 s (±1 µs) with source frame k mod n's bytes.
-- `scripts/crash-test.sh --loop-layout cycle|stream`, default `cycle`: the clip (or its ProRes transcode) remuxed into `${XDG_RUNTIME_DIR:-/dev/shm}/notele-crash-<prefix>.loop` (NOT RUN unless `findmnt` calls it tmpfs; tmpfs room for twice the remux plus 64 MB checked first; a stale directory of the prefix removed and logged), then cycled; no disk room counted for the loop, no eviction sidecar, removed on every exit. `stream` is the previous layout. The manifest gains `loop_layout` (null for NDI), `loop_bytes`, `loop_frames` and `loop_on_tmpfs`; `summary.txt` gains `input: file, loop layout <x>` (a manifest without the field reads `stream`).
+- `scripts/mov-cycle.py` (standard library only): `<in.mov> <out.mov> --frames N` keeps the clip's bytes before its `moov` and writes a new `moov` whose one video track lists N samples, sample k the bytes, duration, composition offset and sync flag of clip sample k mod n (`stts` run-length coded, `stsz`, one sample per chunk, `co64`, `stss` / `ctts` when present). `mdhd` gets the decode duration. `mvhd`, `tkhd` and the one `elst` segment get the edited presentation: from the edit's media time to the end of the last *presented* sample, rounded up to a movie tick (with B-frames a cut can end on a reordered frame, review r1 B2). Every other box, `stsd` included, is copied byte for byte. It reads only box headers and the `moov`, writes an exclusively created `.tmp`, syncs it, reads it back and verifies it (each sample against clip sample k mod n, every header duration recomputed from the written tables), then renames. Refused (exit 3, reason named):
+  - inputs outside what the selftest proves, among them an edit that would trim, skip or add time (the edit must start at the first sample's presentation and end after the last sample's start, no later than the presentation's end rounded up to a tick, review r1 B1);
+  - `ctts` without an edit list, and `ctts` version 1 with negative offsets (FFmpeg's demuxer leaves the last `ctts` entry out of its decode-time shift, so such a cut demuxes with other decode times than `-stream_loop`'s);
+  - headers too short for their version (S2).
+
+  SIGTERM/SIGINT unwind through the `.tmp` cleanup; a `.tmp` already there is a usage error and is never touched (S3). On a 1080p 30-frame v210 clip (166 MB) the 47,353-frame loop of the idle case took 0.12 s on the worker host, with a 0.38 MB `moov` (first build; not re-measured in r2).
+- `scripts/mov-cycle-selftest.py` (in `ci-local.sh`, part `unit`; NOT RUN without FFmpeg unless `--require-ffmpeg`). What it proves is equality with FFmpeg's `-stream_loop` cut to the same N, *on its fixtures*, with the FFmpeg it runs on (9.0.2 on the worker host; CI's on ubuntu-latest). The comparison covers:
+  - packets (time base, dts, pts, duration, size, hash, keyframe and discard flags) and decoded frames (framemd5);
+  - `mvhd` / `tkhd` / `mdhd` / `elst` values, read by the test itself.
+
+  The fixtures:
+  - v210, variable-duration v210, ProRes;
+  - MPEG-4 B-frame cuts of 1, 2, 3, 4, 5, 8, 9, 10 and 22 frames from 9;
+  - movie timescales of 1000, 600 and 1 against 60000;
+  - no edit list;
+  - a 64-bit `mdat` size, a size-0 `moov`, version-1 headers, `co64` input and multi-entry `stsc`.
+
+  Every refusal fires with exit 3 and leaves nothing; where python3 loads GStreamer, a cycled v210 file read through `filesrc ! decodebin ! appsink` gives N frames at k·1001/60000 s (±1 µs) with source frame k mod n's bytes. It is not a proof for codecs, GOPs or box layouts outside those fixtures; those are refused where the tool can name them, and otherwise unproven.
+- `scripts/crash-test.sh --loop-layout cycle|stream`, default `cycle`:
+  - The clip (or its ProRes transcode) is remuxed into `${XDG_RUNTIME_DIR:-/dev/shm}/notele-crash-<prefix>.loop` and cycled there. The run is NOT RUN unless `findmnt` calls that root tmpfs. Room on tmpfs for twice the remux plus 64 MB is checked first.
+  - No disk room is counted for the loop, and no eviction sidecar starts.
+  - Every run takes the prefix's lock first (`notele-crash-<prefix>.lock` in the same root, `flock -n`, held until its cleanup); a second run of the prefix is NOT RUN, nothing deleted (review r1 B3). The loop directory carries an owner marker; a stale one is removed only under the lock and only if it holds the marker and the harness's files, and the cleanup removes only the directory its own run made. `scripts/crash-test-loopdir-selftest.py` proves this on a scratch root (lock legs on Linux only).
+  - `stream` is the previous layout.
+  - The manifest gains `loop_layout` (null for NDI), `loop_bytes`, `loop_frames` and `loop_on_tmpfs`; `summary.txt` gains `input: file, loop layout <x>` (a manifest without the field reads `stream`).
 
 Proof on the first-use workstation (D-071 g: the traced default-layout file proof and its `--loop-layout stream` negative control): pending (franky).
