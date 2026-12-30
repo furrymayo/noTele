@@ -60,7 +60,7 @@ use super::register::par_map;
 use super::segment::{self, Label};
 use super::truth::ClipTruth;
 use super::{
-    FramingPose, Quantities, SHAKE_FREQ_FROM_PX, SHIMMER_SHAPE_FROM_PX, Scale, framing_pairs,
+    FramingStart, Quantities, SHAKE_FREQ_FROM_PX, SHIMMER_SHAPE_FROM_PX, Scale, framing_pairs,
     spread,
 };
 use crate::synth::motion::model::OpcamModel;
@@ -120,7 +120,7 @@ pub fn range_check(
 ) -> Value {
     let pairs = framing_pairs(q, scale);
     let fits: Vec<_> = q.hold_fits.iter().flatten().collect();
-    let pitch: Vec<&FramingPose> = q.framings.iter().filter(|f| f.pitch).collect();
+    let pitch: Vec<&FramingStart> = q.framings.iter().filter(|f| f.pitch).collect();
     let offs: Vec<(f64, f64, f64)> = q
         .returns
         .iter()
@@ -435,12 +435,12 @@ pub fn recover(
     ));
 
     // Framings by hand.
-    let hand_of = |f: &FramingPose| -> Option<usize> {
+    let hand_of = |f: &FramingStart| -> Option<usize> {
         let h = m.seg.holds.get(f.hold)?;
         let mid = (h.start + h.end) / 2;
         t.frames.get(mid)?.hand.as_deref().map(hand_index)
     };
-    let mut by_hand: [Option<&FramingPose>; 2] = [None, None];
+    let mut by_hand: [Option<&FramingStart>; 2] = [None, None];
     for f in q.framings.iter().filter(|f| f.pitch) {
         if let Some(h) = hand_of(f)
             && by_hand[h].is_none()

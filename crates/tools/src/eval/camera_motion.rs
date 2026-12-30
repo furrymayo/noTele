@@ -371,7 +371,7 @@ pub fn run_clip(
 
 /// One framing group's measured pose and the hold it comes from.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FramingPose {
+pub struct FramingStart {
     pub group: usize,
     pub hold: usize,
     pub component: usize,
@@ -401,7 +401,7 @@ pub struct Quantities {
     pub shake_hz: Option<f64>,
     pub shake_rms: Option<f64>,
     pub shake_spectrum: (Vec<f64>, Vec<f64>),
-    pub framings: Vec<FramingPose>,
+    pub framings: Vec<FramingStart>,
     pub returns: Vec<ReturnOffset>,
     pub shimmer: Option<ShimmerFit>,
     pub shimmer_hz: Option<f64>,
@@ -512,7 +512,7 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
             .iter()
             .find(|t| t.to_hold == Some(hi))
             .map(|t| t.label);
-        framings.push(FramingPose {
+        framings.push(FramingStart {
             group: g,
             hold: hi,
             component: *comp,
@@ -994,7 +994,7 @@ pub fn framing_pairs(
     scale: Option<&Scale>,
 ) -> Vec<(usize, usize, f64, f64, Option<f64>)> {
     let mut out = Vec::new();
-    let pf: Vec<&FramingPose> = q.framings.iter().filter(|f| f.pitch).collect();
+    let pf: Vec<&FramingStart> = q.framings.iter().filter(|f| f.pitch).collect();
     for i in 0..pf.len() {
         for j in i + 1..pf.len() {
             let (a, b) = (pf[i], pf[j]);
