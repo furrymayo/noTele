@@ -590,6 +590,24 @@ impl Control {
         self.note_rt(now_ms, "render", report, |v| &mut v.render)
     }
 
+    /// The core's `RT_STATUS`, or its status request with a connection
+    /// error, failed: the core's RT report is unknown at once (logged
+    /// once), like a render that disconnects. A core that is gone or
+    /// restarting has no RT state; the next core reports `starting`, then
+    /// `complete`. An older core's refusal of `RT_STATUS` is unknown too.
+    /// Returns as [`Control::note_core_rt`].
+    pub fn note_core_rt_error(&mut self, now_ms: u64, e: &crate::vcore::VcoreError) -> bool {
+        if self.rt.core.take().is_some() {
+            let why = if e.is_connection() {
+                format!("the video core is not reachable: {e}")
+            } else {
+                format!("no report: {e}")
+            };
+            self.log(now_ms, "rt", format!("video core RT unknown ({why})"));
+        }
+        self.enforce_rt(now_ms)
+    }
+
     fn note_rt(
         &mut self,
         now_ms: u64,
@@ -2970,5 +2988,43 @@ pub(crate) mod tests {
         let what = c.restore_live(3, &saved).unwrap();
         assert!(c.taken().is_empty(), "{what}");
         assert!(what.contains("then taken out"), "{what}");
+    }
+
+    /// A core that is gone or restarting (its request fails with a
+    /// connection error) has no RT state: unknown at once, logged once;
+    /// the new core then reports starting, then complete.
+    #[test]
+    fn a_core_connection_failure_makes_its_rt_report_unknown() {
+        use crate::vcore::VcoreError;
+        use notele_ipc::rtmon::State as S;
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(rt_report(S::Complete, true)));
+        assert!(c.rt().core.is_some());
+        assert!(!c.note_core_rt_error(3, &VcoreError::Io("peer closed the connection".into())));
+        assert_eq!(c.rt().core, None, "a dead core's report is not kept");
+        c.note_core_rt_error(4, &VcoreError::Connect("no socket".into()));
+        let gone: Vec<&Event> = c
+            .events()
+            .iter()
+            .filter(|e| e.kind == "rt" && e.message.starts_with("video core RT unknown"))
+            .collect();
+        assert_eq!(gone.len(), 1, "{:?}", c.events());
+        assert!(
+            gone[0].message.contains("not reachable"),
+            "{}",
+            gone[0].message
+        );
+        // The restarted core: starting (TAKE held), then complete.
+        c.note_core_rt(5, Some(rt_report(S::Starting, true)));
+        assert_eq!(
+            c.take(6, Some(GraphicId(1001)), None).map_err(|e| e.code()),
+            Err("rt_starting")
+        );
+        c.note_core_rt(7, Some(rt_report(S::Complete, true)));
+        assert_eq!(c.take(8, Some(GraphicId(1001)), None), Ok(true));
+        // A refusal by an older core is unknown too.
+        assert!(!c.note_core_rt_error(9, &VcoreError::BadRequest));
+        assert_eq!(c.rt().core, None);
     }
 }

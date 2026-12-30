@@ -639,6 +639,15 @@ impl Hub {
         }
     }
 
+    /// The core's RT report is unknown after a failed request
+    /// ([`Control::note_core_rt_error`]).
+    pub fn note_core_rt_error(&mut self, now_ms: u64, e: &crate::vcore::VcoreError) {
+        if self.control.note_core_rt_error(now_ms, e) {
+            self.announce(now_ms);
+            self.publish_scene();
+        }
+    }
+
     /// Records the render's RT report, as [`Hub::note_core_rt`].
     pub fn note_render_rt(&mut self, now_ms: u64, report: Option<RtReport>) {
         if self.control.note_render_rt(now_ms, report) {

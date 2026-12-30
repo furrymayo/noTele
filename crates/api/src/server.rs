@@ -707,16 +707,20 @@ fn poll_loop(
             };
             match vcore_result {
                 Some(Ok(r)) => h.control.note_vcore(now, r.status),
-                Some(Err(e)) => h.control.note_vcore_error(now, e.to_string()),
+                Some(Err(e)) => {
+                    // A core that is gone or restarting has no RT state.
+                    if e.is_connection() {
+                        h.note_core_rt_error(now, &e);
+                    }
+                    h.control.note_vcore_error(now, e.to_string());
+                }
                 None => {}
             }
             match rt_result {
                 Some(Ok(r)) => h.note_core_rt(now, r.rt),
-                // A connection failure keeps the last report (the core is
-                // alarmed unreachable anyway); an older core that does not
-                // know RT_STATUS, or any refusal, is unknown.
-                Some(Err(e)) if e.is_connection() => {}
-                Some(Err(_)) => h.note_core_rt(now, None),
+                // Gone, restarting, or an older core that does not know
+                // RT_STATUS: unknown at once.
+                Some(Err(e)) => h.note_core_rt_error(now, &e),
                 None => {}
             }
             // Render link: accept, read reports, publish on connect.
