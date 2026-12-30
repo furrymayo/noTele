@@ -24,7 +24,8 @@
 //! trace = "input-trace.csv"   # file and ndi only, optional: the input trace (D-069):
 //!                             #   per-buffer records at every input stage and the
 //!                             #   scheduling state of their threads, to this CSV;
-//!                             #   appended to, one run per core start;
+//!                             #   appended to, one run per core start, and
+//!                             #   unbounded: for bounded diagnostic runs;
 //!                             #   omit = no trace (no probe, thread or buffer added)
 //! [input.faults]              # optional; wraps the input in notele_io::sim::Scripted
 //! no_signal = [[120, 150]]    # half-open frame ranges [a, b)

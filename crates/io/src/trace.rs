@@ -33,10 +33,15 @@
 //! a core that restarts with the same configuration (systemd restarts one
 //! that finished its frame budget, or was killed) adds a run of its own,
 //! which starts with its own header (the process id in its first line), so
-//! the run before it survives. `notele-trace` drains the queue
-//! every [`DRAIN_EVERY`] and writes and flushes the rows, so a `SIGKILL`
-//! loses at most the last interval; a clean [`TraceWriter::finish`] drains
-//! the rest and writes a footer. Every [`SAMPLE_EVERY`] it also reads
+//! the run before it survives; after a torn last row (a run killed
+//! mid-write) the new header starts a line of its own. `notele-trace`
+//! drains the queue every [`DRAIN_EVERY`] and writes and flushes the rows,
+//! so a `SIGKILL` leaves the file as of the last completed flush (nominally
+//! the last interval; a stalled writer or disk can make it longer).
+//! Flushing hands the rows to the kernel and the writer never syncs, so a
+//! power loss can lose more. The file grows without limit: a trace is for
+//! bounded diagnostic runs. A clean [`TraceWriter::finish`] drains the rest
+//! and writes a footer. Every [`SAMPLE_EVERY`] it also reads
 //! `/proc/self/task/<tid>/{stat,schedstat,wchan}` of every registered thread
 //! (Linux only; elsewhere the header says the sampler is off) and writes a
 //! `sched` row when the state letter, the fault counts or the wait channel
