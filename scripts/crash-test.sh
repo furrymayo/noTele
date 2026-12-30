@@ -112,7 +112,11 @@
 #              empty or short one is "unavailable", never clean; without
 #              --trace the sink gaps are not measured); summary.txt gets
 #              one line "NDI receive evidence: clean", "NOT clean (...)" or
-#              "unavailable (...)" (evidence, not a verdict). The sender is checked too (alive, its send log
+#              "unavailable (...)" (evidence, not a verdict). A case whose
+#              target is the core (case_target, in the manifest's
+#              case_targets) is judged outside each round's fault window
+#              [t_event_ns, t_ref_ns + 500 ms], each round's fault gap
+#              listed in input-signal.txt. The sender is checked too (alive, its send log
 #              growing, its newest row at most 2 s old) at each case's
 #              bring-up, before each round, every 30 s of the idle window,
 #              at each case's end and before the report (ndi-source.csv);
@@ -199,6 +203,20 @@ for g in $(echo "${only:-default}" | tr ',' ' '); do
   esac
   cases="${cases:+$cases }$c"
 done
+# case_target <case>: the process a case faults, by its definition above
+# and in one_round: the one place the run's evidence learns it (the
+# manifest's case_targets). A case whose target is the core stops or kills
+# the NDI receiver with it, so its NDI evidence is judged outside each
+# round's fault window (D-069, third amendment f; crash-test-ndi.py).
+case_target() {
+  case "$1" in
+    vcore-*) echo core ;;
+    render-*) echo render ;;
+    control-*|clean-restore) echo control ;;
+    supervisor-*|systemctl-*) echo supervisor ;;
+    *) echo none ;;
+  esac
+}
 
 cd "$(dirname "$0")/.."
 repo=$(pwd -P)
@@ -826,16 +844,19 @@ run_case() {
 }
 
 # --- the run's inventory, before the first case (review r3 F8) ------------------------
-python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" "$attempt" "$input" "$trace" $cases <<'PYEOF'
+case_targets=""
+for c in $cases; do case_targets="${case_targets:+$case_targets,}$c=$(case_target "$c")"; done
+python3 - "$out/manifest.json" "$rounds" "$(git -C "$repo" rev-parse HEAD 2> /dev/null || echo unknown)" "$bin_dir" "$attempt" "$input" "$trace" "$case_targets" $cases <<'PYEOF'
 import datetime, hashlib, json, os, sys
-path, rounds, head, bins, attempt, input_kind, trace, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7] == "1", sys.argv[8:]
+path, rounds, head, bins, attempt, input_kind, trace, targets, cases = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7] == "1", sys.argv[8], sys.argv[9:]
+case_targets = dict(t.split("=", 1) for t in targets.split(",") if "=" in t)
 sha = {}
 for b in ("notele-video", "notele-supervisor", "notele-control", "notele-render"):
     with open(os.path.join(bins, b), "rb") as f:
         sha[b] = hashlib.sha256(f.read()).hexdigest()
 with open(path, "w") as f:
     json.dump({"cases": cases, "rounds": rounds, "attempt": attempt, "case_rounds": {"idle": 1}, "head": head, "binaries": sha,
-               "input_kind": input_kind, "input_trace": trace,
+               "input_kind": input_kind, "input_trace": trace, "case_targets": case_targets,
                "start": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=1)
 PYEOF
 log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["cases"]), "cases x", m["rounds"], "rounds at", m["head"][:12])' "$out/manifest.json")"
