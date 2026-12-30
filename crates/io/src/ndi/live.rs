@@ -1600,20 +1600,54 @@ mod tests {
 
     /// The host's timekeeping during a real-time test, for its messages
     /// (D-070): stream gaps (the sender, or the ticker for more than four
-    /// frames, fell behind) and ticks that woke more than half a period
-    /// late. Either one is host load. Only reports; judges nothing.
-    fn host_timekeeping(c: &LiveCounts, lates: &[Duration]) -> String {
+    /// frames, fell behind), how late the sender delivered against its own
+    /// clock ([`sender_lateness`]) and the ticks that woke more than half a
+    /// period late. Any one of them is host load or scheduling (the Mac's
+    /// `videotestsrc` delivers 40-55 ms late in bursts even when idle).
+    /// Only reports; judges nothing.
+    fn host_timekeeping(c: &LiveCounts, sender_late: Duration, lates: &[Duration]) -> String {
         let late = lates.iter().filter(|l| **l > P / 2).count();
         let worst = lates.iter().max().copied().unwrap_or_default();
-        let verdict = if c.sender_gaps > 0 || late > 0 {
-            "HOST LOAD: the test's sender or ticker fell behind, so this run says nothing of the receive path; run the serial step on a quiet host"
+        let verdict = if c.sender_gaps > 0 || sender_late > P / 2 || late > 0 {
+            "HOST LOAD OR SCHEDULING: the test's sender or ticker fell behind, so this run says nothing of the receive path; run the serial step on a quiet Linux host"
         } else {
-            "host kept time: the stream arrived whole and every tick woke on time, so look at the receive path first"
+            "host kept time: the sender delivered whole and on its clock and every tick woke on time, so look at the receive path first"
         };
         format!(
-            "{verdict} (sender gaps {}, ticks woke over P/2 late {late}, latest {worst:?})",
+            "{verdict} (sender gaps {}, sender late by up to {sender_late:?}, ticks woke over P/2 late {late}, latest {worst:?})",
             c.sender_gaps
         )
+    }
+
+    /// A trace for a real-time test's diagnosis (D-070): it records the
+    /// video appsink's arrival time and PTS of every frame.
+    fn diag_trace() -> crate::trace::Trace {
+        static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        fn mono() -> u64 {
+            T0.get_or_init(Instant::now).elapsed().as_nanos() as u64
+        }
+        crate::trace::Trace::new(8192, mono)
+    }
+
+    /// How late a frame reached the sink against the sender's own clock,
+    /// at worst, relative to the earliest frame since the last call (the
+    /// spread of arrival minus PTS; drains the trace). A sender that keeps
+    /// time stays within a fraction of a millisecond; one that fell behind
+    /// delivers late and then in a burst, which no stream gap and no late
+    /// tick shows.
+    fn sender_lateness(t: &crate::trace::Trace) -> Duration {
+        let mut recs = Vec::new();
+        t.drain(&mut recs);
+        let (lo, hi) = recs
+            .iter()
+            .filter(|r| r.stage == crate::trace::TraceStage::Sink)
+            .map(|r| i128::from(r.mono_ns) - i128::from(r.a))
+            .fold((i128::MAX, i128::MIN), |(lo, hi), o| (lo.min(o), hi.max(o)));
+        if lo > hi {
+            Duration::ZERO
+        } else {
+            Duration::from_nanos(u64::try_from(hi - lo).unwrap_or(u64::MAX))
+        }
     }
 
     fn wait_receiving(h: &SourceHandle) {
@@ -1748,8 +1782,10 @@ mod tests {
     #[test]
     #[ignore = "real-time: run serially, see ci-local step"]
     fn live_source_paced_at_host_ticks_delivers_pictures_and_audio() {
+        let trace = diag_trace();
         let opts = LiveOptions {
             audio_channels: 2,
+            trace: Some(trace.clone()),
             ..LiveOptions::default()
         };
         let (mut input, h) = LiveInput::new(None, opts);
@@ -1770,6 +1806,8 @@ mod tests {
         // Ticks before the first picture are `NoSignal` by design (the
         // queue primes); only the steady state is judged below.
         let primed = h.counts();
+        // The sender's timekeeping is judged over the same window.
+        let _ = sender_lateness(&trace);
         let mut valid = 0;
         let mut calls: Vec<Duration> = Vec::with_capacity(120);
         let mut lates: Vec<Duration> = Vec::with_capacity(120);
@@ -1789,7 +1827,7 @@ mod tests {
         let c = h.counts();
         calls.sort();
         let (median_call, max_call) = (calls[calls.len() / 2], calls[calls.len() - 1]);
-        let host = host_timekeeping(&c, &lates);
+        let host = host_timekeeping(&c, sender_lateness(&trace), &lates);
         println!(
             "120 ticks: {valid} valid, counts {c:?}, call median {median_call:?} longest {max_call:?}; {host}"
         );
@@ -1838,9 +1876,11 @@ mod tests {
     #[test]
     #[ignore = "real-time: run serially, see ci-local step"]
     fn sender_stopping_holds_then_no_signal_and_reselect_recovers() {
+        let trace = diag_trace();
         let opts = LiveOptions {
             hold_frames: 2,
             audio_channels: 0,
+            trace: Some(trace.clone()),
             ..LiveOptions::default()
         };
         let (mut input, h) = LiveInput::new(None, opts);
@@ -1849,8 +1889,11 @@ mod tests {
         let mut b = Bufs::new(0);
         let mut next = Instant::now();
         let mut seen: Vec<SignalStatus> = Vec::new();
+        let mut lates: Vec<Duration> = Vec::with_capacity(120);
         for _ in 0..120 {
-            seen.push(tick(&mut input, &mut b, &mut next).signal);
+            let (info, _, late) = tick_timed(&mut input, &mut b, &mut next);
+            seen.push(info.signal);
+            lates.push(late);
         }
         let valid = seen.iter().filter(|s| **s == SignalStatus::Valid).count();
         let first_valid = seen.iter().position(|s| *s == SignalStatus::Valid).unwrap();
@@ -1859,19 +1902,21 @@ mod tests {
             .rposition(|s| *s == SignalStatus::Valid)
             .unwrap();
         let c = h.counts();
-        println!("stop: {valid} valid, {c:?}");
+        let host = host_timekeeping(&c, sender_lateness(&trace), &lates);
+        println!("stop: {valid} valid, {c:?}; {host}");
         // 30 frames (fewer ticks in a slow debug build, where several arrive
         // per tick) plus two held ticks, then black to the end.
-        assert!((3..=40).contains(&valid), "{valid}: {seen:?}");
+        assert!((3..=40).contains(&valid), "{valid}: {seen:?}; {host}");
         if strict() {
-            assert!(valid >= 30, "{valid}: {seen:?} {c:?}");
+            assert!(valid >= 30, "{valid}: {seen:?} {c:?}; {host}");
         }
         if strict() {
             // A steady sender: no black in the middle of the run.
             assert!(
                 seen[first_valid..=last_valid]
                     .iter()
-                    .all(|s| *s == SignalStatus::Valid)
+                    .all(|s| *s == SignalStatus::Valid),
+                "{seen:?}; {host}"
             );
         }
         assert!(
@@ -1955,8 +2000,10 @@ mod tests {
     #[test]
     #[ignore = "real-time: run serially, see ci-local step"]
     fn faster_sender_is_discarded_down_to_depth_with_gaps() {
+        let trace = diag_trace();
         let opts = LiveOptions {
             audio_channels: 0,
+            trace: Some(trace.clone()),
             ..LiveOptions::default()
         };
         let (mut input, h) = LiveInput::new(None, opts);
@@ -1967,12 +2014,15 @@ mod tests {
         let mut b = Bufs::new(0);
         wait_receiving(&h);
         std::thread::sleep(Duration::from_millis(200));
+        let _ = sender_lateness(&trace);
         // Ticks at half rate: every capture finds about two frames queued.
         let mut seqs = Vec::new();
         let mut valid = 0;
+        let mut lates = Vec::with_capacity(30);
         let mut next = Instant::now();
         for _ in 0..30 {
             sleep_to(next);
+            lates.push(next.elapsed());
             next += 2 * P;
             let info = input
                 .capture(
@@ -1992,21 +2042,22 @@ mod tests {
         }
         let c = h.counts();
         let s = h.status();
-        println!("half-rate ticks: {valid} valid, {seqs:?} {c:?} {s:?}");
+        let host = host_timekeeping(&c, sender_lateness(&trace), &lates);
+        println!("half-rate ticks: {valid} valid, {seqs:?} {c:?} {s:?}; {host}");
+        if strict() {
+            // The synchroniser's discards are not sender gaps (D-070).
+            assert_eq!(c.sender_gaps, 0, "{host}: {c:?}");
+        }
         // One frame in two is discarded and shows as a sequence gap.
-        assert!(c.discarded >= 15, "{c:?}");
+        assert!(c.discarded >= 15, "{c:?}; {host}");
         assert!(
             seqs.windows(2).filter(|w| w[1] > w[0] + 1).count() >= 15,
-            "{seqs:?}"
+            "{seqs:?}; {host}"
         );
-        assert!(valid >= 25, "{valid} {c:?}");
+        assert!(valid >= 25, "{valid} {c:?}; {host}");
         if strict() {
-            assert_eq!(valid, 30, "{c:?}");
-            assert!(c.discarded >= 25, "{c:?}");
-            assert_eq!(
-                c.sender_gaps, 0,
-                "the synchroniser's discards are not sender gaps: {c:?}"
-            );
+            assert_eq!(valid, 30, "{c:?}; {host}");
+            assert!(c.discarded >= 25, "{c:?}; {host}");
         }
     }
 
