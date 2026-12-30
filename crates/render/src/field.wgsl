@@ -69,6 +69,9 @@ struct Paint {
     plane_u: vec4<f32>,
     plane_v: vec4<f32>,
     plane_n: vec4<f32>,
+    // The plane path's lens bounds (review R3-B1): r_hi, g'_min (see
+    // `plane_ray`), unused, unused.
+    plane_lens: vec4<f32>,
 };
 
 // Field-frame vector from the projection centre to a point -> distorted
@@ -164,58 +167,167 @@ fn local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
 // f32 unit roundoff, 2^-24.
 const F32_U: f32 = 5.9604645e-8;
 
-// The one plane-hit predicate (SPEC §11.2; card MB-01, review R2-B1/R2-S1):
-// where the ray through the pixel centre `p` meets the item's surface
-// plane, as the anchor-local point and a hit flag (z). Flat colour and
-// image fills on a plane, inside the polygon and in its edge ramp, are
-// painted only where this flag is 1 (`shade`); the edge-distance pass
-// writes distances only, never colour. With D = R^T (n, 1) and
-// o = (plane base point - C), the plane n . (C + t D - base) = 0 gives
-// t = (n . o) / (n . D). A pixel is a hit only when, allowing for every
-// f32 rounding in this function, the core's `SurfacePlane::intersect`
-// (f64, unit ray) is certain to hit too:
+// ---- surface planes: the certified inverse lens and the plane hit ----
+//
+// The plane path has its own inverse lens (review R3-B1); the ground path
+// keeps `undistort_normalised` unchanged. The CPU uploads, per plane item,
+// `plane_lens` = (r_hi, g'_min, 0, 0): `r_hi`, the undistorted radius
+// bracketing every pixel of the raster (the inverse of the raster's
+// farthest corner, at most the camera's valid radius), and `g'_min`, a
+// lower bound of the radial map's slope g'(r) = 1 + 3 k1 r^2 + 5 k2 r^4
+// over [0, r_hi] (exact minimum of that quadratic in r^2, at least
+// MIN_RADIAL_SLOPE = 0.1 inside the valid radius, rounded down). A frame
+// whose lens cannot give both is refused at upload (`PlaneSkip::LensUncertified`).
+
+// Iteration cap of the plane inverse. Each iteration either bisects the
+// bracket or takes a Newton step that stays inside it and is at most half
+// the step before last (rtsafe), so it is never slower than bisection by
+// more than a step in two: bisection alone takes the bracket [0, r_hi]
+// below 2^-32 r_hi in 32 iterations, under the f32 resolution of any
+// radius above 2^-8 r_hi, and 64 leave room for the Newton steps between
+// (on a converging Newton run the loop stops at a step of 2 u r, a handful
+// of iterations). Correctness does not depend on the cap: the certificate
+// below is computed from the final iterate whatever happened, and an
+// unconverged iterate only widens the margin or fails the certificate (a
+// missing pixel, never a wrong one).
+const PLANE_INVERSE_CAP: i32 = 64;
+
+// g(r) = r (1 + k1 r^2 + k2 r^4), the distorted radius of radius r.
+fn plane_g(f: Frame, r: f32) -> f32 {
+    let q = r * r;
+    return r * (1.0 + q * (f.radial.x + f.radial.y * q));
+}
+
+// The size of the terms of g(r), for its rounding error.
+fn plane_g_size(f: Frame, r: f32) -> f32 {
+    let q = r * r;
+    return r * (1.0 + q * (abs(f.radial.x) + abs(f.radial.y) * q));
+}
+
+fn plane_g_slope(f: Frame, r: f32) -> f32 {
+    let q = r * r;
+    return 1.0 + q * (3.0 * f.radial.x + 5.0 * f.radial.y * q);
+}
+
+// The ray through pixel centre `p` for the plane path, with its certified
+// error. `d` is R^T (n, 1) with `n` the undistorted normalised point;
+// `err_n` bounds |n - n*| (n* the exact f64 inverse of the exact pixel
+// position) and `e_dn` the error of n . D for any unit n and of |D|;
+// `certified` is false when no bound holds (the pixel is never painted).
+struct PlaneRay {
+    d: vec3<f32>,
+    err_n: f32,
+    e_dn: f32,
+    certified: bool,
+};
+
+fn plane_ray(f: Frame, p: vec2<f32>) -> PlaneRay {
+    // The distorted normalised point and its f32 error: the principal
+    // point and focal length rounded to f32 (u (|c_u| + |c_v|) / f) and
+    // the subtraction and division (3 u per coordinate), per coordinate.
+    let d0 = (p - f.lens.yz) / f.lens.x;
+    let rd = length(d0);
+    let e0 = F32_U * ((abs(f.lens.y) + abs(f.lens.z)) / f.lens.x + 3.0 * (abs(d0.x) + abs(d0.y)));
+    let r_hi = paint.plane_lens.x;
+    let slope_min = paint.plane_lens.y;
+    // Safeguarded Newton on g(r) = rd over the bracket [lo, hi] = [0, r_hi]
+    // (Numerical Recipes' rtsafe): a step that leaves the bracket, or is
+    // not at most half the step before last, bisects instead.
+    var lo = 0.0;
+    var hi = r_hi;
+    var r = min(rd, r_hi);
+    var dx_old = r_hi;
+    var dx = r_hi;
+    for (var i = 0; i < PLANE_INVERSE_CAP; i++) {
+        let fr = plane_g(f, r) - rd;
+        if (fr == 0.0) {
+            break;
+        }
+        if (fr < 0.0) {
+            lo = r;
+        } else {
+            hi = r;
+        }
+        let df = max(plane_g_slope(f, r), slope_min);
+        var next = r - fr / df;
+        if (!(next > lo && next < hi) || abs(2.0 * fr) > abs(dx_old * df)) {
+            next = 0.5 * (lo + hi);
+        }
+        dx_old = dx;
+        dx = next - r;
+        r = next;
+        if (abs(dx) <= 2.0 * F32_U * r) {
+            break;
+        }
+    }
+    // The certificate. g is evaluated in f32 with k1, k2 rounded to f32:
+    // within 8 u (size of its terms + rd) of the exact g. With g' >= g'_min
+    // on [0, r_hi] and the root inside it, |r - g^-1(rd)| is at most
+    // (|g(r) - rd| + that) / g'_min; rd itself is within e0 + 2 u rd of the
+    // exact radius, which moves the root by that over g'_min; and n = d0 r /
+    // rd moves by twice e0 over g'_min through the direction d0 / rd (its
+    // error times r, with r / rd <= 1 / g'_min), plus 3 u r for the
+    // product. Hence err_n. The root is inside the bracket only when g(r_hi),
+    // less its rounding, is at least the exact rd's upper bound.
+    let eval_err = 8.0 * F32_U * (plane_g_size(f, r) + rd);
+    let residual = abs(plane_g(f, r) - rd);
+    let err_n = (residual + eval_err + 3.0 * e0 + 2.0 * F32_U * rd) / slope_min + 3.0 * F32_U * r;
+    let top = plane_g(f, r_hi) - 8.0 * F32_U * (plane_g_size(f, r_hi) + rd);
+    let bracketed = rd + e0 + 2.0 * F32_U * rd <= top;
+    var n = vec2<f32>(0.0, 0.0);
+    if (rd > 0.0) {
+        n = d0 * (r / rd);
+    }
+    let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
+    // n . D for a unit n, and |D|: the coordinate error passes through the
+    // rotation unchanged in length (|R^T v| = |v|), so it is at most err_n
+    // (times 2 for safety); the rotation rows rounded to f32 and the
+    // three-term sum (4 u (1 + |x| + |y|) per component), and the normal
+    // rounded plus the dot product (4 u |D|_1), give under 14 u (1 + |x| +
+    // |y|); e_dn takes 32.
+    let e_dn = 2.0 * err_n + 32.0 * F32_U * (1.0 + abs(n.x) + abs(n.y));
+    let certified = slope_min > 0.0 && bracketed && r >= 0.0 && r <= r_hi && err_n < 1.0;
+    return PlaneRay(d, err_n, e_dn, certified);
+}
+
+// The one plane-hit predicate (SPEC §11.2; card MB-01, reviews R2-B1,
+// R2-S1, R3-B1): where the ray through the pixel centre `p` meets the
+// item's surface plane, as the anchor-local point and a hit flag (z).
+// Flat colour and image fills on a plane, inside the polygon and in its
+// edge ramp, are painted only where this flag is 1 (`shade_plane`); the
+// edge-distance pass writes distances only, never colour. With
+// D = R^T (n, 1) from `plane_ray` and o = (plane base point - C), the
+// plane n . (C + t D - base) = 0 gives t = (n . o) / (n . D). A pixel is a
+// hit only when its ray is certified (`plane_ray`) and the decision holds
+// for every ray within the certified error:
 //   - the camera is above the face by more than the core's side tolerance
 //     (n . o < -tol, tol = plane_u.w, uploaded as the core's side epsilon
 //     plus 8 u |o| for the f32 rounding of o, n and this dot product);
-//   - the ray points into the face by more than its f32 error:
-//     n . D < -e_dn. D's error comes from the principal point and focal
-//     length rounded to f32 (u (|c_u| + |c_v|) / f per normalised
-//     coordinate), the subtraction and division forming the normalised
-//     coordinates and the radial Newton steps (a few u (|x| + |y|) times
-//     k = (1 + |k1| r^2 + |k2| r^4) / g'(r), with g' >= MIN_RADIAL_SLOPE
-//     = 0.1 inside the lens's valid region, which the CPU clips to, and
-//     the iteration converged there), the rotation rows rounded to f32
-//     and the three-term sum (4 u (1 + |x| + |y|) per component), and the
-//     normal rounded to f32 plus the dot product (4 u |D|). The sum is
-//     below 30 u (1 + |x| + |y|) k + 2 u (|c_u| + |c_v|) / f; e_dn takes
-//     64 and 8, a factor of at least 2 over it;
+//   - the ray points into the face by more than its certified error:
+//     n . D < -e_dn;
 //   - the hit is within the range cap (plane_v.w = the core's
 //     MAX_RAY_RANGE_M, 5 km; a range policy, the same as for ground hits):
 //     the core's distance h |D*| / |n . D*| is at most
 //     (-n . o + tol) (|D| + e_dn) / (-n . D - e_dn), so the test is
 //     (-n . o + tol) (|D| + e_dn) (1 + 16 u) <= range (-n . D - e_dn),
 //     multiplied out, no division before it holds.
-// Every input is finite (the CPU draws a plane item only when the camera
-// centre faces the plane, which a non-finite centre never does), the
-// test divides nothing, and t is formed only after it, from n . D < 0; so
-// no infinity or NaN reaches the decision. A refused pixel is left
-// unpainted: a missing pixel at a grazing or distant ray, never a wrong one.
+// Every quantity is bounded by what the CPU checked at upload (the camera
+// centre faces the plane, so it is finite; r_hi and the raster's distorted
+// radius are finite and below 1e6; g'_min > 0), so nothing overflows, and t
+// is formed only after the test, from n . D < 0. A refused pixel is left
+// unpainted: a missing pixel at a grazing, distant or poorly inverted ray,
+// never a wrong one.
 fn plane_local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
-    let n = undistort_normalised(f, p);
-    let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
+    let ray = plane_ray(f, p);
+    let d = ray.d;
     let o = paint.plane_o.xyz;
     let nn = paint.plane_n.xyz;
     let dn = dot(d, nn);
     let on = dot(o, nn);
     let tol = paint.plane_u.w;
-    let r2 = n.x * n.x + n.y * n.y;
-    let slope = 1.0 + r2 * (3.0 * f.radial.x + 5.0 * f.radial.y * r2);
-    let k = (1.0 + abs(f.radial.x) * r2 + abs(f.radial.y) * r2 * r2) / max(slope, 0.1);
-    let centre_px = (abs(f.lens.y) + abs(f.lens.z)) / f.lens.x;
-    let e_dn = F32_U * (64.0 * (1.0 + abs(n.x) + abs(n.y)) * k + 8.0 * centre_px);
-    let inward = -dn - e_dn;
-    let reach = (tol - on) * (length(d) + e_dn) * (1.0 + 16.0 * F32_U);
-    let hit = on < -tol && inward > 0.0 && reach <= paint.plane_v.w * inward;
+    let inward = -dn - ray.e_dn;
+    let reach = (tol - on) * (length(d) + ray.e_dn) * (1.0 + 16.0 * F32_U);
+    let hit = ray.certified && on < -tol && inward > 0.0 && reach <= paint.plane_v.w * inward;
     var t = 0.0;
     if (hit) {
         t = on / dn;

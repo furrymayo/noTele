@@ -27,9 +27,10 @@ use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Style};
 use std::fmt;
 use wgpu::util::DeviceExt;
 
-/// `Paint` uniform of `field.wgsl`: ten `vec4<f32>` (the last four are the
-/// surface plane of an image fill on a plane, zero on the ground).
-const PAINT_FLOATS: usize = 40;
+/// `Paint` uniform of `field.wgsl`: eleven `vec4<f32>` (the last five are
+/// the surface plane of an item on a plane and its lens bounds, zero on the
+/// ground).
+const PAINT_FLOATS: usize = 44;
 /// The T-LOGO texel debug target (`fs_cover_texel`).
 const TEXEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
@@ -141,6 +142,11 @@ pub enum PlaneSkip {
     /// The graphic's footprint leaves the extent of the plane it is drawn
     /// on (SPEC §9.3.1; it was checked against another extent).
     OffPlane,
+    /// The frame's lens gives the plane path no certified inverse
+    /// ([`plane_lens`]: no finite valid radius, a raster beyond 1e6
+    /// normalised units, or a radial slope that is not positive over the
+    /// raster), so no plane pixel could be certified (review R3-B1).
+    LensUncertified,
 }
 
 impl fmt::Display for PlaneSkip {
@@ -149,6 +155,9 @@ impl fmt::Display for PlaneSkip {
             PlaneSkip::NoSuchPlane => write!(f, "the surface carries no such plane"),
             PlaneSkip::BackFace => write!(f, "the camera is behind the plane (back face)"),
             PlaneSkip::OffPlane => write!(f, "the graphic leaves the plane's extent"),
+            PlaneSkip::LensUncertified => {
+                write!(f, "the frame's lens has no certified inverse for planes")
+            }
         }
     }
 }
@@ -253,7 +262,7 @@ impl Layer {
 /// The range cap is the core's `MAX_RAY_RANGE_M`, the same range policy as
 /// `SurfacePlane::intersect`; the shader judges it conservatively against
 /// the physical hit distance (review R2-S1).
-pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel) -> [[f32; 4]; 4] {
+pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel, lens: [f32; 2]) -> [[f32; 4]; 5] {
     let c = cam.centre();
     let o = pl.origin().minus(c);
     let eps = pl.side_epsilon(c) + 8.0 * f64::from(f32::EPSILON) * o.norm();
@@ -263,7 +272,61 @@ pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel) -> [[f32; 4]; 
         v(pl.e_u(), eps),
         v(pl.e_v(), MAX_RAY_RANGE_M),
         v(pl.normal(), 0.0),
+        [lens[0], lens[1], 0.0, 0.0],
     ]
+}
+
+/// The plane path's lens bounds (`Paint::plane_lens`, `field.wgsl`
+/// `plane_ray`; review R3-B1): `r_hi`, an undistorted radius whose
+/// distorted radius covers every pixel of the raster (the inverse of the
+/// farthest raster corner, slightly enlarged, at most the frame's valid
+/// radius), and `g'_min`, the exact minimum of the radial map's slope
+/// `g'(r) = 1 + 3 k1 r^2 + 5 k2 r^4` over `[0, r_hi]` (a quadratic in
+/// `r^2`: its ends and its vertex), scaled down by 1e-6 so its f32 value is
+/// below it. Inside the valid radius `g'_min >= MIN_RADIAL_SLOPE` (0.1) by
+/// the valid radius's definition. `None` when the frame's lens cannot be
+/// certified: no finite positive valid radius or focal length, a raster
+/// beyond 1e6 normalised units, terms of `g` at `r_hi` beyond 1e30, or a
+/// slope minimum that is not positive and finite.
+pub(crate) fn plane_lens(cam: &CameraModel) -> Option<[f32; 2]> {
+    let valid = cam.valid_radius();
+    let f = cam.pose.ptz.focal_px;
+    let k = cam.pose.distortion;
+    if !(valid.is_finite() && valid > 0.0 && f.is_finite() && f > 0.0) {
+        return None;
+    }
+    let pp = cam.principal_point;
+    let rd_max = cam
+        .raster
+        .corners()
+        .iter()
+        .map(|c| (c.u - pp.u).hypot(c.v - pp.v) / f)
+        .fold(0.0, f64::max);
+    if !(rd_max.is_finite() && rd_max <= 1e6) {
+        return None;
+    }
+    let r_hi = match k.undistort_radius(rd_max, valid) {
+        Some(r) => (r * (1.0 + 1e-4) + 1e-6).min(valid),
+        None => valid,
+    };
+    let q = r_hi * r_hi;
+    let size = r_hi * (1.0 + q * (k.k1.abs() + k.k2.abs() * q));
+    if !(r_hi.is_finite() && r_hi <= 1e6 && size.is_finite() && size <= 1e30) {
+        return None;
+    }
+    let slope = |q: f64| 1.0 + q * (3.0 * k.k1 + 5.0 * k.k2 * q);
+    let mut slope_min = slope(0.0).min(slope(q));
+    if k.k2 != 0.0 {
+        let vertex = -3.0 * k.k1 / (10.0 * k.k2);
+        if vertex > 0.0 && vertex < q {
+            slope_min = slope_min.min(slope(vertex));
+        }
+    }
+    let slope_min = slope_min * (1.0 - 1e-6);
+    if !(slope_min.is_finite() && slope_min > 0.0) {
+        return None;
+    }
+    Some([r_hi as f32, slope_min as f32])
 }
 
 fn style_ok(s: &Style, gain: f32) -> bool {
@@ -766,6 +829,11 @@ impl FieldGraphicsRenderer {
                     Some(pl) if g.plane_extent_error(pl).is_some() => {
                         out.push((DrapedOutline::default(), Some(PlaneSkip::OffPlane)));
                     }
+                    // No certified inverse lens for the plane path (review
+                    // R3-B1): refused, never painted on trust.
+                    Some(_) if plane_lens(cam).is_none() => {
+                        out.push((DrapedOutline::default(), Some(PlaneSkip::LensUncertified)));
+                    }
                     Some(pl) => out.push((
                         drape_outline_on(cam, Sheet::Plane(pl), &region, &o).map_err(shape)?,
                         None,
@@ -1026,7 +1094,7 @@ impl FieldGraphicsRenderer {
             // face from its front within range, for flat colour and image
             // fills alike. Ground items keep zero rows and the ground
             // passes, unchanged.
-            let mut plane_rows = [[0.0f32; 4]; 4];
+            let mut plane_rows = [[0.0f32; 4]; 5];
             let mut on_plane = false;
             if let Some(pl) = item
                 .graphic
@@ -1034,7 +1102,12 @@ impl FieldGraphicsRenderer {
                 .and_then(|on| on.plane().copied())
                 .and_then(|id| surface.plane(&id))
             {
-                plane_rows = plane_uniform(pl, cam);
+                let Some(lens) = plane_lens(cam) else {
+                    st.plane_skip = Some(PlaneSkip::LensUncertified);
+                    stats.push(st);
+                    continue;
+                };
+                plane_rows = plane_uniform(pl, cam, lens);
                 on_plane = true;
             }
             let mut image_group: Option<wgpu::BindGroup> = None;
