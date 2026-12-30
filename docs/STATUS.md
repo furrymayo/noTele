@@ -2190,4 +2190,55 @@ Built (D-071 a to d; no rule, threshold, verdict or crate changed, f), with revi
   - `stream` is the previous layout.
   - The manifest gains `loop_layout` (null for NDI), `loop_bytes`, `loop_frames` and `loop_on_tmpfs`; `summary.txt` gains `input: file, loop layout <x>` (a manifest without the field reads `stream`).
 
-Proof on the first-use workstation (D-071 g: the traced default-layout file proof and its `--loop-layout stream` negative control): pending (franky).
+Proof on the first-use workstation (D-071 g, at ebe66d5, `--output-kind null`): the traced default-layout run `t09-cyc-20261230T150646Z-file-cycle-b` PASSED 180/180 with 0 non-valid frames of 323,670 and 0 SSD read events (longest read gap 92.2 ms). Its `--loop-layout stream` negative control `t09-neg-20261230T124143Z-file-stream` FAILED 178/180 (`systemctl-stop-start` rounds 1 and 2) on 12 SSD read events of up to 319.9 ms. The first (g) run at 0e28e29 chose a file output and was INCOMPLETE; see the next section.
+
+## t_ca6908a4: the render falls behind beside a ProRes HQ file output (D-073, 2026-12-30)
+
+Developer evidence from the first-use workstation (not target class, not on air). File input, `--loop-layout cycle`, the synthetic venue's clip; CPU governor `performance`, turbo off (3.7 GHz, see "The first-use workstation"); no root step was taken. The runs below are D-071's own (`t09-cyc-…`) and four short runs of this card at `dd0db8a` (`t0ca-…`, `crash-test.sh --rounds 1 --systemd --input file --only idle --idle-s 120`), run on that host while nothing else ran there. Evidence directories stay on the host. No engine, harness, gate or threshold changed.
+
+**Cause: CPU contention, and nothing else that was measured.** With a ProRes HQ file output, libavcodec's `prores_ks` encoder (the library `avenc_prores_ks` links, `libavcodec.so.62`) runs one slice worker per CPU and needs about twice the whole machine at 1080p59.94, so it never idles. Every other thread on the host is `SCHED_OTHER` at the same priority (the crash configs have no `[rt]` section, so `policy = "none"`, and the render process has no scheduling setting at all), and they queue behind the encoder. The render then misses frames, `render_degraded` holds the graphics off again and again, and the logo never becomes fully visible, which is why every case of `t09-cyc-20261230T142400Z-file-cycle-a` was INCOMPLETE ("render counter 9 not advancing").
+
+| run | output | the render's layer used | file encoder kept (of presented) | host CPU (vmstat) |
+|---|---|---|---|---|
+| file-cycle-a (0e28e29), baseline | file | 51 of 5394 (0.9 %) | 2568 of 5397 | user 95–96 %, idle 2.5–4 % in every case |
+| file-cycle-b (D-071 proof), baseline | file | 22 of 5394 | not read | user ≈ 95 % |
+| file-cycle-b, the nine cases | null (forced) | 28,995 to 35,348 per case (cases of up to 35,364 frames) | — | user ≈ 16 %, idle ≈ 82 % |
+| 29 earlier baselines in the host's crash-test directories (file and NDI input) | file | 17 to 89 of 5394 | 2566 to 3017 of about 5397 | — |
+| `t0ca-…172151Z-sched`, baseline | file | 49 of 5394; 86 degraded entries, 5026 frames degraded | 2564 of 5397 | — |
+| `t0ca-…172151Z-sched`, idle case | null (forced) | 12,442 of 12,527 (99.3 %); 0 degraded | — | — |
+
+**The encoder alone** (no notele process running; `ffmpeg 8.0.1`, `-c:v prores_ks -profile:v 3 -vendor apl0`, the clip's 10-bit 4:2:2 frames, 600 frames to `-f null`): `-threads 0` (auto) 32 fps, 0.53× real time, 983 % CPU; `-threads 8` 26 fps; `-threads 1` 3.3 fps. Decoding the same frames without the encoder takes 0.66 s. A 59.94 ProRes HQ file output cannot be real time on this CPU at any thread count, with or without noTele beside it (D-018 found the same limiter on the Framework 16). All-core turbo (4.3 GHz against 3.7) would add about 16 %, far short of the 1.9× needed.
+
+**Who waits for a CPU** (`t0ca-20261230T172151Z-sched`, one run, no pinning: `/proc/<pid>/task/*/schedstat` of every `notele-video` and `notele-render` thread over 30 s of the file-output baseline and 30 s of the null-output idle case):
+
+| thread (process) | file output: on CPU / run-queue wait, ms per s | null output: on CPU / run-queue wait, ms per s |
+|---|---|---|
+| `src:src` ×11 (`notele-video`: appsrc and the encoder's slice workers) | 8812 / 912 | — |
+| `notele-render` ×3 (`notele-render`) | 100 / 128 | 794 / 1.2 |
+| `notele-mix` | 175 / 175 | 251 / 1.3 |
+| `notele-cap` | 157 / 118 | 212 / 1.8 |
+| `qtdemux0:sink`, `multiqueue0:src` (input) | 113 / 129, 122 / 138 (about 1 ms per wake) | 154 / 0.1, 135 / 0.1 |
+| `notele-out` | 133 / 107 | 138 / 2.7 |
+
+The render's run-queue wait is about 100 times the null case's, and the core's own capture, input and output threads wait 0.5 to 1.2 ms per wake-up (null: under 0.05 ms). The render's low on-CPU time with a file output is the effect, not the cause: degraded, it draws nothing.
+
+**Causation: pinning, which changes only which CPUs a thread may use.** The same forced file output, the same encoder, the same file sink and write path, the same ring and render readback; a sidecar set CPU affinity with `taskset` (no root):
+
+| run | pinning | baseline: layer used | idle case (120 s): layer used | encoder kept |
+|---|---|---|---|---|
+| `t0ca-20261230T170108Z-pin-file` | whole core 0–7, whole render 8–9 | 2286 of 5394 (42 %) | 6309 of 12,527 (50 %), 99 degraded entries | 2075 of 5397; 4733 of 12,530 |
+| `t0ca-20261230T170905Z-pin2-file` | encoder threads 0–5, the core's other threads 6–7, render 8–9 | 4893 of 5394 (91 %) | 12,464 of 12,587 (99.0 %), 1 degraded entry | 1745 of 5397; 1366 of 12,590 |
+| `t0ca-20261230T171639Z-pin3-file` | as pin2, held until the encoder had made its workers | 4917 of 5394 (91 %) | 11,162 of 12,587 (88.7 %), 21 degraded entries | 1749 of 5397; 4060 of 12,590 |
+
+All three PASSED their one idle round. Moving only the CPUs a thread runs on brought the render's layer use from about 1 % to 89–99 %, so the bottleneck is CPU time. Isolating the render alone (pin) recovered only half: the core's capture, input and mix threads, which feed the render, share the core process with the encoder and were starved too. Isolating them as well (pin2, pin3) recovered the rest. The more CPU the encoder was left (pin3 against pin2), the more frames it kept and the more the render missed.
+
+**Ruled out, with the evidence:**
+- **Render readback and IPC:** `ring_miss` 0 and the render's `read_miss` 0 and `failed` 0 in every `t0ca` run, file and null alike. Not-yet layers, not failed reads, are what the core saw.
+- **The file sink's write path:** 0 frames lost to the encoder's queue in every run (the D-041 b queue never waited 2 s); writes of 160 (pin) and 234 (file-cycle-a) MB/s at p95, disk busy 29 and 45 % and `io some` 2 and 5 % at p95; and pinning, which leaves the write path unchanged, removed most of the effect.
+- **The GPU memory clock (D-058):** every run used the keep-alive unit of `notele.target`, and TAKE is refused until the clock has held 6000 MHz or more for 10 s (`[gpu] refuse_take`, `settle_ms = 10000`); TAKE was accepted in every case that came up, file and null.
+
+**Not explained (remaining uncertainty):** with the core and render isolated (pin3), the render still missed 9 to 11 % of frames in 7 to 21 short bursts, each one holding the graphics off for about a second. Candidates not separated here: the core's non-encoder threads squeezed onto two CPUs, and the encoder's load on the shared L3 cache and memory bandwidth. No per-function profile was taken (`perf` was not used).
+
+**SDI and NDI on air.** The on-air outputs have no file encoder (D-018 a), so this finding does not apply to them as they stand. Evidence for NDI: the first-use operator dry run (NDI in, NDI out, keep-alive; "Operator dry run, rehearsed over SSH" above) had the render degraded on 0.00 to 0.89 % of frames, all of it the start-up entry, and drew on 87.0 and 91.7 % of frames in its two counter sessions; a 12-round crash run with live NDI input and a null output (D-069's) used the layer on 9614 to 9866 of 9890 frames per case, with the host's CPU at about 28 % user, the NDI test sender included. Limitation for SDI: no SDI output has run on this host, so nothing here measures it; an SDI output sends uncompressed frames, so no encoder is expected in its path. **What does carry over to on air** is the mechanism. On this host nothing protects the live path from any CPU-heavy job beside it: SPEC §3.4's `SCHED_FIFO` and pinning for the core's capture, output and mix threads are not in effect (`[rt]` is `none`; `rtkit` or `CAP_SYS_NICE` is an installer step, a root step), and the render process has no scheduling protection in SPEC or in code. A ProRes recording or transcode, a build or another product's process saturating the CPU during a show would starve the on-air render the same way. This is an inference from the mechanism, not a measurement of NDI or SDI under such a load.
+
+**Harness output selection:** `auto` chose `file` in file-cycle-a because its baseline judges output timing only, and with this encoder the output's timing passes while the render does not keep up (the file sink drops encoder frames off the output thread, D-041 b). On this host `auto` is close to a coin toss: one flagged frame in the baseline makes it choose `null`. D-073 records the proposed selection rule; it is not implemented here, and the D-071 proofs, which forced `null`, are unaffected.
