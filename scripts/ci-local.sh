@@ -255,6 +255,13 @@ python3 scripts/crash-test-ndi-selftest.py
 # The crash rig's eviction sidecar against a mock /proc (review r5 R9; on
 # Linux also the real /proc reader and the exit with its parent).
 python3 scripts/crash-test-sys-selftest.py
+# The crash test's cycled loop (D-071 b) against FFmpeg's own -stream_loop;
+# NOT RUN without the FFmpeg CLI, except under --require-ffmpeg (CI, D-025).
+if [ "$require_ffmpeg" -eq 1 ]; then
+  python3 scripts/mov-cycle-selftest.py --require-ffmpeg
+else
+  python3 scripts/mov-cycle-selftest.py
+fi
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 # --include-ignored: the process feature's plain tests (degraded state,
