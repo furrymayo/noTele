@@ -22,8 +22,9 @@ window [t_event, t_ref + 500 ms]; one fault run per window is clean, a
 frame outside the windows or a run starting 600 ms after t_ref is not, two
 runs in a window are listed as such, no rounds-raw.csv or (vcore-kill) no
 frames.csv is unavailable, a case not targeting the core keeps the
-whole-span rule, a sink gap starting in a window is the fault's own and its
-overrun past the window's end over 50 ms counts as a gap.
+whole-span rule, a sink gap overlapping a window is the fault's own and
+only its parts before t_event and past the window's end count, each when
+over 50 ms (fourth amendment).
 
 Receive side: a sender that stopped and resumed between two clean checks
 leaves no-signal and repeated frames in the case: NOT clean, while the
@@ -292,7 +293,10 @@ def main():
               f"signals: a 120 ms sink gap is NOT clean ({ev['counts']})")
         # Third amendment (f): a case whose target is the core is judged
         # outside its fault windows [t_event, t_ref + 500 ms].
-        def core_case(label, extra=None, raw=True, frames=True, trace=None, target="core", name="vcore-stop"):
+        def core_case(label, extra=None, raw=True, frames=True, trace=None, target="core", name="vcore-stop", lead_ms=0):
+            """`trace`: per window, the length of a sink gap whose last record
+            before it lands `lead_ms` before the window's t_event (0: within
+            the first period after it)."""
             r = os.path.join(d, f"core-{label}")
             run_dir(r, "ndi", cases=(name,), trace=trace is not None, targets={name: target})
             record(r, [(f"case {name}: bring-up", True), (f"case {name}: end", True)])
@@ -307,10 +311,21 @@ def main():
                 with open(os.path.join(cdir, "input-trace.csv"), "w") as f:
                     f.write("# notele input trace (D-069); pid 1\n" + head)
                     t, k = T0, 0
+                    lead = lead_ms * 1_000_000
+                    todo = list(zip(windows, trace))
                     while t < T0 + 610 * P:
+                        if lead and todo and t + P > todo[0][0][0] - lead:
+                            # The last record before the gap, exactly lead_ms
+                            # before t_event (as a stamp taken just before the
+                            # signal leaves it).
+                            t = todo[0][0][0] - lead
+                            f.write(f"{t},5,sink,{k},0,1,,,,,,,,,,\n")
+                            k += 1
+                            t += todo.pop(0)[1]
+                            continue
                         f.write(f"{t},5,sink,{k},0,1,,,,,,,,,,\n")
                         k += 1
-                        hole = next((h for (w0, _w1), h in zip(windows, trace) if w0 <= t < w0 + P), None)
+                        hole = None if lead else next((h for (w0, _w1), h in zip(windows, trace) if w0 <= t < w0 + P), None)
                         t += hole if hole else P
             tool("signals", cdir)
             ev = json.load(open(os.path.join(cdir, "input-signal.json")))
@@ -348,6 +363,18 @@ def main():
         ev, line, txt = core_case("gap-overrun", trace=[1_200_000_000, 1_620_000_000, 1_200_000_000])
         check(ev.get("status") == "NOT clean" and ev.get("counts", {}).get("sink_gaps_over_50ms") == 1,
               f"a sink gap overrunning its window's end by over 50 ms: one gap ({ev.get('status')}, {ev.get('counts')})")
+
+        # Fourth amendment (f): a sink gap that overlaps a window is the
+        # round's own; only its part before t_event and after the window's
+        # end count, each when over 50 ms. Its last record 16 ms before
+        # t_event (the box's case) and 1.01 s long: clean, listed with a
+        # negative start offset; 60 ms before t_event: one gap, NOT clean.
+        ev, line, txt = core_case("gap-before-event", trace=[1_010_000_000] * 3, lead_ms=16)
+        check(ev.get("status") == "clean" and "sink gap 1010.0 ms from -16.0 ms" in txt,
+              f"a sink gap starting 16 ms before t_event: the fault's own, clean ({ev.get('status')}, {ev.get('counts')}, {[l for l in txt.splitlines() if 'sink gap' in l][:1]})")
+        ev, line, txt = core_case("gap-60-before", trace=[1_010_000_000, 1_010_000_000, 1_010_000_000], lead_ms=60)
+        check(ev.get("status") == "NOT clean" and ev.get("counts", {}).get("sink_gaps_over_50ms") == 3,
+              f"a sink gap starting 60 ms before t_event in each of 3 rounds: 3 gaps, NOT clean ({ev.get('status')}, {ev.get('counts')})")
 
         # A file run is left alone.
         filed = os.path.join(d, "file")

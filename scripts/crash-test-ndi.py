@@ -30,10 +30,12 @@ without --trace the sink gaps are `not measured`. A case whose target is the
 video core (the manifest's case_targets, from crash-test.sh's case
 definitions; third amendment f) is judged outside each round's fault window,
 [t_event_ns, t_ref_ns + 500 ms] from its rounds-raw.csv (the same
-CLOCK_MONOTONIC as frames.csv and the trace): non-valid runs and sink gaps
-that begin in a window are that round's own fault gap, listed per round
-with their length and codes and never counted (a sink gap's overrun past
-the window's end over 50 ms is counted as a gap); its summary.json counters
+CLOCK_MONOTONIC as frames.csv and the trace): non-valid runs that begin in
+a window, and sink gaps that overlap one (fourth amendment f: the last sink
+record lands just before t_event), are that round's own fault gap, listed
+per round with their length, start offset and codes and never counted; of a
+sink gap that overlaps a window, its part before t_event and its part past
+the window's end each count as a gap when over 50 ms; its summary.json counters
 cover the faults and are reported, not judged; no rounds-raw.csv or no
 frames.csv makes it `unavailable`. It writes <case>/input-signal.txt (the
 line, then one line per round) and .json and prints them.
@@ -288,13 +290,18 @@ def signals(cdir):
         ev["sink"] = kind
         if kind == "measured":
             for a, b in val:
-                w = in_window(a) if core else None
+                # Fourth amendment (f): a gap that overlaps a window is that
+                # round's own (its last record can land just before
+                # t_event, which is stamped before the signal is sent); only
+                # its part before t_event and its part after the window's
+                # end count, each as a gap when over 50 ms.
+                w = next((w for w in (windows or []) if a < w[2] and b > w[1]), None) if core else None
                 if w is None:
                     gaps.append((a, b))
                     continue
-                # The fault's own gap; what runs past the window's end over
-                # 50 ms counts as a gap of its own.
                 rounds[w[0]]["sink_gaps"].append((a, b))
+                if w[1] - a > GAP_50_MS:
+                    gaps.append((a, w[1]))
                 if b - w[2] > GAP_50_MS:
                     gaps.append((w[2], b))
             ev["sink_gaps_over_50ms"] = len(gaps)
@@ -343,9 +350,9 @@ def signals(cdir):
     lines = [line]
     for k, v in rounds.items():
         w0, w1 = v["window"][1], v["window"][2]
-        parts = [f"{r['frames']} frames from +{(r['t0'] - w0) / 1e6:.1f} ms "
+        parts = [f"{r['frames']} frames from {(r['t0'] - w0) / 1e6:+.1f} ms "
                  f"({(r['t1'] - r['t0']) / 1e6 + PERIOD_MS:.1f} ms), codes {', '.join(r['codes'])}" for r in v["runs"]]
-        parts += [f"sink gap {(b - a) / 1e6:.1f} ms from +{(a - w0) / 1e6:.1f} ms" for a, b in v["sink_gaps"]]
+        parts += [f"sink gap {(b - a) / 1e6:.1f} ms from {(a - w0) / 1e6:+.1f} ms" for a, b in v["sink_gaps"]]
         sep = f" ({len(v['runs'])} separate non-valid runs)" if len(v["runs"]) > 1 else ""
         lines.append(f"  round {k}: fault window {(w1 - w0) / 1e6:.1f} ms from t_event{sep}: "
                      + ("; ".join(parts) if parts else "no non-valid frame and no sink gap"))
