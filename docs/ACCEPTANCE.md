@@ -317,3 +317,131 @@ T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI 
 - Thresholds: the graphic starts its fade no later than the first frame on which the true median patch displacement exceeds **0.75 px**, and is cut no later than the first frame on which it exceeds **2.0 px** (the SPEC §7.6 thresholds of 0.5 and 1.5 px plus measurement margin); with fewer than 8 usable patches for more than 15 frames it is cut; with the camera truly still (displacement below 0.2 px) and players crossing the patches, **0 cuts**, and fade frames reported (target under 0.1 % of frames). Every event also counts in T-WRONG (0 wrong-graphic frames).
 - Reported: measured against true displacement per frame (bias and spread), and the share of frames each patch was usable.
 - Evidence: CI (reduced synthetic), developer (full synthetic), target (M4-12 live). Built by M3-07; live part M4-12. Gates the first use.
+
+## 11. Baseball (D-072; milestone approved by Caleb 2026-12-30; not built)
+
+**Status:** the milestone is approved (Caleb, 2026-12-30). Each MB card lands its rows with the thresholds below, or with a DECISIONS entry that changes them on evidence. Football's and the court's tests and thresholds above are unchanged. Design: docs/SPEC.md §21. Facts: docs/RESEARCH.md §8.
+
+**Until the CF camera is deployed (about the start of February 2027), every result is synthetic.** Caleb, Q24: "I don't have footage so we can create a test synthesized footage for testing and then when we deploy the camera in about a month, we will be ready to go." Every report before then is labelled `synthetic` and is never presented as real-footage evidence. Synthetic motion cannot prove how the real camera behaves, so the zone's go-live depends on the deployment-day measurement (MB-06).
+
+### 11.1 Baseball datasets
+
+- **`SYN-BSB`**: the ballpark synthetic suite (MB-03a, MB-03b), over `bsb-ncaa`, `bsb-nfhs` and `bsb-mlb`, from an **operated** CF camera and a high-home camera. Ground truth as `SYN-BB`, plus, per frame, the true pose, the true motion against each reference framing, and the true 3D position of every plane graphic. Sub-suites:
+  - **`SYN-BSB-VENUES`**: at least eight synthetic venues, so that nothing is tuned to one park:
+    - CF camera 340 to 400 ft from the mound, 15 to 40 ft up, 0 to 20 ft off the axis;
+    - plate to pad 40 to 65 ft, pad 3 to 10 ft tall, in several plain colours, with and without a net and a wall above;
+    - dirt and grass colours, a few plate-circle and cut-line shapes, chalk 2 to 3 in wide with box lines up to 3 in off the book;
+    - mound back slope 7° to 11°;
+    - day with hard sun shadows, and night under several light towers; on some venues a game that starts in daylight and ends under the towers (the lighting-drift axis below).
+
+    Each venue has a pre-game segment (fresh chalk, nobody on the field) and game segments.
+  - **`SYN-BSB-OPCAM`**: the operated CF camera as **ranges of motion models** (MB-06a), every parameter configurable and its values written in the suite manifest. Starting ranges (assumed, not measured; MB-06 re-tunes them on real clips at deployment):
+
+    | Motion or light | Parameter | Range swept |
+    |---|---|---|
+    | Reframe between batters (left- and right-handed) | pan offset at the plate | 0 to 8 ft |
+    | | tilt offset at the plate | 0 to 2 ft |
+    | Zoom between batters and at-bats | frame width at the plate | 12 to 35 ft |
+    | | step | up to 2x |
+    | Return to the pitch shot | spread of pan and tilt about the last framing (sigma) | 0 to 5 % of frame width |
+    | | spread of zoom (sigma) | 0 to 5 % |
+    | Corrections during the pitch | drift over a 1 to 2 s delivery | 0 to 30 px |
+    | | rate | up to 40 px/s |
+    | | zoom creep | up to 1 % |
+    | Long-lens shake | amplitude | 0 to 3 px RMS |
+    | | frequency | 1 to 15 Hz |
+    | Heat shimmer (day) | local displacement | 0 to 1.5 px RMS |
+    | | correlation length | 20 to 200 px |
+    | | frequency | 0.5 to 5 Hz |
+    | Lighting drift against the pre-game references (MB-03a renders it) | time since the references were captured, with the sun moving about 15° an hour: shadow edges of the stands, the wall and the light towers sweeping across the pad, the wall and the grass | 0 to 3.5 h |
+    | | dusk: sky light falling, then the towers switched on (a step in level and colour temperature) | over 20 to 60 min, towers on in one step |
+    | | cloud step: the sun covered or uncovered, shadow contrast collapsing or returning | up to 2 stops either way, over 0.5 to 5 s |
+
+    Each axis is swept at five levels with the others at mid-range, plus a joint worst-case corner. Motion blur follows from the motion at a stated shutter. The lighting axis is swept like the motion axes, with the references always taken from the venue's pre-game segment (they are never updated, SPEC §18).
+  - **`SYN-BSB-GATEOFF`**, things that must cut:
+    - a whip pan after contact, and a cut to another camera;
+    - an extender step;
+    - a zoom beyond every reference's validated range;
+    - a framing no reference covers;
+    - a bump, and box chalk wearing away over an at-bat;
+    - shimmer and shake beyond the sweep's upper end;
+    - lighting beyond the sweep's upper end: a hard shadow edge lying across most of a reference's patches, and the towers coming on at dusk with a colour step; no frame may publish a wrong pose, and frames left with too few patches cut;
+    - a scene change that breaks the warp model (a moved camera position).
+  - **`SYN-BSB-OCCL`**: batter, catcher, umpire, pitcher and fielders in front of the pad and the mound, with uniforms in pad and dirt colours.
+  - **`SYN-BSB-NET`**: net coverage, twine width and sag in front of the pad.
+  - **`SYN-BSB-DIRT`**: wet and dry clay, cleat marks, raking between innings, the rosin bag and cast shadows.
+- **`REAL-ANN-BSB`**: Caleb's CF recordings from the deployed camera (from about the start of February 2027; MB-06, with the M2-13a tools; ordinary school recordings, no bit-rate floor, D-051). They are annotated with ground markings, pad edges, occluder masks over the pad and mound regions, and net-covered areas. The tuning and held-out split is fixed before MB-04's real part tunes anything. **No site survey is part of the set** (Caleb, Q25). Optional extras, when someone has them: an entered plate-to-pad distance, an inclinometer reading on the back slope, a pole of known length stood on the plate for a few seconds before the game.
+
+### 11.2 Wrong-graphic limits (Caleb, Q22; the zone's limit re-checked, revised Q22 pending)
+
+Caleb accepted the defaults on 2026-12-30: sport `wrong_limit = 3 in` (as the court, D-036 a) for the pad and mound logos, and **1.5 in** for the zone box (per-graphic limit, SPEC §21.2). Gate ratios are unchanged (§8.4): for 1.5 in, the box shows at `e95_m` <= 0.5 in, fades above 0.75 in and cuts above 1 in.
+
+On the mound's back slope the CF camera looks along the slope at about 11° to 16° (2.3° to 6.7° ground grazing, plus the 9° slope), so an image error maps to about 3.7 to 5.1 times as much distance along the slope as across it. Availability there is reported per shot, and the metric is not changed without evidence and Caleb.
+
+**The re-check (SPEC §21.4).** With ground-only calibration on the CF geometry, the zone top's published e95 is about 0.42 to 0.97 in at a 0.5 px marking bias, and 0.75 to 1.54 in at the court's measured 1.26 px, depending on framing. So 1.5 in shows the box only on the tightest framings, and only at the lower bias. About 3 in is the honest limit this calibration supports. That is **revised Q22** (docs/PLAN.md). Until Caleb answers, the data keeps 1.5 in, and every zone availability report gives the share of frames shown at 1.5 in **and** at 3 in, per framing width.
+
+### 11.2a Zone evidence without a survey (replaces the pad-height go/no-go; SPEC §21.4)
+
+There is no per-venue pad go/no-go. The zone's evidence comes from ground-only calibration plus the height rule of SPEC §21.4: the node's ground footprint lies inside the ground hull, its height is at most the plane's `v_max`, and its e95 comes from the full joint covariance. That rule is wider than the old 3D hull, so it must earn its place on synthetic venues first.
+
+On `SYN-BSB-VENUES`, every pad height from 3 to 10 ft and every pad distance from 40 to 65 ft has to give:
+- the zone's evidenced region independent of the pad;
+- T-CONFCAL coverage >= 95 % at the zone-height nodes, none above 2x, under every injected model error;
+- the box shown wherever its published e95 allows, for every batter height from 5 ft to 6 ft 8 in.
+
+If T-CONFCAL fails at height, MB-04 records a narrower rule in DECISIONS, with the venues and errors that broke it, never a wider one. On real footage (after deployment), the same report goes per framing in the venue's calibration notes.
+
+### 11.3 Baseball variants of the tests above
+
+| Test | Baseball variant | Dataset | Threshold | Built by |
+|---|---|---|---|---|
+| T-ONE-ENGINE | the baseball file draws planes, an outline and image areas on planes with no code change; `lint-sport` with the baseball words finds none in engine crates; registration is generic | CI | pass | MB-01, MB-02, MB-04r |
+| T-ACC-REAL | ground markings, pad venue markings and the zone's plane corners; error in 2D inches in each surface | `REAL-ANN-BSB` held-out (after deployment) | RMS <= 2.5 px | MB-04 |
+| T-CONFCAL | registered poses on reference e95 maps, the height rule (§11.2a), planes calibrated from the image | `SYN-BSB-VENUES` and `-OPCAM` with injected marking bias (0.5 and 1.26 px), box chalk off by up to 3 in, lens distortion, nodal offset, plate off square by up to 1 in; `REAL-ANN-BSB` held-out after deployment | coverage >= 95 %; above 2 x `e95_m` on none | MB-04, MB-04r |
+| T-WRONG | in-plane 2D error against each graphic's limit; fault injection as the court row, plus the whole `SYN-BSB-OPCAM` sweep and `-GATEOFF` | `SYN-BSB` all sub-suites; `REAL-ANN-BSB` after deployment | **0** wrong-graphic frames; availability per framing and per sweep level reported | MB-04r, MB-05, MB-08, MB-09 |
+| T-STILL | for a fixed pose only, as §10.4; a registered pose is judged by T-REG instead | `SYN-BSB-GATEOFF` | as §10.4 | MB-04r |
+| T-MATTE | footprint = the pad graphic or mound graphic plus 0.5 m; net-covered pixels and cast shadows reported separately; plates in plane coordinates reused across registered framings | `SYN-BSB-OCCL`, `-NET`, `-DIRT`; `REAL-ANN-BSB` masks | provisional as the court's (0.5 % occluder-painted, 2 % field holes), fixed with MB-08 and MB-09 evidence; **Caleb's sign-off** on each contact sheet | MB-08, MB-09 |
+
+### 11.4 New tests
+
+#### T-PLANE: graphics on a surface plane are where they belong
+
+- Placement: as T-LOGO (a) to (c) and T-CONV, for stripes, outlines, arcs and image areas on vertical, tilted and raised level planes (tilt 0 to 90°), from `SYN-BSB` CF and high-home poses. GPU texel coordinate against the CPU `f64` ray-plane reference: max <= 0.05 px. Fiducial centroids and edges: max <= 0.1 px on noise-free frames. A graphic on the back side of a plane is never drawn. The rising-side and visible-side convention of SPEC §21.2 holds for each face in its table (a unit test per row). A graphic that leaves its plane's extent is refused at load.
+- Schema: every schema-1 sport and venue file loads to bit-identical models and graphics (golden hashes from before MB-01).
+- Evidence: CI (reduced set), developer (full). Built by MB-01.
+
+#### T-REG: a registered pose is right, or there is none
+
+- **Accuracy.** On `SYN-BSB-OPCAM`, the projected error of the registered pose at the zone's corners and the pad graphic's samples, against truth, is covered by its `e95_m`: >= 95 % coverage, none above 2x.
+- **Refusal before error.** On every sweep level and on `SYN-BSB-GATEOFF`, no frame publishes a pose whose error at any graphic sample exceeds that graphic's cut threshold (so T-WRONG = 0 by construction, and that is what is checked).
+- **Breakdown points.** Per motion axis and per lighting-drift axis (time since the references, dusk, cloud step), the report names the sweep level where accepted frames fall below 50 % and 10 %, and the reason: search range, patch count, residual, NCC floor or model check. On the lighting axis it also reports the accepted share against time since the references were captured, over a whole synthetic game.
+- **Lighting is availability, not error.** On the lighting axis and its `SYN-BSB-GATEOFF` case, no partly shadowed patch makes a frame publish a pose beyond any graphic's cut threshold (checked as "refusal before error" above).
+- **Static references (SPEC §18, US 8,599,317 row).** A test that the render process opens the venue's references and patches read-only and that no live-path code adds, refines, re-weights or replaces one; plus a review check of MB-04r against the §18 note.
+- **Verifier change.** Every injected wrong pose that the line verifier would cut is also cut by the registration's patch consensus (SPEC §21.4).
+- **Time.** Time per frame on the first-use workstation against RenderLayer (D-058).
+- **Evidence:** developer, synthetic. Built by MB-04r.
+
+#### T-ZONE: the strike-zone box is the operator's box, on the plate
+
+- **Sizing.** For every preset in a test show file and every trim, the drawn outline's bottom and top in the plate's front plane equal 27 % and 53.5 % of the preset height plus the trims, and its width equals the plate's front edge, within 0.01 in (CPU `f64` against the sport expressions).
+- **Placement.** On `SYN-BSB` registered CF poses, the drawn outline against its true projection: max <= 0.1 px on noise-free frames.
+- **Behaviour.**
+  - Drawn over everything (no matte term; tested with an occluder over the box).
+  - Never shown without an applied preset.
+  - Never shown on a frame without a registered pose (0 frames on `SYN-BSB-GATEOFF`, with the reason in the graphics status).
+  - A taken box returns by itself when registration holds again.
+  - Take, out and preset apply land on the next frame boundary.
+  - Gate behaviour as T-FADE with the zone's limit.
+  - Availability reported at 1.5 in and 3 in (§11.2).
+- **Guard-rails (SPEC §21.8).** No code path writes a preset or a zone value from an image. A review check, plus a test that the preset file is the only source of `batter_height` on the live path.
+- **Evidence:** CI and developer, synthetic; real CF clips reported after deployment. Built by MB-05.
+
+#### Camera-motion report (MB-06a; a report, not a pass/fail test)
+
+`eval camera-motion` measures, on any clip and with no calibration, each frame's motion against reference frames chosen from the clip:
+- the per-frame pan, tilt, roll, focal ratio and residual;
+- segments: hold, reframe, return, whip and cut;
+- spreads per segment type, the shake and shimmer spectra, and where the clip falls on the `SYN-BSB-OPCAM` ranges;
+- the lighting drift over the recording: for frames that return to a pitch framing, the share of patch-sized regions whose NCC against the clip's first such frame falls below 0.5, against time (a measure of how fast fixed references would go stale; still no calibration needed).
+
+On `SYN-BSB-OPCAM` it must recover the generated parameters within stated tolerances (developer, synthetic). On the first real clips it is the **first real measurement** of the milestone (MB-06). If real motion or lighting drift falls outside a range, the range is widened, the sweep is re-run, and the result is recorded in DECISIONS.

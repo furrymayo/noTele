@@ -443,6 +443,68 @@ Before rolling:
 
 After: camera files come in through `ingest` and are checked and annotated as in "Footage day" below.
 
+### Shooting baseball footage (D-072; for MB-04, MB-04r, MB-05, MB-06, MB-08, MB-09)
+
+The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (about the start of February 2027), there is no real baseball footage (Caleb, Q24), and every baseball result is synthetic. Everything in "Shooting court footage" above applies (exposure locked, files as the camera wrote them, any bit rate, labels without venue or team names). Below is what differs at a ballpark. **No tape-measure survey is needed at any venue** (Caleb, Q25): calibration comes from these recordings and the rule-book geometry (docs/SPEC.md §21.4).
+
+- **The CF pitch camera is the one that matters.** v1 uses the operated CF camera for the zone box and both logos (D-072 h, k).
+  - Record it clean, from its game position, operated as in a real game, for at least two full innings.
+  - Note the lens and whether an extender was used.
+  - The camera operator works normally. Nothing has to be locked.
+- **Pre-game, the reference framings (about 5 minutes, fresh chalk, nobody on the field if possible).**
+  - Have the operator go through the framings used in the game: the pitch shot for a right-handed and for a left-handed batter, at each zoom normally used, holding each for 20 to 30 s.
+  - Then sweep slowly once across the infield at the widest pitch zoom.
+  - These frames calibrate the venue's reference framings and make the plates for the pad and the mound.
+  - If possible, record another 30 s at the pitch framings between innings after the infield is dragged (for the mound plate's re-capture and the lighting-drift measurement; the references are made from the pre-game part).
+- **Day and night.** A day game shows the hard sun shadows and heat shimmer; a night game the light-tower lighting. Record both if the schedule allows, and label which.
+- **Late in the game as well as early.** The references come from the pre-game recording and are never updated during the show, so the light's drift over a game matters (sun shadows moving across the pad and grass, dusk and the towers coming on, clouds). Keep the two innings spread out (one early, one late), or record 30 s of the pitch framings every few innings, and keep recording through dusk if the game crosses it.
+- **What to note (no measuring needed).**
+  - Whether the pad behind the plate is solid padding (not LED panels), and its colour.
+  - Whether a net hangs in front of it, and roughly where.
+  - Anything unusual about the plate area: an off-colour plate, a painted logo on the dirt.
+- **Optional extras, only if someone has them to hand.** None is required, and each just tightens the calibration, with its own uncertainty:
+  - a plate-to-pad distance from the venue's drawings;
+  - an inclinometer reading on a straightedge laid down the back of the mound;
+  - a pole of known length stood on the plate for a few seconds in the pre-game recording.
+- **Not needed for v1:** the high-home camera (batter's eye is a later card), a lens zoom-sweep calibration (each reference framing is calibrated where it is, and registration measures zoom directly), any site survey, or any pitch-tracking data.
+
+### Baseball deployment day: from the first CF clips to a calibrated venue (MB-06p; rehearsed on a synthetic stand-in before deployment)
+
+"Ready to go" at deployment (Caleb, Q24) means this checklist exists and has been rehearsed end to end on a synthetic stand-in venue, as the first-use runbook was rehearsed with the operator dry run (M6-06, D-058).
+
+**The honest limit:** synthetic motion cannot prove how the real camera behaves, so the zone's go-live depends on step 2's measurement on deployment day.
+
+1. **Record the first clips.**
+   - Record the pre-game reference framings and at least two innings, as in "Shooting baseball footage" above, through the recorder or the camera's own files.
+   - Bring them in with `notele-tools ingest` ("Bringing camera files in") and check them with `bash scripts/check-testdata.sh --require-footage`.
+   - Label them by camera position, lens and day or night, never by venue.
+2. **Measure how the CF camera moves (MB-06's first real measurement).**
+   - Run `notele-tools eval camera-motion <clip>`. It needs no calibration.
+   - It reports the reframes, the zoom steps, the return-to-pitch-shot spread, the corrections during the pitch, the shake and the shimmer, and where each falls on the `SYN-BSB-OPCAM` ranges (docs/ACCEPTANCE.md §11.1).
+   - It also reports how fast the light drifts against the first pitch framings over the recording (sun shadows moving, dusk, clouds), which says how fast the pre-game references go stale.
+   - This is the first real number of the baseball milestone. Before it, every baseball result is labelled synthetic.
+3. **If the real motion or lighting drift falls outside a synthetic range:**
+   - widen the range in the suite manifest;
+   - re-run the sweep (`synth suite SYN-BSB --part opcam` and `eval reg`, MB-04r);
+   - record the new ranges and where registration now breaks down in a DECISIONS entry.
+
+   Until that entry lands, the zone does not go live.
+4. **Calibrate the venue from the same clips.**
+   - Choose the reference framings from the pre-game segment (or an earlier calibration recording at the same venue). The references are never made from, or updated with, frames of the show they serve (docs/SPEC.md §18, the US 8,599,317 row).
+   - Run `calibrate venue` with the baseball preset on those frames (no survey file; optional extras as priors).
+   - Read the per-reference residuals and e95 maps, and the zone's availability per framing at 1.5 in and at 3 in (revised Q22).
+   - The venue file stays outside git.
+5. **Registration and the zone, offline, on the real clips.**
+   - Run `composite` with the zone on the game segments, the T-REG report, and T-WRONG (zone) on a re-annotated sample.
+   - The share of pitches with the box shown, per framing, is the go-live number for Caleb (MB-05's real rows, then MB-07).
+6. **Annotate for `REAL-ANN-BSB`** (MB-06) and fix the tuning and held-out split before anything is tuned on real frames.
+
+The rehearsal runs these same commands on a synthetic stand-in, with its clips passed through the intake as if they were camera files (`scripts/hil/bsb-deploy-dryrun.sh`, MB-06p), in two stages:
+- **Stage 1, before the camera is deployed:** the stand-in is MB-06a's operated-motion render over the existing synthetic generator (`$NOTELE_DATA/synth/opcam-standin`: one clip inside every range, one outside a stated range). It rehearses steps 1 to 3: the hand-off of the recording, `ingest`, `check-testdata.sh --require-footage` on a scratch footage root, `eval camera-motion`, the range check, and the out-of-range path (the DECISIONS-entry draft, the zone kept off). It needs nothing that lands after MB-06a.
+- **Stage 2, once MB-03a, MB-04 and MB-05 exist:** the stand-in is MB-03a's `SYN-BSB-VENUES` stand-in venue (`$NOTELE_DATA/synth/SYN-BSB/stand-in`), and it rehearses steps 4 to 6 (calibration, the zone offline, annotation) before they touch the real clips.
+
+Until stage 2, the real clips wait for steps 4 to 6, so recording on deployment day never waits for the build.
+
 ### Bringing camera files in (M2-13a, `notele-tools ingest`)
 
 Camera recordings (a card or SSD from the camera, a recorder, a server export) come into the footage set through `ingest`, so every clip the tools see is in one internal format: 1920x1080p59.94 (exactly 60000/1001), ProRes 422 HQ 10-bit 4:2:2, BT.709 limited range. Clips from `record-ndi` are already in it and skip this section.
