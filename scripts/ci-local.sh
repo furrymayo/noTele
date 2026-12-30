@@ -275,6 +275,11 @@ python3 scripts/crash-test-loopdir-selftest.py
 # notele-tools, the only crate that turns the feature on.
 echo "--- GPU tests + process tests (notele-render --features process, --include-ignored)"
 cargo test -p notele-render --features process --locked -- --include-ignored
+# T-PLANE's negative controls (card MB-01, review S1): eval plane must FAIL
+# on the toy's wall outline at opacity 0 and on a graphic whose reference is
+# moved by 0.2 px, and pass the same run unshifted (GPU: lavapipe in CI).
+echo "--- T-PLANE negative controls (notele-tools, --ignored plane::)"
+cargo test -p notele-tools --locked -- --ignored plane::
 # The synth end-to-end test runs the T-FILEIO checks through the FFmpeg CLI,
 # a bootstrap tier-2 package that CI installs through `bootstrap.sh --ci`
 # (D-025). It runs wherever ffprobe and ffmpeg are installed and is reported
