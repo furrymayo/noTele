@@ -544,6 +544,9 @@ trace = \"$cdir/input-trace.csv\""
 [rt]
 policy = \"rtkit\"
 priority = $RT_CORE_PRIORITY"
+    # The NDI receiver's own threads (D-075), one step below the core's.
+    [ "$input" != ndi ] || rt_toml="$rt_toml
+input_threads = [\"ndir:video\", \"ndisrc:src\"]"
     render_rt_arg=", \"--rt-priority\", \"$RT_RENDER_PRIORITY\""
   fi
   cat > "$out/config/video-1.toml" <<EOF

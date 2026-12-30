@@ -48,7 +48,7 @@ use notele_ipc::{
 
 use super::avcodec::{self, AncBuf};
 use super::clock::{HostClock, SPIN_NS, layer_deadline, sleep_until};
-use super::config::{Config, ConfigError, InputKind, LayerSource, Mode, OutputKind};
+use super::config::{Config, ConfigError, InputKind, LayerSource, Mode, OutputKind, RtPolicy};
 use super::events::{
     FrameQueue, FrameRecord, LogQueue, MixNoteValues, MixTable, WordBuf, flags, layer_result,
     signal,
@@ -84,6 +84,9 @@ const _: () = assert!(
 pub const AUDIO_SAMPLES_MAX: usize = 801 * 16;
 /// Lead-in before tick 0 so every thread is running when the clock starts.
 pub const START_DELAY_NS: u64 = 50_000_000;
+/// How often the `[rt] input_threads` watcher looks for new input threads
+/// (an NDI reconnect makes its receive threads again), D-075.
+const INPUT_RT_EVERY: Duration = Duration::from_millis(500);
 /// Per-frame records the logger can be behind before records are dropped.
 pub const FRAME_QUEUE_LEN: usize = 4096;
 /// Log lines the logger can be behind.
@@ -1721,6 +1724,9 @@ pub struct VideoCore {
     control_socket: Option<std::path::PathBuf>,
     /// The input trace's writer, finished after the input is gone.
     trace: Option<InputTrace>,
+    /// `[rt] input_threads` (D-075): gives the input's own threads
+    /// `SCHED_RR` through `rtkit`; stopped at finish.
+    input_rt: Option<notele_ipc::rtkit::Watcher>,
 }
 
 fn spawn<T: Send + 'static>(
@@ -1920,7 +1926,24 @@ impl VideoCore {
             control: None,
             control_socket: cfg.control.socket.clone(),
             trace,
+            input_rt: None,
         };
+        if cfg.mode == Mode::RealTime
+            && cfg.rt.policy == RtPolicy::Rtkit
+            && !cfg.rt.input_threads.is_empty()
+        {
+            let names = cfg.rt.input_threads.clone();
+            // Below the core's own threads; config validation keeps it >= 1.
+            let p = u32::try_from(cfg.rt.priority - 1).unwrap_or(1);
+            core.input_rt = Some(
+                notele_ipc::rtkit::Watcher::start(
+                    "notele-rtw",
+                    Box::new(move |n: &str| names.iter().any(|m| m == n).then_some(p)),
+                    INPUT_RT_EVERY,
+                )
+                .map_err(|e| CoreError::Thread(format!("spawning notele-rtw: {e}")))?,
+            );
+        }
         match cfg.mode {
             Mode::RealTime => {
                 let clock = HostClock::new(MonoNs(now().0 + START_DELAY_NS), rate);
@@ -2073,11 +2096,15 @@ impl VideoCore {
             sink = Some(off.presenter.sink);
         }
         sh.aux_stop.store(true, Ordering::Release);
+        let input_rt = self.input_rt.take().map(notele_ipc::rtkit::Watcher::stop);
         let records = match self.logger.take().map(JoinHandle::join) {
             Some(Ok(r)) => r,
             _ => Vec::new(),
         };
         let mut notes = Vec::new();
+        if let Some(log) = input_rt {
+            notes.push(format!("input threads rtkit: {}", log.summary()));
+        }
         if let Some(h) = self.testrender.take() {
             match h.join() {
                 Ok(Ok(())) => {}

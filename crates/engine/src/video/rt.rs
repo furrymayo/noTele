@@ -186,6 +186,7 @@ mod tests {
             cpus: Vec::new(),
             lock_memory: false,
             require: true,
+            input_threads: Vec::new(),
         };
         let s = apply_rt(&cfg);
         assert_eq!(
@@ -215,6 +216,7 @@ mod tests {
             cpus: vec![0],
             lock_memory: false,
             require: false,
+            input_threads: Vec::new(),
         };
         let s = std::thread::spawn(move || apply_rt(&cfg)).join().unwrap();
         for o in [&s.fifo, &s.pin] {

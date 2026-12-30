@@ -57,6 +57,7 @@
 //! cpus = []                   # pin RT threads to these CPUs (Linux only)
 //! lock_memory = false         # mlockall at start (Linux only)
 //! require = false             # refuse to start if any requested RT setting fails
+//! input_threads = []          # rtkit only: threads the core does not create, by name, at priority - 1 (D-075)
 //!
 //! [report]
 //! dir = "target/notele-video" # frames.csv and summary.json; omit = summary on stdout only
@@ -197,6 +198,10 @@ pub struct RtConfig {
     pub cpus: Vec<usize>,
     pub lock_memory: bool,
     pub require: bool,
+    /// `rtkit` only (D-075): threads of this process the core does not
+    /// create, by name (`comm`), that get `SCHED_RR` at `priority - 1`
+    /// (the NDI receiver's `ndir:video` and `ndisrc:src`). Empty = none.
+    pub input_threads: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +268,7 @@ impl Default for Config {
                 cpus: Vec::new(),
                 lock_memory: false,
                 require: false,
+                input_threads: Vec::new(),
             },
             report: ReportConfig { dir: None },
         }
@@ -957,6 +963,30 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
         if let Some(b) = t.bool("require", sink) {
             cfg.rt.require = b;
         }
+        if let Some(ti) = t.get("input_threads") {
+            match &ti.node {
+                Node::Array(a) => {
+                    let mut names = Vec::with_capacity(a.len());
+                    for (i, it) in a.iter().enumerate() {
+                        match &it.node {
+                            // `comm` holds at most 15 bytes.
+                            Node::Str(s) if !s.is_empty() && s.len() <= 15 => names.push(s.clone()),
+                            _ => sink.at(
+                                it.span,
+                                &format!("rt.input_threads[{i}]"),
+                                "expected a thread name of 1 to 15 bytes",
+                            ),
+                        }
+                    }
+                    cfg.rt.input_threads = names;
+                }
+                other => sink.at(
+                    ti.span,
+                    "rt.input_threads",
+                    format!("expected an array of strings, found {}", other.type_name()),
+                ),
+            }
+        }
         t.finish(sink);
     }
 
@@ -1150,6 +1180,15 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
         sink.rule(
             "rt.priority",
             format!("{} is outside 1..=99", cfg.rt.priority),
+        );
+    }
+    if !cfg.rt.input_threads.is_empty() && cfg.rt.policy != RtPolicy::Rtkit {
+        sink.rule("rt.input_threads", "needs rt.policy = \"rtkit\"");
+    }
+    if !cfg.rt.input_threads.is_empty() && cfg.rt.priority < 2 {
+        sink.rule(
+            "rt.input_threads",
+            "needs rt.priority >= 2 (input threads run at priority - 1)",
         );
     }
 }
@@ -1518,6 +1557,33 @@ dir = "target/notele-video/t"
         let c =
             Config::from_toml_str("[rt]\npolicy = \"rtkit\"\npriority = 20\n", "c.toml").unwrap();
         assert_eq!((c.rt.policy, c.rt.priority), (RtPolicy::Rtkit, 20));
+        let c = Config::from_toml_str(
+            "[rt]\npolicy = \"rtkit\"\npriority = 20\ninput_threads = [\"ndir:video\", \"ndisrc:src\"]\n",
+            "c.toml",
+        )
+        .unwrap();
+        assert_eq!(c.rt.input_threads, vec!["ndir:video", "ndisrc:src"]);
+        for (bad_toml, want) in [
+            (
+                "[rt]\ninput_threads = [\"ndir:video\"]\n",
+                "needs rt.policy = \"rtkit\"",
+            ),
+            (
+                "[rt]\npolicy = \"rtkit\"\npriority = 1\ninput_threads = [\"x\"]\n",
+                "priority >= 2",
+            ),
+            (
+                "[rt]\npolicy = \"rtkit\"\ninput_threads = [\"a-name-of-16-byt\"]\n",
+                "rt.input_threads[0]",
+            ),
+            (
+                "[rt]\npolicy = \"rtkit\"\ninput_threads = \"x\"\n",
+                "expected an array of strings",
+            ),
+        ] {
+            let err = Config::from_toml_str(bad_toml, "c.toml").unwrap_err();
+            assert!(err.to_string().contains(want), "{bad_toml}: {err}");
+        }
         let bad = Config::from_toml_str("[rt]\npolicy = \"rr\"\n", "c.toml").unwrap_err();
         assert!(bad.to_string().contains("rt.policy"), "{bad}");
         assert!(
