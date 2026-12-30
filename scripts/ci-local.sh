@@ -249,6 +249,8 @@ bash scripts/check-units-selftest.sh
 python3 scripts/crash-test-report-selftest.py
 # The input trace's report on synthetic traces with known stalls (D-069 e).
 python3 scripts/input-trace-report-selftest.py
+# crash-test --input ndi's sender validity and signal counts (review B2).
+python3 scripts/crash-test-ndi-selftest.py
 # The crash rig's eviction sidecar against a mock /proc (review r5 R9; on
 # Linux also the real /proc reader and the exit with its parent).
 python3 scripts/crash-test-sys-selftest.py

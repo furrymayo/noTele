@@ -120,7 +120,8 @@ def main():
     threading.Thread(target=watch_bus, daemon=True).start()
     dur = Gst.util_uint64_scale(Gst.SECOND, FPS_D, FPS_N)
     total = int(secs * FPS_N / FPS_D) if secs > 0 else None
-    log = open(logp, "w") if logp else None
+    # Line-buffered: a crash run checks that this log keeps growing.
+    log = open(logp, "w", buffering=1) if logp else None
     if log:
         log.write("n,send_ns\n")
     base = None

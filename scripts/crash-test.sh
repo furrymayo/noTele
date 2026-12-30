@@ -103,7 +103,15 @@
 #              through install-units.sh --ndi-dir, and notele-video must be
 #              built with --features ndi. Its rounds are judged by the same
 #              report rules as file rounds; the manifest and summary say
-#              input_kind = ndi.
+#              input_kind = ndi. The sender is checked alive and sending
+#              (its send log growing, its newest frame at most 2 s old) at
+#              each case's bring-up, before each round, every 30 s of the
+#              idle window, at each case's end and before the report
+#              (ndi-source.csv); one failed check makes the run INCOMPLETE
+#              (exit 4 unless a round failed; summary.txt's last line says
+#              why). Each case's input-signal.txt has the core's
+#              input_no_signal counter and frames.csv's non-valid records
+#              by signal code.
 #   --trace    the input trace (D-069 a): `[input] trace` in every case's
 #              core config, <case>/input-trace.csv, and the trace read by
 #              scripts/input-trace-report.py against the case's frames.csv
@@ -152,6 +160,8 @@ if [ -n "$reanalyse" ]; then
   [ -d "$reanalyse" ] || { echo "crash-test: --reanalyse: no directory $reanalyse" >&2; exit 2; }
   rc=0
   python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-report.py" analyse "$reanalyse" || rc=$?
+  # An NDI run's source validity (review B2), applied again to the new summary.
+  python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-ndi.py" finalise "$reanalyse" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }
   cat "$reanalyse/summary.txt" 2> /dev/null || true
   exit "$rc"
 fi
@@ -278,6 +288,16 @@ base="http://127.0.0.1:$port"
 # The token goes to curl as a config line on stdin, never on its command line.
 api() { printf 'header = "Authorization: Bearer %s"\n' "$(head -n 1 "$token")" | curl -s -m 5 --config - "$@"; }
 stamp() { "$bin_dir/notele-supervisor" clock; }
+# ndi_check <label>: with --input ndi, the run's own sender still runs and
+# still sends (review B2); a failure is logged and recorded in
+# ndi-source.csv, the run goes on, and the run ends INCOMPLETE.
+ndi_check() {
+  [ "$input" = ndi ] || return 0
+  local line
+  line=$(python3 "$repo/scripts/crash-test-ndi.py" check --pid "${snd_pid:-0}" --log "$out/ndi-send.csv" \
+    --record "$out/ndi-source.csv" --label "$1" 2>&1) || true
+  log "  $line"
+}
 
 python3 "$repo/scripts/crash-test-report.py" png "$out/gfx/logo.png"
 sha=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$out/gfx/logo.png")
@@ -702,6 +722,7 @@ run_case() {
     sampler_pid=""
     return 1
   fi
+  ndi_check "case $name: bring-up"
   group=${name%%-*}
   if [ "$name" = idle ]; then
     # No event: one window of idle_s seconds, recorded like a round.
@@ -709,7 +730,15 @@ run_case() {
     vr0=$(unit_restarts notele-video@1.service)
     t0i=$(stamp)
     log "  case idle: ${idle_s} s with nothing happening"
-    sleep "$idle_s"
+    # In steps of at most 30 s, so an NDI run checks its sender through
+    # the window (a file run only waits).
+    left=$idle_s
+    while [ "$left" -gt 0 ]; do
+      st=$(( left < 30 ? left : 30 ))
+      sleep "$st"
+      left=$(( left - st ))
+      ndi_check "case idle: $(( idle_s - left )) s into the window"
+    done
     t1i=$(stamp)
     vp1=$(unit_pid notele-video@1.service)
     vr1=$(unit_restarts notele-video@1.service)
@@ -729,6 +758,7 @@ run_case() {
         echo "rounds_not_run $k" >> "$cdir/case.txt"
         break
       fi
+      ndi_check "case $name: before round $k"
       one_round "$name" "$k" "$cdir"
     done
   fi
@@ -741,6 +771,7 @@ run_case() {
     log "  case $name: waiting for the core to end its run ($(( t_end - SECONDS )) s) and write frames.csv"
     while [ ! -s "$cdir/report/frames.csv" ] && [ $SECONDS -lt $(( t_end + 90 )) ]; do sleep 1; done
   fi
+  ndi_check "case $name: end"
   sleep 2
   systemctl --user stop notele.target > /dev/null 2>&1 || true
   [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
@@ -754,6 +785,9 @@ run_case() {
   journalctl --user --since "@$(( $(date +%s) - SECONDS + t_start ))" -u notele-supervisor.service -o json \
     --no-pager > "$cdir/journal.json" 2> /dev/null || true
   [ -s "$cdir/report/frames.csv" ] || log "  case $name: no frames.csv (the analysis falls back to the sampler)"
+  # Every non-valid frame and the core's no-signal counter, not only ring
+  # misses (review B2): <case>/input-signal.txt and the log.
+  [ "$input" != ndi ] || log "  $(python3 "$repo/scripts/crash-test-ndi.py" signals "$cdir" 2>&1)"
   if [ "$trace" -eq 1 ]; then
     if [ -s "$cdir/input-trace.csv" ]; then
       local fargs=()
@@ -809,7 +843,11 @@ for c in $cases; do
 done
 
 rc=0
+ndi_check "before the report"
 python3 "$repo/scripts/crash-test-report.py" analyse "$out" || rc=$?
+# An NDI sender that died or stalled at any check makes the run INCOMPLETE
+# (review B2, D-069 f as amended): its verdict line goes last in summary.txt.
+python3 "$repo/scripts/crash-test-ndi.py" finalise "$out" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }
 cat "$out/summary.txt" 2> /dev/null | tee -a "$out/crash-test.log" || true
 if [ "$rc" -eq 0 ] && [ "$infra" -eq 1 ]; then rc=4; fi
 exit "$rc"
