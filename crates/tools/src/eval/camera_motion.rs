@@ -253,6 +253,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                     "inside_every_range": r.json["range_check"]["inside_every_range"],
                     "ranges_left": r.json["range_check"]["ranges_left"],
                     "ranges_at_edge": r.json["range_check"]["ranges_at_edge"],
+                    "ranges_unresolved": r.json["range_check"]["ranges_unresolved"],
                     "recovery": r.json["recovery"]["rows"],
                     "failed": r.json["recovery"]["failed"],
                 }));
@@ -946,7 +947,10 @@ fn report_json(
     let shimmer = match &q.shimmer {
         Some(s) => json!({
             "displacement_px": s.displacement_px,
-            "correlation_px": s.correlation_px,
+            "correlation_px": s.length(),
+            "correlation_below_px": s.length().is_none().then_some(s.resolution_px),
+            "correlation_reason": s.length().is_none().then_some(quantities::BELOW_RESOLUTION),
+            "correlation_resolution_px": s.resolution_px,
             "frequency_hz": q.shimmer_hz,
             "patches": s.patches,
             "frames": s.frames,
@@ -1206,21 +1210,25 @@ fn clip_summary(j: &Value) -> String {
     }
     s.push_str(&format!("  segments: {counts:?}\n"));
     s.push_str(&format!(
-        "  shake {} px RMS at {} Hz; shimmer {} px, L {} px, {} Hz; corrections drift mean {} px, peak {} px/s, creep {} %\n",
+        "  shake {} px RMS at {} Hz; shimmer {} px, L {}, {} Hz; corrections drift mean {} px, peak {} px/s, creep {} %\n",
         fmt_opt(&m["shake"]["rms_px"], 3),
         fmt_opt(&m["shake"]["frequency_hz"], 2),
         fmt_opt(&j["shimmer"]["displacement_px"], 3),
-        fmt_opt(&j["shimmer"]["correlation_px"], 0),
+        match j["shimmer"]["correlation_below_px"].as_f64() {
+            Some(b) => format!("< {b:.0} px (below resolution)"),
+            None => format!("{} px", fmt_opt(&j["shimmer"]["correlation_px"], 0)),
+        },
         fmt_opt(&j["shimmer"]["frequency_hz"], 2),
         fmt_opt(&m["corrections"]["drift_px_mean"], 2),
         fmt_opt(&m["corrections"]["peak_rate_px_s_mean"], 1),
         fmt_opt(&m["corrections"]["zoom_creep_pct_mean_abs"], 3),
     ));
     s.push_str(&format!(
-        "  range check: inside every range {}; left: {}; at edge: {}\n",
+        "  range check: inside every range {}; left: {}; at edge: {}; unresolved: {}\n",
         j["range_check"]["inside_every_range"],
         j["range_check"]["ranges_left"],
-        j["range_check"]["ranges_at_edge"]
+        j["range_check"]["ranges_at_edge"],
+        j["range_check"]["ranges_unresolved"]
     ));
     let r = &j["recovery"];
     if r["ran"].as_bool() == Some(true) {

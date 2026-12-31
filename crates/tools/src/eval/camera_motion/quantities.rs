@@ -924,13 +924,33 @@ pub const MIN_NEIGHBOUR_CORR: f64 = 0.15;
 pub struct ShimmerFit {
     /// Total 2D RMS of the point field, px.
     pub displacement_px: f64,
+    /// The fitted length (see [`ShimmerFit::length`]: below
+    /// `resolution_px` it is not a measurement).
     pub correlation_px: f64,
+    /// The report's resolution of the length (D-076 r): the patch side in
+    /// 1080p-equivalent px, which is also the separation bins' width. Below
+    /// it only the zero-separation bin carries the length (the first bin
+    /// past zero holds about exp(-42^2 / (2 20^2)) = 0.11 of the variance
+    /// for L = 20 px), so the fit returns about the patch scale.
+    pub resolution_px: f64,
     /// Separation bins: centre (px), pairs, empirical and fitted covariance
     /// one frame apart (sum over axes, px^2).
     pub bins: Vec<(f64, usize, f64, f64)>,
     pub patches: usize,
     pub frames: usize,
 }
+
+impl ShimmerFit {
+    /// The length, or `None` when the fit is below the report's resolution
+    /// (a length below the patch side is reported as below resolution,
+    /// never as a number).
+    pub fn length(&self) -> Option<f64> {
+        (self.correlation_px >= self.resolution_px).then_some(self.correlation_px)
+    }
+}
+
+/// The reason a length is not given.
+pub const BELOW_RESOLUTION: &str = "below the report's resolution: the patch side";
 
 /// The residual field of one framing: patch centres (1080p px) and, per
 /// frame, each patch's residual after an unweighted similarity fit over the
@@ -1245,6 +1265,7 @@ pub fn shimmer_fit(fields: &[ResidualField], patch_px: f64) -> Option<ShimmerFit
     Some(ShimmerFit {
         displacement_px: (2.0 * a).sqrt(),
         correlation_px: length,
+        resolution_px: bin_w,
         bins,
         patches,
         frames,

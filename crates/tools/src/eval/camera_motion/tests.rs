@@ -1248,3 +1248,78 @@ fn shimmer_length_is_recovered_against_the_realised_field() {
         assert_eq!(row["ok"], true, "seed {seed}: {row}");
     }
 }
+
+/// R6 (D-076 r): a shimmer length below the patch side (42 px here, the
+/// bins' width) is below the report's resolution: an L = 20 px field reads
+/// no number (a12aa81 gave the fit's raw value, about the patch scale), and
+/// recovery against the true field's length is ok as both below
+/// resolution. The L = 110 seeds above are unchanged.
+#[test]
+fn shimmer_length_below_the_patch_side_is_below_resolution() {
+    let dt = 1001.0 / 60000.0;
+    let s = Shimmer::draw(&mut draw_stream(4, 5), 0.75, 20.0, 2.75);
+    let fields = fields_of(&s, 2.75, 0.15, 4);
+    let fit = quantities::shimmer_fit(&fields, 42.0).unwrap();
+    assert_eq!(fit.resolution_px, 42.0);
+    assert!(
+        fit.correlation_px < fit.resolution_px,
+        "{}",
+        fit.correlation_px
+    );
+    assert_eq!(fit.length(), None, "raw {}", fit.correlation_px);
+    let truth = recovery::shimmer_length_truth(&fields, &s, dt, 42.0, &|_, c| Some(c)).unwrap();
+    let row = recovery::length_row(
+        Some(truth),
+        Some((fit.correlation_px, fit.resolution_px)),
+        true,
+        20.0,
+    );
+    assert_eq!(row["ok"], true, "{row}");
+    assert_eq!(row["both_below_resolution"], true, "{row}");
+    // One clearly above, the other below: fails as before.
+    let row = recovery::length_row(Some(110.0), Some((30.0, 42.0)), true, 110.0);
+    assert_eq!(row["ok"], false, "{row}");
+}
+
+/// R6 (D-076 r): the range check's length row is `unresolved` (not counted
+/// against inside_every_range, listed in ranges_unresolved) when the
+/// reading is below resolution and the range reaches below it; with the
+/// range's lo at or above the resolution it is `outside`.
+#[test]
+fn range_check_length_below_resolution_is_unresolved() {
+    let mut q = no_quantities();
+    q.shimmer = Some(quantities::ShimmerFit {
+        displacement_px: 0.75,
+        correlation_px: 30.0,
+        resolution_px: 42.0,
+        bins: vec![],
+        patches: 100,
+        frames: 100,
+    });
+    q.shimmer_hz = Some(2.75);
+    let model = OpcamModel::default_model().unwrap();
+    let r = recovery::range_check(&model, &q, None, 9.0);
+    let row = range_row(&r, "shimmer.correlation_px");
+    assert_eq!(row["verdict"], "unresolved", "{row}");
+    assert!(row["measured"].is_null());
+    assert_eq!(r["ranges_unresolved"][0]["key"], "shimmer.correlation_px");
+    assert!(
+        r["ranges_left"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["key"] != "shimmer.correlation_px")
+    );
+    let mut high = model.clone();
+    for p in &mut high.params {
+        if p.key() == "shimmer.correlation_px" {
+            p.lo = 50.0;
+        }
+    }
+    let r = recovery::range_check(&high, &q, None, 9.0);
+    assert_eq!(
+        range_row(&r, "shimmer.correlation_px")["verdict"],
+        "outside"
+    );
+    assert_eq!(r["ranges_unresolved"].as_array().unwrap().len(), 0);
+}

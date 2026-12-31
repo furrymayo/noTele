@@ -4,7 +4,10 @@
 //! **Range check** (a report, never an exit code): per judged row of the
 //! model file, the measured value, the range, the measurement margin and
 //! `inside`, `at_edge` (beyond `lo` or `hi` by no more than the margin),
-//! `outside` (beyond by more) or `unmeasured` with the reason. The margin
+//! `outside` (beyond by more), `unmeasured` with the reason, or (the
+//! shimmer length below the patch side when the range reaches below it)
+//! `unresolved`, which does not count against `inside_every_range`
+//! (D-076 r). The margin
 //! is the quantity's recovery tolerance ([`tolerance`]) at the bound it
 //! crosses, 0 for a row without one: a clip made at a range's edge must not
 //! read outside on measurement noise. Reframe offsets, framing widths and
@@ -188,6 +191,7 @@ pub fn range_check(
     let mut rows = Vec::new();
     let mut left = Vec::new();
     let mut at_edge = Vec::new();
+    let mut unresolved = Vec::new();
     for p in &model.params {
         if !p.judged {
             continue;
@@ -291,6 +295,28 @@ pub fn range_check(
                 q.shimmer.as_ref().map(|s| s.displacement_px),
                 Some("too few hold frames or patches".into()),
             ),
+            "shimmer.correlation_px"
+                if q.shimmer.as_ref().is_some_and(|s| {
+                    s.displacement_px >= SHIMMER_SHAPE_FROM_PX
+                        && s.length().is_none()
+                        && p.lo < s.resolution_px
+                }) =>
+            {
+                // Below resolution and the range reaches below it: the
+                // reading cannot say whether lo is met (D-076 r).
+                let below = q.shimmer.as_ref().map_or(0.0, |s| s.resolution_px);
+                let row = json!({
+                    "key": key, "row": p.row, "unit": p.unit, "range": [p.lo, p.hi],
+                    "measured": null,
+                    "below_px": below,
+                    "margin": null,
+                    "verdict": "unresolved",
+                    "reason": format!("{}: L < {below:.0} px, and the range's lo {} px is below that", quantities::BELOW_RESOLUTION, p.lo),
+                });
+                unresolved.push(json!({ "key": key, "below_px": below, "range": [p.lo, p.hi] }));
+                rows.push(row);
+                continue;
+            }
             "shimmer.correlation_px" | "shimmer.frequency_hz" => match &q.shimmer {
                 Some(s) if s.displacement_px >= SHIMMER_SHAPE_FROM_PX => (
                     if key.ends_with("correlation_px") {
@@ -346,6 +372,7 @@ pub fn range_check(
         "inside_every_range": left.is_empty(),
         "ranges_left": left,
         "ranges_at_edge": at_edge,
+        "ranges_unresolved": unresolved,
     })
 }
 
@@ -606,6 +633,39 @@ pub fn shimmer_length_truth(
         })
         .collect();
     quantities::shimmer_fit(&truth, patch_px).map(|s| s.correlation_px)
+}
+
+/// The shimmer length's recovery row (D-076 r): `max(measured, L_min)`
+/// against `max(truth, L_min)`, `L_min` the report's resolution (the patch
+/// side), within the unchanged tolerance; both below it is ok, labelled so.
+/// `measured` is `(fitted length, L_min)`.
+pub fn length_row(
+    truth: Option<f64>,
+    measured: Option<(f64, f64)>,
+    judged: bool,
+    nominal: f64,
+) -> Value {
+    let l_min = measured.map_or(0.0, |m| m.1);
+    let both_below = matches!((truth, measured), (Some(t), Some((m, l))) if t < l && m < l);
+    let mut row = tol_row(
+        "shimmer.correlation_px",
+        truth.map(|t| t.max(l_min)),
+        measured.map(|(m, l)| m.max(l)),
+        tol("shimmer.correlation_px").0,
+        tol("shimmer.correlation_px").1,
+        judged,
+        &format!(
+            "judged when the realised displacement is at least 0.2 px; generated: the length the same fit reads on the clip's true field at the same patches and frames (box patches, no matching noise; D-076 q); both compared as max(L, {l_min:.0} px), the report's resolution (D-076 r); nominal {nominal} px{}",
+            if both_below {
+                "; both below resolution"
+            } else {
+                ""
+            }
+        ),
+    );
+    row["resolution_px"] = json!(l_min);
+    row["both_below_resolution"] = json!(both_below);
+    row
 }
 
 /// The recovery check of one synth clip.
@@ -881,17 +941,13 @@ pub fn recover(
         let place = |fi: usize, c: (f64, f64)| m.frames.get(fi)?.sim.map(|p| p.apply(c.0, c.1));
         shimmer_length_truth(&q.shimmer_fields, s, m.dt, window, &place)
     });
-    rows.push(tol_row(
-        "shimmer.correlation_px",
+    rows.push(length_row(
         length_truth,
-        q.shimmer.as_ref().map(|s| s.correlation_px),
-        tol("shimmer.correlation_px").0,
-        tol("shimmer.correlation_px").1,
+        q.shimmer
+            .as_ref()
+            .map(|s| (s.correlation_px, s.resolution_px)),
         shape,
-        &format!(
-            "judged when the realised displacement is at least 0.2 px; generated: the length the same fit reads on the clip's true field at the same patches and frames (box patches, no matching noise; D-076 q); nominal {} px",
-            nominal("shimmer.correlation_px")
-        ),
+        nominal("shimmer.correlation_px"),
     ));
     rows.push(tol_row(
         "shimmer.frequency_hz",
