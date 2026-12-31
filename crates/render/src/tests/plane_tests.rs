@@ -10,9 +10,9 @@ use crate::image::{ImageStore, ImageTexels, local_to_point, texel_under_pixel};
 use crate::testimage::TestImage;
 use notele_core::camera::{CameraModel, Projection};
 use notele_core::field::{
-    FieldExtent, FieldModel, PlaneId, SurfaceModel, SurfacePlane, SurfaceRef,
+    FieldExtent, FieldModel, PlaneId, Surface, SurfaceModel, SurfacePlane, SurfaceRef,
 };
-use notele_core::geometry::{FieldPoint, ImagePoint, SurfacePoint};
+use notele_core::geometry::{FieldPoint, FieldRay, ImagePoint, NormalisedPoint, SurfacePoint};
 use notele_core::scene::{Anchor, AreaImage, Graphic, ImageId, Rgb709, Shape};
 
 /// T-PLANE: GPU texel placement against the `f64` ray-plane reference, px.
@@ -516,28 +516,90 @@ fn gpu_plane_pixels_beyond_the_horizon_are_never_painted() {
     }
 }
 
-/// Painted pixels of `layer` and how many of them have no front-side core
-/// `f64` hit on `plane` (`SurfacePlane::intersect`) through their centre.
+/// The plane tests' reference inverse where the core's has no root (review
+/// R5-B1; test-only, never a production API): bisection of
+/// `g(r) = r_d` over the frame's valid radius `[0, valid_radius()]`, where
+/// `g' >= MIN_RADIAL_SLOPE > 0` (the conditioned domain), or, when that is
+/// unbounded (g increases everywhere), over `[0, h]` doubled until
+/// `g(h) >= r_d`; the endpoint signs are checked, not assumed from a
+/// candidate (review R5-N1). `None` when `r_d` is beyond the valid radius.
+fn robust_undistort(cam: &CameraModel, px: ImagePoint) -> Option<NormalisedPoint> {
+    let k = cam.pose.distortion;
+    let f = cam.pose.ptz.focal_px;
+    let (x, y) = (
+        (px.u - cam.principal_point.u) / f,
+        (px.v - cam.principal_point.v) / f,
+    );
+    let rd = x.hypot(y);
+    if rd == 0.0 {
+        return Some(NormalisedPoint::new(0.0, 0.0));
+    }
+    let valid = cam.valid_radius();
+    let mut hi = if valid.is_finite() { valid } else { 1.0 };
+    let mut doublings = 0;
+    while !valid.is_finite() && k.distorted_radius(hi) < rd {
+        hi *= 2.0;
+        doublings += 1;
+        assert!(doublings < 128 && hi.is_finite(), "no bracket for rd {rd}");
+    }
+    let mut lo = 0.0;
+    assert!(
+        k.distorted_radius(lo) < rd,
+        "g(0) = 0 must be below rd {rd}"
+    );
+    if k.distorted_radius(hi) < rd {
+        return None;
+    }
+    for _ in 0..200 {
+        let m = 0.5 * (lo + hi);
+        if k.distorted_radius(m) < rd {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    let r = 0.5 * (lo + hi);
+    Some(NormalisedPoint::new(x * r / rd, y * r / rd))
+}
+
+/// The ray of `robust_undistort`.
+fn robust_pixel_ray(cam: &CameraModel, px: ImagePoint) -> Option<FieldRay> {
+    let n = robust_undistort(cam, px)?;
+    let dir = cam.rotation().apply_transpose([n.x, n.y, 1.0]);
+    Some(FieldRay {
+        origin: cam.centre(),
+        direction: notele_core::geometry::FieldVector::from_array(dir).normalised()?,
+    })
+}
+
+/// Painted pixels of `layer`, how many of them have no front-side hit on
+/// `plane` (`SurfacePlane::intersect`) through their centre, and how many
+/// of the painted ones the core inverse gave no ray for. The reference ray
+/// is the core's (`pixel_ray`); where the core has none (its Newton can
+/// cycle on strongly distorted pixels, R4-S1, outside MB-01) it is the
+/// test-only `robust_pixel_ray`; a pixel neither gives a front-side hit
+/// for counts as no hit.
 fn painted_without_a_hit(
     layer: &crate::draw::Layer,
     cam: &CameraModel,
     plane: &SurfacePlane,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let w = layer.raster.width as usize;
-    let (mut painted, mut no_hit) = (0usize, 0usize);
+    let (mut painted, mut no_hit, mut core_none) = (0usize, 0usize, 0usize);
     for (k, p) in layer.rgba.iter().enumerate() {
         if p[3] > 0.0 {
             painted += 1;
             let centre = ImagePoint::new((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
-            let hit = cam
-                .pixel_ray(centre)
-                .is_some_and(|ray| plane.intersect(&ray).is_some());
-            if !hit {
+            let ray = cam.pixel_ray(centre).or_else(|| {
+                core_none += 1;
+                robust_pixel_ray(cam, centre)
+            });
+            if !ray.is_some_and(|ray| plane.intersect(&ray).is_some()) {
                 no_hit += 1;
             }
         }
     }
-    (painted, no_hit)
+    (painted, no_hit, core_none)
 }
 
 /// Every shape of the horizon cases, an image area last, in plane
@@ -636,6 +698,7 @@ fn gpu_plane_horizon_subphases_never_paint_without_a_front_hit() {
     let r = FieldGraphicsRenderer::new(&g, raster).unwrap();
     let (mut worst, mut draws) = ((usize::MAX, String::new()), 0usize);
     let mut bad: Vec<String> = Vec::new();
+    let mut core_none = 0usize;
     let faces = [("wall", std::f64::consts::FRAC_PI_2), ("tilted", 0.63)];
     for ((face, tilt), (clearance, far)) in faces
         .into_iter()
@@ -700,7 +763,8 @@ fn gpu_plane_horizon_subphases_never_paint_without_a_front_hit() {
                             &store,
                         )
                         .unwrap();
-                    let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
+                    let (painted, no_hit, none) = painted_without_a_hit(&layer, &cam, &plane);
+                    core_none += none;
                     let what = format!("{face} {clearance} m base {base} delta {delta} {name}");
                     if no_hit > 0 {
                         bad.push(format!(
@@ -727,8 +791,9 @@ fn gpu_plane_horizon_subphases_never_paint_without_a_front_hit() {
         bad.join("\n")
     );
     eprintln!(
-        "horizon subphases: {draws} draws, 0 painted pixels without a front-side hit; \
-         fewest painted {} ({})",
+        "horizon subphases: {draws} draws, 0 painted pixels without a front-side hit \
+         ({core_none} painted where the core had no ray, robust reference); fewest painted \
+         {} ({})",
         worst.0, worst.1
     );
 }
@@ -799,9 +864,10 @@ fn gpu_plane_hits_keep_the_core_range_policy() {
                 }],
             )
             .unwrap();
-        let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
+        let (painted, no_hit, core_none) = painted_without_a_hit(&layer, &cam, &plane);
         eprintln!(
-            "{distance} m: {painted} painted, {no_hit} without a core hit; {:?}",
+            "{distance} m: {painted} painted, {no_hit} without a core hit ({core_none} core \
+             none, robust reference); {:?}",
             stats[0]
         );
         assert_eq!(no_hit, 0, "{distance} m: painted without a core hit");
@@ -1163,7 +1229,7 @@ fn gpu_plane_distorted_grazing_never_paints_without_a_front_hit() {
                     &store,
                 )
                 .unwrap();
-            let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
+            let (painted, no_hit, core_none) = painted_without_a_hit(&layer, &cam, &plane);
             // At 1 mm the whole face lies within a pixel of its horizon:
             // only edge ramps are painted and no pixel's ray meets the
             // image's rectangle, so the image area's floor is at 5 cm.
@@ -1173,7 +1239,10 @@ fn gpu_plane_distorted_grazing_never_paints_without_a_front_hit() {
                 _ => 100,
             };
             let what = format!("focal {focal} k2 {k2} {clearance} m {name}");
-            eprintln!("{what}: {painted} painted, {no_hit} without a hit");
+            eprintln!(
+                "{what}: {painted} painted, {no_hit} without a hit ({core_none} core none, \
+                 robust reference)"
+            );
             if no_hit > 0 || painted < floor {
                 bad.push(format!(
                     "{what}: {painted} painted (floor {floor}), {no_hit} with no front-side \
@@ -1227,6 +1296,7 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
     );
     area.anchor = on("wall", (0.0, 0.0), 0.0);
     let (mut cases, mut refused, mut painted_total, mut no_hit_total) = (Vec::new(), 0, 0, 0);
+    let mut core_none_total = 0usize;
     let mut bad: Vec<String> = Vec::new();
     let grid = [-0.2, 0.0, 0.3]
         .into_iter()
@@ -1263,7 +1333,8 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
                             }],
                         )
                         .unwrap();
-                    let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
+                    let (painted, no_hit, none) = painted_without_a_hit(&layer, &cam, &plane);
+                    core_none_total += none;
                     painted_total += painted;
                     no_hit_total += no_hit;
                     if no_hit > 0 {
@@ -1279,7 +1350,8 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
     }
     eprintln!(
         "lens sweep: {} accepted draws ({refused} profiles refused by the check), \
-         {painted_total} painted, {no_hit_total} without a front-side hit",
+         {painted_total} painted, {no_hit_total} without a front-side hit \
+         ({core_none_total} painted where the core had no ray, robust reference)",
         cases.len()
     );
     assert!(bad.is_empty(), "{}", bad.join("\n"));
@@ -1303,6 +1375,7 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
     let rc = FieldGraphicsRenderer::new(&cert, raster).unwrap();
     let (mut worst_err, mut worst_ratio, mut certified, mut uncertified) =
         (0.0f64, 0.0f64, 0usize, 0usize);
+    let mut reference_none = 0usize;
     let mut bad: Vec<String> = Vec::new();
     for cam in &cases {
         let (map, _) = rc
@@ -1330,10 +1403,11 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
             certified += 1;
             let centre = ImagePoint::new((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
             let err = f64::from(px[0]);
-            let Some(core) = cam.undistort(centre) else {
-                bad.push(format!(
-                    "{centre:?}: certified, but the core has no inverse"
-                ));
+            let Some(core) = cam.undistort(centre).or_else(|| {
+                reference_none += 1;
+                robust_undistort(cam, centre)
+            }) else {
+                bad.push(format!("{centre:?}: certified, but no reference inverse"));
                 continue;
             };
             let actual = (f64::from(px[1]) - core.x).hypot(f64::from(px[2]) - core.y);
@@ -1349,7 +1423,8 @@ fn gpu_plane_accepted_lens_sweep_agrees_with_the_core() {
     eprintln!(
         "lens sweep certificate: {certified} certified pixels inside the area, {uncertified} \
          refused as uncertified; largest coordinate error bound {worst_err:.3e}, largest \
-         actual error / bound {worst_ratio:.3}"
+         actual error / bound {worst_ratio:.3} ({reference_none} against the robust \
+         reference where the core had none)"
     );
     assert!(
         bad.is_empty(),
@@ -1527,9 +1602,10 @@ fn the_uploaded_lens_bracket_is_the_analysed_one() {
 /// k2 = -1 at the conditioned radius, focal 60 px, 192 x 108, principal
 /// point (96.1250001, 54.4999999), a wall 0..20 m seen from (20, -6, 10),
 /// an area over most of it with a 2 px ramp; the round-4 core returned no
-/// ray for four painted pixels: two whose twentieth update had converged,
-/// (28.5, 17.5) among them, and two where Newton cycles (now bisected). Every painted
-/// pixel has a core ray and a front-side core hit.
+/// ray for four painted pixels (its Newton converges on the last update,
+/// or cycles; R4-S1, outside MB-01: the core inverse is main's). Every
+/// painted pixel has a front-side hit under the reference: the core ray,
+/// or the test-only robust inverse where the core has none (counted).
 #[test]
 #[ignore = "needs a GPU adapter (lavapipe in CI)"]
 fn gpu_plane_paints_only_where_the_core_inverts() {
@@ -1584,9 +1660,138 @@ fn gpu_plane_paints_only_where_the_core_inverts() {
             }],
         )
         .unwrap();
-    let (painted, no_hit) = painted_without_a_hit(&layer, &cam, &plane);
-    eprintln!("core parity: {painted} painted, {no_hit} without a core ray or hit");
-    assert!(cam.pixel_ray(ImagePoint::new(28.5, 17.5)).is_some());
+    let (painted, no_hit, core_none) = painted_without_a_hit(&layer, &cam, &plane);
+    eprintln!(
+        "core parity: {painted} painted, {no_hit} without a front-side hit; {core_none} \
+         where the core had no ray (robust reference: all hits)"
+    );
+    // The core (main's inverse, unchanged by MB-01) has no root at
+    // (28.5, 17.5); the robust reference does, and it is a hit.
+    let px = ImagePoint::new(28.5, 17.5);
+    assert!(cam.pixel_ray(px).is_none());
+    assert!(robust_pixel_ray(&cam, px).is_some_and(|ray| plane.intersect(&ray).is_some()));
+    assert!(core_none >= 1);
     assert_eq!(no_hit, 0, "{painted} painted");
     assert!(painted > 15_000);
+}
+
+/// Review R5-B1 (MB-01 round 6): MB-01 leaves ground drawing's lens
+/// admission as it was. The review's ground scene: k1 = 0, k2 = 1, focal
+/// 1 px, valid radius 100, 192 x 108, looking straight down from 10 m at a
+/// 200 m image area. `main` refuses that frame (`NoViewRegion`: its core
+/// inverse leaves the view's border unsolved); a broader core inverse had
+/// admitted it, and the ground shader's eight-step Newton then sampled the
+/// image up to 110 m off. Required: either no drawing, or every painted
+/// pixel's texel within 0.05 px of the core reference. A control on a mild
+/// lens (focal 60 px, k2 = 0.05) draws with accurate texels.
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_ground_images_keep_mains_lens_admission() {
+    use crate::draw::DrawError;
+    use crate::image::local_under_pixel;
+    use notele_core::camera::RadialDistortion;
+    let g = gpu();
+    let img = TestImage::generate(1, 64, 64);
+    let mut store = ImageStore::new();
+    store
+        .insert(&g, ImageId(3), &ImageTexels::from_decoded(&img.decoded()))
+        .unwrap();
+    let raster = notele_core::geometry::ImageSize {
+        width: 192,
+        height: 108,
+    };
+    let r = FieldGraphicsRenderer::new(&g, raster).unwrap();
+    let ground = Anchor::Field {
+        origin: SurfacePoint::new(0.0, 0.0),
+        heading_rad: 0.0,
+        surface: SurfaceRef::Ground,
+    };
+    let mut gr = image_area(ground, [-100.0, 100.0, -100.0, 100.0]);
+    gr.style.edge_px = 2.0;
+    for (name, k, focal, valid, must_draw) in [
+        (
+            "review R5-B1",
+            RadialDistortion { k1: 0.0, k2: 1.0 },
+            1.0,
+            100.0,
+            false,
+        ),
+        (
+            "mild control",
+            RadialDistortion { k1: 0.0, k2: 0.05 },
+            60.0,
+            3.0,
+            true,
+        ),
+    ] {
+        let mut cam = aim(
+            FieldPoint::new(0.0, 0.0, 10.0),
+            FieldPoint::new(0.0, 0.0, 0.0),
+            focal,
+            0.0,
+        );
+        cam.raster = raster;
+        cam.principal_point = ImagePoint::new(96.0, 54.0);
+        cam.pose.distortion = k;
+        cam.max_valid_radius = valid;
+        let item = DrawItem {
+            graphic: &gr,
+            gain: 1.0,
+        };
+        let layer = match r.draw_with(&g, &cam, &SurfaceModel::Flat, &[item], &store) {
+            Err(DrawError::NoViewRegion) => {
+                assert!(!must_draw, "{name}: refused");
+                eprintln!("{name}: refused (NoViewRegion)");
+                continue;
+            }
+            other => other.unwrap().0,
+        };
+        let (map, _) = r
+            .draw_texel_map(&g, &cam, &SurfaceModel::Flat, &item, &store)
+            .unwrap();
+        let w = raster.width as usize;
+        let (mut accurate, mut wrong) = (0usize, 0usize);
+        for (i, p) in map.texels.iter().enumerate() {
+            if p[3] <= 0.0 || p[2] < 0.5 || layer.rgba[i][3] <= 0.0 {
+                continue;
+            }
+            let px = ImagePoint::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+            let local = SurfacePoint::new(
+                -100.0 + 200.0 * f64::from(p[0]) / 64.0,
+                100.0 - 200.0 * f64::from(p[1]) / 64.0,
+            );
+            let at = cam.project(SurfaceModel::Flat.point(local));
+            let core = local_under_pixel(&cam, &SurfaceModel::Flat, &ground, px);
+            if core.is_some() && at.is_some_and(|q| q.distance(px) <= TEXEL_LIMIT_PX) {
+                accurate += 1;
+            } else {
+                wrong += 1;
+            }
+        }
+        eprintln!("{name}: drawn, {accurate} painted texels accurate, {wrong} not");
+        assert_eq!(wrong, 0, "{name}: painted texels off their core reference");
+        if must_draw {
+            assert!(accurate > 5_000, "{name}: {accurate}");
+        }
+    }
+}
+
+/// Review R5-N2 (MB-01 round 6): `f32_at_or_below` rounds toward negative
+/// infinity and refuses what no `f32` at or below can represent faithfully:
+/// a value above `f32::MAX`, an infinity or a NaN.
+#[test]
+fn f32_at_or_below_rounds_down_and_refuses_beyond_the_f32_range() {
+    use crate::draw::f32_at_or_below;
+    let max = f64::from(f32::MAX);
+    assert_eq!(f32_at_or_below(max), Some(f32::MAX));
+    assert_eq!(f32_at_or_below(max * (1.0 + f64::EPSILON)), None);
+    assert_eq!(f32_at_or_below(2.0 * max), None);
+    assert_eq!(f32_at_or_below(f64::INFINITY), None);
+    assert_eq!(f32_at_or_below(f64::NAN), None);
+    assert_eq!(f32_at_or_below(1.0), Some(1.0));
+    assert_eq!(f32_at_or_below(0.0), Some(0.0));
+    for x in [0.1, 1.376_585_426_737_701_6, 0.099_999_9, 1e-30, -0.1] {
+        let y = f32_at_or_below(x).unwrap();
+        assert!(f64::from(y) <= x && f64::from(y.next_up()) > x, "{x}: {y}");
+    }
 }

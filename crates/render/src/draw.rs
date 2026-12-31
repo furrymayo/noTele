@@ -350,8 +350,13 @@ pub(crate) fn plane_lens(cam: &CameraModel) -> Option<[f32; 2]> {
 }
 
 /// The largest `f32` at or below `x` (round toward negative infinity);
-/// `None` for a non-finite `x` or one beyond the `f32` range.
-fn f32_at_or_below(x: f64) -> Option<f32> {
+/// `None` for a NaN, an infinity, or an `x` above `f32::MAX` or below
+/// `-f32::MAX` (refused, not saturated; review R5-N2).
+pub(crate) fn f32_at_or_below(x: f64) -> Option<f32> {
+    let max = f64::from(f32::MAX);
+    if !(x.is_finite() && (-max..=max).contains(&x)) {
+        return None;
+    }
     let y = x as f32;
     let y = if f64::from(y) > x { y.next_down() } else { y };
     y.is_finite().then_some(y)
