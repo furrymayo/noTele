@@ -456,7 +456,7 @@ On `SYN-BSB-OPCAM` it must recover the generated parameters within stated tolera
 | return spread (pan/tilt, zoom), against the realised offsets through the same estimator | 0.1 % of frame width or 10 % |
 | correction drift; peak rate; zoom creep, each delivery against its own truth (creep over the hold's frames) | 1 px or 10 %; 3 px/s or 15 %; 0.1 percentage point |
 | shake amplitude; frequency (from 0.3 px) | 0.15 px or 15 %; 0.5 Hz or 15 % |
-| shimmer displacement; correlation length and frequency (from 0.2 px) | 0.1 px or 25 %; 30 % or 15 px (D-076), 0.3 Hz or 25 % |
+| shimmer displacement; correlation length (against the length the same fit reads on the clip's own field) and frequency (from 0.2 px) | 0.1 px or 25 %; 30 % or 15 px (D-076), 0.3 Hz or 25 % |
 | segment labels on unambiguous frames | >= 95 % agreement |
 
 Recovery validates exactly the statistic each range-check row reports: a row taken over a set (deliveries, reframes between batters, framings) passes only when every element is within the tolerance (D-076 m).

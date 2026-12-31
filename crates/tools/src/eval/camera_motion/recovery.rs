@@ -25,7 +25,9 @@
 //! Generated values are the realised ones where the model draws (return
 //! offsets through the same spread estimator, shake and shimmer RMS over the
 //! same frames, each hold's delivery, the creep realised over the hold's own
-//! frames); frequencies and the correlation length are the model's
+//! frames); the shimmer's correlation length is the length the same fit
+//! reads on the clip's true field at the same patches and frames
+//! ([`shimmer_length_truth`], D-076 q); frequencies are the model's
 //! parameters. Tolerances (D-076, unchanged from the card):
 //!
 //! | quantity | bound |
@@ -70,6 +72,7 @@
 //! moves with both).
 
 use super::analyse::Measured;
+use super::quantities::{self, ResidualField};
 use super::register::par_map;
 use super::segment::{self, Label};
 use super::truth::ClipTruth;
@@ -78,6 +81,8 @@ use super::{
     spread,
 };
 use crate::synth::motion::model::OpcamModel;
+use crate::synth::motion::shimmer::Shimmer;
+use crate::synth::motion::similarity::Similarity;
 use serde_json::{Value, json};
 
 /// Per-frame tolerances.
@@ -521,6 +526,88 @@ pub fn correction_rows(
     ]
 }
 
+/// The shimmer length the report's fit reads on the clip's true field
+/// (D-076 q): the measured residual fields' patch sets, frames and matched
+/// patches, each patch's displacement the true field averaged over the
+/// patch's box (5 x 5 samples of side `patch_px`) at the patch's place in
+/// its frame (`place(frame, centre)`, the frame's measured pose), the same
+/// unweighted refit per frame, the same temporal mean removed per patch,
+/// and [`quantities::shimmer_fit`]. No matching noise and no texture. A
+/// random field of 128 modes, seen over a clip's few holds and one frame's
+/// patches, has its own covariance: this is the length the clip carries,
+/// as the return spread's generated value is its realised draws.
+pub fn shimmer_length_truth(
+    fields: &[ResidualField],
+    shimmer: &Shimmer,
+    dt: f64,
+    patch_px: f64,
+    place: &dyn Fn(usize, (f64, f64)) -> Option<(f64, f64)>,
+) -> Option<f64> {
+    let truth: Vec<ResidualField> = fields
+        .iter()
+        .map(|f| {
+            let mut res: Vec<Vec<Option<(f64, f64)>>> = Vec::with_capacity(f.res.len());
+            for (row, &fi) in f.res.iter().zip(&f.frames) {
+                let t = fi as f64 * dt;
+                let (mut src, mut dst, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+                for (j, v) in row.iter().enumerate() {
+                    if v.is_none() {
+                        continue;
+                    }
+                    let c = f.centres[j];
+                    let Some(p) = place(fi, c) else { continue };
+                    let mut d = [0.0; 2];
+                    for jj in 0..5 {
+                        for ii in 0..5 {
+                            let v = shimmer.at(
+                                p.0 + (f64::from(ii) - 2.0) * patch_px / 5.0,
+                                p.1 + (f64::from(jj) - 2.0) * patch_px / 5.0,
+                                t,
+                            );
+                            d[0] += v[0] / 25.0;
+                            d[1] += v[1] / 25.0;
+                        }
+                    }
+                    src.push(c);
+                    dst.push((c.0 - d[0], c.1 - d[1]));
+                    ids.push(j);
+                }
+                let mut out = vec![None; row.len()];
+                if let Some(s) = Similarity::fit_plain(&src, &dst) {
+                    for ((j, p), q) in ids.iter().zip(&src).zip(&dst) {
+                        let (x, y) = s.apply(p.0, p.1);
+                        out[*j] = Some((q.0 - x, q.1 - y));
+                    }
+                }
+                res.push(out);
+            }
+            for j in 0..f.centres.len() {
+                let vals: Vec<(f64, f64)> = res.iter().filter_map(|r| r[j]).collect();
+                if vals.is_empty() {
+                    continue;
+                }
+                let n = vals.len() as f64;
+                let mx = vals.iter().map(|v| v.0).sum::<f64>() / n;
+                let my = vals.iter().map(|v| v.1).sum::<f64>() / n;
+                for r in &mut res {
+                    if let Some(v) = r[j].as_mut() {
+                        v.0 -= mx;
+                        v.1 -= my;
+                    }
+                }
+            }
+            ResidualField {
+                centres: f.centres.clone(),
+                res,
+                frames: f.frames.clone(),
+                kappa: f.kappa,
+                rho1: f.rho1,
+            }
+        })
+        .collect();
+    quantities::shimmer_fit(&truth, patch_px).map(|s| s.correlation_px)
+}
+
 /// The recovery check of one synth clip.
 pub fn recover(
     t: &ClipTruth,
@@ -790,14 +877,21 @@ pub fn recover(
             nominal("shimmer.displacement_px")
         ),
     ));
+    let length_truth = track.and_then(|tr| tr.shimmer.as_ref()).and_then(|s| {
+        let place = |fi: usize, c: (f64, f64)| m.frames.get(fi)?.sim.map(|p| p.apply(c.0, c.1));
+        shimmer_length_truth(&q.shimmer_fields, s, m.dt, window, &place)
+    });
     rows.push(tol_row(
         "shimmer.correlation_px",
-        Some(nominal("shimmer.correlation_px")),
+        length_truth,
         q.shimmer.as_ref().map(|s| s.correlation_px),
         tol("shimmer.correlation_px").0,
         tol("shimmer.correlation_px").1,
         shape,
-        "judged when the realised displacement is at least 0.2 px",
+        &format!(
+            "judged when the realised displacement is at least 0.2 px; generated: the length the same fit reads on the clip's true field at the same patches and frames (box patches, no matching noise; D-076 q); nominal {} px",
+            nominal("shimmer.correlation_px")
+        ),
     ));
     rows.push(tol_row(
         "shimmer.frequency_hz",

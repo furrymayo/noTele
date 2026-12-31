@@ -410,6 +410,9 @@ pub struct Quantities {
     pub shimmer: Option<ShimmerFit>,
     pub shimmer_hz: Option<f64>,
     pub shimmer_spectrum: (Vec<f64>, Vec<f64>),
+    /// The residual fields the shimmer was fitted on (per hold: its patch
+    /// set, frames and which patches matched), for the recovery's truth.
+    pub shimmer_fields: Vec<ResidualField>,
     /// Per hold frame: (t, framing group, share of low-NCC patches).
     pub lighting: Vec<(f64, usize, f64)>,
 }
@@ -587,7 +590,7 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
         });
     }
     // Shimmer: per framing group, residuals of its hold frames.
-    let (shimmer, shimmer_hz, shimmer_spectrum) = shimmer_measure(m);
+    let (shimmer, shimmer_hz, shimmer_spectrum, shimmer_fields) = shimmer_measure(m);
     // Lighting drift: hold frames registered to their group's reference.
     let mut lighting = Vec::new();
     for (i, f) in m.frames.iter().enumerate() {
@@ -616,6 +619,7 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
         shimmer,
         shimmer_hz,
         shimmer_spectrum,
+        shimmer_fields,
         lighting,
     }
 }
@@ -630,7 +634,12 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
 /// patch), with the retained variance at the measured frequency applied to
 /// the model.
 /// The shimmer fit, its frequency and its spectrum (frequencies, power).
-type ShimmerResult = (Option<ShimmerFit>, Option<f64>, (Vec<f64>, Vec<f64>));
+type ShimmerResult = (
+    Option<ShimmerFit>,
+    Option<f64>,
+    (Vec<f64>, Vec<f64>),
+    Vec<ResidualField>,
+);
 
 fn shimmer_measure(m: &Measured) -> ShimmerResult {
     let k = 1920.0 / m.info.width as f64;
@@ -786,6 +795,7 @@ fn shimmer_measure(m: &Measured) -> ShimmerResult {
         quantities::shimmer_fit(&fields, patch_px),
         hz,
         (freqs, power),
+        fields,
     )
 }
 

@@ -431,6 +431,7 @@ fn no_quantities() -> Quantities {
         shimmer: None,
         shimmer_hz: None,
         shimmer_spectrum: (vec![], vec![]),
+        shimmer_fields: vec![],
         lighting: vec![],
     }
 }
@@ -1140,5 +1141,110 @@ fn registration_does_not_follow_the_seed_along_a_weak_direction() {
             s.tx,
             at.tx
         );
+    }
+}
+
+/// Residual fields of one shimmer field `s` over a 12 x 7 patch grid in
+/// two holds of 40 frames, box-averaged, with matching noise, through the
+/// report's refit and mean removal (as [`shimmer_fields`]).
+fn fields_of(s: &Shimmer, f: f64, noise: f64, seed: u64) -> Vec<ResidualField> {
+    let patch = 42.0;
+    let dt = 1001.0 / 60000.0;
+    let centres: Vec<(f64, f64)> = (0..7)
+        .flat_map(|j| (0..12).map(move |i| (150.0 + 84.0 * i as f64, 150.0 + 84.0 * j as f64)))
+        .collect();
+    let mut rng = draw_stream(seed, 6);
+    let mut out = Vec::new();
+    for hold in 0..3 {
+        let frames: Vec<usize> = (0..60).map(|n| hold * 150 + n).collect();
+        let mut res = Vec::new();
+        for &n in &frames {
+            let t = n as f64 * dt;
+            let dst: Vec<(f64, f64)> = centres
+                .iter()
+                .map(|&(x, y)| {
+                    let mut acc = [0.0; 2];
+                    for jj in 0..5 {
+                        for ii in 0..5 {
+                            let v = s.at(
+                                x + (f64::from(ii) - 2.0) * patch / 5.0,
+                                y + (f64::from(jj) - 2.0) * patch / 5.0,
+                                t,
+                            );
+                            acc[0] += v[0] / 25.0;
+                            acc[1] += v[1] / 25.0;
+                        }
+                    }
+                    let nx = noise * (rng.unit() - 0.5) * 12f64.sqrt();
+                    let ny = noise * (rng.unit() - 0.5) * 12f64.sqrt();
+                    (x - acc[0] + nx, y - acc[1] + ny)
+                })
+                .collect();
+            let sim = Similarity::fit_plain(&centres, &dst).unwrap();
+            res.push(
+                centres
+                    .iter()
+                    .zip(&dst)
+                    .map(|(p, q)| {
+                        let (x, y) = sim.apply(p.0, p.1);
+                        Some((q.0 - x, q.1 - y))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for j in 0..centres.len() {
+            let n = res.len() as f64;
+            let mx = res.iter().map(|r| r[j].unwrap().0).sum::<f64>() / n;
+            let my = res.iter().map(|r| r[j].unwrap().1).sum::<f64>() / n;
+            for r in &mut res {
+                let v = r[j].as_mut().unwrap();
+                v.0 -= mx;
+                v.1 -= my;
+            }
+        }
+        let times: Vec<f64> = frames.iter().map(|n| *n as f64 * dt).collect();
+        out.push(ResidualField {
+            centres: centres.clone(),
+            res,
+            frames,
+            kappa: quantities::retained_variance(&times, f),
+            rho1: quantities::lag_correlation(f, dt),
+        });
+    }
+    out
+}
+
+/// R5 (D-076 q): the shimmer length's generated value is the length the
+/// report's fit reads on the clip's own field, not the nominal L. A field of
+/// 128 random modes over a few holds and one frame's patches has its own
+/// covariance: at L = 110 px, field seed 2 reads 145.8 px (outside 30 % of
+/// 110) and its true field 143.1 px through the same patches and fit;
+/// seed 1 reads 103.4 and 103.2. With the truth both recover within 5 %;
+/// 13edb2f compared with 110 and failed seed 2.
+#[test]
+fn shimmer_length_is_recovered_against_the_realised_field() {
+    let dt = 1001.0 / 60000.0;
+    let (abs, rel) = recovery::tolerance("shimmer.correlation_px").unwrap();
+    for seed in [1u64, 2] {
+        let s = Shimmer::draw(&mut draw_stream(seed, 5), 0.75, 110.0, 2.75);
+        let fields = fields_of(&s, 2.75, 0.15, seed);
+        let meas = quantities::shimmer_fit(&fields, 42.0)
+            .unwrap()
+            .correlation_px;
+        let truth = recovery::shimmer_length_truth(&fields, &s, dt, 42.0, &|_, c| Some(c)).unwrap();
+        assert!(
+            (meas - truth).abs() <= 0.05 * truth,
+            "seed {seed}: {meas} vs {truth}"
+        );
+        let row = recovery::tol_row(
+            "shimmer.correlation_px",
+            Some(truth),
+            Some(meas),
+            abs,
+            rel,
+            true,
+            "",
+        );
+        assert_eq!(row["ok"], true, "seed {seed}: {row}");
     }
 }
