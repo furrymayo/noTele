@@ -5,16 +5,28 @@ HTTP request to `notele-control` with Companion's built-in **Generic: HTTP
 Requests** connection. No Companion module is written for this (docs/PLAN.md
 M5-10: "over Companion's generic HTTP actions"). Key positions follow the
 approved design, docs/design/UI.md §8: **TAKE key 8, OUT key 16, CLEAN key 32**
-on both pages, NORMAL key 31 and SEEN key 24 on page 2.
+on both pages, NORMAL key 31 and SEEN key 24 on page 2; the approved D-075
+operator design (D-079) adds the display keys **RT 7 and GPU 13 on page 2**
+and makes TAKE and SEEN show state (§3.1 to §3.4).
 
 Everything below is also reachable by `curl`; the panel adds nothing the API
 lacks. The API is described by `GET /api/v1/openapi.json` on the running
 process (OpenAPI 3.1, the authoritative list).
 
-Status: **the Companion/Stream Deck test is pending Caleb** (the card hands him
-the steps; the scripted equivalent, `scripts/api-smoke.sh --subset first-use`,
-drives the same five requests against the real video core, on its sim input
-and on a recorded clip, and passes).
+The panel is generated: `python3 scripts/companion-panel.py` writes
+`docs/control/notele-basketball.companionconfig` (a Companion 5.1 export, no
+token in it); `scripts/companion-panel-selftest.py` (in `scripts/ci-local.sh`)
+fails when the committed file is stale, when key 8's order drifts from
+control's `take()`, or when a token could be in it.
+
+Status: **the Stream Deck test on Caleb's own Companion is pending Caleb.** The
+scripted equivalent, `scripts/api-smoke.sh --subset first-use`, drives the
+same five requests against the real video core, on its sim input and on a
+recorded clip, and passes. The generated panel was run on Companion 5.1.3
+against a live control, core and render on the first-use workstation (card
+t_7df08679, docs/STATUS.md "t_7df08679"): every key-8 state, every key-7
+state and every key-13 state was reached by injecting the condition, and
+each key press was made through a Companion Satellite surface.
 
 ## 1. Run `notele-control`
 
@@ -80,15 +92,25 @@ notele-control --config control.toml           # serves until SIGINT/SIGTERM
 curl -s -H "Authorization: Bearer $(cat /path/to/control.token)" http://HOST:8750/health
 ```
 
-`/health` answers `{"status":"ok"|"alarm", "output":"normal"|"clean", "taken":N,
-"video_core_connected":…, "render_connected":…, "render_missed_pct":…,
-"gpu_mem_clock_mhz":…, "gpu_slow":…, "gpu_take_block":…, "rt_state":…, "rt_required":…,
-"rt_take_block":…}`. `rt_state` is the channel's real-time protection (D-075):
+`/health` answers `{"status":"ok"|"alarm", "revision":N, "uptime_ms":…,
+"output":"normal"|"clean", "show":name|null, "taken":N, "video_core_connected":…,
+"render_connected":…, "alarms":N, "alarms_red":N, "alarms_unseen":N,
+"render_missed_pct":…, "gpu_mem_clock_mhz":…, "gpu_slow":…, "gpu_take_block":…,
+"rt_state":…, "rt_required":…, "rt_take_block":…, "rt_took_out_at":…,
+"rt_core":…, "rt_core_required":…, "rt_render":…, "rt_render_required":…}`.
+`rt_state` is the channel's real-time protection (D-075):
 `unknown`, `off`, `starting`, `complete` or `incomplete`; `rt_take_block` is `null`, or
 the 409 code TAKE gets (`rt_incomplete`, `rt_starting`) while a required process is not
-`complete`. Alarm `rt_incomplete`: red when the core's or the render's required
-real-time protection is incomplete (TAKE refused, every graphic taken out), amber when
-it is not required. A show file for the floor
+`complete`. `rt_core` / `rt_render` are each process's own state (`null` before its
+first report) and `rt_core_required` / `rt_render_required` whether that process
+requires it (D-079 (c); `require` is per process, so `rt_required`, true when any
+report requires it, cannot say which). Alarm `rt_incomplete`: red when the core's or
+the render's required real-time protection is incomplete (TAKE refused, every graphic
+taken out), amber when it is not required. `rt_took_out_at` (control's clock, ms, or
+`null`) is set when that red state takes graphics out and stays set, with the amber
+alarm `rt_took_out`, after the protection is back: nothing goes back on air by itself.
+The next accepted TAKE, OUT, CLEAN, NORMAL or show load clears it (D-079 (a), (b)).
+A show file for the floor
 logo:
 
 ```toml
@@ -138,7 +160,33 @@ on tmpfs, is not trusted: restoring is off for that run (amber
 
 ## 2. Companion connection
 
-Companion 3.x. **Connections → Add connection → search "HTTP" → Generic: HTTP
+### 2.1 Import the generated panel (Companion 5.1)
+
+1. Companion **Import / Export → Import** `docs/control/notele-basketball.companionconfig`
+   (or regenerate it for your host first:
+   `python3 scripts/companion-panel.py --base-url http://HOST:8750/api/v1`). It
+   holds two pages (noTele LIVE, noTele ENGINEERING), one **Generic: HTTP
+   Requests** connection `noTele`, one interval trigger (`GET /health` every
+   1 s, Companion's shortest interval) and the variables below. Import into a
+   fresh page set: a full import replaces the pages it carries.
+2. **Connections → noTele**: set Base URL to `http://HOST:8750/api/v1` if you
+   did not regenerate (`HOST` = the machine running `notele-control`).
+3. **Variables → Custom Variables → `nt_token`**: set its *current value* to
+   the contents of the control's `token_file` (leave it empty on a loopback
+   bind with no `token_file`). It is persisted in Companion's own database, so
+   **a configuration exported from Companion after this carries the token:
+   keep those exports out of git.** The committed file is generated and its
+   `nt_token` is empty (the selftest checks it).
+
+Every request sends `{"Authorization": "Bearer ${$(custom:nt_token)}"}` as an
+*expression* header: Companion 5.1.3's generic-http does not expand
+`$(custom:…)` inside a plain header string (it sends the text). Companion
+expressions add with `+` numerically only, so the panel builds every text
+with template literals (`` `on air: ${…}` ``); keep that if you edit a key.
+
+### 2.2 By hand (any Companion version)
+
+**Connections → Add connection → search "HTTP" → Generic: HTTP
 Requests** (`generic-http`). Settings:
 
 | Field | Value |
@@ -156,39 +204,101 @@ Every action below is **Generic HTTP → POST** with:
 | Headers | `{"Authorization": "Bearer <token>"}` (omit on a loopback bind with no `token_file`) |
 
 Companion accepts headers as a JSON object; the token is read from the same
-file as the server's. Keep the Companion config export out of git (it carries
-the token).
+file as the server's. A hand-made panel has the static keys of §3 only; the
+state of §3.1 to §3.4 needs the generated panel.
 
 ## 3. Keys
 
 Page 1 (LIVE) and page 2 (ENGINEERING) carry TAKE, OUT and CLEAN in the same
 places (design §8). Page 1 keys for game state, digits and the per-graphic
-toggles come with M5-01/M5-02 and are not part of this set.
+toggles come with M5-01/M5-02 and are not part of this set. Key 29 on page 1
+goes to page 2, key 1 on page 2 back to page 1.
 
-| Key | Label | Request | Button colour (static) | Notes |
+| Key | Label | Request | Button colour | Notes |
 |---|---|---|---|---|
-| 8 | TAKE | `POST /take` | white text on dark | Takes every graphic of the show (the floor logo). Idempotent: a second press answers 200 with no change. Answers **409 `clean_on`** while emergency clean is on, and **409 `gpu_slow`** while the GPU watch measures the memory clock below the host's threshold (the message names the clock and says to start the GPU keep-alive, docs/RUNBOOK.md §2.8a), **409 `gpu_settling`** until the clock has held at or above it for `settle_ms` after the render (re)connected (the message gives the clock and how long to wait), and **409 `gpu_unread`** while the clock cannot be read; a graphic already on air stays on. |
+| 8 | TAKE | `POST /take` | by state, §3.1 | Takes every graphic of the show (the floor logo). Idempotent: a second press answers 200 with no change. Answers **409 `no_show`** with no show loaded, **409 `clean_on`** while emergency clean is on, **409 `rt_incomplete`** / **`rt_starting`** while a required process's real-time protection is incomplete / still starting (D-075), **409 `gpu_slow`** while the GPU watch measures the memory clock below the host's threshold (the message names the clock and says to start the GPU keep-alive, docs/RUNBOOK.md §2.8a), **409 `gpu_settling`** until the clock has held at or above it for `settle_ms` after the render (re)connected (the message gives the clock and how long to wait), and **409 `gpu_unread`** while the clock cannot be read; a graphic already on air stays on, except that control takes every graphic out itself on `rt_incomplete`. |
 | 16 | OUT | `POST /out` | grey | Every graphic out, with its fade. Idempotent. |
 | 32 | CLEAN | `POST /output/clean` | red | Emergency: `MIX_DISABLE` straight to the video core over its socket (works with the render down), every graphic out, mode `clean`. **Never refused**; the response's `video_core` field says `ok` or carries the error, and the `clean_on` alarm goes red. One press, no confirmation (design §4.7). |
-| 31 (page 2) | NORMAL | `POST /output/normal` | amber | Back to normal mix. Refused **503 `video_core_unavailable`** until the core confirms; refused **409 `superseded_by_clean`** if CLEAN is pressed before the core confirmed it (the later press wins: output stays clean); graphics stay out until TAKE (two deliberate actions, design §4.7). Set the key's **Press duration** so a 1 s hold fires it (Companion: button → "Press and hold" with a 1000 ms step), or leave it a plain press on the bench. |
-| 24 (page 2) | SEEN | `POST /alarms/ack` | blue | Acknowledges every alarm; the alarm count on the panel drops to 0. |
+| 31 (page 2) | NORMAL | `POST /output/normal` | amber | Back to normal mix. Refused **503 `video_core_unavailable`** until the core confirms; refused **409 `superseded_by_clean`** if CLEAN is pressed before the core confirmed it (the later press wins: output stays clean); graphics stay out until TAKE (two deliberate actions, design §4.7). Fires once the key has been held 1 s (a Companion "press and hold" step at 1000 ms, no action on the plain press). |
+| 24 (page 2) | SEEN | `POST /alarms/ack` | by state, §3.4 | Acknowledges every alarm; the unseen count drops to 0. |
+| 7 (page 2) | RT | none (display) | §3.2 | Real-time protection, per process. |
+| 13 (page 2) | GPU | none (display) | §3.3 | The GPU watch. |
 
-Optional display keys (no request): Companion's **Generic HTTP → GET** action
-with "store result in a custom variable" against `/health` every 1–2 s, then a
-button text of `$(custom:health)`. Live feedback colours (red ON AIR, flashing
-CLEAN) are M5-08's job; this card documents polling only, as the plan says.
+The state keys read one `GET /health` a second into the custom variable
+`nt_health`; expression variables (`nt_k8`, `nt_k7`, `nt_k13`, `nt_k24` …)
+pick each key's row, first match wins. **NO CONTROL** (dark, grey outline,
+on every state key): no answer has moved `/health`'s `uptime_ms` for 3 s
+(`nt_fresh`: control down, hung or unreachable, or the poll failing), so
+nothing else on the key can be trusted. Words follow the
+approved design (Caleb's Q1: "RT FAULT" on keys).
 
-**GPU SLOW key (recommended on the first-use workstation).** Poll `/health`
-as above into a variable and show `gpu_slow`, `gpu_mem_clock_mhz`,
-`gpu_take_block` and `render_missed_pct` on one display key. `gpu_slow: true`
-(alarm `gpu_slow`, red) means the render cannot keep up and the logo will keep
-vanishing; `render_missed_pct` above 5 (alarm `render_degraded`: that share of
-frames went out without graphics, whether not taken, late or degraded) means
-it already is. `gpu_take_block` is `null` when the GPU watch allows TAKE,
-otherwise the 409 code TAKE would get (`gpu_settling` for the first
-`settle_ms` after the render starts).
-What to do is in the alarm's message and docs/RUNBOOK.md §2.8a. Both alarms
-also count in `alarms_red` and turn `status` to `alarm`.
+### 3.1 Key 8 TAKE: why TAKE would be refused, before it is pressed
+
+The order is control's own `take()` order (the selftest checks it against
+`crates/api/src/state.rs`):
+
+| # | When | Key (bg / line 1 / line 2 / line 3) |
+|---|---|---|
+| 1 | no answer / stale | dark / TAKE / NO CONTROL (red) / keys do nothing |
+| 2 | `show` null | dim / TAKE / NO SHOW (red) / load a show |
+| 3 | `output` = clean | flashing red / CLEAN IS ON / TAKE refused / NORMAL p2 (hold) |
+| 4 | `rt_take_block` = `rt_incomplete` | dim / TAKE / RT FAULT (red) / graphics out · eng. |
+| 5 | `rt_take_block` = `rt_starting` | dim / TAKE / STARTING (amber) / wait a moment, or **on air: N** while `taken` > 0 (rayleigh's B2: a restored take can be on air during start-up) |
+| 6 | `gpu_take_block` = `gpu_slow` | dim / TAKE / GPU SLOW (red) / on air stays on |
+| 7 | `gpu_take_block` = `gpu_unread` | dim / TAKE / GPU UNREAD (red) / tell engineering |
+| 8 | `gpu_take_block` = `gpu_settling` | dim / TAKE / GPU SETTLING (amber) / wait a moment |
+| 9 | `rt_took_out_at` set | white / TAKE / RT BACK (amber) / press: graphics in |
+| 10 | `taken` > 0 | white / TAKE / ON AIR (red) / on air: N |
+| 11 | otherwise | white / TAKE / ready (green) / on air: 0 |
+
+RT says "graphics out" (control took them out), GPU says "on air stays on"
+(only a new TAKE is refused). Nothing goes back on air by itself after an RT
+fault (Caleb's Q2): row 9 holds until the operator's next TAKE, OUT, CLEAN,
+NORMAL or show load. When real-time protection is not required, TAKE is
+unchanged (Q3): no row, the key reads ready, key 7 reads UNPROTECTED. A
+refused press still goes to control; the 409 changes nothing.
+
+### 3.2 Key 7 RT (page 2)
+
+| When | Line 2 | Line 3 |
+|---|---|---|
+| `rt_take_block` = `rt_incomplete` | FAULT (red) | per process |
+| `rt_take_block` = `rt_starting`, or `rt_state` = starting | STARTING (amber) | per process |
+| `rt_state` = incomplete, `rt_take_block` null | UNPROTECTED (amber) | not required here |
+| `rt_state` = off | OFF (grey) | not configured |
+| `rt_state` = unknown | NO REPORT (grey) | per process |
+| `rt_state` = complete | PROTECTED (green) | per process |
+
+Per process: `core ✓ · render ✓`, from `rt_core` / `rt_render` (✓ complete,
+… starting, ✕ incomplete, – off, ? no report yet). Red FAULT comes from
+`rt_take_block`, never from `rt_required` (rayleigh's B1): `require` is per
+process, and with the core not required and the render required, a refused
+core is amber UNPROTECTED and TAKE goes through.
+
+### 3.3 Key 13 GPU (page 2)
+
+| When | Line 2 | Line 3 |
+|---|---|---|
+| `gpu_slow` true | the clock, e.g. `810 MHz` (red) | SLOW · tell eng. |
+| `gpu_take_block` = `gpu_unread` | UNREAD (red) | tell engineering |
+| `gpu_take_block` = `gpu_settling` | the clock (amber) | settling |
+| no clock reading (`gpu_mem_clock_mhz` null; no `[gpu]` watch) | NO WATCH (grey) | |
+| otherwise | the clock (green) | `frames ok`, or `missed N %` while `render_missed_pct` > 0 |
+
+`gpu_slow: true` (alarm `gpu_slow`, red) means the render cannot keep up and
+the logo will keep vanishing; `render_missed_pct` above 5 (alarm
+`render_degraded`: that share of frames went out without graphics, whether
+not taken, late or degraded) means it already is. What to do is in the
+alarm's message and docs/RUNBOOK.md §2.8a. Both alarms also count in
+`alarms_red` and turn `status` to `alarm`.
+
+### 3.4 Key 24 SEEN (page 2)
+
+Red while a red alarm is open (`alarms_red` > 0), amber while only amber ones
+are (`alarms` > 0), grey with none (`0 alarms`); line 2 is the unseen count
+(`N new`).
+The press acknowledges every alarm (`POST /alarms/ack`); the colour stays
+until the alarms themselves clear.
 
 ## 4. Try it (bench, no camera)
 

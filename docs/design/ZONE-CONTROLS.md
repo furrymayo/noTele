@@ -465,3 +465,36 @@ Caleb approved the layout ("approved") with every recommendation of §8 as writt
 Recorded with the approval: Caleb's answer to revised Q22 (2026-12-30, "3 in", D-078) sets the zone's wrong-graphic limit to **3 in**, the logos' and the court's, reviewed on the deployment clips' numbers. Where §4 and §7 above say "possibly the 1.5 in limit (revised Q22)", the limit is now 3 in; availability is still reported at both 1.5 in and 3 in until that review.
 
 The eleven proposals of §6 (P1 to P11) are inputs to MB-05, which accepts each or answers it with a recorded reason (docs/PLAN.md MB-05, "Inputs").
+
+## Amendment: RT and GPU rows (approved, Caleb 2026-12-31; D-079 (e))
+
+ZONE IN is a per-graphic take, and control refuses it for real-time protection
+(D-075) and the GPU watch (D-058) as it refuses the global TAKE; rev 2 above
+has no rows for those, so key 8 would read READY while IN is refused. Caleb
+approved usopp's D-075 operator design ("approved", relayed by rayleigh on card
+t_b21d4f21), which amends this layout as follows. **Recorded for MB-05 to
+build; nothing of it is built yet** (the basketball keys of the same design are,
+card t_7df08679).
+
+**Evaluation order (replaces §4.1's list):** NO CONTROL › CLEAN › ON AIR ›
+**RT FAULT › STARTING › GPU SLOW › GPU UNREAD › GPU SETTLING** › NO BATTER ›
+the gate rows of §4.2 › catch-all. **RT BACK** replaces line 2 only where the
+gate row would read READY. ON AIR stays above the new rows: under STARTING or
+a GPU refusal what is on air stays on and must read red; under RT FAULT nothing
+is on air (control has taken it out).
+
+| Row | When (`/health`) | Key 8 (bg / line 1 / line 2 / line 3) | Key 15 ZONE STATUS |
+|---|---|---|---|
+| R1 | `rt_take_block` = `rt_incomplete` | dim / ZONE IN / RT FAULT (red) / zone out · eng. | RT fault / zone taken out / tell engineering |
+| R2 | `rt_take_block` = `rt_starting` | dim / ZONE IN / STARTING (amber) / wait a moment | Starting up / IN in a moment |
+| R3 | `gpu_take_block` = `gpu_slow` | dim / ZONE IN / GPU SLOW (red) | GPU too slow / IN refused / on air stays on |
+| R4 | `gpu_take_block` = `gpu_unread` | dim / ZONE IN / GPU UNREAD (red) | GPU not read / IN refused / tell engineering |
+| R5 | `gpu_take_block` = `gpu_settling` | dim / ZONE IN / GPU SETTLING (amber) / about N s | GPU settling / IN in about N s |
+| R6 | `rt_took_out_at` set (the latch) | grey / ZONE IN / RT BACK (amber) / IN shows it | RT back / zone was taken out / press IN |
+
+Page 2 key 7 (free on this layout) is the same RT display key as basketball's
+(docs/control/COMPANION.md §3.2: PROTECTED, STARTING, FAULT, UNPROTECTED, OFF,
+NO REPORT, with core and render per process); the SEEN key takes the same
+colours (red while a red alarm is open, amber for amber only). Key 13 GPU is
+already on this layout. Red FAULT comes from `rt_take_block`, never from
+`rt_required` (rayleigh's B1: `require` is per process).

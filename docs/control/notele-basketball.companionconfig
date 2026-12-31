@@ -1,0 +1,4329 @@
+{
+ "version": 12,
+ "type": "full",
+ "companionBuild": "5.1.3+10036-stable-93ea3fa61c",
+ "pages": {
+  "1": {
+   "id": "noteleBasketballPage1",
+   "name": "noTele LIVE",
+   "controls": {
+    "0": {
+     "7": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 1776929 : ($(expression:nt_k8) == 'noshow' ? 2764083 : ($(expression:nt_k8) == 'clean' ? ($(internal:time_unix) % 2 == 0 ? 13111342 : 7997980) : ($(expression:nt_k8) == 'rtfault' ? 2764083 : ($(expression:nt_k8) == 'rtstart' ? 2764083 : ($(expression:nt_k8) == 'gpuslow' ? 2764083 : ($(expression:nt_k8) == 'gpuunread' ? 2764083 : ($(expression:nt_k8) == 'gpusettle' ? 2764083 : ($(expression:nt_k8) == 'rtback' ? 15330543 : ($(expression:nt_k8) == 'onair' ? 15330543 : ($(expression:nt_k8) == 'ready' ? 15330543 : (1776929)))))))))))",
+          "isExpression": true
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 3 : ($(expression:nt_k8) == 'noshow' ? 0 : ($(expression:nt_k8) == 'clean' ? 0 : ($(expression:nt_k8) == 'rtfault' ? 0 : ($(expression:nt_k8) == 'rtstart' ? 0 : ($(expression:nt_k8) == 'gpuslow' ? 0 : ($(expression:nt_k8) == 'gpuunread' ? 0 : ($(expression:nt_k8) == 'gpusettle' ? 0 : ($(expression:nt_k8) == 'rtback' ? 0 : ($(expression:nt_k8) == 'onair' ? 0 : ($(expression:nt_k8) == 'ready' ? 0 : (0)))))))))))",
+          "isExpression": true
+         },
+         "borderColor": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 8947848 : ($(expression:nt_k8) == 'noshow' ? 0 : ($(expression:nt_k8) == 'clean' ? 0 : ($(expression:nt_k8) == 'rtfault' ? 0 : ($(expression:nt_k8) == 'rtstart' ? 0 : ($(expression:nt_k8) == 'gpuslow' ? 0 : ($(expression:nt_k8) == 'gpuunread' ? 0 : ($(expression:nt_k8) == 'gpusettle' ? 0 : ($(expression:nt_k8) == 'rtback' ? 0 : ($(expression:nt_k8) == 'onair' ? 0 : ($(expression:nt_k8) == 'ready' ? 0 : (0)))))))))))",
+          "isExpression": true
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 3,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 27,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 'TAKE' : ($(expression:nt_k8) == 'noshow' ? 'TAKE' : ($(expression:nt_k8) == 'clean' ? 'CLEAN IS ON' : ($(expression:nt_k8) == 'rtfault' ? 'TAKE' : ($(expression:nt_k8) == 'rtstart' ? 'TAKE' : ($(expression:nt_k8) == 'gpuslow' ? 'TAKE' : ($(expression:nt_k8) == 'gpuunread' ? 'TAKE' : ($(expression:nt_k8) == 'gpusettle' ? 'TAKE' : ($(expression:nt_k8) == 'rtback' ? 'TAKE' : ($(expression:nt_k8) == 'onair' ? 'TAKE' : ($(expression:nt_k8) == 'ready' ? 'TAKE' : ('TAKE')))))))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 15263976 : ($(expression:nt_k8) == 'noshow' ? 9080728 : ($(expression:nt_k8) == 'clean' ? 16777215 : ($(expression:nt_k8) == 'rtfault' ? 9080728 : ($(expression:nt_k8) == 'rtstart' ? 9080728 : ($(expression:nt_k8) == 'gpuslow' ? 9080728 : ($(expression:nt_k8) == 'gpuunread' ? 9080728 : ($(expression:nt_k8) == 'gpusettle' ? 9080728 : ($(expression:nt_k8) == 'rtback' ? 724240 : ($(expression:nt_k8) == 'onair' ? 724240 : ($(expression:nt_k8) == 'ready' ? 724240 : (15263976)))))))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 80,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 31,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 36,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 'NO CONTROL' : ($(expression:nt_k8) == 'noshow' ? 'NO SHOW' : ($(expression:nt_k8) == 'clean' ? 'TAKE refused' : ($(expression:nt_k8) == 'rtfault' ? 'RT FAULT' : ($(expression:nt_k8) == 'rtstart' ? 'STARTING' : ($(expression:nt_k8) == 'gpuslow' ? 'GPU SLOW' : ($(expression:nt_k8) == 'gpuunread' ? 'GPU UNREAD' : ($(expression:nt_k8) == 'gpusettle' ? 'GPU SETTLING' : ($(expression:nt_k8) == 'rtback' ? 'RT BACK' : ($(expression:nt_k8) == 'onair' ? 'ON AIR' : ($(expression:nt_k8) == 'ready' ? 'ready' : ('')))))))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 16739179 : ($(expression:nt_k8) == 'noshow' ? 16739179 : ($(expression:nt_k8) == 'clean' ? 16777215 : ($(expression:nt_k8) == 'rtfault' ? 16739179 : ($(expression:nt_k8) == 'rtstart' ? 16765773 : ($(expression:nt_k8) == 'gpuslow' ? 16739179 : ($(expression:nt_k8) == 'gpuunread' ? 16739179 : ($(expression:nt_k8) == 'gpusettle' ? 16765773 : ($(expression:nt_k8) == 'rtback' ? 10119680 : ($(expression:nt_k8) == 'onair' ? 13111342 : ($(expression:nt_k8) == 'ready' ? 2067003 : (16777215)))))))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 85,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text2",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 68,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 29,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 'keys do nothing' : ($(expression:nt_k8) == 'noshow' ? 'load a show' : ($(expression:nt_k8) == 'clean' ? 'NORMAL p2 (hold)' : ($(expression:nt_k8) == 'rtfault' ? 'graphics out · eng.' : ($(expression:nt_k8) == 'rtstart' ? jsonpath($(custom:nt_health), '$.taken') > 0 ? $(expression:nt_onair) : 'wait a moment' : ($(expression:nt_k8) == 'gpuslow' ? 'on air stays on' : ($(expression:nt_k8) == 'gpuunread' ? 'tell engineering' : ($(expression:nt_k8) == 'gpusettle' ? 'wait a moment' : ($(expression:nt_k8) == 'rtback' ? 'press: graphics in' : ($(expression:nt_k8) == 'onair' ? $(expression:nt_onair) : ($(expression:nt_k8) == 'ready' ? $(expression:nt_onair) : ('')))))))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 15263976 : ($(expression:nt_k8) == 'noshow' ? 9080728 : ($(expression:nt_k8) == 'clean' ? 16777215 : ($(expression:nt_k8) == 'rtfault' ? 16757680 : ($(expression:nt_k8) == 'rtstart' ? 9080728 : ($(expression:nt_k8) == 'gpuslow' ? 9080728 : ($(expression:nt_k8) == 'gpuunread' ? 9080728 : ($(expression:nt_k8) == 'gpusettle' ? 9080728 : ($(expression:nt_k8) == 'rtback' ? 724240 : ($(expression:nt_k8) == 'onair' ? 724240 : ($(expression:nt_k8) == 'ready' ? 724240 : (16777215)))))))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": "TAKE: line 2 says why control would refuse it (D-079, design d075-rt-alarm 2.1)"
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000001",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/take",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     }
+    },
+    "1": {
+     "7": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": 4869975,
+          "isExpression": false
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderColor": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 8,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 48,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "OUT",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 58,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 34,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "all graphics",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 70,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": ""
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000002",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/out",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     }
+    },
+    "3": {
+     "7": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": 13111342,
+          "isExpression": false
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderColor": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "CLEAN",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 34,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 58,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 34,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 70,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": "Emergency: never refused, one press"
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000003",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/output/clean",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     },
+     "4": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": 2831168,
+          "isExpression": false
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderColor": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "PAGE 2 ▸",
+          "isExpression": false
+         },
+         "color": {
+          "value": 13621478,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 34,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 58,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 34,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "",
+          "isExpression": false
+         },
+         "color": {
+          "value": 13621478,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 70,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": ""
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000004",
+           "definitionId": "set_page",
+           "connectionId": "internal",
+           "options": {
+            "surfaceId": {
+             "value": "self",
+             "isExpression": false
+            },
+            "page": {
+             "value": 2,
+             "isExpression": false
+            }
+           },
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     }
+    }
+   },
+   "gridSize": {
+    "minColumn": 0,
+    "maxColumn": 7,
+    "minRow": 0,
+    "maxRow": 3
+   },
+   "pageVariables": []
+  },
+  "2": {
+   "id": "noteleBasketballPage2",
+   "name": "noTele ENGINEERING",
+   "controls": {
+    "0": {
+     "0": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": 2831168,
+          "isExpression": false
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderColor": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "◀ PAGE 1",
+          "isExpression": false
+         },
+         "color": {
+          "value": 13621478,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 34,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 58,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 34,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "",
+          "isExpression": false
+         },
+         "color": {
+          "value": 13621478,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 70,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": ""
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000005",
+           "definitionId": "set_page",
+           "connectionId": "internal",
+           "options": {
+            "surfaceId": {
+             "value": "self",
+             "isExpression": false
+            },
+            "page": {
+             "value": 1,
+             "isExpression": false
+            }
+           },
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     },
+     "6": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": "$(expression:nt_k7) == 'noctl' ? 1776929 : ($(expression:nt_k7) == 'ok' ? 1119000 : ($(expression:nt_k7) == 'start' ? 1119000 : ($(expression:nt_k7) == 'fault' ? 1119000 : ($(expression:nt_k7) == 'amber' ? 1119000 : ($(expression:nt_k7) == 'off' ? 1119000 : ($(expression:nt_k7) == 'unk' ? 1119000 : (1776929)))))))",
+          "isExpression": true
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": "$(expression:nt_k7) == 'noctl' ? 3 : ($(expression:nt_k7) == 'ok' ? 0 : ($(expression:nt_k7) == 'start' ? 0 : ($(expression:nt_k7) == 'fault' ? 0 : ($(expression:nt_k7) == 'amber' ? 0 : ($(expression:nt_k7) == 'off' ? 0 : ($(expression:nt_k7) == 'unk' ? 0 : (0)))))))",
+          "isExpression": true
+         },
+         "borderColor": {
+          "value": "$(expression:nt_k7) == 'noctl' ? 8947848 : ($(expression:nt_k7) == 'ok' ? 0 : ($(expression:nt_k7) == 'start' ? 0 : ($(expression:nt_k7) == 'fault' ? 0 : ($(expression:nt_k7) == 'amber' ? 0 : ($(expression:nt_k7) == 'off' ? 0 : ($(expression:nt_k7) == 'unk' ? 0 : (0)))))))",
+          "isExpression": true
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 3,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 27,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "RT",
+          "isExpression": false
+         },
+         "color": {
+          "value": 14082815,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 80,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 31,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 36,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k7) == 'noctl' ? 'NO CONTROL' : ($(expression:nt_k7) == 'ok' ? 'PROTECTED' : ($(expression:nt_k7) == 'start' ? 'STARTING' : ($(expression:nt_k7) == 'fault' ? 'FAULT' : ($(expression:nt_k7) == 'amber' ? 'UNPROTECTED' : ($(expression:nt_k7) == 'off' ? 'OFF' : ($(expression:nt_k7) == 'unk' ? 'NO REPORT' : ('')))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k7) == 'noctl' ? 16739179 : ($(expression:nt_k7) == 'ok' ? 6022013 : ($(expression:nt_k7) == 'start' ? 16765773 : ($(expression:nt_k7) == 'fault' ? 16739179 : ($(expression:nt_k7) == 'amber' ? 16765773 : ($(expression:nt_k7) == 'off' ? 10134445 : ($(expression:nt_k7) == 'unk' ? 10134445 : (16777215)))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 85,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text2",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 68,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 29,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k7) == 'noctl' ? '' : ($(expression:nt_k7) == 'ok' ? $(expression:nt_rtproc) : ($(expression:nt_k7) == 'start' ? $(expression:nt_rtproc) : ($(expression:nt_k7) == 'fault' ? $(expression:nt_rtproc) : ($(expression:nt_k7) == 'amber' ? 'not required here' : ($(expression:nt_k7) == 'off' ? 'not configured' : ($(expression:nt_k7) == 'unk' ? $(expression:nt_rtproc) : ('')))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k7) == 'noctl' ? 14082815 : ($(expression:nt_k7) == 'ok' ? 14082815 : ($(expression:nt_k7) == 'start' ? 14082815 : ($(expression:nt_k7) == 'fault' ? 16757680 : ($(expression:nt_k7) == 'amber' ? 14082815 : ($(expression:nt_k7) == 'off' ? 14082815 : ($(expression:nt_k7) == 'unk' ? 14082815 : (16777215)))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": "RT display key (no request)"
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     },
+     "7": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 1776929 : ($(expression:nt_k8) == 'noshow' ? 2764083 : ($(expression:nt_k8) == 'clean' ? ($(internal:time_unix) % 2 == 0 ? 13111342 : 7997980) : ($(expression:nt_k8) == 'rtfault' ? 2764083 : ($(expression:nt_k8) == 'rtstart' ? 2764083 : ($(expression:nt_k8) == 'gpuslow' ? 2764083 : ($(expression:nt_k8) == 'gpuunread' ? 2764083 : ($(expression:nt_k8) == 'gpusettle' ? 2764083 : ($(expression:nt_k8) == 'rtback' ? 15330543 : ($(expression:nt_k8) == 'onair' ? 15330543 : ($(expression:nt_k8) == 'ready' ? 15330543 : (1776929)))))))))))",
+          "isExpression": true
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 3 : ($(expression:nt_k8) == 'noshow' ? 0 : ($(expression:nt_k8) == 'clean' ? 0 : ($(expression:nt_k8) == 'rtfault' ? 0 : ($(expression:nt_k8) == 'rtstart' ? 0 : ($(expression:nt_k8) == 'gpuslow' ? 0 : ($(expression:nt_k8) == 'gpuunread' ? 0 : ($(expression:nt_k8) == 'gpusettle' ? 0 : ($(expression:nt_k8) == 'rtback' ? 0 : ($(expression:nt_k8) == 'onair' ? 0 : ($(expression:nt_k8) == 'ready' ? 0 : (0)))))))))))",
+          "isExpression": true
+         },
+         "borderColor": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 8947848 : ($(expression:nt_k8) == 'noshow' ? 0 : ($(expression:nt_k8) == 'clean' ? 0 : ($(expression:nt_k8) == 'rtfault' ? 0 : ($(expression:nt_k8) == 'rtstart' ? 0 : ($(expression:nt_k8) == 'gpuslow' ? 0 : ($(expression:nt_k8) == 'gpuunread' ? 0 : ($(expression:nt_k8) == 'gpusettle' ? 0 : ($(expression:nt_k8) == 'rtback' ? 0 : ($(expression:nt_k8) == 'onair' ? 0 : ($(expression:nt_k8) == 'ready' ? 0 : (0)))))))))))",
+          "isExpression": true
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 3,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 27,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 'TAKE' : ($(expression:nt_k8) == 'noshow' ? 'TAKE' : ($(expression:nt_k8) == 'clean' ? 'CLEAN IS ON' : ($(expression:nt_k8) == 'rtfault' ? 'TAKE' : ($(expression:nt_k8) == 'rtstart' ? 'TAKE' : ($(expression:nt_k8) == 'gpuslow' ? 'TAKE' : ($(expression:nt_k8) == 'gpuunread' ? 'TAKE' : ($(expression:nt_k8) == 'gpusettle' ? 'TAKE' : ($(expression:nt_k8) == 'rtback' ? 'TAKE' : ($(expression:nt_k8) == 'onair' ? 'TAKE' : ($(expression:nt_k8) == 'ready' ? 'TAKE' : ('TAKE')))))))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 15263976 : ($(expression:nt_k8) == 'noshow' ? 9080728 : ($(expression:nt_k8) == 'clean' ? 16777215 : ($(expression:nt_k8) == 'rtfault' ? 9080728 : ($(expression:nt_k8) == 'rtstart' ? 9080728 : ($(expression:nt_k8) == 'gpuslow' ? 9080728 : ($(expression:nt_k8) == 'gpuunread' ? 9080728 : ($(expression:nt_k8) == 'gpusettle' ? 9080728 : ($(expression:nt_k8) == 'rtback' ? 724240 : ($(expression:nt_k8) == 'onair' ? 724240 : ($(expression:nt_k8) == 'ready' ? 724240 : (15263976)))))))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 80,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 31,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 36,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 'NO CONTROL' : ($(expression:nt_k8) == 'noshow' ? 'NO SHOW' : ($(expression:nt_k8) == 'clean' ? 'TAKE refused' : ($(expression:nt_k8) == 'rtfault' ? 'RT FAULT' : ($(expression:nt_k8) == 'rtstart' ? 'STARTING' : ($(expression:nt_k8) == 'gpuslow' ? 'GPU SLOW' : ($(expression:nt_k8) == 'gpuunread' ? 'GPU UNREAD' : ($(expression:nt_k8) == 'gpusettle' ? 'GPU SETTLING' : ($(expression:nt_k8) == 'rtback' ? 'RT BACK' : ($(expression:nt_k8) == 'onair' ? 'ON AIR' : ($(expression:nt_k8) == 'ready' ? 'ready' : ('')))))))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 16739179 : ($(expression:nt_k8) == 'noshow' ? 16739179 : ($(expression:nt_k8) == 'clean' ? 16777215 : ($(expression:nt_k8) == 'rtfault' ? 16739179 : ($(expression:nt_k8) == 'rtstart' ? 16765773 : ($(expression:nt_k8) == 'gpuslow' ? 16739179 : ($(expression:nt_k8) == 'gpuunread' ? 16739179 : ($(expression:nt_k8) == 'gpusettle' ? 16765773 : ($(expression:nt_k8) == 'rtback' ? 10119680 : ($(expression:nt_k8) == 'onair' ? 13111342 : ($(expression:nt_k8) == 'ready' ? 2067003 : (16777215)))))))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 85,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text2",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 68,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 29,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 'keys do nothing' : ($(expression:nt_k8) == 'noshow' ? 'load a show' : ($(expression:nt_k8) == 'clean' ? 'NORMAL p2 (hold)' : ($(expression:nt_k8) == 'rtfault' ? 'graphics out · eng.' : ($(expression:nt_k8) == 'rtstart' ? jsonpath($(custom:nt_health), '$.taken') > 0 ? $(expression:nt_onair) : 'wait a moment' : ($(expression:nt_k8) == 'gpuslow' ? 'on air stays on' : ($(expression:nt_k8) == 'gpuunread' ? 'tell engineering' : ($(expression:nt_k8) == 'gpusettle' ? 'wait a moment' : ($(expression:nt_k8) == 'rtback' ? 'press: graphics in' : ($(expression:nt_k8) == 'onair' ? $(expression:nt_onair) : ($(expression:nt_k8) == 'ready' ? $(expression:nt_onair) : ('')))))))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k8) == 'noctl' ? 15263976 : ($(expression:nt_k8) == 'noshow' ? 9080728 : ($(expression:nt_k8) == 'clean' ? 16777215 : ($(expression:nt_k8) == 'rtfault' ? 16757680 : ($(expression:nt_k8) == 'rtstart' ? 9080728 : ($(expression:nt_k8) == 'gpuslow' ? 9080728 : ($(expression:nt_k8) == 'gpuunread' ? 9080728 : ($(expression:nt_k8) == 'gpusettle' ? 9080728 : ($(expression:nt_k8) == 'rtback' ? 724240 : ($(expression:nt_k8) == 'onair' ? 724240 : ($(expression:nt_k8) == 'ready' ? 724240 : (16777215)))))))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": "TAKE: line 2 says why control would refuse it (D-079, design d075-rt-alarm 2.1)"
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000006",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/take",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     }
+    },
+    "1": {
+     "4": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": "$(expression:nt_k13) == 'noctl' ? 1776929 : ($(expression:nt_k13) == 'slow' ? 1119000 : ($(expression:nt_k13) == 'unread' ? 1119000 : ($(expression:nt_k13) == 'settle' ? 1119000 : ($(expression:nt_k13) == 'none' ? 1119000 : ($(expression:nt_k13) == 'ok' ? 1119000 : (1776929))))))",
+          "isExpression": true
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": "$(expression:nt_k13) == 'noctl' ? 3 : ($(expression:nt_k13) == 'slow' ? 0 : ($(expression:nt_k13) == 'unread' ? 0 : ($(expression:nt_k13) == 'settle' ? 0 : ($(expression:nt_k13) == 'none' ? 0 : ($(expression:nt_k13) == 'ok' ? 0 : (0))))))",
+          "isExpression": true
+         },
+         "borderColor": {
+          "value": "$(expression:nt_k13) == 'noctl' ? 8947848 : ($(expression:nt_k13) == 'slow' ? 0 : ($(expression:nt_k13) == 'unread' ? 0 : ($(expression:nt_k13) == 'settle' ? 0 : ($(expression:nt_k13) == 'none' ? 0 : ($(expression:nt_k13) == 'ok' ? 0 : (0))))))",
+          "isExpression": true
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 3,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 27,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "GPU",
+          "isExpression": false
+         },
+         "color": {
+          "value": 14082815,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 80,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 31,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 36,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k13) == 'noctl' ? 'NO CONTROL' : ($(expression:nt_k13) == 'slow' ? $(expression:nt_mhz) : ($(expression:nt_k13) == 'unread' ? 'UNREAD' : ($(expression:nt_k13) == 'settle' ? $(expression:nt_mhz) : ($(expression:nt_k13) == 'none' ? 'NO WATCH' : ($(expression:nt_k13) == 'ok' ? $(expression:nt_mhz) : (''))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k13) == 'noctl' ? 16739179 : ($(expression:nt_k13) == 'slow' ? 16739179 : ($(expression:nt_k13) == 'unread' ? 16739179 : ($(expression:nt_k13) == 'settle' ? 16765773 : ($(expression:nt_k13) == 'none' ? 10134445 : ($(expression:nt_k13) == 'ok' ? 6022013 : (16777215))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 85,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text2",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 68,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 29,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k13) == 'noctl' ? '' : ($(expression:nt_k13) == 'slow' ? 'SLOW · tell eng.' : ($(expression:nt_k13) == 'unread' ? 'tell engineering' : ($(expression:nt_k13) == 'settle' ? 'settling' : ($(expression:nt_k13) == 'none' ? '' : ($(expression:nt_k13) == 'ok' ? $(expression:nt_missed) : (''))))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k13) == 'noctl' ? 14082815 : ($(expression:nt_k13) == 'slow' ? 16757680 : ($(expression:nt_k13) == 'unread' ? 14082815 : ($(expression:nt_k13) == 'settle' ? 14082815 : ($(expression:nt_k13) == 'none' ? 14082815 : ($(expression:nt_k13) == 'ok' ? 14082815 : (16777215))))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": "GPU display key (no request)"
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     },
+     "7": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": 4869975,
+          "isExpression": false
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderColor": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 8,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 48,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "OUT",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 58,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 34,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "all graphics",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 70,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": ""
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000007",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/out",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     }
+    },
+    "2": {
+     "7": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": "$(expression:nt_k24) == 'noctl' ? 1776929 : ($(expression:nt_k24) == 'red' ? 13111342 : ($(expression:nt_k24) == 'amber' ? 14721280 : ($(expression:nt_k24) == 'none' ? 4869975 : (1776929))))",
+          "isExpression": true
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": "$(expression:nt_k24) == 'noctl' ? 3 : ($(expression:nt_k24) == 'red' ? 0 : ($(expression:nt_k24) == 'amber' ? 0 : ($(expression:nt_k24) == 'none' ? 0 : (0))))",
+          "isExpression": true
+         },
+         "borderColor": {
+          "value": "$(expression:nt_k24) == 'noctl' ? 8947848 : ($(expression:nt_k24) == 'red' ? 0 : ($(expression:nt_k24) == 'amber' ? 0 : ($(expression:nt_k24) == 'none' ? 0 : (0))))",
+          "isExpression": true
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 3,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 27,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "SEEN",
+          "isExpression": false
+         },
+         "color": {
+          "value": "$(expression:nt_k24) == 'noctl' ? 15263976 : ($(expression:nt_k24) == 'red' ? 16777215 : ($(expression:nt_k24) == 'amber' ? 1118481 : ($(expression:nt_k24) == 'none' ? 16777215 : (15263976))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 80,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 31,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 36,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k24) == 'noctl' ? 'NO CONTROL' : ($(expression:nt_k24) == 'red' ? $(expression:nt_unseen) : ($(expression:nt_k24) == 'amber' ? $(expression:nt_unseen) : ($(expression:nt_k24) == 'none' ? '0 alarms' : (''))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k24) == 'noctl' ? 16739179 : ($(expression:nt_k24) == 'red' ? 16777215 : ($(expression:nt_k24) == 'amber' ? 1118481 : ($(expression:nt_k24) == 'none' ? 16777215 : (16777215))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 85,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text2",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 68,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 29,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "$(expression:nt_k24) == 'noctl' ? '' : ($(expression:nt_k24) == 'red' ? 'red alarm open' : ($(expression:nt_k24) == 'amber' ? 'amber only' : ($(expression:nt_k24) == 'none' ? '' : (''))))",
+          "isExpression": true
+         },
+         "color": {
+          "value": "$(expression:nt_k24) == 'noctl' ? 15263976 : ($(expression:nt_k24) == 'red' ? 16777215 : ($(expression:nt_k24) == 'amber' ? 1118481 : ($(expression:nt_k24) == 'none' ? 16777215 : (16777215))))",
+          "isExpression": true
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": ""
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000008",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/alarms/ack",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     }
+    },
+    "3": {
+     "6": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": 14721280,
+          "isExpression": false
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderColor": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 8,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 48,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "NORMAL",
+          "isExpression": false
+         },
+         "color": {
+          "value": 1118481,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 75,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 58,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 34,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "hold 1 s",
+          "isExpression": false
+         },
+         "color": {
+          "value": 1118481,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 70,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": "Back to normal mix after CLEAN; fires after a 1 s hold"
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [],
+         "up": [],
+         "1000": [
+          {
+           "id": "ntact0000000000000009",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/output/normal",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ]
+        },
+        "options": {
+         "runWhileHeld": [
+          1000
+         ]
+        }
+       }
+      },
+      "localVariables": []
+     },
+     "7": {
+      "type": "button-layered",
+      "style": {
+       "layers": [
+        {
+         "id": "canvas",
+         "name": "Canvas",
+         "usage": "auto",
+         "type": "canvas",
+         "decoration": {
+          "value": "border",
+          "isExpression": false
+         },
+         "showStatusIcons": {
+          "value": "none",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "box0",
+         "name": "Background",
+         "usage": "auto",
+         "type": "box",
+         "pinnedProperties": [
+          "color"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "color": {
+          "value": 13111342,
+          "isExpression": false
+         },
+         "cornerRadius": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderWidth": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderColor": {
+          "value": 0,
+          "isExpression": false
+         },
+         "borderPosition": {
+          "value": "inside",
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text0",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 0,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 100,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "CLEAN",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 34,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "bold",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        },
+        {
+         "id": "text1",
+         "name": "Text",
+         "usage": "auto",
+         "type": "text",
+         "pinnedProperties": [
+          "text",
+          "fontsize",
+          "fontsizeAllowShrink",
+          "color",
+          "halign",
+          "valign"
+         ],
+         "enabled": {
+          "value": true,
+          "isExpression": false
+         },
+         "opacity": {
+          "value": 100,
+          "isExpression": false
+         },
+         "x": {
+          "value": 0,
+          "isExpression": false
+         },
+         "y": {
+          "value": 58,
+          "isExpression": false
+         },
+         "width": {
+          "value": 100,
+          "isExpression": false
+         },
+         "height": {
+          "value": 34,
+          "isExpression": false
+         },
+         "rotation": {
+          "value": 0,
+          "isExpression": false
+         },
+         "text": {
+          "value": "",
+          "isExpression": false
+         },
+         "color": {
+          "value": 16777215,
+          "isExpression": false
+         },
+         "halign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "valign": {
+          "value": "center",
+          "isExpression": false
+         },
+         "fontsize": {
+          "value": 70,
+          "isExpression": false
+         },
+         "fontsizeAllowShrink": {
+          "value": true,
+          "isExpression": false
+         },
+         "font": {
+          "value": "companion-sans",
+          "isExpression": false
+         },
+         "weight": {
+          "value": "normal",
+          "isExpression": false
+         },
+         "styles": {
+          "value": [],
+          "isExpression": false
+         },
+         "outlineColor": {
+          "value": 4278190080,
+          "isExpression": false
+         }
+        }
+       ]
+      },
+      "options": {
+       "stepProgression": "auto",
+       "stepExpression": "",
+       "rotaryActions": false,
+       "canModifyStyleInApis": false,
+       "notes": "Emergency: never refused, one press"
+      },
+      "feedbacks": [],
+      "steps": {
+       "0": {
+        "action_sets": {
+         "down": [
+          {
+           "id": "ntact0000000000000010",
+           "definitionId": "post",
+           "connectionId": "noteleHttpConnection01",
+           "options": {
+            "url": {
+             "value": "/output/clean",
+             "isExpression": false
+            },
+            "body": {
+             "value": "{}",
+             "isExpression": false
+            },
+            "header": {
+             "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+             "isExpression": true
+            },
+            "contenttype": {
+             "value": "application/json",
+             "isExpression": false
+            },
+            "jsonResultDataVariable": {
+             "value": "",
+             "isExpression": false
+            },
+            "result_stringify": {
+             "value": true,
+             "isExpression": false
+            },
+            "statusCodeVariable": {
+             "value": "",
+             "isExpression": false
+            }
+           },
+           "upgradeIndex": 3,
+           "type": "action"
+          }
+         ],
+         "up": []
+        },
+        "options": {
+         "runWhileHeld": []
+        }
+       }
+      },
+      "localVariables": []
+     }
+    }
+   },
+   "gridSize": {
+    "minColumn": 0,
+    "maxColumn": 7,
+    "minRow": 0,
+    "maxRow": 3
+   },
+   "pageVariables": []
+  }
+ },
+ "triggers": {
+  "noteleHealthPollTrig1": {
+   "type": "trigger",
+   "options": {
+    "name": "noTele: poll /health every second",
+    "enabled": true,
+    "sortOrder": 0
+   },
+   "actions": [
+    {
+     "id": "ntact0000000000000014",
+     "definitionId": "action_group",
+     "connectionId": "internal",
+     "options": {
+      "execution_mode": {
+       "value": "sequential",
+       "isExpression": false
+      }
+     },
+     "type": "action",
+     "children": {
+      "default": [
+       {
+        "id": "ntact0000000000000011",
+        "definitionId": "get",
+        "connectionId": "noteleHttpConnection01",
+        "options": {
+         "url": {
+          "value": "/health",
+          "isExpression": false
+         },
+         "header": {
+          "value": "`{\"Authorization\": \"Bearer ${$(custom:nt_token)}\"}`",
+          "isExpression": true
+         },
+         "jsonResultDataVariable": {
+          "value": "nt_health",
+          "isExpression": false
+         },
+         "result_stringify": {
+          "value": false,
+          "isExpression": false
+         },
+         "statusCodeVariable": {
+          "value": "",
+          "isExpression": false
+         }
+        },
+        "upgradeIndex": 3,
+        "type": "action"
+       },
+       {
+        "id": "ntact0000000000000012",
+        "definitionId": "custom_variable_set_value",
+        "connectionId": "internal",
+        "options": {
+         "name": {
+          "value": "nt_fresh",
+          "isExpression": false
+         },
+         "create": {
+          "value": false,
+          "isExpression": false
+         },
+         "value": {
+          "value": "jsonpath($(custom:nt_health), '$.uptime_ms') != $(custom:nt_up) ? $(internal:time_unix) : $(custom:nt_fresh)",
+          "isExpression": true
+         }
+        },
+        "type": "action"
+       },
+       {
+        "id": "ntact0000000000000013",
+        "definitionId": "custom_variable_set_value",
+        "connectionId": "internal",
+        "options": {
+         "name": {
+          "value": "nt_up",
+          "isExpression": false
+         },
+         "create": {
+          "value": false,
+          "isExpression": false
+         },
+         "value": {
+          "value": "jsonpath($(custom:nt_health), '$.uptime_ms')",
+          "isExpression": true
+         }
+        },
+        "type": "action"
+       }
+      ]
+     }
+    }
+   ],
+   "condition": [],
+   "events": [
+    {
+     "id": "noteleHealthPollEvnt1",
+     "type": "interval",
+     "enabled": true,
+     "options": {
+      "seconds": 1
+     }
+    }
+   ],
+   "localVariables": []
+  }
+ },
+ "triggerCollections": [],
+ "custom_variables": {
+  "nt_health": {
+   "description": "noTele: the last GET /api/v1/health (JSON)",
+   "defaultValue": "",
+   "persistCurrentValue": false,
+   "sortOrder": 0
+  },
+  "nt_up": {
+   "description": "noTele: uptime_ms of the last answer",
+   "defaultValue": "",
+   "persistCurrentValue": false,
+   "sortOrder": 1
+  },
+  "nt_fresh": {
+   "description": "noTele: when uptime_ms last moved (unix s)",
+   "defaultValue": 0,
+   "persistCurrentValue": false,
+   "sortOrder": 2
+  },
+  "nt_token": {
+   "description": "noTele: the bearer token (set its value here, never in an export)",
+   "defaultValue": "",
+   "persistCurrentValue": true,
+   "sortOrder": 3
+  }
+ },
+ "customVariablesCollections": [],
+ "expressionVariables": {
+  "ntexpr000000000000016": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_ok",
+    "description": "control answered /health in the last 3 s (uptime_ms moved)",
+    "sortOrder": 0,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000015",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "$(internal:time_unix) - $(custom:nt_fresh) <= 3",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000018": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_k8",
+    "description": "key 8 TAKE state, first match wins",
+    "sortOrder": 1,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000017",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "!$(expression:nt_ok) ? 'noctl' : !jsonpath($(custom:nt_health), '$.show') ? 'noshow' : jsonpath($(custom:nt_health), '$.output') == 'clean' ? 'clean' : jsonpath($(custom:nt_health), '$.rt_take_block') == 'rt_incomplete' ? 'rtfault' : jsonpath($(custom:nt_health), '$.rt_take_block') == 'rt_starting' ? 'rtstart' : jsonpath($(custom:nt_health), '$.gpu_take_block') == 'gpu_slow' ? 'gpuslow' : jsonpath($(custom:nt_health), '$.gpu_take_block') == 'gpu_unread' ? 'gpuunread' : jsonpath($(custom:nt_health), '$.gpu_take_block') == 'gpu_settling' ? 'gpusettle' : jsonpath($(custom:nt_health), '$.rt_took_out_at') ? 'rtback' : jsonpath($(custom:nt_health), '$.taken') > 0 ? 'onair' : 'ready'",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000020": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_onair",
+    "description": "'on air: N' (key 8 line 3)",
+    "sortOrder": 2,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000019",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "`on air: ${jsonpath($(custom:nt_health), '$.taken')}`",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000022": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_k7",
+    "description": "key 7 RT state",
+    "sortOrder": 3,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000021",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "!$(expression:nt_ok) ? 'noctl' : jsonpath($(custom:nt_health), '$.rt_take_block') == 'rt_incomplete' ? 'fault' : jsonpath($(custom:nt_health), '$.rt_take_block') == 'rt_starting' ? 'start' : jsonpath($(custom:nt_health), '$.rt_state') == 'incomplete' ? 'amber' : jsonpath($(custom:nt_health), '$.rt_state') == 'starting' ? 'start' : jsonpath($(custom:nt_health), '$.rt_state') == 'complete' ? 'ok' : jsonpath($(custom:nt_health), '$.rt_state') == 'off' ? 'off' : 'unk'",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000024": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_rtproc",
+    "description": "key 7 line 3: each process (complete, starting, incomplete, off, no report)",
+    "sortOrder": 4,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000023",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "`core ${jsonpath($(custom:nt_health), '$.rt_core') == 'complete' ? '✓' : jsonpath($(custom:nt_health), '$.rt_core') == 'starting' ? '…' : jsonpath($(custom:nt_health), '$.rt_core') == 'incomplete' ? '✕' : jsonpath($(custom:nt_health), '$.rt_core') == 'off' ? '–' : '?'} · render ${jsonpath($(custom:nt_health), '$.rt_render') == 'complete' ? '✓' : jsonpath($(custom:nt_health), '$.rt_render') == 'starting' ? '…' : jsonpath($(custom:nt_health), '$.rt_render') == 'incomplete' ? '✕' : jsonpath($(custom:nt_health), '$.rt_render') == 'off' ? '–' : '?'}`",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000026": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_k13",
+    "description": "key 13 GPU state",
+    "sortOrder": 5,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000025",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "!$(expression:nt_ok) ? 'noctl' : jsonpath($(custom:nt_health), '$.gpu_slow') ? 'slow' : jsonpath($(custom:nt_health), '$.gpu_take_block') == 'gpu_unread' ? 'unread' : jsonpath($(custom:nt_health), '$.gpu_take_block') == 'gpu_settling' ? 'settle' : !jsonpath($(custom:nt_health), '$.gpu_mem_clock_mhz') ? 'none' : 'ok'",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000028": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_mhz",
+    "description": "key 13 line 2: the memory clock",
+    "sortOrder": 6,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000027",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "`${jsonpath($(custom:nt_health), '$.gpu_mem_clock_mhz')} MHz`",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000030": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_missed",
+    "description": "key 13 line 3: frames without graphics, when the render reports any",
+    "sortOrder": 7,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000029",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "jsonpath($(custom:nt_health), '$.render_missed_pct') > 0 ? `missed ${round(jsonpath($(custom:nt_health), '$.render_missed_pct'))} %` : 'frames ok'",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000032": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_k24",
+    "description": "key 24 SEEN state",
+    "sortOrder": 8,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000031",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "!$(expression:nt_ok) ? 'noctl' : jsonpath($(custom:nt_health), '$.alarms_red') > 0 ? 'red' : jsonpath($(custom:nt_health), '$.alarms') > 0 ? 'amber' : 'none'",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  },
+  "ntexpr000000000000034": {
+   "type": "expression-variable",
+   "options": {
+    "variableName": "nt_unseen",
+    "description": "key 24 line 2",
+    "sortOrder": 9,
+    "notes": ""
+   },
+   "entity": {
+    "type": "feedback",
+    "id": "ntent0000000000000033",
+    "definitionId": "expression_value",
+    "connectionId": "internal",
+    "options": {
+     "expression": {
+      "value": "`${jsonpath($(custom:nt_health), '$.alarms_unseen')} new`",
+      "isExpression": false
+     }
+    }
+   },
+   "localVariables": []
+  }
+ },
+ "expressionVariablesCollections": [],
+ "instances": {
+  "noteleHttpConnection01": {
+   "moduleInstanceType": "connection",
+   "moduleId": "generic-http",
+   "moduleVersionId": "3.2.0",
+   "updatePolicy": "stable",
+   "sortOrder": 0,
+   "label": "noTele",
+   "isFirstInit": false,
+   "config": {
+    "prefix": "http://127.0.0.1:8750/api/v1",
+    "proxyAddress": "",
+    "authType": "none",
+    "authUser": "",
+    "rejectUnauthorized": true,
+    "insecureHTTPParser": false
+   },
+   "lastUpgradeIndex": 3,
+   "enabled": true
+  }
+ },
+ "connectionCollections": [],
+ "surfaces": {},
+ "surfaceGroups": {},
+ "surfacesRemote": {},
+ "imageLibrary": [],
+ "imageLibraryCollections": []
+}

@@ -424,6 +424,14 @@ pub struct Control {
     /// Why the live state was not restored at start (D-068 i; alarm
     /// `state_not_restored` until the next change of the scene).
     state_not_restored: Option<String>,
+    /// When [`Control::enforce_rt`] last took graphics out (control's
+    /// clock, as an event's `at_ms`): the latched amber alarm `rt_took_out`
+    /// (D-079, the approved D-075 operator design's P1). Nothing goes back
+    /// on air by itself when the protection returns; this stays set until
+    /// the operator's next accepted TAKE, OUT, CLEAN, NORMAL or show load
+    /// (changed or not, per graphic or all). A refused press does not
+    /// clear it.
+    rt_took_out: Option<u64>,
     /// The generation whose live-state save failed, and why (alarm
     /// `state_not_saved` until a generation at least as new is committed;
     /// review r6 N1).
@@ -462,6 +470,7 @@ impl Control {
             rt: RtView::default(),
             unapplied: VecDeque::new(),
             state_not_restored: None,
+            rt_took_out: None,
             state_not_saved: None,
             state_token_not_cleared: None,
             state_committed: None,
@@ -631,13 +640,16 @@ impl Control {
     /// The go-live posture (D-075): while a required RT report is
     /// incomplete nothing stays on air, so every taken graphic is taken out
     /// (logged, a new revision). Returns `true` when it took any out.
-    /// Called on every RT report and after a restored take.
+    /// Called on every RT report and after a restored take. A take-out
+    /// latches `rt_took_out` (D-079): when the protection is back, nothing
+    /// returns to air until the operator presses TAKE.
     pub fn enforce_rt(&mut self, now_ms: u64) -> bool {
         if self.rt.take_block() != Some("rt_incomplete") || self.taken.is_empty() {
             return false;
         }
         self.taken.clear();
         self.bump_revision(now_ms);
+        self.rt_took_out = Some(now_ms);
         let what = self.rt.incomplete_text();
         self.log(
             now_ms,
@@ -645,6 +657,19 @@ impl Control {
             format!("every graphic taken out: required real-time protection incomplete: {what}"),
         );
         true
+    }
+
+    /// When an RT fault last took graphics out, while the latch
+    /// `rt_took_out` is set (D-079; control's clock, as `at_ms`).
+    pub fn rt_took_out_at(&self) -> Option<u64> {
+        self.rt_took_out
+    }
+
+    /// The operator's accepted press (TAKE, OUT, CLEAN, NORMAL, show load;
+    /// changed or not): the scene is theirs now, so the RT take-out latch
+    /// clears (D-079).
+    fn operator_acted(&mut self) {
+        self.rt_took_out = None;
     }
 
     pub fn revision(&self) -> u64 {
@@ -739,6 +764,7 @@ impl Control {
         self.show = Some(show);
         self.taken.clear();
         self.bump_revision(now_ms);
+        self.operator_acted();
         Ok(())
     }
 
@@ -812,6 +838,7 @@ impl Control {
                 error: self.gpu.last_error.clone(),
             });
         }
+        self.operator_acted();
         let mut changed = false;
         for id in ids {
             changed |= self.taken.insert(id);
@@ -846,6 +873,7 @@ impl Control {
                 had
             }
         };
+        self.operator_acted();
         if changed {
             self.bump_revision(now_ms);
             self.log(now_ms, "out", self.describe(which, "out"));
@@ -889,6 +917,7 @@ impl Control {
     /// a revision mismatch (the safe direction, UI.md §4.7).
     pub fn clean(&mut self, now_ms: u64) -> bool {
         self.cleans += 1;
+        self.operator_acted();
         let changed = self.output != OutputMode::Clean || !self.taken.is_empty();
         if changed {
             self.output = OutputMode::Clean;
@@ -902,6 +931,7 @@ impl Control {
     /// Back to normal: the mix comes back; graphics stay out until TAKE.
     pub fn normal(&mut self, now_ms: u64, if_revision: Option<u64>) -> Result<bool, Refusal> {
         self.check_revision(if_revision)?;
+        self.operator_acted();
         let changed = self.output != OutputMode::Normal;
         if changed {
             self.output = OutputMode::Normal;
@@ -1521,6 +1551,31 @@ impl Control {
                 ),
             });
         }
+        // D-079 (P1 of the approved D-075 operator design): the latch says
+        // graphics were taken out by an RT fault and are still out; nothing
+        // goes back on air by itself.
+        if self.rt_took_out.is_some() {
+            out.push(Alarm {
+                code: "rt_took_out",
+                severity: "amber",
+                message: match self.rt.take_block() {
+                    Some("rt_incomplete") => "RT FAULT TOOK GRAPHICS OUT: every graphic was taken \
+                         out because the required real-time protection is incomplete (alarm \
+                         rt_incomplete); they stay out while it is. Once it is back nothing goes on \
+                         air by itself: TAKE puts them back"
+                        .to_owned(),
+                    Some(_) => "RT FAULT TOOK GRAPHICS OUT: every graphic was taken out by a \
+                         real-time protection fault and is still out; the protection is starting \
+                         again (TAKE refused rt_starting for a moment). Nothing goes on air by \
+                         itself: TAKE puts them back"
+                        .to_owned(),
+                    None => "RT BACK: every graphic was taken out by a real-time protection \
+                         fault and is still out; nothing goes on air by itself. TAKE puts them \
+                         back (OUT, CLEAN, NORMAL or a show load also clear this alarm)"
+                        .to_owned(),
+                },
+            });
+        }
         if let Some(why) = &self.state_not_restored {
             out.push(Alarm {
                 code: "state_not_restored",
@@ -1730,6 +1785,7 @@ impl Control {
             "state": self.rt.state(),
             "required": self.rt.required(),
             "take_block": self.rt.take_block(),
+            "took_out_at": self.rt_took_out,
             "core": self.rt.core.as_ref().map(rt_report_json),
             "render": self.rt.render.as_ref().map(rt_report_json),
         })
@@ -1831,6 +1887,14 @@ impl Control {
             "rt_state": self.rt.state(),
             "rt_required": self.rt.required(),
             "rt_take_block": self.rt.take_block(),
+            // P1/P2 of the approved D-075 operator design (D-079): the
+            // take-out latch, and each process's state and `required`
+            // (null = unknown) for the panel's RT key from this one poll.
+            "rt_took_out_at": self.rt_took_out,
+            "rt_core": self.rt.core.as_ref().map(|r| r.state.as_str()),
+            "rt_core_required": self.rt.core.as_ref().map(|r| r.required),
+            "rt_render": self.rt.render.as_ref().map(|r| r.state.as_str()),
+            "rt_render_required": self.rt.render.as_ref().map(|r| r.required),
         })
     }
 
@@ -1897,6 +1961,10 @@ impl Control {
         s.push_str(&format!(
             "notele_rt_take_blocked {}\n",
             u8::from(self.rt.take_block().is_some())
+        ));
+        s.push_str(&format!(
+            "notele_rt_took_out {}\n",
+            u8::from(self.rt_took_out.is_some())
         ));
         for (who, r) in [("core", &self.rt.core), ("render", &self.rt.render)] {
             if let Some(r) = r {
@@ -2893,6 +2961,288 @@ pub(crate) mod tests {
                 .message
                 .contains("render (required)")
         );
+    }
+
+    /// D-079 (P1 of the approved D-075 operator design): an RT take-out
+    /// latches the amber alarm `rt_took_out` and `/health rt_took_out_at`.
+    /// It survives a refused TAKE and the protection's return (`complete`:
+    /// nothing goes back on air by itself), and the next accepted TAKE
+    /// clears it and puts the graphics back.
+    #[test]
+    fn an_rt_take_out_latches_rt_took_out_until_the_next_take() {
+        use notele_ipc::rtmon::State as S;
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        // Nothing taken: an RT fault takes nothing out and latches nothing.
+        assert!(!c.note_core_rt(2, Some(rt_report(S::Incomplete, true))));
+        assert_eq!(c.rt_took_out_at(), None);
+        assert_eq!(c.health_json(2)["rt_took_out_at"], Value::Null);
+        assert!(alarm(&c.alarms(2), "rt_took_out").is_none());
+        c.note_core_rt(3, Some(rt_report(S::Complete, true)));
+        assert_eq!(c.take(4, None, None), Ok(true));
+        assert!(!c.note_core_rt(4, Some(rt_report(S::Complete, true))));
+        assert_eq!(c.rt_took_out_at(), None, "complete takes nothing out");
+
+        // Set on the forced OUT.
+        assert!(c.note_core_rt(10, Some(rt_report(S::Incomplete, true))));
+        assert!(c.taken().is_empty());
+        assert_eq!(c.rt_took_out_at(), Some(10));
+        let h = c.health_json(11);
+        assert_eq!(h["rt_took_out_at"], 10);
+        assert_eq!(h["rt_take_block"], "rt_incomplete");
+        assert_eq!(c.rt_json()["took_out_at"], 10);
+        assert!(c.metrics_text(11).contains("notele_rt_took_out 1\n"));
+        let a = c.alarms(11);
+        let al = alarm(&a, "rt_took_out").unwrap();
+        assert_eq!(al.severity, "amber");
+        assert!(
+            al.message.starts_with("RT FAULT TOOK GRAPHICS OUT"),
+            "{}",
+            al.message
+        );
+        assert_eq!(alarm(&a, "rt_incomplete").unwrap().severity, "red");
+        // A refused TAKE does not clear it.
+        let e = c.take(12, None, None).unwrap_err();
+        assert_eq!(e.code(), "rt_incomplete");
+        assert_eq!(c.rt_took_out_at(), Some(10));
+        // A further incomplete report changes nothing (nothing taken).
+        assert!(!c.note_core_rt(13, Some(rt_report(S::Incomplete, true))));
+        assert_eq!(c.rt_took_out_at(), Some(10));
+
+        // Persists after `complete`: the red alarm clears, the latch stays,
+        // nothing went back on air.
+        let rev = c.revision();
+        assert!(!c.note_core_rt(20, Some(rt_report(S::Complete, true))));
+        assert!(c.taken().is_empty(), "nothing returns to air by itself");
+        assert_eq!(c.revision(), rev);
+        assert_eq!(c.rt_took_out_at(), Some(10));
+        let a = c.alarms(21);
+        assert!(alarm(&a, "rt_incomplete").is_none());
+        let al = alarm(&a, "rt_took_out").unwrap();
+        assert_eq!(al.severity, "amber");
+        assert!(al.message.starts_with("RT BACK"), "{}", al.message);
+        let h = c.health_json(21);
+        assert_eq!(h["rt_took_out_at"], 10);
+        assert_eq!(h["rt_take_block"], Value::Null);
+        assert!(
+            c.alarms(21)
+                .iter()
+                .filter(|a| a.code.starts_with("rt_"))
+                .all(|a| a.severity == "amber"),
+            "amber only"
+        );
+        // A restarted core (starting) keeps it too, with its own words.
+        c.note_core_rt(22, Some(rt_report(S::Starting, true)));
+        let a = c.alarms(22);
+        assert!(
+            alarm(&a, "rt_took_out")
+                .unwrap()
+                .message
+                .contains("starting again")
+        );
+        assert_eq!(
+            c.take(22, None, None).map_err(|e| e.code()),
+            Err("rt_starting")
+        );
+        assert_eq!(c.rt_took_out_at(), Some(10), "refused: still latched");
+        c.note_core_rt(23, Some(rt_report(S::Complete, true)));
+
+        // TAKE is then accepted, puts every graphic back and clears it.
+        assert_eq!(c.take(30, None, None), Ok(true));
+        assert_eq!(c.taken().len(), 2);
+        assert_eq!(c.rt_took_out_at(), None);
+        assert_eq!(c.health_json(31)["rt_took_out_at"], Value::Null);
+        assert_eq!(c.rt_json()["took_out_at"], Value::Null);
+        assert!(alarm(&c.alarms(31), "rt_took_out").is_none());
+        assert!(c.metrics_text(31).contains("notele_rt_took_out 0\n"));
+    }
+
+    /// D-079 clear rule: the next accepted TAKE, OUT, CLEAN, NORMAL or show
+    /// load clears the latch, changed or not, per graphic or all; a refused
+    /// one (revision mismatch, RT, no such graphic) does not.
+    #[test]
+    fn the_rt_took_out_latch_clears_on_every_accepted_press_only() {
+        use notele_ipc::rtmon::State as S;
+        let latched = || {
+            let mut c = Control::new(0);
+            c.load_show(1, show(), None).unwrap();
+            c.take(2, None, None).unwrap();
+            assert!(c.note_core_rt(3, Some(rt_report(S::Incomplete, true))));
+            c.note_core_rt(4, Some(rt_report(S::Complete, true)));
+            assert_eq!(c.rt_took_out_at(), Some(3));
+            c
+        };
+        type Press = fn(&mut Control) -> bool;
+        let clears: [(&str, Press); 7] = [
+            ("take all", |c| c.take(5, None, None).is_ok()),
+            ("take one", |c| {
+                c.take(5, Some(GraphicId(1002)), None).is_ok()
+            }),
+            ("toggle", |c| c.toggle(5, GraphicId(1001), None).is_ok()),
+            ("out all (no change)", |c| c.out(5, None, None) == Ok(false)),
+            ("out one (no change)", |c| {
+                c.out(5, Some(GraphicId(1001)), None) == Ok(false)
+            }),
+            ("clean", |c| {
+                c.clean(5);
+                true
+            }),
+            ("normal (no change)", |c| c.normal(5, None) == Ok(false)),
+        ];
+        for (what, press) in clears {
+            let mut c = latched();
+            assert!(press(&mut c), "{what} accepted");
+            assert_eq!(c.rt_took_out_at(), None, "{what} clears");
+        }
+        let mut c = latched();
+        c.load_show(5, show(), None).unwrap();
+        assert_eq!(c.rt_took_out_at(), None, "show load clears");
+        // NORMAL after CLEAN, through the core's confirmation.
+        let mut c = latched();
+        let cleans = c.cleans();
+        assert_eq!(c.normal_confirmed(5, cleans), Ok(false));
+        assert_eq!(c.rt_took_out_at(), None, "confirmed NORMAL clears");
+
+        let keeps: [(&str, Press); 6] = [
+            ("take, wrong revision", |c| {
+                c.take(5, None, Some(1)).is_err()
+            }),
+            ("out, wrong revision", |c| c.out(5, None, Some(1)).is_err()),
+            ("normal, wrong revision", |c| c.normal(5, Some(1)).is_err()),
+            ("show load, wrong revision", |c| {
+                c.load_show(5, show(), Some(1)).is_err()
+            }),
+            ("take, no such graphic", |c| {
+                c.take(5, Some(GraphicId(9)), None).is_err()
+            }),
+            ("normal superseded by a clean", |c| {
+                // A CLEAN pressed while this NORMAL waited for the core:
+                // `cleans` moved, so the NORMAL is refused (the CLEAN
+                // itself is a press and clears, so the count is moved by
+                // hand here to isolate the refused NORMAL).
+                let cleans = c.cleans().wrapping_sub(1);
+                c.normal_confirmed(8, cleans).is_err()
+            }),
+        ];
+        for (what, press) in keeps {
+            let mut c = latched();
+            assert!(press(&mut c), "{what} refused");
+            assert!(c.rt_took_out_at().is_some(), "{what} keeps the latch");
+        }
+        // A TAKE refused by RT keeps it (RT incomplete again, nothing taken).
+        let mut c = latched();
+        c.note_core_rt(5, Some(rt_report(S::Incomplete, true)));
+        assert!(c.take(6, None, None).is_err());
+        assert_eq!(c.rt_took_out_at(), Some(3));
+    }
+
+    /// A restored take taken out by a required incomplete report latches
+    /// `rt_took_out` like any other take-out.
+    #[test]
+    fn a_restored_take_taken_out_by_rt_latches_rt_took_out() {
+        use crate::live::{LiveState, SavedShow};
+        use notele_ipc::rtmon::State as S;
+        let saved = LiveState {
+            show: Some(SavedShow {
+                name: "Test".into(),
+                digest: [7; 32],
+            }),
+            taken: vec![1001],
+            output: OutputMode::Normal,
+        };
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(rt_report(S::Incomplete, true)));
+        c.restore_live(3, &saved).unwrap();
+        assert!(c.taken().is_empty());
+        assert_eq!(c.rt_took_out_at(), Some(3));
+        assert_eq!(c.health_json(4)["rt_took_out_at"], 3);
+    }
+
+    /// B1 (Rayleigh's build note): red FAULT is `rt_take_block ==
+    /// "rt_incomplete"`, amber UNPROTECTED is `rt_state == "incomplete"`
+    /// with a null take_block. A mixed config (one process required, the
+    /// other not) reads each correctly, and `/health` carries each
+    /// process's state and `required` (P2).
+    #[test]
+    fn a_mixed_rt_config_is_red_only_for_the_required_process() {
+        use notele_ipc::rtmon::State as S;
+        // Core required and complete, render not required and incomplete:
+        // amber, TAKE allowed, nothing taken out, no latch.
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(rt_report(S::Complete, true)));
+        c.note_render_rt(2, Some(rt_report(S::Incomplete, false)));
+        assert_eq!(c.take(3, None, None), Ok(true));
+        assert!(!c.note_render_rt(4, Some(rt_report(S::Incomplete, false))));
+        assert_eq!(c.taken().len(), 2);
+        let h = c.health_json(5);
+        assert_eq!(h["rt_state"], "incomplete");
+        assert_eq!(h["rt_required"], true, "the core is required");
+        assert_eq!(h["rt_take_block"], Value::Null);
+        assert_eq!(h["rt_core"], "complete");
+        assert_eq!(h["rt_core_required"], true);
+        assert_eq!(h["rt_render"], "incomplete");
+        assert_eq!(h["rt_render_required"], false);
+        assert_eq!(h["rt_took_out_at"], Value::Null);
+        let a = c.alarms(5);
+        assert!(
+            a.iter()
+                .filter(|a| a.code.starts_with("rt_"))
+                .all(|a| a.severity == "amber")
+        );
+        assert_eq!(alarm(&a, "rt_incomplete").unwrap().severity, "amber");
+        assert!(alarm(&a, "rt_took_out").is_none());
+
+        // Core required and incomplete, render not required and complete:
+        // red, TAKE refused, taken out, latched.
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_render_rt(2, Some(rt_report(S::Complete, false)));
+        assert_eq!(c.take(3, None, None), Ok(true));
+        assert!(c.note_core_rt(4, Some(rt_report(S::Incomplete, true))));
+        let h = c.health_json(5);
+        assert_eq!(h["rt_take_block"], "rt_incomplete");
+        assert_eq!(h["rt_core"], "incomplete");
+        assert_eq!(h["rt_core_required"], true);
+        assert_eq!(h["rt_render"], "complete");
+        assert_eq!(h["rt_render_required"], false);
+        assert_eq!(h["rt_took_out_at"], 4);
+        assert_eq!(
+            alarm(&c.alarms(5), "rt_incomplete").unwrap().severity,
+            "red"
+        );
+
+        // Both incomplete, only the render required: red from the render.
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(rt_report(S::Incomplete, false)));
+        assert_eq!(c.take(3, None, None), Ok(true));
+        assert!(c.note_render_rt(4, Some(rt_report(S::Incomplete, true))));
+        assert_eq!(c.health_json(5)["rt_take_block"], "rt_incomplete");
+
+        // Not-required incomplete beside a required starting process: not
+        // FAULT (take_block rt_starting), nothing taken out.
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(rt_report(S::Complete, true)));
+        c.note_render_rt(2, Some(rt_report(S::Complete, true)));
+        assert_eq!(c.take(3, Some(GraphicId(1001)), None), Ok(true));
+        c.note_core_rt(4, Some(rt_report(S::Incomplete, false)));
+        assert!(!c.note_render_rt(4, Some(rt_report(S::Starting, true))));
+        let h = c.health_json(5);
+        assert_eq!(h["rt_state"], "incomplete");
+        assert_eq!(h["rt_take_block"], "rt_starting");
+        assert_eq!(c.taken().len(), 1);
+        assert_eq!(h["rt_took_out_at"], Value::Null);
+
+        // Unknown reports: null per process.
+        let c = Control::new(0);
+        let h = c.health_json(1);
+        assert_eq!(h["rt_core"], Value::Null);
+        assert_eq!(h["rt_core_required"], Value::Null);
+        assert_eq!(h["rt_render"], Value::Null);
+        assert_eq!(h["rt_render_required"], Value::Null);
     }
 
     /// Not required: amber, TAKE allowed, nothing taken out.

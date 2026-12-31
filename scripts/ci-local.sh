@@ -256,6 +256,9 @@ python3 scripts/crash-test-ndi-selftest.py
 # The crash rig's eviction sidecar against a mock /proc (review r5 R9; on
 # Linux also the real /proc reader and the exit with its parent).
 python3 scripts/crash-test-sys-selftest.py
+# The Companion panel (D-079): the committed export is current, key 8 reads
+# TAKE's refusals in take()'s own order, every key state has a style, no token.
+python3 scripts/companion-panel-selftest.py
 # The crash test's cycled loop (D-071 b) against FFmpeg's own -stream_loop;
 # NOT RUN without the FFmpeg CLI, except under --require-ffmpeg (CI, D-025).
 if [ "$require_ffmpeg" -eq 1 ]; then
