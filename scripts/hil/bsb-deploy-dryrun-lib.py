@@ -284,9 +284,12 @@ def cmd_truthcheck(args):
 
     FAIL when recovery did not run; the recovery table is empty; a range row with a measured verdict
     (inside, at_edge, outside) has no judged recovery row, or a judged one that is not ok; a per-frame row
-    is unjudged where the stand-in's own report judges it, has a non-numeric measured value or bound, or is
-    above PER_FRAME_CEILING times its bound; or the two reports judge different range rows or give a row
-    different verdicts. A per-frame row between its bound and the ceiling is a FINDING (D-080 g)."""
+    the stand-in's own report judges is missing from the camera report or unjudged in it; a per-frame row
+    has a non-numeric or negative measured value or a non-positive bound, or is above PER_FRAME_CEILING
+    times its bound; or the two reports judge different range rows or give a row different verdicts. A
+    per-frame row between its bound and the ceiling is a FINDING (D-080 g). `ran`, `judged` and `ok` count
+    only when they are JSON true; any other value is not run, not judged, not ok. A per-frame `judged` in the
+    stand-in's own report that is not a boolean is a FAIL: a malformed reference must not relax the check."""
     if len(args) != 3:
         die(2, "truthcheck: <report of the ingested clip beside the truth> <the stand-in clip's own report> <out.json>")
     try:
@@ -301,7 +304,7 @@ def cmd_truthcheck(args):
     rec = rec if isinstance(rec, dict) else {}
     drec = direct.get("recovery")
     drec = drec if isinstance(drec, dict) else {}
-    if not rec.get("ran"):
+    if rec.get("ran") is not True:
         fails.append("recovery did not run beside the truth")
     rows = [r for r in rec.get("rows") or [] if isinstance(r, dict)]
     if not rows:
@@ -314,13 +317,14 @@ def cmd_truthcheck(args):
             fails.append("a recovery row has no parameter name: %s" % json.dumps(r, sort_keys=True))
             continue
         if k.startswith("per_frame."):
-            if not r.get("judged"):
-                if (drows.get(k) or {}).get("judged"):
+            if r.get("judged") is not True:
+                if (drows.get(k) or {}).get("judged") is True:
                     fails.append("%s is not judged through the camera file, but is on the stand-in clip itself" % k)
                 continue
             m, b = r.get("measured"), r.get("bound")
-            if not (is_num(m) and is_num(b) and b > 0):
-                fails.append("%s cannot be judged: measured %s, bound %s (numbers expected)" % (
+            if not (is_num(m) and m >= 0 and is_num(b) and b > 0):
+                fails.append("%s cannot be judged: measured %s, bound %s (a non-negative RMS and a positive "
+                             "bound expected)" % (
                     k, json.dumps(m), json.dumps(b)))
                 continue
             dm = (drows.get(k) or {}).get("measured")
@@ -336,9 +340,19 @@ def cmd_truthcheck(args):
                                 "(D-080 g)" % (k, m, own, b, ceiling))
             continue
         by_stat.setdefault(stat_key(k), []).append(r)
-        if r.get("judged") and not r.get("ok"):
+        if r.get("judged") is True and r.get("ok") is not True:
             fails.append("recovery of %s: measured %s, generated %s, bound %s" % (
                 k, r.get("measured"), r.get("generated"), r.get("bound")))
+
+    present = {r.get("parameter") for r in rows}
+    for k in sorted(k for k in drows if isinstance(k, str) and k.startswith("per_frame.")):
+        dj = drows[k].get("judged")
+        if not isinstance(dj, bool):
+            fails.append("%s in the stand-in clip's own report has judged %s, not true or false: the reference "
+                         "is unreadable" % (k, json.dumps(dj)))
+        elif dj and k not in present:
+            fails.append("%s is judged on the stand-in clip itself but missing from the camera report: its "
+                         "per-frame accuracy was not compared with the truth" % k)
 
     def verdicts(j):
         return {r["key"]: r["verdict"] for r in (j.get("range_check") or {}).get("rows") or []
@@ -350,9 +364,9 @@ def cmd_truthcheck(args):
         if not cands:
             fails.append("range row %s (%s) has no recovery row: its statistic was not compared with the truth" % (
                 key, cv[key]))
-        elif not any(c.get("judged") for c in cands):
+        elif not any(c.get("judged") is True for c in cands):
             fails.append("range row %s (%s): its recovery row is not judged" % (key, cv[key]))
-        elif all(c.get("ok") for c in cands if c.get("judged")):
+        elif all(c.get("ok") is True for c in cands if c.get("judged") is True):
             judged_stats += 1
     if not cv or set(cv) != set(dv):
         fails.append("the two reports judge different range rows")

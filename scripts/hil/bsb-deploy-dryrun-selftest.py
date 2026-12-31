@@ -331,11 +331,41 @@ def part_b(tmp):
         ("truthcheck fails a range verdict changed by the camera path", {"verdict": "outside"}, None, 1,
          "FAIL: range row shake.amplitude_px is outside through the camera file"),
         ("truthcheck fails when recovery did not run", {"ran": False}, None, 1, "recovery did not run"),
+        # r2 F3: a per-frame row the stand-in judges must be in the camera report, or the ceiling is skipped
+        ("truthcheck fails a per-frame row missing from the camera report that the stand-in judges (r2 F3)",
+         {"pan": 0.1551, "mutate": drop_row(pan)}, None, 1,
+         "FAIL: per_frame.pan_error_rms_px is judged on the stand-in clip itself but missing from the camera report"),
+        ("truthcheck fails every per-frame row missing from the camera report, naming each (r2 F3)",
+         {"mutate": lambda j: [drop_row(pan)(j), drop_row("per_frame.focal_ratio_error_rms")(j)]}, None, 1,
+         ("FAIL: per_frame.focal_ratio_error_rms is judged on the stand-in clip itself but missing",
+          "FAIL: per_frame.pan_error_rms_px is judged on the stand-in clip itself but missing")),
+        ("truthcheck: a per-frame row the stand-in does not judge may be absent from the camera report",
+         {"mutate": drop_row(pan)}, set_row(pan, judged=False), 0, "(2 statistics)"),
+        # r2 F4: only JSON true counts for ok / judged / ran
+        ('truthcheck fails a judged statistic whose ok is the string "false" (r2 F4)',
+         {"mutate": set_row("shake.amplitude_px", ok="false")}, None, 1, "FAIL: recovery of shake.amplitude_px"),
+        ('truthcheck treats judged "true" (a string) on a statistic as not judged (r2 F4)',
+         {"mutate": set_row("shake.amplitude_px", judged="true")}, None, 1,
+         "FAIL: range row shake.amplitude_px (inside): its recovery row is not judged"),
+        ("truthcheck treats judged 1 on a per-frame row as not judged (r2 F4)",
+         {"mutate": set_row(pan, judged=1)}, None, 1,
+         "FAIL: per_frame.pan_error_rms_px is not judged through the camera file"),
+        ('truthcheck treats ran "true" (a string) as not run (r2 F4)', {"ran": "true"}, None, 1,
+         "recovery did not run"),
+        # r2 F5: an RMS error cannot be negative
+        ("truthcheck fails a negative per-frame RMS readably (r2 F5)", {"pan": -1.0}, None, 1,
+         "FAIL: per_frame.pan_error_rms_px cannot be judged: measured -1.0, bound 0.15 (a non-negative RMS"),
+        ("truthcheck: a per-frame RMS of exactly 0 passes", {"pan": 0.0}, None, 0, "(2 statistics)"),
+        ('truthcheck fails a stand-in report whose per-frame judged is "true" (a string): the reference is unreadable',
+         {"mutate": set_row(pan, judged=False)}, set_row(pan, judged="true"), 1,
+         'FAIL: per_frame.pan_error_rms_px in the stand-in clip\'s own report has judged "true", not true or false'),
     ):
         cam = tc_report(os.path.join(tmp, "b/cam-%d.json" % count), **kw)
         d = direct if dmut is None else tc_report(os.path.join(tmp, "b/direct-%d.json" % count), mutate=dmut)
         rc, out = run([sys.executable, LIB, "truthcheck", cam, d, tco])
-        check(name, rc == want_rc and words in out and "Traceback" not in out, "exit %d\n%s" % (rc, out))
+        want = (words,) if isinstance(words, str) else words
+        check(name, rc == want_rc and all(w in out for w in want) and "Traceback" not in out,
+              "exit %d\n%s" % (rc, out))
 
 
 def part_c(tmp):
