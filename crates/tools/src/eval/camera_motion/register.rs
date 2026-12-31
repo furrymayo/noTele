@@ -33,7 +33,7 @@ pub const PRIOR_PX: f64 = 4.0;
 /// Huber threshold, in units of a patch's sigma.
 pub const HUBER_K: f64 = 2.0;
 /// An inlier: NCC at least this and a normalised residual within
-/// [`INLIER_SIGMAS`].
+/// [`INLIER_SIGMAS`] ([`floored_isotropic`]).
 pub const MIN_NCC: f64 = 0.5;
 pub const INLIER_SIGMAS: f64 = 3.0;
 /// A frame registers with at least this many inliers in at least
@@ -653,8 +653,10 @@ fn info_to_frame(h: [f64; 3], s: &Similarity) -> [f64; 3] {
 
 /// The robust similarity fit: IRLS with Huber weights on each match's
 /// normalised residual, information matrices floored by the model-error
-/// sigma ([`model_sigma`]). Returns the fit, that sigma (1080p px), per-match
-/// normalised residuals and the final weights (1080p px).
+/// sigma ([`model_sigma`], [`floored`]). Returns the fit, that sigma (1080p
+/// px), per-match normalised residuals for the inlier test (against the
+/// information and the isotropic floor, [`floored_isotropic`]) and the final
+/// weights (1080p px).
 pub fn robust_fit(matches: &[Match], k: f64) -> Option<RobustFit> {
     if matches.len() < 3 {
         return None;
@@ -693,10 +695,10 @@ pub fn robust_fit(matches: &[Match], k: f64) -> Option<RobustFit> {
         let mut w = Vec::with_capacity(matches.len());
         for (i, (h, r)) in info.iter().zip(&res).enumerate() {
             let he = floored(*h, floor);
-            let q = (r.0 * (he[0] * r.0 + he[1] * r.1) + r.1 * (he[1] * r.0 + he[2] * r.1))
-                .max(0.0)
-                .sqrt();
-            norm[i] = q;
+            let q = normalised(&he, *r);
+            // The inlier test leaves out the leak: a weak direction that
+            // disagrees by its leak is weighted down, not believed (D-076 s).
+            norm[i] = normalised(&floored_isotropic(*h, floor), *r);
             let hw = if q <= HUBER_K { 1.0 } else { HUBER_K / q };
             w.push([he[0] * hw, he[1] * hw, he[2] * hw]);
         }
@@ -722,7 +724,8 @@ pub struct RobustFit {
     pub sim: Similarity,
     /// The model-error sigma, 1080p px.
     pub sigma: f64,
-    /// Per match, the normalised residual.
+    /// Per match, the normalised residual of the inlier test (information
+    /// and the isotropic floor, without the leak).
     pub norm: Vec<f64>,
     /// Per match, the final weight (information, 1080p px).
     pub weights: Vec<[f64; 3]>,
@@ -827,6 +830,33 @@ pub fn floored(h: [f64; 3], f: f64) -> [f64; 3] {
         (g1 - g2) * ux * uy,
         g1 * uy * uy + g2 * ux * ux,
     ]
+}
+
+/// `(H^-1 + f^2 I)^-1`, per eigenvalue `l / (1 + f^2 l)`: the information
+/// with the model error between patches and without the leak of
+/// [`floored`], for the inlier test. A match is an inlier when its
+/// displacement agrees with the fit as its own information and that error
+/// say; a weak direction off by its leak is matching error, which the fit
+/// weights down and the shimmer field must not take as shimmer (with the
+/// leak in the test the patches the shimmer is measured on gained such
+/// patches, and at a 20 px length below the resolution the displacement
+/// read 1.04 px for 0.75; D-076 s).
+pub fn floored_isotropic(h: [f64; 3], f: f64) -> [f64; 3] {
+    let (l1, l2, (ux, uy)) = eigen2(h);
+    let g = |l: f64| l.max(0.0) / (1.0 + f * f * l.max(0.0));
+    let (g1, g2) = (g(l1), g(l2));
+    [
+        g1 * ux * ux + g2 * uy * uy,
+        (g1 - g2) * ux * uy,
+        g1 * uy * uy + g2 * ux * ux,
+    ]
+}
+
+/// `sqrt(e' H e)` (0 for a negative rounding).
+fn normalised(h: &[f64; 3], r: (f64, f64)) -> f64 {
+    (r.0 * (h[0] * r.0 + h[1] * r.1) + r.1 * (h[1] * r.0 + h[2] * r.1))
+        .max(0.0)
+        .sqrt()
 }
 
 /// Why a frame did not register.

@@ -1592,3 +1592,58 @@ fn unmeasured_rows_are_one_list_and_the_summaries_name_them() {
         "  shake.amplitude_px/L2        recovery ok   inside every range true outside [] at edge [] failed []"
     );
 }
+
+/// D-076 s: the inlier test leaves out the leak. Isotropic patches with
+/// 0.5 px of local warp (so the model-error sigma is about 0.5 px), and one
+/// patch strong in y (information 1000 px^-2) and weak in x (1 px^-2) off by
+/// 5 px in x: the leak floor gives its x a variance of about 250 px^2, so the
+/// fit keeps its full weight there (it is weighted down by its information,
+/// not by Huber), but against its information and the isotropic floor it is
+/// 4.5 sigma off, not an inlier, and stays out of the shimmer field.
+#[test]
+fn a_weak_direction_off_by_its_leak_is_not_an_inlier() {
+    let mut rng = draw_stream(9, 4);
+    let mut gauss = || {
+        let (u1, u2) = (1.0 - rng.unit(), rng.unit());
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    };
+    let mut matches = Vec::new();
+    for j in 0..10 {
+        for i in 0..16 {
+            let x0 = (60.0 + 120.0 * i as f64, 60.0 + 105.0 * j as f64);
+            matches.push(register::Match {
+                patch: matches.len(),
+                x0,
+                m: (x0.0 + 3.0 + 0.5 * gauss(), x0.1 - 2.0 + 0.5 * gauss()),
+                info: [100.0, 0.0, 100.0],
+                ncc: 0.99,
+            });
+        }
+    }
+    let x0 = (980.0, 530.0);
+    matches.push(register::Match {
+        patch: matches.len(),
+        x0,
+        m: (x0.0 + 3.0 + 5.0, x0.1 - 2.0),
+        info: [1.0, 0.0, 1000.0],
+        ncc: 0.99,
+    });
+    let fit = register::robust_fit(&matches, 1.0).unwrap();
+    assert!((0.4..0.6).contains(&fit.sigma), "sigma {}", fit.sigma);
+    let last = matches.len() - 1;
+    assert!(
+        fit.norm[last] > register::INLIER_SIGMAS,
+        "norm {}",
+        fit.norm[last]
+    );
+    // Its x weight is the leak floor's, not Huber's.
+    let lf = register::floored([1.0, 0.0, 1000.0], fit.sigma);
+    assert!((fit.weights[last][0] - lf[0]).abs() < 1e-12 * lf[0].max(1.0));
+    assert!(
+        fit.norm[..last]
+            .iter()
+            .filter(|q| **q <= register::INLIER_SIGMAS)
+            .count()
+            >= 150
+    );
+}
