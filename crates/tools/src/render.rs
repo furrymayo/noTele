@@ -456,6 +456,7 @@ fn background(cam: &CameraModel, surface: &dyn Surface, p: ImagePoint) -> [f32; 
 
 fn graphic(id: u32, anchor: Anchor, shape: Shape, colour: Rgb709, opacity: f32) -> Graphic {
     Graphic {
+        wrong_limit_m: None,
         id: GraphicId(id),
         anchor,
         plane: Plane::UnderForeground,
@@ -499,6 +500,7 @@ fn contact_sheet(gpu: &GpuContext, seed: u64, path: &std::path::Path) -> Result<
             continue;
         }
         let at = |x: f64, y: f64| Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(x, y),
             heading_rad: 0.0,
         };
@@ -528,6 +530,7 @@ fn contact_sheet(gpu: &GpuContext, seed: u64, path: &std::path::Path) -> Result<
             graphic(
                 3,
                 Anchor::Field {
+                    surface: notele_core::field::SurfaceRef::Ground,
                     origin: SurfacePoint::new(c.x - 4.0, c.y),
                     heading_rad: 0.0,
                 },

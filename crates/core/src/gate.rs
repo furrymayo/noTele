@@ -117,6 +117,14 @@ impl GateThresholds {
     /// wrong-line limit, so show at 2 in, fade at 3 in, cut at 4 in. This is
     /// what a sport file without `[gate] wrong_limit` gets.
     pub const DEFAULT: GateThresholds = Self::for_limit(WRONG_LINE_LIMIT_M);
+
+    /// The thresholds of one graphic (SPEC §8.4; card MB-01):
+    /// [`for_limit`](Self::for_limit) of the smaller of the graphic's own
+    /// wrong-graphic limit and the sport's. A graphic without a limit of its
+    /// own gets exactly `for_limit(sport_limit_m)`.
+    pub fn for_graphic(sport_limit_m: f64, graphic_limit_m: Option<f64>) -> GateThresholds {
+        Self::for_limit(graphic_limit_m.map_or(sport_limit_m, |w| w.min(sport_limit_m)))
+    }
 }
 
 /// Why a graphic was cut on the same frame instead of faded (SPEC §8.4).
@@ -507,6 +515,24 @@ mod tests {
         // fade-in may use at most half of it; the solve needs the rest.
         let t = GateThresholds::DEFAULT;
         assert!(t.reshow_frames + t.fade_in_frames <= 30);
+    }
+
+    #[test]
+    fn a_graphic_is_gated_at_the_smaller_of_its_limit_and_the_sports() {
+        let (inch, sport) = (0.0254, 3.0 * 0.0254);
+        assert_eq!(
+            GateThresholds::for_graphic(sport, None),
+            GateThresholds::for_limit(sport)
+        );
+        assert_eq!(
+            GateThresholds::for_graphic(sport, Some(1.5 * inch)),
+            GateThresholds::for_limit(1.5 * inch)
+        );
+        // Never looser than the sport's, whatever the graphic says.
+        assert_eq!(
+            GateThresholds::for_graphic(sport, Some(6.0 * inch)),
+            GateThresholds::for_limit(sport)
+        );
     }
 
     #[test]

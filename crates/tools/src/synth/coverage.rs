@@ -652,7 +652,15 @@ pub fn build_paints(
     let white = [1.0, 1.0, 1.0];
     let frame = court.and_then(|_| court::court_frame(field));
     let mut out = Vec::with_capacity(field.markings.len() + 8);
-    for (k, m) in field.markings.iter().enumerate() {
+    // Card MB-01: the generator paints the ground only (planes are card
+    // MB-03a's); a plane marking is skipped, never painted as ground. The
+    // paint index stays the marking's index.
+    for (k, m) in field
+        .markings
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.surface.is_ground())
+    {
         let parts = match &m.geometry {
             MarkingGeometry::Stripe { a, b, width_m } => {
                 vec![PaintPart::new(stripe_polygon(*a, *b, *width_m), 1.0)]
@@ -1118,5 +1126,69 @@ mod tests {
             Xy::new(-1.0, 1.0),
         ];
         assert!(axis_rect(&rot).is_none());
+    }
+    /// A flat field with three line markings: one ordinary, one
+    /// `verify = false`, one marked as on a plane (put in the ground list
+    /// on purpose, to exercise the explicit filter).
+    fn mb01_field() -> notele_core::field::FieldModel {
+        use notele_core::field::{
+            FieldExtent, FieldModel, Marking, MarkingClass, MarkingGeometry, PlaneId, SurfaceModel,
+            SurfaceRef,
+        };
+        use notele_core::geometry::SurfacePoint;
+        let line = |id: &str, x: f64, surface: SurfaceRef, verify: bool| Marking {
+            id: id.into(),
+            class: MarkingClass::Line,
+            label: id.into(),
+            ordinal: None,
+            surface,
+            verify,
+            geometry: MarkingGeometry::Stripe {
+                a: SurfacePoint::new(x, -5.0),
+                b: SurfacePoint::new(x, 5.0),
+                width_m: 0.1,
+            },
+        };
+        FieldModel {
+            sport: "test".into(),
+            venue_revision: 1,
+            extent: FieldExtent {
+                x_min_m: -10.0,
+                x_max_m: 10.0,
+                y_min_m: -10.0,
+                y_max_m: 10.0,
+            },
+            surface: SurfaceModel::Flat,
+            markings: vec![
+                line("kept", -2.0, SurfaceRef::Ground, true),
+                line("worn", 0.0, SurfaceRef::Ground, false),
+                line(
+                    "on_face",
+                    2.0,
+                    SurfaceRef::Plane(PlaneId::new("face").unwrap()),
+                    true,
+                ),
+            ],
+            planes: Vec::new(),
+            plane_markings: Vec::new(),
+        }
+    }
+
+    /// Card MB-01: the generator paints ground markings (verified or not)
+    /// and never a marking on a plane.
+    #[test]
+    fn plane_markings_are_not_painted_on_the_ground() {
+        let dressing = crate::synth::shot::DressingSpec {
+            end_zones: false,
+            end_zone_rgb: [0.0; 3],
+            logos: Vec::new(),
+            numeral_stroke_fraction: 0.1,
+        };
+        let field = mb01_field();
+        let paints = build_paints(&field, &dressing, None);
+        let mut ground_only = field.clone();
+        ground_only.markings.pop();
+        assert_eq!(paints, build_paints(&ground_only, &dressing, None));
+        assert!(!paints.is_empty());
     }
 }

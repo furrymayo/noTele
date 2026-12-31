@@ -1,0 +1,96 @@
+format = "notele-venue"
+schema_version = 1
+revision = 1
+written_by = "test\n\"\\\t\u0001 λ"
+reference_sideline = "reference-sideline-minus-y"
+
+[sport]
+file = "data/sports/basketball.toml"
+id = "basketball"
+preset = "ncaa"
+params = {"a\"" = "1 ft", "z" = "2 ft"}
+field_digest = "abababababababababababababababababababababababababababababababab"
+
+[surface]
+model = "crown"
+crown_height_m = 0.02
+half_width_m = 7.62
+
+[surface.crown_fit]
+height_m = 0.02
+se_m = 0.001
+adopted = true
+
+[[survey_correction]]
+marking = "line1"
+dx_m = -0.01
+dy_m = 0.0
+
+[[not_verifiable]]
+camera = "cam1"
+shot = "wide"
+marking = "line1"
+contrast_codes = 12.5
+required_codes = 40.0
+
+[[lens]]
+id = "lens1"
+file = "optics/lens1.toml"
+sha256 = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+
+[[camera]]
+id = "cam1"
+rotation_centre = [1.0, -15.0, 7.0]
+roll_rad = 0.01
+pitch_rad = -0.02
+nodal_offset_m = 0.05
+se = [0.001, 0.001, 0.001, 0.001, 0.001, 0.001]
+
+[[fixed_pose]]
+camera = "cam1"
+shot = "wide"
+lens = "lens1"
+pan_rad = 0.1
+tilt_rad = 0.5
+focal_px = 1200.0
+k1 = -0.01
+k2 = 0.001
+covariance = [[1e-6, 1e-8, 0.0], [1e-8, 2e-6, 0.0], [0.0, 0.0, 3e-6]]
+markings_matched = 5
+inliers = 50
+residual_px_rms = 0.25
+iterations = 12
+frames = ["tuning.json#0"]
+held_out_rms_px = 0.4
+
+[fixed_pose.floor_e95]
+x0_m = -1.0
+y0_m = 2.5
+step_m = 0.25
+nx = 2
+ny = 2
+e95_um = [12300, 2, 0, 500000]
+
+[[fixed_pose.patch]]
+u = 123.5
+v = 456.5
+size_px = 2
+texture = 23.5
+luma = "00003f2003ff"
+
+[calibration]
+residual_px_rms = 0.25
+iterations = 30
+dropped_outside_extent = 1
+dropped_outliers = 2
+skipped_frames = 3
+reflection_points_used = 4
+notes = ["synthetic only"]
+
+[[calibration.source]]
+annotations = "tuning.json"
+clip_sha256 = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+split = "tuning"
+role = "locked"
+lens = "lens1"
+shot = "wide"

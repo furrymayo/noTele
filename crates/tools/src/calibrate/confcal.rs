@@ -125,12 +125,15 @@ pub(crate) fn fixed_maps(
         Some(g) => {
             let text = std::fs::read_to_string(g).map_err(|e| format!("{}: {e}", g.display()))?;
             Some(
-                GraphicsFile::from_toml_str(&g.display().to_string(), &text, &set.sport).map_err(
-                    |e| {
+                GraphicsFile::from_toml_str(&g.display().to_string(), &text, &set.sport)
+                    .map_err(|e| {
                         let lines: Vec<String> = e.errors.iter().map(|x| x.to_string()).collect();
                         format!("graphics file did not load:\n{}", lines.join("\n"))
-                    },
-                )?,
+                    })
+                    .and_then(|f| {
+                        crate::logo::ground_graphics_only(&f, g, "the fixed-pose floor maps")
+                            .map(|()| f)
+                    })?,
             )
         }
         None => None,

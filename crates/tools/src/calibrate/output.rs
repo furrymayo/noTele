@@ -94,6 +94,12 @@ fn pixel_evidence(
     dir: &Path,
     configured: f64,
 ) -> Result<(), String> {
+    // `v` is the venue being written (`save`), with no planes and no venue
+    // markings, so the binding's nominal `sport` is already its final sport
+    // (review R2-S2: nothing here reads another venue's planes).
+    if !v.planes.is_empty() || !v.venue_markings.is_empty() {
+        return Err("calibrate venue writes no venue planes or markings".into());
+    }
     let field = sport.field_model(v.surface.clone(), v.revision);
     let idx = annotate::field_index(sport);
     let boxes = crate::synth::logo_boxes(sport);
@@ -286,6 +292,8 @@ pub fn save(
     let out = o.out.as_deref().ok_or("missing output path")?;
     let m = &fit.mount.mount;
     let mut v = VenueFile {
+        planes: Vec::new(),
+        venue_markings: Vec::new(),
         revision: revision(out, o.revision)?,
         written_by: "notele-tools calibrate venue (M2-03)".into(),
         sport: binding,

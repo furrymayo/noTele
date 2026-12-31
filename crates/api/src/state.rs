@@ -1370,6 +1370,7 @@ impl Control {
                 notele_core::scene::Shape::Stripe { .. } => "stripe",
                 notele_core::scene::Shape::Area { .. } => "area",
                 notele_core::scene::Shape::Arc { .. } => "arc",
+                notele_core::scene::Shape::Outline { .. } => "outline",
             },
             "take_fade_frames": g.graphic.take_fade_frames,
             "taken": taken,
@@ -1767,8 +1768,10 @@ pub(crate) mod tests {
 
     fn graphic(id: u32) -> Graphic {
         Graphic {
+            wrong_limit_m: None,
             id: GraphicId(id),
             anchor: Anchor::Field {
+                surface: notele_core::field::SurfaceRef::Ground,
                 origin: notele_core::geometry::SurfacePoint::new(0.0, 0.0),
                 heading_rad: 0.0,
             },

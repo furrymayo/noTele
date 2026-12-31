@@ -21,8 +21,10 @@ pub(crate) fn gpu() -> GpuContext {
 
 pub(crate) fn graphic(id: u32, shape: Shape, edge_px: f32, colour: Rgb709) -> Graphic {
     Graphic {
+        wrong_limit_m: None,
         id: GraphicId(id),
         anchor: Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(0.0, 0.0),
             heading_rad: 0.0,
         },
@@ -677,6 +679,7 @@ fn gpu_oblique_ring_paints_exactly_the_band() {
 // ---- the GPU colour keyer (card M2-04, D-027) ------------------------------
 
 mod image_tests;
+mod plane_tests;
 
 mod keyer_tests {
     use super::gpu;

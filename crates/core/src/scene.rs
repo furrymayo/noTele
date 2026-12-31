@@ -4,7 +4,7 @@
 //! graphic whose parameters come from the sport definition and the game
 //! state (SPEC §9.3); nothing here knows a sport.
 
-use crate::field::{ArcBand, ArcError};
+use crate::field::{ArcBand, ArcError, OutlineBand, OutlineError, SurfaceRef};
 use crate::geometry::{FieldVector, SurfacePoint};
 use std::path::PathBuf;
 
@@ -100,12 +100,17 @@ pub struct ScreenPoint {
 /// What a graphic is attached to (SPEC §9.1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Anchor {
-    /// Draped on the playing surface. Shape coordinates are metres in a
-    /// local frame at `origin`, rotated by `heading_rad` about `+z` (zero =
-    /// local `+x` along field `+x`).
+    /// On a field surface (SPEC §9.1): draped on the ground, or flat on a
+    /// surface plane. Shape coordinates are metres in a local frame at
+    /// `origin`, rotated by `heading_rad`. On the ground `origin` is field
+    /// `(x, y)` and the heading turns about `+z` (zero = local `+x` along
+    /// field `+x`); on a plane `origin` is the plane's `(u, v)` and the
+    /// heading turns within the plane (zero = local `+x` along `u`), seen
+    /// from its visible side.
     Field {
         origin: SurfacePoint,
         heading_rad: f64,
+        surface: SurfaceRef,
     },
     /// Fixed on the screen. Shape coordinates are fractions of the raster
     /// relative to `origin`.
@@ -133,8 +138,8 @@ pub struct Rgb709 {
 }
 
 /// The geometry of a graphic in its anchor's local coordinates (SPEC §9.1).
-/// Stripes, areas and arcs exist; further shapes arrive as new variants, not
-/// new code paths.
+/// Stripes, areas, arcs and outlines exist; further shapes arrive as new
+/// variants, not new code paths.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// A stripe of constant width on the surface from `a` to `b`.
@@ -157,6 +162,13 @@ pub enum Shape {
         sweep_rad: f64,
         width_m: f64,
     },
+    /// A closed polygon drawn as a band of constant width centred on its
+    /// edges, mitre joins with a bevel past 4 half widths (SPEC §9.1;
+    /// [`OutlineBand`]). One graphic: gated as one, never partly.
+    Outline {
+        vertices: Vec<SurfacePoint>,
+        width_m: f64,
+    },
 }
 
 impl Shape {
@@ -172,6 +184,14 @@ impl Shape {
             } => Some(ArcBand::new(
                 *centre, *radius_m, *start_rad, *sweep_rad, *width_m,
             )),
+            _ => None,
+        }
+    }
+
+    /// The outline as an [`OutlineBand`], `None` for other shapes.
+    pub fn outline_band(&self) -> Option<Result<OutlineBand, OutlineError>> {
+        match self {
+            Shape::Outline { vertices, width_m } => Some(OutlineBand::new(vertices, *width_m)),
             _ => None,
         }
     }
@@ -211,6 +231,37 @@ pub struct Graphic {
     pub taken: bool,
     /// Length of the operator's take/out fade, frames.
     pub take_fade_frames: u32,
+    /// This graphic's own wrong-graphic limit, metres (SPEC §8.4): never
+    /// above the sport's (the loaders refuse a larger one), and the gate
+    /// uses the smaller of the two. `None` = the sport's.
+    pub wrong_limit_m: Option<f64>,
+}
+
+impl Graphic {
+    /// The surface a field-anchored graphic lies on; `None` for screen and
+    /// tracked anchors.
+    pub fn surface(&self) -> Option<SurfaceRef> {
+        match self.anchor {
+            Anchor::Field { surface, .. } => Some(surface),
+            _ => None,
+        }
+    }
+
+    /// Why this graphic does not lie inside `plane`'s extent (its whole
+    /// footprint: a stripe's corners, an area's vertices, an arc band's
+    /// bounds, an outline band's loops); `None` when it does (SPEC §9.3.1).
+    /// The renderer refuses a plane graphic whose plane it is drawn on says
+    /// it leaves it (review B3).
+    pub fn plane_extent_error(&self, plane: &crate::field::SurfacePlane) -> Option<String> {
+        crate::sport::planes::extent_error(self, plane)
+    }
+
+    /// The limit the gate judges this graphic against: the smaller of its
+    /// own and the sport's `sport_limit_m` (SPEC §8.4).
+    pub fn effective_limit_m(&self, sport_limit_m: f64) -> f64 {
+        self.wrong_limit_m
+            .map_or(sport_limit_m, |w| w.min(sport_limit_m))
+    }
 }
 
 /// A complete, versioned scene for one channel (SPEC §9.4, §13.3). The

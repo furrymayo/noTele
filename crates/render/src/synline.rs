@@ -255,8 +255,10 @@ pub fn measure_one(
     st.width_m = (MIN_WIDTH_PX / min_px_per_m).clamp(0.02, 40.0);
     let half = 0.5 * st.width_m;
     let g = Graphic {
+        wrong_limit_m: None,
         id: GraphicId(1),
         anchor: Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(0.0, 0.0),
             heading_rad: 0.0,
         },

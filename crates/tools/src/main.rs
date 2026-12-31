@@ -36,6 +36,7 @@ mod ingest;
 mod lint;
 mod logo;
 mod matte;
+mod plane;
 mod record_ndi;
 mod render;
 mod report;

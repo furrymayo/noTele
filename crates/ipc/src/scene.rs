@@ -12,16 +12,20 @@
 //! | type | tags |
 //! |---|---|
 //! | `Anchor` | 0 `Field`, 1 `Screen`, 2 `Tracked` |
+//! | `SurfaceRef` | 0 `Ground`, 1 `Plane` (then the plane id as a string) |
 //! | `Plane` | 0 `UnderForeground`, 1 `OverAll` |
-//! | `Shape` | 0 `Stripe`, 1 `Area`, 2 `Arc` |
+//! | `Shape` | 0 `Stripe`, 1 `Area`, 2 `Arc`, 3 `Outline` |
 //! | `CutReason` | 0 `ErrorTooLarge`, 1 `IdentityUncertain`, 2 `VerifierFailed`, 3 `PredictionTooLong`, 4 `NoPose`, 5 `InputLost`, 6 `Emergency`, 7 `CameraMoved` |
 //! | `GateState` | 0 `Off`, 1 `FadingIn`, 2 `On`, 3 `FadingOut`, 4 `Cut` |
 //!
 //! A `SceneImage` path travels as a UTF-8 string: the control process
 //! refuses a show whose image path is not UTF-8 (SPEC §9.4 paths are on the
 //! render machine, written by the operator). A new variant in any of these
-//! enums is a `PROTOCOL_VERSION` bump (D-033).
+//! enums is a `PROTOCOL_VERSION` bump (D-033). Card MB-01 (protocol 4) added
+//! `Anchor::Field`'s surface (after the heading), `Shape::Outline` and
+//! `Graphic::wrong_limit_m` (an option after `take_fade_frames`).
 
+use notele_core::field::{PlaneId, SurfaceRef};
 use notele_core::gate::{CutReason, GateState, GateThresholds, GraphicConfidence};
 use notele_core::geometry::{FieldVector, SurfacePoint};
 use notele_core::scene::{
@@ -87,14 +91,46 @@ impl Wire for ScreenPoint {
     const MIN_BYTES: usize = 16;
 }
 
+impl Wire for SurfaceRef {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            SurfaceRef::Ground => {
+                w.u8(0);
+            }
+            SurfaceRef::Plane(id) => {
+                w.u8(1).str(id.as_str());
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        match r.u8()? {
+            0 => Ok(SurfaceRef::Ground),
+            1 => {
+                let s = r.string()?;
+                PlaneId::new(&s)
+                    .map(SurfaceRef::Plane)
+                    .ok_or(WireError::BadTag {
+                        what: "plane id",
+                        tag: s.len().min(255) as u8,
+                    })
+            }
+            tag => Err(WireError::BadTag {
+                what: "surface",
+                tag,
+            }),
+        }
+    }
+}
+
 impl Wire for Anchor {
     fn encode(&self, w: &mut Writer) {
         match self {
             Anchor::Field {
                 origin,
                 heading_rad,
+                surface,
             } => {
-                w.u8(0).put(origin).f64(*heading_rad);
+                w.u8(0).put(origin).f64(*heading_rad).put(surface);
             }
             Anchor::Screen { origin } => {
                 w.u8(1).put(origin);
@@ -109,6 +145,7 @@ impl Wire for Anchor {
             0 => Ok(Anchor::Field {
                 origin: r.get()?,
                 heading_rad: r.f64()?,
+                surface: r.get()?,
             }),
             1 => Ok(Anchor::Screen { origin: r.get()? }),
             2 => Ok(Anchor::Tracked {
@@ -197,6 +234,9 @@ impl Wire for Shape {
                     .f64(*sweep_rad)
                     .f64(*width_m);
             }
+            Shape::Outline { vertices, width_m } => {
+                w.u8(3).put(vertices).f64(*width_m);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
@@ -215,6 +255,10 @@ impl Wire for Shape {
                 radius_m: r.f64()?,
                 start_rad: r.f64()?,
                 sweep_rad: r.f64()?,
+                width_m: r.f64()?,
+            }),
+            3 => Ok(Shape::Outline {
+                vertices: r.get()?,
                 width_m: r.f64()?,
             }),
             tag => Err(WireError::BadTag { what: "shape", tag }),
@@ -249,7 +293,8 @@ impl Wire for Graphic {
             .put(&self.shape)
             .put(&self.style)
             .bool(self.taken)
-            .u32(self.take_fade_frames);
+            .u32(self.take_fade_frames)
+            .put(&self.wrong_limit_m);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
         Ok(Graphic {
@@ -260,9 +305,10 @@ impl Wire for Graphic {
             style: r.get()?,
             taken: r.bool()?,
             take_fade_frames: r.u32()?,
+            wrong_limit_m: r.get()?,
         })
     }
-    const MIN_BYTES: usize = 4 + 17 + 1 + 6 + 24 + 1 + 4;
+    const MIN_BYTES: usize = 4 + 17 + 1 + 6 + 24 + 1 + 4 + 1;
 }
 
 impl Wire for SceneImage {
@@ -587,8 +633,10 @@ mod tests {
             revision: 7,
             graphics: vec![
                 Graphic {
+                    wrong_limit_m: None,
                     id: GraphicId(1001),
                     anchor: Anchor::Field {
+                        surface: notele_core::field::SurfaceRef::Ground,
                         origin: SurfacePoint::new(1.5, -2.0),
                         heading_rad: 0.25,
                     },
@@ -621,6 +669,7 @@ mod tests {
                     take_fade_frames: 12,
                 },
                 Graphic {
+                    wrong_limit_m: None,
                     id: GraphicId(2),
                     anchor: Anchor::Screen {
                         origin: ScreenPoint { x: 0.1, y: 0.9 },
@@ -645,6 +694,7 @@ mod tests {
                     take_fade_frames: 0,
                 },
                 Graphic {
+                    wrong_limit_m: None,
                     id: GraphicId(3),
                     anchor: Anchor::Tracked {
                         track: TrackId(99),
@@ -711,8 +761,10 @@ mod tests {
         let s = SceneSnapshot {
             revision: 1,
             graphics: vec![Graphic {
+                wrong_limit_m: None,
                 id: GraphicId(5),
                 anchor: Anchor::Field {
+                    surface: notele_core::field::SurfaceRef::Ground,
                     origin: SurfacePoint::new(0.0, 0.0),
                     heading_rad: 0.0,
                 },
@@ -739,13 +791,51 @@ mod tests {
         let b = to_vec(&s);
         let mut want = vec![1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 0];
         want.extend([0u8; 24]); // origin + heading
+        want.push(0); // surface Ground (protocol 4)
         want.push(1); // plane OverAll
         want.push(1); // shape Area
         want.extend([0, 0, 0, 0, 0]); // 0 vertices, no image
         want.extend([0u8; 24]); // style
         want.extend([1, 2, 0, 0, 0]); // taken, fade
+        want.push(0); // no own wrong_limit (protocol 4)
         want.extend([0, 0, 0, 0]); // 0 images
         assert_eq!(b, want);
+    }
+
+    /// Card MB-01 (protocol 4): a graphic on a surface plane, an outline
+    /// and a graphic's own limit survive the wire; a bad plane id or
+    /// surface tag is refused.
+    #[test]
+    fn plane_anchor_outline_and_limit_round_trip() {
+        let wall = PlaneId::new("wall_2").unwrap();
+        let mut s = snapshot();
+        s.graphics[0].anchor = Anchor::Field {
+            origin: SurfacePoint::new(0.5, 1.25),
+            heading_rad: 0.25,
+            surface: SurfaceRef::Plane(wall),
+        };
+        s.graphics[0].shape = Shape::Outline {
+            vertices: vec![
+                SurfacePoint::new(0.0, 0.0),
+                SurfacePoint::new(0.4, 0.0),
+                SurfacePoint::new(0.4, 0.6),
+            ],
+            width_m: 0.025,
+        };
+        s.graphics[0].wrong_limit_m = Some(0.0381);
+        let b = to_vec(&s);
+        assert_eq!(from_slice::<SceneSnapshot>(&b).unwrap(), s);
+        for (tag, what) in [(2u8, "surface"), (1u8, "plane id")] {
+            let mut w = Writer::new();
+            w.u8(tag);
+            if tag == 1 {
+                w.str("Not-An-Id");
+            }
+            assert!(matches!(
+                from_slice::<SurfaceRef>(&w.into_bytes()),
+                Err(WireError::BadTag { what: w2, .. }) if w2 == what
+            ));
+        }
     }
 
     #[test]

@@ -174,6 +174,7 @@ fn measure_arcs(
     let sign = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
     let partial = rng.range(0.3, 5.5);
     let anchor = Anchor::Field {
+        surface: notele_core::field::SurfaceRef::Ground,
         origin: centre.surface_point(),
         heading_rad: 0.0,
     };
@@ -283,6 +284,7 @@ pub fn measure(gpu: &GpuContext, s: AgreementSettings) -> Result<AgreementMeasur
             let shapes = [
                 (
                     Anchor::Field {
+                        surface: notele_core::field::SurfaceRef::Ground,
                         origin: SurfacePoint::new(c.x, 0.0),
                         heading_rad: 0.0,
                     },
@@ -294,6 +296,7 @@ pub fn measure(gpu: &GpuContext, s: AgreementSettings) -> Result<AgreementMeasur
                 ),
                 (
                     Anchor::Field {
+                        surface: notele_core::field::SurfaceRef::Ground,
                         origin: c.surface_point(),
                         heading_rad: rng.range(-3.1, 3.1),
                     },

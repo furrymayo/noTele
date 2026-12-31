@@ -253,7 +253,8 @@ fn wrong_toml_types() {
 
 #[test]
 fn unsupported_schema_version_and_format() {
-    let text = BASE.replace("schema_version = 1", "schema_version = 2");
+    // Schema 2 is read since card MB-01; 3 is not.
+    let text = BASE.replace("schema_version = 1", "schema_version = 3");
     let e = errs(&text);
     assert_eq!(e.len(), 1);
     expect(
@@ -261,7 +262,7 @@ fn unsupported_schema_version_and_format() {
         2,
         18,
         "schema_version",
-        "unsupported schema_version 2 (this build reads 1)",
+        "unsupported schema_version 3 (this build reads 1 and 2)",
     );
     let text = BASE.replace("format = \"notele-sport\"", "format = \"foo\"");
     let e = errs(&text);

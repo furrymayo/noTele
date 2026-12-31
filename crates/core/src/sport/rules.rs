@@ -16,7 +16,7 @@ use super::layout::normalise_ccw;
 use super::{
     EnumValue, GameState, GraphicFailure, GraphicsBuild, SportDefinition, Value, ValueType,
 };
-use crate::field::ArcBand;
+use crate::field::{ArcBand, OutlineBand};
 use crate::geometry::SurfacePoint;
 use crate::scene::{Anchor, AreaImage, Graphic, GraphicId, Rgb709, Shape, Style};
 
@@ -440,10 +440,19 @@ impl SportDefinition {
         };
         for g in &self.graphics {
             match evaluate_template(g, &env) {
-                Ok(Some(mut graphic)) => {
-                    graphic.taken = taken.contains(&graphic.id);
-                    build.graphics.push(graphic);
-                }
+                // A graphic on a plane must stay inside the plane's extent
+                // in every state (fail closed, docs/SPEC.md §9.3.3).
+                Ok(Some(mut graphic)) => match self.plane_error(&graphic) {
+                    Some(message) => build.failures.push(GraphicFailure {
+                        id: g.id,
+                        name: g.name.clone(),
+                        message,
+                    }),
+                    None => {
+                        graphic.taken = taken.contains(&graphic.id);
+                        build.graphics.push(graphic);
+                    }
+                },
                 Ok(None) => {}
                 Err(message) => build.failures.push(GraphicFailure {
                     id: g.id,
@@ -480,6 +489,7 @@ pub(crate) fn evaluate_template(
         None => Anchor::Field {
             origin: SurfacePoint::default(),
             heading_rad: 0.0,
+            surface: g.surface,
         },
         Some(a) => Anchor::Field {
             origin: SurfacePoint {
@@ -487,6 +497,7 @@ pub(crate) fn evaluate_template(
                 y: ev(&a.y, env)?,
             },
             heading_rad: ev(&a.heading, env)?,
+            surface: g.surface,
         },
     };
     let shape = match &g.shape {
@@ -567,6 +578,23 @@ pub(crate) fn evaluate_template(
                 width_m,
             }
         }
+        TemplateShape::Outline(o) => {
+            let mut pts = Vec::with_capacity(o.vertices.len());
+            for v in &o.vertices {
+                pts.push(SurfacePoint {
+                    x: ev(&v.x, env)?,
+                    y: ev(&v.y, env)?,
+                });
+            }
+            let width_m = ev(&o.width, env)?;
+            if let Err(e) = OutlineBand::new(&pts, width_m) {
+                return Err(format!("{e} (width = {width_m} m; {})", o.width.key));
+            }
+            Shape::Outline {
+                vertices: pts,
+                width_m,
+            }
+        }
     };
     let r = unit_range(&g.colour[0], env, "colour[0]")?;
     let gr = unit_range(&g.colour[1], env, "colour[1]")?;
@@ -590,6 +618,7 @@ pub(crate) fn evaluate_template(
         },
         taken: false,
         take_fade_frames: g.take_fade_frames,
+        wrong_limit_m: g.wrong_limit_m,
     }))
 }
 
