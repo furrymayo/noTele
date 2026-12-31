@@ -244,32 +244,98 @@ def part_b(tmp):
     check("manifest fills every <...> column and labels the rows synthetic",
           rc == 0 and "<" not in text.split("## Clips")[1] and "| cam1 |" in text and "SYNTHETIC STAND-IN" in text, out + text)
 
-    def tc_report(path, pan_ok=True, shake_ok=True, verdict="inside", ran=True):
+    def tc_report(path, pan=0.028, shake_ok=True, verdict="inside", ran=True, mutate=None):
         rows = [
-            {"parameter": "per_frame.pan_error_rms_px", "judged": True, "ok": pan_ok, "measured": 0.1551 if not pan_ok else 0.028,
+            {"parameter": "per_frame.pan_error_rms_px", "judged": True, "ok": pan <= 0.15, "measured": pan,
              "generated": 0.0, "bound": 0.15},
+            {"parameter": "per_frame.focal_ratio_error_rms", "judged": True, "ok": True, "measured": 0.00016,
+             "generated": 0.0, "bound": 0.0003},
             {"parameter": "shake.amplitude_px", "judged": True, "ok": shake_ok, "measured": 1.51, "generated": 1.54,
              "bound": 0.23},
+            {"parameter": "zoom.frame_width_ft (every batter's framing)", "judged": True, "ok": True,
+             "measured": 28.80, "generated": 28.78, "bound": 0.29},
         ]
-        j = {"recovery": {"ran": ran, "ok": pan_ok and shake_ok, "rows": rows},
+        j = {"recovery": {"ran": ran, "ok": pan <= 0.15 and shake_ok, "rows": rows},
              "range_check": {"rows": [{"key": "shake.amplitude_px", "verdict": verdict},
+                                      {"key": "zoom.frame_width_ft (narrowest, widest)", "verdict": None},
+                                      {"key": "zoom.frame_width_ft", "verdict": "inside"},
                                       {"key": "lighting.dusk_min", "verdict": "unmeasured"}]}}
+        if mutate:
+            mutate(j)
         json.dump(j, open(path, "w"))
         return path
+
+    def rec_row(j, name):
+        return [r for r in j["recovery"]["rows"] if r["parameter"] == name][0]
+
+    def set_row(name, **kv):
+        return lambda j: rec_row(j, name).update(kv)
+
+    def drop_row(name):
+        return lambda j: j["recovery"]["rows"].remove(rec_row(j, name))
+
+    def add_range(key, verdict):
+        return lambda j: j["range_check"]["rows"].append({"key": key, "verdict": verdict})
+
+    def empty_rows(j):
+        j["recovery"]["rows"] = []
+
     direct = tc_report(os.path.join(tmp, "b/direct.json"))
     tco = os.path.join(tmp, "b/tc.json")
-    for name, kw, want_rc, words in (
-        ("truthcheck passes a clip measured as the stand-in itself", {}, 0, "every range verdict as on the stand-in"),
+    pan = "per_frame.pan_error_rms_px"
+    # (name, tc_report kwargs for the camera report, mutation of the stand-in's own report, exit, words)
+    for name, kw, dmut, want_rc, words in (
+        ("truthcheck passes a clip measured as the stand-in itself (a parenthesised recovery name matches its range key)",
+         {}, None, 0, "every range verdict as on the stand-in clip itself (4 rows); every statistic the range "
+                      "check judges recovered within its bound (2 statistics)"),
         ("truthcheck reports per-frame accuracy above the clean-render bound as a FINDING, not a FAIL",
-         {"pan_ok": False}, 0, "FINDING: per_frame.pan_error_rms_px 0.1551"),
-        ("truthcheck fails a statistic the range check judges", {"shake_ok": False}, 1, "FAIL: recovery of shake.amplitude_px"),
-        ("truthcheck fails a range verdict changed by the camera path", {"verdict": "outside"}, 1,
+         {"pan": 0.1551}, None, 0, "FINDING: per_frame.pan_error_rms_px 0.1551"),
+        ("truthcheck: per-frame accuracy at exactly the 2x ceiling is still a FINDING (D-080 g)",
+         {"pan": 0.30}, None, 0, "FINDING: per_frame.pan_error_rms_px 0.3000"),
+        ("truthcheck fails per-frame accuracy just above the 2x ceiling (D-080 g)",
+         {"pan": 0.3001}, None, 1, "FAIL: per_frame.pan_error_rms_px 0.3001 through the camera file and ingest "
+                                   "(0.0280 on the stand-in clip itself), above the 0.3 ceiling"),
+        ("truthcheck fails per-frame accuracy far above the ceiling",
+         {"pan": 25.0}, None, 1, "FAIL: per_frame.pan_error_rms_px 25.0000"),
+        ("truthcheck: the ceiling is 2x each row's own bound (focal ratio 0.0006 against 0.0003 is a FINDING)",
+         {"mutate": set_row("per_frame.focal_ratio_error_rms", measured=0.0006, ok=False)}, None, 0,
+         "FINDING: per_frame.focal_ratio_error_rms 0.0006"),
+        ("truthcheck fails a focal-ratio row just above its 2x ceiling",
+         {"mutate": set_row("per_frame.focal_ratio_error_rms", measured=0.000601, ok=False)}, None, 1,
+         "FAIL: per_frame.focal_ratio_error_rms 0.0006"),
+        ("truthcheck fails a non-numeric per-frame measured value readably",
+         {"mutate": set_row(pan, measured="n/a", ok=False)}, None, 1,
+         'FAIL: per_frame.pan_error_rms_px cannot be judged: measured "n/a", bound 0.15'),
+        ("truthcheck fails a per-frame row with no bound readably",
+         {"mutate": set_row(pan, bound=None, ok=False)}, None, 1,
+         "FAIL: per_frame.pan_error_rms_px cannot be judged: measured 0.028, bound null"),
+        ("truthcheck fails a per-frame row left unjudged that the stand-in's own report judges",
+         {"mutate": set_row(pan, judged=False)}, None, 1,
+         "FAIL: per_frame.pan_error_rms_px is not judged through the camera file"),
+        ("truthcheck fails a statistic the range check judges", {"shake_ok": False}, None, 1,
+         "FAIL: recovery of shake.amplitude_px"),
+        ("truthcheck fails an empty recovery table", {"mutate": empty_rows}, None, 1,
+         "FAIL: the recovery table is empty"),
+        ("truthcheck fails a judged range row with no recovery row",
+         {"mutate": drop_row("shake.amplitude_px")}, None, 1,
+         "FAIL: range row shake.amplitude_px (inside) has no recovery row"),
+        ("truthcheck fails a judged range row whose recovery row is not judged",
+         {"mutate": set_row("shake.amplitude_px", judged=False, ok=False)}, None, 1,
+         "FAIL: range row shake.amplitude_px (inside): its recovery row is not judged"),
+        ("truthcheck fails an at_edge range row with no recovery row",
+         {"mutate": add_range("return.spread_zoom", "at_edge")}, add_range("return.spread_zoom", "at_edge"), 1,
+         "FAIL: range row return.spread_zoom (at_edge) has no recovery row"),
+        ("truthcheck fails an outside range row with no recovery row",
+         {"mutate": add_range("return.spread_zoom", "outside")}, add_range("return.spread_zoom", "outside"), 1,
+         "FAIL: range row return.spread_zoom (outside) has no recovery row"),
+        ("truthcheck fails a range verdict changed by the camera path", {"verdict": "outside"}, None, 1,
          "FAIL: range row shake.amplitude_px is outside through the camera file"),
-        ("truthcheck fails when recovery did not run", {"ran": False}, 1, "recovery did not run"),
+        ("truthcheck fails when recovery did not run", {"ran": False}, None, 1, "recovery did not run"),
     ):
         cam = tc_report(os.path.join(tmp, "b/cam-%d.json" % count), **kw)
-        rc, out = run([sys.executable, LIB, "truthcheck", cam, direct, tco])
-        check(name, rc == want_rc and words in out, "exit %d\n%s" % (rc, out))
+        d = direct if dmut is None else tc_report(os.path.join(tmp, "b/direct-%d.json" % count), mutate=dmut)
+        rc, out = run([sys.executable, LIB, "truthcheck", cam, d, tco])
+        check(name, rc == want_rc and words in out and "Traceback" not in out, "exit %d\n%s" % (rc, out))
 
 
 def part_c(tmp):

@@ -29,10 +29,16 @@ only, Python 3.6 or later. Not an operator command: the dry run calls it.
   summary <out.json> <key>=<value>...
       Writes the rehearsal's summary (values that parse as JSON are kept as
       JSON, others as strings).
+  truthcheck <camera truth report> <stand-in clip's own report> <out.json>
+      Developer evidence (D-080 g): every range verdict as in the stand-in
+      clip's own report; every range row with a measured verdict has a
+      judged, ok recovery row; per-frame rows above their bound are a
+      FINDING up to 2x the bound and a FAIL above it. Exit 0 or 1.
 """
 
 import hashlib
 import json
+import math
 import os
 import sys
 from typing import NoReturn
@@ -258,40 +264,96 @@ def cmd_summary(args):
         f.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
 
 
+MEASURED_VERDICTS = ("inside", "at_edge", "outside")
+# D-080 (g): a per-frame trajectory row above its D-076 (h) bound is a FINDING up to this many times the
+# bound and a FAIL above it (exactly at the ceiling still passes).
+PER_FRAME_CEILING = 2.0
+
+
+def is_num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def stat_key(name):
+    """`zoom.frame_width_ft (every batter's framing)` -> `zoom.frame_width_ft`."""
+    return name.split(" (", 1)[0].strip()
+
+
 def cmd_truthcheck(args):
-    """The camera path did not change what is measured: <camera truth report> <stand-in's own report> <out.json>."""
+    """The camera path did not change what is measured: <camera truth report> <stand-in's own report> <out.json>.
+
+    FAIL when recovery did not run; the recovery table is empty; a range row with a measured verdict
+    (inside, at_edge, outside) has no judged recovery row, or a judged one that is not ok; a per-frame row
+    is unjudged where the stand-in's own report judges it, has a non-numeric measured value or bound, or is
+    above PER_FRAME_CEILING times its bound; or the two reports judge different range rows or give a row
+    different verdicts. A per-frame row between its bound and the ceiling is a FINDING (D-080 g)."""
     if len(args) != 3:
         die(2, "truthcheck: <report of the ingested clip beside the truth> <the stand-in clip's own report> <out.json>")
     try:
         cam, direct = (json.load(open(p)) for p in args[:2])
     except (OSError, ValueError) as e:
         die(2, "truthcheck: %s" % e)
+    if not isinstance(cam, dict) or not isinstance(direct, dict):
+        die(2, "truthcheck: a report is not a JSON object")
     fails = []
     findings = []
-    rec = cam.get("recovery") if isinstance(cam.get("recovery"), dict) else {}
-    drec = direct.get("recovery") if isinstance(direct.get("recovery"), dict) else {}
+    rec = cam.get("recovery")
+    rec = rec if isinstance(rec, dict) else {}
+    drec = direct.get("recovery")
+    drec = drec if isinstance(drec, dict) else {}
     if not rec.get("ran"):
         fails.append("recovery did not run beside the truth")
-    drows = {r.get("parameter"): r for r in drec.get("rows") or []}
-    per_frame = []
-    for r in rec.get("rows") or []:
+    rows = [r for r in rec.get("rows") or [] if isinstance(r, dict)]
+    if not rows:
+        fails.append("the recovery table is empty: nothing was compared with the truth")
+    drows = {r.get("parameter"): r for r in drec.get("rows") or [] if isinstance(r, dict)}
+    by_stat = {}
+    for r in rows:
         k = r.get("parameter")
-        if not r.get("judged") or r.get("ok"):
+        if not isinstance(k, str) or not k:
+            fails.append("a recovery row has no parameter name: %s" % json.dumps(r, sort_keys=True))
             continue
-        if isinstance(k, str) and k.startswith("per_frame."):
-            per_frame.append(r)
-        else:
+        if k.startswith("per_frame."):
+            if not r.get("judged"):
+                if (drows.get(k) or {}).get("judged"):
+                    fails.append("%s is not judged through the camera file, but is on the stand-in clip itself" % k)
+                continue
+            m, b = r.get("measured"), r.get("bound")
+            if not (is_num(m) and is_num(b) and b > 0):
+                fails.append("%s cannot be judged: measured %s, bound %s (numbers expected)" % (
+                    k, json.dumps(m), json.dumps(b)))
+                continue
+            dm = (drows.get(k) or {}).get("measured")
+            own = ("%.4f" % dm) if is_num(dm) else "not reported"
+            ceiling = PER_FRAME_CEILING * b
+            if m > ceiling:
+                fails.append("%s %.4f through the camera file and ingest (%s on the stand-in clip itself), above the "
+                             "%.4g ceiling: %g times the %.4g bound D-076 (h) sets for uncompressed renders (D-080 g)" % (
+                                 k, m, own, ceiling, PER_FRAME_CEILING, b))
+            elif m > b:
+                findings.append("%s %.4f through the camera file and ingest (%s on the stand-in clip itself), above "
+                                "the %.4g bound D-076 (h) sets for uncompressed renders, within the %.4g ceiling "
+                                "(D-080 g)" % (k, m, own, b, ceiling))
+            continue
+        by_stat.setdefault(stat_key(k), []).append(r)
+        if r.get("judged") and not r.get("ok"):
             fails.append("recovery of %s: measured %s, generated %s, bound %s" % (
                 k, r.get("measured"), r.get("generated"), r.get("bound")))
-    for r in per_frame:
-        d = drows.get(r["parameter"], {})
-        findings.append("%s %.4f through the camera file and ingest (%.4f on the stand-in clip itself), above "
-                        "the %.4g bound D-076 (h) sets for uncompressed renders" % (
-                            r["parameter"], r["measured"], d.get("measured", float("nan")), r["bound"]))
+
     def verdicts(j):
         return {r["key"]: r["verdict"] for r in (j.get("range_check") or {}).get("rows") or []
-                if isinstance(r, dict) and "verdict" in r}
+                if isinstance(r, dict) and isinstance(r.get("key"), str) and "verdict" in r}
     cv, dv = verdicts(cam), verdicts(direct)
+    judged_stats = 0
+    for key in sorted(k for k, v in cv.items() if v in MEASURED_VERDICTS):
+        cands = by_stat.get(stat_key(key), [])
+        if not cands:
+            fails.append("range row %s (%s) has no recovery row: its statistic was not compared with the truth" % (
+                key, cv[key]))
+        elif not any(c.get("judged") for c in cands):
+            fails.append("range row %s (%s): its recovery row is not judged" % (key, cv[key]))
+        elif all(c.get("ok") for c in cands if c.get("judged")):
+            judged_stats += 1
     if not cv or set(cv) != set(dv):
         fails.append("the two reports judge different range rows")
     changed = sorted(k for k in cv if k in dv and cv[k] != dv[k])
@@ -303,10 +365,11 @@ def cmd_truthcheck(args):
         print("  truth check FINDING: %s" % x)
     if not fails:
         print("  truth check: every range verdict as on the stand-in clip itself (%d rows); every statistic the "
-              "range check judges recovered within its bound%s" % (
-                  len(cv), "" if not findings else "; per-frame accuracy: see FINDING"))
+              "range check judges recovered within its bound (%d statistics)%s" % (
+                  len(cv), judged_stats, "" if not findings else "; per-frame accuracy: see FINDING"))
     with open(args[2], "w") as f:
-        json.dump({"ok": not fails, "fails": fails, "findings": findings, "rows_compared": len(cv)}, f, indent=2)
+        json.dump({"ok": not fails, "fails": fails, "findings": findings, "rows_compared": len(cv),
+                   "statistics_recovered": judged_stats, "per_frame_ceiling_x_bound": PER_FRAME_CEILING}, f, indent=2)
     sys.exit(1 if fails else 0)
 
 
