@@ -492,7 +492,7 @@ The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (
 4. **Calibrate the venue from the same clips.**
    - Choose the reference framings from the pre-game segment (or an earlier calibration recording at the same venue). The references are never made from, or updated with, frames of the show they serve (docs/SPEC.md §18, the US 8,599,317 row).
    - Run `calibrate venue` with the baseball preset on those frames (no survey file; optional extras as priors).
-   - Read the per-reference residuals and e95 maps, and the zone's availability per framing at 1.5 in and at 3 in (revised Q22).
+   - Read the per-reference residuals and e95 maps, and the zone's availability per framing at 1.5 in and at 3 in (revised Q22: the limit is 3 in, D-078, reviewed on these numbers).
    - The venue file stays outside git.
 5. **Registration and the zone, offline, on the real clips.**
    - Run `composite` with the zone on the game segments, the T-REG report, and T-WRONG (zone) on a re-annotated sample.

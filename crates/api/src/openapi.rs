@@ -233,6 +233,7 @@ fn schemas() -> Value {
                     "state": { "type": "string", "enum": ["unknown", "off", "starting", "complete", "incomplete"], "description": "incomplete if either report is, else starting if either is, else unknown if one is missing, else complete if either asked for anything, else off." },
                     "required": { "type": "boolean", "description": "Either report is required ([rt] require, --rt-require): the go-live posture." },
                     "take_block": { "type": ["string", "null"], "enum": ["rt_incomplete", "rt_starting", null], "description": "The 409 code TAKE would get now: a required report incomplete (every taken graphic is also taken out) or starting; null when TAKE is allowed." },
+                    "took_out_at": { "type": ["integer", "null"], "format": "int64", "description": "When a required report's incompleteness last took every graphic out (control's clock, as an event's at_ms), while the amber alarm rt_took_out is latched: nothing goes back on air by itself when the protection returns. Cleared by the next accepted TAKE, OUT, CLEAN, NORMAL or show load (D-079); null otherwise." },
                     "core": { "oneOf": [ { "type": "null" }, { "$ref": "#/components/schemas/RtReport" } ] },
                     "render": { "oneOf": [ { "type": "null" }, { "$ref": "#/components/schemas/RtReport" } ] } } },
                 "thresholds": { "type": "object", "description": "GateThresholds in force (SPEC §8.4)." },
@@ -269,28 +270,12 @@ fn schemas() -> Value {
             "properties": {
                 "count": { "type": "integer" }, "unseen": { "type": "integer" },
                 "alarms": { "type": "array", "items": { "type": "object", "properties": {
-                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held", "image_refused", "render_degraded", "gpu_slow", "gpu_unread", "rt_incomplete", "state_not_restored", "state_not_saved"] },
+                    "code": { "type": "string", "enum": ["clean_on", "vcore_unreachable", "vcore_stale", "input_no_signal", "input_wrong_format", "mix_disabled", "no_show", "render_unreachable", "render_stale", "scene_not_applied", "graphic_held", "image_refused", "render_degraded", "gpu_slow", "gpu_unread", "rt_incomplete", "rt_took_out", "state_not_restored", "state_not_saved"] },
                     "severity": { "type": "string", "enum": ["red", "amber"] },
                     "message": { "type": "string" }, "seen": { "type": "boolean" } } } }
             }
         },
-        "Health": {
-            "type": "object",
-            "properties": {
-                "status": { "type": "string", "enum": ["ok", "alarm"] },
-                "revision": { "type": "integer", "format": "int64" }, "uptime_ms": { "type": "integer", "format": "int64" },
-                "output": { "type": "string", "enum": ["normal", "clean"] }, "show": { "type": ["string", "null"] },
-                "taken": { "type": "integer" }, "video_core_connected": { "type": "boolean" }, "render_connected": { "type": "boolean" },
-                "alarms": { "type": "integer" }, "alarms_red": { "type": "integer" }, "alarms_unseen": { "type": "integer" },
-                "render_missed_pct": { "type": ["number", "null"], "description": "As channel.render.missed_pct." },
-                "gpu_mem_clock_mhz": { "type": ["integer", "null"], "description": "Last GPU memory clock reading; null without a GPU watch." },
-                "gpu_slow": { "type": "boolean", "description": "The GPU watch measures the memory clock below the host threshold (alarm gpu_slow)." },
-                "gpu_take_block": { "type": ["string", "null"], "enum": ["gpu_slow", "gpu_settling", "gpu_unread", null], "description": "As channel.gpu.take_block: why TAKE would be refused by the GPU watch now; null when it would not." },
-                "rt_state": { "type": "string", "enum": ["unknown", "off", "starting", "complete", "incomplete"], "description": "As channel.rt.state." },
-                "rt_required": { "type": "boolean", "description": "As channel.rt.required." },
-                "rt_take_block": { "type": ["string", "null"], "enum": ["rt_incomplete", "rt_starting", null], "description": "As channel.rt.take_block." }
-            }
-        },
+        "Health": health_schema(),
         "Event": {
             "type": "object",
             "properties": { "seq": { "type": "integer", "format": "int64" }, "at_ms": { "type": "integer", "format": "int64" }, "kind": { "type": "string" }, "message": { "type": "string" } }
@@ -299,6 +284,33 @@ fn schemas() -> Value {
         "Metrics": { "type": "string", "description": "Prometheus text exposition." },
         "Channels": { "type": "array", "items": { "$ref": "#/components/schemas/Channel" } },
         "Document": { "type": "object", "description": "This document." }
+    })
+}
+
+/// `GET /health` (its own `json!`: one object with every schema exceeds
+/// the macro's recursion limit).
+fn health_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "status": { "type": "string", "enum": ["ok", "alarm"] },
+            "revision": { "type": "integer", "format": "int64" }, "uptime_ms": { "type": "integer", "format": "int64" },
+            "output": { "type": "string", "enum": ["normal", "clean"] }, "show": { "type": ["string", "null"] },
+            "taken": { "type": "integer" }, "video_core_connected": { "type": "boolean" }, "render_connected": { "type": "boolean" },
+            "alarms": { "type": "integer" }, "alarms_red": { "type": "integer" }, "alarms_unseen": { "type": "integer" },
+            "render_missed_pct": { "type": ["number", "null"], "description": "As channel.render.missed_pct." },
+            "gpu_mem_clock_mhz": { "type": ["integer", "null"], "description": "Last GPU memory clock reading; null without a GPU watch." },
+            "gpu_slow": { "type": "boolean", "description": "The GPU watch measures the memory clock below the host threshold (alarm gpu_slow)." },
+            "gpu_take_block": { "type": ["string", "null"], "enum": ["gpu_slow", "gpu_settling", "gpu_unread", null], "description": "As channel.gpu.take_block: why TAKE would be refused by the GPU watch now; null when it would not." },
+            "rt_state": { "type": "string", "enum": ["unknown", "off", "starting", "complete", "incomplete"], "description": "As channel.rt.state." },
+            "rt_required": { "type": "boolean", "description": "As channel.rt.required." },
+            "rt_take_block": { "type": ["string", "null"], "enum": ["rt_incomplete", "rt_starting", null], "description": "As channel.rt.take_block." },
+            "rt_took_out_at": { "type": ["integer", "null"], "format": "int64", "description": "As channel.rt.took_out_at: when an RT fault last took every graphic out (control's clock, as an event's at_ms), while the amber alarm rt_took_out is latched; null otherwise. Nothing goes back on air by itself; the next accepted TAKE, OUT, CLEAN, NORMAL or show load clears it (D-079)." },
+            "rt_core": { "type": ["string", "null"], "enum": ["off", "starting", "complete", "incomplete", null], "description": "As channel.rt.core.state; null = no report (unknown)." },
+            "rt_core_required": { "type": ["boolean", "null"], "description": "As channel.rt.core.required; null = no report." },
+            "rt_render": { "type": ["string", "null"], "enum": ["off", "starting", "complete", "incomplete", null], "description": "As channel.rt.render.state; null = no report (unknown)." },
+            "rt_render_required": { "type": ["boolean", "null"], "description": "As channel.rt.render.required; null = no report." }
+        }
     })
 }
 

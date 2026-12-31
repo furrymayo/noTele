@@ -373,13 +373,13 @@ T-LAT, T-CRASH, T-INPUT and T-LAYER run on the first-use live path in their NDI 
   - **`SYN-BSB-DIRT`**: wet and dry clay, cleat marks, raking between innings, the rosin bag and cast shadows.
 - **`REAL-ANN-BSB`**: Caleb's CF recordings from the deployed camera (from about the start of February 2027; MB-06, with the M2-13a tools; ordinary school recordings, no bit-rate floor, D-051). They are annotated with ground markings, pad edges, occluder masks over the pad and mound regions, and net-covered areas. The tuning and held-out split is fixed before MB-04's real part tunes anything. **No site survey is part of the set** (Caleb, Q25). Optional extras, when someone has them: an entered plate-to-pad distance, an inclinometer reading on the back slope, a pole of known length stood on the plate for a few seconds before the game.
 
-### 11.2 Wrong-graphic limits (Caleb, Q22; the zone's limit re-checked, revised Q22 pending)
+### 11.2 Wrong-graphic limits (Caleb, Q22; the zone's limit re-checked, revised Q22 answered: 3 in)
 
 Caleb accepted the defaults on 2026-12-30: sport `wrong_limit = 3 in` (as the court, D-036 a) for the pad and mound logos, and **1.5 in** for the zone box (per-graphic limit, SPEC §21.2). Gate ratios are unchanged (§8.4): for 1.5 in, the box shows at `e95_m` <= 0.5 in, fades above 0.75 in and cuts above 1 in.
 
 On the mound's back slope the CF camera looks along the slope at about 11° to 16° (2.3° to 6.7° ground grazing, plus the 9° slope), so an image error maps to about 3.7 to 5.1 times as much distance along the slope as across it. Availability there is reported per shot, and the metric is not changed without evidence and Caleb.
 
-**The re-check (SPEC §21.4).** With ground-only calibration on the CF geometry, the zone top's published e95 is about 0.42 to 0.97 in at a 0.5 px marking bias, and 0.75 to 1.54 in at the court's measured 1.26 px, depending on framing. So 1.5 in shows the box only on the tightest framings, and only at the lower bias. About 3 in is the honest limit this calibration supports. That is **revised Q22** (docs/PLAN.md). Until Caleb answers, the data keeps 1.5 in, and every zone availability report gives the share of frames shown at 1.5 in **and** at 3 in, per framing width.
+**The re-check (SPEC §21.4).** With ground-only calibration on the CF geometry, the zone top's published e95 is about 0.42 to 0.97 in at a 0.5 px marking bias, and 0.75 to 1.54 in at the court's measured 1.26 px, depending on framing. So 1.5 in shows the box only on the tightest framings, and only at the lower bias. About 3 in is the honest limit this calibration supports. That is **revised Q22** (docs/PLAN.md). **Caleb answered "3 in" on 2026-12-30** (D-078): the zone's limit is 3 in, reviewed on the deployment clips' numbers. With the same ratios the box shows at `e95_m` <= 1 in, fades above 1.5 in and cuts above 2 in. Until that review every zone availability report gives the share of frames shown at 1.5 in **and** at 3 in, per framing width.
 
 ### 11.2a Zone evidence without a survey (replaces the pad-height go/no-go; SPEC §21.4)
 
