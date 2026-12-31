@@ -31,6 +31,8 @@ fn venue(surface: SurfaceModel) -> FieldModel {
         extent: EXTENT_T,
         surface,
         markings: vec![],
+        planes: Vec::new(),
+        plane_markings: Vec::new(),
     }
 }
 

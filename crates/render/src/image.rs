@@ -21,8 +21,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use notele_core::camera::{CameraModel, Projection};
-use notele_core::field::Surface;
-use notele_core::geometry::{ImagePoint, SurfacePoint};
+use notele_core::field::{Surface, SurfaceRef};
+use notele_core::geometry::{FieldPoint, ImagePoint, SurfacePoint};
 use notele_core::hash;
 use notele_core::scene::{
     Anchor, AreaImage, ImageId, MAX_IMAGE_SIDE, MAX_IMAGE_TEXTURE_BYTES, MAX_IMAGES_PER_CHANNEL,
@@ -557,6 +557,10 @@ pub fn texel_under_pixel(
 }
 
 /// The anchor-local surface point under `px` (see [`texel_under_pixel`]).
+/// On the ground the pixel ray meets the surface; on a surface plane
+/// (SPEC §11.2) it meets the plane from its visible side, in `f64`, and the
+/// hit's `(u, v)` are taken (`None` from behind, or for a plane `surface`
+/// does not carry): the CPU reference of T-PLANE.
 pub fn local_under_pixel(
     cam: &CameraModel,
     surface: &dyn Surface,
@@ -566,12 +570,16 @@ pub fn local_under_pixel(
     let Anchor::Field {
         origin,
         heading_rad,
+        surface: on,
     } = *anchor
     else {
         return None;
     };
     let ray = cam.pixel_ray(px)?;
-    let hit = surface.intersect(&ray)?;
+    let hit = match on {
+        SurfaceRef::Ground => surface.intersect(&ray)?.surface_point(),
+        SurfaceRef::Plane(id) => surface.plane(&id)?.intersect(&ray)?.0,
+    };
     let (dx, dy) = (hit.x - origin.x, hit.y - origin.y);
     let (s, c) = heading_rad.sin_cos();
     Some(SurfacePoint::new(c * dx + s * dy, -s * dx + c * dy))
@@ -579,10 +587,13 @@ pub fn local_under_pixel(
 
 /// The field point of an anchor-local point (the inverse of
 /// [`local_under_pixel`]'s frame change), for projecting fill positions.
+/// Ground anchors only: `None` on a surface plane, whose local points are
+/// not field `(x, y)` (use [`local_to_point`]).
 pub fn local_to_field(anchor: &Anchor, local: SurfacePoint) -> Option<SurfacePoint> {
     let Anchor::Field {
         origin,
         heading_rad,
+        surface: SurfaceRef::Ground,
     } = *anchor
     else {
         return None;
@@ -592,6 +603,33 @@ pub fn local_to_field(anchor: &Anchor, local: SurfacePoint) -> Option<SurfacePoi
         origin.x + c * local.x - s * local.y,
         origin.y + s * local.x + c * local.y,
     ))
+}
+
+/// The 3D field point of an anchor-local point on whichever surface the
+/// anchor is on: the ground's height under the field point, or the plane's
+/// point at `(u, v)`. `None` for a plane `surface` does not carry.
+pub fn local_to_point(
+    surface: &dyn Surface,
+    anchor: &Anchor,
+    local: SurfacePoint,
+) -> Option<FieldPoint> {
+    let Anchor::Field {
+        origin,
+        heading_rad,
+        surface: on,
+    } = *anchor
+    else {
+        return None;
+    };
+    let (s, c) = heading_rad.sin_cos();
+    let p = SurfacePoint::new(
+        origin.x + c * local.x - s * local.y,
+        origin.y + s * local.x + c * local.y,
+    );
+    match on {
+        SurfaceRef::Ground => Some(surface.point(p)),
+        SurfaceRef::Plane(id) => Some(surface.plane(&id)?.point(p)),
+    }
 }
 
 /// Encodes straight R'G'B'A 16-bit texels as an sRGB-tagged PNG (for
@@ -841,6 +879,7 @@ mod tests {
     #[test]
     fn local_frame_round_trips() {
         let anchor = Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(3.0, -2.0),
             heading_rad: 0.7,
         };

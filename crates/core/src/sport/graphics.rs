@@ -12,12 +12,12 @@
 
 use std::path::{Path, PathBuf};
 
+use super::SportDefinition;
 use super::error::{LoadErrors, Sink};
 use super::expr::eval::Env;
-use super::load::{GraphicsFileContext, GraphicsMode, Loader, MAX_FILE_BYTES};
+use super::load::{GraphicsFileContext, GraphicsMode, Loader, MAX_FILE_BYTES, read_schema_version};
 use super::reader::{self, TableReader, as_array, as_str};
-use super::tree::{self, Node as TNode};
-use super::{SCHEMA_VERSION, SportDefinition};
+use super::tree;
 use crate::scene::{Graphic, ImageId, MAX_IMAGES_PER_CHANNEL};
 
 /// `format` value of a graphics file.
@@ -131,28 +131,10 @@ fn load(sink: &mut Sink<'_>, sport: &SportDefinition) -> Option<GraphicsFile> {
         },
         None => false,
     };
-    let version_ok = match top.require("schema_version", sink) {
-        Some(v) => match &v.node {
-            TNode::Int(n) if *n == i64::from(SCHEMA_VERSION) => true,
-            TNode::Int(n) => {
-                sink.span(
-                    v.span,
-                    "schema_version",
-                    format!("unsupported schema_version {n} (this build reads {SCHEMA_VERSION})"),
-                );
-                false
-            }
-            other => {
-                sink.span(
-                    v.span,
-                    "schema_version",
-                    format!("expected an integer, found {}", other.type_name()),
-                );
-                false
-            }
-        },
-        None => false,
-    };
+    // A graphics file reads schema 1 and 2 like a sport file (card MB-01):
+    // `surface` and `wrong_limit` on a graphic need 2.
+    let schema = read_schema_version(&mut top, sink);
+    let version_ok = schema.is_some();
     if !(format_ok && version_ok) {
         return None;
     }
@@ -284,6 +266,7 @@ fn load(sink: &mut Sink<'_>, sport: &SportDefinition) -> Option<GraphicsFile> {
     let graphic_item = top.get("graphic");
     top.finish(sink);
     let mut ld = Loader::for_sport(sink, sport);
+    ld.schema = schema.unwrap_or(1);
     let templates = ld.graphics(graphic_item, &GraphicsMode::File(&ctx));
     let consts = ld.consts().to_vec();
     let env = Env {
@@ -294,10 +277,13 @@ fn load(sink: &mut Sink<'_>, sport: &SportDefinition) -> Option<GraphicsFile> {
     let mut names = Vec::with_capacity(templates.len());
     for (i, t) in templates.iter().enumerate() {
         match super::rules::evaluate_template(t, &env) {
-            Ok(Some(g)) => {
-                graphics.push(g);
-                names.push(t.name.clone());
-            }
+            Ok(Some(g)) => match super::planes::plane_error_in(&g, sport.planes()) {
+                Some(e) => sink.span(t.span, &t.key, format!("graphic '{}' {e}", t.name)),
+                None => {
+                    graphics.push(g);
+                    names.push(t.name.clone());
+                }
+            },
             Ok(None) => {}
             Err(message) => {
                 sink.span(t.visible.span, &reader::indexed("graphic", i), message);

@@ -231,8 +231,10 @@ pub fn marking_graphics(clip: &Value, first_id: u32) -> Vec<Graphic> {
         })
         .enumerate()
         .map(|(k, (a, b, width_m))| Graphic {
+            wrong_limit_m: None,
             id: GraphicId(first_id + k as u32),
             anchor: Anchor::Field {
+                surface: notele_core::field::SurfaceRef::Ground,
                 origin: SurfacePoint::new(0.0, 0.0),
                 heading_rad: 0.0,
             },
@@ -258,8 +260,10 @@ pub fn marking_graphics(clip: &Value, first_id: u32) -> Vec<Graphic> {
 /// other.
 pub fn line_graphic(a: &Args, x_m: f64, y_min_m: f64, y_max_m: f64) -> Graphic {
     Graphic {
+        wrong_limit_m: None,
         id: GraphicId(1),
         anchor: Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(0.0, 0.0),
             heading_rad: 0.0,
         },

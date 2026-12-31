@@ -21,7 +21,7 @@ use std::path::Path;
 
 use notele_core::camera::CameraModel;
 use notele_core::field::digest::field_digest;
-use notele_core::field::{FieldModel, SurfaceModel};
+use notele_core::field::{FieldModel, OutlineBand, SurfaceModel, SurfaceRef};
 use notele_core::gate::GateThresholds;
 use notele_core::gate::fixed::{
     FloorE95Map, OUTLINE_STEP_M, area_samples, calibration_revision, graphic_e95_m,
@@ -122,8 +122,10 @@ impl FixedShot {
             .ok_or_else(|| format!("fixed pose {shot}: focal outside the lens profile"))?;
         camera.pose.distortion = entry.distortion();
 
-        let sport = venue_sport(&venue, dir)?;
-        let field = sport.field_model(venue.surface.clone(), venue.revision);
+        let sport = nominal_venue_sport(&venue, dir)?;
+        let field = venue
+            .field_model(&sport)
+            .map_err(|e| format!("{}: {e}", venue_path.display()))?;
         let not_verifiable: BTreeSet<String> = venue
             .not_verifiable
             .iter()
@@ -146,16 +148,29 @@ impl FixedShot {
         })
     }
 
-    /// The gate of `graphic` on this pose with `thresholds`.
+    /// The gate of `graphic` on this pose with `thresholds`, made no looser
+    /// than the graphic's own limit ([`graphic_thresholds`]).
     pub fn gate(&self, graphic: &Graphic, thresholds: GateThresholds) -> FixedGraphicGate {
         FixedGraphicGate::new(
-            thresholds,
+            graphic_thresholds(graphic, thresholds),
             self.stillness.clone(),
             self.verifier_groups.clone(),
             self.contrast_codes,
             graphic_e95(self.floor_e95.as_ref(), graphic),
             self.revision,
         )
+    }
+}
+
+/// The thresholds one graphic is gated at (SPEC §8.4; card MB-01): the
+/// frame's `thresholds` (the sport's, or stricter from control) made no
+/// looser than `GateThresholds::for_limit` of the graphic's own limit, so
+/// the distances follow the smaller of its limit and the sport's. A graphic
+/// without a limit of its own gets `thresholds` unchanged.
+pub fn graphic_thresholds(graphic: &Graphic, thresholds: GateThresholds) -> GateThresholds {
+    match graphic.wrong_limit_m {
+        None => thresholds,
+        Some(w) => no_looser_than(thresholds, GateThresholds::for_limit(w)).0,
     }
 }
 
@@ -226,6 +241,20 @@ pub fn no_looser_than(
 /// `sport.id` and `field_digest` (D-043) so a different sport file can
 /// never place the verifier's lines.
 pub fn venue_sport(venue: &VenueFile, dir: &Path) -> Result<SportDefinition, String> {
+    let nominal = nominal_venue_sport(venue, dir)?;
+    // Card MB-01 (review B3): the venue's planes replace the sport's by id
+    // and every plane item is re-checked against them, so a graphics file
+    // loaded against this sport, and its rule graphics, use the final
+    // planes.
+    venue
+        .sport(&nominal)
+        .map_err(|e| format!("venue file: {e}"))
+}
+
+/// The venue's sport file as written (its preset and parameters), checked
+/// against the venue's `sport.id` and `field_digest` and its frame; the
+/// venue's planes not applied (see [`venue_sport`]).
+fn nominal_venue_sport(venue: &VenueFile, dir: &Path) -> Result<SportDefinition, String> {
     let entry = &venue.sport;
     let path = {
         let p = Path::new(&entry.file);
@@ -259,33 +288,69 @@ pub fn venue_sport(venue: &VenueFile, dir: &Path) -> Result<SportDefinition, Str
             def.id()
         ));
     }
+    // Venue schema 2 (card MB-01): the venue's sideline token must match
+    // the sport's frame convention (SPEC §4.1).
+    venue
+        .check_frame(&def)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(def)
 }
 
-/// The venue's field model ([`venue_sport`] on the venue's surface).
+/// The venue's field model: [`venue_sport`] on the venue's surface with
+/// the venue's planes and markings applied (`VenueFile::field_model`; a
+/// schema-1 venue gives exactly the sport's nominal model).
 pub fn venue_field(venue: &VenueFile, dir: &Path) -> Result<FieldModel, String> {
-    Ok(venue_sport(venue, dir)?.field_model(venue.surface.clone(), venue.revision))
+    venue
+        .field_model(&nominal_venue_sport(venue, dir)?)
+        .map_err(|e| e.to_string())
 }
 
-/// Anchor-local `(x, y)` to the field frame.
+/// Whether the fixed-pose path draws `graphic` at all: a field-anchored
+/// graphic on the ground. A screen or tracked anchor is a later card, and
+/// a graphic on a surface plane has no fixed-pose evidence (a floor e95
+/// map, D-054; plane maps are card MB-04's), so its gain is zero.
+pub fn fixed_pose_draws(graphic: &Graphic) -> bool {
+    matches!(
+        graphic.anchor,
+        Anchor::Field {
+            surface: SurfaceRef::Ground,
+            ..
+        }
+    )
+}
+
+/// Anchor-local `(x, y)` to the field frame. Ground anchors only: the
+/// fixed-pose e95 is a floor map (D-054), so a graphic on a surface plane
+/// has no samples here, an infinite `e95_m` and is never shown on a fixed
+/// pose (plane e95 maps are card MB-04's).
 fn to_field(anchor: &Anchor, p: SurfacePoint) -> Option<[f64; 2]> {
     match anchor {
         Anchor::Field {
             origin,
             heading_rad,
+            surface: SurfaceRef::Ground,
         } => {
             let (s, c) = heading_rad.sin_cos();
             Some([origin.x + c * p.x - s * p.y, origin.y + s * p.x + c * p.y])
         }
-        Anchor::Screen { .. } | Anchor::Tracked { .. } => None,
+        Anchor::Field {
+            surface: SurfaceRef::Plane(_),
+            ..
+        }
+        | Anchor::Screen { .. }
+        | Anchor::Tracked { .. } => None,
     }
 }
 
 /// The graphic's outline as a polygon in anchor-local coordinates: an
 /// area's vertices, a stripe's four corners, an arc band's outer edge then
-/// its inner edge (every [`OUTLINE_STEP_M`] along the outer edge).
+/// its inner edge (every [`OUTLINE_STEP_M`] along the outer edge), an
+/// outline band's outer loop (its hole sampled too: conservative).
 fn local_outline(shape: &Shape) -> Option<Vec<SurfacePoint>> {
     match shape {
+        Shape::Outline { vertices, width_m } => {
+            OutlineBand::new(vertices, *width_m).ok().map(|b| b.outer)
+        }
         Shape::Area { vertices, .. } => Some(vertices.clone()),
         Shape::Stripe { a, b, width_m } => {
             let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -352,6 +417,7 @@ mod tests {
 
     fn graphic(anchor: Anchor, shape: Shape) -> Graphic {
         Graphic {
+            wrong_limit_m: None,
             id: GraphicId(1),
             anchor,
             plane: Plane::UnderForeground,
@@ -373,6 +439,7 @@ mod tests {
 
     fn field_anchor(x: f64, y: f64, heading: f64) -> Anchor {
         Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(x, y),
             heading_rad: heading,
         }
@@ -567,5 +634,66 @@ mod tests {
             },
         );
         assert!(graphic_samples(&bad).is_empty());
+    }
+    /// Card MB-01: a graphic on a surface plane gets no floor-map samples
+    /// (an infinite e95) and no gain on the fixed-pose path; the same
+    /// graphic on the ground does.
+    #[test]
+    fn plane_graphics_are_never_shown_on_a_fixed_pose() {
+        let shape = Shape::Stripe {
+            a: SurfacePoint::new(0.0, 0.0),
+            b: SurfacePoint::new(1.0, 0.0),
+            width_m: 0.1,
+        };
+        let ground = graphic(field_anchor(0.0, 0.0, 0.0), shape.clone());
+        let plane = graphic(
+            Anchor::Field {
+                origin: SurfacePoint::new(0.0, 0.0),
+                heading_rad: 0.0,
+                surface: SurfaceRef::Plane(notele_core::field::PlaneId::new("face").unwrap()),
+            },
+            shape,
+        );
+        assert!(!graphic_samples(&ground).is_empty());
+        assert!(fixed_pose_draws(&ground));
+        assert!(graphic_samples(&plane).is_empty());
+        assert!(!fixed_pose_draws(&plane));
+        let map = FloorE95Map {
+            x0_m: -5.0,
+            y0_m: -5.0,
+            step_m: 0.5,
+            nx: 21,
+            ny: 21,
+            e95_m: vec![0.001; 441],
+        };
+        assert!(graphic_e95(Some(&map), &ground).is_finite());
+        assert_eq!(graphic_e95(Some(&map), &plane), f64::INFINITY);
+    }
+
+    /// Card MB-01: a graphic with its own limit is gated at the smaller of
+    /// it and the sport's; without one, exactly at the frame's thresholds.
+    #[test]
+    fn graphics_are_gated_at_their_own_tighter_limit() {
+        let court = GateThresholds::for_limit(0.0762);
+        let mut g = graphic(
+            field_anchor(0.0, 0.0, 0.0),
+            Shape::Stripe {
+                a: SurfacePoint::new(0.0, 0.0),
+                b: SurfacePoint::new(1.0, 0.0),
+                width_m: 0.1,
+            },
+        );
+        assert_eq!(graphic_thresholds(&g, court), court);
+        g.wrong_limit_m = Some(0.0381);
+        assert_eq!(
+            graphic_thresholds(&g, court),
+            GateThresholds::for_limit(0.0381)
+        );
+        g.wrong_limit_m = Some(0.1524);
+        assert_eq!(graphic_thresholds(&g, court), court, "never looser");
+        // A stricter request from control stays.
+        let strict = GateThresholds::for_limit(0.0254);
+        g.wrong_limit_m = Some(0.0381);
+        assert_eq!(graphic_thresholds(&g, strict), strict);
     }
 }

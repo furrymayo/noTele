@@ -275,6 +275,13 @@ pub fn sample_groups(
         if m.class != MarkingClass::Line || not_verifiable.contains(&m.id) {
             continue;
         }
+        // Card MB-01: a `verify = false` marking calibrates and is never
+        // sampled; the verifier samples the ground only (plane markings
+        // live in `plane_markings`, and one put here is skipped, never
+        // read as ground).
+        if !m.verify || !m.surface.is_ground() {
+            continue;
+        }
         // (point at t, unit normal at t, length, width)
         type Along = Box<dyn Fn(f64) -> ((f64, f64), (f64, f64))>;
         let (along, length, width): (Along, f64, f64) = match &m.geometry {
@@ -643,5 +650,69 @@ mod tests {
                 0
             );
         }
+    }
+    /// A flat field with three line markings: one ordinary, one
+    /// `verify = false`, one marked as on a plane (put in the ground list
+    /// on purpose, to exercise the explicit filter).
+    fn mb01_field() -> notele_core::field::FieldModel {
+        use notele_core::field::{
+            FieldExtent, FieldModel, Marking, MarkingClass, MarkingGeometry, PlaneId, SurfaceModel,
+            SurfaceRef,
+        };
+        use notele_core::geometry::SurfacePoint;
+        let line = |id: &str, x: f64, surface: SurfaceRef, verify: bool| Marking {
+            id: id.into(),
+            class: MarkingClass::Line,
+            label: id.into(),
+            ordinal: None,
+            surface,
+            verify,
+            geometry: MarkingGeometry::Stripe {
+                a: SurfacePoint::new(x, -5.0),
+                b: SurfacePoint::new(x, 5.0),
+                width_m: 0.1,
+            },
+        };
+        FieldModel {
+            sport: "test".into(),
+            venue_revision: 1,
+            extent: FieldExtent {
+                x_min_m: -10.0,
+                x_max_m: 10.0,
+                y_min_m: -10.0,
+                y_max_m: 10.0,
+            },
+            surface: SurfaceModel::Flat,
+            markings: vec![
+                line("kept", -2.0, SurfaceRef::Ground, true),
+                line("worn", 0.0, SurfaceRef::Ground, false),
+                line(
+                    "on_face",
+                    2.0,
+                    SurfaceRef::Plane(PlaneId::new("face").unwrap()),
+                    true,
+                ),
+            ],
+            planes: Vec::new(),
+            plane_markings: Vec::new(),
+        }
+    }
+
+    /// Card MB-01: the live verifier samples ground markings the venue may
+    /// verify; `verify = false` (calibration only) and plane markings never.
+    #[test]
+    fn verify_false_and_plane_markings_are_never_sampled() {
+        use notele_core::camera::RadialDistortion;
+        use notele_core::geometry::FieldPoint;
+        let cam = notele_core::conformance::aimed_camera(
+            FieldPoint::new(0.0, -30.0, 12.0),
+            FieldPoint::new(0.0, 0.0, 0.0),
+            1500.0,
+            RadialDistortion { k1: 0.0, k2: 0.0 },
+        );
+        let groups = sample_groups(&mb01_field(), &cam, &BTreeSet::new());
+        let ids: Vec<&str> = groups.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["kept"]);
+        assert!(!groups[0].1.is_empty());
     }
 }

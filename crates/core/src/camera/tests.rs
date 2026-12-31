@@ -559,3 +559,152 @@ fn surface_point_type_round_trip() {
     assert_eq!(p.surface_point(), SurfacePoint::new(1.0, 2.0));
     assert_eq!(p.offset(FieldVector::new(1.0, 0.0, 0.0), 2.0).x, 3.0);
 }
+
+/// The review's camera for R4-S1 (MB-01 round 5): k1 = 3, k2 = -1 at its
+/// conditioned radius, focal 60 px, a 192 x 108 raster with a principal
+/// point just off the half pixel, looking at a wall from (20, -6, 10).
+fn r4_convergence_camera() -> CameraModel {
+    let k = RadialDistortion { k1: 3.0, k2: -1.0 };
+    let mut cam = crate::conformance::aimed_camera(
+        FieldPoint::new(20.0, -6.0, 10.0),
+        FieldPoint::new(20.0, 0.0, 10.0),
+        60.0,
+        k,
+    );
+    cam.raster = ImageSize {
+        width: 192,
+        height: 108,
+    };
+    cam.principal_point = ImagePoint::new(96.1250001, 54.4999999);
+    cam.max_valid_radius = k.conditioned_radius().min(20.0);
+    cam
+}
+
+/// `main`'s distortion inverse (bdf0540, `RadialDistortion::undistort_radius`),
+/// verbatim but for `self` -> `k`: the reference that MB-01 leaves the core
+/// inverse unchanged.
+fn mains_undistort_radius(k: &RadialDistortion, rd: f64, r_max: f64) -> Option<f64> {
+    if !rd.is_finite()
+        || rd < 0.0
+        || r_max.is_nan()
+        || r_max < 0.0
+        || !k.k1.is_finite()
+        || !k.k2.is_finite()
+    {
+        return None;
+    }
+    if rd == 0.0 {
+        return Some(0.0);
+    }
+    let limit = r_max.min(k.conditioned_radius());
+    let mut lo = 0.0_f64;
+    let mut hi = if limit.is_finite() {
+        if k.distorted_radius(limit) < rd * (1.0 - 8.0 * f64::EPSILON) {
+            return None;
+        }
+        limit
+    } else {
+        let mut h = rd.max(1.0);
+        let mut n = 0;
+        while k.distorted_radius(h) < rd {
+            h *= 2.0;
+            n += 1;
+            if n > 64 || !h.is_finite() {
+                return None;
+            }
+        }
+        h
+    };
+    let mut r = rd.clamp(lo, hi);
+    let mut tried_hi = false;
+    for _ in 0..UNDISTORT_MAX_ITERATIONS {
+        let f = k.distorted_radius(r) - rd;
+        if f < 0.0 {
+            lo = r;
+        } else {
+            hi = r;
+        }
+        if f == 0.0 {
+            return Some(r);
+        }
+        let slope = k.distorted_radius_slope(r);
+        let newton = r - f / slope;
+        let newton_ok = slope > 0.0 && newton.is_finite();
+        if newton_ok && (newton - r).abs() <= UNDISTORT_TOLERANCE {
+            return Some(newton.clamp(lo, hi));
+        }
+        let next = if newton_ok && newton > lo && newton < hi {
+            newton
+        } else if newton_ok && newton >= hi && !tried_hi {
+            tried_hi = true;
+            hi
+        } else {
+            0.5 * (lo + hi)
+        };
+        if !next.is_finite() {
+            return None;
+        }
+        if (next - r).abs() <= UNDISTORT_TOLERANCE {
+            return Some(next);
+        }
+        r = next;
+    }
+    None
+}
+
+/// Review R5-B1 (MB-01 round 6): MB-01 does not change the core inverse.
+/// The inverse every core ray, `LensProfile::check`, the corner checks and
+/// the renderer's view region come from returns exactly what `main`'s
+/// returns, roots bit for bit and `None` alike, over a grid of profiles and
+/// distorted radii past the valid one; with the two review profiles: R4-S1's
+/// (k1 = 3, k2 = -1, focal 60 px: its pixels, (28.5, 17.5) among them,
+/// where main's Newton has no root) and R5-B1's (k1 = 0, k2 = 1, focal 1
+/// px, valid radius 100: the 192 x 108 raster's border, which main refuses).
+#[test]
+fn the_core_inverse_is_mains_bit_for_bit() {
+    let cam = r4_convergence_camera();
+    let mut cases: Vec<(RadialDistortion, f64, f64)> = Vec::new();
+    let f = cam.pose.ptz.focal_px;
+    for j in 0..108 {
+        for i in 0..192 {
+            let rd = ((f64::from(i) + 0.5 - cam.principal_point.u) / f)
+                .hypot((f64::from(j) + 0.5 - cam.principal_point.v) / f);
+            cases.push((cam.pose.distortion, rd, cam.max_valid_radius));
+        }
+    }
+    let r5 = RadialDistortion { k1: 0.0, k2: 1.0 };
+    for i in 0..=2000 {
+        cases.push((r5, 120.0 * f64::from(i) / 2000.0, 100.0));
+    }
+    for k1 in [-3.0, -1.0, -0.3, -0.1, 0.0, 0.1, 0.3, 1.0, 3.0] {
+        for k2 in [-1.0, -0.1, 0.0, 0.05, 0.2, 1.0, 10.0] {
+            let k = RadialDistortion { k1, k2 };
+            for r_max in [0.5, 3.0, 20.0, 100.0, k.conditioned_radius()] {
+                let limit = r_max.min(k.conditioned_radius()).min(50.0);
+                let top = 1.2 * k.distorted_radius(limit);
+                for i in 0..=400 {
+                    cases.push((k, top * f64::from(i) / 400.0, r_max));
+                }
+            }
+        }
+    }
+    let (mut roots, mut none) = (0, 0);
+    for (k, rd, r_max) in cases {
+        let main = mains_undistort_radius(&k, rd, r_max);
+        let now = k.undistort_radius(rd, r_max);
+        assert_eq!(
+            main.map(f64::to_bits),
+            now.map(f64::to_bits),
+            "k {k:?} rd {rd} r_max {r_max}: main {main:?}, now {now:?}"
+        );
+        if now.is_some() {
+            roots += 1;
+        } else {
+            none += 1;
+        }
+    }
+    eprintln!("core inverse against main: {roots} roots and {none} None, all identical");
+    // The review pixel is one main has no root for (the known R4-S1
+    // limitation, outside MB-01).
+    assert!(cam.undistort(ImagePoint::new(28.5, 17.5)).is_none());
+}

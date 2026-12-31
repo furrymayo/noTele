@@ -47,6 +47,17 @@ pub const SPORT_WORDS: &[&str] = &[
     "nfl",
     "ncaa",
     "nfhs",
+    // Baseball (card MB-01, docs/SPEC.md §21.9). Not the bare words
+    // `plate` or `pitch`, which the engine uses in their generic sense (a
+    // reference plate, a stride), nor `zone` or `strike`.
+    "mound",
+    "backstop",
+    "pitcher",
+    "batter",
+    "catcher",
+    "umpire",
+    "inning",
+    "mlb",
 ];
 
 /// Word sequences that only mean something in a sport.
@@ -60,6 +71,8 @@ pub const SPORT_PHRASES: &[&[&str]] = &[
     &["goal", "to", "go"],
     &["goal", "line"],
     &["down", "and", "distance"],
+    &["home", "plate"],
+    &["strike", "zone"],
 ];
 
 /// The sport term in this identifier or text, if any.
@@ -152,6 +165,42 @@ mod tests {
         assert_eq!(sport_term("Hash"), None);
         assert_eq!(sport_term("line_scale"), None);
         assert_eq!(sport_term("goal"), None);
+    }
+
+    /// Card MB-01 (SPEC §21.9): the baseball words and phrases are caught;
+    /// the generic `plate`, `pitch`, `zone` and `strike` are not.
+    #[test]
+    fn baseball_terms() {
+        for (text, term) in [
+            ("mound_slope", "mound"),
+            ("BackstopPad", "backstop"),
+            ("the pitcher's plate", "pitcher"),
+            ("batter_height", "batter"),
+            ("catcher_box", "catcher"),
+            ("umpire", "umpire"),
+            ("inning_break", "inning"),
+            ("MLB preset", "mlb"),
+            ("baseball", "baseball"),
+            ("softball", "softball"),
+            ("home_plate_front", "home plate"),
+            ("HomePlate", "home plate"),
+            ("strike zone box", "strike zone"),
+            ("StrikeZone", "strike zone"),
+        ] {
+            assert_eq!(sport_term(text).as_deref(), Some(term), "{text}");
+        }
+        for text in [
+            "reference_plate",
+            "plate_capture",
+            "pitch_bytes",
+            "row_pitch",
+            "zone_tint",
+            "strike_through",
+            "home_dir",
+            "battery",
+        ] {
+            assert_eq!(sport_term(text), None, "{text}");
+        }
     }
 
     #[test]

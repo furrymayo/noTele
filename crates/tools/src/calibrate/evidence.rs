@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 pub struct EvidenceSet {
     pub venue: VenueFile,
     pub lenses: BTreeMap<String, LensFile>,
+    /// The venue's sport: the binding's nominal sport with the venue's
+    /// final planes (`VenueFile::sport`).
     pub sport: SportDefinition,
+    /// The nominal sport's identity, which annotations record.
     pub identity: SportRef,
     pub idx: FieldIndex,
     pub dir: PathBuf,
@@ -31,7 +34,16 @@ impl EvidenceSet {
         if !v.survey_corrections.is_empty() {
             return Err("survey corrections are schema-only; cannot evaluate them yet".into());
         }
-        let (sport, identity) = input::sport(&v.sport)?;
+        // The binding names the nominal sport: its id and field digest are
+        // checked against it (and annotations keep its identity), then the
+        // venue's planes replace the sport's and every plane item is
+        // re-checked against them (`VenueFile::sport`, like render
+        // startup; review R2-S2), so the stored sport, its marking index
+        // and any graphics file loaded against it use the final planes.
+        let (nominal, identity) = input::sport(&v.sport)?;
+        let sport = v
+            .sport(&nominal)
+            .map_err(|e| format!("{}: {e}", venue.display()))?;
         let mut lenses = BTreeMap::new();
         for l in &v.lenses {
             let path = venue.parent().unwrap_or(Path::new(".")).join(&l.file);

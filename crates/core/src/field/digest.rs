@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use super::{FieldModel, MarkingClass, MarkingGeometry};
+use super::{FieldModel, MarkingClass, MarkingGeometry, SurfaceRef};
 
 /// The name a marking class has in files.
 pub fn class_name(c: MarkingClass) -> &'static str {
@@ -23,6 +23,13 @@ pub fn class_name(c: MarkingClass) -> &'static str {
 /// (`{:.6}`), after `sport <id>` and `extent <x_min> <x_max> <y_min>
 /// <y_max>`. It changes only when the resolved geometry changes: not with
 /// comments, unrelated presets or the order of tables in the sport file.
+///
+/// Card MB-01 adds, only where a model has them (so a schema-1 model's
+/// text is unchanged): one `plane <id> <a_x> <a_y> <b_x> <b_y> <z0> <tilt>
+/// <v_min> <v_max>` line per surface plane in id order after the extent;
+/// the markings on planes among the others in id order, with ` on <plane
+/// id>` after the ordinal; and ` noverify` after the ordinal of a marking
+/// the live verifier may not sample.
 pub fn field_text(model: &FieldModel) -> String {
     let mut t = format!("sport {}\n", model.sport);
     let e = &model.extent;
@@ -31,7 +38,28 @@ pub fn field_text(model: &FieldModel) -> String {
         "extent {:.6} {:.6} {:.6} {:.6}",
         e.x_min_m, e.x_max_m, e.y_min_m, e.y_max_m
     );
-    let mut ms: Vec<_> = model.markings.iter().collect();
+    let mut planes: Vec<_> = model.planes.iter().collect();
+    planes.sort_by_key(|p| p.id);
+    for p in planes {
+        let _ = writeln!(
+            t,
+            "plane {} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
+            p.id,
+            p.base_a.x,
+            p.base_a.y,
+            p.base_b.x,
+            p.base_b.y,
+            p.base_z_m,
+            p.tilt_rad,
+            p.v_min_m,
+            p.v_max_m
+        );
+    }
+    let mut ms: Vec<_> = model
+        .markings
+        .iter()
+        .chain(model.plane_markings.iter())
+        .collect();
     ms.sort_by(|a, b| a.id.cmp(&b.id));
     for m in ms {
         let _ = write!(
@@ -42,6 +70,12 @@ pub fn field_text(model: &FieldModel) -> String {
             m.label,
             m.ordinal.map_or("-".to_owned(), |o| o.to_string())
         );
+        if let SurfaceRef::Plane(id) = m.surface {
+            let _ = write!(t, " on {id}");
+        }
+        if !m.verify {
+            t.push_str(" noverify");
+        }
         match &m.geometry {
             MarkingGeometry::Stripe { a, b, width_m } => {
                 let _ = write!(

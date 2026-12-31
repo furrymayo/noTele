@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use super::def::{
     ActionDef, AnchorComp, ArcComp, Comp, ConstDef, DerivedDef, FamilyDef, FamilyShape,
-    GraphicTemplate, ImageComp, ParamDef, PointComp, PresetDef, StateDecl, StripeTemplate,
-    TemplateShape, VarDecl,
+    GraphicTemplate, ImageComp, OutlineTemplate, ParamDef, PointComp, PresetDef, StateDecl,
+    StripeTemplate, TemplateShape, VarDecl,
 };
 use super::error::{LoadErrors, Sink, Span};
 use super::expr::check::{self, CheckFail, EnumDecl, NameKind, Names, Scope};
@@ -19,11 +19,12 @@ use super::reader::{
 };
 use super::tree::{self, Entry, Item, Node as TNode};
 use super::{
-    Basis, Citation, FamilyInfo, LoadOptions, ParameterInfo, ParameterSource, PresetInfo,
-    SCHEMA_VERSION, Source, SportDefinition, layout,
+    Basis, Citation, FamilyInfo, FrameConvention, LoadOptions, ParameterInfo, ParameterSource,
+    PresetInfo, READ_SCHEMA_VERSIONS, SCHEMA_VERSION, Source, SportDefinition, layout,
 };
-use crate::field::{FieldExtent, MarkingClass};
+use crate::field::{FieldExtent, MarkingClass, PlaneId, SurfacePlane, SurfaceRef};
 use crate::gate::{WRONG_LIMIT_MAX_M, WRONG_LIMIT_MIN_M, WRONG_LINE_LIMIT_M};
+use crate::geometry::SurfacePoint;
 use crate::scene::{GraphicId, Plane};
 
 /// Largest sport file, bytes.
@@ -92,6 +93,14 @@ pub(super) struct Loader<'s, 't> {
     /// How many parameters lead `consts` (the constants start there).
     param_count: usize,
     sources: Vec<Source>,
+    /// The file's `schema_version` (1 or 2): schema-2 keys are refused in a
+    /// schema-1 file, naming the key (card MB-01).
+    pub(super) schema: u32,
+    /// The surface planes families and graphics may name (`surface`).
+    pub(super) planes: Vec<SurfacePlane>,
+    /// The sport's wrong-graphic limit, the ceiling of a graphic's own
+    /// `wrong_limit` (docs/SPEC.md §8.4).
+    pub(super) sport_limit_m: f64,
 }
 
 /// How `[[graphic]]` tables are read: in a sport file (rule graphics, with
@@ -141,6 +150,9 @@ impl<'s, 't> Loader<'s, 't> {
             consts: sport.const_values.clone(),
             param_count: base,
             sources: Vec::new(),
+            schema: SCHEMA_VERSION,
+            planes: sport.planes.clone(),
+            sport_limit_m: sport.wrong_limit_m,
         }
     }
 
@@ -706,19 +718,93 @@ impl Loader<'_, '_> {
             .map(|(_, v)| v)
     }
 
-    fn frame(&mut self, item: Option<&Item>) -> Option<FieldExtent> {
-        let item = item?;
-        let mut t = TableReader::new(item, "frame", self.sink)?;
+    /// A key that exists only from schema 2 (card MB-01): `true` when the
+    /// file's schema has it, else a located error naming the key and the
+    /// file's schema.
+    pub(super) fn needs_schema2(&mut self, item: &Item, key: &str) -> bool {
+        if self.schema >= 2 {
+            return true;
+        }
+        self.sink.span(
+            item.span,
+            key,
+            format!(
+                "needs schema_version 2 (this file is schema_version {})",
+                self.schema
+            ),
+        );
+        false
+    }
+
+    /// `[frame]`: `extent`, and from schema 2 `convention`
+    /// (`"centre-lines"`, the default, or `"stated"`, which needs
+    /// `origin_note`; docs/SPEC.md §4.1).
+    fn frame(&mut self, item: Option<&Item>) -> (Option<FieldExtent>, FrameConvention) {
+        let Some(item) = item else {
+            return (None, FrameConvention::CentreLines);
+        };
+        let Some(mut t) = TableReader::new(item, "frame", self.sink) else {
+            return (None, FrameConvention::CentreLines);
+        };
         let ext = t.require("extent", self.sink);
+        let convention_item = t.get("convention");
+        let note_item = t.get("origin_note");
+        let mut convention = FrameConvention::CentreLines;
+        let conv = convention_item.and_then(|c| {
+            if !self.needs_schema2(c, "frame.convention") {
+                return None;
+            }
+            as_choice(
+                c,
+                "frame.convention",
+                &["centre-lines", "stated"],
+                self.sink,
+            )
+            .map(|v| (c, v))
+        });
+        let note = note_item.and_then(|n| {
+            if !self.needs_schema2(n, "frame.origin_note") {
+                return None;
+            }
+            as_text(n, "frame.origin_note", self.sink).map(|v| (n, v.to_owned()))
+        });
+        match (conv, note) {
+            (Some((_, "stated")), Some((_, note))) => {
+                convention = FrameConvention::Stated { origin_note: note };
+            }
+            (Some((c, "stated")), None) => {
+                if note_item.is_none() {
+                    self.sink.span(
+                        c.span,
+                        "frame.convention",
+                        "convention \"stated\" needs origin_note (where the origin and +x are)",
+                    );
+                }
+            }
+            (_, Some((n, _))) => self.sink.span(
+                n.span,
+                "frame.origin_note",
+                "origin_note is only for convention = \"stated\"",
+            ),
+            _ => {}
+        }
         t.finish(self.sink);
-        let mut et = TableReader::new(ext?, "frame.extent", self.sink)?;
+        let Some(ext) = ext else {
+            return (None, convention);
+        };
+        let Some(mut et) = TableReader::new(ext, "frame.extent", self.sink) else {
+            return (None, convention);
+        };
         let x_min = self.length_const(&mut et, "x_min");
         let x_max = self.length_const(&mut et, "x_max");
         let y_min = self.length_const(&mut et, "y_min");
         let y_max = self.length_const(&mut et, "y_max");
         let span = et.span();
         et.finish(self.sink);
-        let (x_min, x_max, y_min, y_max) = (x_min?, x_max?, y_min?, y_max?);
+        let (Some(x_min), Some(x_max), Some(y_min), Some(y_max)) = (x_min, x_max, y_min, y_max)
+        else {
+            return (None, convention);
+        };
         let mut ok = true;
         if x_min >= x_max {
             self.sink.span(
@@ -736,12 +822,183 @@ impl Loader<'_, '_> {
             );
             ok = false;
         }
-        ok.then_some(FieldExtent {
-            x_min_m: x_min,
-            x_max_m: x_max,
-            y_min_m: y_min,
-            y_max_m: y_max,
-        })
+        (
+            ok.then_some(FieldExtent {
+                x_min_m: x_min,
+                x_max_m: x_max,
+                y_min_m: y_min,
+                y_max_m: y_max,
+            }),
+            convention,
+        )
+    }
+
+    /// A length constant expression at `key` of `t` (required).
+    fn length_at(&mut self, t: &mut TableReader<'_>, key: &str) -> Option<f64> {
+        self.length_const(t, key)
+    }
+
+    /// A `{ x, y }` point of constant length expressions at `key` of `t`.
+    fn const_point(&mut self, t: &mut TableReader<'_>, key: &str) -> Option<SurfacePoint> {
+        let path = t.key_path(key);
+        let item = t.require(key, self.sink)?;
+        let mut pt = TableReader::new(item, &path, self.sink)?;
+        let x = self.length_const(&mut pt, "x");
+        let y = self.length_const(&mut pt, "y");
+        pt.finish(self.sink);
+        Some(SurfacePoint::new(x?, y?))
+    }
+
+    /// A graphic's optional `wrong_limit` (schema 2; docs/SPEC.md §8.4): a
+    /// length constant expression with `1 in <= w <=` the sport's limit.
+    /// `Some(None)` when absent, `None` after an error.
+    fn graphic_limit(&mut self, t: &mut TableReader<'_>) -> Option<Option<f64>> {
+        let Some(item) = t.get("wrong_limit") else {
+            return Some(None);
+        };
+        let key = t.key_path("wrong_limit");
+        if !self.needs_schema2(item, &key) {
+            return None;
+        }
+        let (_, w) = self.const_expr(item, &key, Want::Exactly(Ty::Length))?;
+        let sport = self.sport_limit_m;
+        if !(WRONG_LIMIT_MIN_M..=sport).contains(&w) {
+            self.sink.span(
+                item.span,
+                &key,
+                format!(
+                    "wrong_limit {w} m is outside [{WRONG_LIMIT_MIN_M} m, {sport} m]: a graphic's limit is at least 1 in and never above the sport's"
+                ),
+            );
+            return None;
+        }
+        Some(Some(w))
+    }
+
+    /// A family's optional `verify` (schema 2, default `true`).
+    fn verify(&mut self, t: &mut TableReader<'_>) -> Option<bool> {
+        let Some(item) = t.get("verify") else {
+            return Some(true);
+        };
+        let key = t.key_path("verify");
+        if !self.needs_schema2(item, &key) {
+            return None;
+        }
+        as_bool(item, &key, self.sink)
+    }
+
+    /// `[[plane]]` (schema 2; docs/SPEC.md §4.2, §9.3.1): `id`
+    /// (`[a-z0-9_]+`, unique), `base_a`, `base_b` (points), `base_z`
+    /// (length), `tilt` (number, radians, `0..=pi/2`), `v_min`, `v_max`
+    /// (lengths, min < max), all constant expressions.
+    fn planes(&mut self, item: &Item) -> Vec<SurfacePlane> {
+        let mut out: Vec<SurfacePlane> = Vec::new();
+        let Some(arr) = as_array(item, "plane", self.sink) else {
+            return out;
+        };
+        for (i, it) in arr.iter().enumerate() {
+            let path = indexed("plane", i);
+            let Some(mut t) = TableReader::new(it, &path, self.sink) else {
+                continue;
+            };
+            let id_item = t.require("id", self.sink);
+            let id = id_item
+                .and_then(|v| as_str(v, &t.key_path("id"), self.sink).map(|s| (v, s)))
+                .and_then(|(v, s)| match PlaneId::new(s) {
+                    Some(id) => Some(id),
+                    None => {
+                        self.sink.span(
+                            v.span,
+                            &t.key_path("id"),
+                            format!(
+                                "'{s}' is not a plane id ([a-z0-9_]+, at most {} characters)",
+                                crate::field::plane::MAX_PLANE_ID_LEN
+                            ),
+                        );
+                        None
+                    }
+                });
+            let base_a = self.const_point(&mut t, "base_a");
+            let base_b = self.const_point(&mut t, "base_b");
+            let base_z = self.length_at(&mut t, "base_z");
+            let tilt_key = t.key_path("tilt");
+            let tilt = t.require("tilt", self.sink).and_then(|v| {
+                self.const_expr(v, &tilt_key, Want::Exactly(Ty::Number))
+                    .map(|(_, x)| x)
+            });
+            let v_min = self.length_at(&mut t, "v_min");
+            let v_max = self.length_at(&mut t, "v_max");
+            t.finish(self.sink);
+            let (
+                Some(id),
+                Some(base_a),
+                Some(base_b),
+                Some(base_z),
+                Some(tilt),
+                Some(v_min),
+                Some(v_max),
+            ) = (id, base_a, base_b, base_z, tilt, v_min, v_max)
+            else {
+                continue;
+            };
+            let plane = SurfacePlane {
+                id,
+                base_a,
+                base_b,
+                base_z_m: base_z,
+                tilt_rad: tilt,
+                v_min_m: v_min,
+                v_max_m: v_max,
+            };
+            if let Err(e) = plane.check() {
+                self.sink.span(it.span, &path, format!("plane '{id}': {e}"));
+                continue;
+            }
+            if out.iter().any(|p| p.id == id) {
+                let span = id_item.map_or(it.span, |v| v.span);
+                self.sink.span(
+                    span,
+                    &join(&path, "id"),
+                    format!("plane id '{id}' is already used"),
+                );
+                continue;
+            }
+            out.push(plane);
+        }
+        out
+    }
+
+    /// The optional `surface = "<plane id>"` of a family or graphic
+    /// (schema 2): ground when absent; a located error when the plane is
+    /// not declared. `None` after an error.
+    fn surface(&mut self, t: &mut TableReader<'_>) -> Option<SurfaceRef> {
+        let Some(item) = t.get("surface") else {
+            return Some(SurfaceRef::Ground);
+        };
+        let key = t.key_path("surface");
+        if !self.needs_schema2(item, &key) {
+            return None;
+        }
+        let s = as_str(item, &key, self.sink)?;
+        match PlaneId::new(s).filter(|id| self.planes.iter().any(|p| p.id == *id)) {
+            Some(id) => Some(SurfaceRef::Plane(id)),
+            None => {
+                let ids: Vec<String> = self.planes.iter().map(|p| p.id.to_string()).collect();
+                self.sink.span(
+                    item.span,
+                    &key,
+                    format!(
+                        "no [[plane]] has id '{s}'; declared: {}",
+                        if ids.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            ids.join(", ")
+                        }
+                    ),
+                );
+                None
+            }
+        }
     }
 
     fn point(
@@ -991,9 +1248,12 @@ impl Loader<'_, '_> {
                 }
                 None => None,
             };
+            let surface = self.surface(&mut t);
+            let verify = self.verify(&mut t);
             let id_span = id_item.map_or(it.span, |v| v.span);
             t.finish(self.sink);
-            let (Some(id), Some(label), Some(class), Some(shape)) = (id, label, class, shape)
+            let (Some(id), Some(label), Some(class), Some(shape), Some(surface), Some(verify)) =
+                (id, label, class, shape, surface, verify)
             else {
                 continue;
             };
@@ -1014,6 +1274,8 @@ impl Loader<'_, '_> {
                 when,
                 ordinal,
                 shape,
+                surface,
+                verify,
                 key: path,
                 span: it.span,
                 id_span,
@@ -1588,6 +1850,7 @@ impl Loader<'_, '_> {
             let name = name_item
                 .and_then(|v| as_ident(v, &t.key_path("name"), self.sink))
                 .map(str::to_owned);
+            let plane_item = t.get("plane");
             let plane = t
                 .require("plane", self.sink)
                 .and_then(|v| {
@@ -1675,14 +1938,24 @@ impl Loader<'_, '_> {
                 }
             };
             let shape_kind = t.require("shape", self.sink).and_then(|v| {
-                as_choice(
-                    v,
-                    &t.key_path("shape"),
-                    &["stripe", "area", "arc"],
-                    self.sink,
-                )
+                let key = t.key_path("shape");
+                let k = as_choice(v, &key, &["stripe", "area", "arc", "outline"], self.sink)?;
+                (k != "outline" || self.needs_schema2(v, &key)).then_some(k)
             });
             let shape = match shape_kind {
+                Some("outline") => {
+                    let vertices = self.vertices(&mut t, &scope);
+                    let width = self.length_opt(&mut t, "width", &scope);
+                    match (vertices, width) {
+                        (Some(vertices), Some(width)) => {
+                            Some(TemplateShape::Outline(Box::new(OutlineTemplate {
+                                vertices,
+                                width,
+                            })))
+                        }
+                        _ => None,
+                    }
+                }
                 Some("stripe") => {
                     let a = self.point(&mut t, "a", &scope);
                     let b = self.point(&mut t, "b", &scope);
@@ -1749,6 +2022,21 @@ impl Loader<'_, '_> {
             let opacity = self.unit_number(&mut t, "opacity", &scope);
             let texture_through = self.unit_number(&mut t, "texture_through", &scope);
             let edge_px = self.unit_number(&mut t, "edge_px", &scope);
+            let surface = self.surface(&mut t);
+            // Matte on surface planes is not built (SPEC §21.6, card MB-08):
+            // a graphic on a plane is drawn over everything until it is.
+            let plane = match (surface, plane, plane_item) {
+                (Some(SurfaceRef::Plane(_)), Some(Plane::UnderForeground), Some(v)) => {
+                    self.sink.span(
+                        v.span,
+                        &t.key_path("plane"),
+                        "matte on surface planes is not built yet (SPEC §21.6, card MB-08): a graphic on a plane must be plane = \"over_all\"",
+                    );
+                    None
+                }
+                (_, p, _) => p,
+            };
+            let wrong_limit = self.graphic_limit(&mut t);
             t.finish(self.sink);
             let (Some(id), Some(name)) = (id, name) else {
                 continue;
@@ -1801,6 +2089,8 @@ impl Loader<'_, '_> {
                 Some(opacity),
                 Some(texture_through),
                 Some(edge_px),
+                Some(surface),
+                Some(wrong_limit_m),
             ) = (
                 plane,
                 visible,
@@ -1811,6 +2101,8 @@ impl Loader<'_, '_> {
                 opacity,
                 texture_through,
                 edge_px,
+                surface,
+                wrong_limit,
             )
             else {
                 continue;
@@ -1818,7 +2110,11 @@ impl Loader<'_, '_> {
             out.push(GraphicTemplate {
                 id,
                 name,
+                key: path.clone(),
+                span: it.span,
                 plane,
+                surface,
+                wrong_limit_m,
                 visible,
                 take_fade_frames,
                 anchor,
@@ -2120,28 +2416,8 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
         },
         None => false,
     };
-    let version_ok = match top.require("schema_version", sink) {
-        Some(v) => match &v.node {
-            TNode::Int(n) if *n == i64::from(SCHEMA_VERSION) => true,
-            TNode::Int(n) => {
-                sink.span(
-                    v.span,
-                    "schema_version",
-                    format!("unsupported schema_version {n} (this build reads {SCHEMA_VERSION})"),
-                );
-                false
-            }
-            other => {
-                sink.span(
-                    v.span,
-                    "schema_version",
-                    format!("expected an integer, found {}", other.type_name()),
-                );
-                false
-            }
-        },
-        None => false,
-    };
+    let schema = read_schema_version(&mut top, sink);
+    let version_ok = schema.is_some();
     if !(format_ok && version_ok) {
         return None;
     }
@@ -2175,6 +2451,9 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
         consts: Vec::new(),
         param_count: 0,
         sources: Vec::new(),
+        schema: schema.unwrap_or(SCHEMA_VERSION),
+        planes: Vec::new(),
+        sport_limit_m: WRONG_LINE_LIMIT_M,
     };
     ld.sources = ld.sources(top.get("source"));
     let units = ld.units(top.get("units"));
@@ -2190,8 +2469,14 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
     let param_values: Vec<f64> = ld.consts[..params.len()].to_vec();
     let constants = ld.constants(top.get("constants"));
     let wrong_limit_m = ld.gate(top.get("gate"));
+    ld.sport_limit_m = wrong_limit_m;
     let frame_item = top.require("frame", ld.sink);
-    let extent = ld.frame(frame_item);
+    let (extent, frame) = ld.frame(frame_item);
+    if let Some(item) = top.get("plane")
+        && ld.needs_schema2(item, "plane")
+    {
+        ld.planes = ld.planes(item);
+    }
     let families = ld.families(top.get("family"));
     let state = ld.state(top.get("state"));
     let derived = ld.derived(top.get("derived"));
@@ -2199,8 +2484,12 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
     let actions = ld.actions(top.get("action"), &state);
     top.finish(ld.sink);
 
-    // Layout: generate the markings once every expression is checked.
+    // Layout: generate the markings once every expression is checked. A
+    // family on a plane is laid out in the plane's (u, v) and checked
+    // against the plane's extent; its markings are kept apart from the
+    // ground's (`FieldModel::plane_markings`).
     let mut markings = Vec::new();
+    let mut plane_markings = Vec::new();
     let mut family_infos = Vec::new();
     if let Some(extent) = extent {
         let mut seen: HashSet<String> = HashSet::new();
@@ -2221,13 +2510,23 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
                 capped = true;
                 continue;
             }
-            let before = markings.len();
-            layout::generate(f, &ld.consts, &extent, ld.sink, &mut markings, &mut seen);
+            let (bounds, out) = match f.surface {
+                SurfaceRef::Ground => (layout::Bounds::Ground(extent), &mut markings),
+                SurfaceRef::Plane(id) => match ld.planes.iter().find(|p| p.id == id) {
+                    Some(p) => (layout::Bounds::Plane(p.extent(), id), &mut plane_markings),
+                    // Reported when the family was read.
+                    None => continue,
+                },
+            };
+            let before = out.len();
+            layout::generate(f, &ld.consts, &bounds, ld.sink, out, &mut seen);
             family_infos.push(FamilyInfo {
                 id: f.id.clone(),
                 label: f.label.clone(),
                 class: f.class,
-                markings: markings.len() - before,
+                markings: out.len() - before,
+                surface: f.surface,
+                verify: f.verify,
             });
         }
     }
@@ -2291,13 +2590,15 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
         })
         .collect();
 
-    let (Some(id), Some(name), Some(extent)) = (id, name, extent) else {
+    let (Some(id), Some(name), Some(extent), Some(schema)) = (id, name, extent, schema) else {
         return None;
     };
-    Some(SportDefinition {
+    let def = SportDefinition {
         id,
         name,
         description,
+        schema_version: schema,
+        frame,
         sources: ld.sources,
         units,
         enums,
@@ -2308,14 +2609,53 @@ fn load_inner(sink: &mut Sink<'_>, options: &LoadOptions) -> Option<SportDefinit
         const_values: ld.consts.clone(),
         wrong_limit_m,
         extent,
+        planes: ld.planes.clone(),
         families: family_infos,
         markings,
+        plane_markings,
         state,
         derived,
         derived_order,
         graphics,
         actions,
-    })
+    };
+    // Rule graphics on planes must stay on their plane over the declared
+    // state range (docs/SPEC.md §9.3.1), once everything else is clean.
+    if ld.sink.is_clean() {
+        def.check_plane_graphics(ld.sink);
+    }
+    Some(def)
+}
+
+/// `schema_version` of a sport or graphics file: one of
+/// [`READ_SCHEMA_VERSIONS`], else a located error (`None`).
+pub(super) fn read_schema_version(top: &mut TableReader<'_>, sink: &mut Sink<'_>) -> Option<u32> {
+    let v = top.require("schema_version", sink)?;
+    match &v.node {
+        TNode::Int(n) => match READ_SCHEMA_VERSIONS
+            .iter()
+            .copied()
+            .find(|r| i64::from(*r) == *n)
+        {
+            Some(r) => Some(r),
+            None => {
+                sink.span(
+                    v.span,
+                    "schema_version",
+                    format!("unsupported schema_version {n} (this build reads 1 and 2)"),
+                );
+                None
+            }
+        },
+        other => {
+            sink.span(
+                v.span,
+                "schema_version",
+                format!("expected an integer, found {}", other.type_name()),
+            );
+            None
+        }
+    }
 }
 
 fn collect_derived_refs(node: &Node, out: &mut Vec<usize>) {

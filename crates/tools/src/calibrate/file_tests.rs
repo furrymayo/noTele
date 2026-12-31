@@ -123,6 +123,8 @@ fn fixture() -> TestFiles {
     };
     let m = &cam.mount;
     let v = VenueFile {
+        planes: Vec::new(),
+        venue_markings: Vec::new(),
         revision: 4,
         written_by: "test".into(),
         sport: binding,
@@ -911,5 +913,116 @@ fn confcal_judges_the_floor_map_only_when_asked() {
         lines
             .iter()
             .any(|l| l.contains("T-CONFCAL held-out") && l.contains("PASS"))
+    );
+}
+
+/// Review R2-S2 (MB-01 round 3): the offline evaluation loader
+/// (`EvidenceSet::open`, used by `eval confcal`, `eval acc` and the
+/// comparison) checks the venue's binding against the nominal sport, then
+/// evaluates against the venue's final planes, like render startup. A venue
+/// override shrinking the toy's `end_wall` to 1 m (the review's fixture)
+/// is refused at `plane[0]`, naming the sport's items it leaves; a 2.45 m
+/// override that keeps them loads, keeps the nominal annotation identity,
+/// and a graphics-file item that fits only the nominal 2.5 m wall is
+/// refused when `eval confcal --pose fixed --graphics` loads it.
+#[test]
+fn the_evaluation_loader_checks_items_against_the_venue_s_final_planes() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Scratch(
+        std::env::temp_dir().join(format!("notele-cal-venue-planes-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let repo = crate::workspace::root().unwrap();
+    // The toy sport with a preset, as a venue binding names one.
+    let sport_path = dir.0.join("toy.toml");
+    let text = std::fs::read_to_string(repo.join("data/sports/toy.toml")).unwrap();
+    std::fs::write(&sport_path, text + "\n[preset.ncaa]\n").unwrap();
+    let mut binding = SportEntry {
+        file: sport_path.to_string_lossy().into_owned(),
+        id: String::new(),
+        preset: "ncaa".into(),
+        params: BTreeMap::new(),
+        field_digest: String::new(),
+    };
+    let (nominal, identity) = input::sport(&binding).unwrap();
+    binding.id = identity.id.clone();
+    binding.field_digest = identity.field_digest.clone();
+    let base = repo.join("crates/core/src/venue/tests/venue-schema1-flat-empty.toml");
+    let mut v = VenueFile::parse(&std::fs::read_to_string(base).unwrap()).unwrap();
+    v.sport = binding;
+    v.cameras = vec![CameraEntry {
+        id: "synthetic".into(),
+        rotation_centre: notele_core::geometry::FieldPoint::new(0.0, -20.0, 10.0),
+        roll_rad: 0.0,
+        pitch_rad: 0.0,
+        nodal_offset_m: 0.0,
+        se: [0.0; 6],
+    }];
+    let wall_id = notele_core::field::PlaneId::new("end_wall").unwrap();
+    let wall = |v_max_m: f64| {
+        let mut plane = nominal.plane(&wall_id).unwrap().clone();
+        plane.v_max_m = v_max_m;
+        VenuePlane {
+            plane,
+            provenance: Provenance::Entered,
+            evidence: "synthetic test fixture".into(),
+            covariance: [[0.0; 6]; 6],
+            nets: vec![],
+        }
+    };
+    let venue = dir.0.join("venue.toml");
+
+    v.planes = vec![wall(1.0)];
+    output::atomic(&venue, &v.to_toml().unwrap()).unwrap();
+    let e = EvidenceSet::open(&venue, &dir.0).err().unwrap_or_default();
+    assert!(
+        e.contains("plane[0]") && e.contains("'wall_cap'") && e.contains("'wall_frame'"),
+        "a 1 m wall override was not refused naming plane[0] and its items: {e:?}"
+    );
+
+    v.planes = vec![wall(2.45)];
+    output::atomic(&venue, &v.to_toml().unwrap()).unwrap();
+    let set = EvidenceSet::open(&venue, &dir.0).unwrap();
+    assert_eq!(set.sport.plane(&wall_id).map(|p| p.v_max_m), Some(2.45));
+    assert_eq!(set.identity, identity);
+    let graphics = dir.0.join("graphics.toml");
+    std::fs::write(
+        &graphics,
+        r#"format = "notele-graphics"
+schema_version = 2
+sport = "toy-lanes"
+
+[[graphic]]
+id = 901
+name = "top_band"
+plane = "over_all"
+visible = true
+take_fade_frames = 0
+surface = "end_wall"
+shape = "area"
+vertices = [
+  { x = "9 m", y = "2 m" },
+  { x = "10 m", y = "2 m" },
+  { x = "10 m", y = "2.48 m" },
+  { x = "9 m", y = "2.48 m" },
+]
+colour = [1, 1, 1]
+opacity = 1
+texture_through = 0
+edge_px = 1
+"#,
+    )
+    .unwrap();
+    let e = super::confcal::fixed_maps(&venue, &dir.0, Some(&graphics))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        e.contains("graphics file did not load") && e.contains("top_band"),
+        "a graphics item off the final wall was not refused at load: {e:?}"
     );
 }
