@@ -182,11 +182,13 @@ catchers_box_width = "43 in"
 catchers_box_length = "8 ft"
 
 [constants]
-# Wrong-graphic limits (docs/SPEC.md §8.4; D-072 k, Caleb's Q22): decisions
-# of the project, cited to the decision log. The sport's limit governs every
-# graphic (logos: 3 in); the zone box carries its own, tighter one.
+# Wrong-graphic limits (docs/SPEC.md §8.4; D-072 k, Caleb's Q22; D-078,
+# his answer to revised Q22): decisions of the project, cited to the
+# decision log. The sport's limit governs every graphic (logos: 3 in); the
+# zone box carries its own entry, 3 in as well since revised Q22, so the
+# review on the deployment clips' numbers can change it alone.
 wrong_graphic_limit = { value = "3 in", basis = "documented", source = "decisions", rule = "D-072 k (Q22)", note = "logos on the backstop pad and the mound" }
-zone_wrong_limit = { value = "1.5 in", basis = "documented", source = "decisions", rule = "D-072 k (Q22)", note = "PENDING revised Q22: ground-only calibration supports about 3 in (D-072 m, the recommendation to Caleb); the data keeps 1.5 in until he answers" }
+zone_wrong_limit = { value = "3 in", basis = "documented", source = "decisions", rule = "D-078 (revised Q22)", note = "Caleb's answer to revised Q22 (2026-12-30): 3 in, the same as the logos and the court (was 1.5 in, D-072 k); reviewed on the deployment clips' numbers; availability is reported at 1.5 in and 3 in until that review" }
 
 half_line = "line_width / 2"
 
