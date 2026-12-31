@@ -12,15 +12,28 @@
 //!   with `eval camera-motion`).
 //! - [`clip`]: one clip's shot, render loop and ground truth.
 //!
-//! **Sweeps.** An axis is a motion group (every parameter of the group
-//! stepped together), one parameter (`shake.amplitude_px`) or `joint-worst`
-//! (every rendered parameter at its worst end); `all` is the six groups and
-//! `joint-worst` (31 clips). Levels k = 0..4 are 0, 25, 50, 75 and 100 % of
-//! the range; every other parameter is at mid, except values given with
-//! `--param`, which stay as given (so is a shortened timeline). The layout
-//! is `<out>/<axis>/L<k>/` and `<out>/joint-worst/`, with `MANIFEST.json`
-//! at `<out>`. A clip's seed is the FNV-1a 64 of the text
-//! `<seed>/<axis>/L<k>` (`<seed>/joint-worst`, `<seed>/stand-in`).
+//! **Sweeps.** An axis is one rendered parameter (`shake.amplitude_px`), a
+//! motion group (every parameter of the group stepped together, an extra
+//! named axis) or `joint-worst` (every rendered parameter at its worst end).
+//! `all` is every rendered parameter one at a time, in model file order
+//! (the 15 of [`OpcamModel::params`] that [`model::Param::rendered`]; the
+//! lighting rows are MB-03a's), then `joint-worst`: 76 clips at the default
+//! levels. Levels k = 0..4 are 0, 25, 50, 75 and 100 % of the range; every
+//! other parameter is at mid, except values given with `--param`, which stay
+//! as given (so is a shortened timeline). The layout is
+//! `<out>/<axis>/L<k>/` and `<out>/joint-worst/`, with `MANIFEST.json` at
+//! `<out>`. A clip's seed is the FNV-1a 64 of the text `<seed>/<axis>/L<k>`
+//! (`<seed>/joint-worst`, `<seed>/stand-in`).
+//!
+//! **`--plan-only`** builds every clip's plan and track without rendering
+//! (no FFmpeg needed) and writes `<out>/PLAN.json` (label `synthetic`): per
+//! clip its path, axis, level, seed, requested and realised values, the
+//! adjustments, `inside_every_range` and `intended_outside`; the exit code
+//! is 0 when every clip not `intended_outside` is inside every range. It
+//! also writes each clip's `clip.json`, which depends on the plan only and
+//! is byte-identical to a full render's; `truth.jsonl` carries per-frame
+//! image hashes and paint visibility from the render, so it is not
+//! written.
 //!
 //! **Stand-in** (MB-06p's first rehearsal): `<out>/inside/` (every parameter
 //! at mid, batters L, R, L, three pitches each) and `<out>/outside-shake/`
@@ -49,13 +62,19 @@ pub const USAGE: &str = "\
 synth motion --model cf-operated [--model-file <file.toml>] [--param <group>.<name>=<value>]...
              [--sweep all|<axis>[,<axis>...]] [--levels <k>[,<k>...]] [--stand-in]
              [--seed <n>] [--raster full|half|<W>x<H>] [--occluders <n>] [--threads <n>]
-             --out <dir>
-  axes: reframe zoom return corrections shake shimmer joint-worst, or one <group>.<name>";
+             [--plan-only] --out <dir>
+  axes: a rendered <group>.<name>, joint-worst, or a group (reframe zoom return corrections
+        shake shimmer: its parameters stepped together); all = every rendered <group>.<name>
+        one at a time, then joint-worst (76 clips at the default levels)
+  --plan-only: build every plan and track, write PLAN.json and each clip.json, render nothing";
 
 /// `MANIFEST.json` format of a motion sweep or stand-in.
 pub const MANIFEST_FORMAT: &str = "notele-opcam-manifest";
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST: &str = "MANIFEST.json";
+/// `PLAN.json` format of `--plan-only`.
+pub const PLAN_FORMAT: &str = "notele-opcam-plan";
+pub const PLAN: &str = "PLAN.json";
 /// The stand-in's shake, times the range's top (outside by half the top).
 pub const STAND_IN_SHAKE_FACTOR: f64 = 1.5;
 
@@ -72,6 +91,7 @@ pub struct Args {
     pub raster: Option<ImageSize>,
     pub occluders: u32,
     pub threads: usize,
+    pub plan_only: bool,
     pub out: PathBuf,
 }
 
@@ -120,6 +140,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         raster: None,
         occluders: 0,
         threads: 0,
+        plan_only: false,
         out: PathBuf::new(),
     };
     let mut out = None;
@@ -150,6 +171,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                     .collect::<Result<_, _>>()?;
             }
             "--stand-in" => a.stand_in = true,
+            "--plan-only" => a.plan_only = true,
             "--seed" => {
                 let v = value()?;
                 a.seed = v
@@ -252,7 +274,12 @@ pub fn sweep_plans(
     let mut names: Vec<String> = Vec::new();
     for a in axes {
         if a == "all" {
-            names.extend(MOTION_GROUPS.iter().map(|g| (*g).to_owned()));
+            names.extend(
+                m.params
+                    .iter()
+                    .filter(|p| p.rendered())
+                    .map(model::Param::key),
+            );
             names.push("joint-worst".into());
         } else {
             names.push(a.clone());
@@ -412,18 +439,20 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
 }
 
 /// Makes `out` ready for a sweep or stand-in: empty, or a previous run
-/// (its `MANIFEST.json` of this format), which is replaced.
+/// (its `MANIFEST.json` or `PLAN.json` of this format), which is replaced.
 fn prepare_root(out: &Path) -> Result<(), String> {
     if out.exists() {
         let mut entries = std::fs::read_dir(out).map_err(|e| format!("{}: {e}", out.display()))?;
         if entries.next().is_some() {
-            let ours = std::fs::read_to_string(out.join(MANIFEST))
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .is_some_and(|v| v["format"] == MANIFEST_FORMAT);
-            if !ours {
+            let ours = |name: &str, format: &str| {
+                std::fs::read_to_string(out.join(name))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .is_some_and(|v| v["format"] == format)
+            };
+            if !(ours(MANIFEST, MANIFEST_FORMAT) || ours(PLAN, PLAN_FORMAT)) {
                 return Err(format!(
-                    "{}: exists, is not empty and holds no {MANIFEST_FORMAT} MANIFEST.json; refusing to overwrite",
+                    "{}: exists, is not empty and holds no {MANIFEST_FORMAT} MANIFEST.json or {PLAN_FORMAT} PLAN.json; refusing to overwrite",
                     out.display()
                 ));
             }
@@ -433,10 +462,104 @@ fn prepare_root(out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// The `opcam.extra` block of a clip's `clip.json`.
+fn clip_extra(kind: &str, p: &ClipPlan) -> Value {
+    if kind == "single" {
+        return json!({ "kind": kind, "outside": outside_json(&p.model) });
+    }
+    json!({
+        "kind": kind,
+        "axis": p.axis,
+        "level": p.level,
+        "inside_every_range": ranges_left(&p.model).is_empty(),
+        "outside": outside_json(&p.model),
+    })
+}
+
+/// A clip's record in `PLAN.json`.
+fn plan_json(p: &ClipPlan) -> Value {
+    let left = ranges_left(&p.model);
+    json!({
+        "path": p.path,
+        "axis": p.axis,
+        "level": p.level,
+        "seed": p.seed,
+        "label": clip::LABEL,
+        "requested": p.model.values_json(),
+        "realised": p.model.values_json(),
+        "adjustments": [],
+        "inside_every_range": left.is_empty(),
+        "outside": outside_json(&p.model),
+        "intended_outside": p.intended_outside,
+    })
+}
+
+/// `--plan-only`: every plan's track and `clip.json`, and `PLAN.json`.
+fn main_plan_only(
+    a: &Args,
+    kind: &str,
+    plans: &[ClipPlan],
+    raster: ImageSize,
+    sport: &notele_core::sport::SportDefinition,
+) -> Result<bool, String> {
+    if kind == "single" {
+        std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
+    } else {
+        prepare_root(&a.out)?;
+    }
+    let mut clips = Vec::new();
+    let mut all_inside = true;
+    for p in plans {
+        clip::plan_clip(
+            &a.out.join(&p.path),
+            &p.model,
+            p.seed,
+            raster,
+            a.occluders,
+            sport,
+            &clip_extra(kind, p),
+        )?;
+        let rec = plan_json(p);
+        if p.intended_outside.is_none() && rec["inside_every_range"] != true {
+            all_inside = false;
+            eprintln!(
+                "synth motion: {}: leaves a range it is not meant to leave",
+                p.path
+            );
+        }
+        clips.push(rec);
+    }
+    write_json(
+        &a.out.join(PLAN),
+        &json!({
+            "format": PLAN_FORMAT,
+            "format_version": 1,
+            "label": clip::LABEL,
+            "kind": kind,
+            "seed": a.seed,
+            "raster": { "width": raster.width, "height": raster.height },
+            "note": "plan only: nothing rendered; each clip's clip.json is written (it depends on the plan only), truth.jsonl and clip.mov are not (they depend on the render)",
+            "clips": clips,
+        }),
+    )?;
+    eprintln!(
+        "synth motion: plan only, {} clips, PLAN.json written; {}",
+        plans.len(),
+        if all_inside {
+            "every clip not meant to leave a range is inside every range"
+        } else {
+            "FAIL: a clip leaves a range it is not meant to leave"
+        }
+    );
+    Ok(all_inside)
+}
+
 pub fn main(args: &[String]) -> Result<bool, String> {
     let a = parse(args)?;
     let m = load_model(&a)?;
-    crate::synth::fileio::require_tools()?;
+    if !a.plan_only {
+        crate::synth::fileio::require_tools()?;
+    }
     let preset = m
         .choice("geometry.preset")
         .and_then(Value::as_str)
@@ -448,6 +571,18 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let plans = match (&a.sweep, a.stand_in) {
         (Some(axes), _) => sweep_plans(&m, axes, &a.levels, a.seed)?,
         (None, true) => stand_in_plans(&m, a.seed)?,
+        (None, false) if a.plan_only => {
+            let p = ClipPlan {
+                path: String::new(),
+                axis: "single".into(),
+                level: None,
+                seed: a.seed,
+                model: m.clone(),
+                intended_outside: None,
+            };
+            let raster = a.raster.unwrap_or(ImageSize::HD_1080);
+            return main_plan_only(&a, "single", &[p], raster, &sport);
+        }
         (None, false) => {
             let raster = a.raster.unwrap_or(ImageSize::HD_1080);
             let r = clip::render_clip(
@@ -473,19 +608,17 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             height: 540,
         }
     });
+    let kind = if a.stand_in { "stand-in" } else { "sweep" };
+    if a.plan_only {
+        return main_plan_only(&a, kind, &plans, raster, &sport);
+    }
     prepare_root(&a.out)?;
     let mut clips = Vec::new();
     let mut all_pass = true;
     for p in &plans {
         let dir = a.out.join(&p.path);
         let left = ranges_left(&p.model);
-        let extra = json!({
-            "kind": if a.stand_in { "stand-in" } else { "sweep" },
-            "axis": p.axis,
-            "level": p.level,
-            "inside_every_range": left.is_empty(),
-            "outside": outside_json(&p.model),
-        });
+        let extra = clip_extra(kind, p);
         let r = clip::render_clip(
             &dir,
             &p.model,
@@ -520,12 +653,12 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         "format": MANIFEST_FORMAT,
         "format_version": MANIFEST_VERSION,
         "label": clip::LABEL,
-        "kind": if a.stand_in { "stand-in" } else { "sweep" },
+        "kind": kind,
         "model": m.to_json(),
         "seed": a.seed,
         "seed_rule": "a clip's seed is the FNV-1a 64 of the text <seed>/<axis>/L<k> (<seed>/joint-worst; both stand-in clips <seed>/stand-in)",
         "levels": a.levels,
-        "level_rule": "level k sets a parameter to lo + k / 4 * (hi - lo); every other rendered parameter is at mid unless given with --param; joint-worst puts every rendered parameter at its worst end",
+        "level_rule": "level k sets a parameter (or every parameter of a group axis) to lo + k / 4 * (hi - lo); every other rendered parameter is at mid unless given with --param; joint-worst puts every rendered parameter at its worst end; --sweep all is every rendered parameter one at a time in model file order, then joint-worst",
         "raster": { "width": raster.width, "height": raster.height },
         "units": "pixel quantities are 1080p-equivalent px",
         "occluders": a.occluders,

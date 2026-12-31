@@ -99,8 +99,14 @@ fn sweep_levels_joint_worst_and_seeds() {
     let p = m.param("shimmer.correlation_px").unwrap();
     let levels: Vec<f64> = (0..LEVELS).map(|k| p.level(k)).collect();
     assert_eq!(levels, [20.0, 65.0, 110.0, 155.0, 200.0]);
-    let plans = sweep_plans(&m, &["all".to_owned()], &[0, 1, 2, 3, 4], 7).unwrap();
-    assert_eq!(plans.len(), 31);
+    let plans = sweep_plans(
+        &m,
+        &["shake".to_owned(), "joint-worst".to_owned()],
+        &[0, 1, 2, 3, 4],
+        7,
+    )
+    .unwrap();
+    assert_eq!(plans.len(), 6);
     let shake = plans.iter().find(|p| p.path == "shake/L1").unwrap();
     assert_eq!(shake.model.value("shake.amplitude_px"), 0.75);
     assert_eq!(shake.model.value("shake.frequency_hz"), 4.5);
@@ -368,6 +374,22 @@ fn render_is_deterministic_per_seed_and_independent_of_threads() {
         assert!(r.frames >= 7, "{}", r.frames);
         assert!(r.reprojection.passes(), "{:?}", r.reprojection.error_px);
     }
+    // --plan-only writes the same clip.json without rendering.
+    clip::plan_clip(
+        &dir.join("plan"),
+        &m,
+        5,
+        raster,
+        0,
+        &sport,
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("plan/clip.json")).unwrap(),
+        std::fs::read(dir.join("a/clip.json")).unwrap()
+    );
+    assert!(!dir.join("plan/truth.jsonl").exists() && !dir.join("plan/clip.mov").exists());
     for f in ["clip.mov", "clip.json", "truth.jsonl"] {
         let a = std::fs::read(dir.join("a").join(f)).unwrap();
         assert_eq!(a, std::fs::read(dir.join("b").join(f)).unwrap(), "{f}");
@@ -404,6 +426,58 @@ fn cli_parses_and_refuses() {
     assert!(p("--sweep all --out x").is_err(), "--model is required");
     assert!(p("--model cf-operated --sweep all --stand-in --out x").is_err());
     assert!(p("--model cf-operated --levels 5 --out x").is_err());
+    assert!(
+        p("--model cf-operated --sweep all --plan-only --out x")
+            .unwrap()
+            .plan_only
+    );
     assert!(parse_raster("1000x500").is_err());
     assert_eq!(parse_raster("384x216").unwrap().height, 216);
+}
+
+#[test]
+fn sweep_all_is_every_rendered_parameter_one_at_a_time() {
+    let m = model();
+    let rendered: Vec<String> = m
+        .params
+        .iter()
+        .filter(|p| p.rendered())
+        .map(super::model::Param::key)
+        .collect();
+    assert_eq!(rendered.len(), 15);
+    let plans = sweep_plans(&m, &["all".to_owned()], &[0, 1, 2, 3, 4], 1).unwrap();
+    assert_eq!(
+        plans.len(),
+        76,
+        "15 rendered parameters x 5 levels + joint-worst"
+    );
+    let mut base = m.clone();
+    for p in &mut base.params {
+        p.value = p.mid;
+    }
+    for (i, key) in rendered.iter().enumerate() {
+        for k in 0..LEVELS {
+            let plan = &plans[i * LEVELS as usize + k as usize];
+            assert_eq!(plan.axis, *key);
+            assert_eq!(plan.path, format!("{key}/L{k}"));
+            assert_eq!(plan.seed, clip_seed(1, &format!("{key}/L{k}")));
+            let want = base.param(key).unwrap().level(k);
+            assert_eq!(plan.model.value(key), want, "{}", plan.path);
+            let differ: Vec<String> = plan
+                .model
+                .params
+                .iter()
+                .zip(&base.params)
+                .filter(|(a, b)| a.value != b.value)
+                .map(|(a, _)| a.key())
+                .collect();
+            let expect: Vec<String> = if want == base.value(key) {
+                vec![]
+            } else {
+                vec![key.clone()]
+            };
+            assert_eq!(differ, expect, "{}", plan.path);
+        }
+    }
+    assert_eq!(plans[75].axis, "joint-worst");
 }

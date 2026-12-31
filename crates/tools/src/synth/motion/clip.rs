@@ -175,41 +175,26 @@ pub fn shimmer_similarity(track: &Track, t_s: f64, points: &[(f64, f64)]) -> Opt
     Similarity::fit_plain(points, &dst)
 }
 
-/// Renders one clip into `out` and writes `clip.json`, `truth.jsonl`,
-/// `summary.json` and `clip.mov` (plus `matte/` only with occluders).
-#[allow(clippy::too_many_arguments)]
-pub fn render_clip(
-    out: &Path,
+/// A clip's `clip.json`: a function of the plan (the shot, the scene's
+/// markings, the model and the track), not of the rendered pixels, so
+/// `--plan-only` writes the same bytes as a render.
+pub fn clip_json(
+    scene: &Scene<'_>,
+    track: &Track,
     model: &OpcamModel,
     seed: u64,
-    raster: ImageSize,
     occluders: u32,
-    threads: usize,
-    fileio_check: bool,
     sport: &SportDefinition,
     extra: &Value,
-    log: &mut dyn Write,
-) -> Result<ClipResult, String> {
-    let t_start = Instant::now();
-    let (spec, field) = build_spec(model, seed, raster, occluders, sport)?;
-    let Some(track) = spec.opcam.as_deref() else {
-        return Err("synth motion: no track".into());
-    };
-    let scene = Scene::new(&spec, &field);
-    let window = Window::full(raster);
-    let io = |e: std::io::Error, what: &str| format!("{what}: {e}");
-    prepare_clip_dir(out)?;
+) -> Value {
     let with_matte = occluders > 0;
-    if with_matte {
-        std::fs::create_dir_all(out.join("matte")).map_err(|e| io(e, "matte"))?;
-    }
     let preset = model
         .choice("geometry.preset")
         .and_then(Value::as_str)
         .unwrap_or("ncaa")
         .to_owned();
     let mut clip = truth::clip_json(
-        &scene,
+        scene,
         &preset,
         sport.id(),
         "fnv1a64 over the Planar16 bytes (Y', Cb, Cr planes, little-endian u16)",
@@ -244,6 +229,60 @@ pub fn render_clip(
         },
         "extra": extra,
     });
+    clip
+}
+
+/// `--plan-only`: builds the clip's shot and writes its `clip.json` into
+/// `out` (prepared as for a render); returns the track.
+pub fn plan_clip(
+    out: &Path,
+    model: &OpcamModel,
+    seed: u64,
+    raster: ImageSize,
+    occluders: u32,
+    sport: &SportDefinition,
+    extra: &Value,
+) -> Result<Track, String> {
+    let (spec, field) = build_spec(model, seed, raster, occluders, sport)?;
+    let Some(track) = spec.opcam.as_deref() else {
+        return Err("synth motion: no track".into());
+    };
+    let scene = Scene::new(&spec, &field);
+    prepare_clip_dir(out)?;
+    let clip = clip_json(&scene, track, model, seed, occluders, sport, extra);
+    write_json(&out.join("clip.json"), &clip)?;
+    Ok(track.clone())
+}
+
+/// Renders one clip into `out` and writes `clip.json`, `truth.jsonl`,
+/// `summary.json` and `clip.mov` (plus `matte/` only with occluders).
+#[allow(clippy::too_many_arguments)]
+pub fn render_clip(
+    out: &Path,
+    model: &OpcamModel,
+    seed: u64,
+    raster: ImageSize,
+    occluders: u32,
+    threads: usize,
+    fileio_check: bool,
+    sport: &SportDefinition,
+    extra: &Value,
+    log: &mut dyn Write,
+) -> Result<ClipResult, String> {
+    let t_start = Instant::now();
+    let (spec, field) = build_spec(model, seed, raster, occluders, sport)?;
+    let Some(track) = spec.opcam.as_deref() else {
+        return Err("synth motion: no track".into());
+    };
+    let scene = Scene::new(&spec, &field);
+    let window = Window::full(raster);
+    let io = |e: std::io::Error, what: &str| format!("{what}: {e}");
+    prepare_clip_dir(out)?;
+    let with_matte = occluders > 0;
+    if with_matte {
+        std::fs::create_dir_all(out.join("matte")).map_err(|e| io(e, "matte"))?;
+    }
+    let clip = clip_json(&scene, track, model, seed, occluders, sport, extra);
     write_json(&out.join("clip.json"), &clip)?;
 
     let mov_path = out.join("clip.mov");

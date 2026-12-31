@@ -552,7 +552,7 @@ Headings only.
   - T-FILEIO on the output;
   - the manifest states every value used;
   - every output labelled `synthetic`.
-- Prove: `cargo test -p notele-tools -- synth::motion eval::camera_motion`; `cargo run -p notele-tools --release -- synth motion --model cf-operated --sweep all --seed 1 --out "$NOTELE_DATA/synth/opcam-smoke"`; `cargo run -p notele-tools --release -- eval camera-motion "$NOTELE_DATA/synth/opcam-smoke"`; the stand-in: `cargo run -p notele-tools --release -- synth motion --model cf-operated --stand-in --seed 1 --out "$NOTELE_DATA/synth/opcam-standin"`.
+- Prove: `cargo test -p notele-tools -- synth::motion eval::camera_motion`; `cargo run -p notele-tools --release -- synth motion --model cf-operated --sweep all --seed 1 --plan-only --out <scratch>/plan-all` (exit 0: the 76 clips of `all`, every rendered parameter one at a time plus `joint-worst`, each inside every range; `PLAN.json` lists the axes); the smoke axis by axis (all 76 clips at once do not fit the disk): for each `<axis>` of `PLAN.json`, `cargo run -p notele-tools --release -- synth motion --model cf-operated --sweep <axis> --seed 1 --out "$NOTELE_DATA/synth/opcam-smoke/<axis>"`, then `cargo run -p notele-tools --release -- eval camera-motion "$NOTELE_DATA/synth/opcam-smoke/<axis>"` (recovery PASS), then delete that axis's `clip.mov` files; the stand-in: `cargo run -p notele-tools --release -- synth motion --model cf-operated --stand-in --seed 1 --out "$NOTELE_DATA/synth/opcam-standin"`.
 - Crates / SPEC: tools (synth, eval) / §6, §7.6, §21.4.
 - After: MB-00 approved. Lane: eng. Effort: about 3 eng-days. Caleb: —
 
