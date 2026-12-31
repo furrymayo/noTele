@@ -659,3 +659,41 @@ fn day_shadows_sweep_the_reference_framings() {
         }
     }
 }
+
+/// Every GATEOFF case, every lighting-axis clip, joint-worst and `game/`
+/// build and render their first, middle and last frames (full and clean
+/// pass, the frame's light and drift) at a tiny raster, so the full suite
+/// meets no runtime refusal.
+#[test]
+fn every_suite_clip_kind_renders_at_a_tiny_raster() {
+    let mut args: Vec<String> = ["--part", "opcam,gateoff", "--out", "x", "--levels", "0,4"]
+        .map(String::from)
+        .to_vec();
+    args.extend([
+        "--axis".into(),
+        format!("{},joint-worst,game", suite::LIGHT_AXES.join(",")),
+    ]);
+    let o = suite::parse(&args).unwrap();
+    let clips = suite::plans(&o).unwrap();
+    assert_eq!(clips.len(), suite::CASES.len() + 4 * 2 + 2);
+    for c in &clips {
+        let mut r = c.recipe.clone();
+        r.raster = ImageSize {
+            width: 192,
+            height: 108,
+        };
+        let b = clip::build(&r).unwrap();
+        let scene = Scene::new(&b.park, &b.spec, &b.light);
+        let w = Window::full(b.spec.raster);
+        let n = b.spec.frames;
+        for f in [0, n / 2, n - 1] {
+            render::render_frame(&scene, f, Shading::Full, w, 0)
+                .unwrap_or_else(|e| panic!("{}: frame {f}: {e}", c.path));
+            render::render_frame(&scene, f, Shading::Clean, w, 0).unwrap();
+            let t = frame_time_s(f);
+            let cam = b.spec.camera_at(t).unwrap();
+            let (share, _) = clip::shadow_changed_share(&b, &cam, &b.light.state(t));
+            assert!((0.0..=1.0).contains(&share), "{}", c.path);
+        }
+    }
+}
