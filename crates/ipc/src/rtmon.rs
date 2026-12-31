@@ -43,10 +43,17 @@
 //!   (an NDI source outage removes `ndir:conn`, and that is an input
 //!   outage, not a loss of protection). A thread of it that reappears is
 //!   asked at once.
+//! - **Failed observations** (F1 of the PR #59 re-review): only a thread
+//!   positively gone ([`crate::rtkit::thread_gone`]: `ENOENT`, `ESRCH`)
+//!   has ended. A thread listing, a read-back or an existence check that
+//!   fails for another reason (`EMFILE`, `EIO`...) keeps every tracked
+//!   thread and every refusal or loss, and turns a grant into
+//!   `unverified` (a bad outcome) until a read proves it again; each
+//!   error text is logged once.
 //!
 //! The process's state is `off` (nothing requested), `starting`, `complete`
-//! (every requested grant held) or `incomplete` (any missing, refused or
-//! lost, or an own thread gone). It is never `complete` while a requested thread lacks its grant.
+//! (every requested grant held) or `incomplete` (any missing, refused,
+//! lost or unverified, or an own thread gone). It is never `complete` while a requested thread lacks its grant.
 //! The monitor logs every per-thread and per-process transition once, with
 //! the stable prefixes `<process>: rt: thread ...` and `<process>: rt:
 //! state ...`, and repeats an `incomplete` state every [`REMINDER_EVERY`].
@@ -221,6 +228,12 @@ pub enum Outcome {
     Exited,
     /// Not seen or not registered yet, inside its window.
     Pending,
+    /// Its grant could not be checked: the thread listing, or the read of
+    /// its scheduling, failed for a reason other than the thread's end
+    /// (`EMFILE`, `EIO`...). Not known to hold, so the process is
+    /// `incomplete` until a successful read proves the grant again (D-075,
+    /// PR #59 re-review F1).
+    Unverified,
 }
 
 impl Outcome {
@@ -232,6 +245,7 @@ impl Outcome {
             Outcome::Lost => "lost",
             Outcome::Exited => "exited",
             Outcome::Pending => "pending",
+            Outcome::Unverified => "unverified",
         }
     }
     fn code(self) -> u8 {
@@ -242,6 +256,7 @@ impl Outcome {
             Outcome::Lost => 3,
             Outcome::Exited => 4,
             Outcome::Pending => 5,
+            Outcome::Unverified => 6,
         }
     }
     fn from_code(c: u8) -> Option<Outcome> {
@@ -252,12 +267,16 @@ impl Outcome {
             3 => Outcome::Lost,
             4 => Outcome::Exited,
             5 => Outcome::Pending,
+            6 => Outcome::Unverified,
             _ => return None,
         })
     }
     /// Makes the process `incomplete`.
     pub fn is_bad(self) -> bool {
-        matches!(self, Outcome::Refused | Outcome::Missing | Outcome::Lost)
+        matches!(
+            self,
+            Outcome::Refused | Outcome::Missing | Outcome::Lost | Outcome::Unverified
+        )
     }
 }
 
@@ -318,6 +337,7 @@ impl RtReport {
         for o in [
             Outcome::Refused,
             Outcome::Lost,
+            Outcome::Unverified,
             Outcome::Missing,
             Outcome::Pending,
             Outcome::Exited,
@@ -616,9 +636,13 @@ pub trait RtSys: Send + Sync {
     fn current_tid(&self) -> Option<u64>;
     /// This process's threads.
     fn tasks(&self) -> io::Result<Vec<Task>>;
-    /// Thread `tid`'s `(policy, rt_priority)`; `NotFound` when it is gone.
+    /// Thread `tid`'s `(policy, rt_priority)`; `NotFound` (or `ESRCH`,
+    /// [`crate::rtkit::thread_gone`]) when it is gone, any other error when
+    /// it could not be read.
     fn sched_of(&self, tid: u64) -> io::Result<(u32, u32)>;
-    fn tid_exists(&self, tid: u64) -> bool;
+    /// `Ok(false)` only when the thread is positively gone; an error when
+    /// that could not be checked.
+    fn tid_exists(&self, tid: u64) -> io::Result<bool>;
     /// Asks `rtkit` for `SCHED_RR` at `priority` for thread `tid`
     /// (`RLIMIT_RTTIME` ensured first).
     fn request(&self, tid: u64, priority: u32) -> io::Result<()>;
@@ -652,8 +676,16 @@ impl RtSys for OsRt {
     fn sched_of(&self, tid: u64) -> io::Result<(u32, u32)> {
         crate::rtkit::thread_sched(tid)
     }
-    fn tid_exists(&self, tid: u64) -> bool {
-        cfg!(target_os = "linux") && Path::new(&format!("/proc/self/task/{tid}")).exists()
+    fn tid_exists(&self, tid: u64) -> io::Result<bool> {
+        if !cfg!(target_os = "linux") {
+            // No `/proc`: no rtkit either, every own request was refused.
+            return Ok(false);
+        }
+        match std::fs::symlink_metadata(format!("/proc/self/task/{tid}")) {
+            Ok(_) => Ok(true),
+            Err(e) if crate::rtkit::thread_gone(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
     fn request(&self, tid: u64, priority: u32) -> io::Result<()> {
         crate::rtkit::request_realtime(tid, priority)
@@ -769,6 +801,9 @@ pub struct Monitor {
     xcpu: u64,
     fault_logged: u64,
     errors_logged: Vec<String>,
+    /// The last thread listing failed (its error): every external entry is
+    /// `unverified` until a listing succeeds again.
+    listing_error: Option<String>,
     /// No pass has run yet (the first logs the state it starts in).
     first: bool,
 }
@@ -813,6 +848,7 @@ impl Monitor {
             xcpu: 0,
             fault_logged: 0,
             errors_logged: Vec::new(),
+            listing_error: None,
             first: true,
         };
         m.last = m.snapshot(now, Vec::new(), 0);
@@ -899,6 +935,7 @@ impl Monitor {
         now: Duration,
     ) {
         let kernel = self.cfg.policy.kernel();
+        let mut errors: Vec<(&'static str, String)> = Vec::new();
         for (i, st) in self.own.iter_mut().enumerate() {
             let want = self.cfg.own.get(i).map_or(0, |s| s.want);
             if st.reg.is_none() {
@@ -932,8 +969,9 @@ impl Monitor {
             }
             // An own thread that ends while the process runs is a lost
             // protected thread (incomplete), unless it marked the end of
-            // its run first.
-            if reg.tid != 0 && !sys.tid_exists(reg.tid) {
+            // its run first. Only a thread positively gone has ended; a
+            // check that fails leaves its grant unverified (F1).
+            let gone = |st: &mut OwnState| {
                 st.ended_ok = ended.get(i).is_some_and(|e| e.load(Ordering::Acquire));
                 st.outcome = Outcome::Exited;
                 st.detail = if st.ended_ok {
@@ -941,30 +979,62 @@ impl Monitor {
                 } else {
                     "the thread ended while the process runs: a protected thread is gone".to_owned()
                 };
-                continue;
-            }
-            let (Some(k), true) = (kernel, reg.tid != 0 && want > 0) else {
-                continue;
             };
-            match st.outcome {
-                Outcome::Granted => match sys.sched_of(reg.tid) {
-                    Ok((p, q)) if p == k && q == want => {}
-                    Ok((p, q)) => {
-                        st.outcome = Outcome::Lost;
-                        st.asked_at = now;
-                        st.sched_retry = true;
-                        st.detail = format!(
-                            "now runs policy {p} priority {q}, was granted policy {k} priority {want}"
-                        );
+            if reg.tid != 0 {
+                match sys.tid_exists(reg.tid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        gone(st);
+                        continue;
                     }
-                    Err(_) => {}
-                },
+                    Err(e) => {
+                        unverify(st, &format!("the thread check failed ({e})"));
+                        errors.push(("thread check failed", e.to_string()));
+                        continue;
+                    }
+                }
+            }
+            let checks_sched = kernel.is_some() && reg.tid != 0 && want > 0;
+            match st.outcome {
+                // Every pass reads a grant back; an unverified one is read
+                // until a read proves it again (or shows it lost).
+                Outcome::Granted | Outcome::Unverified if checks_sched => {
+                    let k = kernel.unwrap_or_default();
+                    match sys.sched_of(reg.tid) {
+                        Ok((p, q)) if p == k && q == want => {
+                            if st.outcome == Outcome::Unverified {
+                                st.outcome = Outcome::Granted;
+                                st.detail = format!("{} (verified again)", reg.detail);
+                            }
+                        }
+                        Ok((p, q)) => {
+                            st.outcome = Outcome::Lost;
+                            st.asked_at = now;
+                            st.sched_retry = true;
+                            st.detail = format!(
+                                "now runs policy {p} priority {q}, was granted policy {k} priority {want}"
+                            );
+                        }
+                        Err(e) if crate::rtkit::thread_gone(&e) => gone(st),
+                        Err(e) => {
+                            unverify(st, &format!("the scheduling read-back failed ({e})"));
+                            errors.push(("scheduling read-back failed", e.to_string()));
+                        }
+                    }
+                }
+                // Nothing to read back (a pin or lock only): the thread
+                // check above passed.
+                Outcome::Unverified => {
+                    st.outcome = Outcome::Granted;
+                    st.detail = format!("{} (verified again)", reg.detail);
+                }
                 // A refused scheduling (and nothing else refused) or a lost
                 // grant is asked again by the monitor, through rtkit only:
                 // rtkit's canary demotes every real-time thread when it sees
                 // starvation and keeps granting afterwards.
                 Outcome::Refused | Outcome::Lost
-                    if self.cfg.policy == Policy::Rtkit
+                    if checks_sched
+                        && self.cfg.policy == Policy::Rtkit
                         && st.sched_retry
                         && now.saturating_sub(st.asked_at) >= RETRY_AFTER =>
                 {
@@ -980,6 +1050,9 @@ impl Monitor {
                 _ => {}
             }
         }
+        for (key, e) in errors {
+            self.error_once(sys, key, &e);
+        }
     }
 
     /// Returns the entries of threads that ended this pass.
@@ -988,13 +1061,37 @@ impl Monitor {
             return Vec::new();
         }
         let tasks = match sys.tasks() {
-            Ok(t) => t,
+            Ok(t) => {
+                if let Some(e) = self.listing_error.take() {
+                    self.errors_logged
+                        .retain(|k| !k.starts_with("thread listing failed"));
+                    self.line(sys, &format!("thread listing works again (it failed: {e})"));
+                }
+                t
+            }
+            // A listing that cannot be read is not an empty one (F1): every
+            // tracked thread is kept with what is known of it, a refusal or
+            // a loss stays, a grant is no longer claimed, and nothing is
+            // taken as ended until a listing succeeds and shows it gone.
             Err(e) => {
-                self.error_once(sys, "thread listing failed", &e.to_string());
-                Vec::new()
+                let e = e.to_string();
+                self.error_once(sys, "thread listing failed", &e);
+                for n in &mut self.names {
+                    for t in &mut n.tids {
+                        if matches!(t.outcome, Outcome::Granted | Outcome::Unverified) {
+                            t.outcome = Outcome::Unverified;
+                            t.detail = format!(
+                                "the thread listing failed ({e}): the grant is not verified"
+                            );
+                        }
+                    }
+                }
+                self.listing_error = Some(e);
+                return Vec::new();
             }
         };
         let want = self.cfg.external_want;
+        let mut errors: Vec<(&'static str, String)> = Vec::new();
         let mut present: Vec<u64> = Vec::with_capacity(tasks.len());
         for t in &tasks {
             if Some(t.tid) == self.me || t.tid == self.pid || t.name.starts_with(RESERVED_PREFIX) {
@@ -1016,15 +1113,32 @@ impl Monitor {
                     });
                 }
                 Some(e) => match e.outcome {
-                    Outcome::Granted => match sys.sched_of(t.tid) {
-                        Ok((p, q)) if p == SCHED_RR && q == want => {}
+                    // Every pass reads a grant back; an unverified one is
+                    // read until a read proves it again (or shows it lost).
+                    Outcome::Granted | Outcome::Unverified => match sys.sched_of(t.tid) {
+                        Ok((p, q)) if p == SCHED_RR && q == want => {
+                            if e.outcome == Outcome::Unverified {
+                                e.outcome = Outcome::Granted;
+                                e.detail = format!("rr {want} (verified again)");
+                            }
+                        }
                         Ok((p, q)) => {
                             e.outcome = Outcome::Lost;
                             e.asked_at = now;
                             e.detail =
                                 format!("now runs policy {p} priority {q}, was granted rr {want}");
                         }
-                        Err(_) => {}
+                        Err(x) if crate::rtkit::thread_gone(&x) => {
+                            e.outcome = Outcome::Exited;
+                            e.detail = "ended (its scheduling read-back found it gone)".to_owned();
+                        }
+                        Err(x) => {
+                            e.outcome = Outcome::Unverified;
+                            e.detail = format!(
+                                "the scheduling read-back failed ({x}): the grant is not verified"
+                            );
+                            errors.push(("scheduling read-back failed", x.to_string()));
+                        }
                     },
                     // A refused thread, or a lost grant (rtkit's canary
                     // demotes on starvation and grants again afterwards).
@@ -1059,6 +1173,9 @@ impl Monitor {
                 }
                 keep
             });
+        }
+        for (key, e) in errors {
+            self.error_once(sys, key, &e);
         }
         exited
     }
@@ -1113,15 +1230,23 @@ impl Monitor {
         let want = self.cfg.external_want;
         for n in &self.names {
             if n.tids.is_empty() {
-                let (outcome, detail) = match n.last_seen {
-                    None if now.saturating_sub(self.start) < FIRST_SEEN_WITHIN => (
+                let (outcome, detail) = match (&self.listing_error, n.last_seen) {
+                    // No listing: whether a thread of this name runs, and
+                    // without its grant, is not known (F1).
+                    (Some(e), _) => (
+                        Outcome::Unverified,
+                        format!(
+                            "the thread listing failed ({e}): whether a thread of this name runs is not known"
+                        ),
+                    ),
+                    (None, None) if now.saturating_sub(self.start) < FIRST_SEEN_WITHIN => (
                         Outcome::Pending,
                         format!(
                             "not seen yet (missing after {} s)",
                             FIRST_SEEN_WITHIN.as_secs()
                         ),
                     ),
-                    None => (
+                    (None, None) => (
                         Outcome::Missing,
                         format!(
                             "no thread of this name within {} s of the start",
@@ -1133,8 +1258,9 @@ impl Monitor {
                     // protection, so the process is not held back by it.
                     // The time is when it was last seen, after the
                     // monitor's start, so the entry does not change while
-                    // it stays gone.
-                    Some(t) => (
+                    // it stays gone. Only a listing that was read shows
+                    // a name gone.
+                    (None, Some(t)) => (
                         Outcome::Exited,
                         format!(
                             "gone since {:.1} s; asked again when it reappears",
@@ -1232,6 +1358,15 @@ impl Monitor {
     }
 }
 
+/// A check of `st`'s grant failed (`why`): a grant is no longer claimed
+/// (F1). A refusal or a loss stays what it is.
+fn unverify(st: &mut OwnState, why: &str) {
+    if matches!(st.outcome, Outcome::Granted | Outcome::Unverified) {
+        st.outcome = Outcome::Unverified;
+        st.detail = format!("{why}: the grant is not verified");
+    }
+}
+
 /// Asks for one thread: `policy` is what the listing showed (`None`: not
 /// known, ask anyway). A thread that already runs a real-time policy is not
 /// asked (someone else set it); it counts as granted only if it runs what
@@ -1259,12 +1394,12 @@ fn ask(sys: &dyn RtSys, tid: u64, want: u32, policy: Option<u32>) -> (Outcome, S
                 Outcome::Refused,
                 format!("rtkit answered but the thread runs policy {p} priority {q}"),
             ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if crate::rtkit::thread_gone(&e) => {
                 (Outcome::Exited, "ended right after the grant".to_owned())
             }
             Err(e) => (Outcome::Refused, format!("granted but not read back: {e}")),
         },
-        Err(e) if !sys.tid_exists(tid) => {
+        Err(e) if matches!(sys.tid_exists(tid), Ok(false)) => {
             (Outcome::Exited, format!("ended during the request ({e})"))
         }
         Err(e) => (Outcome::Refused, e.to_string()),
@@ -1468,6 +1603,13 @@ pub mod fake {
         pub next_tid: u64,
         /// The calling thread's own request is refused.
         pub refuse_current: bool,
+        /// The thread listing fails with this OS error (`EMFILE` = 24).
+        pub tasks_error: Option<i32>,
+        /// Reading these tids' scheduling fails with this OS error (2
+        /// `ENOENT` and 3 `ESRCH` say the thread is gone; others do not).
+        pub sched_error: BTreeMap<u64, i32>,
+        /// Checking these tids' existence fails with this OS error.
+        pub exists_error: BTreeMap<u64, i32>,
     }
 
     /// The fake host.
@@ -1552,26 +1694,37 @@ pub mod fake {
             }))
         }
         fn tasks(&self) -> io::Result<Vec<Task>> {
-            Ok(self.with(|s| {
-                s.tasks
+            self.with(|s| {
+                if let Some(errno) = s.tasks_error {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+                Ok(s.tasks
                     .iter()
                     .map(|t| Task {
                         policy: s.sched.get(&t.tid).map_or(0, |p| p.0),
                         ..t.clone()
                     })
-                    .collect()
-            }))
+                    .collect())
+            })
         }
         fn sched_of(&self, tid: u64) -> io::Result<(u32, u32)> {
             self.with(|s| {
+                if let Some(errno) = s.sched_error.get(&tid) {
+                    return Err(io::Error::from_raw_os_error(*errno));
+                }
                 if !s.tasks.iter().any(|t| t.tid == tid) {
                     return Err(io::Error::from(io::ErrorKind::NotFound));
                 }
                 Ok(s.sched.get(&tid).copied().unwrap_or((0, 0)))
             })
         }
-        fn tid_exists(&self, tid: u64) -> bool {
-            self.with(|s| s.tasks.iter().any(|t| t.tid == tid))
+        fn tid_exists(&self, tid: u64) -> io::Result<bool> {
+            self.with(|s| {
+                if let Some(errno) = s.exists_error.get(&tid) {
+                    return Err(io::Error::from_raw_os_error(*errno));
+                }
+                Ok(s.tasks.iter().any(|t| t.tid == tid))
+            })
         }
         fn request(&self, tid: u64, priority: u32) -> io::Result<()> {
             self.with(|s| {

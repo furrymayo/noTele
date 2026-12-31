@@ -3027,4 +3027,139 @@ pub(crate) mod tests {
         assert!(!c.note_core_rt_error(9, &VcoreError::BadRequest));
         assert_eq!(c.rt().core, None);
     }
+
+    /// F1 (PR #59 re-review), end to end through the real monitor and
+    /// `Control::note_core_rt`: a refused input thread then a failed
+    /// thread listing (`EMFILE`), and a demoted own thread whose
+    /// scheduling read-back fails, keep TAKE refused (`rt_incomplete`) and
+    /// every graphic out. Positive controls: the input thread really ending
+    /// lets TAKE through; a read-back that works shows the loss and keeps
+    /// TAKE refused until the regrant.
+    #[test]
+    fn a_failed_rt_observation_keeps_take_refused() {
+        use notele_ipc::rtkit::Task;
+        use notele_ipc::rtmon::fake::FakeRt;
+        use notele_ipc::rtmon::{
+            Monitor, MonitorConfig, OwnReg, OwnSpec, PERIOD, Policy, RETRY_AFTER, RtSys,
+        };
+        use std::sync::OnceLock;
+        const PID: u64 = 100;
+        let cfg = MonitorConfig {
+            prefix: "notele-video",
+            thread_name: "notele-rtw".into(),
+            policy: Policy::Rtkit,
+            required: true,
+            own: ["notele-cap", "notele-mix", "notele-out"]
+                .iter()
+                .map(|n| OwnSpec {
+                    name: (*n).into(),
+                    want: 20,
+                })
+                .collect(),
+            external: vec!["ndir:video".into()],
+            external_want: 19,
+            fault: None,
+        };
+        let setup = || {
+            let fake = FakeRt::new(PID);
+            let regs: Vec<OnceLock<OwnReg>> = (0..3u64)
+                .map(|i| {
+                    let tid = 201 + i;
+                    fake.with(|s| {
+                        s.tasks.push(Task {
+                            tid,
+                            name: ["notele-cap", "notele-mix", "notele-out"][i as usize].into(),
+                            policy: 0,
+                        });
+                        s.sched.insert(tid, (2, 20));
+                    });
+                    let l = OnceLock::new();
+                    let _ = l.set(OwnReg {
+                        tid,
+                        sched_ok: true,
+                        others_ok: true,
+                        detail: "rtkit rr ok".into(),
+                    });
+                    l
+                })
+                .collect();
+            fake.spawn(501, "ndir:video");
+            let m = Monitor::new(cfg.clone(), PID, Some(101), fake.now());
+            (fake, regs, m)
+        };
+
+        // 1: refused, then the listing fails.
+        let (fake, regs, mut m) = setup();
+        fake.with(|s| {
+            s.refuse.insert(501);
+        });
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), Some("rt_incomplete"));
+        fake.with(|s| s.tasks_error = Some(24));
+        for t in 0..10u64 {
+            fake.advance(PERIOD);
+            c.note_core_rt(3 + t, Some(m.pass(&*fake, &regs).clone()));
+            assert_eq!(c.rt().take_block(), Some("rt_incomplete"), "pass {t}");
+        }
+        let e = c.take(20, Some(GraphicId(1001)), None).unwrap_err();
+        assert_eq!((e.status(), e.code()), (409, "rt_incomplete"));
+        assert!(
+            e.message().contains("ndir:video refused"),
+            "{}",
+            e.message()
+        );
+        // Positive control: the listing works and the thread really ended.
+        fake.with(|s| s.tasks_error = None);
+        fake.end(501);
+        fake.advance(PERIOD);
+        c.note_core_rt(21, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), None);
+        assert_eq!(c.take(22, Some(GraphicId(1001)), None), Ok(true));
+
+        // 2: a granted own thread demoted, its read-back failing.
+        let (fake, regs, mut m) = setup();
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), None);
+        assert_eq!(c.take(3, Some(GraphicId(1001)), None), Ok(true));
+        fake.with(|s| {
+            s.sched.insert(202, (0, 0));
+            s.sched_error.insert(202, 5);
+        });
+        fake.advance(PERIOD);
+        let r = m.pass(&*fake, &regs).clone();
+        assert!(
+            r.threads
+                .iter()
+                .any(|t| t.tid == 202 && t.outcome == notele_ipc::rtmon::Outcome::Unverified),
+            "{r:?}"
+        );
+        assert!(c.note_core_rt(4, Some(r)), "taken out");
+        assert!(c.taken().is_empty());
+        assert_eq!(c.rt().take_block(), Some("rt_incomplete"));
+        let e = c.take(5, Some(GraphicId(1001)), None).unwrap_err();
+        assert!(
+            e.message().contains("notele-mix unverified"),
+            "{}",
+            e.message()
+        );
+        // Positive control: the read works and shows the loss.
+        fake.with(|s| s.sched_error.clear());
+        fake.advance(PERIOD);
+        let r = m.pass(&*fake, &regs).clone();
+        assert!(
+            r.threads
+                .iter()
+                .any(|t| t.tid == 202 && t.outcome == notele_ipc::rtmon::Outcome::Lost),
+            "{r:?}"
+        );
+        c.note_core_rt(6, Some(r));
+        assert_eq!(c.rt().take_block(), Some("rt_incomplete"));
+        fake.advance(RETRY_AFTER);
+        c.note_core_rt(7, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), None, "regranted");
+    }
 }

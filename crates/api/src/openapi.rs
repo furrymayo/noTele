@@ -250,7 +250,7 @@ fn schemas() -> Value {
                     "name": { "type": "string" },
                     "tid": { "type": "integer", "description": "0 = not found (not registered, not seen)." },
                     "want": { "type": "integer", "description": "The wanted priority; 0 = a pin or memory lock only." },
-                    "outcome": { "type": "string", "enum": ["granted", "refused", "missing", "lost", "exited", "pending"] },
+                    "outcome": { "type": "string", "enum": ["granted", "refused", "missing", "lost", "exited", "pending", "unverified"], "description": "unverified: the grant could not be checked (a failed /proc read); counts as lacking it." },
                     "detail": { "type": "string", "maxLength": 200 } } } },
                 "xcpu": { "type": "integer", "description": "SIGXCPU signals in the process (a real-time thread ran 100 ms without blocking)." },
                 "transitions": { "type": "integer", "description": "Changes of state since the process's monitor started." }

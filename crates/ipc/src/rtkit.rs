@@ -31,7 +31,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The soft `RLIMIT_RTTIME` (D-075): a real-time thread that runs this
@@ -124,7 +124,8 @@ pub struct Task {
 }
 
 /// The threads of this process. Linux only (`/proc`); elsewhere
-/// `ErrorKind::Unsupported`.
+/// `ErrorKind::Unsupported`. An error when any thread's entry cannot be
+/// read for a reason other than its end ([`threads_in`]).
 pub fn own_threads() -> io::Result<Vec<Task>> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::new(
@@ -132,26 +133,56 @@ pub fn own_threads() -> io::Result<Vec<Task>> {
             "thread listing: Linux only",
         ));
     }
+    threads_in(Path::new("/proc/self/task"))
+}
+
+/// `ESRCH`, the same number on Linux and macOS: `/proc` answers it to a
+/// read of a thread's file that was opened before the thread ended.
+const ESRCH: i32 = 3;
+
+/// The error says the thread is gone: `NotFound` (its `/proc` entry is
+/// removed) or `ESRCH` (it ended between the open and the read). Nothing
+/// else is taken as a thread's end (D-075, PR #59 re-review F1, card
+/// t_d2559bbd): an unreadable `/proc` (`EMFILE`, `EACCES`, `EIO`...) says
+/// nothing about the thread.
+pub fn thread_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH)
+}
+
+/// The threads listed under `dir` (a `/proc/<pid>/task`). A thread whose
+/// `stat` or `comm` is gone ([`thread_gone`]) ended between the listing and
+/// the reads and is left out; any other failure to read the directory or
+/// one thread's `stat` or `comm`, or a `stat` line that does not parse,
+/// fails the whole listing: a listing that could not be read is never an
+/// empty or a partial one (F1).
+fn threads_in(dir: &Path) -> io::Result<Vec<Task>> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir("/proc/self/task")? {
+    for e in std::fs::read_dir(dir)? {
         let e = e?;
         let Some(tid) = e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) else {
             continue;
         };
-        // A thread may end between the listing and the reads: skip it.
-        let (Ok(stat), Ok(comm)) = (
-            std::fs::read_to_string(e.path().join("stat")),
-            std::fs::read_to_string(e.path().join("comm")),
-        ) else {
-            continue;
+        let read = |file: &str| match std::fs::read_to_string(e.path().join(file)) {
+            Ok(s) => Ok(Some(s)),
+            Err(x) if thread_gone(&x) => Ok(None),
+            Err(x) => Err(io::Error::new(
+                x.kind(),
+                format!("thread {tid} {file}: {x}"),
+            )),
         };
-        if let Some((policy, _)) = stat_sched(&stat) {
-            out.push(Task {
-                tid,
-                name: comm.trim_end_matches('\n').to_owned(),
-                policy,
-            });
-        }
+        let Some(stat) = read("stat")? else { continue };
+        let Some(comm) = read("comm")? else { continue };
+        let Some((policy, _)) = stat_sched(&stat) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("thread {tid} stat: a line that does not parse"),
+            ));
+        };
+        out.push(Task {
+            tid,
+            name: comm.trim_end_matches('\n').to_owned(),
+            policy,
+        });
     }
     Ok(out)
 }
@@ -607,6 +638,119 @@ mod tests {
         assert_eq!(stat_sched(&line), Some((2, 19)));
         assert_eq!(stat_sched("1 (x) S 1 2"), None);
         assert_eq!(stat_sched("no paren"), None);
+    }
+
+    /// A `stat` line with `policy` and `rt_priority` in fields 41 and 40.
+    fn stat_line(tid: u64, name: &str, policy: u32, prio: u32) -> String {
+        let mut f: Vec<String> = (3..=52).map(|i| i.to_string()).collect();
+        f[40 - 3] = prio.to_string();
+        f[41 - 3] = policy.to_string();
+        format!("{tid} ({name}) {}\n", f.join(" "))
+    }
+
+    /// A scratch `task` directory: `(tid, stat, comm)`, `None` = no file.
+    fn task_dir(tag: &str, threads: &[(u64, Option<String>, Option<&str>)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ntrt-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (tid, stat, comm) in threads {
+            let t = dir.join(tid.to_string());
+            std::fs::create_dir_all(&t).unwrap();
+            if let Some(s) = stat {
+                std::fs::write(t.join("stat"), s).unwrap();
+            }
+            if let Some(c) = comm {
+                std::fs::write(t.join("comm"), format!("{c}\n")).unwrap();
+            }
+        }
+        dir
+    }
+
+    /// F1 positive control: a thread whose files are gone (it ended
+    /// between the listing and the reads) is left out, the others listed.
+    #[test]
+    fn a_thread_gone_between_listing_and_read_is_left_out() {
+        let dir = task_dir(
+            "gone",
+            &[
+                (
+                    10,
+                    Some(stat_line(10, "ndir:video", 2, 19)),
+                    Some("ndir:video"),
+                ),
+                (11, None, None),
+                (12, Some(stat_line(12, "ndir:conn", 0, 0)), None),
+            ],
+        );
+        std::fs::create_dir_all(dir.join("not-a-tid")).unwrap();
+        let got = threads_in(&dir).unwrap();
+        assert_eq!(
+            got,
+            vec![Task {
+                tid: 10,
+                name: "ndir:video".into(),
+                policy: 2,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F1: a thread's `comm` or `stat` that cannot be read (here a
+    /// directory: `EISDIR`), or a `stat` line that does not parse, fails
+    /// the whole listing; it is never a listing without that thread.
+    #[test]
+    fn an_unreadable_thread_entry_fails_the_listing() {
+        for (tag, stat_ok, want) in [
+            ("comm", true, "thread 21 comm"),
+            ("stat", false, "thread 21 stat"),
+        ] {
+            let dir = task_dir(
+                tag,
+                &[(
+                    20,
+                    Some(stat_line(20, "ndir:video", 0, 0)),
+                    Some("ndir:video"),
+                )],
+            );
+            let t = dir.join("21");
+            std::fs::create_dir_all(&t).unwrap();
+            if stat_ok {
+                std::fs::write(t.join("stat"), stat_line(21, "ndir:conn", 0, 0)).unwrap();
+                std::fs::create_dir_all(t.join("comm")).unwrap();
+            } else {
+                std::fs::create_dir_all(t.join("stat")).unwrap();
+                std::fs::write(t.join("comm"), "ndir:conn\n").unwrap();
+            }
+            let e = threads_in(&dir).unwrap_err();
+            assert!(!thread_gone(&e), "{e}");
+            assert!(e.to_string().starts_with(want), "{e}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let dir = task_dir(
+            "parse",
+            &[(30, Some("30 (x) S 1 2\n".into()), Some("ndir:video"))],
+        );
+        let e = threads_in(&dir).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // The directory itself cannot be read.
+        let e = threads_in(&std::env::temp_dir().join("ntrt-no-such-dir")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// Only `NotFound` and `ESRCH` say a thread is gone.
+    #[test]
+    fn only_not_found_and_esrch_are_a_thread_gone() {
+        assert!(thread_gone(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(thread_gone(&io::Error::from_raw_os_error(2)));
+        assert!(thread_gone(&io::Error::from_raw_os_error(ESRCH)));
+        for errno in [24, 23, 13, 5, 12, 1] {
+            assert!(
+                !thread_gone(&io::Error::from_raw_os_error(errno)),
+                "errno {errno}"
+            );
+        }
+        assert!(!thread_gone(&io::Error::other("bad stat line")));
     }
 
     #[test]

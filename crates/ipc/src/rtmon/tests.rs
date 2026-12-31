@@ -768,3 +768,343 @@ fn the_monitor_thread_reports_to_readers_and_the_subscriber() {
     );
     assert_eq!(requests, vec![(501, 19)]);
 }
+
+// ---- F1 (PR #59 re-review): a failed observation never clears the gate ----
+
+const EMFILE: i32 = 24;
+const EIO: i32 = 5;
+const ESRCH: i32 = 3;
+
+fn count(lines: &[String], pat: &str) -> usize {
+    lines.iter().filter(|l| l.contains(pat)).count()
+}
+
+/// The reviewer's first reproduction: a refused input thread, then a
+/// thread listing that fails (`EMFILE`). The refusal is kept, nothing is
+/// taken as ended and the process stays `incomplete` for as long as the
+/// listing fails; the error is logged once. When the listing works again
+/// the thread is still there and still refused. Positive control: the
+/// thread really ending (a listing that was read and lacks it) is `exited`
+/// and the process complete.
+#[test]
+fn a_failed_listing_keeps_a_refused_thread_and_never_completes() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    fake.spawn(501, "ndir:video");
+    fake.with(|s| {
+        s.refuse.insert(501);
+    });
+    let mut m = Monitor::new(core_cfg(true, &["ndir:video"]), PID, Some(ME), fake.now());
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Incomplete);
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Refused));
+    fake.take_lines();
+    let transitions = m.report().transitions;
+    fake.with(|s| s.tasks_error = Some(EMFILE));
+    for _ in 0..(2 * RETRY_AFTER.as_millis() / PERIOD.as_millis()) {
+        fake.advance(PERIOD);
+        let r = m.pass(&*fake, &regs).clone();
+        assert_eq!(r.state, State::Incomplete, "{r:?}");
+        assert_eq!(
+            outcome(&r, "ndir:video", 501),
+            Some(Outcome::Refused),
+            "{r:?}"
+        );
+        assert!(
+            r.threads.iter().all(|t| t.outcome != Outcome::Exited),
+            "{r:?}"
+        );
+    }
+    assert_eq!(m.report().transitions, transitions, "never left incomplete");
+    let requests = fake.with(|s| s.requests.len());
+    let lines = fake.take_lines();
+    assert_eq!(count(&lines, "rt: thread listing failed: "), 1, "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("thread listing failed: ")
+            && l.contains(&io::Error::from_raw_os_error(EMFILE).to_string())),
+        "{lines:?}"
+    );
+    // Back: still there, still refused (asked again, it was 40 s).
+    fake.with(|s| s.tasks_error = None);
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Incomplete);
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Refused));
+    assert_eq!(fake.with(|s| s.requests.len()), requests + 1);
+    let lines = fake.take_lines();
+    assert_eq!(
+        count(&lines, "rt: thread listing works again"),
+        1,
+        "{lines:?}"
+    );
+    // Positive control: it really ends.
+    fake.end(501);
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Exited));
+    assert_eq!(r.state, State::Complete, "{r:?}");
+}
+
+/// A grant is not claimed while the listing fails: `unverified`, the
+/// process `incomplete`; a listing that works again and a read-back that
+/// shows the grant make it `granted` again. A name gone (`exited`, tid 0)
+/// is `unverified` while no listing can show it is still gone.
+#[test]
+fn a_failed_listing_unverifies_grants_until_a_listing_proves_them() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    fake.spawn(501, "ndir:video");
+    fake.spawn(601, "ndir:conn");
+    let mut m = Monitor::new(
+        core_cfg(true, &["ndir:video", "ndir:conn"]),
+        PID,
+        Some(ME),
+        fake.now(),
+    );
+    assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
+    fake.end(601);
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Complete);
+    assert_eq!(outcome(&r, "ndir:conn", 0), Some(Outcome::Exited));
+    fake.take_lines();
+    fake.with(|s| s.tasks_error = Some(EMFILE));
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Incomplete, "{r:?}");
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Unverified));
+    assert_eq!(outcome(&r, "ndir:conn", 0), Some(Outcome::Unverified));
+    // The own threads' own checks did not fail.
+    assert_eq!(outcome(&r, "notele-cap", 201), Some(Outcome::Granted));
+    let lines = fake.take_lines();
+    assert!(
+        lines.iter().any(|l| l.starts_with(
+            "notele-video: rt: thread ndir:video tid 501 unverified - the thread listing failed ("
+        )),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("notele-video: rt: state incomplete - ")
+                && l.contains("2 unverified")),
+        "{lines:?}"
+    );
+    fake.with(|s| s.tasks_error = None);
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Complete, "{r:?}");
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Granted));
+    assert_eq!(outcome(&r, "ndir:conn", 0), Some(Outcome::Exited));
+    let lines = fake.take_lines();
+    assert!(
+        lines.contains(
+            &"notele-video: rt: thread ndir:video tid 501 granted - rr 19 (verified again)"
+                .to_owned()
+        ),
+        "{lines:?}"
+    );
+}
+
+/// The reviewer's second reproduction: an own thread granted, then
+/// demoted, with its scheduling read-back failing (`EIO`). It is
+/// `unverified`, never still `granted`, and the process `incomplete`; the
+/// same for an input thread. Positive control: once the read works it
+/// shows the loss (`lost`), which is asked again like any loss.
+#[test]
+fn a_failed_scheduling_read_back_never_keeps_a_grant() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    fake.spawn(501, "ndir:video");
+    let mut m = Monitor::new(core_cfg(true, &["ndir:video"]), PID, Some(ME), fake.now());
+    assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
+    fake.take_lines();
+    fake.with(|s| {
+        s.sched.insert(202, (0, 0));
+        s.sched.insert(501, (0, 0));
+        s.sched_error.insert(202, EIO);
+        s.sched_error.insert(501, EIO);
+    });
+    for _ in 0..10 {
+        fake.advance(PERIOD);
+        let r = m.pass(&*fake, &regs).clone();
+        assert_eq!(r.state, State::Incomplete, "{r:?}");
+        assert_eq!(outcome(&r, "notele-mix", 202), Some(Outcome::Unverified));
+        assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Unverified));
+    }
+    let lines = fake.take_lines();
+    assert_eq!(
+        count(
+            &lines,
+            "notele-mix tid 202 unverified - the scheduling read-back failed ("
+        ),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(
+        count(
+            &lines,
+            "ndir:video tid 501 unverified - the scheduling read-back failed ("
+        ),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(
+        count(&lines, "rt: scheduling read-back failed: "),
+        1,
+        "{lines:?}"
+    );
+    // The read works again and shows the demotion.
+    fake.with(|s| s.sched_error.clear());
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Incomplete);
+    assert_eq!(outcome(&r, "notele-mix", 202), Some(Outcome::Lost));
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Lost));
+    fake.advance(RETRY_AFTER);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Complete, "regranted: {r:?}");
+}
+
+/// A failed read-back of a grant that still holds is `unverified` until
+/// the next read proves it: then `granted` again and complete.
+#[test]
+fn an_unverified_grant_proved_again_is_granted() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    fake.spawn(501, "ndir:video");
+    let mut m = Monitor::new(core_cfg(true, &["ndir:video"]), PID, Some(ME), fake.now());
+    assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
+    fake.with(|s| {
+        s.sched_error.insert(203, EMFILE);
+        s.sched_error.insert(501, EMFILE);
+    });
+    fake.advance(PERIOD);
+    assert_eq!(m.pass(&*fake, &regs).state, State::Incomplete);
+    fake.with(|s| s.sched_error.clear());
+    fake.take_lines();
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(r.state, State::Complete, "{r:?}");
+    assert_eq!(outcome(&r, "notele-out", 203), Some(Outcome::Granted));
+    let lines = fake.take_lines();
+    assert!(
+        lines.iter().any(|l| l.starts_with(
+            "notele-video: rt: thread notele-out tid 203 granted - rtkit rr ok; pin not requested; lock_memory not requested (verified again)"
+        )),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("notele-video: rt: state complete")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        fake.with(|s| s.requests.len()),
+        1,
+        "no request: only read again"
+    );
+}
+
+/// A failed own-thread existence check is `unverified`, not an exit, and
+/// not a grant; it is `granted` again when the check and the read work.
+#[test]
+fn a_failed_own_thread_check_is_unverified_not_exited() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    let ended: Vec<AtomicBool> = (0..3).map(|_| AtomicBool::new(true)).collect();
+    let mut m = Monitor::new(core_cfg(true, &[]), PID, Some(ME), fake.now());
+    assert_eq!(m.pass_with(&*fake, &regs, &ended).state, State::Complete);
+    fake.with(|s| {
+        s.exists_error.insert(201, EMFILE);
+    });
+    fake.advance(PERIOD);
+    let r = m.pass_with(&*fake, &regs, &ended).clone();
+    assert_eq!(r.state, State::Incomplete, "{r:?}");
+    assert_eq!(outcome(&r, "notele-cap", 201), Some(Outcome::Unverified));
+    fake.with(|s| s.exists_error.clear());
+    fake.advance(PERIOD);
+    let r = m.pass_with(&*fake, &regs, &ended).clone();
+    assert_eq!(r.state, State::Complete, "{r:?}");
+    assert_eq!(outcome(&r, "notele-cap", 201), Some(Outcome::Granted));
+}
+
+/// Positive controls: a read-back that finds the thread gone (`ENOENT`, or
+/// `ESRCH` for a thread that ended between the open and the read) is an
+/// exit: an input thread's leaves the process complete, an own thread's
+/// (not marked ended) makes it incomplete as before.
+#[test]
+fn a_read_back_that_finds_the_thread_gone_is_an_exit() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    fake.spawn(501, "ndir:video");
+    fake.spawn(502, "ndir:video");
+    let mut m = Monitor::new(core_cfg(true, &["ndir:video"]), PID, Some(ME), fake.now());
+    assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
+    fake.with(|s| {
+        s.sched_error.insert(501, ESRCH);
+    });
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(outcome(&r, "ndir:video", 501), Some(Outcome::Exited));
+    assert_eq!(r.state, State::Complete, "{r:?}");
+    fake.with(|s| {
+        s.sched_error.insert(202, ESRCH);
+    });
+    fake.advance(PERIOD);
+    let r = m.pass(&*fake, &regs).clone();
+    assert_eq!(outcome(&r, "notele-mix", 202), Some(Outcome::Exited));
+    assert_eq!(r.state, State::Incomplete, "{r:?}");
+}
+
+/// Bounded logging: a listing failing for 100 s logs its error once, each
+/// thread's change once, the state once and the 60 s reminder.
+#[test]
+fn a_persisting_listing_failure_is_logged_a_bounded_number_of_times() {
+    let fake = FakeRt::new(PID);
+    let regs = regs_granted(&fake);
+    fake.spawn(501, "ndir:video");
+    fake.spawn(502, "ndir:conn");
+    let mut m = Monitor::new(
+        core_cfg(true, &["ndir:video", "ndir:conn"]),
+        PID,
+        Some(ME),
+        fake.now(),
+    );
+    assert_eq!(m.pass(&*fake, &regs).state, State::Complete);
+    fake.take_lines();
+    fake.with(|s| s.tasks_error = Some(EMFILE));
+    for _ in 0..200 {
+        fake.advance(PERIOD);
+        assert_eq!(m.pass(&*fake, &regs).state, State::Incomplete);
+    }
+    let lines = fake.take_lines();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(count(&lines, "rt: thread listing failed: "), 1);
+    assert_eq!(count(&lines, " unverified - "), 2);
+    assert_eq!(count(&lines, "rt: state incomplete - policy"), 1);
+    assert_eq!(count(&lines, "rt: state incomplete - reminder"), 1);
+}
+
+/// `unverified` crosses the wire.
+#[test]
+fn unverified_round_trips() {
+    let r = RtReport {
+        policy: Policy::Rtkit,
+        required: true,
+        state: State::Incomplete,
+        threads: vec![ThreadReport {
+            name: "ndir:video".into(),
+            tid: 501,
+            want: 19,
+            outcome: Outcome::Unverified,
+            detail: "the thread listing failed".into(),
+        }],
+        xcpu: 0,
+        transitions: 2,
+    };
+    assert_eq!(from_slice::<RtReport>(&to_vec(&r)).unwrap(), r);
+    assert_eq!(Outcome::Unverified.as_str(), "unverified");
+    assert!(Outcome::Unverified.is_bad());
+}
