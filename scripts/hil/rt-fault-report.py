@@ -47,7 +47,15 @@ short text summary (and writes the JSON with --json):
     neither. `matches: yes` only when what was seen is that and the
     evidence shows the fault happened (armed; and ran, when the process
     should survive it); missing evidence is `matches: no` with the reason,
-    never yes.
+    never yes. Every case's evidence is read before the verdict (PR #59
+    re-review F2): journal-rt.json, the supervisor's events, the idle
+    window, control-latency.csv with a /health sample in the window,
+    supervisor-watchdog.txt with NRestarts at idle-start and idle-end,
+    rt-state.jsonl and rt-threads.csv with a sample in the window, for a
+    reconnect the manifest asked for ndi-reconnect.txt with its stop and
+    start times, and for an expected kill its recovery (the render's
+    respawn, ready, RT complete and graphics back; the new core's samples).
+    Any of them missing or holding nothing is `matches: no`, named.
 Exit 0 matches yes, 1 matches no, 2 usage, 3 no idle case to read.
 
 `--summary-note` puts the run's RT options (the manifest's rt,
@@ -81,7 +89,7 @@ NOTE_PREFIXES = ("rt: ", "rt fault (", "planned NDI reconnect (")
 RT_LINE = re.compile(r"(notele-video|notele-render): rt: (.*)")
 RAN = re.compile(r"fault: ran (\w+) (\d+) ms on (.+?): start_ns (\d+) end_ns (\d+)")
 STATE = re.compile(r"state (off|starting|complete|incomplete)\b")
-THREAD = re.compile(r"thread (.+?) tid (\d+) (granted|refused|missing|lost|exited|pending)\b")
+THREAD = re.compile(r"thread (.+?) tid (\d+) (granted|refused|missing|lost|exited|pending|unverified)\b")
 # The monitor repeats a persisting incomplete state every 60 s
 # (`state incomplete - reminder, for 60 s: ...`): not a transition.
 REMINDER = re.compile(r"state \w+ - reminder\b")
@@ -594,33 +602,10 @@ def analyse(run):
         rep["recovery"] = core_recovery(cdir, death, to_int(idle.get("core_pid_before")))
     else:
         rep["recovery"] = None
-    # What was seen against what was expected, on evidence only.
+    # What was seen; the verdict comes last, once every piece of evidence
+    # has been read (PR #59 re-review F2).
     observed = {"sigxcpu": bool(xc_t), "kill": death is not None}
     rep["observed"] = observed
-    why = list(missing)
-    if f:
-        mine = [x for x in fl if x["process"] == target]
-        armed = [x for x in mine if x["kind"] == "armed"]
-        ran = [x for x in mine if x["kind"] == "ran"]
-        if fault_kv and fault_kv.get("trigger_left_at_end") == "1":
-            why.append("the trigger file was still there at the window's end: the fault was never armed")
-        if not armed:
-            why.append(f"no `rt: fault: armed` line of {target}")
-        if not rep["expected"]["kill"] and not ran:
-            why.append(f"no `rt: fault: ran` line of {target}: the fault is not shown to have run")
-    for k in ("sigxcpu", "kill"):
-        if observed[k] != rep["expected"][k]:
-            why.append(f"{k}: expected {'yes' if rep['expected'][k] else 'no'}, seen {'yes' if observed[k] else 'no'}")
-    if death and rep["expected"]["kill"]:
-        ok = [KERNEL_KILL] + (["supervisor hung watchdog"] if target == "notele-render" else [])
-        if not any(death["killer"].startswith(k) for k in ok):
-            why.append(f"killed by {death['killer']}, not by " + (
-                "the supervisor's hung watchdog or the kernel's hard limit" if target == "notele-render" else "the kernel's hard limit"))
-    others = [d for d in ds if d["process"] != target]
-    if others:
-        why.append("other deaths in the window: " + ", ".join(f"{d['process']} signal {d['signal']}" for d in others))
-    rep["matches"] = not why
-    rep["why_not"] = why
     # Control's responsiveness.
     lat = read_csv(os.path.join(cdir, "control-latency.csv"))
     if lat is None:
@@ -665,6 +650,49 @@ def analyse(run):
     if rc is None and manifest.get("ndi_reconnect"):
         missing.append("ndi-reconnect.txt (the manifest asked for a reconnect)")
     rep["sched"] = sched_summary(read_csv(os.path.join(cdir, "rt-sched.csv")))
+    # Evidence that is there but holds nothing usable is as missing as an
+    # absent file: every case needs control's latency, the supervisor's
+    # watchdog snapshot, channel.rt and the thread classes over the window,
+    # a requested reconnect its record, an expected kill its recovery.
+    in_window = lambda t: t is not None and w0 is not None and w1 is not None and w0 <= t <= w1  # noqa: E731
+    if lat is not None and w0 is not None and w1 is not None and not (latency(lat, w0, w1) or {}).get("n"):
+        missing.append("control-latency.csv has no /health sample in the idle window")
+    if wd is not None and rep["supervisor"]["nrestarts_delta_window"] is None:
+        missing.append("supervisor-watchdog.txt has no NRestarts at idle-start and idle-end")
+    if state is not None and w0 is not None and not any(in_window(to_int(s.get("mono_ns"))) for s in state if isinstance(s, dict)):
+        missing.append("rt-state.jsonl has no channel.rt sample in the idle window")
+    if threads is not None and w0 is not None and not any(in_window(to_int(r.get("mono_ns"))) for r in threads):
+        missing.append("rt-threads.csv has no row in the idle window")
+    if rep["ndi_reconnect"]:
+        missing.extend(f"ndi-reconnect: {x}" for x in rep["ndi_reconnect"]["unavailable"])
+    if rep["expected"]["kill"] and rep["recovery"]:
+        missing.extend(f"recovery: {x}" for x in rep["recovery"]["unavailable"])
+    # The verdict: what was seen against what was expected, on evidence
+    # only, and never with required evidence missing.
+    why = list(missing)
+    if f:
+        mine = [x for x in fl if x["process"] == target]
+        armed = [x for x in mine if x["kind"] == "armed"]
+        ran = [x for x in mine if x["kind"] == "ran"]
+        if fault_kv and fault_kv.get("trigger_left_at_end") == "1":
+            why.append("the trigger file was still there at the window's end: the fault was never armed")
+        if not armed:
+            why.append(f"no `rt: fault: armed` line of {target}")
+        if not rep["expected"]["kill"] and not ran:
+            why.append(f"no `rt: fault: ran` line of {target}: the fault is not shown to have run")
+    for k in ("sigxcpu", "kill"):
+        if observed[k] != rep["expected"][k]:
+            why.append(f"{k}: expected {'yes' if rep['expected'][k] else 'no'}, seen {'yes' if observed[k] else 'no'}")
+    if death and rep["expected"]["kill"]:
+        ok = [KERNEL_KILL] + (["supervisor hung watchdog"] if target == "notele-render" else [])
+        if not any(death["killer"].startswith(k) for k in ok):
+            why.append(f"killed by {death['killer']}, not by " + (
+                "the supervisor's hung watchdog or the kernel's hard limit" if target == "notele-render" else "the kernel's hard limit"))
+    others = [d for d in ds if d["process"] != target]
+    if others:
+        why.append("other deaths in the window: " + ", ".join(f"{d['process']} signal {d['signal']}" for d in others))
+    rep["matches"] = not why
+    rep["why_not"] = why
     return rep
 
 

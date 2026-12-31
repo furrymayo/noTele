@@ -112,6 +112,18 @@ def ren(t, msg):
 
 def build(d, fault="core:mix:spin:300", rt="rtkit", journal=(), events=(), frames=None, sample=None, latency=None,
           state=None, threads=None, sched=None, watchdog=None, reconnect=None, trigger_left="0", omit=(), manifest_extra=None):
+    """A run directory. Every case's required evidence the caller does not
+    give (control-latency.csv, rt-state.jsonl, rt-threads.csv,
+    supervisor-watchdog.txt) is written valid and uneventful, unless its
+    name is in `omit` (F2: a report never matches without it)."""
+    if latency is None and "latency" not in omit:
+        latency = latency_rows()
+    if state is None and "state" not in omit:
+        state = [rt_state(W0 + k * 1000 * MS) for k in range(60)]
+    if threads is None and "threads" not in omit:
+        threads = [[W0 + k * 1000 * MS, "notele-video", 100, 100, "notele-video", "RR", 20] for k in range(60)]
+    if watchdog is None and "watchdog" not in omit:
+        watchdog = "label=idle-start\nNRestarts=0\nWatchdogUSec=3s\n\nlabel=idle-end\nNRestarts=0\nWatchdogUSec=3s\n"
     cdir = os.path.join(d, "cases", "idle")
     os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
     m = {"cases": ["idle"], "rounds": 1, "rt": rt, "rt_required": rt == "rtkit",
@@ -226,6 +238,7 @@ def test_expected():
 
 def render_spin(d, **kw):
     journal = [ren(TRIG + 5 * MS, armed("spin:300", "notele-render")), ren(TRIG + 105 * MS, XCPU_RENDER),
+               ren(TRIG + 1000 * MS, "state complete - policy rtkit, required; 3 granted"),
                jline(W1 + 2000 * MS, "notele-video@1.service", "notele-video@1.service: Main process exited, code=killed, status=15/TERM")]
     events = [{"t_ns": W0 - 10_000 * MS, "event": "spawn", "role": "render", "pid": 300},
               {"t_ns": TRIG + 205 * MS, "event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 9"},
@@ -306,7 +319,9 @@ def test_render_killers(d):
               {"t_ns": kill + 300 * MS, "event": "ready", "role": "render", "pid": 301}]
         jr = [ren(TRIG + 5 * MS, armed("spin:300", "notele-render")), ren(TRIG + 105 * MS, XCPU_RENDER),
               ren(kill + 400 * MS, "state complete - policy rtkit, required; 3 granted")]
-        p = build(os.path.join(d, f"render-kernel-{shape}"), fault="render:spin:300", journal=jr, events=ev)
+        fr = [(TRIG - 1000 * MS + k * P, 0 if TRIG - 1000 * MS + k * P < kill or TRIG - 1000 * MS + k * P >= kill + 900 * MS else 2)
+              for k in range(240)]
+        p = build(os.path.join(d, f"render-kernel-{shape}"), fault="render:spin:300", journal=jr, events=ev, frames=fr)
         rc, out = run(p, "--json", os.path.join(d, f"rk{shape}.json"))
         rep = json.load(open(os.path.join(d, f"rk{shape}.json")))
         check(rep["matches"] and (rep["death"] or {}).get("killer") == "kernel RLIMIT_RTTIME hard limit (SIGKILL)"
@@ -341,11 +356,13 @@ def test_runs(d):
     check(rep["supervisor"]["nrestarts_delta_window"] == 0 and rep["supervisor"]["watchdog_usec"] == "3s", "render spin: NRestarts delta 0, WatchdogUSec 3s")
     check("graphics back" in out and "SIGXCPU to kill: 100.0 ms" in out and "expected: spin over 200 ms" in out, "render spin: the text says it")
 
-    # The same without frames.csv: graphics back unavailable, said so.
+    # The same without frames.csv: graphics back unavailable, said so, and
+    # an expected kill without its recovery's evidence never matches (F2).
     p = render_spin(os.path.join(d, "render-spin-noframes"))
     os.remove(os.path.join(p, "cases", "idle", "report", "frames.csv"))
     rc, out = run(p)
-    check("graphics back not measured" in out, "render spin without frames.csv: graphics back unavailable, said so")
+    check(rc == 1 and "graphics back not measured" in out and "matches: no" in out,
+          f"render spin without frames.csv: graphics back unavailable, matches no (rc {rc})", out)
 
     # Core spin 300: systemd's kill, T-VCORE.
     vid = []
@@ -494,10 +511,49 @@ def test_runs(d):
     check("window" in rep["control_latency"] and rep["control_latency"]["window"]["n"] == 600, "no fault: control latency over the whole window")
     p = build(os.path.join(d, "reconnect-bad"), fault=None, reconnect={"at_s": 20})
     rc, out = run(p)
-    check("no stop or start time" in out, "reconnect without times: unavailable, said so")
+    check(rc == 1 and "no stop or start time" in out and "matches: no" in out,
+          f"reconnect without times: malformed evidence, matches no (rc {rc})", out)
+    # The reviewer's reproduction (F2): a reconnect the manifest asked for
+    # without its record never matches, through the real CLI.
     p = build(os.path.join(d, "reconnect-missing"), fault=None, manifest_extra={"ndi_reconnect": {"at_s": 20, "gap_s": 5}})
-    rc, out = run(p)
-    check("ndi-reconnect.txt (the manifest asked" in out, "a reconnect the manifest asked for without its record: said so")
+    rc, out = run(p, "--json", os.path.join(d, "rcm.json"))
+    rep = json.load(open(os.path.join(d, "rcm.json")))
+    check(rc == 1 and not rep["matches"] and rep["ndi_reconnect"] is None
+          and "ndi-reconnect.txt (the manifest asked for a reconnect)" in rep["why_not"]
+          and "ndi-reconnect.txt (the manifest asked" in out and "matches: no" in out,
+          f"a reconnect the manifest asked for without its record: matches no, exit 1, why named (rc {rc}, {rep['why_not']})", out)
+
+    # F2: every case's required evidence, missing or holding nothing, makes
+    # the report non-matching with the reason; the same run with it all
+    # there (positive control) matches.
+    sleep_ok = dict(fault="core:mix:sleep:500", journal=sleep_j)
+    p = build(os.path.join(d, "ev-ok"), **sleep_ok)
+    rc, out = run(p, "--json", os.path.join(d, "evok.json"))
+    rep = json.load(open(os.path.join(d, "evok.json")))
+    check(rc == 0 and rep["matches"] and rep["why_not"] == [] and rep["unavailable"] == [],
+          f"F2 positive control: every piece of evidence there, matches yes ({rep['why_not']})", out)
+    for key, kw, reason in (
+            ("latency", {"omit": ("latency",)}, "control-latency.csv"),
+            ("watchdog", {"omit": ("watchdog",)}, "supervisor-watchdog.txt"),
+            ("state", {"omit": ("state",)}, "rt-state.jsonl"),
+            ("threads", {"omit": ("threads",)}, "rt-threads.csv"),
+            ("latency-empty", {"latency": []}, "control-latency.csv has no /health sample in the idle window"),
+            ("latency-outside", {"latency": [[W1 + 5000 * MS, "2.0", 200]]}, "control-latency.csv has no /health sample"),
+            ("latency-garbled", {"latency": [[W0 + MS, "x", 200]]}, "control-latency.csv has no /health sample"),
+            ("watchdog-garbled", {"watchdog": "label=idle-start\nWatchdogUSec=3s\n"}, "supervisor-watchdog.txt has no NRestarts"),
+            ("state-empty", {"state": []}, "rt-state.jsonl has no channel.rt sample"),
+            ("threads-empty", {"threads": []}, "rt-threads.csv has no row in the idle window")):
+        p = build(os.path.join(d, f"ev-{key}"), **sleep_ok, **kw)
+        rc, out = run(p, "--json", os.path.join(d, f"ev-{key}.json"))
+        rep = json.load(open(os.path.join(d, f"ev-{key}.json")))
+        check(rc == 1 and not rep["matches"] and any(reason in w for w in rep["why_not"]) and "matches: no" in out,
+              f"F2: {key}: matches no, exit 1, the reason named ({rc}, {rep['why_not']})", out)
+    # A core kill without the new core's samples: no recovery evidence, no.
+    p = build(os.path.join(d, "ev-core-norec"), journal=journal)
+    rc, out = run(p, "--json", os.path.join(d, "ev-core-norec.json"))
+    rep = json.load(open(os.path.join(d, "ev-core-norec.json")))
+    check(rc == 1 and any(w.startswith("recovery: no sample.csv") for w in rep["why_not"]),
+          f"F2: a core kill without its recovery evidence: matches no ({rep['why_not']})", out)
 
     # rt-sched.csv deltas.
     sched = [[W0, "start", "notele-video", 100, 101, "notele-vcap", 1000.0, 10, 2, 3.5],
@@ -762,6 +818,21 @@ def test_qual(d):
     fixture("core_mix_spin_300", lambda r: build(r, journal=[]), code=1, stdout="FAIL: 1 of 1 rounds\n")
     rc, out, calls, summ, js = qual(os.path.join(d, "q-ct1"), "--only", "core-spin")
     check(rc == 1 and "crash-test exit 1" in summ and "matches no" in summ, f"rt-fault-qual: crash-test exit 1 and no match: exit 1 ({rc})", summ)
+    # F2 through the matrix: the reconnect case with its record missing is
+    # not a matched case (exit 1, why not named); with its record (the
+    # positive control) it matches, exit 0.
+    stop, start = W0 + 20_000 * MS, W0 + 25_000 * MS
+    fixture("reconnect", lambda r: build(r, fault=None, manifest_extra={"ndi_reconnect": {"at_s": 20, "gap_s": 5}}))
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-rc-missing"), "--only", "ndi-reconnect")
+    cs = js.get("cases") or [{}]
+    check(rc == 1 and cs[0].get("matches") is False and cs[0].get("report_exit") == 1
+          and "why not: ndi-reconnect.txt (the manifest asked for a reconnect)" in summ,
+          f"rt-fault-qual: a reconnect case without ndi-reconnect.txt: not matched, exit 1 ({rc})", summ)
+    fixture("reconnect", lambda r: build(r, fault=None, reconnect={"at_s": 20, "gap_s": 5, "stop_ns": stop, "start_ns": start,
+                                                                                  "sending_ns": start + 1500 * MS}))
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-rc-ok"), "--only", "ndi-reconnect")
+    check(rc == 0 and (js.get("cases") or [{}])[0].get("matches") is True and "--ndi-reconnect-at-s 20" in calls,
+          f"rt-fault-qual: the reconnect case with its record: matches, exit 0 ({rc})", summ + out)
     os.makedirs(os.path.join(d, "q-full"))
     open(os.path.join(d, "q-full", "x"), "w").write("x")
     rc, *_ = qual(os.path.join(d, "q-full"))
