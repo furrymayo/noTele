@@ -23,17 +23,25 @@ reconnect (new tids, RR and granted times, kept threads, refusals from the
 state and the journal); rt-sched.csv deltas; the CLI's exit codes and JSON;
 --summary-note above the verdict, idempotent, a run before `rt` untouched.
 
-Evidence (PR #59 round-3 re-review F2a/F2b, D-075 (q)): each required source
-damaged alone on an intact run (empty, garbled, cut short, lines without
-their fields, timestamp-only rt-state/rt-threads, untyped thread classes,
-a journal of one unit or not spanning the window, events without the
-render's lifecycle, an empty or garbled manifest): `matches: no`, exit 1,
-the source named; recorded HTTP failures still observations; the
-supervisor's events from a usable journal when their file is missing,
-unusable or lacking an event (noted, and a death only the journal holds
-counts), both named when neither is usable; an expected core kill without
-the new core's heartbeat, its frame, or both, each named, still T-VCORE.
-The same damage through rt-fault-qual.sh.
+Evidence (PR #59 round-3 and round-4 re-reviews F2a/F2b, D-075 (q)): the
+synthetic runs are written in the writers' own shapes (every field of every
+record, the supervisor's events in both of their copies). Every reviewer
+variant of rounds 3 and 4, each on an intact run (empty, garbled, cut short
+and not-UTF-8 sources, timestamp-only rt-state/rt-threads, a bare or
+mistyped channel.rt, journal entries without their message, untyped thread
+classes, a journal of one unit or not spanning the window, events without
+the render's lifecycle, the two copies of the events crossed or differing
+in one payload field, rounds-raw/watchdog/reconnect files cut short):
+`matches: no`, exit 1, the source named. Then one generated case per
+declared schema field (rt-fault-report.py's SPECS and EVENT_SCHEMAS): the
+field dropped and mistyped in one record of an intact run, each `matches:
+no` with its source named, except the supervisor-events.jsonl copy, whose
+damage makes the verdict the journal copy's alone (noted, still a match),
+and rt-sched.csv, supplemental (named, still a match). Recorded HTTP
+failures stay observations; a whole-file events fallback is done and
+noted; an expected core kill without the new core's frame named, still
+T-VCORE. The variant table and the generated table also run through
+rt-fault-qual.sh.
 
 rt-sampler.py: ps lines with spaces in comm, sched files of both kernel
 spellings and without schedstats, a stand-in /proc tree, and `watch` against
@@ -122,6 +130,30 @@ def ren(t, msg):
     return jline(t, "notele-supervisor.service", f"notele-render: rt: {msg}")
 
 
+SUP = "notele-supervisor.service"
+
+
+def full_event(e):
+    """A supervisor event with every field supervisor/run.rs writes for it
+    (the fixtures name only the ones a test is about)."""
+    e = dict(e)
+    if e.get("role") in ("render", "control"):
+        e.setdefault("channel", 1)
+    kind = e["event"]
+    if kind == "ready":
+        e.setdefault("start_ms", 150.0)
+    elif kind == "exit":
+        e.setdefault("reason", "exited")
+        e.setdefault("exit", "code 0")
+        e.setdefault("run_ms", 1000.0)
+        e.setdefault("next_start_ms", 0.0)
+    elif kind == "hung_kill":
+        e.setdefault("age_ms", 253.0)
+    elif kind == "alarm":
+        e.setdefault("alarm", "restart_storm")
+    return e
+
+
 def frame_events(events):
     """A run's supervisor events with the render's spawn and ready before
     the idle window added when the caller's lack them (a real record always
@@ -131,6 +163,35 @@ def frame_events(events):
         if not any(e.get("event") == what and e.get("role") == "render" and e["t_ns"] <= W0 for e in events):
             events.append({"t_ns": W0 - dt * MS, "event": what, "role": "render", "channel": 1, "pid": 300})
     return sorted(events, key=lambda e: e["t_ns"])
+
+
+def fault_txt(spec, trigger_left="0"):
+    """fault.txt as crash-test.sh fire_fault writes it."""
+    p = spec.split(":")
+    if p[0] == "render":
+        target, thread, mode, ms, for_ms = "render", "frame", p[1], p[2], (p[3] if len(p) > 3 else "")
+    else:
+        target, thread, mode, ms, for_ms = p[0], p[1], p[2], p[3], (p[4] if len(p) > 4 else "")
+    return (f"target={target}\nthread={thread}\nmode={mode}\nms={ms}\nfor_ms={for_ms}\nspec={spec}\nat_s=20\n"
+            f"idle_start_ns={W0}\ntrigger_ns={TRIG}\ntrigger=path\ntrigger_left_at_end={trigger_left}\n")
+
+
+def watchdog_txt(nr0=0, nr1=0, usec="3s"):
+    """supervisor-watchdog.txt as crash-test.sh watchdog_show writes it."""
+    blocks = (("before-start", W0 - 60_000 * MS, nr0), ("idle-start", W0, nr0), ("idle-end", W1, nr1), ("after-stop", W1 + 9000 * MS, nr1))
+    return "\n".join(f"label={lab}\nmono_ns={t}\nNRestarts={n}\nWatchdogUSec={usec}\nWatchdogTimestampMonotonic={W0 - 50_000_000}\n"
+                     for lab, t, n in blocks)
+
+
+def reconnect_txt(rc):
+    """ndi-reconnect.txt as crash-test.sh ndi_reconnect writes it (the
+    fixture's fields, the rest filled in)."""
+    stop = rc.get("stop_ns", W0 + 20_000 * MS)
+    full = {"at_s": 20, "gap_s": 5, "idle_start_ns": W0, "old_pid": 600, "new_pid": 601, "stop_ns": stop,
+            "gone_ns": stop + 100 * MS, "start_ns": stop + 5000 * MS, "sending_ns": "", "name": "notele-selftest"}
+    full.update(rc)
+    return "".join(f"{k}={full[k]}\n" for k in ("at_s", "gap_s", "idle_start_ns", "old_pid", "new_pid", "stop_ns", "gone_ns",
+                                                  "start_ns", "sending_ns", "name"))
 
 
 # journal-rt.json spans the window with entries of both units (a real
@@ -143,16 +204,23 @@ JOURNAL_FRAME = [jline(W0 - 30_000 * MS, "notele-video@1.service", "notele-video
 
 def build(d, fault="core:mix:spin:300", rt="rtkit", journal=(), events=(), frames=None, sample=None, latency=None,
           state=None, threads=None, sched=None, watchdog=None, reconnect=None, trigger_left="0", omit=(), manifest_extra=None):
-    """A run directory. Every case's required evidence the caller does not
-    give (control-latency.csv, rt-state.jsonl, rt-threads.csv,
-    supervisor-watchdog.txt) is written valid and uneventful, unless its
-    name is in `omit` (F2: a report never matches without it). The
-    journal gets its bracketing entries and the events the render's
-    lifecycle before the window (round-3 re-review F2a: the report checks
-    for them), unless "frame" is in `omit`."""
+    """A run directory in the writers' shapes. Every case's required
+    evidence the caller does not give (control-latency.csv, rt-state.jsonl,
+    rt-threads.csv, supervisor-watchdog.txt) is written valid and
+    uneventful, unless its name is in `omit` (F2: a report never matches
+    without it). The journal gets its bracketing entries and the events
+    the render's lifecycle before the window (round-3 re-review F2a: the
+    report checks for them), unless "frame" is in `omit`. Every event gets
+    the writer's fields (full_event) and its copy in the journal, as the
+    supervisor writes each line to both (omit "events" leaves the file
+    out, "events-journal" the journal's copy)."""
     if "frame" not in omit:
-        journal = sorted(list(journal) + JOURNAL_FRAME, key=lambda e: int(e["__MONOTONIC_TIMESTAMP"]))
         events = frame_events(events)
+    events = [full_event(e) for e in events]
+    journal = list(journal) + (JOURNAL_FRAME if "frame" not in omit else [])
+    if "events-journal" not in omit:
+        journal += [jline(e["t_ns"], SUP, json.dumps(e, separators=(",", ":"))) for e in events]
+    journal = sorted(journal, key=lambda e: int(e["__MONOTONIC_TIMESTAMP"]))
     if latency is None and "latency" not in omit:
         latency = latency_rows()
     if state is None and "state" not in omit:
@@ -161,24 +229,24 @@ def build(d, fault="core:mix:spin:300", rt="rtkit", journal=(), events=(), frame
         threads = [r for k in range(60) for r in ([W0 + k * 1000 * MS, "notele-video", 100, 100, "notele-video", "RR", 20],
                                                    [W0 + k * 1000 * MS, "notele-render", 300, 300, "notele-render", "RR", 9])]
     if watchdog is None and "watchdog" not in omit:
-        watchdog = "label=idle-start\nNRestarts=0\nWatchdogUSec=3s\n\nlabel=idle-end\nNRestarts=0\nWatchdogUSec=3s\n"
+        watchdog = watchdog_txt()
     cdir = os.path.join(d, "cases", "idle")
     os.makedirs(os.path.join(cdir, "report"), exist_ok=True)
-    m = {"cases": ["idle"], "rounds": 1, "rt": rt, "rt_required": rt == "rtkit",
-         "rt_fault": {"spec": fault, "target": fault.split(":")[0], "at_s": 20} if fault else None,
+    m = {"cases": ["idle"], "rounds": 1, "rt": rt, "rt_required": None if rt == "none" else rt == "rtkit",
+         "rt_fault": {"spec": fault, "target": fault.split(":")[0], "at_s": 20,
+                      "baseline_probe": {"core": "mix:sleep:1", "render": "sleep:1"}} if fault else None,
          "ndi_reconnect": {"at_s": 20, "gap_s": 5} if reconnect else None}
     m.update(manifest_extra or {})
     with open(os.path.join(d, "manifest.json"), "w") as f:
-        json.dump(m, f)
+        json.dump(m, f, indent=2)  # crash-test.sh's writer: no newline at its end
     with open(os.path.join(d, "summary.txt"), "w") as f:
         f.write("T-CRASH\nidle  1  0\n\nPASS: all 1 rounds\n")
     with open(os.path.join(cdir, "rounds-raw.csv"), "w") as f:
         f.write("case,round,t_event_ns,t_ref_ns,target_pid,render_pid,control_pid,core_pid_before,core_nrestarts_before,core_pid_after,core_nrestarts_after,recovered,attempt,note\n")
         f.write(f"idle,1,{W0},{W1},,300,400,100,0,200,1,1,x,\n")
     if fault and "fault.txt" not in omit:
-        tgt = fault.split(":")
         with open(os.path.join(cdir, "fault.txt"), "w") as f:
-            f.write(f"target={tgt[0]}\nspec={fault}\nat_s=20\nidle_start_ns={W0}\ntrigger_ns={TRIG}\ntrigger_left_at_end={trigger_left}\n")
+            f.write(fault_txt(fault, trigger_left))
     if "journal" not in omit:
         with open(os.path.join(cdir, "journal-rt.json"), "w") as f:
             for e in journal:
@@ -186,7 +254,7 @@ def build(d, fault="core:mix:spin:300", rt="rtkit", journal=(), events=(), frame
     if "events" not in omit:
         with open(os.path.join(cdir, "supervisor-events.jsonl"), "w") as f:
             for e in events:
-                f.write(json.dumps(e) + "\n")
+                f.write(json.dumps(e, separators=(",", ":")) + "\n")
     if frames is not None:
         with open(os.path.join(cdir, "report", "frames.csv"), "w") as f:
             f.write("frame,tick,captured_at,layer_deadline,layer_result,mix_start,mix_end,tick_ideal,tick_actual,present_end,flags,signal\n")
@@ -222,7 +290,7 @@ def build(d, fault="core:mix:spin:300", rt="rtkit", journal=(), events=(), frame
             f.write(watchdog)
     if reconnect is not None:
         with open(os.path.join(cdir, "ndi-reconnect.txt"), "w") as f:
-            f.write("".join(f"{k}={v}\n" for k, v in reconnect.items()))
+            f.write(reconnect_txt(reconnect))
     return d
 
 
@@ -289,12 +357,10 @@ def render_spin(d, **kw):
         frames.append((t, 0 if t < TRIG + 205 * MS or t >= TRIG + 1500 * MS else 2))
         t += P
     return build(d, fault="render:spin:300", journal=kw.pop("journal", journal), events=events, frames=frames,
-                 latency=latency_rows({(TRIG, TRIG + 300 * MS): 40.0}),
-                 watchdog="label=idle-start\nmono_ns=1\nNRestarts=0\nWatchdogUSec=3s\nWatchdogTimestampMonotonic=5\n\n"
-                          "label=idle-end\nmono_ns=2\nNRestarts=0\nWatchdogUSec=3s\n", **kw)
+                 latency=latency_rows({(TRIG, TRIG + 300 * MS): 40.0}), **kw)
 
 
-def render_spin_hung(d, events_in_journal=False, **kw):
+def render_spin_hung(d, **kw):
     """The box's render spin (review round 3): SIGXCPU 110 ms after armed,
     then the supervisor's hung watchdog kills the render first (heartbeat
     253 ms old: hung_kill, exit reason hung, reaped signal 9), it is
@@ -310,9 +376,6 @@ def render_spin_hung(d, events_in_journal=False, **kw):
               {"t_ns": W1 + 1000 * MS, "event": "exit", "role": "render", "pid": 301, "reason": "exited", "exit": "signal 15"}]
     journal = [ren(TRIG + 3 * MS, armed("spin:300", "notele-render")), ren(TRIG + 113 * MS, XCPU_RENDER),
                ren(kill + 240 * MS, "state complete - policy rtkit, required; 3 granted")]
-    if events_in_journal:
-        journal += [jline(e["t_ns"], "notele-supervisor.service", json.dumps(e)) for e in frame_events(events)]
-        events = ()
     frames = []
     t = TRIG - 1000 * MS
     while t < TRIG + 3000 * MS:
@@ -339,13 +402,15 @@ def test_render_killers(d):
     check("killed by supervisor hung watchdog (heartbeat 253 ms)" in out and "RT complete 240.0 ms" in out,
           "render spin: the text names the killer and the RT step", out)
     check(len(rep["deaths"]) == 1, "render spin: one death for the pid's hung_kill, exit and reaped")
-    # The same with the supervisor's events only in the journal.
-    p = render_spin_hung(os.path.join(d, "render-hung-journal"), events_in_journal=True, omit=("events",))
+    # The same with the supervisor's events only in the journal (the file
+    # missing): the verdict is the journal copy's alone, and said so.
+    p = render_spin_hung(os.path.join(d, "render-hung-journal"), omit=("events",))
     rc, out = run(p, "--json", os.path.join(d, "rhj.json"))
     rep = json.load(open(os.path.join(d, "rhj.json")))
     check(rep["matches"] and (rep["death"] or {}).get("killer", "").startswith("supervisor hung watchdog")
-          and (rep["recovery"] or {}).get("rt_complete_ms") == 240.0,
-          f"render spin: the supervisor's events read from journal-rt.json when the events file is missing ({rep['death']})", out)
+          and (rep["recovery"] or {}).get("rt_complete_ms") == 240.0 and (rep["death"] or {}).get("source", "").startswith("journal-rt.json")
+          and any("journal-rt.json's copy of the supervisor's events alone" in n for n in rep.get("evidence_notes") or []),
+          f"render spin: the supervisor's events from journal-rt.json alone when the events file is missing, noted ({rep['death']})", out)
     # The kernel's hard limit first: the supervisor reaps a signal 9 it did
     # not send (an exit, or a reaped line), with no hung_kill before it.
     for shape in ("exit", "reaped"):
@@ -419,179 +484,523 @@ def keep_lines(pred):
     return lambda text: "".join(ln + "\n" for ln in text.split("\n") if ln and pred(ln))
 
 
-def sup_event_line(ln):
-    """A journal-rt.json line that carries one of the supervisor's events."""
-    try:
-        return R.is_event(json.loads(json.loads(ln).get("MESSAGE", "")))
-    except (ValueError, AttributeError):
-        return False
+SLEEP_J = [core(TRIG + 5 * MS, armed("sleep:500", "notele-mix")),
+           core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on notele-mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")]
+RC_STOP, RC_START = W0 + 20_000 * MS, W0 + 25_000 * MS
 
 
-# Damage to one required source of an intact run (round-3 re-review F2a):
-# tag -> (its file, relative to cases/idle; its rewrite; the reason the
-# report must name).
-F2A = {
-    "journal-empty": ("journal-rt.json", lambda t: "", "journal-rt.json: empty"),
-    "journal-garbled": ("journal-rt.json", lambda t: "not-json\n", "journal-rt.json: 1 of 1 lines unusable (line 1 is not JSON)"),
-    "journal-truncated": ("journal-rt.json", cut_last, "journal-rt.json: truncated"),
-    "journal-no-timestamp": ("journal-rt.json", lambda t: t + json.dumps({"MESSAGE": "x"}) + "\n",
-                             "is not a journal entry with its __MONOTONIC_TIMESTAMP"),
-    "journal-one-unit": ("journal-rt.json", keep_lines(lambda ln: "notele-supervisor.service" not in ln),
+def reconnect_parts():
+    """A planned NDI reconnect's rt-threads rows, channel.rt samples,
+    journal line and ndi-reconnect.txt fields: ndir:video 11 -> 21 (TS,
+    then RR 3 s after the restart, granted after 4 s), ndisrc:src gone and
+    a new one refused, ndir:conn kept."""
+    stop, start = RC_STOP, RC_START
+    th = []
+    for k in range(40):
+        t = W0 + 15_000 * MS + k * 1000 * MS
+        th.append([t, "notele-video", 100, 100, "notele-video", "RR", 20])
+        if t < stop:
+            th += [[t, "notele-video", 100, 11, "ndir:video", "RR", 19], [t, "notele-video", 100, 12, "ndisrc:src", "RR", 19],
+                   [t, "notele-video", 100, 13, "ndir:conn", "RR", 19]]
+        elif t >= start + 2000 * MS:
+            th += [[t, "notele-video", 100, 21, "ndir:video", "TS" if t < start + 3000 * MS else "RR", "-" if t < start + 3000 * MS else 19],
+                   [t, "notele-video", 100, 13, "ndir:conn", "RR", 19]]
+        th.append([t, "notele-render", 300, 301, "[vkps] Update", "RR", 9])
+    granted = [{"name": "ndir:video", "tid": 11, "want": 19, "outcome": "granted", "detail": ""}]
+    st = [rt_state(stop - 1000 * MS, core_threads=granted)]
+    st += [rt_state(start + 3000 * MS, core_threads=granted),
+           rt_state(start + 4000 * MS, core_threads=[{"name": "ndir:video", "tid": 21, "want": 19, "outcome": "granted", "detail": ""},
+                                                     {"name": "ndisrc:src", "tid": 22, "want": 19, "outcome": "refused", "detail": "rate"}])]
+    jr = [core(start + 3500 * MS, "thread ndisrc:src tid 22 refused - rtkit: MakeThreadRealtimeWithPID: org.freedesktop.DBus.Error.AccessDenied: rate limit")]
+    rc = {"at_s": 20, "gap_s": 5, "stop_ns": stop, "gone_ns": stop + 100 * MS, "start_ns": start, "sending_ns": start + 1500 * MS}
+    return th, st, jr, rc
+
+
+SCHED_ROWS = [[W0, "start", "notele-video", 100, 101, "notele-vcap", 1000.0, 10, 2, 3.5],
+              [W1, "end", "notele-video", 100, 101, "notele-vcap", 1600.5, 70, 3, 4.25],
+              [W0, "start", "notele-render", 300, 300, "notele-render", 50.0, 5, 1, ""],
+              [W1, "end", "notele-render", 301, 301, "notele-render", 9.0, 2, 0, 1.0]]
+
+
+def full_run(d):
+    """A core sleep with a planned reconnect and every source the report
+    reads for it, each with every declared field somewhere (nested
+    channel.rt threads, a take_block, a recorded request failure): the
+    generated table's base."""
+    th, st, jr, rc = reconnect_parts()
+    st = sorted(st + [rt_state(W0 + k * 1000 * MS) for k in range(0, 15)] + [rt_state(W0 + 15_500 * MS, "incomplete", "rt_incomplete"),
+                                                                             {"mono_ns": W0 + 16_500 * MS, "http": 0, "rt": None}],
+                key=lambda s: s["mono_ns"])
+    return build(d, fault="core:mix:sleep:500", journal=SLEEP_J + jr, threads=th, state=st, reconnect=rc, sched=SCHED_ROWS)
+
+
+def reconnect_run(d, **kw):
+    th, st, jr, rc = reconnect_parts()
+    return build(d, fault=None, journal=jr, threads=th, state=st, latency=latency_rows(), reconnect=rc, **kw)
+
+
+def lines_of(path):
+    with open(path, newline="") as f:
+        return f.read().split("\n")[:-1]
+
+
+def write_lines(path, lines):
+    with open(path, "w", newline="") as f:
+        f.write("".join(ln + "\n" for ln in lines))
+
+
+def idle(run, name):
+    return os.path.normpath(os.path.join(run, "cases", "idle", name))
+
+
+def map_events(run, fn, where=("file", "journal")):
+    """Rewrite the supervisor's events (fn(event) -> event, or None to drop
+    it) in the events file and / or the journal's copy."""
+    if "file" in where:
+        p = idle(run, "supervisor-events.jsonl")
+        write_lines(p, [json.dumps(x, separators=(",", ":")) for x in (fn(json.loads(ln)) for ln in lines_of(p)) if x is not None])
+    if "journal" in where:
+        p = idle(run, "journal-rt.json")
+        out = []
+        for ln in lines_of(p):
+            j = json.loads(ln)
+            if j["_SYSTEMD_USER_UNIT"] == SUP and j["MESSAGE"].startswith("{"):
+                e = fn(json.loads(j["MESSAGE"]))
+                if e is None:
+                    continue
+                j["MESSAGE"] = json.dumps(e, separators=(",", ":"))
+            out.append(json.dumps(j))
+        write_lines(p, out)
+
+
+def add_event(run, e, where=("file", "journal"), fill=True):
+    """One more supervisor event (full_event, unless `fill` is False: a
+    copy that lost a field) in the file and / or the journal's copy, in
+    time order."""
+    e = full_event(e) if fill else e
+    if "file" in where:
+        p = idle(run, "supervisor-events.jsonl")
+        evs = [json.loads(ln) for ln in lines_of(p)] + [e]
+        write_lines(p, [json.dumps(x, separators=(",", ":")) for x in sorted(evs, key=lambda x: x["t_ns"])])
+    if "journal" in where:
+        p = idle(run, "journal-rt.json")
+        js = [json.loads(ln) for ln in lines_of(p)] + [jline(e["t_ns"], SUP, json.dumps(e, separators=(",", ":")))]
+        write_lines(p, [json.dumps(x) for x in sorted(js, key=lambda x: int(x["__MONOTONIC_TIMESTAMP"]))])
+
+
+def map_json_lines(run, name, fn):
+    p = idle(run, name)
+    write_lines(p, [json.dumps(fn(json.loads(ln))) for ln in lines_of(p)])
+
+
+def without(d, *keys):
+    return {k: v for k, v in d.items() if k not in keys}
+
+
+def cut_after(text, marker):
+    """The text up to and including the first `marker` (a writer stopped
+    there, no newline at its end)."""
+    return text[:text.index(marker) + len(marker)]
+
+
+DEATH = {"t_ns": TRIG + 10_000 * MS, "event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 9"}
+ALARM = {"t_ns": TRIG + 11_000 * MS, "event": "alarm", "alarm": "vcore_stale", "channel": 1, "pid": 100, "age_ms": 600.0}
+
+
+def ed(name, fn):
+    return lambda run: rewrite(idle(run, name), fn)
+
+
+# Every reviewer variant of rounds 3 and 4 (and the earlier rounds'), each
+# on an intact run: tag -> (the base run, its damage, a reason the report
+# must name). Every one is `matches: no`, exit 1.
+VARIANTS = {
+    # The journal (round 3 a, b; round 4 R4b).
+    "journal-empty": ("sleep", ed("journal-rt.json", lambda t: ""), "journal-rt.json: empty"),
+    "journal-garbled": ("reconnect", ed("journal-rt.json", lambda t: "not-json\n"), "journal-rt.json: 1 of 1 lines unusable (line 1 is not JSON)"),
+    "journal-truncated": ("reconnect", ed("journal-rt.json", cut_last), "journal-rt.json: truncated"),
+    "journal-no-timestamp": ("sleep", ed("journal-rt.json", lambda t: t + json.dumps({"MESSAGE": "x", "_SYSTEMD_USER_UNIT": SUP}) + "\n"),
+                             "no __MONOTONIC_TIMESTAMP"),
+    "journal-one-unit": ("sleep", ed("journal-rt.json", keep_lines(lambda ln: SUP not in ln)),
                          "journal-rt.json: no entry of notele-supervisor.service"),
-    "journal-short": ("journal-rt.json", keep_lines(lambda ln: "bracket" not in ln),
-                      "its first entry is after the idle window's start"),
-    "events-empty": ("supervisor-events.jsonl", lambda t: "", "supervisor-events.jsonl: empty"),
-    "events-garbled": ("supervisor-events.jsonl", lambda t: "not-json\n", "supervisor-events.jsonl: 1 of 1 lines unusable"),
-    "events-truncated": ("supervisor-events.jsonl", cut_last, "supervisor-events.jsonl: truncated"),
-    "events-no-t_ns": ("supervisor-events.jsonl", lambda t: t + json.dumps({"event": "spawn", "role": "render"}) + "\n",
-                       "is not a supervisor event (event, t_ns)"),
-    "events-no-render-ready": ("supervisor-events.jsonl", keep_lines(lambda ln: '"ready"' not in ln),
+    "journal-short": ("sleep", ed("journal-rt.json", keep_lines(lambda ln: "bracket" not in ln)), "its last entry is before the idle window's end"),
+    "journal-no-message": ("reconnect", lambda run: map_json_lines(run, "journal-rt.json", lambda j: without(j, "MESSAGE")),
+                           "journal-rt.json: 7 of 7 lines unusable (line 1: no MESSAGE"),
+    "journal-no-message-core": ("reconnect", lambda run: map_json_lines(
+        run, "journal-rt.json", lambda j: without(j, "MESSAGE") if j["_SYSTEMD_USER_UNIT"].startswith("notele-video@") else j),
+        "journal-rt.json: 3 of 7 lines unusable (line 1: no MESSAGE"),
+    "journal-not-utf8": ("sleep", lambda run: open(idle(run, "journal-rt.json"), "ab").write(b"\xff\xfe\n"), "journal-rt.json: unreadable (not UTF-8)"),
+    # The supervisor's events: the lifecycle, crossed copies, payload loss (round 4 R4a).
+    "events-no-render-ready": ("sleep", lambda run: map_events(run, lambda e: None if e["event"] == "ready" else e),
                                "no render ready before the idle window"),
-    "state-timestamp-only": ("rt-state.jsonl", lambda t: "".join(json.dumps({"mono_ns": json.loads(ln)["mono_ns"]}) + "\n"
-                                                                   for ln in t.split("\n") if ln),
-                             "rt-state.jsonl: 60 of 60 lines unusable (line 1 has no http status or rt"),
-    "state-no-observation": ("rt-state.jsonl", lambda t: "".join(json.dumps({"mono_ns": json.loads(ln)["mono_ns"], "http": 0, "rt": None}) + "\n"
-                                                                   for ln in t.split("\n") if ln),
+    "events-crossed": ("sleep", lambda run: (add_event(run, DEATH, ("file",)), add_event(run, ALARM, ("journal",))),
+                       "supervisor-events.jsonl and journal-rt.json's copy disagree: 1 only in supervisor-events.jsonl (the first: exit"),
+    "events-file-only-death": ("sleep", lambda run: add_event(run, DEATH, ("file",)),
+                               "disagree: 1 only in supervisor-events.jsonl (the first: exit"),
+    "events-journal-only-death": ("sleep", lambda run: add_event(run, DEATH, ("journal",)),
+                                  "disagree: 1 only in journal-rt.json (the first: exit"),
+    "events-payload-differs": ("sleep", lambda run: (add_event(run, DEATH, ("journal",)), add_event(run, dict(DEATH, exit="code 0"), ("file",))),
+                               "disagree: 1 only in supervisor-events.jsonl (the first: exit"),
+    "events-death-both": ("sleep", lambda run: add_event(run, DEATH), "other deaths in the window: notele-render signal 9"),
+    "events-death-and-alarm-both": ("sleep", lambda run: (add_event(run, DEATH), add_event(run, ALARM)),
+                                    "other deaths in the window: notele-render signal 9"),
+    # An expected render kill, then a second death of the respawned render:
+    # one expected kill is one death (round-5 sweep on the retained evidence).
+    "events-second-target-death": ("render", lambda run: add_event(run, dict(DEATH, t_ns=TRIG + 20_000 * MS, pid=302)),
+                                   "other deaths in the window: notele-render signal 9"),
+    # The death in the journal, the file's same event without its exit: the
+    # file is unusable, the journal's copy alone has the death.
+    "events-file-exit-missing": ("sleep", lambda run: (add_event(run, DEATH, ("journal",)),
+                                                       add_event(run, without(full_event(DEATH), "exit"), ("file",), fill=False)),
+                                 "other deaths in the window: notele-render signal 9"),
+    "events-journal-copy-bad": ("sleep", lambda run: map_events(run, lambda e: without(e, "start_ms") if e["event"] == "ready" else e, ("journal",)),
+                                "supervisor-events.jsonl not checked against journal-rt.json's copy, which is unusable: 1 of 2 event lines unusable"),
+    "events-both-bad": ("sleep", lambda run: (ed("supervisor-events.jsonl", lambda t: "not-json\n")(run), ed("journal-rt.json", cut_last)(run)),
+                        "supervisor-events.jsonl: 1 of 1 lines unusable (line 1 is not JSON); journal-rt.json's copy: journal-rt.json is unusable"),
+    "events-none-anywhere": ("sleep-no-events", lambda run: None,
+                             "the supervisor's events (journal-rt.json's copy): no supervisor event"),
+    # channel.rt (round 3 d; round 4 R4b).
+    "state-timestamp-only": ("reconnect", lambda run: map_json_lines(run, "rt-state.jsonl", lambda s: {"mono_ns": s["mono_ns"]}),
+                             "rt-state.jsonl: 3 of 3 lines unusable (line 1: no http"),
+    "state-no-observation": ("sleep", lambda run: map_json_lines(run, "rt-state.jsonl", lambda s: {"mono_ns": s["mono_ns"], "http": 0, "rt": None}),
                              "rt-state.jsonl: no channel.rt observation (http 200 with channel.rt) in the idle window"),
-    "state-bad-rt": ("rt-state.jsonl", lambda t: t + json.dumps({"mono_ns": W0, "http": 200, "rt": {"state": "fine"}}) + "\n",
-                     "rt is not a channel.rt with a known state"),
-    "state-garbled": ("rt-state.jsonl", lambda t: "not-json\n", "rt-state.jsonl: 1 of 1 lines unusable (line 1 is not JSON)"),
-    "threads-timestamp-only": ("rt-threads.csv", lambda t: f"mono_ns\n{W0 + 1000 * MS}\n", "rt-threads.csv: its header is not rt-sampler.py's"),
-    "threads-untyped": ("rt-threads.csv", lambda t: t.replace(",RR,", ",-,"),
+    "state-bare-rt": ("reconnect", lambda run: map_json_lines(run, "rt-state.jsonl", lambda s: dict(s, rt={"state": "complete"})),
+                      "rt-state.jsonl: 3 of 3 lines unusable (line 1: no rt.required"),
+    "state-core-string": ("reconnect", lambda run: map_json_lines(run, "rt-state.jsonl", lambda s: dict(s, rt=dict(s["rt"], core="complete"))),
+                          "rt-state.jsonl: 3 of 3 lines unusable (line 1: rt.core is not an object"),
+    "state-unknown-state": ("sleep", ed("rt-state.jsonl", lambda t: t + json.dumps({"mono_ns": W0, "http": 200, "rt": dict(rt_state(W0)["rt"], state="fine")}) + "\n"),
+                            "rt.state 'fine' is not one of"),
+    "state-rt-without-200": ("sleep", ed("rt-state.jsonl", lambda t: t + json.dumps(dict(rt_state(W0), http=503)) + "\n"),
+                             "rt given with http 503"),
+    "state-garbled": ("sleep", ed("rt-state.jsonl", lambda t: "not-json\n"), "rt-state.jsonl: 1 of 1 lines unusable (line 1 is not JSON)"),
+    "state-truncated": ("sleep", ed("rt-state.jsonl", cut_last), "rt-state.jsonl: truncated"),
+    # Thread classes (round 3 e).
+    "threads-timestamp-only": ("reconnect", ed("rt-threads.csv", lambda t: f"mono_ns\n{W0 + 16_000 * MS}\n"), "rt-threads.csv: its header is not the writer's"),
+    "threads-untyped": ("sleep", ed("rt-threads.csv", lambda t: t.replace(",RR,", ",-,")),
                         "rt-threads.csv: no typed thread class sample of notele-video in the idle window"),
-    "threads-no-render": ("rt-threads.csv", keep_lines(lambda ln: "notele-render" not in ln),
+    "threads-no-render": ("sleep", ed("rt-threads.csv", keep_lines(lambda ln: "notele-render" not in ln)),
                           "rt-threads.csv: no typed thread class sample of notele-render in the idle window"),
-    "threads-truncated": ("rt-threads.csv", cut_last, "rt-threads.csv: truncated"),
-    "latency-truncated": ("control-latency.csv", cut_last, "control-latency.csv: truncated"),
-    "manifest-empty": ("../../manifest.json", lambda t: "", "manifest.json: empty"),
-    "manifest-garbled": ("../../manifest.json", lambda t: "{", "manifest.json: not JSON"),
+    "threads-truncated": ("sleep", ed("rt-threads.csv", cut_last), "rt-threads.csv: truncated"),
+    "threads-odd-class": ("sleep", ed("rt-threads.csv", lambda t: t.replace(",RR,20", ",XX,20", 1)), "cls 'XX' is not one of"),
+    # control-latency.csv.
+    "latency-truncated": ("sleep", ed("control-latency.csv", cut_last), "control-latency.csv: truncated"),
+    "latency-garbled": ("sleep", ed("control-latency.csv", lambda t: t + f"{W0 + MS},x,200\n"), "control-latency.csv: 1 of 601 lines unusable"),
+    "latency-no-status": ("sleep", ed("control-latency.csv", lambda t: t + f"{W0 + MS},2.0\n"), "2 fields, not 3"),
+    # The older readers (round 4 R4c).
+    "rounds-no-newline": ("reconnect", ed("rounds-raw.csv", lambda t: t.rstrip("\n")), "rounds-raw.csv: truncated"),
+    "rounds-two-idle": ("sleep", ed("rounds-raw.csv", lambda t: t + t.split("\n")[1] + "\n"), "rounds-raw.csv: 2 idle rows, not one"),
+    "rounds-garbled": ("sleep", ed("rounds-raw.csv", lambda t: t + "idle,1,x\n"), "rounds-raw.csv: 1 of 2 lines unusable"),
+    "watchdog-cut": ("reconnect", ed("supervisor-watchdog.txt", lambda t: cut_after(t, "label=idle-end\nmono_ns=" + str(W1) + "\nNRestarts=0")),
+                     "supervisor-watchdog.txt: truncated"),
+    "watchdog-garbage-tail": ("reconnect", ed("supervisor-watchdog.txt", lambda t: t + "\nlabel=after-stop\nNRest\n"),
+                              "supervisor-watchdog.txt: unusable (line 26 is not key=value"),
+    "watchdog-not-utf8": ("reconnect", lambda run: open(idle(run, "supervisor-watchdog.txt"), "ab").write(b"NRestarts=\xff\n"),
+                          "supervisor-watchdog.txt: unreadable (not UTF-8)"),
+    "watchdog-no-nrestarts": ("sleep", ed("supervisor-watchdog.txt", lambda t: t.replace("NRestarts=0\n", "", 2)), "no NRestarts"),
+    "watchdog-no-idle-end": ("sleep", ed("supervisor-watchdog.txt", lambda t: t.replace("label=idle-end", "label=after-stop")),
+                             "block after-stop given twice"),
+    "reconnect-no-newline": ("reconnect", ed("ndi-reconnect.txt", lambda t: t.rstrip("\n")), "ndi-reconnect.txt: truncated"),
+    "reconnect-missing": ("reconnect", lambda run: os.remove(idle(run, "ndi-reconnect.txt")),
+                          "ndi-reconnect.txt: missing (the manifest asked for a reconnect)"),
+    "reconnect-no-times": ("reconnect", ed("ndi-reconnect.txt", lambda t: "at_s=20\n"), "ndi-reconnect.txt: unusable (the file: no gap_s)"),
+    "reconnect-other-gap": ("reconnect", ed("ndi-reconnect.txt", lambda t: t.replace("gap_s=5", "gap_s=6")), "its gap_s 6 is not the manifest's 5"),
+    "fault-no-newline": ("sleep", ed("fault.txt", lambda t: t.rstrip("\n")), "fault.txt: truncated"),
+    "fault-missing": ("sleep", lambda run: os.remove(idle(run, "fault.txt")), "fault.txt: missing"),
+    "fault-other-spec": ("sleep", ed("fault.txt", lambda t: t.replace("spec=core:mix:sleep:500", "spec=core:mix:sleep:400")),
+                         "its spec 'core:mix:sleep:400' is not the manifest's 'core:mix:sleep:500'"),
+    "fault-key-twice": ("sleep", ed("fault.txt", lambda t: t + "ms=500\n"), "ms given twice"),
+    "manifest-empty": ("sleep", ed("../../manifest.json", lambda t: ""), "manifest.json: empty"),
+    "manifest-garbled": ("sleep", ed("../../manifest.json", lambda t: "{"), "manifest.json: not JSON"),
+    "manifest-no-rt": ("sleep", ed("../../manifest.json", lambda t: json.dumps(without(json.loads(t), "rt"))), "manifest.json: no rt"),
+    "manifest-key-twice": ("sleep", ed("../../manifest.json", lambda t: t[:-1] + ', "rt": "none"}'), "manifest.json: rt given twice"),
+    # The recovery sources (round 3 F2b, the reviewer's blank sample.csv).
+    "sample-blank-at": ("core-spin", ed("sample.csv", lambda t: "".join(",".join(r[:7] + [""] + r[8:]) + "\n" if r[1] == "vid" and r[2] == "200" else ",".join(r) + "\n"
+                                                                    for r in csv.reader(t.splitlines()))),
+                        "recovery: sample.csv: 26 of 39 lines unusable (line 15: no at in a heartbeat row"),
+    "sample-blank-all": ("core-spin", ed("sample.csv", lambda t: "".join(",".join(r[:6] + ["", ""] + r[8:]) + "\n" if r[1] == "vid" else ",".join(r) + "\n"
+                                                                     for r in csv.reader(t.splitlines()))),
+                         "recovery: sample.csv: 39 of 39 lines unusable (line 2: no at in a heartbeat row"),
+    "sample-no-frame": ("core-spin-no-frame", lambda run: None, "recovery: no frame of the new core after the kill in sample.csv"),
+    "sample-no-new-core": ("core-spin-no-beat", lambda run: None, "recovery: no new core in sample.csv after the kill"),
+    "sample-missing": ("core-spin", lambda run: os.remove(idle(run, "sample.csv")), "recovery: sample.csv: missing"),
+    "frames-truncated": ("render", ed("report/frames.csv", cut_last), "recovery: frames.csv: truncated"),
+    "frames-missing": ("render", lambda run: os.remove(idle(run, "report/frames.csv")), "recovery: frames.csv: missing: graphics back not measured"),
 }
 
 
-def damage(run, tag):
-    name, fn, _reason = F2A[tag]
-    p = os.path.normpath(os.path.join(run, "cases", "idle", name))
-    rewrite(p, fn)
+def core_spin_no_beat(d):
+    """A core spin whose new core never beats: after the kill, only the
+    sampler's rows of an absent block (sample.rs row() with no heartbeat)."""
+    p = core_spin(d)
+    rewrite(idle(p, "sample.csv"), lambda t: "".join(
+        (",".join(r[:2] + [""] * 22) if r[1] == "vid" and r[2] == "200" else ",".join(r)) + "\n" for r in csv.reader(t.splitlines())))
+    return p
+
+
+BASES = {
+    "sleep": sleep_run, "reconnect": reconnect_run, "core-spin": core_spin, "render": render_spin_hung, "full": full_run,
+    "sleep-no-events": lambda d: sleep_run(d, omit=("events", "events-journal")),
+    "core-spin-no-frame": lambda d: core_spin(d, last_frame=False), "core-spin-no-beat": core_spin_no_beat,
+}
+
+
+def variant(d, tag):
+    base, fn, _reason = VARIANTS[tag]
+    p = BASES[base](d)
+    fn(p)
+    return p
+
+
+# Legitimate shapes that must still match: the whole events file missing or
+# unusable with the journal's copy intact (the verdict the journal copy's
+# alone, noted), recorded request failures, a manifest without its newline.
+FALLBACKS = {
+    "events-missing": lambda run: os.remove(idle(run, "supervisor-events.jsonl")),
+    "events-empty": ed("supervisor-events.jsonl", lambda t: ""),
+    "events-garbled": ed("supervisor-events.jsonl", lambda t: "not-json\n"),
+    "events-truncated": ed("supervisor-events.jsonl", cut_last),
+    "events-no-t_ns": ed("supervisor-events.jsonl", lambda t: t + json.dumps({"event": "spawn", "role": "render"}) + "\n"),
+    "events-same-key-no-exit": lambda run: (add_event(run, dict(DEATH, exit="code 0"), ("journal",)),
+                                            add_event(run, without(full_event(dict(DEATH, exit="code 0")), "exit"), ("file",), fill=False)),
+}
+
+
+# The generated table: one case per declared field, dropped and mistyped
+# in one record of an intact run that reads it.
+def schema_fields(kind, v, path=(), key=()):
+    """(path in the record, its schema key, its Kind, required) for every
+    declared field the record holds, nested ones too."""
+    sub = kind.sub
+    schema = None
+    if "schema" in sub and isinstance(v, dict):
+        schema = sub["schema"]
+    elif "table" in sub and isinstance(v, dict) and v.get(sub["tag"]) in sub["table"]:
+        schema = sub["table"][v[sub["tag"]]]
+        key = key + (v[sub["tag"]],)
+    if schema is not None:
+        for name, (k, need) in schema.items():
+            if name in v:
+                yield path + (name,), key + (name,), k, need
+                yield from schema_fields(k, v[name], path + (name,), key + (name,))
+    elif "inner" in sub and v is not None:
+        yield from schema_fields(sub["inner"], v, path, key)
+    elif "item" in sub and isinstance(v, list) and v:
+        yield from schema_fields(sub["item"], v[0], path + (0,), key + ("[]",))
+
+
+def rejects(kind, value):
+    try:
+        kind(value, "x")
+        return False
+    except R.Bad:
+        return True
+
+
+def set_path(v, path, value=None, drop=False):
+    for p in path[:-1]:
+        v = v[p]
+    if drop:
+        del v[path[-1]]
+    else:
+        v[path[-1]] = value
+
+
+BASE_OF = {"sample.csv": "core-spin", "frames.csv": "render"}
+
+
+def generated_cases():
+    """[(tag, base, spec name, damage(run), field)]: per declared field of
+    every source, `drop` (JSON: the key removed, required fields only; CSV:
+    the value removed from its row; key=value: its line removed) and
+    `mistype` (a value of the wrong type, or not allowed). The events'
+    fields twice: in the file and in the journal's copy."""
+    out = []
+    with tempfile.TemporaryDirectory() as t:
+        bases = {b: BASES[b](os.path.join(t, b)) for b in ("full", "core-spin", "render")}
+        for spec in R.SPECS:
+            base = BASE_OF.get(spec.name, "full")
+            src = R.load(bases[base], spec)
+            assert src.ok, (spec.name, src.why)
+            targets = [(spec, "file")] + ([(spec, "journal")] if spec is R.EVENTS else [])
+            for spec_, where in targets:
+                raws = src.raw if where == "file" else R.journal_events(R.load(bases[base], R.JOURNAL)).raw
+                seen = set()
+                for i, raw in enumerate(raws):
+                    if spec.fmt in ("json", "jsonl"):
+                        fields = list(schema_fields(spec.kind, raw))
+                    else:
+                        fields = [((name,), (name,), k, need) for name, (k, need) in spec.kind.sub["schema"].items()
+                                  if spec.fmt == "csv" or name in raw]
+                    for path, key, k, need in fields:
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        label = f"{spec.name}{' (journal copy)' if where == 'journal' else ''}: {'.'.join(map(str, key))}"
+                        for how in ("drop", "mistype"):
+                            dmg = damage_for(spec, where, i, raw, path, k, need, how)
+                            if dmg:
+                                out.append((f"{label} {how}", base, spec.name, where, dmg, str(path[-1])))
+    return out
+
+
+def damage_for(spec, where, i, raw, path, kind, need, how):
+    """damage(run) for one field of record i, or None when no value of
+    that kind is wrong (an optional JSON key's absence, an any-string)."""
+    if spec.fmt in ("json", "jsonl"):
+        if how == "drop" and not need:
+            return None
+        bad = kind.bad_json
+        if how == "mistype" and bad is None:
+            return None
+
+        def mutate(v):
+            v = json.loads(json.dumps(v))
+            set_path(v, path, bad, drop=how == "drop")
+            return v
+        if where == "journal":
+            target = json.dumps(raw, sort_keys=True)
+            return lambda run: map_events(run, lambda e: mutate(e) if json.dumps(e, sort_keys=True) == target else e, ("journal",))
+        if spec.fmt == "json":
+            return lambda run: rewrite(os.path.join(run, spec.path), lambda t: json.dumps(mutate(json.loads(t)), indent=2))
+
+        def jl(run):
+            p = os.path.join(run, spec.path)
+            ls = lines_of(p)
+            ls[i] = json.dumps(mutate(json.loads(ls[i])))
+            write_lines(p, ls)
+        return jl
+    name = path[-1]
+    if spec.fmt == "csv":
+        col = spec.header.index(name)
+        bad = kind.bad_text if kind.bad_text is not None else ("" if rejects(kind, "") else None)
+        if how == "mistype" and bad is None:
+            return None
+
+        def cs(run):
+            p = os.path.join(run, spec.path)
+            ls = lines_of(p)
+            row = next(csv.reader([ls[i + 1]]))
+            if how == "drop":
+                del row[col]
+            else:
+                row[col] = bad
+            ls[i + 1] = ",".join(row)
+            write_lines(p, ls)
+        return cs
+    # key=value lines, one record (kv) or a block each (blocks).
+    bad = kind.bad_text if kind.bad_text is not None else ("" if rejects(kind, "") else None)
+    if how == "mistype" and bad is None:
+        return None
+
+    def kv(run):
+        p = os.path.join(run, spec.path)
+        ls = lines_of(p)
+        blk, out, done = 0, [], False
+        for ln in ls:
+            if ln == "":
+                blk += 1
+            if not done and blk == i and ln.startswith(name + "="):
+                done = True
+                if how == "drop":
+                    continue
+                ln = f"{name}={bad}"
+            out.append(ln)
+        write_lines(p, out)
+    return kv
+
+
+def expect_generated(rep, rc, spec_name, where, field, how):
+    """Whether a generated case's report is what the schema layer
+    promises: the source named (the field too, for a mistype), matches no;
+    the events file's damage the journal copy's verdict alone, noted;
+    rt-sched.csv's named as supplemental, still a match."""
+    why = " | ".join(rep.get("why_not") or [])
+    if spec_name == "rt-sched.csv":
+        return rc == 0 and rep["matches"] and "rt-sched.csv" not in why and bool(rep.get("sched_unavailable"))
+    if spec_name == "supervisor-events.jsonl" and where == "file":
+        notes = " | ".join(rep.get("evidence_notes") or [])
+        return rc == 0 and rep["matches"] and notes.startswith("supervisor-events.jsonl: ") and "journal-rt.json's copy of the supervisor's events alone" in notes
+    named = (spec_name in why) if where == "file" else ("journal-rt.json's copy, which is unusable" in why)
+    return rc == 1 and not rep["matches"] and named and (how == "drop" or field in why)
 
 
 def test_evidence(d):
-    """Round-3 re-review F2a/F2b through the real CLI: each required source
-    damaged alone on an intact run, never `matches: yes`, its reason named;
-    the intact run and the legitimate shapes (a journal fallback, recorded
-    request failures) still match."""
-    ok = sleep_run(os.path.join(d, "ok"))
-    rc, out = run(ok, "--json", os.path.join(d, "ok.json"))
-    rep = json.load(open(os.path.join(d, "ok.json")))
-    check(rc == 0 and rep["matches"] and rep["unavailable"] == [] and "evidence_notes" not in rep,
-          f"F2a positive control: intact evidence matches, nothing unavailable ({rep['why_not']})", out)
-    for tag, (_n, _f, reason) in F2A.items():
-        p = sleep_run(os.path.join(d, tag))
-        damage(p, tag)
+    """Round-3 and round-4 re-reviews F2a/F2b through the real CLI: every
+    reviewer variant on an intact run, never `matches: yes`, its reason
+    named; every declared field dropped and mistyped; the intact runs and
+    the legitimate shapes (a whole-file journal fallback, recorded request
+    failures) still match."""
+    for base in ("sleep", "reconnect", "full", "core-spin", "render"):
+        p = BASES[base](os.path.join(d, f"ok-{base}"))
+        rc, out = run(p, "--json", os.path.join(d, f"ok-{base}.json"))
+        rep = json.load(open(os.path.join(d, f"ok-{base}.json")))
+        check(rc == 0 and rep["matches"] and rep["unavailable"] == [] and "evidence_notes" not in rep
+              and ("sched_unavailable" not in rep if base == "full" else True),
+              f"F2a positive control {base}: intact evidence in the writers' shapes matches, nothing unavailable ({rep['why_not']})", out)
+    check(R.SCHED_HEAD == S.SCHED_HEAD and R.THREADS_HEAD == S.THREADS_HEAD and R.LATENCY_HEAD == S.LATENCY_HEAD,
+          "the declared rt-sched.csv, rt-threads.csv and control-latency.csv headers are rt-sampler.py's")
+    for tag, (_b, _f, reason) in VARIANTS.items():
+        p = variant(os.path.join(d, tag), tag)
         rc, out = run(p, "--json", os.path.join(d, f"{tag}.json"))
         rep = json.load(open(os.path.join(d, f"{tag}.json")))
         check(rc == 1 and not rep["matches"] and any(reason in w for w in rep["why_not"]) and "matches: no" in out,
-              f"F2a: {tag}: matches no, exit 1, `{reason}` named ({rc}, {rep['why_not']})", out)
-    # Recorded request failures are observations: a run whose sampler saw
-    # failed requests among good ones still matches.
+              f"F2a variant {tag}: matches no, exit 1, `{reason}` named ({rc}, {rep['why_not']})", out)
+    # Recorded request failures are observations.
     p = sleep_run(os.path.join(d, "state-failures"))
-    rewrite(os.path.join(p, "cases", "idle", "rt-state.jsonl"),
+    rewrite(idle(p, "rt-state.jsonl"),
             lambda t: t + "".join(json.dumps({"mono_ns": W0 + k * 1500 * MS, "http": 0, "rt": None}) + "\n" for k in range(5))
             + json.dumps({"mono_ns": W0 + 7 * MS, "http": 503, "rt": None}) + "\n")
-    rewrite(os.path.join(p, "cases", "idle", "control-latency.csv"),
-            lambda t: t + f"{W0 + 3 * MS},2000.000,0\n")
+    rewrite(idle(p, "control-latency.csv"), lambda t: t + f"{W0 + 3 * MS},2000.000,0\n")
     rc, out = run(p, "--json", os.path.join(d, "sf.json"))
     rep = json.load(open(os.path.join(d, "sf.json")))
     check(rc == 0 and rep["matches"] and rep["unavailable"] == [],
           f"F2a: recorded HTTP failures in rt-state.jsonl and control-latency.csv stay observations, matches yes ({rep['why_not']})", out)
-    # The journal fallback, done and said: the events file missing or
-    # unusable, the same events from a usable journal.
-    def in_journal(dd, events_file):
-        p = sleep_run(dd)
-        cdir = os.path.join(p, "cases", "idle")
-        ev = [ln for ln in open(os.path.join(cdir, "supervisor-events.jsonl")).read().split("\n") if ln]
-        rewrite(os.path.join(cdir, "journal-rt.json"),
-                lambda t: t + "".join(json.dumps(jline(json.loads(e)["t_ns"], "notele-supervisor.service", e)) + "\n" for e in ev))
-        if events_file is None:
-            os.remove(os.path.join(cdir, "supervisor-events.jsonl"))
-        else:
-            rewrite(os.path.join(cdir, "supervisor-events.jsonl"), lambda t: events_file)
-        return p
-    for tag, body in (("missing", None), ("empty", ""), ("garbled", "not-json\n")):
-        p = in_journal(os.path.join(d, f"fallback-{tag}"), body)
+    # The whole-file fallback, done and said: the verdict the journal's copy alone.
+    for tag, fn in FALLBACKS.items():
+        p = sleep_run(os.path.join(d, f"fallback-{tag}"))
+        fn(p)
         rc, out = run(p, "--json", os.path.join(d, f"fb-{tag}.json"))
         rep = json.load(open(os.path.join(d, f"fb-{tag}.json")))
         notes = rep.get("evidence_notes") or []
-        check(rc == 0 and rep["matches"] and len(notes) == 1 and "read from journal-rt.json" in notes[0]
-              and "evidence note: supervisor-events.jsonl" in out,
-              f"F2a: events file {tag}, the journal's events usable: the fallback done and noted, matches ({rep['why_not']}, {notes})", out)
-    p = in_journal(os.path.join(d, "fallback-bad-journal"), "not-json\n")
-    rewrite(os.path.join(p, "cases", "idle", "journal-rt.json"), cut_last)
-    rc, out = run(p, "--json", os.path.join(d, "fb-bad.json"))
-    rep = json.load(open(os.path.join(d, "fb-bad.json")))
-    check(rc == 1 and any("journal-rt.json: truncated" in w for w in rep["why_not"])
-          and any(w.startswith("the supervisor's events: supervisor-events.jsonl: 1 of 1") and "journal-rt.json is unusable too" in w
-                  for w in rep["why_not"]),
-          f"F2a: events garbled and the journal cut short: both named, matches no ({rep['why_not']})", out)
-    p = sleep_run(os.path.join(d, "fallback-no-events"))
-    cdir = os.path.join(p, "cases", "idle")
-    os.remove(os.path.join(cdir, "supervisor-events.jsonl"))
-    rc, out = run(p, "--json", os.path.join(d, "fb-none.json"))
-    rep = json.load(open(os.path.join(d, "fb-none.json")))
-    check(rc == 1 and any("supervisor-events.jsonl: missing" in w and "journal-rt.json's copy: no supervisor event" in w for w in rep["why_not"]),
-          f"F2a: no events file, the journal without the supervisor's events: matches no, named ({rep['why_not']})", out)
-    # The events file lacking an event the journal has for the window: the
-    # journal's complete record is used, said so, and what the file missed
-    # counts (here a render death: not a match).
-    for tag, extra, ok_want in (("alarm", {"event": "alarm", "role": "render", "pid": 300}, True),
-                                ("death", {"event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 9"}, False)):
-        p = in_journal(os.path.join(d, f"events-lacking-{tag}"), None)
-        cdir = os.path.join(p, "cases", "idle")
-        ev = [ln for ln in open(os.path.join(cdir, "journal-rt.json")).read().split("\n") if ln and sup_event_line(ln)]
-        with open(os.path.join(cdir, "supervisor-events.jsonl"), "w") as f:
-            for ln in ev:
-                f.write(json.loads(ln)["MESSAGE"] + "\n")
-        e = dict(extra, t_ns=TRIG + 50 * MS)
-        rewrite(os.path.join(cdir, "journal-rt.json"),
-                lambda t, e=e: t + json.dumps(jline(e["t_ns"], "notele-supervisor.service", json.dumps(e))) + "\n")
-        rc, out = run(p, "--json", os.path.join(d, f"ev-lack-{tag}.json"))
-        rep = json.load(open(os.path.join(d, f"ev-lack-{tag}.json")))
-        notes = rep.get("evidence_notes") or []
-        noted = len(notes) == 1 and f"lacks 1 of the journal's supervisor events in the idle window (the first: {e['event']}" in notes[0]
-        if ok_want:
-            check(rc == 0 and rep["matches"] and noted,
-                  f"F2a: supervisor-events.jsonl lacking a journal event: the journal's record used and noted, matches ({notes})", out)
-        else:
-            check(rc == 1 and noted and any("other deaths in the window: notele-render signal 9" in w for w in rep["why_not"]),
-                  f"F2a: a render death only the journal holds: the journal's record used, the death counts, matches no ({rep['why_not']})", out)
-
+        check(rc == 0 and rep["matches"] and len(notes) == 1 and notes[0].startswith("supervisor-events.jsonl: ")
+              and "journal-rt.json's copy of the supervisor's events alone" in notes[0] and "evidence note: supervisor-events.jsonl" in out,
+              f"F2a: events file {tag}, the journal's copy usable: the verdict the journal copy's alone, noted, matches ({rep['why_not']}, {notes})", out)
+    # The same-key payload loss with a death in the journal (round 4 R4a):
+    # the file's copy, without its exit, is unusable; the journal's copy
+    # alone has the death, and it counts.
+    p = variant(os.path.join(d, "r4a-same-key"), "events-file-exit-missing")
+    rc, out = run(p, "--json", os.path.join(d, "r4a-same-key.json"))
+    rep = json.load(open(os.path.join(d, "r4a-same-key.json")))
+    check(rc == 1 and any("exit" in n and "no exit" in n for n in rep.get("evidence_notes") or [])
+          and [x["source"] for x in rep["deaths"]] == ["journal-rt.json's copy"],
+          f"F2a R4a: a death whose file copy lost its exit: the journal's copy alone, the death counted ({rep['deaths']})", out)
+    # The generated table: every declared field, dropped and mistyped.
+    gen = generated_cases()
+    bad = []
+    for k, (tag, base, spec_name, where, dmg, field) in enumerate(gen):
+        p = BASES[base](os.path.join(d, "gen", str(k)))
+        dmg(p)
+        rc, out = run(p, "--json", os.path.join(d, "gen", f"{k}.json"))
+        rep = json.load(open(os.path.join(d, "gen", f"{k}.json")))
+        if not expect_generated(rep, rc, spec_name, where, field, tag.rsplit(" ", 1)[1]):
+            bad.append(f"{tag}: rc {rc}, why_not {rep['why_not']}, notes {rep.get('evidence_notes')}")
+    specs = {g[2] for g in gen}
+    check(not bad and specs == {s.name for s in R.SPECS} and len(gen) >= 150,
+          f"F2a generated table: {len(gen)} cases over {len(specs)} sources, each field dropped and mistyped as declared ({len(bad)} wrong)",
+          "\n".join(bad[:20]))
     # F2b: an expected core kill, the new core's heartbeat and frame.
     p = core_spin(os.path.join(d, "cs-ok"))
     rc, out = run(p, "--json", os.path.join(d, "cs-ok.json"))
     rep = json.load(open(os.path.join(d, "cs-ok.json")))
     check(rc == 0 and rep["matches"] and rep["recovery"]["unavailable"] == [] and rep["recovery"]["first_heartbeat_ms"] == 194.0,
           f"F2b positive control: core kill with the new core's heartbeat and frame matches ({rep['why_not']})", out)
-    beat = "recovery: no heartbeat of the new core after the kill"
-    frame = "recovery: no frame of the new core after the kill"
-    for tag, kw, want in (("no-frame", {"last_frame": False}, [frame]),
-                          ("no-beat", {"at": False}, [beat, frame]),
-                          ("neither", {"at": False, "last_frame": False}, [beat, frame])):
-        p = core_spin(os.path.join(d, f"cs-{tag}"), **kw)
-        rc, out = run(p, "--json", os.path.join(d, f"cs-{tag}.json"))
-        rep = json.load(open(os.path.join(d, f"cs-{tag}.json")))
-        got = [w for w in rep["why_not"] if w.startswith("recovery: ")]
-        check(rc == 1 and not rep["matches"] and [g.split(" in sample.csv")[0] for g in got] == want
-              and rep["recovery"]["new_pid"] == 200 and "T-VCORE" in rep["recovery"]["label"],
-              f"F2b: {tag}: matches no, exactly {len(want)} recovery reason(s) named, still T-VCORE reported-only ({rc}, {got})", out)
-    # The reviewer's own shape: `at` and `last_frame` blank on every core
-    # row, old and new (round-3 re-review, sample.csv core-recovery probe).
-    p = core_spin(os.path.join(d, "cs-blank-all"))
-    rewrite(os.path.join(p, "cases", "idle", "sample.csv"),
-            lambda t: "".join(",".join(r[:6] + ["", ""] + r[8:]) + "\n" if r[1] == "vid" else ",".join(r) + "\n"
-                              for r in csv.reader(t.splitlines())))
-    rc, out = run(p, "--json", os.path.join(d, "cs-blank.json"))
-    rep = json.load(open(os.path.join(d, "cs-blank.json")))
-    check(rc == 1 and not rep["matches"] and any(w.startswith(beat) for w in rep["why_not"]) and any(w.startswith(frame) for w in rep["why_not"]),
-          f"F2b: the reviewer's blank sample.csv: matches no, heartbeat and frame named ({rep['why_not']})", out)
+    p = core_spin(os.path.join(d, "cs-no-frame"), last_frame=False)
+    rc, out = run(p, "--json", os.path.join(d, "cs-no-frame.json"))
+    rep = json.load(open(os.path.join(d, "cs-no-frame.json")))
+    got = [w for w in rep["why_not"] if w.startswith("recovery: ")]
+    check(rc == 1 and len(got) == 1 and got[0].startswith("recovery: no frame of the new core") and rep["recovery"]["new_pid"] == 200
+          and rep["recovery"]["first_heartbeat_ms"] == 194.0 and "T-VCORE" in rep["recovery"]["label"],
+          f"F2b: no frame: matches no, only the frame named, the heartbeat kept, still T-VCORE reported-only ({rc}, {got})", out)
 
 
 def test_runs(d):
@@ -675,7 +1084,7 @@ def test_runs(d):
     # No fault.txt: no trigger time.
     p = build(os.path.join(d, "no-fault-txt"), fault="core:mix:sleep:500", journal=sleep_j, omit=("fault.txt",))
     rc, out = run(p)
-    check(rc == 1 and "the trigger time (fault.txt)" in out, "no fault.txt: the trigger time unavailable, matches no")
+    check(rc == 1 and "fault.txt: missing" in out, "no fault.txt: the fault's record unavailable, matches no")
     # Spin 150: SIGXCPU, ran, no kill: yes; with a kill: no.
     j150 = [core(TRIG + 5 * MS, armed("spin:150", "notele-cap")), core(TRIG + 106 * MS, XCPU_CORE),
             core(TRIG + 400 * MS, f"fault: ran spin 150 ms on notele-cap: start_ns {TRIG + 6 * MS} end_ns {TRIG + 156 * MS}")]
@@ -716,8 +1125,7 @@ def test_runs(d):
                     core(TRIG + 1500 * MS, "state incomplete - policy rtkit, required; 3 granted, 1 refused (ndir:conn tid 77 refused)"),
                     core(TRIG + 61_500 * MS, "state incomplete - reminder, for 60 s: policy rtkit, required; 3 granted, 1 refused (ndir:conn tid 77 refused)"),
                     ren(TRIG + 1600 * MS, "state complete - policy rtkit, required; 3 granted")]
-    p = build(os.path.join(d, "states"), journal=jw, sample=vid, state=st,
-              watchdog="label=idle-start\nNRestarts=2\nWatchdogUSec=3s\n\nlabel=idle-end\nNRestarts=3\nWatchdogUSec=3s\n")
+    p = build(os.path.join(d, "states"), journal=jw, sample=vid, state=st, watchdog=watchdog_txt(2, 3))
     rc, out = run(p, "--json", os.path.join(d, "st.json"))
     rep = json.load(open(os.path.join(d, "st.json")))
     tr = [(t["state"], t["take_block"]) for t in rep["rt_state"]["transitions"]]
@@ -766,9 +1174,10 @@ def test_runs(d):
     check({x["source"] for x in n["refused"]} == {"rt-state.jsonl", "journal"} and "refused: ndisrc:src tid 22" in out,
           "reconnect: refusals from the state and the journal")
     check("window" in rep["control_latency"] and rep["control_latency"]["window"]["n"] == 600, "no fault: control latency over the whole window")
-    p = build(os.path.join(d, "reconnect-bad"), fault=None, reconnect={"at_s": 20})
+    p = reconnect_run(os.path.join(d, "reconnect-bad"))
+    rewrite(idle(p, "ndi-reconnect.txt"), lambda t: "at_s=20\n")
     rc, out = run(p)
-    check(rc == 1 and "no stop or start time" in out and "matches: no" in out,
+    check(rc == 1 and "ndi-reconnect.txt: unusable (the file: no gap_s)" in out and "matches: no" in out,
           f"reconnect without times: malformed evidence, matches no (rc {rc})", out)
     # The reviewer's reproduction (F2): a reconnect the manifest asked for
     # without its record never matches, through the real CLI.
@@ -776,8 +1185,8 @@ def test_runs(d):
     rc, out = run(p, "--json", os.path.join(d, "rcm.json"))
     rep = json.load(open(os.path.join(d, "rcm.json")))
     check(rc == 1 and not rep["matches"] and rep["ndi_reconnect"] is None
-          and "ndi-reconnect.txt (the manifest asked for a reconnect)" in rep["why_not"]
-          and "ndi-reconnect.txt (the manifest asked" in out and "matches: no" in out,
+          and "ndi-reconnect.txt: missing (the manifest asked for a reconnect)" in rep["why_not"]
+          and "ndi-reconnect.txt: missing (the manifest asked" in out and "matches: no" in out,
           f"a reconnect the manifest asked for without its record: matches no, exit 1, why named (rc {rc}, {rep['why_not']})", out)
 
     # F2: every case's required evidence, missing or holding nothing, makes
@@ -797,7 +1206,8 @@ def test_runs(d):
             ("latency-empty", {"latency": []}, "control-latency.csv: no /health sample in the idle window"),
             ("latency-outside", {"latency": [[W1 + 5000 * MS, "2.0", 200]]}, "control-latency.csv: no /health sample"),
             ("latency-garbled", {"latency": [[W0 + MS, "x", 200]]}, "control-latency.csv: 1 of 1 lines unusable"),
-            ("watchdog-garbled", {"watchdog": "label=idle-start\nWatchdogUSec=3s\n"}, "supervisor-watchdog.txt has no NRestarts"),
+            ("watchdog-garbled", {"watchdog": "label=idle-start\nWatchdogUSec=3s\n"},
+             "supervisor-watchdog.txt: unusable (the block at line 1: no mono_ns)"),
             ("state-empty", {"state": []}, "rt-state.jsonl: empty"),
             ("threads-empty", {"threads": []}, "rt-threads.csv: no typed thread class sample of notele-video in the idle window")):
         p = build(os.path.join(d, f"ev-{key}"), **sleep_ok, **kw)
@@ -809,7 +1219,7 @@ def test_runs(d):
     p = build(os.path.join(d, "ev-core-norec"), journal=journal)
     rc, out = run(p, "--json", os.path.join(d, "ev-core-norec.json"))
     rep = json.load(open(os.path.join(d, "ev-core-norec.json")))
-    check(rc == 1 and any(w.startswith("recovery: no sample.csv") for w in rep["why_not"]),
+    check(rc == 1 and any(w.startswith("recovery: sample.csv: missing") for w in rep["why_not"]),
           f"F2: a core kill without its recovery evidence: matches no ({rep['why_not']})", out)
 
     # rt-sched.csv deltas.
@@ -834,7 +1244,8 @@ def test_runs(d):
     check(p.returncode == 2, "a bad flag: exit 2")
     p = build(os.path.join(d, "badspec"), fault="core:zz:spin:1", journal=[])
     rc, out = run(p)
-    check(rc == 1 and "not a fault spec" in out, "a bad spec in fault.txt: said so, matches no")
+    check(rc == 1 and "fault.txt: unusable (the file: thread 'zz' is not one of" in out,
+          "a bad spec in fault.txt: the record unusable, said so, matches no", out)
 
 
 def test_summary_note(d):
@@ -1083,39 +1494,66 @@ def test_qual(d):
     rc, out, calls, summ, js = qual(os.path.join(d, "q-rc-missing"), "--only", "ndi-reconnect")
     cs = js.get("cases") or [{}]
     check(rc == 1 and cs[0].get("matches") is False and cs[0].get("report_exit") == 1
-          and "why not: ndi-reconnect.txt (the manifest asked for a reconnect)" in summ,
+          and "why not: ndi-reconnect.txt: missing (the manifest asked for a reconnect)" in summ,
           f"rt-fault-qual: a reconnect case without ndi-reconnect.txt: not matched, exit 1 ({rc})", summ)
     fixture("reconnect", lambda r: build(r, fault=None, reconnect={"at_s": 20, "gap_s": 5, "stop_ns": stop, "start_ns": start,
                                                                                   "sending_ns": start + 1500 * MS}))
     rc, out, calls, summ, js = qual(os.path.join(d, "q-rc-ok"), "--only", "ndi-reconnect")
     check(rc == 0 and (js.get("cases") or [{}])[0].get("matches") is True and "--ndi-reconnect-at-s 20" in calls,
           f"rt-fault-qual: the reconnect case with its record: matches, exit 0 ({rc})", summ + out)
-    # Round-3 re-review F2a/F2b through the matrix (only crash-test.sh,
-    # the hardware run, stubbed): the intact run matches; each damaged
-    # source alone is not a matched case, its reason in the summary.
-    fixture("core_mix_sleep_500", sleep_run)
-    rc, out, calls, summ, js = qual(os.path.join(d, "q-ev-ok"), "--only", "core-sleep")
-    check(rc == 0 and (js.get("cases") or [{}])[0].get("matches") is True,
-          f"rt-fault-qual F2a: the intact sleep run matches, exit 0 ({rc})", summ + out)
-    for tag in F2A:
-        def mk(r, tag=tag):
-            sleep_run(r)
-            damage(r, tag)
-        fixture("core_mix_sleep_500", mk)
-        rc, out, calls, summ, js = qual(os.path.join(d, f"q-ev-{tag}"), "--only", "core-sleep")
-        cs = (js.get("cases") or [{}])[0]
-        check(rc == 1 and cs.get("matches") is False and cs.get("report_exit") == 1
-              and any(F2A[tag][2] in w for w in cs.get("why_not") or []) and "why not: " in summ,
-              f"rt-fault-qual F2a: {tag}: not matched, exit 1, named ({rc}, {cs.get('why_not')})", summ + out)
-    for tag, kw in (("no-frame", {"last_frame": False}), ("no-beat", {"at": False}), ("neither", {"at": False, "last_frame": False}), ("ok", {})):
-        fixture("core_mix_spin_300", lambda r, kw=kw: core_spin(r, **kw))
-        rc, out, calls, summ, js = qual(os.path.join(d, f"q-cs-{tag}"), "--only", "core-spin")
-        cs = (js.get("cases") or [{}])[0]
-        want_ok = tag == "ok"
-        check(rc == (0 if want_ok else 1) and cs.get("matches") is want_ok
-              and (want_ok or any(w.startswith("recovery: no ") for w in cs.get("why_not") or [])),
-              f"rt-fault-qual F2b: core spin {tag}: {'matches' if want_ok else 'not matched, the recovery field named'} ({rc}, {cs.get('why_not')})",
-              summ + out)
+    # Round-3 and round-4 re-reviews F2a/F2b through the matrix (only
+    # crash-test.sh, the hardware run, stubbed): the intact runs match;
+    # every reviewer variant and every generated field case is what the
+    # CLI gives. Six cases a matrix run, each its own fixture.
+    keys = ["render_spin_300", "core_mix_spin_300", "core_mix_sleep_500", "render_sleep_150", "core_mix_duty_90_30000", "reconnect"]
+    names = ["render-spin", "core-spin", "core-sleep", "render-sleep", "core-duty", "ndi-reconnect"]
+
+    def matrix(tag, makers):
+        """makers: up to six (label, maker(run)); per case, the matrix's
+        summary entry with the report JSON it wrote (notes, sched)."""
+        for key, (_label, mk) in zip(keys, makers):
+            fixture(key, mk)
+        qd = os.path.join(d, f"q-{tag}")
+        rc, out, calls, summ, js = qual(qd, "--only", ",".join(names[:len(makers)]))
+        cases = {}
+        for c in js.get("cases") or []:
+            rp = os.path.join(qd, c["case"], "rt-fault-report.json")
+            rep = json.load(open(rp)) if os.path.isfile(rp) else {}
+            cases[c["case"]] = dict(c, evidence_notes=rep.get("evidence_notes"), sched_unavailable=rep.get("sched_unavailable"))
+        return rc, out, summ, cases
+
+    fx_ok = [(b, (lambda r, b=b: BASES[b](r))) for b in ("render", "core-spin", "sleep", "full", "sleep", "reconnect")]
+    rc, out, summ, cases = matrix("ev-ok", fx_ok)
+    check(rc == 0 and len(cases) == 6 and all(c["matches"] for c in cases.values()),
+          f"rt-fault-qual F2a: the six intact runs match, exit 0 ({rc})", summ + out)
+    items = list(VARIANTS.items())
+    wrong = []
+    for k in range(0, len(items), 6):
+        batch = items[k:k + 6]
+        rc, out, summ, cases = matrix(f"var-{k}", [(tag, (lambda r, tag=tag: variant(r, tag))) for tag, _ in batch])
+        for name, (tag, (_b, _f, reason)) in zip(names, batch):
+            c = cases.get(name, {})
+            if not (c.get("matches") is False and c.get("report_exit") == 1 and any(reason in w for w in c.get("why_not") or [])):
+                wrong.append(f"{tag}: {c.get('report_exit')}, {c.get('why_not')}")
+        if rc != 1:
+            wrong.append(f"batch {k}: matrix exit {rc}")
+    check(not wrong, f"rt-fault-qual F2a: all {len(items)} reviewer variants not matched, exit 1, reason named ({len(wrong)} wrong)", "\n".join(wrong))
+    gen = generated_cases()
+    wrong = []
+    for k in range(0, len(gen), 6):
+        batch = gen[k:k + 6]
+
+        def mk(r, base, dmg):
+            BASES[base](r)
+            dmg(r)
+        rc, out, summ, cases = matrix(f"gen-{k}", [(g[0], (lambda r, g=g: mk(r, g[1], g[4]))) for g in batch])
+        for name, (tag, _base, spec_name, where, _dmg, field) in zip(names, batch):
+            c = cases.get(name, {})
+            rep = {"matches": c.get("matches"), "why_not": c.get("why_not") or [], "evidence_notes": c.get("evidence_notes") or [],
+                   "sched_unavailable": c.get("sched_unavailable")}
+            if not expect_generated(rep, c.get("report_exit"), spec_name, where, field, tag.rsplit(" ", 1)[1]):
+                wrong.append(f"{tag}: {c.get('report_exit')}, {c.get('why_not')}")
+    check(not wrong, f"rt-fault-qual F2a: all {len(gen)} generated field cases as the CLI ({len(wrong)} wrong)", "\n".join(wrong[:20]))
     os.makedirs(os.path.join(d, "q-full"))
     open(os.path.join(d, "q-full", "x"), "w").write("x")
     rc, *_ = qual(os.path.join(d, "q-full"))
