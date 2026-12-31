@@ -36,7 +36,7 @@ M4  M1-01 ─ M4-01* ─ M4-02* ─┬─ M4-04* (needs M2-12, M3-07) ─ M4-05*
     M2-07, M4-05, M4-07, M5-10 ─ M4-12* (locked camera live over NDI: the first live floor logo)
 M5  M4-02, M2-12 ─ M5-10* control core ─ M5-01 ─ M5-02 ─ M5-03 ─ M5-04..M5-08 ─ M5-09 (M5 tag);  M5-00 (design, done)
 M6  M6-01 ─ M6-02 ─ M6-03 ─ M6-04 ─ M6-05 (v1.0 tag);  M4-12 ─ M6-06* first-use runbook ─ M6-04
-MB  baseball (approved 2026-12-30, D-072): MB-06a motion models ─ MB-06p deployment rehearsal;  MB-01 planes ─ MB-02 presets ─ MB-03a synth ─ MB-04 calibration ─ MB-04r registration ─ MB-05 zone box (+ MB-05d design) ─ MB-07 zone live (needs M4-12)
+MB  baseball (approved 2026-12-30, D-072): MB-06a motion models ─ MB-06p deployment rehearsal;  MB-01 planes ─ MB-02 presets ─ MB-03a synth ─ MB-04 calibration ─ MB-04r registration ─ MB-05 zone box (MB-05d design, done) ─ MB-07 zone live (needs M4-12)
     MB-06 deployment clips (first real measurement, ~2027-02-01) ─ real rows of MB-04, MB-04r, MB-05;  MB-03b ─ MB-08 backstop logo (needs M2-15) ─ MB-09 mound logo;  MB-10 pitch dot (optional, not February)
 ```
 
@@ -536,9 +536,9 @@ Headings only.
 
 **MB-00 Baseball plan and design (docs)** (cards MB-00 and MB-00r; D-072)
 - Outcome: docs/RESEARCH.md §8, this section, docs/SPEC.md §21 and docs/ACCEPTANCE.md §11, DECISIONS D-072, and the RUNBOOK baseball sections; no code. MB-00r revises them for Caleb's answers to Q23, Q24 and Q25.
-- Accept: Rayleigh's review; Caleb's approval (given 2026-12-30) and his answer to revised Q22.
+- Accept: Rayleigh's review; Caleb's approval (given 2026-12-30) and his answer to revised Q22 (given 2026-12-30: 3 in, D-078).
 - Prove: `bash scripts/check-hygiene.sh`; the docs-only diff (`git diff --stat origin/main`).
-- After: the baseball research report (2026-12-30). Lane: eng. **Caleb: revised Q22.**
+- After: the baseball research report (2026-12-30). Lane: eng. Caleb: — (revised Q22 answered 2026-12-30, D-078).
 
 **MB-06a Operated-camera motion models and the camera-motion report** (tools; synthetic; ACCEPTANCE §11.1, §11.4)
 - Outcome:
@@ -592,7 +592,7 @@ Headings only.
   - **Markings.** Home plate (front edge, sides, the two back edges); the pitcher's plate on the mound-table plane; the batter's boxes and the catcher's box (`verify = false`: chalk wears during play); foul lines; bases.
   - **Planes.** The plate's front plane, the mound table, the front slope and the nominal back slope (about 9°, `inferred`), each with the base direction, tilt and visible side of the SPEC §21.2 table. The table is at tilt 0 and 10 in up, carrying the pitcher's plate; the front slope falls toward home and the back slope toward centre field. The NCAA mound centre is `inferred` and flagged. The NCAA catcher's box is a parameter, with no default borrowed from another book.
   - **The zone.** An outline rule graphic on the plate's front plane, `over_all`. Its bottom and top are at 27 % and 53.5 % of state `batter_height` plus trims, and its width is the plate's front edge plus a `choice` edge margin (default 0). It is visible only once a batter is set, with trim and reset actions.
-  - **Limits.** `[gate] wrong_limit = 3 in`, and the zone's `wrong_limit = 1.5 in` (Caleb, Q22), commented as pending revised Q22.
+  - **Limits.** `[gate] wrong_limit = 3 in`, and the zone's own `wrong_limit`: 1.5 in (Caleb, Q22) when MB-02 merged, **3 in since Caleb's answer to revised Q22** (2026-12-30, D-078), reviewed on the deployment clips' numbers.
   - Nothing that is a venue value (backstop distance, pad height, net, cut lines) is sport data.
 - Accept:
   - unit tests check every RESEARCH §8.2 value per preset, including the computed plate depth (17 in, within 0.01 in) and the table and slope positions;
@@ -601,7 +601,7 @@ Headings only.
   - `lint-sport` clean.
 - Prove: `cargo test -p notele-core sport::baseball`; `cargo run -p notele-tools -- sport check --preset ncaa --preset nfhs --preset mlb data/sports/baseball.toml`.
 - Crates / SPEC: data/sports, core (tests only) / §9.3, §21.3; RESEARCH §8.
-- After: MB-01. Lane: eng. Effort: about 2 to 3 eng-days. Caleb: revised Q22.
+- After: MB-01. Lane: eng. Effort: about 2 to 3 eng-days. Caleb: — (revised Q22 answered 2026-12-30: 3 in, D-078).
 
 **MB-03a Ballpark generator: geometry, light and the operated camera** (tools)
 - Outcome: `notele-tools synth` renders a ballpark from a baseball preset and a synthetic venue.
@@ -666,14 +666,14 @@ Headings only.
 - Crates / SPEC: core, render, tools (eval) / §7.6, §8.2 to §8.4, §21.4.
 - After: MB-04 (synthetic part). Lane: eng. Effort: about 7 eng-days (6 to 8), plus about 0.5 for the real rows. Caleb: —
 
-**MB-05d Zone operator controls: Companion button set and flow** (design)
+**MB-05d Zone operator controls: Companion button set and flow** (design) (**done**: Caleb approved rev 2, 2026-12-30, D-078)
 - Outcome: the design lead's approved layout for the zone, built on the API of SPEC §21.7:
   - show and hide per pitch;
   - batter preset select (by an opaque label);
   - top and bottom trims, and reset;
   - feedback: taken, shown, and why not, including "not registered" while the camera reframes.
-- Accept: Caleb approves the mockup.
-- After: MB-00 approved. Lane: **design (usopp)**. Caleb: review and approve.
+- Accept: Caleb approves the mockup. **Done:** Caleb approved the layout on 2026-12-30 ("approved") with every recommendation of its §8 (D-078 b); the approved design is `docs/design/ZONE-CONTROLS.md`, its 7 mockup pages `docs/design/img/mb05d-*.png`. Its proposals P1 to P11 are MB-05 inputs (MB-05 below).
+- After: MB-00 approved. Lane: **design (usopp)**. Caleb: — (approved).
 
 **MB-05 Strike-zone box, offline** (the first baseball graphic; SPEC §21.5, §21.7)
 - Outcome:
@@ -681,6 +681,18 @@ Headings only.
   - the zone taken and cleared, trimmed and re-sized through the API and the MB-05d button set;
   - `composite` of the zone on registered poses, on `SYN-BSB` and, after deployment, on the real CF clips;
   - a contact sheet, and the RUNBOOK steps for loading a lineup.
+- Inputs: the approved MB-05d design (`docs/design/ZONE-CONTROLS.md`, D-078). Caleb's answers to its §8 (2026-12-30, "approved"): **Q1** keys 8/16 act on the zone only, ALL OUT on page 2; **Q2** batters by order slot 1 to 9 plus NEXT/PREV, the lineup file mapping slots to opaque labels and heights; **Q3** the show's default is per pitch (IN, then OUT), the box left up for the whole at-bat still supported; **Q4** control remembers each preset's trims for the session and does not write them to the file (the P4 addition, sized here). Its proposals (§6), each accepted or answered by MB-05 with a recorded reason:
+  - **P1** reason codes: `not_registered` in the gate detail and cut word; `not_evidenced` as its own cut reason (or `error_too_large` plus an evidence detail); MB-04r states the code for a mount shift it detects (wanted: `camera_moved`). New `CutReason` values land with a `PROTOCOL_VERSION` bump.
+  - **P2** the lineup file convention (Q2): presets `away-1` to `away-9` and `home-1` to `home-9`, bench `away-b1` to `away-b12` and `home-b1` to `home-b12`, each with an opaque `label`, a `height` and optional trims; `GET /game/presets` returns them, `GET /game` the last applied.
+  - **P3** (Q2) sport state `batting` and actions `change_half`, `next_batter`, `prev_batter`; each team's place in the order is remembered, and a bench apply does not move it.
+  - **P4** actions `zone_trim {edge, in}` and `zone_trim_reset`, the trim range in the sport's state declaration, out of range answered 409 with nothing changed; **plus Q4's per-session trim memory per preset**.
+  - **P5** check that a show reload re-reads the presets file and keeps the zone's take state (or say which it does).
+  - **P6** `GET /channels/{ch}` reports the registered pose's state (registered with reference and inliers, moving, off framing, none).
+  - **P7** zone TAKE answers 409 `no_batter` with no preset or height set this half (or a default height, and NO BATTER becomes a warning only).
+  - **P8** a preset applied while the zone is on air goes out, resize, in; trims stay direct; an amber `zone_plate_check` alarm when the verifier holds the zone longer than about 3 s.
+  - **P9** `seq` and `now_ms` in `GET /graphics/{id}` for stale feedback, and optionally a flat per-graphic `key` object built in control in the design's §4.1 order.
+  - **P10** `graphic_held` is not raised for the zone held by not registered, frame counting or not evidenced until that has lasted 10 s.
+  - **P11** an amber `camera_moved` alarm whenever a graphic on the channel is cut `camera_moved`, taken or not.
 - Accept:
   - **Synthetic rows first:** T-ZONE (ACCEPTANCE §11.4) and T-WRONG (zone, 0 wrong frames) on `SYN-BSB-OPCAM` and `-GATEOFF`, with availability at 1.5 in and 3 in; the button set drives a recorded clip end to end in a scripted test; the SPEC §21.8 rules hold (review check).
   - **Real rows, after deployment** (the deployment clips, MB-04's and MB-04r's real parts): T-WRONG and T-REG on the real CF clips, availability per framing reported, and **Caleb's sign-off on the contact sheet**.
@@ -775,7 +787,7 @@ Headings only.
 | 5 | MB-03a generator, geometry, light, operated camera | 4 | MB-02, MB-06a | 18 | 02-22 | 02-03 |
 | 6 | MB-04 calibration without a survey (synthetic) | 5 | MB-03a | 23 | 03-08 | 02-11 |
 | 7 | MB-04r registration (synthetic) | 7 (6 to 8) | MB-04 synthetic part | 30 | 03-26 | 02-24 |
-| 8 | MB-05 zone box on synthetic ballparks (MB-05d alongside in the design lane) | 4 | MB-04r, MB-05d | 34 | **04-07** | 03-03 |
+| 8 | MB-05 zone box on synthetic ballparks (MB-05d done, D-078) | 4 | MB-04r, MB-05d | 34 | **04-07** | 03-03 |
 | 9 | MB-06 annotation (1.5) + MB-04 and MB-04r real parts (1.5) + MB-05's real rows | 3 | the deployment clips | 37 | **04-15** | 03-09 |
 | 10 | MB-07 zone live | 2.5 (2 to 3) + Caleb's run | MB-05, **M4-12 merged** | 39.5 | **04-22**, only if M4-12 has merged | 03-12 on paper; M4-12 would not be done with a fifth of the lane |
 | 11 | MB-03b generator, players, net and dirt | 4 | MB-03a | 43.5 | 05-04 | 03-19 |
@@ -803,7 +815,7 @@ Headings only.
 
 The riskiest **engineering** item is still the mound keyer (MB-09).
 
-**Second risk: the zone's limit.** Ground-only calibration supports about 3 in at a normal park, not 1.5 in (SPEC §21.4). At 1.5 in the box would show only on the tightest framings. That is revised Q22, below.
+**Second risk: the zone's limit.** Ground-only calibration supports about 3 in at a normal park, not 1.5 in (SPEC §21.4). At 1.5 in the box would show only on the tightest framings. Caleb answered revised Q22 on 2026-12-30: **3 in** (D-078), reviewed on the deployment clips' numbers. The risk left is that the real marking bias is worse than planned: then the box shows on fewer framings, and the gate keeps every wrong frame off air.
 
 ## Open questions for Caleb
 
@@ -862,7 +874,7 @@ D-002 keeps later phases off the board until Caleb approves. Recommendation: app
 **Q17. Counsel on US 11,979,620 before the floor logo airs.**
 The research rates this patent high for floor ads and recommends a counsel look before the floor-ad work (docs/RESEARCH.md §7.4). The design-around (D-032: geometric camera solve, no trained shot classifier gating the ad) is an engineering note, not a legal opinion. Recommendation: the engineering work goes ahead (it is offline and does not air anything); before M4-12's live run airs a logo outside a test, Caleb decides whether counsel looks at it.
 
-Q18 to Q26 come from the baseball plan (card MB-00, D-072; 2026-12-30). The card's Q1 to Q5 are Q18 to Q22 here. **Caleb answered all of them on 2026-12-30 and approved the milestone** (D-072 k). Q22 goes back to him as revised Q22, because of Q25's answer.
+Q18 to Q26 come from the baseball plan (card MB-00, D-072; 2026-12-30). The card's Q1 to Q5 are Q18 to Q22 here. **Caleb answered all of them on 2026-12-30 and approved the milestone** (D-072 k). Q22 went back to him as revised Q22, because of Q25's answer, and he answered it the same day: 3 in (D-078).
 
 **Q18. The first baseball graphic.** — **Answered: the default (Caleb, 2026-12-30).** **The strike-zone box first** (an over-everything overlay, no keyer, least risk), then the backstop logo, then the mound logo. The logo order is changed from the card's default (zone, then mound, then backstop): the backstop reuses M2-15's plate key on a solid pad, while the mound needs a keyer on dirt, the hardest in the plan.
 
@@ -874,7 +886,9 @@ Q18 to Q26 come from the baseball plan (card MB-00, D-072; 2026-12-30). The card
 
 **Q22. Wrong-graphic limits.** — **Answered: the default (Caleb, 2026-12-30), and re-checked: revised Q22 below.** **3 in** for the backstop and mound logos (as the court, D-036 a), and **1.5 in** for the zone box.
 
-**Revised Q22. The zone box's limit with ground-only calibration.** — **Pending Caleb.** Q25 removes the survey, so the zone's height is evidenced by ground markings alone. Computed on the CF geometry (SPEC §21.4; planning arithmetic, synthetic, to be re-checked by MB-04 and on the deployment clips):
+**Revised Q22. The zone box's limit with ground-only calibration.** — **Answered, Caleb 2026-12-30: 3 in** (D-078; D-072's update of 2026-12-31). The zone box's limit is 3 in, the same as the logos and the court, reviewed on the deployment clips' numbers; `data/sports/baseball.toml` carries it for every preset. Reports keep showing availability at both 1.5 in and 3 in until the deployment review. The question as it was put:
+
+Q25 removes the survey, so the zone's height is evidenced by ground markings alone. Computed on the CF geometry (SPEC §21.4; planning arithmetic, synthetic, to be re-checked by MB-04 and on the deployment clips):
 - The box's top has a published error (95 %) of about 0.4 to 1.0 in if the real markings are as clean as 0.5 px, and 0.8 to 1.5 in at the court's measured marking level.
 - A tight pitch shot (about 15 ft wide at the plate) gives the low end. A wide one (about 30 ft) gives the high end.
 - A box shows only while its published error is under a third of its limit.
@@ -884,7 +898,7 @@ Q18 to Q26 come from the baseball plan (card MB-00, D-072; 2026-12-30). The card
 | 1.5 in | only the tightest framings, and only if the markings turn out clean; it would rarely show at a normal park |
 | **3 in** (the logos' and the court's) | every framing at the clean level, and the tight-to-medium framings at the court's level |
 
-What a 3 in limit means on air: a box 17 in wide may sit up to 3 in high or low on a rare frame before the gate cuts it, about one ball diameter. **Recommendation: 3 in for the zone box**, reviewed on the deployment clips' numbers. The alternative is keeping 1.5 in and accepting a box that rarely shows. Until Caleb answers, the data keeps 1.5 in, and every report gives availability at both limits. **Reply "3 in" or "keep 1.5".**
+What a 3 in limit means on air: a box 17 in wide may sit up to 3 in high or low on a rare frame before the gate cuts it, about one ball diameter. **Recommendation: 3 in for the zone box**, reviewed on the deployment clips' numbers. The alternative is keeping 1.5 in and accepting a box that rarely shows. Until Caleb answers, the data keeps 1.5 in, and every report gives availability at both limits. **Reply "3 in" or "keep 1.5".** (Caleb replied "3 in", 2026-12-30.)
 
 **Q23. The CF pitch camera: locked or operated?** — **Answered (Caleb, 2026-12-30): "It is not a static hard locked camera."** The CF pitch camera is operated, so v1 cannot rest on one calibrated fixed pose per venue. The pose comes from re-registration against a small set of calibrated reference framings per venue (MB-04r, SPEC §21.4). Graphics show only on frames that register, and the camera operator works normally.
 
@@ -900,7 +914,7 @@ What a 3 in limit means on air: a box 17 in wide may sit up to 3 in high or low 
 - Each venue is calibrated from ordinary recordings plus the rule-book geometry. Optional extras are priors, never requirements.
 - The pad-height hull rule is replaced by a height rule that must pass on eight synthetic venues (SPEC §21.4, ACCEPTANCE §11.2a).
 - The pad and the mound slope are fitted from the image.
-- Only revised Q22 is left open by this answer.
+- Only revised Q22 was left open by this answer; Caleb answered it on 2026-12-30 (3 in, D-078).
 
 **Q26. Baseball's share of the engineering lane in January.** — **Answered: the default (Caleb, 2026-12-30).** **Half**, with basketball (M2-15, M2-07, M4-12) keeping priority. With the operated camera and the synthetic-first path:
 - at half the lane, the zone is proven offline on synthetic ballparks about 2027-04-07 and on the deployment clips about 04-15;

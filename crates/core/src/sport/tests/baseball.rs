@@ -852,7 +852,8 @@ fn zone_actions_trim_reset_and_stay_in_range() {
 }
 
 /// Hidden until a batter is set and after clearing; drawn over everything
-/// on the plate's front plane, gated at its own 1.5 in limit.
+/// on the plate's front plane, gated at its own limit: 3 in, the sport's
+/// (Caleb's answer to revised Q22, D-078), for every preset.
 #[test]
 fn the_zone_shows_only_with_a_batter_over_everything_at_its_limit() {
     for preset in PRESETS {
@@ -872,10 +873,10 @@ fn the_zone_shows_only_with_a_batter_over_everything_at_its_limit() {
             g.surface(),
             Some(SurfaceRef::Plane(PlaneId::new("plate_front").unwrap()))
         );
-        assert_eq!(g.wrong_limit_m, Some(1.5 * IN));
+        assert_eq!(g.wrong_limit_m, Some(3.0 * IN), "{preset}");
         assert_close(
             g.effective_limit_m(d.wrong_limit_m()),
-            1.5 * IN,
+            3.0 * IN,
             "zone limit",
         );
         let c = d.apply(&s, "clear_batter", &[]).unwrap();
@@ -924,9 +925,9 @@ fn citations_name_the_books_and_flag_the_low_confidence_values() {
     let d = load("ncaa", &[]);
     let sources: Vec<&str> = d.sources().iter().map(|s| s.id.as_str()).collect();
     assert_eq!(sources, ["decisions", "ncaa", "nfhs", "mlb"]);
-    for (name, value) in [
-        ("wrong_graphic_limit", 3.0 * IN),
-        ("zone_wrong_limit", 1.5 * IN),
+    for (name, value, rule) in [
+        ("wrong_graphic_limit", 3.0 * IN, "D-072 k (Q22)"),
+        ("zone_wrong_limit", 3.0 * IN, "D-078 (revised Q22)"),
     ] {
         let c = constant_info(&d, name);
         assert_eq!(c.basis, Some(Basis::Documented), "{name}");
@@ -934,18 +935,21 @@ fn citations_name_the_books_and_flag_the_low_confidence_values() {
             c.cite,
             Some(Citation {
                 source: "decisions".into(),
-                rule: "D-072 k (Q22)".into(),
+                rule: rule.into(),
             }),
             "{name}"
         );
         assert_eq!(c.value, Value::Length(value), "{name}");
     }
+    let note = constant_info(&d, "zone_wrong_limit")
+        .note
+        .as_deref()
+        .unwrap_or_default();
     assert!(
-        constant_info(&d, "zone_wrong_limit")
-            .note
-            .as_deref()
-            .is_some_and(|n| n.contains("PENDING revised Q22")),
-        "the zone limit is flagged pending"
+        note.contains("Caleb's answer to revised Q22")
+            && note.contains("deployment clips")
+            && !note.contains("PENDING"),
+        "the zone limit cites Caleb's answer and the deployment review: {note}"
     );
     for c in d.constants().iter().filter(|c| c.literal) {
         let basis = c.basis.unwrap_or_else(|| panic!("{} has no basis", c.name));
