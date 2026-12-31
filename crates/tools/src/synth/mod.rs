@@ -215,7 +215,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     let out = out.ok_or_else(|| format!("synth: --out <dir> is required\n{USAGE}"))?;
     // A court preset is a hardwood floor unless `--floor` says otherwise;
     // a hardwood floor is flat (SPEC §4.2), so a crown is refused.
-    if !floor_given && preset.starts_with(COURT_PREFIX) {
+    if !floor_given && crate::presets::family(&preset) == Some(crate::presets::Family::Court) {
         options.floor = FloorKind::Hardwood;
     }
     if options.floor == FloorKind::Hardwood {
@@ -285,14 +285,11 @@ impl SportRef {
     }
 }
 
-/// The court names of docs/SPEC.md §9.2: `bb-<preset>` is
-/// `data/sports/basketball.toml` loaded with that preset.
-const COURT_FILE: &str = "basketball";
-const COURT_PREFIX: &str = "bb-";
-
 /// Resolves `--preset`: a name under `data/sports/` of the workspace, a
-/// court name `bb-ncaa|bb-nfhs|bb-nba` (the basketball file with that
-/// preset, docs/SPEC.md §9.2), or a path to a `.toml` file. Returns
+/// prefixed name of [`crate::presets`] (`bb-ncaa|bb-nfhs|bb-nba`, the
+/// basketball file with that preset, docs/SPEC.md §9.2; `bsb-ncaa|bsb-nfhs|
+/// bsb-mlb`, the baseball file, card MB-03a), or a path to a `.toml` file.
+/// Returns
 /// `(display name, sport reference)`; the display name is what `clip.json`
 /// records as the preset.
 #[cfg(test)]
@@ -333,12 +330,13 @@ pub fn resolve_preset_with(
         ));
     }
     let root = crate::workspace::root()?;
-    let file = match preset.strip_prefix(COURT_PREFIX) {
-        Some(court) if !court.is_empty() => {
-            options.preset = Some(court.to_owned());
-            COURT_FILE
+    let file = match crate::presets::resolve(preset) {
+        Some(Ok((file, name))) => {
+            options.preset = Some(name.to_owned());
+            file
         }
-        _ => preset,
+        Some(Err(e)) => return Err(format!("synth: --preset {e}")),
+        None => preset,
     };
     let path = root.join("data/sports").join(format!("{file}.toml"));
     if !path.is_file() {
