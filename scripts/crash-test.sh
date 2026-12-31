@@ -787,7 +787,9 @@ cleanup() {
     kill -KILL "$snd_pid" 2> /dev/null || true
   fi
   [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
-  [ -n "$rt_sampler_pid" ] && kill "$rt_sampler_pid" 2> /dev/null || true
+  # ${...:-}: the loopdir selftest runs cleanup() with only the original
+  # variables set (set -u), so the RT sampler's may be unset there.
+  [ -n "${rt_sampler_pid:-}" ] && kill "$rt_sampler_pid" 2> /dev/null || true
   for p in $sys_pids; do kill "$p" 2> /dev/null || true; done
   # A process left frozen by a failed round.
   for p in $(pgrep -u "$uid" '^notele-' 2> /dev/null || true); do
