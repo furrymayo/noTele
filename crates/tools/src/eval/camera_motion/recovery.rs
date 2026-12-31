@@ -4,10 +4,12 @@
 //! **Range check** (a report, never an exit code): per judged row of the
 //! model file, the measured value, the range, the measurement margin and
 //! `inside`, `at_edge` (beyond `lo` or `hi` by no more than the margin),
-//! `outside` (beyond by more), `unmeasured` with the reason, or (the
-//! shimmer length below the patch side when the range reaches below it)
-//! `unresolved`, which does not count against `inside_every_range`
-//! (D-076 r). The margin
+//! `outside` (beyond by more) or `unmeasured` with the reason (no scale, no
+//! measure in this report, or the shimmer length below the patch side when
+//! the range reaches below it, with `below_px`; D-076 r), the verdict names
+//! of ACCEPTANCE §11.4. An `unmeasured` row does not count against
+//! `inside_every_range` and is listed, with its reason, in
+//! `ranges_unmeasured`. The margin
 //! is the quantity's recovery tolerance ([`tolerance`]) at the bound it
 //! crosses, 0 for a row without one: a clip made at a range's edge must not
 //! read outside on measurement noise. Reframe offsets, framing widths and
@@ -193,7 +195,7 @@ pub fn range_check(
     let mut rows = Vec::new();
     let mut left = Vec::new();
     let mut at_edge = Vec::new();
-    let mut unresolved = Vec::new();
+    let mut unmeasured = Vec::new();
     for p in &model.params {
         if !p.judged {
             continue;
@@ -312,10 +314,10 @@ pub fn range_check(
                     "measured": null,
                     "below_px": below,
                     "margin": null,
-                    "verdict": "unresolved",
+                    "verdict": "unmeasured",
                     "reason": format!("{}: L < {below:.0} px, and the range's lo {} px is below that", quantities::BELOW_RESOLUTION, p.lo),
                 });
-                unresolved.push(json!({ "key": key, "below_px": below, "range": [p.lo, p.hi] }));
+                unmeasured.push(json!({ "key": key, "reason": row["reason"], "below_px": below, "range": [p.lo, p.hi] }));
                 rows.push(row);
                 continue;
             }
@@ -365,6 +367,8 @@ pub fn range_check(
             left.push(brief);
         } else if row["verdict"] == "at_edge" {
             at_edge.push(brief);
+        } else if row["verdict"] == "unmeasured" {
+            unmeasured.push(json!({ "key": key, "reason": row["reason"], "range": [p.lo, p.hi] }));
         }
         rows.push(row);
     }
@@ -374,7 +378,7 @@ pub fn range_check(
         "inside_every_range": left.is_empty(),
         "ranges_left": left,
         "ranges_at_edge": at_edge,
-        "ranges_unresolved": unresolved,
+        "ranges_unmeasured": unmeasured,
     })
 }
 

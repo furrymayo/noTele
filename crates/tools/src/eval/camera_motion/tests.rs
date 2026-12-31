@@ -1281,12 +1281,12 @@ fn shimmer_length_below_the_patch_side_is_below_resolution() {
     assert_eq!(row["ok"], false, "{row}");
 }
 
-/// R6 (D-076 r): the range check's length row is `unresolved` (not counted
-/// against inside_every_range, listed in ranges_unresolved) when the
-/// reading is below resolution and the range reaches below it; with the
-/// range's lo at or above the resolution it is `outside`.
+/// R6 (D-076 r): the range check's length row is `unmeasured` (not counted
+/// against inside_every_range, listed in ranges_unmeasured with its reason)
+/// when the reading is below resolution and the range reaches below it;
+/// with the range's lo at or above the resolution it is `outside`.
 #[test]
-fn range_check_length_below_resolution_is_unresolved() {
+fn range_check_length_below_resolution_is_unmeasured() {
     let mut q = no_quantities();
     q.shimmer = Some(quantities::ShimmerFit {
         displacement_px: 0.75,
@@ -1300,9 +1300,16 @@ fn range_check_length_below_resolution_is_unresolved() {
     let model = OpcamModel::default_model().unwrap();
     let r = recovery::range_check(&model, &q, None, 9.0);
     let row = range_row(&r, "shimmer.correlation_px");
-    assert_eq!(row["verdict"], "unresolved", "{row}");
+    assert_eq!(row["verdict"], "unmeasured", "{row}");
     assert!(row["measured"].is_null());
-    assert_eq!(r["ranges_unresolved"][0]["key"], "shimmer.correlation_px");
+    let listed = |r: &serde_json::Value| {
+        r["ranges_unmeasured"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["key"] == "shimmer.correlation_px")
+    };
+    assert!(listed(&r), "{}", r["ranges_unmeasured"]);
     assert!(
         r["ranges_left"]
             .as_array()
@@ -1321,7 +1328,7 @@ fn range_check_length_below_resolution_is_unresolved() {
         range_row(&r, "shimmer.correlation_px")["verdict"],
         "outside"
     );
-    assert_eq!(r["ranges_unresolved"].as_array().unwrap().len(), 0);
+    assert!(!listed(&r), "{}", r["ranges_unmeasured"]);
 }
 
 /// PR #60 R7 F7 (D-076 s): turf seen at a grazing angle, as joint-worst's
@@ -1493,4 +1500,95 @@ fn a_returns_truth_is_the_realised_offset_between_the_measured_samples() {
         assert!((early.2 - want).abs() < 1e-12, "{} vs {want}", early.2);
         assert!((early.2 - d.zoom).abs() > 5e-4, "{} vs {}", early.2, d.zoom);
     }
+}
+
+/// PR #60 F8 (D-076 r): one name for a row the report does not measure,
+/// `unmeasured` (ACCEPTANCE §11.4), each with its reason: the shimmer length
+/// below resolution (with `below_px`) and a width without a scale are in one
+/// list, `ranges_unmeasured`, which holds exactly the rows of that verdict,
+/// and the clip's `range check:` line and the summary line beside each
+/// MANIFEST name them next to `inside every range`.
+#[test]
+fn unmeasured_rows_are_one_list_and_the_summaries_name_them() {
+    let mut q = no_quantities();
+    q.shimmer = Some(quantities::ShimmerFit {
+        displacement_px: 0.75,
+        correlation_px: 30.0,
+        resolution_px: 42.0,
+        bins: vec![],
+        patches: 100,
+        frames: 100,
+    });
+    q.shimmer_hz = Some(2.75);
+    q.batter_framings = vec![FramingStart {
+        group: 0,
+        hold: 0,
+        component: 0,
+        pose: Similarity::IDENTITY,
+        pitch: true,
+    }];
+    let model = OpcamModel::default_model().unwrap();
+    let r = recovery::range_check(&model, &q, None, 9.0);
+    assert!(!r.to_string().contains("unresolved"), "{r}");
+    let list = r["ranges_unmeasured"].as_array().unwrap();
+    let keys: Vec<&str> = list.iter().filter_map(|e| e["key"].as_str()).collect();
+    let rows: Vec<&str> = r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["verdict"] == "unmeasured")
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    assert_eq!(keys, rows);
+    let entry = |k: &str| list.iter().find(|e| e["key"] == k).unwrap();
+    let length = entry("shimmer.correlation_px");
+    assert_eq!(length["below_px"], 42.0, "{length}");
+    assert!(
+        length["reason"].as_str().unwrap().contains("L < 42 px"),
+        "{length}"
+    );
+    let width = entry("zoom.frame_width_ft");
+    assert!(
+        width["reason"].as_str().unwrap().starts_with("no scale"),
+        "{width}"
+    );
+    assert!(list.iter().all(|e| e["reason"].is_string()));
+    assert_eq!(r["inside_every_range"], true);
+
+    let text = clip_summary(&json!({ "range_check": r, "recovery": { "ran": false } }));
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("  range check:"))
+        .unwrap();
+    assert!(
+        line.starts_with(&format!(
+            "  range check: inside every range true (unmeasured: {}); left: []; at edge: []",
+            keys.join(", ")
+        )),
+        "{line}"
+    );
+    assert!(line.contains("zoom.frame_width_ft") && line.contains("shimmer.correlation_px"));
+
+    let root = json!({
+        "label": "synthetic", "input": "sweep", "recovery_ok": true,
+        "clips": [{
+            "path": "joint-worst", "recovery_ok": true, "inside_every_range": true,
+            "ranges_left": [], "ranges_at_edge": [{ "key": "zoom.step" }],
+            "ranges_unmeasured": [length],
+            "failed": [],
+        }, {
+            "path": "shake.amplitude_px/L2", "recovery_ok": true, "inside_every_range": true,
+            "ranges_left": [], "ranges_at_edge": [], "ranges_unmeasured": [], "failed": [],
+        }],
+    });
+    let summary = manifest_summary(&root);
+    let lines: Vec<&str> = summary.lines().collect();
+    assert_eq!(
+        lines[1],
+        "  joint-worst                  recovery ok   inside every range true (unmeasured: shimmer.correlation_px) outside [] at edge [\"zoom.step\"] failed []"
+    );
+    assert_eq!(
+        lines[2],
+        "  shake.amplitude_px/L2        recovery ok   inside every range true outside [] at edge [] failed []"
+    );
 }

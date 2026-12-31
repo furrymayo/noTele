@@ -253,7 +253,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                     "inside_every_range": r.json["range_check"]["inside_every_range"],
                     "ranges_left": r.json["range_check"]["ranges_left"],
                     "ranges_at_edge": r.json["range_check"]["ranges_at_edge"],
-                    "ranges_unresolved": r.json["range_check"]["ranges_unresolved"],
+                    "ranges_unmeasured": r.json["range_check"]["ranges_unmeasured"],
                     "recovery": r.json["recovery"]["rows"],
                     "failed": r.json["recovery"]["failed"],
                 }));
@@ -1228,11 +1228,11 @@ fn clip_summary(j: &Value) -> String {
         fmt_opt(&m["corrections"]["zoom_creep_pct_mean_abs"], 3),
     ));
     s.push_str(&format!(
-        "  range check: inside every range {}; left: {}; at edge: {}; unresolved: {}\n",
+        "  range check: inside every range {}{}; left: {}; at edge: {}\n",
         j["range_check"]["inside_every_range"],
+        unmeasured_note(&j["range_check"]["ranges_unmeasured"]),
         j["range_check"]["ranges_left"],
         j["range_check"]["ranges_at_edge"],
-        j["range_check"]["ranges_unresolved"]
     ));
     let r = &j["recovery"];
     if r["ran"].as_bool() == Some(true) {
@@ -1268,6 +1268,21 @@ fn clip_summary(j: &Value) -> String {
     s
 }
 
+/// ` (unmeasured: <key>, ...)` for the range check's `unmeasured` rows (no
+/// scale, no measure, or below resolution; each reason is in the JSON), or
+/// nothing: `inside every range` says nothing about a row not measured.
+fn unmeasured_note(list: &Value) -> String {
+    let keys: Vec<&str> = list
+        .as_array()
+        .map(|a| a.iter().filter_map(|r| r["key"].as_str()).collect())
+        .unwrap_or_default();
+    if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" (unmeasured: {})", keys.join(", "))
+    }
+}
+
 fn manifest_summary(root: &Value) -> String {
     let mut s = format!(
         "eval camera-motion [{}] {}: recovery {}\n",
@@ -1291,7 +1306,7 @@ fn manifest_summary(root: &Value) -> String {
     if let Some(clips) = root["clips"].as_array() {
         for c in clips {
             s.push_str(&format!(
-                "  {:<28} recovery {:<4} inside every range {} outside {:?} at edge {:?} failed {}\n",
+                "  {:<28} recovery {:<4} inside every range {}{} outside {:?} at edge {:?} failed {}\n",
                 c["path"].as_str().unwrap_or(""),
                 if c["recovery_ok"].as_bool() == Some(true) {
                     "ok"
@@ -1299,6 +1314,7 @@ fn manifest_summary(root: &Value) -> String {
                     "FAIL"
                 },
                 c["inside_every_range"],
+                unmeasured_note(&c["ranges_unmeasured"]),
                 keys(&c["ranges_left"]),
                 keys(&c["ranges_at_edge"]),
                 c["failed"]
