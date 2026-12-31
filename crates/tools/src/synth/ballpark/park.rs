@@ -15,7 +15,7 @@
 //! (`mound_skirt`): only the declared extents carry the sport's names. Skirt
 //! and sides carry no marking and no calibration point.
 
-use super::venue::{CutShape, FT, IN, Venue};
+use super::venue::{FT, IN, Venue};
 use crate::synth::coverage::{
     Bbox, Paint, PaintLayer, PaintPart, PaintSource, SpatialIndex, Xy, stripe_polygon,
 };
@@ -694,7 +694,6 @@ impl Park {
             .zip(&offsets_m)
             .map(|(n, o)| ((*n).to_owned(), o.0, o.1))
             .collect();
-        let _ = CutShape::Round;
         Ok(Park {
             venue,
             sport,

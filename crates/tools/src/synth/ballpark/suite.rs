@@ -170,7 +170,6 @@ pub fn apply_case(
     case: &str,
     spec: &mut ShotSpec,
     light: &mut Timeline,
-    park: &Park,
 ) -> Result<Expectation, String> {
     let on = "a pitch framing held, inside the sweep".to_owned();
     let mut gate = Expectation {
@@ -329,7 +328,6 @@ pub fn apply_case(
         }
         other => return Err(format!("synth suite SYN-BSB: no GATEOFF case '{other}'")),
     }
-    let _ = park;
     Ok(gate)
 }
 
@@ -584,12 +582,11 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
             if !axis_ok(axis) {
                 continue;
             }
-            let (batters, pattern, event) = match axis {
-                "lighting.dusk_min" => ("L,R,L,R,L,R", None, Event::Dusk),
-                "lighting.time_since_references_h" => ("L,R,L,R", None, Event::None),
-                _ => ("L,R,L,R", None, Event::Cloud),
+            let (batters, event) = match axis {
+                "lighting.dusk_min" => ("L,R,L,R,L,R", Event::Dusk),
+                "lighting.time_since_references_h" => ("L,R,L,R", Event::None),
+                _ => ("L,R,L,R", Event::Cloud),
             };
-            let _: Option<Pattern> = pattern;
             for &k in &o.levels {
                 let path = format!("SYN-BSB-OPCAM/{axis}/L{k}");
                 let mut m = with(

@@ -435,7 +435,7 @@ pub fn build(r: &Recipe) -> Result<Built, String> {
     };
     let mut light = light_timeline(r, &park, track_for_light.as_ref());
     let gate = match &r.case {
-        Some(c) => Some(super::suite::apply_case(c, &mut spec, &mut light, &park)?),
+        Some(c) => Some(super::suite::apply_case(c, &mut spec, &mut light)?),
         None => None,
     };
     let ref_cams = match spec.opcam.as_deref() {

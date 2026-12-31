@@ -636,7 +636,6 @@ fn shade_pixel(
     let mut acc = [0.0; 3];
     let mut sums: Vec<(usize, f64)> = Vec::new();
     let mut surface: Option<u8> = None;
-    let mut all_same = true;
     for a in 0..n {
         for b in 0..n {
             let u = px as f64 + (f64::from(a) + 0.5) / f64::from(n);
@@ -650,10 +649,8 @@ fn shade_pixel(
                 },
                 Some(h) => {
                     let id = if h.back { MIXED } else { h.surface };
-                    match surface {
-                        None => surface = Some(id),
-                        Some(s) if s != id => all_same = false,
-                        _ => {}
+                    if surface.is_none() {
+                        surface = Some(id);
                     }
                     let mut local: Vec<(usize, f64)> = Vec::new();
                     if !h.back {
@@ -678,23 +675,14 @@ fn shade_pixel(
                     shade_point(scene, sub, shading, &h, fp, &local)
                 }
             };
-            if hit.is_none() {
-                all_same = false;
-            }
             acc[0] += rgb[0] * inv;
             acc[1] += rgb[1] * inv;
             acc[2] += rgb[2] * inv;
         }
     }
     scratch.hits = sums;
-    let id = match surface {
-        Some(s) if all_same && s != MIXED => {
-            // One surface but an unusable footprint: still a mixed sample.
-            let _ = s;
-            MIXED
-        }
-        None => SKY,
-        _ => MIXED,
-    };
+    // A supersampled pixel is never one exact footprint: it is mixed (a
+    // crease, a silhouette or an unusable footprint), or sky.
+    let id = if surface.is_none() { SKY } else { MIXED };
     (acc, id)
 }

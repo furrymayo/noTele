@@ -102,8 +102,9 @@ impl Result2 {
     }
 }
 
-fn add(m: &mut Measurement, e: &mut Exclusions, err: Option<(f64, bool, f64)>) {
-    let _ = e;
+/// Tallies one section's result: `(error, wide, centre-line error)`, or
+/// zero coverage.
+fn add(m: &mut Measurement, err: Option<(f64, bool, f64)>) {
     match err {
         None => m.excluded.zero_coverage += 1,
         Some((e, false, _)) => {
@@ -212,7 +213,7 @@ pub fn measure_frame(park: &Park, cam: &CameraModel, clean: &FrameOut, y_plane: 
             if matches!(e, Some((_, true, _))) {
                 measured += 1;
             }
-            add(&mut extra, &mut Exclusions::default(), e);
+            add(&mut extra, e);
         }
         m.merge(&extra);
         // `merge` adds `stripes` from `extra` (0); keep the count above.
