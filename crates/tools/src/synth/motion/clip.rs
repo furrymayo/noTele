@@ -459,7 +459,7 @@ pub fn render_clip(
 }
 
 /// One frame's operated-camera truth.
-fn frame_truth(
+pub fn frame_truth(
     track: &Track,
     spec: &ShotSpec,
     n: u32,

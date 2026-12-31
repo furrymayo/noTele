@@ -72,7 +72,7 @@ use super::coverage::PaintSource;
 use super::raster::{CLEAN_PAINT_RGB, CLEAN_TURF_RGB, Scene, Touch, Window};
 use notele_core::camera::{CameraModel, Projection};
 use notele_core::field::{ArcBand, ArcSide, MarkingGeometry, Surface, SurfaceModel};
-use notele_core::geometry::{ImagePoint, SurfacePoint};
+use notele_core::geometry::{FieldPoint, ImagePoint, SurfacePoint};
 
 /// Count, max and root-mean-square of a non-negative error (mergeable).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -295,8 +295,16 @@ pub fn sections(
         match &marking.geometry {
             MarkingGeometry::Stripe { a, b, width_m } => {
                 *stripes += 1;
-                stripe_sections(
-                    cam, surface, window, k, *a, *b, *width_m, excluded, &mut out,
+                stripe_sections_on(
+                    cam,
+                    &|p| surface.point(p),
+                    window,
+                    k,
+                    *a,
+                    *b,
+                    *width_m,
+                    excluded,
+                    &mut out,
                 );
             }
             MarkingGeometry::Arc { .. } => {
@@ -322,11 +330,14 @@ fn in_window(window: &Window, p: ImagePoint) -> bool {
         && p.v < wy0 + f64::from(window.height)
 }
 
-/// The cross-sections of one stripe marking (see [`sections`]).
+/// The cross-sections of one stripe marking (see [`sections`]) whose
+/// surface coordinates `(x, y)` map to the field by `point`: the ground's
+/// `surface.point`, or a surface plane's `(u, v) -> point` (card MB-03a,
+/// the ballpark's plane markings).
 #[allow(clippy::too_many_arguments, reason = "one marking's context")]
-fn stripe_sections(
+pub fn stripe_sections_on(
     cam: &CameraModel,
-    surface: &SurfaceModel,
+    point: &dyn Fn(SurfacePoint) -> FieldPoint,
     window: &Window,
     k: usize,
     a: SurfacePoint,
@@ -337,7 +348,7 @@ fn stripe_sections(
 ) {
     {
         let seg = |u: f64| SurfacePoint::new(a.x + u * (b.x - a.x), a.y + u * (b.y - a.y));
-        let proj = |u: f64| cam.project(surface.point(seg(u)));
+        let proj = |u: f64| cam.project(point(seg(u)));
         // Field normal of the stripe (unit, in the surface plane).
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let len = dx.hypot(dy);
@@ -415,11 +426,11 @@ fn stripe_sections(
             };
             // Projected half width at this point.
             let sp = seg(u_star);
-            let q1 = cam.project(surface.point(SurfacePoint::new(
+            let q1 = cam.project(point(SurfacePoint::new(
                 sp.x + nf.0 * 0.5 * width_m,
                 sp.y + nf.1 * 0.5 * width_m,
             )));
-            let q2 = cam.project(surface.point(SurfacePoint::new(
+            let q2 = cam.project(point(SurfacePoint::new(
                 sp.x - nf.0 * 0.5 * width_m,
                 sp.y - nf.1 * 0.5 * width_m,
             )));
@@ -443,7 +454,7 @@ fn stripe_sections(
             for (e, side) in [1.0, -1.0].into_iter().enumerate() {
                 let proj_edge = |u: f64| {
                     let c = seg(u);
-                    cam.project(surface.point(SurfacePoint::new(
+                    cam.project(point(SurfacePoint::new(
                         c.x + side * nf.0 * 0.5 * width_m,
                         c.y + side * nf.1 * 0.5 * width_m,
                     )))

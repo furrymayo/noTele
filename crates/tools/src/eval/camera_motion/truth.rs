@@ -40,6 +40,9 @@ pub struct FrameTruth {
     pub shimmer_shift: [f64; 2],
     pub vs0: Option<Similarity>,
     pub ft_per_px: f64,
+    /// A ballpark clip's compressed game time since the references, s
+    /// (card MB-03a: `light.time_since_references_s`); `None` elsewhere.
+    pub since_refs_s: Option<f64>,
 }
 
 /// A synth clip's truth.
@@ -82,14 +85,21 @@ impl ClipTruth {
             height: clip["video"]["height"].as_u64().unwrap_or(0) as u32,
         };
         let occluders = op["occluders"].as_u64().unwrap_or(0) as u32;
-        let preset = model
-            .choice("geometry.preset")
-            .and_then(Value::as_str)
-            .unwrap_or("ncaa")
-            .to_owned();
-        let (_, sref) = crate::synth::resolve_preset_with(&preset, &[])?;
-        let sport = crate::synth::load_sport(&sref)?;
-        let (spec, _) = build_spec(&model, seed, raster, occluders, &sport)?;
+        let spec = if let Some(bp) = clip.get("ballpark") {
+            // A ballpark clip (card MB-03a): rebuilt from its recipe.
+            let r = crate::synth::ballpark::clip::Recipe::from_json(&bp["recipe"])
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            crate::synth::ballpark::clip::build(&r)?.spec
+        } else {
+            let preset = model
+                .choice("geometry.preset")
+                .and_then(Value::as_str)
+                .unwrap_or("ncaa")
+                .to_owned();
+            let (_, sref) = crate::synth::resolve_preset_with(&preset, &[])?;
+            let sport = crate::synth::load_sport(&sref)?;
+            build_spec(&model, seed, raster, occluders, &sport)?.0
+        };
         let file = dir.join("truth.jsonl");
         let f = std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let mut frames = Vec::new();
@@ -133,6 +143,7 @@ impl ClipTruth {
                 ],
                 vs0: sim_from_json(&o["motion_vs_frame0"]),
                 ft_per_px: o["plate_ft_per_px"].as_f64().unwrap_or(f64::NAN),
+                since_refs_s: v["light"]["time_since_references_s"].as_f64(),
             });
         }
         if frames.len() as u32 != spec.frames {

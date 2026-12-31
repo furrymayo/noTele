@@ -120,6 +120,14 @@ impl Geometry {
             plate[1] - m.num("geometry.distance_ft") * FT_M,
             m.num("geometry.height_ft") * FT_M,
         ];
+        Geometry::from_points(head, plate)
+    }
+
+    /// The geometry of a head at `head` looking at the plate point `plate`
+    /// (field metres; card MB-03a places the head in a ballpark this way):
+    /// the plate plane is perpendicular to the line of sight, `right`
+    /// horizontal and `up` completing it.
+    pub fn from_points(head: [f64; 3], plate: [f64; 3]) -> Geometry {
         let f = [plate[0] - head[0], plate[1] - head[1], plate[2] - head[2]];
         let slant_m = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
         let fwd = unit(f);
@@ -427,7 +435,18 @@ pub fn hand_index(h: &str) -> usize {
 impl Track {
     /// Builds the track of `m` (values in force) for a clip seed.
     pub fn build(m: &OpcamModel, seed: u64, raster: ImageSize) -> Result<Track, String> {
-        let geometry = Geometry::from_model(m);
+        Track::build_at(m, seed, raster, Geometry::from_model(m))
+    }
+
+    /// [`Track::build`] with the head and plate given (card MB-03a: the
+    /// ballpark's CF head). No draw depends on the geometry, so the
+    /// timeline, every draw and every adjustment are those of `build`.
+    pub fn build_at(
+        m: &OpcamModel,
+        seed: u64,
+        raster: ImageSize,
+        geometry: Geometry,
+    ) -> Result<Track, String> {
         let mut rng = draw_stream(seed, TRACK_STREAM);
         let v = |k: &str| m.value(k);
         let (pan, tilt) = (v("reframe.pan_offset_ft"), v("reframe.tilt_offset_ft"));

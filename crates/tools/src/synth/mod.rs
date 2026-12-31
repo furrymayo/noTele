@@ -18,6 +18,7 @@
 //! flags on one host and toolchain (D-022): rerunning reproduces the files
 //! bit for bit, and the thread count changes nothing.
 
+pub mod ballpark;
 pub mod colour;
 pub mod court;
 pub mod coverage;
@@ -47,6 +48,7 @@ use std::time::Instant;
 
 pub const USAGE: &str = "\
 synth --out <dir> [--preset ncaa|nfl|nfhs|toy|bb-ncaa|bb-nfhs|bb-nba|<file.toml>]
+      (a ballpark: synth --preset bsb-ncaa|bsb-nfhs|bsb-mlb ..., see synth --preset bsb-ncaa --help)
       [--param <name>=<value>]... [--seed <n>] [--frames <n>]
       [--motion static|pan|zoom|whip|mixed|sweep] [--occluders <n>] [--surface flat|crown[:<height_m>]]
       [--steps <n>] [--focal-range <LO:HI>] [--focal <px>] [--aim <X,Y>] [--extender <factor>]
@@ -539,6 +541,16 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         return Err(format!("synth: no arguments\n{USAGE}"));
     }
     match args[0].as_str() {
+        "suite" if args.get(1).is_some_and(|s| s == ballpark::suite::SUITE) => {
+            return ballpark::suite::main(&args[2..]);
+        }
+        "verify"
+            if args
+                .get(1)
+                .is_some_and(|p| ballpark::suite::is_manifest(Path::new(p))) =>
+        {
+            return verify_ballpark(&args[1..]);
+        }
         "suite" => return suite::main_suite(&args[1..]),
         "motion" => return motion::main(&args[1..]),
         "verify"
@@ -550,6 +562,24 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         }
         "verify" => return suite::main_verify(&args[1..]),
         _ => {}
+    }
+    // A baseball preset is the ballpark generator (card MB-03a); its
+    // `--motion cf-operated` is refused on every other preset.
+    let preset_arg = args
+        .windows(2)
+        .rev()
+        .find(|w| w[0] == "--preset")
+        .map(|w| w[1].as_str());
+    if preset_arg.and_then(crate::presets::family) == Some(crate::presets::Family::Ballpark) {
+        return ballpark::main(args);
+    }
+    if args
+        .windows(2)
+        .any(|w| w[0] == "--motion" && w[1] == "cf-operated")
+    {
+        return Err(format!(
+            "synth: --motion cf-operated needs a baseball preset (bsb-ncaa|bsb-nfhs|bsb-mlb)\n{USAGE}"
+        ));
     }
     let (a, edits) = parse_calibration(args)?;
     fileio::require_tools()?;
@@ -570,6 +600,34 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         &mut std::io::stderr(),
     )?;
     Ok(result.passes())
+}
+
+/// `synth verify <SYN-BSB manifest> [--regenerate --clip <id>] [--threads
+/// <n>]` (card MB-03a).
+fn verify_ballpark(args: &[String]) -> Result<bool, String> {
+    let path = Path::new(&args[0]);
+    let mut regenerate = false;
+    let mut clip = None;
+    let mut threads = 0usize;
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--regenerate" => regenerate = true,
+            "--clip" => clip = it.next().cloned(),
+            "--threads" => {
+                threads = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("synth verify: --threads needs a whole number")?
+            }
+            other => return Err(format!("synth verify: unexpected argument '{other}'")),
+        }
+    }
+    match (regenerate, clip) {
+        (true, Some(id)) => ballpark::suite::main_regenerate(path, &id, threads),
+        (true, None) => Err("synth verify --regenerate needs --clip <id>".into()),
+        (false, _) => ballpark::suite::main_verify(path),
+    }
 }
 
 /// Generates the clip, writes every output, measures and verifies it.
