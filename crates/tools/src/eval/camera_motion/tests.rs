@@ -733,3 +733,220 @@ fn end_to_end_synth_clip_and_its_h264_encode() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One synthetic clip's hold series from the generator's track (no
+/// render): per delivery hold its frames, 3 frames trimmed where a
+/// transition meets it (as the segmentation trims them; the first hold
+/// starts at frame 0 with the lead-in), aim offsets the correction plus the
+/// shake plus Gaussian matching noise of 0.05 px against the hold's first
+/// frame, ln scale from the creep. Returns the series, per hold the truth
+/// `(drift px, peak px/s, |creep| %)`, and the shake's RMS over the hold
+/// frames.
+type SyntheticHolds = (Vec<Option<HoldSeries>>, Vec<(f64, f64, f64)>, f64);
+
+fn synthetic_holds(m: &OpcamModel, seed: u64) -> SyntheticHolds {
+    use crate::synth::motion::track::{Phase, Track};
+    let track = Track::build(m, seed, notele_core::geometry::ImageSize::HD_1080).unwrap();
+    let dt = crate::synth::shot::frame_time_s(1);
+    let mut rng = draw_stream(seed, 77);
+    let mut gauss = || {
+        let (u1, u2) = (1.0 - rng.unit(), rng.unit());
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    };
+    let (mut series, mut truth) = (Vec::new(), Vec::new());
+    let (mut sq, mut n) = (0.0, 0usize);
+    for (i, s) in track.segs.iter().enumerate() {
+        if s.phase != Phase::Delivery {
+            continue;
+        }
+        let c = s.correction.unwrap();
+        let first = i == 0 || track.segs[i - 1].phase == Phase::LeadIn;
+        let a = if first && i <= 1 {
+            0.0
+        } else {
+            s.t0 + 3.0 * dt
+        };
+        let b = if i + 1 == track.segs.len() {
+            s.t1
+        } else {
+            s.t1 - 3.0 * dt
+        };
+        let frames: Vec<u32> = (0..track.frames())
+            .filter(|&f| {
+                let t = crate::synth::shot::frame_time_s(f);
+                t >= a - 1e-9 && t <= b + 1e-9
+            })
+            .collect();
+        let st0 = track.state(crate::synth::shot::frame_time_s(frames[0]));
+        let w0 = st0.base.width_ft;
+        let mut h = HoldSeries {
+            t: vec![],
+            x: vec![],
+            y: vec![],
+            ls: vec![],
+        };
+        for &f in &frames {
+            let t = crate::synth::shot::frame_time_s(f);
+            let st = track.state(t);
+            let px = |k: usize| {
+                st.correction_px[k] + st.shake_px[k] - st0.correction_px[k] - st0.shake_px[k]
+            };
+            h.t.push(t);
+            h.x.push(px(0) + 0.05 * gauss());
+            h.y.push(px(1) + 0.05 * gauss());
+            h.ls.push(-(st.base.width_ft / w0).ln() + 3e-5 * gauss());
+            sq += st.shake_px[0].powi(2) + st.shake_px[1].powi(2);
+            n += 1;
+        }
+        series.push(Some(h));
+        truth.push((c.drift_px, c.peak_px_s, 100.0 * c.creep.abs()));
+    }
+    (series, truth, (sq / n as f64).sqrt())
+}
+
+/// A realised model of the default timeline with these values (protected,
+/// as a swept axis is, unless there are more than two: joint-worst).
+fn motion_model(values: &[(&str, f64)]) -> OpcamModel {
+    let mut m = OpcamModel::default_model().unwrap();
+    for (k, v) in values {
+        m.set_value(k, *v).unwrap();
+    }
+    let protected: Vec<String> = if values.len() > 2 {
+        vec![]
+    } else {
+        values.iter().map(|(k, _)| (*k).to_owned()).collect()
+    };
+    crate::synth::motion::realise::realise(&m, &protected)
+        .unwrap()
+        .0
+}
+
+/// The joint hold fit on a synthetic clip: every hold's drift and peak
+/// rate within their recovery tolerances of that hold's truth, the shake
+/// amplitude within its tolerance and its frequency within `freq_rel` of f.
+/// Returns the failures and the worst errors as shares of their
+/// tolerances `[drift, rate, shake amplitude]` and of f (frequency).
+fn hold_fit_failures(values: &[(&str, f64)], seed: u64, freq_rel: f64) -> (Vec<String>, [f64; 4]) {
+    let m = motion_model(values);
+    let (series, truth, shake_true) = synthetic_holds(&m, seed);
+    let dt = crate::synth::shot::frame_time_s(1);
+    let freqs = quantities::freq_grid(0.5, (0.45 / dt).min(30.0), 0.05);
+    let fit = quantities::fit_holds(&series, &freqs);
+    let mut bad = Vec::new();
+    let mut worst = [0.0f64; 4];
+    let (mut sq, mut n) = (0.0, 0usize);
+    for (i, (f, t)) in fit.fits.iter().zip(&truth).enumerate() {
+        let Some(f) = f else {
+            bad.push(format!("hold {i}: no fit"));
+            continue;
+        };
+        let (d_tol, r_tol) = (1.0f64.max(0.1 * t.0), 3.0f64.max(0.15 * t.1));
+        worst[0] = worst[0].max((f.drift_px - t.0).abs() / d_tol);
+        worst[1] = worst[1].max((f.peak_px_s - t.1).abs() / r_tol);
+        if (f.drift_px - t.0).abs() > d_tol {
+            bad.push(format!("hold {i}: drift {:.3} vs {:.3}", f.drift_px, t.0));
+        }
+        if (f.peak_px_s - t.1).abs() > r_tol {
+            bad.push(format!("hold {i}: rate {:.3} vs {:.3}", f.peak_px_s, t.1));
+        }
+        for (x, y) in &f.shake {
+            sq += x * x + y * y;
+            n += 1;
+        }
+    }
+    let shake = (sq / n.max(1) as f64).sqrt();
+    worst[2] = (shake - shake_true).abs() / 0.15f64.max(0.15 * shake_true);
+    if (shake - shake_true).abs() > 0.15f64.max(0.15 * shake_true) {
+        bad.push(format!("shake {shake:.3} vs {shake_true:.3}"));
+    }
+    let f_true = m.value("shake.frequency_hz");
+    if shake_true >= 0.3 {
+        worst[3] = fit.band.map_or(1.0, |b| (b.2 - f_true).abs() / f_true);
+        match fit.band {
+            Some((_, _, hz)) if (hz - f_true).abs() <= freq_rel * f_true => {}
+            other => bad.push(format!("frequency {other:?} vs {f_true}")),
+        }
+    }
+    (bad, worst)
+}
+
+/// F2 (D-076 l): a mid correction (15 px at 20 px/s) with a 1.5 px shake
+/// at 1, 2 and 15 Hz: every hold's drift and rate, the shake amplitude and
+/// the frequency are recovered. The per-hold fit of b5d2eb5 gave a 1 Hz
+/// shake to the moves.
+#[test]
+fn hold_fit_separates_a_low_shake_from_the_correction() {
+    for f in [1.0, 2.0, 15.0] {
+        let (bad, _) = hold_fit_failures(
+            &[("shake.frequency_hz", f), ("shake.amplitude_px", 1.5)],
+            1,
+            0.15,
+        );
+        assert!(bad.is_empty(), "{f} Hz: {bad:?}");
+    }
+}
+
+/// The joint hold fit over the shake's whole range (1 to 15 Hz at 0 to 3 px,
+/// the rest at mid; two seeds) and joint-worst: every hold's drift and rate
+/// and the shake amplitude within their recovery tolerances, the frequency
+/// within 5 % (below the clip's resolution, 1 / span = 0.11 Hz on a 9 s
+/// clip, the three lines 0.1 f apart are not resolved at 1 Hz; elsewhere
+/// it reads within 1 %). Prints the worst errors. Ignored in a plain `cargo
+/// test` (about 10 s in release, minutes in debug); run with
+/// `cargo test --release -p notele-tools -- --ignored hold_fit_over_the_shake_range --nocapture`.
+#[test]
+#[ignore = "slow; cargo test --release -p notele-tools -- --ignored hold_fit_over_the_shake_range"]
+fn hold_fit_over_the_shake_range() {
+    let mut bad = Vec::new();
+    let mut worst: [(f64, String); 4] = Default::default();
+    let mut note = |w: [f64; 4], what: String| {
+        for (k, v) in w.iter().enumerate() {
+            if *v > worst[k].0 {
+                worst[k] = (*v, what.clone());
+            }
+        }
+    };
+    for f in [1.0, 1.5, 2.0, 3.0, 4.5, 6.0, 8.0, 11.5, 15.0] {
+        for a in [0.0, 0.75, 1.5, 2.25, 3.0] {
+            for seed in [1, 2] {
+                let (b, w) = hold_fit_failures(
+                    &[("shake.frequency_hz", f), ("shake.amplitude_px", a)],
+                    seed,
+                    0.05,
+                );
+                note(w, format!("{f} Hz {a} px seed {seed}"));
+                if !b.is_empty() {
+                    bad.push(format!("{f} Hz {a} px seed {seed}: {b:?}"));
+                }
+            }
+        }
+    }
+    let m = OpcamModel::default_model().unwrap();
+    let keys: Vec<String> = m
+        .params
+        .iter()
+        .filter(|p| p.rendered())
+        .map(|p| p.key())
+        .collect();
+    let jw: Vec<(&str, f64)> = keys
+        .iter()
+        .map(|k| (k.as_str(), m.param(k).map_or(0.0, |p| p.worst())))
+        .collect();
+    let (b, w) = hold_fit_failures(&jw, 1, 0.05);
+    note(w, "joint-worst".into());
+    if !b.is_empty() {
+        bad.push(format!("joint-worst: {b:?}"));
+    }
+    for (k, name) in [
+        "drift / tol",
+        "rate / tol",
+        "shake amplitude / tol",
+        "frequency / f",
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("worst {name}: {:.3} at {}", worst[k].0, worst[k].1);
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

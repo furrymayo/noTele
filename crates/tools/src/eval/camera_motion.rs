@@ -496,38 +496,16 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
         holds.iter().map(|h| hold_series(m, h)).collect();
     let max_hz = (0.45 / m.dt).min(30.0);
     let freqs = quantities::freq_grid(0.5, max_hz, 0.05);
-    // Shake: fit without the sinusoid, find the frequency, refit with it,
-    // and once more.
-    let mut fits: Vec<Option<HoldFit>> = series
+    // Corrections and shake: every hold's move and one shake over the clip,
+    // fitted jointly (quantities::fit_holds).
+    let plain: Vec<Option<HoldSeries>> = series
         .iter()
-        .map(|s| s.as_ref().and_then(|(s, _, _)| HoldFit::fit(s, None)))
+        .map(|s| s.as_ref().map(|(s, _, _)| s.clone()))
         .collect();
-    let spectrum = |fits: &[Option<HoldFit>]| {
-        let mut ser = Vec::new();
-        for (s, f) in series.iter().zip(fits) {
-            if let (Some((s, _, _)), Some(f)) = (s, f) {
-                ser.push((s.t.clone(), f.shake.iter().map(|v| v.0).collect::<Vec<_>>()));
-                ser.push((s.t.clone(), f.shake.iter().map(|v| v.1).collect::<Vec<_>>()));
-            }
-        }
-        quantities::periodogram(&ser, &freqs)
-    };
-    let mut power = spectrum(&fits);
-    let mut band = quantities::peak_band(&freqs, &power, 0.5);
-    for _ in 0..2 {
-        if let Some((lo, hi, _)) = band {
-            fits = series
-                .iter()
-                .map(|s| {
-                    s.as_ref()
-                        .and_then(|(s, _, _)| HoldFit::fit(s, Some((lo, hi))))
-                })
-                .collect();
-            power = spectrum(&fits);
-            band = quantities::peak_band(&freqs, &power, 0.5);
-        }
-    }
-    let hz = band.map(|b| b.2);
+    let clip_fit = quantities::fit_holds(&plain, &freqs);
+    let fits = clip_fit.fits;
+    let power = clip_fit.power;
+    let hz = clip_fit.band.map(|b| b.2);
     let (mut sq, mut cnt) = (0.0, 0usize);
     for f in fits.iter().flatten() {
         for (x, y) in &f.shake {

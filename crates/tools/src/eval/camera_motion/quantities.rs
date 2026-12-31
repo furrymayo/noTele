@@ -3,24 +3,22 @@
 //! segmentation and the patch residuals. Pure functions.
 //!
 //! **Holds.** A hold's frames are expressed against its first frame: the
-//! aim offset `(x, y)` (px, x right, y down) and `ln` of the scale. Per
-//! axis the hold is fitted with `c + D m((t - t0) / T) + a cos(w t) + b
-//! sin(w t)`, `m` the raised cosine clamped to [0, 1], `(t0, T)` shared by
-//! both axes and found by grid search (t0 from 0.25 s before the hold to its
-//! end, T from 0.25 s to the hold plus 0.5 s, at least 3/4 of the move
-//! inside the hold), plus sinusoids spread over the shake band (below).
-//! The move is kept only if it lowers the residual by at least
-//! [`MOVE_SIGNIFICANCE`] residual variances (else the drift is 0). The
-//! correction is the move: drift `|D|`, peak rate `pi |D| / (2 T)`. The scale is fitted with a ramp clamped to [0, 1] between two
-//! searched times (up to 0.2 s outside the hold): the creep is the ramp's
-//! whole width change. The shake
-//! is what the move leaves: `x - c - D m`, its RMS over the hold frames and
-//! its spectrum (a least-squares periodogram pooled over holds and axes:
-//! per frequency, the variance a sinusoid plus a constant explains). The
-//! shake band is the contiguous run about the periodogram's peak (above
-//! 0.5 Hz) where the power is at least half the peak; the dominant
-//! frequency is the band's power-weighted centroid. The band is found once
-//! without and then twice with the band's sinusoids in the fit.
+//! aim offset `(x, y)` (px, x right, y down) and `ln` of the scale. A
+//! clip's holds are fitted together ([`fit_holds`], D-076 l): per hold a
+//! constant and a raised-cosine move `D m((t - t0) / T)` (`m` clamped to
+//! [0, 1], `(t0, T)` shared by both axes, t0 from 0.25 s before the hold to
+//! its end, T from 0.25 s to the hold plus 0.5 s, at least 3/4 of the move
+//! inside the hold, then refined about the best), and the shake as lines:
+//! sinusoids of one phase over the whole clip shared by every hold, their
+//! frequencies found on the clip's coherent periodogram and refined. The
+//! move is kept only if it lowers the residual by at least
+//! [`MOVE_SIGNIFICANCE`] residual variances (else the drift is 0), a line
+//! by [`LINE_SIGNIFICANCE`]. The correction is the move: drift `|D|`, peak
+//! rate `pi |D| / (2 T)`. The scale is fitted with a ramp clamped to [0, 1]
+//! between two searched times (up to 0.2 s outside the hold): the creep is
+//! the ramp's whole width change. The shake is what the move leaves
+//! (`x - c - D m`), its RMS over the hold frames; its frequency is the
+//! power-weighted centroid of the lines.
 //!
 //! **Framings.** A framing group's pose is its first hold's fitted start
 //! (shake removed); widths and offsets between framings are measured
@@ -125,112 +123,102 @@ fn lsq(cols: &[Vec<f64>], v: &[f64]) -> Option<(Vec<f64>, f64)> {
     Some((beta, rss))
 }
 
+/// The best raised-cosine move of a hold's aim offsets `(x, y)` at times
+/// `t` (both axes share `t0` and `T`, found by grid search), and whether it
+/// earns its place: `(t0, T, kept)`.
+fn search_move(t: &[f64], x: &[f64], y: &[f64]) -> Option<(f64, f64, bool)> {
+    let n = t.len();
+    let (ta, tb) = (t[0], t[n - 1]);
+    let dur = tb - ta;
+    let dt = dur / (n - 1) as f64;
+    let ones = vec![1.0; n];
+    let mut best: Option<(f64, f64, f64)> = None;
+    let t0_steps = ((dur + 0.25) / dt).ceil() as usize + 1;
+    let t_steps = 40usize;
+    for i in 0..t0_steps {
+        let t0 = ta - 0.25 + i as f64 * dt;
+        for j in 0..t_steps {
+            let big_t =
+                MIN_MOVE_S * ((dur + 0.5) / MIN_MOVE_S).powf(j as f64 / (t_steps - 1) as f64);
+            // At least 3/4 of the move lies in the hold (no moves fitted
+            // to the window's edge).
+            if t0 < ta - 0.25 * big_t || t0 + big_t > tb + 0.25 * big_t {
+                continue;
+            }
+            let m: Vec<f64> = t.iter().map(|tk| raised((tk - t0) / big_t)).collect();
+            let cols = [ones.clone(), m];
+            let (_, rx) = lsq(&cols, x)?;
+            let (_, ry) = lsq(&cols, y)?;
+            let rss = rx + ry;
+            if best.is_none_or(|b| rss < b.0) {
+                best = Some((rss, t0, big_t));
+            }
+        }
+    }
+    let (rss_move, t0, big_t) = best?;
+    // The move must earn its place: the residual drop against no move at
+    // least MOVE_SIGNIFICANCE times the residual variance per sample.
+    let (_, rnx) = lsq(std::slice::from_ref(&ones), x)?;
+    let (_, rny) = lsq(std::slice::from_ref(&ones), y)?;
+    let dof = (2 * n).saturating_sub(4).max(1) as f64;
+    let var = rss_move / dof;
+    let kept = rnx + rny - rss_move >= MOVE_SIGNIFICANCE * var;
+    Some((t0, if kept { big_t } else { dur.max(MIN_MOVE_S) }, kept))
+}
+
+/// The creep of a hold: a clamped ramp of ln scale between two searched
+/// times; the creep is the ramp's whole width change.
+fn creep_fit(s: &HoldSeries) -> Option<(f64, (f64, f64, f64, f64))> {
+    let n = s.t.len();
+    let (ta, tb) = (s.t[0], s.t[n - 1]);
+    let dur = tb - ta;
+    let ones = vec![1.0; n];
+    let mut best_ls: Option<(f64, f64, f64, f64, f64)> = None;
+    let steps = 16usize;
+    for i in 0..=steps {
+        let t1 = ta - 0.2 + (dur + 0.2) * i as f64 / steps as f64;
+        for j in i + 1..=steps + 2 {
+            let t2 = ta - 0.2 + (dur + 0.4) * j as f64 / (steps + 2) as f64;
+            if t2 <= t1 + 1e-6 {
+                continue;
+            }
+            let r: Vec<f64> =
+                s.t.iter()
+                    .map(|t| ((t - t1) / (t2 - t1)).clamp(0.0, 1.0))
+                    .collect();
+            let (b, rss) = lsq(&[ones.clone(), r], &s.ls)?;
+            if best_ls.as_ref().is_none_or(|x| rss < x.0) {
+                best_ls = Some((rss, b[0], b[1], t1, t2));
+            }
+        }
+    }
+    let (_, l0, dl, t1, t2) = best_ls?;
+    // The fitted ramp's whole change: width ratio = 1 / scale ratio.
+    Some(((-dl).exp() - 1.0, (l0, dl, t1, t2)))
+}
+
 impl HoldFit {
-    /// Fits one hold; `band` (Hz) adds the shake: sinusoids spread over the
-    /// band at about one per `1 / duration` (at most 7).
-    pub fn fit(s: &HoldSeries, band: Option<(f64, f64)>) -> Option<HoldFit> {
-        let n = s.t.len();
-        if n < 8 {
-            return None;
-        }
-        let (ta, tb) = (s.t[0], s.t[n - 1]);
-        let dur = tb - ta;
-        let dt = dur / (n - 1) as f64;
-        let ones = vec![1.0; n];
-        let trig: Vec<Vec<f64>> = match band {
-            None => Vec::new(),
-            Some((lo, hi)) => {
-                let nf = (((hi - lo) * dur).ceil() as usize + 1).clamp(1, 7);
-                let mut cols = Vec::new();
-                for i in 0..nf {
-                    let f = if nf == 1 {
-                        0.5 * (lo + hi)
-                    } else {
-                        lo + (hi - lo) * i as f64 / (nf - 1) as f64
-                    };
-                    let w = 2.0 * PI * f;
-                    cols.push(s.t.iter().map(|t| (w * t).cos()).collect());
-                    cols.push(s.t.iter().map(|t| (w * t).sin()).collect());
-                }
-                cols
-            }
-        };
-        type Best = (f64, f64, f64, Vec<f64>, Vec<f64>);
-        let mut best: Option<Best> = None;
-        let t0_steps = ((dur + 0.25) / dt).ceil() as usize + 1;
-        let t_steps = 40usize;
-        for i in 0..t0_steps {
-            let t0 = ta - 0.25 + i as f64 * dt;
-            for j in 0..t_steps {
-                let big_t =
-                    MIN_MOVE_S * ((dur + 0.5) / MIN_MOVE_S).powf(j as f64 / (t_steps - 1) as f64);
-                // At least 3/4 of the move lies in the hold (no moves fitted
-                // to the window's edge).
-                if t0 < ta - 0.25 * big_t || t0 + big_t > tb + 0.25 * big_t {
-                    continue;
-                }
-                let m: Vec<f64> = s.t.iter().map(|t| raised((t - t0) / big_t)).collect();
-                let mut cols = vec![ones.clone(), m];
-                cols.extend(trig.iter().cloned());
-                let (bx, rx) = lsq(&cols, &s.x)?;
-                let (by, ry) = lsq(&cols, &s.y)?;
-                let rss = rx + ry;
-                if best.as_ref().is_none_or(|b| rss < b.0) {
-                    best = Some((rss, t0, big_t, bx, by));
-                }
-            }
-        }
-        let (rss_move, t0, mut big_t, mut bx, mut by) = best?;
-        // The move must earn its place: the residual drop against no move
-        // at least MOVE_SIGNIFICANCE times the residual variance per sample.
-        let mut null_cols = vec![ones.clone()];
-        null_cols.extend(trig.iter().cloned());
-        let (nx, rnx) = lsq(&null_cols, &s.x)?;
-        let (ny, rny) = lsq(&null_cols, &s.y)?;
-        let dof = (2 * n).saturating_sub(2 * (2 + trig.len())).max(1) as f64;
-        let var = rss_move / dof;
-        if rnx + rny - rss_move < MOVE_SIGNIFICANCE * var {
-            big_t = dur.max(MIN_MOVE_S);
-            bx = vec![nx[0], 0.0];
-            by = vec![ny[0], 0.0];
-        }
-        let d = (bx[1], by[1]);
+    /// A hold's fit from its move and its (shake-free) constants: the shake
+    /// is what the move leaves.
+    fn assemble(
+        s: &HoldSeries,
+        t0: f64,
+        big_t: f64,
+        c: (f64, f64),
+        d: (f64, f64),
+    ) -> Option<HoldFit> {
         let drift = d.0.hypot(d.1);
-        let shake = (0..n)
+        let shake = (0..s.t.len())
             .map(|k| {
                 let m = raised((s.t[k] - t0) / big_t);
-                (s.x[k] - bx[0] - bx[1] * m, s.y[k] - by[0] - by[1] * m)
+                (s.x[k] - c.0 - d.0 * m, s.y[k] - c.1 - d.1 * m)
             })
             .collect();
-        // Creep: a clamped ramp of ln scale between two searched times.
-        let mut best_ls: Option<(f64, f64, f64, f64, f64)> = None;
-        let steps = 16usize;
-        for i in 0..=steps {
-            let t1 = ta - 0.2 + (dur + 0.2) * i as f64 / steps as f64;
-            for j in i + 1..=steps + 2 {
-                let t2 = ta - 0.2 + (dur + 0.4) * j as f64 / (steps + 2) as f64;
-                if t2 <= t1 + 1e-6 {
-                    continue;
-                }
-                let r: Vec<f64> =
-                    s.t.iter()
-                        .map(|t| ((t - t1) / (t2 - t1)).clamp(0.0, 1.0))
-                        .collect();
-                let (b, rss) = lsq(&[ones.clone(), r], &s.ls)?;
-                if best_ls.as_ref().is_none_or(|x| rss < x.0) {
-                    best_ls = Some((rss, b[0], b[1], t1, t2));
-                }
-            }
-        }
-        let (_, l0, dl, t1, t2) = best_ls?;
-        // The fitted ramp's whole change (its ends may lie up to 0.2 s
-        // outside the hold, which the segmentation trims): width ratio = 1 /
-        // scale ratio.
-        let creep = (-dl).exp() - 1.0;
+        let (creep, ls_fit) = creep_fit(s)?;
         Some(HoldFit {
             t0,
             move_s: big_t,
-            c: (bx[0], by[0]),
+            c,
             d,
             drift_px: drift,
             peak_px_s: if big_t > 0.0 {
@@ -239,7 +227,7 @@ impl HoldFit {
                 0.0
             },
             creep,
-            ls_fit: (l0, dl, t1, t2),
+            ls_fit,
             shake,
         })
     }
@@ -324,29 +312,577 @@ pub fn peak_frequency(freqs: &[f64], power: &[f64], min_hz: f64) -> Option<f64> 
     Some(freqs[i] + off * (freqs[i + 1] - freqs[i]))
 }
 
-/// The band about the periodogram's peak (above `min_hz`) where the power
-/// stays at least half the peak, and its power-weighted centroid:
-/// `(lo, hi, centroid)`.
-pub fn peak_band(freqs: &[f64], power: &[f64], min_hz: f64) -> Option<(f64, f64, f64)> {
-    let (i, &p) = power
+/// The shake's lines lie within this factor of its strongest line's
+/// frequency (the band).
+pub const BAND_FACTOR: f64 = 1.25;
+/// A shake line is kept when it lowers the clip's residual by at least
+/// this many residual variances.
+pub const LINE_SIGNIFICANCE: f64 = 25.0;
+/// At most this many lines model a clip's shake.
+pub const MAX_SHAKE_LINES: usize = 16;
+/// The local search of [`fit_holds`] makes at most this many passes.
+pub const SHAKE_PASSES: usize = 40;
+/// A line's frequency is refined in steps of this, Hz.
+pub const LINE_STEP_HZ: f64 = 0.002;
+/// Lines stay at least this share of the clip's resolution (1 / span)
+/// apart: two lines closer than that are one line split in two, with
+/// large opposite amplitudes.
+pub const LINE_MIN_SEPARATION: f64 = 0.5;
+
+/// One hold's move and its columns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Move {
+    t0: f64,
+    big_t: f64,
+    kept: bool,
+}
+
+impl Move {
+    fn cols(&self, t: &[f64]) -> Vec<Vec<f64>> {
+        let mut c = vec![vec![1.0; t.len()]];
+        if self.kept {
+            c.push(
+                t.iter()
+                    .map(|tk| raised((tk - self.t0) / self.big_t))
+                    .collect(),
+            );
+        }
+        c
+    }
+}
+
+/// A clip's holds stacked: times, aim offsets and each hold's first row.
+struct Stack {
+    t: Vec<f64>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    offsets: Vec<usize>,
+}
+
+impl Stack {
+    fn new(series: &[&HoldSeries]) -> Stack {
+        let mut st = Stack {
+            t: Vec::new(),
+            x: Vec::new(),
+            y: Vec::new(),
+            offsets: Vec::new(),
+        };
+        for s in series {
+            st.offsets.push(st.t.len());
+            st.t.extend(&s.t);
+            st.x.extend(&s.x);
+            st.y.extend(&s.y);
+        }
+        st
+    }
+
+    /// Every hold's constant and move columns (hold `skip`'s move left
+    /// out), zero outside the hold.
+    fn hold_cols(
+        &self,
+        series: &[&HoldSeries],
+        moves: &[Move],
+        skip: Option<usize>,
+    ) -> Vec<Vec<f64>> {
+        let mut cols = Vec::new();
+        for (g, (s, m)) in series.iter().zip(moves).enumerate() {
+            for (ci, c) in m.cols(&s.t).into_iter().enumerate() {
+                if skip == Some(g) && ci == 1 {
+                    continue;
+                }
+                let mut col = vec![0.0; self.t.len()];
+                col[self.offsets[g]..self.offsets[g] + s.t.len()].copy_from_slice(&c);
+                cols.push(col);
+            }
+        }
+        cols
+    }
+
+    fn line_cols(&self, lines: &[f64]) -> Vec<Vec<f64>> {
+        let mut cols = Vec::new();
+        for &f in lines {
+            let w = 2.0 * PI * f;
+            cols.push(self.t.iter().map(|t| (w * t).cos()).collect());
+            cols.push(self.t.iter().map(|t| (w * t).sin()).collect());
+        }
+        cols
+    }
+}
+
+/// The variance (sum of squares over both axes) a clip-wide sinusoid at
+/// `f` explains in the residuals `rx`, `ry` of the orthonormal basis `q`.
+fn line_gain(q: &[Vec<f64>], rx: &[f64], ry: &[f64], t: &[f64], f: f64) -> f64 {
+    let w = 2.0 * PI * f;
+    let c = project_off(q, &t.iter().map(|t| (w * t).cos()).collect::<Vec<_>>());
+    let s = project_off(q, &t.iter().map(|t| (w * t).sin()).collect::<Vec<_>>());
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let a = [[dot(&c, &c), dot(&c, &s)], [dot(&c, &s), dot(&s, &s)]];
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    if det.abs() <= 1e-12 * (a[0][0] * a[1][1]).abs().max(1e-300) {
+        return 0.0;
+    }
+    let quad = |r: &[f64]| {
+        let b = [dot(&c, r), dot(&s, r)];
+        (a[1][1] * b[0] * b[0] - 2.0 * a[0][1] * b[0] * b[1] + a[0][0] * b[1] * b[1]) / det
+    };
+    (quad(rx) + quad(ry)).max(0.0)
+}
+
+/// The coherent periodogram of a clip's holds: per frequency, the
+/// variance a clip-wide sinusoid explains beyond each hold's constant and
+/// move, both axes, per frame.
+fn coherent_power(series: &[&HoldSeries], st: &Stack, moves: &[Move], freqs: &[f64]) -> Vec<f64> {
+    let q = basis(&st.hold_cols(series, moves, None));
+    let (rx, ry) = (project_off(&q, &st.x), project_off(&q, &st.y));
+    freqs
         .iter()
-        .enumerate()
-        .filter(|(i, _)| freqs[*i] >= min_hz)
-        .max_by(|a, b| a.1.total_cmp(b.1))?;
-    if p <= 0.0 {
-        return None;
+        .map(|&f| line_gain(&q, &rx, &ry, &st.t, f) / st.t.len().max(1) as f64)
+        .collect()
+}
+
+/// The lines' search (D-076 l): the shake as lines, frequencies on `freqs`
+/// (at or above 0.5 Hz; after the first, within [`BAND_FACTOR`] of it, at
+/// least [`LINE_MIN_SEPARATION`] / span from each other) refined in
+/// [`LINE_STEP_HZ`] steps within one grid step.
+struct Lines<'a> {
+    series: &'a [&'a HoldSeries],
+    st: &'a Stack,
+    freqs: &'a [f64],
+    step: f64,
+    sep: f64,
+    window: Option<(f64, f64)>,
+}
+
+impl Lines<'_> {
+    /// The residuals of every hold term and `lines`: basis, x, y and RSS.
+    fn residuals(&self, moves: &[Move], lines: &[f64]) -> (Vec<Vec<f64>>, Vec<f64>, Vec<f64>, f64) {
+        let mut cols = self.st.hold_cols(self.series, moves, None);
+        cols.extend(self.st.line_cols(lines));
+        let q = basis(&cols);
+        let (rx, ry) = (project_off(&q, &self.st.x), project_off(&q, &self.st.y));
+        let rss = rx.iter().chain(&ry).map(|v| v * v).sum();
+        (q, rx, ry, rss)
     }
-    let (mut a, mut b) = (i, i);
-    while a > 0 && freqs[a - 1] >= min_hz && power[a - 1] >= 0.5 * p {
-        a -= 1;
+
+    fn allowed(&self, f: f64, others: &[f64]) -> bool {
+        f >= 0.5
+            && self.window.is_none_or(|(a, b)| f >= a && f <= b)
+            && others.iter().all(|o| (f - o).abs() >= self.sep)
     }
-    while b + 1 < power.len() && power[b + 1] >= 0.5 * p {
-        b += 1;
+
+    /// The best frequency within one grid step of `at`: `(gain, f)`.
+    fn refine(
+        &self,
+        q: &[Vec<f64>],
+        rx: &[f64],
+        ry: &[f64],
+        at: f64,
+        others: &[f64],
+    ) -> (f64, f64) {
+        let k = (self.step / LINE_STEP_HZ).ceil() as i64;
+        let mut best = (line_gain(q, rx, ry, &self.st.t, at), at);
+        for i in -k..=k {
+            let f = at + i as f64 * LINE_STEP_HZ;
+            if !self.allowed(f, others) {
+                continue;
+            }
+            let g = line_gain(q, rx, ry, &self.st.t, f);
+            if g > best.0 {
+                best = (g, f);
+            }
+        }
+        best
     }
-    let (sw, sf) = (a..=b).fold((0.0, 0.0), |(sw, sf), k| {
-        (sw + power[k], sf + power[k] * freqs[k])
+
+    /// The strongest new line and its gain.
+    fn best_new(&self, moves: &[Move], lines: &[f64]) -> Option<(f64, f64, f64)> {
+        let (q, rx, ry, rss) = self.residuals(moves, lines);
+        let (_, f) = self
+            .freqs
+            .iter()
+            .filter(|&&f| self.allowed(f, lines))
+            .map(|&f| (line_gain(&q, &rx, &ry, &self.st.t, f), f))
+            .max_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (gain, f) = self.refine(&q, &rx, &ry, f, lines);
+        Some((gain, f, rss))
+    }
+
+    /// Each line's frequency refined with the others in the model.
+    fn refine_all(&self, moves: &[Move], lines: &mut [f64]) {
+        for i in 0..lines.len() {
+            let others: Vec<f64> = (0..lines.len())
+                .filter(|&j| j != i)
+                .map(|j| lines[j])
+                .collect();
+            let (q, rx, ry, _) = self.residuals(moves, &others);
+            lines[i] = self.refine(&q, &rx, &ry, lines[i], &others).1;
+        }
+    }
+
+    fn dof(&self, moves: &[Move], lines: &[f64]) -> f64 {
+        let p: usize =
+            moves.iter().map(|m| 1 + usize::from(m.kept)).sum::<usize>() + 2 * lines.len();
+        (2 * self.st.t.len()).saturating_sub(2 * p).max(1) as f64
+    }
+}
+
+/// The joint fit of a clip's holds: each hold's constant and move vector
+/// and one set of shake sinusoids shared by every hold, per axis. Returns
+/// per hold `(c, D)` and the fitted shake at every hold frame.
+type Joint = (
+    Vec<((f64, f64), (f64, f64))>,
+    Vec<Vec<(f64, f64)>>,
+    Vec<f64>,
+);
+
+fn joint_fit(series: &[&HoldSeries], moves: &[Move], trig_hz: &[f64]) -> Option<Joint> {
+    let total: usize = series.iter().map(|s| s.t.len()).sum();
+    let mut cols: Vec<Vec<f64>> = Vec::new();
+    let mut slots: Vec<(usize, bool)> = Vec::new();
+    let mut offset = 0;
+    for (h, (s, m)) in series.iter().zip(moves).enumerate() {
+        for (ci, c) in m.cols(&s.t).into_iter().enumerate() {
+            let mut col = vec![0.0; total];
+            col[offset..offset + s.t.len()].copy_from_slice(&c);
+            cols.push(col);
+            slots.push((h, ci == 1));
+        }
+        offset += s.t.len();
+    }
+    let ts: Vec<f64> = series.iter().flat_map(|s| s.t.iter().copied()).collect();
+    let first_trig = cols.len();
+    for &f in trig_hz {
+        let w = 2.0 * PI * f;
+        cols.push(ts.iter().map(|t| (w * t).cos()).collect());
+        cols.push(ts.iter().map(|t| (w * t).sin()).collect());
+    }
+    let xs: Vec<f64> = series.iter().flat_map(|s| s.x.iter().copied()).collect();
+    let ys: Vec<f64> = series.iter().flat_map(|s| s.y.iter().copied()).collect();
+    let (bx, _) = lsq(&cols, &xs)?;
+    let (by, _) = lsq(&cols, &ys)?;
+    let mut cd = vec![((0.0, 0.0), (0.0, 0.0)); series.len()];
+    for (k, &(h, is_move)) in slots.iter().enumerate() {
+        if is_move {
+            cd[h].1 = (bx[k], by[k]);
+        } else {
+            cd[h].0 = (bx[k], by[k]);
+        }
+    }
+    // Each line's power: the squared amplitudes of both axes.
+    let amp: Vec<f64> = (0..trig_hz.len())
+        .map(|i| {
+            let (c, s) = (first_trig + 2 * i, first_trig + 2 * i + 1);
+            bx[c] * bx[c] + bx[s] * bx[s] + by[c] * by[c] + by[s] * by[s]
+        })
+        .collect();
+    let mut shake = Vec::with_capacity(series.len());
+    let mut row = 0;
+    for s in series {
+        let mut v = Vec::with_capacity(s.t.len());
+        for _ in 0..s.t.len() {
+            let (mut gx, mut gy) = (0.0, 0.0);
+            for c in first_trig..cols.len() {
+                gx += bx[c] * cols[c][row];
+                gy += by[c] * cols[c][row];
+            }
+            v.push((gx, gy));
+            row += 1;
+        }
+        shake.push(v);
+    }
+    Some((cd, shake, amp))
+}
+
+/// An orthonormal basis of the span of `cols` (modified Gram-Schmidt;
+/// columns already in the span are dropped).
+fn basis(cols: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let mut q: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+    for c in cols {
+        let n0 = c.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if n0 <= 0.0 {
+            continue;
+        }
+        let mut v = c.clone();
+        for _ in 0..2 {
+            for b in &q {
+                let d: f64 = b.iter().zip(&v).map(|(a, x)| a * x).sum();
+                for (x, a) in v.iter_mut().zip(b) {
+                    *x -= d * a;
+                }
+            }
+        }
+        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if n > 1e-9 * n0 {
+            for x in &mut v {
+                *x /= n;
+            }
+            q.push(v);
+        }
+    }
+    q
+}
+
+/// `v` minus its projection on the orthonormal `q`.
+fn project_off(q: &[Vec<f64>], v: &[f64]) -> Vec<f64> {
+    let mut r = v.to_vec();
+    for b in q {
+        let d: f64 = b.iter().zip(&r).map(|(a, x)| a * x).sum();
+        for (x, a) in r.iter_mut().zip(b) {
+            *x -= d * a;
+        }
+    }
+    r
+}
+
+/// Hold `h`'s best move with everything else of the joint model refitted
+/// for each candidate (every hold's constant, the other holds' moves and
+/// the shake sinusoids): the exact coordinate step of the joint least
+/// squares. Candidates as [`search_move`]; the move is kept when it lowers
+/// the clip's residual by at least [`MOVE_SIGNIFICANCE`] residual
+/// variances.
+fn joint_move(series: &[&HoldSeries], moves: &[Move], trig_hz: &[f64], h: usize) -> Option<Move> {
+    let total: usize = series.iter().map(|s| s.t.len()).sum();
+    let mut offsets = Vec::with_capacity(series.len());
+    let mut off = 0;
+    for s in series {
+        offsets.push(off);
+        off += s.t.len();
+    }
+    let mut cols: Vec<Vec<f64>> = Vec::new();
+    for (g, (s, m)) in series.iter().zip(moves).enumerate() {
+        for (ci, c) in m.cols(&s.t).into_iter().enumerate() {
+            if g == h && ci >= 1 {
+                continue;
+            }
+            let mut col = vec![0.0; total];
+            col[offsets[g]..offsets[g] + s.t.len()].copy_from_slice(&c);
+            cols.push(col);
+        }
+    }
+    let ts: Vec<f64> = series.iter().flat_map(|s| s.t.iter().copied()).collect();
+    for &f in trig_hz {
+        let w = 2.0 * PI * f;
+        cols.push(ts.iter().map(|t| (w * t).cos()).collect());
+        cols.push(ts.iter().map(|t| (w * t).sin()).collect());
+    }
+    let q = basis(&cols);
+    let xs: Vec<f64> = series.iter().flat_map(|s| s.x.iter().copied()).collect();
+    let ys: Vec<f64> = series.iter().flat_map(|s| s.y.iter().copied()).collect();
+    let (rx, ry) = (project_off(&q, &xs), project_off(&q, &ys));
+    let rss_null: f64 = rx.iter().chain(&ry).map(|v| v * v).sum();
+    let s = series[h];
+    let (o, n) = (offsets[h], s.t.len());
+    let (ta, tb) = (s.t[0], s.t[n - 1]);
+    let dur = tb - ta;
+    let dt = dur / (n - 1) as f64;
+    // Only the basis rows of this hold meet a candidate column.
+    let qh: Vec<&[f64]> = q.iter().map(|b| &b[o..o + n]).collect();
+    let t_steps = 40usize;
+    let ratio = ((dur + 0.5) / MIN_MOVE_S).powf(1.0 / (t_steps - 1) as f64);
+    let mut m = vec![0.0; n];
+    let mut gain = |t0: f64, big_t: f64| -> Option<f64> {
+        // At least 3/4 of the move lies in the hold.
+        if big_t < MIN_MOVE_S || t0 < ta - 0.25 * big_t || t0 + big_t > tb + 0.25 * big_t {
+            return None;
+        }
+        for (mk, tk) in m.iter_mut().zip(&s.t) {
+            *mk = raised((tk - t0) / big_t);
+        }
+        let mm: f64 = m.iter().map(|v| v * v).sum();
+        let aa: f64 = qh
+            .iter()
+            .map(|b| {
+                let a: f64 = b.iter().zip(&m).map(|(x, y)| x * y).sum();
+                a * a
+            })
+            .sum();
+        let den = mm - aa;
+        if den <= 1e-9 * mm {
+            return None;
+        }
+        let mr: f64 = m.iter().zip(&rx[o..o + n]).map(|(a, b)| a * b).sum();
+        let my: f64 = m.iter().zip(&ry[o..o + n]).map(|(a, b)| a * b).sum();
+        Some((mr * mr + my * my) / den)
+    };
+    // The current move is a candidate, so a pass never raises the RSS.
+    let mut best: Option<(f64, f64, f64)> = None;
+    if moves[h].kept
+        && let Some(red) = gain(moves[h].t0, moves[h].big_t)
+    {
+        best = Some((red, moves[h].t0, moves[h].big_t));
+    }
+    let t0_steps = ((dur + 0.25) / dt).ceil() as usize + 1;
+    for i in 0..t0_steps {
+        let t0 = ta - 0.25 + i as f64 * dt;
+        for j in 0..t_steps {
+            let big_t = MIN_MOVE_S * ratio.powi(j as i32);
+            if let Some(red) = gain(t0, big_t)
+                && best.is_none_or(|b| red > b.0)
+            {
+                best = Some((red, t0, big_t));
+            }
+        }
+    }
+    // Refined about the grid's best: a quarter of a step in t0 and in ln T.
+    if let Some((_, t0c, tc)) = best {
+        for i in -4i32..=4 {
+            for j in -4i32..=4 {
+                let (t0, big_t) = (
+                    t0c + f64::from(i) * dt / 4.0,
+                    tc * ratio.powf(f64::from(j) / 4.0),
+                );
+                if let Some(red) = gain(t0, big_t)
+                    && best.is_none_or(|b| red > b.0)
+                {
+                    best = Some((red, t0, big_t));
+                }
+            }
+        }
+    }
+    let (red, t0, big_t) = best?;
+    let dof = (2 * total).saturating_sub(2 * (q.len() + 1)).max(1) as f64;
+    let var = (rss_null - red).max(0.0) / dof;
+    let kept = red >= MOVE_SIGNIFICANCE * var;
+    Some(Move {
+        t0,
+        big_t: if kept { big_t } else { dur.max(MIN_MOVE_S) },
+        kept,
+    })
+}
+
+/// A clip's hold fits and its shake band.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipFit {
+    /// Per hold (None for a hold under 8 samples or that does not fit).
+    pub fits: Vec<Option<HoldFit>>,
+    /// The shake band, Hz: its lines' lowest and highest frequency and
+    /// their power-weighted centroid (the shake frequency).
+    pub band: Option<(f64, f64, f64)>,
+    /// The coherent periodogram on `freqs` (the last iteration's), per
+    /// frame.
+    pub power: Vec<f64>,
+    /// The shake's lines, Hz.
+    pub lines: Vec<f64>,
+}
+
+/// Fits a clip's holds jointly (D-076 l): each hold's correction move (a
+/// raised cosine, its `t0` and `T` by grid search, its constant and vector
+/// by least squares) and the shake, modelled as lines (sinusoids of one
+/// phase over the whole clip, shared by every hold) found by
+/// [`pursue_lines`]. Alternated: the moves alone first; then the lines given
+/// the moves, and each hold's move searched again with every other term of
+/// the joint least squares refitted for each candidate ([`joint_move`]),
+/// until the moves stop changing (at most [`SHAKE_ITERATIONS`]). A hold is
+/// shorter than one period of a 1 Hz shake, so inside one hold the shake
+/// and the move are nearly the same curve and a per-hold fit gives the
+/// shake to the move; across the clip the shake keeps its phase while each
+/// hold has its own move, which separates them, provided the shake model
+/// is exact: lines at their own frequencies, not a fixed grid over the band
+/// (a grid misrepresents three lines 0.1 f apart and the edge holds' moves
+/// absorb the misfit).
+pub fn fit_holds(series: &[Option<HoldSeries>], freqs: &[f64]) -> ClipFit {
+    let idx: Vec<usize> = (0..series.len())
+        .filter(|&i| series[i].as_ref().is_some_and(|s| s.t.len() >= 8))
+        .collect();
+    let ser: Vec<&HoldSeries> = idx.iter().filter_map(|&i| series[i].as_ref()).collect();
+    let mut fits: Vec<Option<HoldFit>> = vec![None; series.len()];
+    if ser.is_empty() || ser.iter().any(|s| search_move(&s.t, &s.x, &s.y).is_none()) {
+        return ClipFit {
+            fits,
+            band: None,
+            power: vec![0.0; freqs.len()],
+            lines: vec![],
+        };
+    }
+    let st = Stack::new(&ser);
+    let mut moves: Vec<Move> = ser
+        .iter()
+        .filter_map(|s| search_move(&s.t, &s.x, &s.y))
+        .map(|(t0, big_t, kept)| Move { t0, big_t, kept })
+        .collect();
+    let span = (st.t.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - st.t.iter().copied().fold(f64::INFINITY, f64::min))
+    .max(1e-3);
+    let mut ls = Lines {
+        series: &ser,
+        st: &st,
+        freqs,
+        step: freqs.get(1).map_or(0.05, |b| b - freqs[0]),
+        sep: LINE_MIN_SEPARATION / span,
+        window: None,
+    };
+    let mut lines: Vec<f64> = Vec::new();
+    // A monotone local search from the moves fitted alone: each pass
+    // searches every hold's move with the rest refitted, refines every
+    // line, adds the strongest new line when it explains at least
+    // LINE_SIGNIFICANCE residual variances and drops the weakest when it
+    // explains less; it stops when a pass changes nothing.
+    for _ in 0..SHAKE_PASSES {
+        let before = (moves.clone(), lines.clone());
+        for h in 0..ser.len() {
+            if let Some(mv) = joint_move(&ser, &moves, &lines, h) {
+                moves[h] = mv;
+            }
+        }
+        ls.refine_all(&moves, &mut lines);
+        if lines.len() < MAX_SHAKE_LINES
+            && let Some((gain, f, rss)) = ls.best_new(&moves, &lines)
+            && gain >= LINE_SIGNIFICANCE * (rss - gain).max(0.0) / ls.dof(&moves, &lines)
+        {
+            lines.push(f);
+            if ls.window.is_none() {
+                ls.window = Some((f / BAND_FACTOR, f * BAND_FACTOR));
+            }
+        }
+        if lines.len() > 1 {
+            let (_, _, _, rss) = ls.residuals(&moves, &lines);
+            let var = rss / ls.dof(&moves, &lines);
+            let weakest = (0..lines.len())
+                .map(|i| {
+                    let others: Vec<f64> = (0..lines.len())
+                        .filter(|&j| j != i)
+                        .map(|j| lines[j])
+                        .collect();
+                    (ls.residuals(&moves, &others).3 - rss, i)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((loss, i)) = weakest
+                && loss < LINE_SIGNIFICANCE * var
+            {
+                lines.remove(i);
+            }
+        }
+        if (moves.clone(), lines.clone()) == before {
+            break;
+        }
+    }
+    let power = coherent_power(&ser, &st, &moves, freqs);
+    let joint = joint_fit(&ser, &moves, &lines);
+    if let Some((cd, _, _)) = &joint {
+        for (j, &i) in idx.iter().enumerate() {
+            let (c, d) = cd[j];
+            let m = moves[j];
+            let d = if m.kept { d } else { (0.0, 0.0) };
+            fits[i] = HoldFit::assemble(ser[j], m.t0, m.big_t, c, d);
+        }
+    }
+    // The band: the lines' span and their power-weighted centroid.
+    let band = joint.as_ref().and_then(|(_, _, amp)| {
+        let w: f64 = amp.iter().sum();
+        (w > 0.0 && !lines.is_empty()).then(|| {
+            (
+                lines.iter().copied().fold(f64::INFINITY, f64::min),
+                lines.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                lines.iter().zip(amp).map(|(f, a)| f * a).sum::<f64>() / w,
+            )
+        })
     });
-    Some((freqs[a], freqs[b], sf / sw))
+    ClipFit {
+        fits,
+        band,
+        power,
+        lines,
+    }
 }
 
 /// Frequencies from `lo` to `hi` in steps of `step`.
