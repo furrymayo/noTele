@@ -624,6 +624,11 @@ pub struct ShotSpec {
     /// Exact requested sweep recipe; ln/exp is not bit-invertible, so the
     /// metadata must not be reconstructed from rounded path focals.
     sweep: Option<ShotEdits>,
+    /// The operated camera's track (card MB-06a, `synth motion`): when set,
+    /// pan, tilt and focal come from it instead of `path`, and its shimmer
+    /// warps the full render. `None` on every other shot, so their bytes
+    /// are unchanged.
+    pub opcam: Option<Box<super::motion::track::Track>>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -906,6 +911,7 @@ impl ShotSpec {
             mount_shake: None,
             light_flicker: None,
             sweep: None,
+            opcam: None,
         }
     }
 
@@ -1059,6 +1065,7 @@ impl ShotSpec {
             mount_shake: None,
             light_flicker: None,
             sweep: None,
+            opcam: None,
         }
     }
 
@@ -1116,6 +1123,9 @@ impl ShotSpec {
     /// aimed from the nominal mount, times the extender's factor once it is
     /// in.
     pub fn ptz_at(&self, t_s: f64) -> Ptz {
+        if let Some(track) = &self.opcam {
+            return track.ptz(t_s);
+        }
         let mut p = self.aimed_ptz_at(t_s);
         if let Some(e) = self.extender
             && t_s >= e.t_s
@@ -1218,6 +1228,9 @@ impl ShotSpec {
         if !self.shutter.blur {
             return 1;
         }
+        if self.opcam.is_some() {
+            return self.opcam_subframe_count(n);
+        }
         let (t0, t1) = self.shutter_interval(n);
         let (Some(c0), Some(c1)) = (self.camera_at(t0), self.camera_at(t1)) else {
             return 1;
@@ -1272,6 +1285,44 @@ impl ShotSpec {
             return 1;
         }
         (k as u32).clamp(1, self.shutter.max_subframes)
+    }
+
+    /// [`subframe_count`](Self::subframe_count) for the operated camera
+    /// (card MB-06a): from the image motion over the shutter of the centre
+    /// and four points at 90 % of the half-diagonal, mapped through the
+    /// rays of the shutter's first camera into its last (depth-free: the
+    /// head has no nodal offset).
+    fn opcam_subframe_count(&self, n: u32) -> u32 {
+        let (t0, t1) = self.shutter_interval(n);
+        let (Some(c0), Some(c1)) = (self.camera_at(t0), self.camera_at(t1)) else {
+            return 1;
+        };
+        let (w, h) = (f64::from(self.raster.width), f64::from(self.raster.height));
+        let mut motion: f64 = 0.0;
+        for (fx, fy) in [
+            (0.5, 0.5),
+            (0.05, 0.05),
+            (0.95, 0.05),
+            (0.05, 0.95),
+            (0.95, 0.95),
+        ] {
+            let p = ImagePoint::new(fx * w, fy * h);
+            if let Some(q) = c0.pixel_ray(p).and_then(|r| c1.project(r.at(100.0))) {
+                motion = motion.max(q.distance(p));
+            }
+        }
+        let k = (motion / self.shutter.px_per_subframe).ceil();
+        if !k.is_finite() {
+            return self.shutter.max_subframes;
+        }
+        (k as u32).clamp(1, self.shutter.max_subframes)
+    }
+
+    /// The shimmer warp of frame `n`'s full render (card MB-06a); `None`
+    /// without an operated-camera track or without shimmer.
+    pub fn shimmer_grid(&self, n: u32) -> Option<super::motion::shimmer::Grid> {
+        let s = self.opcam.as_ref()?.shimmer.as_ref()?;
+        Some(s.grid(frame_time_s(n), self.raster.width, self.raster.height))
     }
 
     /// The `k` subframe times of frame `n`: the centres of `k` equal parts

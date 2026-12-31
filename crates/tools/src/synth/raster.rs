@@ -377,6 +377,12 @@ pub fn render_frame(
     let ground = spec
         .camera_at(t_s)
         .ok_or_else(|| format!("frame {frame}: focal length outside the optics' range"))?;
+    // Heat shimmer (card MB-06a) warps the full render only; `None` on
+    // every shot without an operated-camera track.
+    let warp = match shading {
+        Shading::Full => spec.shimmer_grid(frame),
+        Shading::Clean => None,
+    };
 
     let n_bands = window.height.div_ceil(BAND_ROWS) as usize;
     let threads = if threads == 0 {
@@ -423,6 +429,7 @@ pub fn render_frame(
             let next = &next;
             let subs = &subs;
             let slots = &slots;
+            let warp = warp.as_ref();
             s.spawn(move || {
                 let mut scratch = Scratch::default();
                 loop {
@@ -444,6 +451,7 @@ pub fn render_frame(
                         rgb_band,
                         matte_band,
                         refl_band,
+                        warp,
                         &mut scratch,
                     );
                 }
@@ -533,6 +541,7 @@ fn render_band(
     rgb_out: &mut [[f64; 3]],
     matte_out: &mut [f64],
     refl_out: Option<&mut [f64]>,
+    warp: Option<&super::motion::shimmer::Grid>,
     scratch: &mut Scratch,
 ) {
     let w = window.width as usize;
@@ -548,6 +557,12 @@ fn render_band(
             let v = f64::from(row0) + r as f64;
             for c in 0..=w {
                 let u = f64::from(window.x0) + c as f64;
+                // The shimmer displaces where the corner samples the scene
+                // (outside `RayCaster`, which stays core's `pixel_ray`).
+                let (u, v) = match warp {
+                    Some(g) => g.displace(u, v),
+                    None => (u, v),
+                };
                 scratch.corners.push(corner_at(&sub.cast, surface, u, v));
             }
         }

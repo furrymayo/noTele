@@ -1,0 +1,315 @@
+# The operated centre-field camera's motion model (card MB-06a; docs/ACCEPTANCE.md
+# §11.1 `SYN-BSB-OPCAM`; docs/DECISIONS.md D-076). Synthetic: assumed ranges, not
+# measured; MB-06 re-tunes them on the first real clips.
+#
+# This file is the one source of truth for the model. `notele-tools synth motion`
+# embeds it as the default, `--model-file` replaces it and `--param
+# <group>.<name>=<value>` overrides one value (a parameter's `value`, or any fixed
+# choice below). `eval camera-motion` reads the ranges from the same file for its
+# range check.
+#
+# Units. Every pixel quantity here and in the report is in 1080p-equivalent pixels
+# (pixels of a 1920-wide raster). At `--raster half` (960 x 540) the generator
+# scales them by 0.5 internally and the report scales measured values back by
+# 1920 / width. "ft at the plate" are lengths in the plate plane: the plane through
+# the plate point perpendicular to the head's line of sight to it. A framing's
+# width is its image width in that plane: 1920 * slant distance / focal (px).
+#
+# Parameters: `[param.<group>.<name>]` with its unit, its range `lo`..`hi` (the
+# ACCEPTANCE §11.1 table), `mid` (the default `value`), the `worst` end ("lo" or
+# "hi") and the table row it comes from. A sweep level k = 0..4 sets the parameter
+# to lo + k / 4 * (hi - lo); `joint-worst` sets every swept parameter to its worst
+# end. `judged = false` marks a parameter that has a range but no row of its own in
+# the report's range check. `rendered_by` marks a row this card does not render.
+#
+# Every clip of a sweep level and of joint-worst has every realised value inside
+# every range (D-076 n): the generator adjusts coupled values (the definitions below
+# say how) after the draws, never on a parameter whose value is outside its range
+# (only the stand-in's `outside-shake` or a `--param` beyond a range leaves one), and
+# records the requested and realised values and every adjustment.
+
+[model]
+name = "cf-operated"
+format = "notele-opcam-model"
+format_version = 1
+label = "synthetic"
+pixels = "1080p-equivalent pixels (a 1920-wide raster); at --raster half the generator scales by 0.5 and the report scales measured values back by 1920 / width"
+
+# The fixed head (no ballpark: that is MB-03a). The turf field of the default
+# preset (ncaa, flat surface). The plate point is where the 40-yard line
+# (x = -9.144 m) crosses the far hash row (y = half_width - 60 ft = +6.096 m).
+# The head looks along +y across the field from beyond the near sideline, so the
+# yard lines and mowing stripes run up the picture through every framing (painted
+# markings in every framing, the 40-yard line through its centre), and turf fills
+# every quadrant; the widest framings also see the apron beyond the far sideline.
+[geometry]
+preset = "ncaa"
+plate_x_m = -9.144
+plate_y_m = 6.096
+distance_ft = 420.0
+height_ft = 25.0
+offset_ft = 10.0
+nodal_offset_m = 0.0
+note = "head at (plate_x + offset, plate_y - distance, height); distance is horizontal from the plate point; nodal offset 0 so two framings differ by a pure homography (SPEC §21.4 estimates the real parallax; MB-03a adds it)"
+
+# Long-lens optics, focal lengths in 1080p-equivalent px (scaled with the raster).
+# At 1080p a 12 ft width at 420 ft is about 67 000 px; with the zoom step, the
+# excursion and the return spread the sweep needs about 12 000 to 120 000.
+[optics]
+focal_min_px = 8000.0
+focal_max_px = 200000.0
+sample_focal_px = [8000.0, 32000.0, 128000.0, 200000.0]
+sample_k1 = [-0.001, -0.0005, 0.0, 0.0]
+max_valid_radius = 0.9
+principal_point = "the raster centre"
+
+# Timeline. A lead-in hold at the first batter's framing, then per batter
+# `pitches_per_batter` deliveries; after every delivery but a batter's last the
+# operator makes the excursion below and returns; after a batter's last delivery
+# the camera reframes to the next batter (a raised-cosine move of `reframe_s`).
+# With the defaults the clip is 9.1 s.
+[timeline]
+batters = ["L", "R"]
+pitches_per_batter = 2
+lead_in_s = 0.3
+reframe_s = 0.6
+
+# The excursion after a delivery (fixed model choices, not swept): `aside_fw`
+# frame widths sideways (sign drawn per excursion) and `wider` times wider, out
+# over `out_s`, held `hold_s`, back over `back_s`. Every move is a raised cosine
+# in (ft, ft, ln width).
+[excursion]
+aside_fw = 0.3
+wider = 1.3
+out_s = 0.4
+hold_s = 0.3
+back_s = 0.4
+
+[shutter]
+open_s = 0.008333333333333333
+px_per_subframe = 0.5
+max_subframes = 32
+note = "180 degrees at 59.94: K subframes at the centres of K equal parts of the shutter, K from the image motion of the centre and corners over the shutter"
+
+[noise]
+sigma_y_codes = 3.0
+note = "the generator's default Gaussian code noise; chroma 2/3 of it"
+
+# Optional events for testing the report's segmentation; off by default and
+# outside every sweep.
+[events.whip]
+enabled = false
+at_pitch = 0
+distance_fw = 6.0
+duration_s = 0.3
+hold_s = 0.8
+note = "after delivery `at_pitch` (0-based over the clip): a raised-cosine pan of distance_fw frame widths in duration_s (about 38 000 px/s mean at 1 fw = 1920 px), a hold of hold_s off every framing when distance_fw >= 1, and the same whip back"
+
+[events.cut]
+enabled = false
+at_pitch = 1
+frames = 12
+pan_ft = 47.0
+note = "from the middle of delivery `at_pitch`: `frames` whole frames aimed pan_ft to the side (an unrelated view, not a multiple of the 5 yd line spacing), then back to where the operated camera is by then; stands in for a cut to another camera"
+
+# ---- reframe between batters --------------------------------------------
+[param.reframe.pan_offset_ft]
+unit = "ft"
+lo = 0.0
+hi = 8.0
+mid = 4.0
+value = 4.0
+worst = "hi"
+row = "Reframe between batters (left- and right-handed): pan offset at the plate, 0 to 8 ft"
+definition = "the left-handed batter's framing is this far right of the right-handed one's in the plate plane; the two are placed symmetrically about the plate point"
+
+[param.reframe.tilt_offset_ft]
+unit = "ft"
+lo = 0.0
+hi = 2.0
+mid = 1.0
+value = 1.0
+worst = "hi"
+row = "Reframe between batters: tilt offset at the plate, 0 to 2 ft"
+definition = "the left-handed batter's framing is this far above the right-handed one's in the plate plane"
+
+# ---- zoom between batters ------------------------------------------------
+[param.zoom.frame_width_ft]
+unit = "ft"
+lo = 12.0
+hi = 35.0
+mid = 23.5
+value = 23.5
+worst = "hi"
+row = "Zoom between batters and at-bats: frame width at the plate, 12 to 35 ft"
+definition = "w, the geometric mean of the two framings' widths: the left-handed framing is w / sqrt(step) wide and the right-handed one w * sqrt(step). The generator clamps w to [lo * sqrt(step), hi / sqrt(step)] so both framings lie in lo to hi (requested and realised w recorded: level 0 gives a 12 ft narrowest framing, level 4 a 35 ft widest), clamps a return's width into lo to hi, and flips the sign of a delivery's creep that would take it outside; the excursion is not a framing and is not judged. The report judges this range on the narrowest and the widest batter's framing. Worst end hi: the widest framings have the fewest pixels per ft and reach beyond the turf."
+
+[param.zoom.step]
+unit = "ratio"
+lo = 1.0
+hi = 2.0
+mid = 1.5
+value = 1.5
+worst = "hi"
+row = "Zoom between batters and at-bats: step, up to 2x"
+definition = "the width ratio between the two handedness framings"
+
+# ---- return to the pitch shot --------------------------------------------
+[param.return.spread_pan_tilt_fw]
+unit = "% of frame width"
+lo = 0.0
+hi = 5.0
+mid = 2.5
+value = 2.5
+worst = "hi"
+row = "Return to the pitch shot: spread of pan and tilt about the last framing (sigma), 0 to 5 % of frame width"
+definition = "each return lands at the batter's last framing (where the previous delivery hold ended) plus independent Gaussian pan and tilt offsets of this sigma (a random walk); when the clip's returns' sample sigma sqrt(mean((dx^2 + dy^2) / 2)) exceeds hi every return's offsets are scaled down to it; the realised draws are in the ground truth"
+
+[param.return.spread_zoom]
+unit = "%"
+lo = 0.0
+hi = 5.0
+mid = 2.5
+value = 2.5
+worst = "hi"
+row = "Return to the pitch shot: spread of zoom (sigma), 0 to 5 %"
+definition = "the return's width is the last framing's times (1 + e), e Gaussian with this sigma (at least -0.5); when the returns' sample sigma sqrt(mean(e^2)) exceeds hi every e is scaled down to it, and a width outside zoom.frame_width_ft's range is clamped into it"
+
+# ---- corrections during the pitch ----------------------------------------
+[param.corrections.drift_px]
+unit = "px"
+lo = 0.0
+hi = 30.0
+mid = 15.0
+value = 15.0
+worst = "hi"
+row = "Corrections during the pitch: drift over a 1 to 2 s delivery, 0 to 30 px"
+definition = "one raised-cosine move of this length per delivery hold, in a direction drawn per hold"
+
+[param.corrections.delivery_s]
+unit = "s"
+lo = 1.0
+hi = 2.0
+mid = 1.5
+value = 1.5
+worst = "lo"
+judged = false
+row = "Corrections during the pitch: the 1 to 2 s delivery of the drift row"
+definition = "length of each delivery hold (lengthened, up to hi, when the move does not fit it: see rate_px_s); the report gives every hold's length and judges the drift, rate and creep rows. Worst end lo: the same drift in less time"
+
+[param.corrections.rate_px_s]
+unit = "px/s"
+lo = 0.0
+hi = 40.0
+mid = 20.0
+value = 20.0
+worst = "hi"
+row = "Corrections during the pitch: rate, up to 40 px/s"
+definition = "a cap on the move's peak speed: the move lasts T = pi * drift / (2 * rate) and starts at a drawn time inside the delivery. When T would exceed the delivery the generator, in order and only while the move still does not fit, (a) lengthens the delivery up to its range's hi, (b) raises the rate up to its range's hi so the move fits, (c) lowers the drift to 2 * rate * delivery / pi, never changing a protected parameter (the swept axis's and every --param; joint-worst protects none), else refuses the combination; rate 0 is a cap of 0 (drift 0). Requested and realised values are recorded"
+
+[param.corrections.zoom_creep]
+unit = "%"
+lo = 0.0
+hi = 1.0
+mid = 0.5
+value = 0.5
+worst = "hi"
+row = "Corrections during the pitch: zoom creep, up to 1 %"
+definition = "the width changes by this share, linearly over each delivery hold, sign drawn per hold (flipped when the drawn sign would take the hold outside zoom.frame_width_ft's range). The report reads the width change across each measured hold, the delivery less the few frames the segmentation gives to the moves either side, so a delivery's creep reads a little below its share"
+
+# ---- long-lens shake -----------------------------------------------------
+[param.shake.amplitude_px]
+unit = "px RMS"
+lo = 0.0
+hi = 3.0
+mid = 1.5
+value = 1.5
+worst = "hi"
+row = "Long-lens shake: amplitude, 0 to 3 px RMS"
+definition = "continuous over the whole clip: per image axis three sinusoids at 0.9 f, f and 1.1 f, each of amplitude A / sqrt(3), phases drawn per axis and sinusoid, so the total 2D RMS over a long clip is A (when the RMS over the clip's frames exceeds hi the amplitude is scaled down to it); applied as an aim offset"
+
+[param.shake.frequency_hz]
+unit = "Hz"
+lo = 1.0
+hi = 15.0
+mid = 8.0
+value = 8.0
+worst = "hi"
+row = "Long-lens shake: frequency, 1 to 15 Hz"
+definition = "f, the centre of the three equal sinusoids and their power-weighted centroid"
+
+# ---- heat shimmer --------------------------------------------------------
+[param.shimmer.displacement_px]
+unit = "px RMS"
+lo = 0.0
+hi = 1.5
+mid = 0.75
+value = 0.75
+worst = "hi"
+row = "Heat shimmer (day): local displacement, 0 to 1.5 px RMS"
+definition = "a local, time-varying warp in image coordinates: per image axis a seeded sum of M = 128 random Fourier modes, d(p, t) = (D / sqrt 2) sqrt(2 / M) sum cos(k . p + 2 pi f_m t + phi), k drawn from N(0, I / L^2), f_m uniform in [0.9 f, 1.1 f], phi uniform; total 2D RMS D in expectation. The renderer samples the scene at p + d(p, t_frame), evaluated on a grid of spacing about L / 8 and bilinearly interpolated; the clean measurement pass has no shimmer. When the field's RMS over the frame and the clip's frames exceeds hi, D is scaled down to it"
+
+[param.shimmer.correlation_px]
+unit = "px"
+lo = 20.0
+hi = 200.0
+mid = 110.0
+value = 110.0
+worst = "lo"
+row = "Heat shimmer (day): correlation length, 20 to 200 px"
+definition = "L: covariance of each axis exp(-r^2 / (2 L^2)) in expectation; the modes' realised length sqrt(2 / mean |k|^2) is scaled into lo to hi when the draws leave it. Worst end lo: the patch window averages the short field away"
+
+[param.shimmer.frequency_hz]
+unit = "Hz"
+lo = 0.5
+hi = 5.0
+mid = 2.75
+value = 2.75
+worst = "hi"
+row = "Heat shimmer (day): frequency, 0.5 to 5 Hz"
+definition = "f, the centre of the modes' temporal frequencies; the modes' realised mean frequency (their power-weighted centroid) is scaled into lo to hi when the draws leave it"
+
+# ---- lighting drift (rendered by MB-03a; ranges here for the report) -------
+[param.lighting.time_since_references_h]
+unit = "h"
+lo = 0.0
+hi = 3.5
+mid = 1.75
+value = 1.75
+worst = "hi"
+rendered_by = "MB-03a"
+row = "Lighting drift against the pre-game references: time since the references were captured, the sun moving about 15 degrees an hour, 0 to 3.5 h"
+definition = "this card renders no lighting change; the report measures the drift share against time and judges this row only on a clip that spans the axis"
+
+[param.lighting.dusk_min]
+unit = "min"
+lo = 20.0
+hi = 60.0
+mid = 40.0
+value = 40.0
+worst = "lo"
+rendered_by = "MB-03a"
+row = "Lighting drift: dusk, sky light falling, then the towers switched on, over 20 to 60 min, towers on in one step"
+definition = "not rendered here; the report has no dusk detector and reports this row unmeasured"
+
+[param.lighting.cloud_step_stops]
+unit = "stops"
+lo = 0.0
+hi = 2.0
+mid = 1.0
+value = 1.0
+worst = "hi"
+rendered_by = "MB-03a"
+row = "Lighting drift: cloud step, up to 2 stops either way"
+definition = "not rendered here; reported unmeasured"
+
+[param.lighting.cloud_step_s]
+unit = "s"
+lo = 0.5
+hi = 5.0
+mid = 2.75
+value = 2.75
+worst = "lo"
+rendered_by = "MB-03a"
+row = "Lighting drift: cloud step over 0.5 to 5 s"
+definition = "not rendered here; reported unmeasured"

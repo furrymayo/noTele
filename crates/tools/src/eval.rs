@@ -94,7 +94,12 @@ pub const MIN_SAMPLES: u64 = 100;
 pub const MIN_ARC_SAMPLES: u64 = 1;
 pub const RESULTS: &str = "eval-synline.json";
 
+pub mod camera_motion;
+
 pub const USAGE: &str = "\
+eval camera-motion <synth clip dir | synth motion MANIFEST dir | video file>
+                   [--label synthetic|real] [--model-file <file.toml>] [--frame-width-ft <ft>]
+                   [--threads <n>] [--out <dir>]
 eval synline <SYN-P1 dir | MANIFEST.json | synth clip dir> [--clip <sub-suite/name>]...
              [--threads <n>] [--contact-sheet <file.ppm>]
 eval acc-real --hand --venue <venue.toml> --annotations <DIR>
@@ -105,6 +110,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     match args.first().map(String::as_str) {
         Some("acc-real") => crate::calibrate::acc_real_main(&args[1..]),
         Some("synline") => synline_main(&args[1..]),
+        Some("camera-motion") => camera_motion::main(&args[1..]),
         Some("fileio") => crate::fileio::main(&args[1..]),
         Some("matte") => crate::matte::eval::main(&args[1..]),
         Some("logo") => crate::logo::eval_main(&args[1..]),
