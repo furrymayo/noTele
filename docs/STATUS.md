@@ -2291,46 +2291,93 @@ What MB-01 does not prove: anything on real footage or on lavapipe locally (grou
 
 - **Built.** `synth motion` (`data/motion/cf-operated.toml`; one clip, `--sweep`, `--stand-in`; MANIFEST.json with checksums; `synth verify` on it) and `eval camera-motion` (any clip, references from the clip, segmentation, the §11.4 quantities, the range check, recovery against truth on synth clips). Pixel quantities are 1080p-equivalent.
 - **Legacy output unchanged:** `synth --frames 6 --motion mixed --occluders 2 --seed 7` and `synth --preset bb-ncaa --floor hardwood --frames 4 --seed 3`: `clip.mov`, `truth.jsonl`, `clip.json` byte-identical to main's binary.
-- **Pending (R3).** Review round 1 (PR #60 R3, D-076 k to o) changed `--sweep all` to every rendered parameter one at a time (76 clips), the hold fit, the recovery rows, the generator's adjustments and the shake frequency; the table below is the earlier 31-clip group sweep and is superseded. The 76-clip smoke and the stand-in on `$NOTELE_DATA` are pending (R3).
-- **Smoke (superseded, see above): `--sweep all` (31 clips), rendered and measured one axis at a time** (renders deleted after each axis to stay under the scratch budget; the per-clip `camera-motion.json` files are kept in scratch for franky). Every clip passes every recovery check (exit 0 on every axis). Render 813 s in total, measurement 2323 s; 0.73 GB per 9.1 s clip (corrections L4: 11.1 s), 21.7 GB for the 31 clips (peak 3.5 GB per axis in scratch). Per clip: the axis's judged parameters (generated -> measured; the generated value is the realised one where the model draws, D-076 h), the per-frame errors and the label agreement:
+- **Smoke on `$NOTELE_DATA` (final, head 37511da; 65 clips measured with a12aa81's binary, and the 11 clips of `shimmer.correlation_px`, `shimmer.displacement_px` and joint-worst re-rendered and re-measured with 37511da's: the only eval change after a12aa81 is D-076 r, which touches only shimmer lengths below the 42 px resolution, and none of the other 65 clips or the stand-in has a truth or a reading below 57 px): `--sweep all`, 76 clips (every rendered parameter one at a time at L0 to L4 with the others at mid, plus joint-worst; D-076 k), seed 1, rendered and measured one clip at a time** (`synth motion --model cf-operated --sweep <parameter> --levels <k> --seed 1`, then `eval camera-motion`, then the clip's `clip.mov` deleted; every render under `disk-guard 60 45`; the per-clip `clip.json`, `truth.jsonl`, `camera-motion.json` and MANIFEST are kept in `$NOTELE_DATA/synth/opcam-smoke/<parameter>/L<k>/`). **76 of 76 clips pass every recovery check, and 76 of 76 are inside every range** (joint-worst, built at the range corners, has rows `at_edge`; lengths below resolution are `unresolved`, D-076 r; both listed per clip below). Render 2825 s in total, measurement 10595 s (two measurements at once beside the next render), about 0.75 GB per clip before its MOV was deleted. Regenerate any clip byte for byte with the command above (`--sweep all` regenerates all 76). Thinnest margins (error over tolerance): joint-worst 0.93, per_frame.pan_error_rms_px; corrections.rate_px_s/L0 0.714, shimmer.displacement_px; shimmer.displacement_px/L4 0.691, corrections.zoom_creep (|%|).
+- Per clip: the swept parameter (generated -> measured; the generated value is the realised one where the model draws, and the shimmer length the fit's reading on the clip's own field, D-076 h and q), the per-frame errors, the row closest to its tolerance, the range check and recovery:
 
-| clip | judged parameters: generated -> measured | per-frame pan / tilt RMS px | labels | recovery |
-|---|---|---|---|---|
-| corrections/L0 | drift_px 0.000->0.000; rate_px_s 0.000->0.000; zoom_creep 0.000->0.031 | 0.037 / 0.018 | 1.000 | ok |
-| corrections/L1 | drift_px 7.500->7.640; rate_px_s 10.000->9.892; zoom_creep 0.250->0.243 | 0.043 / 0.015 | 1.000 | ok |
-| corrections/L2 | drift_px 15.000->15.244; rate_px_s 20.000->19.760; zoom_creep 0.500->0.517 | 0.052 / 0.013 | 1.000 | ok |
-| corrections/L3 | drift_px 22.500->22.427; rate_px_s 30.000->30.072; zoom_creep 0.750->0.750 | 0.052 / 0.013 | 1.000 | ok |
-| corrections/L4 | drift_px 30.000->30.141; rate_px_s 40.000->39.823; zoom_creep 1.000->0.962 | 0.049 / 0.029 | 1.000 | ok |
-| reframe/L0 | pan_offset_ft 0.000->0.004; tilt_offset_ft 0.000->0.004 | 0.086 / 0.026 | 1.000 | ok |
-| reframe/L1 | pan_offset_ft 2.000->1.993; tilt_offset_ft 0.500->0.499 | 0.040 / 0.023 | 1.000 | ok |
-| reframe/L2 | pan_offset_ft 4.000->3.989; tilt_offset_ft 1.000->0.999 | 0.096 / 0.021 | 1.000 | ok |
-| reframe/L3 | pan_offset_ft 6.000->5.992; tilt_offset_ft 1.500->1.506 | 0.046 / 0.050 | 1.000 | ok |
-| reframe/L4 | pan_offset_ft 8.000->7.997; tilt_offset_ft 2.000->2.007 | 0.053 / 0.024 | 1.000 | ok |
-| return/L0 | spread_pan_tilt_fw 0.000->0.014; spread_zoom 0.000->0.053 | 0.061 / 0.017 | 1.000 | ok |
-| return/L1 | spread_pan_tilt_fw 1.676->1.684; spread_zoom 1.504->1.501 | 0.039 / 0.024 | 1.000 | ok |
-| return/L2 | spread_pan_tilt_fw 1.105->1.099; spread_zoom 2.054->2.045 | 0.059 / 0.015 | 1.000 | ok |
-| return/L3 | spread_pan_tilt_fw 3.024->3.027; spread_zoom 3.831->3.815 | 0.063 / 0.038 | 1.000 | ok |
-| return/L4 | spread_pan_tilt_fw 3.980->3.982; spread_zoom 2.775->2.746 | 0.039 / 0.026 | 1.000 | ok |
-| shake/L0 | amplitude_px 0.155->0.161; frequency_hz n/j | 0.060 / 0.026 | 1.000 | ok |
-| shake/L1 | amplitude_px 0.767->0.778; frequency_hz 4.500->4.393 | 0.038 / 0.026 | 1.000 | ok |
-| shake/L2 | amplitude_px 1.485->1.489; frequency_hz 8.000->7.995 | 0.044 / 0.024 | 1.000 | ok |
-| shake/L3 | amplitude_px 2.278->2.257; frequency_hz 11.500->11.498 | 0.046 / 0.036 | 1.000 | ok |
-| shake/L4 | amplitude_px 2.970->2.929; frequency_hz 15.000->13.498 | 0.042 / 0.017 | 1.000 | ok |
-| shimmer/L0 | displacement_px 0.000->0.021; correlation_px n/j; frequency_hz n/j | 0.008 / 0.014 | 1.000 | ok |
-| shimmer/L1 | displacement_px 0.376->0.353; correlation_px 65.000->54.263; frequency_hz 1.625->1.621 | 0.037 / 0.022 | 1.000 | ok |
-| shimmer/L2 | displacement_px 0.739->0.688; correlation_px 110.000->105.606; frequency_hz 2.750->2.731 | 0.043 / 0.027 | 1.000 | ok |
-| shimmer/L3 | displacement_px 1.111->0.990; correlation_px 155.000->135.560; frequency_hz 3.875->3.764 | 0.086 / 0.024 | 1.000 | ok |
-| shimmer/L4 | displacement_px 1.543->1.455; correlation_px 200.000->189.115; frequency_hz 5.000->4.824 | 0.116 / 0.024 | 1.000 | ok |
-| zoom/L0 | framing_width_ft.R 12.000->11.995; framing_width_ft.L 12.000->12.004; step 1.000->0.999 | 0.051 / 0.022 | 1.000 | ok |
-| zoom/L1 | framing_width_ft.R 19.845->19.855; framing_width_ft.L 15.876->15.879; step 1.250->1.250 | 0.050 / 0.015 | 1.000 | ok |
-| zoom/L2 | framing_width_ft.R 28.782->28.780; framing_width_ft.L 19.188->19.185; step 1.500->1.500 | 0.066 / 0.035 | 1.000 | ok |
-| zoom/L3 | framing_width_ft.R 38.694->38.688; framing_width_ft.L 22.111->22.102; step 1.750->1.750 | 0.039 / 0.031 | 1.000 | ok |
-| zoom/L4 | framing_width_ft.R 49.497->49.521; framing_width_ft.L 24.749->24.752; step 2.000->2.001 | 0.043 / 0.038 | 1.000 | ok |
-| joint-worst | pan_offset_ft 8.000->7.990; tilt_offset_ft 2.000->2.004; framing_width_ft.R 49.497->49.485; framing_width_ft.L 24.749->24.756; step 2.000->1.999; spread_pan_tilt_fw 2.734->2.743; spread_zoom 4.554->4.519; drift_px 30.000->29.990; rate_px_s 47.124->47.107; zoom_creep 1.000->1.016; amplitude_px 3.021->2.987; frequency_hz 15.000->16.453; displacement_px 1.501->1.452; correlation_px 20.000->32.931; frequency_hz 5.000->5.019 | 0.138 / 0.035 | 1.000 | ok |
+| clip | swept parameter: generated -> measured | per-frame pan / tilt RMS px | worst error / tolerance (row) | range check | recovery |
+|---|---|---|---|---|---|
+| corrections.delivery_s/L0 | - | 0.044 / 0.017 | 0.371 (per_frame.roll_error_rms_rad) | inside | ok |
+| corrections.delivery_s/L1 | - | 0.047 / 0.021 | 0.542 (corrections.zoom_creep (|%|)) | inside | ok |
+| corrections.delivery_s/L2 | - | 0.033 / 0.017 | 0.392 (per_frame.roll_error_rms_rad) | inside | ok |
+| corrections.delivery_s/L3 | - | 0.045 / 0.029 | 0.359 (shimmer.displacement_px) | inside | ok |
+| corrections.delivery_s/L4 | - | 0.062 / 0.028 | 0.417 (per_frame.pan_error_rms_px) | inside | ok |
+| corrections.drift_px/L0 | 0.000->0.202 | 0.042 / 0.029 | 0.424 (corrections.rate_px_s (realised peak)) | inside | ok |
+| corrections.drift_px/L1 | 7.500->7.674 | 0.031 / 0.014 | 0.244 (per_frame.roll_error_rms_rad) | inside | ok |
+| corrections.drift_px/L2 | 15.000->14.862 | 0.038 / 0.036 | 0.606 (shimmer.displacement_px) | inside | ok |
+| corrections.drift_px/L3 | 22.500->22.445 | 0.044 / 0.027 | 0.342 (shimmer.displacement_px) | inside | ok |
+| corrections.drift_px/L4 | 30.000->30.114 | 0.055 / 0.015 | 0.366 (per_frame.pan_error_rms_px) | inside; at edge corrections.drift_px | ok |
+| corrections.rate_px_s/L0 | 0.000->2.092 | 0.042 / 0.017 | 0.714 (shimmer.displacement_px) | inside | ok |
+| corrections.rate_px_s/L1 | 10.000->9.964 | 0.042 / 0.027 | 0.285 (shimmer.displacement_px) | inside | ok |
+| corrections.rate_px_s/L2 | 20.000->20.117 | 0.041 / 0.025 | 0.27 (per_frame.pan_error_rms_px) | inside | ok |
+| corrections.rate_px_s/L3 | 30.000->29.598 | 0.039 / 0.029 | 0.509 (per_frame.roll_error_rms_rad) | inside | ok |
+| corrections.rate_px_s/L4 | 40.000->41.148 | 0.043 / 0.024 | 0.474 (shimmer.displacement_px) | inside; at edge corrections.rate_px_s | ok |
+| corrections.zoom_creep/L0 | 0.000->0.014 | 0.035 / 0.028 | 0.292 (per_frame.focal_ratio_error_rms) | inside | ok |
+| corrections.zoom_creep/L1 | 0.239->0.271 | 0.036 / 0.026 | 0.345 (shimmer.displacement_px) | inside | ok |
+| corrections.zoom_creep/L2 | 0.467->0.477 | 0.047 / 0.024 | 0.577 (per_frame.roll_error_rms_rad) | inside | ok |
+| corrections.zoom_creep/L3 | 0.701->0.633 | 0.039 / 0.030 | 0.68 (corrections.zoom_creep (|%|)) | inside | ok |
+| corrections.zoom_creep/L4 | 0.957->0.971 | 0.029 / 0.014 | 0.337 (per_frame.roll_error_rms_rad) | inside | ok |
+| joint-worst | - | 0.139 / 0.032 | 0.93 (per_frame.pan_error_rms_px) | inside; unresolved shimmer.correlation_px; at edge reframe.tilt_offset_ft, zoom.frame_width_ft, zoom.step, corrections.drift_px, corrections.rate_px_s | ok |
+| reframe.pan_offset_ft/L0 | 0.000->0.003 | 0.038 / 0.018 | 0.342 (shimmer.displacement_px) | inside | ok |
+| reframe.pan_offset_ft/L1 | -2.000->-1.993 | 0.033 / 0.023 | 0.459 (per_frame.roll_error_rms_rad) | inside | ok |
+| reframe.pan_offset_ft/L2 | -4.000->-3.996 | 0.039 / 0.030 | 0.572 (shimmer.displacement_px) | inside | ok |
+| reframe.pan_offset_ft/L3 | -6.000->-5.993 | 0.030 / 0.021 | 0.492 (shimmer.displacement_px) | inside | ok |
+| reframe.pan_offset_ft/L4 | -8.000->-7.996 | 0.042 / 0.031 | 0.333 (per_frame.roll_error_rms_rad) | inside | ok |
+| reframe.tilt_offset_ft/L0 | 0.000->-0.005 | 0.035 / 0.020 | 0.311 (shimmer.displacement_px) | inside | ok |
+| reframe.tilt_offset_ft/L1 | -0.500->-0.500 | 0.049 / 0.037 | 0.374 (per_frame.roll_error_rms_rad) | inside; at edge return.spread_zoom | ok |
+| reframe.tilt_offset_ft/L2 | -1.000->-1.008 | 0.058 / 0.043 | 0.389 (per_frame.pan_error_rms_px) | inside | ok |
+| reframe.tilt_offset_ft/L3 | -1.500->-1.503 | 0.036 / 0.017 | 0.368 (per_frame.roll_error_rms_rad) | inside | ok |
+| reframe.tilt_offset_ft/L4 | -2.000->-2.004 | 0.031 / 0.019 | 0.36 (shimmer.displacement_px) | inside; at edge reframe.tilt_offset_ft | ok |
+| return.spread_pan_tilt_fw/L0 | 0.000->0.002 | 0.047 / 0.016 | 0.311 (per_frame.pan_error_rms_px) | inside | ok |
+| return.spread_pan_tilt_fw/L1 | 1.393->1.391 | 0.036 / 0.025 | 0.358 (per_frame.roll_error_rms_rad) | inside | ok |
+| return.spread_pan_tilt_fw/L2 | 2.392->2.395 | 0.038 / 0.049 | 0.327 (per_frame.tilt_error_rms_px) | inside | ok |
+| return.spread_pan_tilt_fw/L3 | 2.583->2.585 | 0.042 / 0.020 | 0.291 (shimmer.displacement_px) | inside | ok |
+| return.spread_pan_tilt_fw/L4 | 1.257->1.258 | 0.041 / 0.019 | 0.274 (per_frame.pan_error_rms_px) | inside | ok |
+| return.spread_zoom/L0 | 0.000->0.038 | 0.035 / 0.015 | 0.441 (per_frame.roll_error_rms_rad) | inside | ok |
+| return.spread_zoom/L1 | 1.310->1.301 | 0.074 / 0.018 | 0.496 (per_frame.pan_error_rms_px) | inside | ok |
+| return.spread_zoom/L2 | 0.573->0.538 | 0.033 / 0.016 | 0.356 (return.spread_zoom) | inside | ok |
+| return.spread_zoom/L3 | 4.247->4.284 | 0.044 / 0.028 | 0.392 (shimmer.displacement_px) | inside | ok |
+| return.spread_zoom/L4 | 2.407->2.407 | 0.034 / 0.022 | 0.46 (per_frame.roll_error_rms_rad) | inside | ok |
+| shake.amplitude_px/L0 | 0.131->0.140 | 0.034 / 0.012 | 0.399 (shimmer.displacement_px) | inside | ok |
+| shake.amplitude_px/L1 | 0.756->0.770 | 0.042 / 0.038 | 0.363 (per_frame.roll_error_rms_rad) | inside | ok |
+| shake.amplitude_px/L2 | 1.441->1.447 | 0.042 / 0.036 | 0.371 (per_frame.roll_error_rms_rad) | inside | ok |
+| shake.amplitude_px/L3 | 2.255->2.251 | 0.035 / 0.018 | 0.233 (per_frame.pan_error_rms_px) | inside | ok |
+| shake.amplitude_px/L4 | 2.940->2.936 | 0.060 / 0.036 | 0.597 (corrections.zoom_creep (|%|)) | inside | ok |
+| shake.frequency_hz/L0 | 1.000->1.008 | 0.048 / 0.017 | 0.566 (corrections.rate_px_s (realised peak)) | inside | ok |
+| shake.frequency_hz/L1 | 4.500->4.500 | 0.043 / 0.015 | 0.288 (per_frame.pan_error_rms_px) | inside | ok |
+| shake.frequency_hz/L2 | 8.000->7.998 | 0.040 / 0.029 | 0.385 (per_frame.roll_error_rms_rad) | inside | ok |
+| shake.frequency_hz/L3 | 11.500->11.500 | 0.050 / 0.022 | 0.659 (corrections.zoom_creep (|%|)) | inside | ok |
+| shake.frequency_hz/L4 | 15.000->14.998 | 0.044 / 0.020 | 0.519 (corrections.zoom_creep (|%|)) | inside | ok |
+| shimmer.correlation_px/L0 | 42.000->42.000 | 0.045 / 0.029 | 0.528 (shimmer.displacement_px) | inside; unresolved shimmer.correlation_px | ok |
+| shimmer.correlation_px/L1 | 57.900->56.892 | 0.051 / 0.022 | 0.421 (per_frame.roll_error_rms_rad) | inside | ok |
+| shimmer.correlation_px/L2 | 102.655->100.512 | 0.038 / 0.012 | 0.413 (shimmer.displacement_px) | inside | ok |
+| shimmer.correlation_px/L3 | 139.985->138.514 | 0.038 / 0.019 | 0.615 (corrections.zoom_creep (|%|)) | inside | ok |
+| shimmer.correlation_px/L4 | 178.125->179.482 | 0.030 / 0.017 | 0.54 (shimmer.displacement_px) | inside | ok |
+| shimmer.displacement_px/L0 | 0.000->0.026 | 0.013 / 0.017 | 0.261 (shimmer.displacement_px) | inside | ok |
+| shimmer.displacement_px/L1 | 0.375->0.348 | 0.024 / 0.031 | 0.272 (shimmer.displacement_px) | inside | ok |
+| shimmer.displacement_px/L2 | 0.754->0.760 | 0.083 / 0.037 | 0.594 (per_frame.focal_ratio_error_rms) | inside | ok |
+| shimmer.displacement_px/L3 | 1.101->1.031 | 0.046 / 0.029 | 0.465 (per_frame.roll_error_rms_rad) | inside | ok |
+| shimmer.displacement_px/L4 | 1.465->1.350 | 0.089 / 0.015 | 0.691 (corrections.zoom_creep (|%|)) | inside | ok |
+| shimmer.frequency_hz/L0 | 0.500->0.503 | 0.052 / 0.015 | 0.651 (corrections.zoom_creep (|%|)) | inside | ok |
+| shimmer.frequency_hz/L1 | 1.625->1.626 | 0.036 / 0.035 | 0.457 (shimmer.displacement_px) | inside | ok |
+| shimmer.frequency_hz/L2 | 2.750->2.757 | 0.040 / 0.022 | 0.546 (corrections.zoom_creep (|%|)) | inside | ok |
+| shimmer.frequency_hz/L3 | 3.875->3.850 | 0.036 / 0.025 | 0.298 (per_frame.roll_error_rms_rad) | inside | ok |
+| shimmer.frequency_hz/L4 | 5.000->5.095 | 0.051 / 0.020 | 0.409 (shimmer.displacement_px) | inside; at edge shimmer.frequency_hz | ok |
+| zoom.frame_width_ft/L0 | 18.002->18.014 | 0.043 / 0.014 | 0.668 (corrections.zoom_creep (|%|)) | inside; at edge zoom.frame_width_ft | ok |
+| zoom.frame_width_ft/L1 | 21.742->21.730 | 0.051 / 0.030 | 0.337 (per_frame.pan_error_rms_px) | inside | ok |
+| zoom.frame_width_ft/L2 | 28.784->28.795 | 0.077 / 0.034 | 0.511 (per_frame.pan_error_rms_px) | inside | ok |
+| zoom.frame_width_ft/L3 | 34.997->35.006 | 0.070 / 0.024 | 0.572 (per_frame.roll_error_rms_rad) | inside; at edge zoom.frame_width_ft | ok |
+| zoom.frame_width_ft/L4 | 23.333->23.339 | 0.037 / 0.021 | 0.636 (corrections.zoom_creep (|%|)) | inside | ok |
+| zoom.step/L0 | 1.000->1.000 | 0.029 / 0.027 | 0.253 (per_frame.roll_error_rms_rad) | inside | ok |
+| zoom.step/L1 | 1.250->1.250 | 0.037 / 0.013 | 0.408 (per_frame.roll_error_rms_rad) | inside | ok |
+| zoom.step/L2 | 1.500->1.500 | 0.061 / 0.016 | 0.408 (per_frame.pan_error_rms_px) | inside | ok |
+| zoom.step/L3 | 1.750->1.750 | 0.034 / 0.021 | 0.314 (shimmer.displacement_px) | inside | ok |
+| zoom.step/L4 | 2.000->1.999 | 0.037 / 0.020 | 0.25 (per_frame.pan_error_rms_px) | inside | ok |
+| inside | - | 0.037 / 0.010 | 0.248 (per_frame.pan_error_rms_px) | inside | ok |
+| outside-shake | - | 0.035 / 0.013 | 0.297 (shimmer.displacement_px) | outside shake.amplitude_px | ok |
 
-- **Tolerances:** as card MB-06a, except the shimmer correlation length (30 % or 15 px; D-076 h). Shake frequency at L4: 15 -> 13.5 Hz (inside 15 %).
-- **Tests:** `cargo test -p notele-tools -- synth::motion eval::camera_motion`: 19 tests plus 1 ignored, about 5 s in debug (after review rounds R1 and R2); the end to end on a rendered clip and its H.264 encode is `#[ignore]`d (FFmpeg CLI, about 5 minutes in release) and passed here.
-- **Prove renders on `$NOTELE_DATA` (franky, same host, disk-guarded).** Stand-in `synth motion --model cf-operated --stand-in --seed 1`: 765 s, 13 GiB on disk (two 1295-frame full-raster clips, 7.16 GB each), T-FILEIO PASS, `synth verify` PASS; kept for MB-06p. `eval camera-motion` on it (head 465e75f): recovery PASS on both clips; `inside` is inside every range (no row at the edge); `outside-shake` leaves exactly one range, `shake.amplitude_px` 4.587 px against 0 to 3. Smoke `--sweep all --seed 1`: 839 s, 22 GiB, `synth verify` PASS; `eval camera-motion` (head 9498d91, 2457 s): recovery PASS on all 31 clips; the clip MOVs were then deleted to keep the volume above its floor (regenerable byte for byte with `synth motion --model cf-operated --sweep all --seed 1 --out "$NOTELE_DATA/synth/opcam-smoke"`; checksums stay in MANIFEST.json).
-- **Review rounds.** R1: a transition back to an earlier batter's framing (batters L,R,L on the stand-in) was labelled a return and put the stand-in's `inside` clip outside the return-spread ranges (5.07 % and 12.9 %); a return now comes back to the framing it left. R2: the range check gained the `at_edge` verdict (beyond a bound by no more than the quantity's recovery tolerance), and reframe offsets come from between-batter reframes only (a far return on return/L4 had read as a 3.9 ft reframe). Checked on the edge clips (reframe, zoom, return, corrections at L0 and L4, plus joint-worst; scratch, head 465e75f): recovery PASS on all 9; return/L4 now inside every range.
+- **Tolerances:** as card MB-06a, except the shimmer correlation length (30 % or 15 px; D-076 h), held to the clip's own field (D-076 q).
+- **Tests:** `cargo test -p notele-tools -- synth::motion eval::camera_motion`: 31 pass, 2 ignored (the end to end on a rendered clip and its H.264 encode, FFmpeg CLI, and the slow hold-fit probe; both pass in release, `cargo test --release -p notele-tools -- --ignored eval::camera_motion`, about 12 minutes); full `cargo test -p notele-tools` passes; CI 4/4.
+- **Prove renders on `$NOTELE_DATA` (franky, same host, disk-guarded).** Stand-in `synth motion --model cf-operated --stand-in --seed 1`, re-rendered in R4 (old MOVs deleted first): 618 s, `clip.mov`, `truth.jsonl` and `clip.json` of both clips byte-identical to the MANIFEST of the first render (the stand-in needs no adjustment, D-076 n), 13 GiB on disk (two 1295-frame full-raster clips); kept for MB-06p. `eval camera-motion` on it (a12aa81's binary; D-076 r does not touch it, its lengths read 96 to 97 px; 1537 s): recovery PASS on both clips; `inside` is inside every range (no row at the edge); `outside-shake` leaves exactly one range, `shake.amplitude_px` 4.587 px against 0 to 3.
+- **Review rounds.** R1: a transition back to an earlier batter's framing (batters L,R,L on the stand-in) was labelled a return and put the stand-in's `inside` clip outside the return-spread ranges (5.07 % and 12.9 %); a return now comes back to the framing it left. R2: the range check gained the `at_edge` verdict (beyond a bound by no more than the quantity's recovery tolerance), and reframe offsets come from between-batter reframes only (a far return on return/L4 had read as a 3.9 ft reframe). Checked on the edge clips (reframe, zoom, return, corrections at L0 and L4, plus joint-worst; scratch, head 465e75f): recovery PASS on all 9; return/L4 now inside every range. R3 (review round 1, F1 to F5): D-076 k to o. R4: joint-worst registration (D-076 p). R5: the shimmer length is held to the clip's own field (D-076 q). R6: lengths below the patch side are below resolution (D-076 r). All four were found on renders, R5 and R6 on the `$NOTELE_DATA` smoke.
 - **Resolved in R3 (D-076 n; was open, by design until decided):** zoom L3/L4 and joint-worst put the widest framing beyond 35 ft (widths `w / sqrt(step)` and `w * sqrt(step)`: 49.5 ft at L4), so those clips leave the width range; at joint-worst a 30 px drift in a 1 s delivery needs a 47 px/s peak, above the 40 px/s rate range, and the range check's zoom creep (largest delivery, 1.14 %) leaves its range while recovery's mean (1.016 %) is inside tolerance.
 - **Not verified:** real camera files (only this card's H.264 encode of a synthetic clip); lighting drift on rendered lighting (MB-03a); the stand-in run end to end through MB-06p's script.
