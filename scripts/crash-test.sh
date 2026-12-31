@@ -86,7 +86,10 @@
 #          [--input file|ndi] [--trace] [--bin-dir <dir>] [--clip <clip.mov>]
 #          [--out <dir>] [--port <n>] [--prefix <p>] [--loop-codec copy|prores]
 #          [--loop-layout cycle|stream] [--evict on|off] [--idle-s <s>]
-#          [--output-kind auto|null|file]
+#          [--output-kind auto|null|file] [--render-records]
+#          [--rt none|rtkit|rtkit-optional] [--rt-fault <core|render>:<spec>]
+#          [--rt-fault-at-s <s>] [--ndi-reconnect-at-s <s>]
+#          [--ndi-reconnect-gap-s <s>]
 #        scripts/crash-test.sh --reanalyse <run dir>
 #   --reanalyse  only the report again on a finished run directory (any
 #              host; starts nothing); a run made before manifest.json existed
@@ -162,6 +165,78 @@
 #              any failed or unrecorded check is sticky, and a run without a
 #              passed end-of-case check for every case is INCOMPLETE (exit 4
 #              unless a round failed; summary.txt's last line says why).
+#   --render-records  every render writes its per-frame records (SPEC
+#              §17.1) to <case>/render-records.csv when it ends with its
+#              core (`notele-render --records`). A render that is killed or
+#              restarted writes none, and a later render of the same case
+#              replaces the file, so it is meant for the idle case (D-075).
+#              Measurement only: no round's rule or verdict reads it
+#   --rt       the live path's scheduling (SPEC §3.4, D-075): none (the
+#              default, as before), rtkit or rtkit-optional. rtkit is the
+#              first-use shipped setting: the core's `[rt] policy =
+#              "rtkit"` at priority 20 (rtkit's ceiling on Ubuntu) with
+#              `require = true`, and the render's `--rt-priority 10
+#              --rt-require` with the NVIDIA driver threads the frame loop
+#              waits on, `--rt-thread "[vkps] Update"` and `--rt-thread
+#              "[vkrt] Analysis"`, at 9, SCHED_RR without root; with
+#              --input ndi also the NDI receiver's ndir:video, ndisrc:src
+#              and ndir:conn at 19 (`[rt] input_threads`). rtkit-optional:
+#              the same with `require = false` and no `--rt-require`. The
+#              manifest (rt, rt_required) and summary.txt say which. A
+#              required RT report refuses TAKE with 409 rt_starting for
+#              up to about 10 s after a start: the TAKE is retried on that
+#              answer for up to 20 s (logged); any other refusal fails as
+#              before. rtkit answers only a process of a user with a local
+#              session, so it takes effect with --systemd (the user's
+#              units); from an ssh login a required report goes
+#              incomplete and TAKE is refused (409 rt_incomplete).
+#              With --rt other than none the idle window is sampled, no
+#              root (scripts/hil/rt-sampler.py; measurement only, no
+#              round's rule reads it): every 1 s `ps -L` of notele-video
+#              and notele-render (<case>/rt-threads.csv: mono ns, process,
+#              pid, tid, comm, cls, rtprio) and control's channel.rt
+#              (GET /api/v1/state, <case>/rt-state.jsonl); every 100 ms
+#              the GET /health round trip (<case>/control-latency.csv:
+#              mono ns, ms, HTTP status); at the window's start and end
+#              every thread's /proc/<pid>/task/<tid>/sched run time,
+#              switches and exec_max (<case>/rt-sched.csv); before the
+#              case, at the window's ends and after the case the
+#              supervisor unit's NRestarts, WatchdogUSec and
+#              WatchdogTimestampMonotonic (<case>/supervisor-watchdog.txt);
+#              and the core's and supervisor's journal as JSON
+#              (<case>/journal-rt.json: the `rt:` lines, systemd's
+#              process exits, on CLOCK_MONOTONIC)
+#   --rt-fault <core|render>:<spec>  (D-075 qualification; needs --rt
+#              rtkit or rtkit-optional and --only idle; binaries built
+#              with --features fault-inject): core:<cap|mix|out>:<mode>:<ms>
+#              writes the core's `[fault] rt = "<cap|mix|out>:<mode>:<ms>"`,
+#              render:<mode>:<ms> the render's `--fault-rt <mode>:<ms>`,
+#              mode spin, sleep or duty (duty: <ms>:<for_ms>), each with
+#              the trigger <case>/fault-trigger (`[fault] trigger`,
+#              `--fault-trigger`). The baseline carries a neutral fault
+#              setting for both binaries (core mix:sleep:1, render
+#              sleep:1; its trigger is never made), so a binary built
+#              without fault-inject refuses it at the first start: that
+#              is NOT RUN (exit 3, "binaries lack fault-inject"), never a
+#              pass; scripts/hil/fault-inject-probe.sh asks both binaries
+#              before anything starts. Measurement only
+#   --rt-fault-at-s <s>  (default 20) that many seconds into the idle
+#              window the trigger file is made, and its CLOCK_MONOTONIC
+#              ns (`notele-supervisor clock`, just before) goes to
+#              <case>/fault.txt; scripts/hil/rt-fault-report.py reads it
+#   --ndi-reconnect-at-s <s>, --ndi-reconnect-gap-s <s> (default 5; needs
+#              --input ndi and --only idle): that many seconds into the
+#              idle window the run's own NDI test sender is checked,
+#              stopped, and started again (same name and settings, its
+#              send log appended to) once the gap has passed since the
+#              stop; <case>/ndi-reconnect.txt has the stop, gone, start
+#              and sending times (CLOCK_MONOTONIC). The gap is planned:
+#              no sender check is made inside it (a check due then runs
+#              after the restart), the checks just before and after it
+#              are ordinary ones, so a sender that does not come back is
+#              a failed check as anywhere else; summary.txt notes the gap,
+#              and the idle case's NDI receive evidence includes it.
+#              Measurement only
 #   --trace    the input trace (D-069 a): `[input] trace` in every case's
 #              core config, <case>/input-trace.csv, and the trace read by
 #              scripts/input-trace-report.py against the case's frames.csv
@@ -183,12 +258,14 @@
 # file missing, another notele process or unit present, another run of the
 # prefix holding its lock, too little disk or tmpfs, --loop-layout cycle
 # without tmpfs or with a loop directory the harness did not make, a loop
-# mov-cycle.py refused);
+# mov-cycle.py refused, --rt-fault with binaries that lack fault-inject:
+# "NOT RUN: binaries lack fault-inject");
 # 4 infrastructure failure (the engine did not come up, TAKE was never
 # ready, the report could not be made); 130/143 interrupted.
 set -euo pipefail
 
-rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy loop_layout=cycle output_kind=auto reanalyse="" idle_s=600 evict=on trace=0
+rounds="" systemd=0 only="" input=file bin_dir="" clip="" out="" port=8790 prefix=crash loop_codec=copy loop_layout=cycle output_kind=auto reanalyse="" idle_s=600 evict=on trace=0 render_records=0 rt=none
+rt_fault="" rt_fault_at_s=20 ndi_reconnect_at_s="" ndi_reconnect_gap_s=5
 while [ $# -gt 0 ]; do
   case "$1" in
     --rounds) rounds="$2"; shift 2 ;;
@@ -207,6 +284,12 @@ while [ $# -gt 0 ]; do
     --idle-s) idle_s="$2"; shift 2 ;;
     --evict) evict="$2"; shift 2 ;;
     --trace) trace=1; shift ;;
+    --render-records) render_records=1; shift ;;
+    --rt) rt="$2"; shift 2 ;;
+    --rt-fault) rt_fault="$2"; shift 2 ;;
+    --rt-fault-at-s) rt_fault_at_s="$2"; shift 2 ;;
+    --ndi-reconnect-at-s) ndi_reconnect_at_s="$2"; shift 2 ;;
+    --ndi-reconnect-gap-s) ndi_reconnect_gap_s="$2"; shift 2 ;;
     -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0"; exit 0 ;;
     *) echo "crash-test: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -215,6 +298,8 @@ if [ -n "$reanalyse" ]; then
   [ -d "$reanalyse" ] || { echo "crash-test: --reanalyse: no directory $reanalyse" >&2; exit 2; }
   rc=0
   python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-report.py" analyse "$reanalyse" || rc=$?
+  # The run's RT options (D-075), measurement only, above the verdict line.
+  python3 "$(cd "$(dirname "$0")" && pwd -P)/hil/rt-fault-report.py" --summary-note "$reanalyse" > /dev/null || true
   # An NDI run's source validity (review B2), applied again to the new summary.
   python3 "$(cd "$(dirname "$0")" && pwd -P)/crash-test-ndi.py" finalise "$reanalyse" \
     --runner-failed "$([ -e "$reanalyse/ndi-check-failed" ] && echo 1 || echo 0)" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }
@@ -234,6 +319,47 @@ case "$evict" in on|off) ;; *) echo "crash-test: --evict: on or off" >&2; exit 2
 case "$loop_layout" in cycle|stream) ;; *) echo "crash-test: --loop-layout: cycle or stream" >&2; exit 2 ;; esac
 case "$output_kind" in auto|null|file) ;; *) echo "crash-test: --output-kind: auto, null or file" >&2; exit 2 ;; esac
 case "$input" in file|ndi) ;; *) echo "crash-test: --input: file or ndi" >&2; exit 2 ;; esac
+case "$rt" in none|rtkit|rtkit-optional) ;; *) echo "crash-test: --rt: none, rtkit or rtkit-optional" >&2; exit 2 ;; esac
+[[ "$idle_s" =~ ^[0-9]+$ ]] || { echo "crash-test: --idle-s needs a number" >&2; exit 2; }
+# rtkit is the first-use shipped setting (required); rtkit-optional is not.
+rt_require=false
+[ "$rt" != rtkit ] || rt_require=true
+# --rt-fault <core|render>:<spec> (D-075 qualification, the contract's
+# fault grammar): target, thread, mode, ms, for_ms (duty only), and the
+# spec as the binary takes it.
+fault_target="" fault_thread="" fault_mode="" fault_ms="" fault_for_ms="" fault_spec=""
+if [ -n "$rt_fault" ]; then
+  [ "$rt" != none ] || { echo "crash-test: --rt-fault needs --rt rtkit or rtkit-optional" >&2; exit 2; }
+  [ "$only" = idle ] || { echo "crash-test: --rt-fault needs --only idle" >&2; exit 2; }
+  if [[ "$rt_fault" =~ ^core:(cap|mix|out):(spin|sleep|duty):([1-9][0-9]{0,5})(:([1-9][0-9]{0,6}))?$ ]]; then
+    fault_target=core fault_thread=${BASH_REMATCH[1]} fault_mode=${BASH_REMATCH[2]} fault_ms=${BASH_REMATCH[3]} fault_for_ms=${BASH_REMATCH[5]}
+  elif [[ "$rt_fault" =~ ^render:(spin|sleep|duty):([1-9][0-9]{0,5})(:([1-9][0-9]{0,6}))?$ ]]; then
+    fault_target=render fault_thread=frame fault_mode=${BASH_REMATCH[1]} fault_ms=${BASH_REMATCH[2]} fault_for_ms=${BASH_REMATCH[4]}
+  else
+    echo "crash-test: --rt-fault: core:<cap|mix|out>:<spin|sleep|duty>:<ms>[:<for_ms>] or render:<spin|sleep|duty>:<ms>[:<for_ms>]" >&2; exit 2
+  fi
+  if [ "$fault_mode" = duty ]; then
+    [ -n "$fault_for_ms" ] || { echo "crash-test: --rt-fault: duty needs <ms>:<for_ms>" >&2; exit 2; }
+  else
+    [ -z "$fault_for_ms" ] || { echo "crash-test: --rt-fault: <for_ms> is for duty only" >&2; exit 2; }
+  fi
+  fault_spec=${rt_fault#*:}
+  [[ "$rt_fault_at_s" =~ ^[1-9][0-9]*$ ]] || { echo "crash-test: --rt-fault-at-s needs a whole number above 0" >&2; exit 2; }
+  # The fault ends inside the window, with 5 s of the window after it.
+  [ $(( rt_fault_at_s * 1000 + ${fault_for_ms:-$fault_ms} + 5000 )) -le $(( idle_s * 1000 )) ] \
+    || { echo "crash-test: --rt-fault: the fault from --rt-fault-at-s $rt_fault_at_s does not end 5 s before the end of --idle-s $idle_s" >&2; exit 2; }
+fi
+if [ -n "$ndi_reconnect_at_s" ]; then
+  [ "$input" = ndi ] || { echo "crash-test: --ndi-reconnect-at-s needs --input ndi" >&2; exit 2; }
+  [ "$only" = idle ] || { echo "crash-test: --ndi-reconnect-at-s needs --only idle" >&2; exit 2; }
+  [[ "$ndi_reconnect_at_s" =~ ^[1-9][0-9]*$ ]] || { echo "crash-test: --ndi-reconnect-at-s needs a whole number above 0" >&2; exit 2; }
+  [[ "$ndi_reconnect_gap_s" =~ ^[1-9][0-9]*$ ]] || { echo "crash-test: --ndi-reconnect-gap-s needs a whole number above 0" >&2; exit 2; }
+  # Room after the restart for the sender's decode and the new threads.
+  [ $(( ndi_reconnect_at_s + ndi_reconnect_gap_s + 20 )) -le "$idle_s" ] \
+    || { echo "crash-test: --ndi-reconnect-at-s $ndi_reconnect_at_s plus the gap and 20 s does not fit in --idle-s $idle_s" >&2; exit 2; }
+fi
+# D-075: the core's capture, mix and output threads above the render's.
+RT_CORE_PRIORITY=20 RT_RENDER_PRIORITY=10
 cases=""
 for g in $(echo "${only:-default}" | tr ',' ' '); do
   case "$g" in
@@ -317,6 +443,14 @@ systemctl --user show-environment > /dev/null 2>&1 || not_run "no user systemd m
 for b in notele-video notele-supervisor notele-control notele-render; do
   [ -x "$bin_dir/$b" ] || not_run "$bin_dir/$b missing (build: cargo build --release -p notele-engine --features file --bin notele-video --bin notele-supervisor; -p notele-render --features process --bin notele-render; -p notele-api --bin notele-control)"
 done
+# --rt-fault: a binary built without fault-inject refuses the fault
+# settings; asked before anything starts (the baseline's start asks again).
+if [ -n "$rt_fault" ]; then
+  fp_rc=0
+  fp_out=$(bash "$repo/scripts/hil/fault-inject-probe.sh" --bin-dir "$bin_dir" 2>&1) || fp_rc=$?
+  [ "$fp_rc" -ne 3 ] || not_run "binaries lack fault-inject: $(tr '\n' ' ' <<< "$fp_out")"
+  [ "$fp_rc" -eq 0 ] || not_run "scripts/hil/fault-inject-probe.sh exit $fp_rc: $(tr '\n' ' ' <<< "$fp_out")"
+fi
 for f in "$venue" "$keyer" "$clip" "$repo/data/sports/basketball.toml"; do
   [ -r "$f" ] || not_run "missing data file $f"
 done
@@ -349,7 +483,6 @@ clip_frames=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries 
 [[ "$clip_frames" =~ ^[0-9]+$ ]] && [ "$clip_frames" -gt 0 ] || not_run "ffprobe cannot count the frames of $clip"
 nr_cases=$(echo "$cases" | wc -w)
 per_round=25    # s: recovery, spacing and the 11 s minimum run, with room
-[[ "$idle_s" =~ ^[0-9]+$ ]] || { echo "crash-test: --idle-s needs a number" >&2; exit 2; }
 budget_s() { echo $(( $1 + rounds * per_round + 30 )); }  # preroll
 idle_budget_s() { echo $(( $1 + idle_s + 30 )); }  # preroll
 longest=$(budget_s 150)
@@ -419,6 +552,9 @@ log "crash-test: run $run_id, attempt $attempt, $(git -C "$repo" rev-parse --sho
 log "  out $out; binaries $bin_dir; clip $clip ($clip_frames frames); prefix $prefix; port $port"
 [ "$output_kind" = auto ] || log "  output kind $output_kind for every case (forced, D-071 h; the baseline still runs)"
 log "  input $input$([ "$input" = ndi ] && echo " (NDI runtime $ndi_dir)"); input trace $([ "$trace" -eq 1 ] && echo "on (<case>/input-trace.csv)" || echo off)"
+[ "$rt" = none ] || log "  live-path scheduling: $rt (rtkit SCHED_RR, core $RT_CORE_PRIORITY, render $RT_RENDER_PRIORITY, $([ "$rt_require" = true ] && echo "required: core [rt] require = true, render --rt-require, the first-use shipped settings" || echo "not required: [rt] require = false, no --rt-require"); D-075)"
+[ -z "$rt_fault" ] || log "  RT fault (measurement only): $rt_fault, triggered $rt_fault_at_s s into the idle window (<case>/fault-trigger); the baseline carries core mix:sleep:1 and render sleep:1, never triggered"
+[ -z "$ndi_reconnect_at_s" ] || log "  planned NDI reconnect (measurement only): the test sender stopped $ndi_reconnect_at_s s into the idle window, started again $ndi_reconnect_gap_s s after the stop"
 if [ "$input" = file ]; then
   if [ "$loop_layout" = cycle ]; then
     log "  loop layout cycle (D-071): $loop_file on tmpfs, $tmpfs_free_mb MB free there, about $tmpfs_need_mb MB needed"
@@ -518,6 +654,39 @@ path = \"$loop_file\""
   fi
   [ "$trace" -eq 0 ] || input_toml="$input_toml
 trace = \"$cdir/input-trace.csv\""
+  local render_records_arg="" rt_toml="" render_rt_arg=""
+  [ "$render_records" -eq 0 ] || render_records_arg=", \"--records\", \"$cdir/render-records.csv\""
+  if [ "$rt" != none ]; then
+    rt_toml="
+[rt]
+policy = \"rtkit\"
+priority = $RT_CORE_PRIORITY
+require = $rt_require"
+    # The NDI receiver's own threads (D-075), one step below the core's.
+    [ "$input" != ndi ] || rt_toml="$rt_toml
+input_threads = [\"ndir:video\", \"ndisrc:src\", \"ndir:conn\"]"
+    local req_arg=""
+    [ "$rt_require" != true ] || req_arg=', "--rt-require"'
+    render_rt_arg=", \"--rt-priority\", \"$RT_RENDER_PRIORITY\"$req_arg, \"--rt-thread\", \"[vkps] Update\", \"--rt-thread\", \"[vkrt] Analysis\""
+  fi
+  # --rt-fault (D-075 qualification): the idle case's fault on its target,
+  # every other case (the baseline) a neutral one on both binaries, whose
+  # trigger is never made: a build without fault-inject refuses it at its
+  # first start.
+  if [ -n "$rt_fault" ]; then
+    local core_fault="" render_fault=""
+    if [ "$(basename "$cdir")" = idle ]; then
+      if [ "$fault_target" = core ]; then core_fault=$fault_spec; else render_fault=$fault_spec; fi
+    else
+      core_fault="mix:sleep:1" render_fault="sleep:1"
+    fi
+    [ -z "$core_fault" ] || rt_toml="$rt_toml
+
+[fault]
+rt = \"$core_fault\"
+trigger = \"$cdir/fault-trigger\""
+    [ -z "$render_fault" ] || render_rt_arg="$render_rt_arg, \"--fault-rt\", \"$render_fault\", \"--fault-trigger\", \"$cdir/fault-trigger\""
+  fi
   cat > "$out/config/video-1.toml" <<EOF
 channel = 1
 mode = "realtime"
@@ -539,6 +708,7 @@ socket = "$out/sock/video.sock"
 
 [report]
 dir = "$cdir/report"
+$rt_toml
 EOF
   cat > "$out/config/control.toml" <<EOF
 format = "notele-control"
@@ -584,12 +754,13 @@ events_file = "$cdir/supervisor-events.jsonl"
 argv = ["$bin_dir/notele-control", "--config", "$out/config/control.toml"]
 
 [render]
-argv = ["$bin_dir/notele-render", "--venue", "$venue", "--shot", "$shot", "--keyer", "$keyer", "--control", "$out/sock/render.sock", "--graphics", "$out/gfx/crash-graphics.toml", "--prefix", "{prefix}", "--channel", "{channel}"]
+argv = ["$bin_dir/notele-render", "--venue", "$venue", "--shot", "$shot", "--keyer", "$keyer", "--control", "$out/sock/render.sock", "--graphics", "$out/gfx/crash-graphics.toml", "--prefix", "{prefix}", "--channel", "{channel}"$render_records_arg$render_rt_arg]
 EOF
 }
 
 # --- everything is undone on the way out --------------------------------------
 sampler_pid=""
+rt_sampler_pid=""
 sys_pids=""
 installed=0
 snd_pid=""
@@ -616,6 +787,9 @@ cleanup() {
     kill -KILL "$snd_pid" 2> /dev/null || true
   fi
   [ -n "$sampler_pid" ] && kill "$sampler_pid" 2> /dev/null || true
+  # ${...:-}: the loopdir selftest runs cleanup() with only the original
+  # variables set (set -u), so the RT sampler's may be unset there.
+  [ -n "${rt_sampler_pid:-}" ] && kill "$rt_sampler_pid" 2> /dev/null || true
   for p in $sys_pids; do kill "$p" 2> /dev/null || true; done
   # A process left frozen by a failed round.
   for p in $(pgrep -u "$uid" '^notele-' 2> /dev/null || true); do
@@ -763,22 +937,54 @@ output_mode() { api "$base/api/v1/output" 2> /dev/null | python3 -c 'import json
 # accepted and (unless need_full is 0: the baseline) the logo is fully on
 # air.
 take_ready_s=""
+# fault_refusal <epoch s>: the first line since then in which the core or a
+# render (the supervisor's journal) refused --rt-fault's settings for want
+# of fault-inject; empty when none did.
+fault_refusal() {
+  journalctl --user --since "@$1" -u notele-video@1.service -u notele-supervisor.service --no-pager -o cat 2> /dev/null \
+    | grep -m 1 -F "needs a build with --features fault-inject" || true
+}
 up() {
-  local cdir=$1 need_full=${2:-1} t0=$SECONDS h blk code a b
+  local cdir=$1 need_full=${2:-1} t0=$SECONDS e0 h blk code a b i ref t_take tries=0
+  e0=$(( $(date +%s) - 1 ))
   systemctl --user start --no-block notele.target
-  for _ in $(seq 1 300); do
+  for i in $(seq 1 300); do
     h=$(api "$base/health" 2> /dev/null || true)
     if [ -n "$h" ]; then
       blk=$(python3 -c 'import json,sys; h=json.load(sys.stdin); print("ready" if h.get("gpu_take_block") is None and h.get("render_connected") else (h.get("gpu_take_block") or "render down"))' <<< "$h" 2> /dev/null || echo "?")
       [ "$blk" = ready ] && break
     fi
+    # --rt-fault: a binary without fault-inject refuses its settings at
+    # start (and systemd or the supervisor restarts it in a loop): NOT RUN.
+    if [ -n "$rt_fault" ] && [ $(( i % 4 )) -eq 0 ]; then
+      ref=$(fault_refusal "$e0")
+      [ -z "$ref" ] || { : > "$out/fault-inject-refused"; log "  refused: $ref"; not_run "binaries lack fault-inject: $ref"; }
+    fi
     sleep 0.5
   done
+  if [ -n "$rt_fault" ] && [ "${blk:-}" != ready ]; then
+    ref=$(fault_refusal "$e0")
+    [ -z "$ref" ] || { : > "$out/fault-inject-refused"; log "  refused: $ref"; not_run "binaries lack fault-inject: $ref"; }
+  fi
   [ "${blk:-}" = ready ] || { log "  engine not TAKE-ready after $((SECONDS - t0)) s (last: ${blk:-no answer})"; return 1; }
   take_ready_s=$((SECONDS - t0))
   "$bin_dir/notele-supervisor" sample --prefix "$prefix" --channel 1 --period-ms 10 --out "$cdir/sample.csv" 9>&- &
   sampler_pid=$!
-  code=$(api -o "$cdir/take.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/v1/take" || true)
+  # A required RT report (--rt rtkit) refuses TAKE with 409 rt_starting
+  # while it starts (about 10 s): retried, up to 20 s, and logged. Any other
+  # answer is final, as before.
+  t_take=$SECONDS
+  while :; do
+    code=$(api -o "$cdir/take.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/v1/take" || true)
+    if [ "$code" = 409 ] && grep -q '"rt_starting"' "$cdir/take.json" 2> /dev/null && [ $(( SECONDS - t_take )) -lt 20 ]; then
+      [ "$tries" -gt 0 ] || log "  TAKE answered 409 rt_starting (a required RT report is starting): retrying for up to 20 s"
+      tries=$(( tries + 1 ))
+      sleep 0.5
+      continue
+    fi
+    break
+  done
+  [ "$tries" -eq 0 ] || log "  TAKE: $tries rt_starting refusals over $(( SECONDS - t_take )) s, then answered $code"
   [ "$code" = 200 ] || { log "  TAKE answered $code: $(head -c 300 "$cdir/take.json")"; return 1; }
   if [ "$need_full" -eq 0 ]; then
     log "  up: TAKE ready after $take_ready_s s and taken (the baseline does not wait for the logo)"
@@ -908,6 +1114,100 @@ one_round() {
   log "  $name round $k: recovered $([ "$ok" -eq 1 ] && echo yes || echo NO)${note:+ ($note)}; core pid $vp0 -> $vp1, restarts $vr0 -> $vr1"
 }
 
+# --- the idle window's timed steps (D-075 qualification; measurement only) ------
+# wait_until <t0 ns> <offset ms>: sleep until CLOCK_MONOTONIC t0 + offset.
+wait_until() {
+  local now ms
+  now=$(stamp)
+  ms=$(( ($1 + $2 * 1000000 - now) / 1000000 ))
+  [ "$ms" -le 0 ] || sleep "$(ms_to_s "$ms")"
+}
+# watchdog_show <case dir> <label>: the supervisor unit's restarts and
+# watchdog, appended to <case>/supervisor-watchdog.txt.
+watchdog_show() {
+  [ "$rt" != none ] || return 0
+  { echo "label=$2"; echo "mono_ns=$(stamp)"
+    systemctl --user show notele-supervisor.service -p NRestarts -p WatchdogUSec -p WatchdogTimestampMonotonic 2>&1 || true
+    echo; } >> "$1/supervisor-watchdog.txt"
+}
+# rt_watch_start / rt_watch_end <case dir>: the idle window's RT sampler
+# (scripts/hil/rt-sampler.py: rt-threads.csv, rt-state.jsonl,
+# control-latency.csv), the sched snapshots (rt-sched.csv) and the
+# watchdog lines at the window's ends.
+rt_watch_start() {
+  [ "$rt" != none ] || return 0
+  watchdog_show "$1" idle-start
+  python3 "$repo/scripts/hil/rt-sampler.py" sched --out "$1/rt-sched.csv" --label start --uid "$uid" \
+    || log "  rt-sampler.py sched failed (exit $?)"
+  python3 "$repo/scripts/hil/rt-sampler.py" watch --dir "$1" --port "$port" --token-file "$token" --uid "$uid" \
+    --parent $$ --max-s $(( idle_s + 120 )) > "$1/rt-sampler.txt" 2>&1 9>&- &
+  rt_sampler_pid=$!
+  log "  RT sampler on (pid $rt_sampler_pid): rt-threads.csv, rt-state.jsonl, control-latency.csv"
+}
+rt_watch_end() {
+  [ "$rt" != none ] || return 0
+  if [ -n "$rt_sampler_pid" ]; then
+    kill "$rt_sampler_pid" 2> /dev/null || true
+    wait "$rt_sampler_pid" 2> /dev/null || true
+    rt_sampler_pid=""
+  fi
+  python3 "$repo/scripts/hil/rt-sampler.py" sched --out "$1/rt-sched.csv" --label end --uid "$uid" \
+    || log "  rt-sampler.py sched failed (exit $?)"
+  watchdog_show "$1" idle-end
+}
+# fire_fault <case dir> <t0 ns>: --rt-fault's trigger, its time first.
+fire_fault() {
+  local tn
+  tn=$(stamp)
+  : > "$1/fault-trigger"
+  { echo "target=$fault_target"; echo "thread=$fault_thread"; echo "mode=$fault_mode"; echo "ms=$fault_ms"
+    echo "for_ms=$fault_for_ms"; echo "spec=$rt_fault"; echo "at_s=$rt_fault_at_s"; echo "idle_start_ns=$2"
+    echo "trigger_ns=$tn"; echo "trigger=$1/fault-trigger"; } > "$1/fault.txt"
+  log "  case idle: RT fault $rt_fault triggered $(( (tn - $2) / 1000000 )) ms into the window (fault.txt)"
+}
+# sender_gone <pid>: the process has ended (a zombie counts as ended).
+sender_gone() {
+  local st
+  st=$(ps -o stat= -p "$1" 2> /dev/null | cut -c1)
+  [ -z "$st" ] || [ "$st" = Z ]
+}
+# ndi_reconnect <case dir> <t0 ns>: the planned sender gap. A check just
+# before it and one once the restarted sender's log grows, both ordinary
+# (a sender that does not come back fails the second, sticky); no check
+# inside the gap.
+ndi_reconnect() {
+  local cdir=$1 f="$1/ndi-reconnect.txt" t_stop t_gone t_start t_send="" old=$snd_pid rows0 rows
+  ndi_check "case idle: before the planned NDI reconnect"
+  rows0=$(wc -l < "$out/ndi-send.csv" 2> /dev/null || echo 0)
+  t_stop=$(stamp)
+  kill "$old" 2> /dev/null || true
+  for _ in $(seq 1 15); do sender_gone "$old" && break; sleep 0.2; done
+  sender_gone "$old" || kill -KILL "$old" 2> /dev/null || true
+  wait "$old" 2> /dev/null || true
+  t_gone=$(stamp)
+  snd_pid=""
+  log "  case idle: planned NDI reconnect: sender pid $old stopped $(( (t_stop - $2) / 1000000 )) ms into the window, gone after $(( (t_gone - t_stop) / 1000000 )) ms"
+  wait_until "$t_stop" $(( ndi_reconnect_gap_s * 1000 ))
+  t_start=$(stamp)
+  python3 "$repo/scripts/hil/ndi-test-sender.py" "$clip" "$snd_name" 0 "$out/ndi-send.csv" append > "$out/ndi-sender-reconnect.txt" 2>&1 9>&- &
+  snd_pid=$!
+  for _ in $(seq 1 900); do
+    sender_gone "$snd_pid" && break
+    if [ -z "$t_send" ] && grep -q "sending as" "$out/ndi-sender-reconnect.txt" 2> /dev/null; then t_send=$(stamp); fi
+    rows=$(wc -l < "$out/ndi-send.csv" 2> /dev/null || echo 0)
+    [ -z "$t_send" ] || [ "$rows" -le "$rows0" ] || break
+    sleep 0.1
+  done
+  { echo "at_s=$ndi_reconnect_at_s"; echo "gap_s=$ndi_reconnect_gap_s"; echo "idle_start_ns=$2"; echo "old_pid=$old"
+    echo "new_pid=$snd_pid"; echo "stop_ns=$t_stop"; echo "gone_ns=$t_gone"; echo "start_ns=$t_start"; echo "sending_ns=$t_send"
+    echo "name=$snd_name"; } > "$f"
+  log "  case idle: planned NDI reconnect: sender restarted (pid $snd_pid) $(( (t_start - t_stop) / 1000000 )) ms after the stop$([ -n "$t_send" ] && echo ", sending after $(( (t_send - t_start) / 1000000 )) ms" || echo ", NOT seen sending")"
+  # Give the newest frame time to land (the check wants one under 2 s old
+  # and a log grown since the check before the gap).
+  sleep 1
+  ndi_check "case idle: after the planned NDI reconnect"
+}
+
 # run_case <name> <frames> <output kind>: one bring-up, the rounds, the end.
 run_case() {
   local name=$1 frames=$2 kind=$3 cdir="$out/cases/$1" t_start t_end k s gap group
@@ -919,6 +1219,7 @@ run_case() {
   t_start=$SECONDS
   t_end=$(( SECONDS + frames * 1001 / 60000 ))
   echo "$name $frames $kind $(stamp)" > "$cdir/case.txt"
+  [ "$name" != idle ] || watchdog_show "$cdir" before-start
   if ! up "$cdir" "$([ "$name" = baseline ] && echo 0 || echo 1)"; then
     echo "up_failed" >> "$cdir/case.txt"
     echo "up_failed $attempt" > "$cdir/complete"
@@ -934,17 +1235,32 @@ run_case() {
     vp0=$(unit_pid notele-video@1.service)
     vr0=$(unit_restarts notele-video@1.service)
     t0i=$(stamp)
-    log "  case idle: ${idle_s} s with nothing happening"
-    # In steps of at most 30 s, so an NDI run checks its sender through
-    # the window (a file run only waits).
-    left=$idle_s
-    while [ "$left" -gt 0 ]; do
-      st=$(( left < 30 ? left : 30 ))
-      sleep "$st"
-      left=$(( left - st ))
-      ndi_check "case idle: $(( idle_s - left )) s into the window"
+    rt_watch_start "$cdir"
+    log "  case idle: ${idle_s} s with nothing happening$([ -n "$rt_fault$ndi_reconnect_at_s" ] && echo " but the measurement steps asked for")"
+    # Timed steps from the window's start: every 30 s and at its end an NDI
+    # run checks its sender (a file run only waits); --rt-fault's trigger
+    # and --ndi-reconnect-at-s's planned gap at their seconds. In order,
+    # each when its time has come: a step due during the reconnect runs
+    # after it.
+    steps=""
+    for (( s = 30; s < idle_s; s += 30 )); do steps="$steps $s:check"; done
+    [ -z "$rt_fault" ] || steps="$steps $rt_fault_at_s:fault"
+    [ -z "$ndi_reconnect_at_s" ] || steps="$steps $ndi_reconnect_at_s:reconnect"
+    steps="$steps $idle_s:check"
+    for st in $(tr ' ' '\n' <<< "$steps" | sed '/^$/d' | sort -s -t: -k1,1n); do
+      wait_until "$t0i" $(( ${st%%:*} * 1000 ))
+      case "${st#*:}" in
+        check) ndi_check "case idle: ${st%%:*} s into the window" ;;
+        fault) fire_fault "$cdir" "$t0i" ;;
+        reconnect) ndi_reconnect "$cdir" "$t0i" ;;
+      esac
     done
     t1i=$(stamp)
+    rt_watch_end "$cdir"
+    if [ -n "$rt_fault" ]; then
+      # The monitor removes the trigger when it arms the fault (one shot).
+      echo "trigger_left_at_end=$([ -e "$cdir/fault-trigger" ] && echo 1 || echo 0)" >> "$cdir/fault.txt"
+    fi
     vp1=$(unit_pid notele-video@1.service)
     vr1=$(unit_restarts notele-video@1.service)
     echo "idle,1,$t0i,$t1i,,$(pgrep -u "$uid" -x notele-render | head -n 1 || true),$(pgrep -u "$uid" -x notele-control | head -n 1 || true),$vp0,$vr0,$vp1,$vr1,1,$attempt," >> "$cdir/rounds-raw.csv"
@@ -972,6 +1288,8 @@ run_case() {
   # whole budget more: vcore-kill uses the sampler alone.
   if [ "$name" = vcore-kill ]; then
     log "  case $name: the killed cores wrote no frames.csv; the sampler has the output times"
+  elif [ "$name" = idle ] && [ "$fault_target" = core ] && [ "${vr1:-}" != "${vr0:-}" ]; then
+    log "  case $name: the core restarted in the window ($vr0 -> $vr1 restarts; the RT fault's kill): its frames.csv died with it and the new core would run a whole budget, so it is not waited for; the sampler has the output times"
   else
     log "  case $name: waiting for the core to end its run ($(( t_end - SECONDS )) s) and write frames.csv"
     while [ ! -s "$cdir/report/frames.csv" ] && [ $SECONDS -lt $(( t_end + 90 )) ]; do sleep 1; done
@@ -989,6 +1307,14 @@ run_case() {
   # clock of every event here (the watchdog's kill time, review r3 F6).
   journalctl --user --since "@$(( $(date +%s) - SECONDS + t_start ))" -u notele-supervisor.service -o json \
     --no-pager > "$cdir/journal.json" 2> /dev/null || true
+  # --rt: the core's and the supervisor's (with the renders' stderr)
+  # journal as JSON, for the `rt:` lines and systemd's process exits on
+  # CLOCK_MONOTONIC (scripts/hil/rt-fault-report.py).
+  if [ "$rt" != none ]; then
+    journalctl --user --since "@$(( $(date +%s) - SECONDS + t_start ))" -u notele-video@1.service -u notele-supervisor.service \
+      -o json --no-pager > "$cdir/journal-rt.json" 2> /dev/null || true
+    watchdog_show "$cdir" after-stop
+  fi
   [ -s "$cdir/report/frames.csv" ] || log "  case $name: no frames.csv (the analysis falls back to the sampler)"
   # Every non-valid frame and the core's no-signal counter, not only ring
   # misses (review B2): <case>/input-signal.txt and the log.
@@ -1046,6 +1372,22 @@ with open(path, "w") as f:
                "input_kind": input_kind, "input_trace": trace, "case_targets": case_targets, "case_holds_ms": case_holds_ms, **loop,
                "start": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=1)
 PYEOF
+# The RT options (D-075), measurement only: which scheduling, whether
+# required, the fault and the planned NDI gap (null when not asked for).
+python3 - "$out/manifest.json" "$rt" "$rt_require" "$rt_fault" "$fault_target" "$rt_fault_at_s" "$ndi_reconnect_at_s" "$ndi_reconnect_gap_s" <<'PYEOF'
+import json, os, sys
+path, rt, req, fault, target, at_s, rc_at, rc_gap = sys.argv[1:9]
+with open(path) as f:
+    m = json.load(f)
+m["rt"] = rt
+m["rt_required"] = None if rt == "none" else req == "true"
+m["rt_fault"] = {"spec": fault, "target": target, "at_s": int(at_s),
+                 "baseline_probe": {"core": "mix:sleep:1", "render": "sleep:1"}} if fault else None
+m["ndi_reconnect"] = {"at_s": int(rc_at), "gap_s": int(rc_gap)} if rc_at else None
+with open(path + ".tmp", "w") as f:
+    json.dump(m, f, indent=1)
+os.replace(path + ".tmp", path)
+PYEOF
 log "manifest: $(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); print(len(m["cases"]), "cases x", m["rounds"], "rounds at", m["head"][:12])' "$out/manifest.json")"
 
 # --- baseline: decides the output kind -------------------------------------------------
@@ -1094,6 +1436,8 @@ done
 rc=0
 ndi_check "before the report"
 python3 "$repo/scripts/crash-test-report.py" analyse "$out" || rc=$?
+# The run's RT options (D-075), measurement only, above the verdict line.
+python3 "$repo/scripts/hil/rt-fault-report.py" --summary-note "$out" > /dev/null || log "  rt-fault-report.py --summary-note failed (exit $?)"
 # An NDI sender that died or stalled at any check makes the run INCOMPLETE
 # (review B2, D-069 f as amended): its verdict line goes last in summary.txt.
 python3 "$repo/scripts/crash-test-ndi.py" finalise "$out" --runner-failed "$ndi_failed" > /dev/null || { [ "$rc" -ne 0 ] || rc=4; }

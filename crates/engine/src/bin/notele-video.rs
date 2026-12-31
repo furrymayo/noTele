@@ -4,7 +4,7 @@
 //! notele-video --config <path> [--frames <n>] [--report-dir <dir>]
 //!              [--ndi-source <name or ndi://host:port>]
 //! notele-video --ndi-list [--wait-ms <n>]
-//! notele-video --control <socket> status|list|select <source>|deselect|mix-on|mix-off
+//! notele-video --control <socket> status|rt|list|select <source>|deselect|mix-on|mix-off
 //! ```
 //!
 //! `--ndi-source` selects the live input's first sender (`input.kind =
@@ -42,7 +42,7 @@ struct Args {
     control: Option<(PathBuf, Vec<String>)>,
 }
 
-const USAGE: &str = "usage: notele-video --config <path> [--frames <n>] [--report-dir <dir>] [--ndi-source <name or ndi://host:port>]\n       notele-video --ndi-list [--wait-ms <n>]\n       notele-video --control <socket> status|list|select <source>|deselect|mix-on|mix-off";
+const USAGE: &str = "usage: notele-video --config <path> [--frames <n>] [--report-dir <dir>] [--ndi-source <name or ndi://host:port>]\n       notele-video --ndi-list [--wait-ms <n>]\n       notele-video --control <socket> status|rt|list|select <source>|deselect|mix-on|mix-off";
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
@@ -133,6 +133,7 @@ fn control_client(sock: &std::path::Path, words: &[String]) -> Result<bool, Stri
     let usage = || format!("--control: expected a command\n{USAGE}");
     let (cmd, arg): (u8, Option<&str>) = match words {
         [c] if c == "status" => (command::STATUS, None),
+        [c] if c == "rt" => (command::RT_STATUS, None),
         [c] if c == "list" => (command::LIST_SOURCES, None),
         [c, s] if c == "select" => (command::SELECT_SOURCE, Some(s.as_str())),
         [c] if c == "deselect" => (command::SELECT_SOURCE, Some("")),
@@ -156,6 +157,9 @@ fn control_client(sock: &std::path::Path, words: &[String]) -> Result<bool, Stri
             }
             if let Some(s) = &r.status {
                 print!("{}", control::status_text(s));
+            }
+            if let Some(rt) = &r.rt {
+                print!("{}", control::rt_text(rt));
             }
             Ok(true)
         }

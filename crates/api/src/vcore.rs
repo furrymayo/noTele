@@ -186,6 +186,12 @@ impl VcoreClient {
         self.request(command::STATUS, None)
     }
 
+    /// The core's RT monitor report (D-075). A core older than
+    /// `RT_STATUS` answers `BadRequest`.
+    pub fn rt_status(&mut self) -> Result<Reply, VcoreError> {
+        self.request(command::RT_STATUS, None)
+    }
+
     pub fn mix_enable(&mut self) -> Result<Reply, VcoreError> {
         self.request(command::MIX_ENABLE, None)
     }

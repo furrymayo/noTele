@@ -52,11 +52,18 @@
 //! socket = "/tmp/notele-video-1.sock"   # omit = no control socket
 //!
 //! [rt]
-//! policy = "none"             # "none" | "fifo"
-//! priority = 70               # fifo priority 1..=99
+//! policy = "none"             # "none" | "fifo" | "rtkit" (SCHED_RR through rtkit, no root; D-075)
+//! priority = 70               # fifo or rtkit priority 1..=99 (rtkit grants at most its MaxRealtimePriority, 20 on Ubuntu)
 //! cpus = []                   # pin RT threads to these CPUs (Linux only)
 //! lock_memory = false         # mlockall at start (Linux only)
-//! require = false             # refuse to start if any requested RT setting fails
+//! require = false             # the go-live posture (D-075): TAKE needs this process's RT report complete;
+//!                             # fifo: also refuse to start if a requested setting fails (D-035)
+//! input_threads = []          # rtkit only: threads the core does not create, by name, at priority - 1 (D-075);
+//!                             # only "ndir:video", "ndisrc:src", "ndir:conn"
+//!
+//! [fault]                     # qualification only: needs a build with --features fault-inject (D-075)
+//! rt = "out:spin:150"         # <cap|mix|out>:<spin|sleep|duty>:<ms>[:<for_ms>], on that RT thread
+//! trigger = "/run/user/1000/notele-fault" # absolute; when it appears the monitor removes it and arms the fault once
 //!
 //! [report]
 //! dir = "target/notele-video" # frames.csv and summary.json; omit = summary on stdout only
@@ -128,6 +135,9 @@ pub enum LayerSource {
 pub enum RtPolicy {
     None,
     Fifo,
+    /// `SCHED_RR` granted by `rtkit` over D-Bus: no capability, no limits.conf
+    /// (D-075).
+    Rtkit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +204,10 @@ pub struct RtConfig {
     pub cpus: Vec<usize>,
     pub lock_memory: bool,
     pub require: bool,
+    /// `rtkit` only (D-075): threads of this process the core does not
+    /// create, by name (`comm`), that get `SCHED_RR` at `priority - 1`
+    /// (the NDI receiver's `ndir:video`, `ndisrc:src` and `ndir:conn`). Empty = none.
+    pub input_threads: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,7 +230,19 @@ pub struct Config {
     pub test_render: TestRenderConfig,
     pub control: ControlConfig,
     pub rt: RtConfig,
+    /// `[fault]`: qualification-only fault injection (D-075).
+    pub fault: FaultConfig,
     pub report: ReportConfig,
+}
+
+/// `[fault]` (D-075, card t_91918edb): a fault on one real-time thread,
+/// armed once when `trigger` appears. Only a build with the `fault-inject`
+/// feature accepts it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FaultConfig {
+    /// The thread (`notele-cap`, `notele-mix`, `notele-out`) and the fault.
+    pub rt: Option<(&'static str, notele_ipc::rtmon::FaultSpec)>,
+    pub trigger: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -260,7 +286,9 @@ impl Default for Config {
                 cpus: Vec::new(),
                 lock_memory: false,
                 require: false,
+                input_threads: Vec::new(),
             },
+            fault: FaultConfig::default(),
             report: ReportConfig { dir: None },
         }
     }
@@ -715,7 +743,11 @@ const LAYER_SOURCES: &[(&str, LayerSource)] = &[
     ("ring", LayerSource::Ring),
     ("test", LayerSource::Test),
 ];
-const RT_POLICIES: &[(&str, RtPolicy)] = &[("none", RtPolicy::None), ("fifo", RtPolicy::Fifo)];
+const RT_POLICIES: &[(&str, RtPolicy)] = &[
+    ("none", RtPolicy::None),
+    ("fifo", RtPolicy::Fifo),
+    ("rtkit", RtPolicy::Rtkit),
+];
 
 fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
     let text = sink.text;
@@ -950,6 +982,60 @@ fn parse_inner(sink: &mut Sink<'_>) -> Option<Config> {
         if let Some(b) = t.bool("require", sink) {
             cfg.rt.require = b;
         }
+        if let Some(ti) = t.get("input_threads") {
+            match &ti.node {
+                Node::Array(a) => {
+                    let mut names = Vec::with_capacity(a.len());
+                    for (i, it) in a.iter().enumerate() {
+                        match &it.node {
+                            // Only the measured NDI receive threads (D-075).
+                            Node::Str(s) => match notele_ipc::rtmon::check_eligible(
+                                s,
+                                notele_ipc::rtmon::CORE_INPUT_THREADS,
+                            ) {
+                                Ok(()) => names.push(s.clone()),
+                                Err(e) => sink.at(it.span, &format!("rt.input_threads[{i}]"), e),
+                            },
+                            _ => sink.at(
+                                it.span,
+                                &format!("rt.input_threads[{i}]"),
+                                "expected a thread name",
+                            ),
+                        }
+                    }
+                    cfg.rt.input_threads = names;
+                }
+                other => sink.at(
+                    ti.span,
+                    "rt.input_threads",
+                    format!("expected an array of strings, found {}", other.type_name()),
+                ),
+            }
+        }
+        t.finish(sink);
+    }
+
+    if let Some(item) = top.get("fault")
+        && let Some(mut t) = Table::new(item, "fault", sink)
+    {
+        // Reported with the file's other problems, not only as a rule
+        // after a clean parse: a file with any other problem still says
+        // that this build takes no faults (fault-inject-probe.sh).
+        if !cfg!(feature = "fault-inject") {
+            sink.at(item.span, "fault", notele_ipc::rtmon::FAULT_FEATURE_REFUSAL);
+        }
+        if let Some((it, v)) = t.text("rt", sink) {
+            match notele_ipc::rtmon::parse_core_fault(v) {
+                Ok(f) => cfg.fault.rt = Some(f),
+                Err(e) => sink.at(it.span, "fault.rt", e),
+            }
+        }
+        if let Some((it, v)) = t.text("trigger", sink) {
+            match notele_ipc::rtmon::check_trigger(Path::new(v)) {
+                Ok(()) => cfg.fault.trigger = Some(PathBuf::from(v)),
+                Err(e) => sink.at(it.span, "fault.trigger", e),
+            }
+        }
         t.finish(sink);
     }
 
@@ -1139,10 +1225,25 @@ fn validate_into(cfg: &Config, sink: &mut Sink<'_>) {
             "must be > 0 when a layer source is configured",
         );
     }
-    if cfg.rt.policy == RtPolicy::Fifo && !(1..=99).contains(&cfg.rt.priority) {
+    if cfg.rt.policy != RtPolicy::None && !(1..=99).contains(&cfg.rt.priority) {
         sink.rule(
             "rt.priority",
             format!("{} is outside 1..=99", cfg.rt.priority),
+        );
+    }
+    if !cfg.rt.input_threads.is_empty() && cfg.rt.policy != RtPolicy::Rtkit {
+        sink.rule("rt.input_threads", "needs rt.policy = \"rtkit\"");
+    }
+    if cfg.fault.rt.is_some() != cfg.fault.trigger.is_some() {
+        sink.rule("fault", "needs both rt and trigger");
+    }
+    if (cfg.fault.rt.is_some() || cfg.fault.trigger.is_some()) && !cfg!(feature = "fault-inject") {
+        sink.rule("fault", notele_ipc::rtmon::FAULT_FEATURE_REFUSAL);
+    }
+    if !cfg.rt.input_threads.is_empty() && cfg.rt.priority < 2 {
+        sink.rule(
+            "rt.input_threads",
+            "needs rt.priority >= 2 (input threads run at priority - 1)",
         );
     }
 }
@@ -1508,6 +1609,60 @@ dir = "target/notele-video/t"
             "{e}"
         );
         let e = Config::from_toml_str("[rt]\ncpus = [1, -1]\n", "c.toml").unwrap_err();
+        let c =
+            Config::from_toml_str("[rt]\npolicy = \"rtkit\"\npriority = 20\n", "c.toml").unwrap();
+        assert_eq!((c.rt.policy, c.rt.priority), (RtPolicy::Rtkit, 20));
+        let c = Config::from_toml_str(
+            "[rt]\npolicy = \"rtkit\"\npriority = 20\ninput_threads = [\"ndir:video\", \"ndisrc:src\"]\n",
+            "c.toml",
+        )
+        .unwrap();
+        assert_eq!(c.rt.input_threads, vec!["ndir:video", "ndisrc:src"]);
+        for (bad_toml, want) in [
+            (
+                "[rt]\ninput_threads = [\"ndir:video\"]\n",
+                "needs rt.policy = \"rtkit\"",
+            ),
+            (
+                "[rt]\npolicy = \"rtkit\"\npriority = 1\ninput_threads = [\"ndir:video\"]\n",
+                "priority >= 2",
+            ),
+            (
+                "[rt]\npolicy = \"rtkit\"\ninput_threads = [\"a-name-of-16-byt\"]\n",
+                "rt.input_threads[0]",
+            ),
+            (
+                "[rt]\npolicy = \"rtkit\"\ninput_threads = \"x\"\n",
+                "expected an array of strings",
+            ),
+        ] {
+            let err = Config::from_toml_str(bad_toml, "c.toml").unwrap_err();
+            assert!(err.to_string().contains(want), "{bad_toml}: {err}");
+        }
+        // Only the measured NDI receive threads; never an engine thread
+        // (review round 1 of D-075, R3).
+        for (name, want) in [
+            ("notele-rtw", "is reserved"),
+            ("notele-log", "is reserved"),
+            ("gst-worker", "needs a measurement and a code change"),
+            (
+                "[vkps] Update",
+                "eligible: \"ndir:video\", \"ndisrc:src\", \"ndir:conn\"",
+            ),
+        ] {
+            let toml = format!(
+                "[rt]\npolicy = \"rtkit\"\npriority = 20\ninput_threads = [\"ndir:video\", {name:?}]\n"
+            );
+            let err = Config::from_toml_str(&toml, "c.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("rt.input_threads[1]") && err.contains(want),
+                "{name}: {err}"
+            );
+        }
+        let bad = Config::from_toml_str("[rt]\npolicy = \"rr\"\n", "c.toml").unwrap_err();
+        assert!(bad.to_string().contains("rt.policy"), "{bad}");
         assert!(
             e.to_string().contains("rt.cpus[1]: expected a CPU index"),
             "{e}"
@@ -1591,5 +1746,73 @@ dir = "target/notele-video/t"
         assert_eq!(e.problems[0].key, "file");
         assert!(e.origin.ends_with("notele-video.toml"));
         assert_eq!(line_col("ab\ncd", 3), (2, 1));
+    }
+
+    /// `[fault]` parses in every build; a build without `fault-inject`
+    /// refuses it with the contract's words.
+    #[test]
+    fn fault_table() {
+        let toml = "[fault]\nrt = \"out:spin:150\"\ntrigger = \"/run/t\"\n";
+        let r = Config::from_toml_str(toml, "c.toml");
+        if cfg!(feature = "fault-inject") {
+            let c = r.unwrap();
+            let (thread, spec) = c.fault.rt.unwrap();
+            assert_eq!(
+                (thread, spec.to_string()),
+                ("notele-out", "spin:150".to_owned())
+            );
+            assert_eq!(c.fault.trigger, Some(PathBuf::from("/run/t")));
+        } else {
+            let e = r.unwrap_err().to_string();
+            assert!(
+                e.contains(
+                    "needs a build with --features fault-inject (qualification only, never a show build)"
+                ),
+                "{e}"
+            );
+        }
+        for (bad, want) in [
+            (
+                "[fault]\nrt = \"out:spin:150\"\n",
+                if cfg!(feature = "fault-inject") {
+                    "needs both rt and trigger"
+                } else {
+                    "needs a build with --features fault-inject"
+                },
+            ),
+            (
+                "[fault]\nrt = \"gpu:spin:1\"\ntrigger = \"/t\"\n",
+                "fault.rt",
+            ),
+            (
+                "[fault]\nrt = \"cap:spin:1\"\ntrigger = \"t\"\n",
+                "absolute path",
+            ),
+            (
+                "[fault]\nrt = \"cap:duty:1\"\ntrigger = \"/t\"\n",
+                "duty needs",
+            ),
+            ("[fault]\nwhat = 1\n", "fault.what"),
+        ] {
+            let e = Config::from_toml_str(bad, "c.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+        assert_eq!(Config::default().fault, FaultConfig::default());
+        // Beside another problem of the file the refusal is still reported
+        // (scripts/hil/fault-inject-probe.sh relies on it).
+        let e = Config::from_toml_str(
+            "never_valid = 1\n[fault]\nrt = \"mix:sleep:1\"\ntrigger = \"/t\"\n",
+            "c.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("never_valid"), "{e}");
+        assert_eq!(
+            e.contains("needs a build with --features fault-inject"),
+            !cfg!(feature = "fault-inject"),
+            "{e}"
+        );
     }
 }

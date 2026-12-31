@@ -12,6 +12,11 @@ license.workspace = true
 # transport (`notele-ipc`, allowed for this crate by SPEC §16); without it
 # the crate is the offline library the tools use.
 process = ["dep:notele-ipc"]
+# Qualification-only fault injection (D-075, card t_91918edb):
+# `notele-render --fault-rt ... --fault-trigger ...` spins or sleeps the
+# frame thread once when a trigger file appears. Off by default; a build
+# without it refuses the flags. Never a show build.
+fault-inject = ["process"]
 
 [dependencies]
 notele-core = { path = "../core" }

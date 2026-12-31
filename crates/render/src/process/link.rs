@@ -4,7 +4,8 @@
 //! `SCENE_SNAPSHOT` (newest wins; control resends both on every connect)
 //! and answers with `GATE_STATUS` on change and at 10 Hz, and with
 //! `RENDER_HEALTH` (frame counters for control's degraded-rate alarm) at
-//! 10 Hz. Nothing here
+//! 10 Hz, and with `RENDER_RT` (the RT monitor's report, D-075) on change
+//! and every second. Nothing here
 //! blocks: a missing or dead control socket leaves the render on its last
 //! scene, retrying the connection once a second.
 
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use notele_core::gate::GateThresholds;
 use notele_core::scene::SceneSnapshot;
+use notele_ipc::rtmon::RtReport;
 use notele_ipc::scene::{GateReport, RenderHealth};
 use notele_ipc::wire::{from_slice, to_vec};
 use notele_ipc::{Conn, MsgKind};
@@ -21,6 +23,8 @@ use notele_ipc::{Conn, MsgKind};
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// How often a missing control socket is retried.
 pub const RECONNECT_EVERY: Duration = Duration::from_secs(1);
+/// How often the RT report is resent while it does not change (D-075).
+pub const RT_EVERY: Duration = Duration::from_secs(1);
 
 /// What one poll received.
 #[derive(Debug, Default)]
@@ -36,6 +40,7 @@ pub struct ControlLink {
     conn: Option<Conn>,
     last_try: Option<Instant>,
     last_report: Option<(Instant, GateReport)>,
+    last_rt: Option<(Instant, RtReport)>,
     pub connects: u64,
     pub drops: u64,
 }
@@ -47,6 +52,7 @@ impl ControlLink {
             conn: None,
             last_try: None,
             last_report: None,
+            last_rt: None,
             connects: 0,
             drops: 0,
         }
@@ -70,6 +76,7 @@ impl ControlLink {
                     self.conn = Some(c);
                     self.connects += 1;
                     self.last_report = None;
+                    self.last_rt = None;
                 }
                 Err(_) => return out,
             }
@@ -134,6 +141,30 @@ impl ControlLink {
             self.conn = None;
             self.drops += 1;
         }
+    }
+}
+
+impl ControlLink {
+    /// Sends the RT report (`RENDER_RT`, newest wins; D-075) if it changed,
+    /// [`RT_EVERY`] passed or the link is new. Never blocks; a send failure
+    /// drops the connection.
+    pub fn rt(&mut self, report: &RtReport) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let due = match &self.last_rt {
+            None => true,
+            Some((t, last)) => last != report || t.elapsed() >= RT_EVERY,
+        };
+        if !due {
+            return;
+        }
+        if conn.send(MsgKind::RENDER_RT, &to_vec(report)).is_err() || conn.flush().is_err() {
+            self.conn = None;
+            self.drops += 1;
+            return;
+        }
+        self.last_rt = Some((Instant::now(), report.clone()));
     }
 }
 
@@ -221,6 +252,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(got_health, Some(health));
+        // The RT report: sent once, not again while unchanged and young,
+        // again when it changes.
+        let mut rt = RtReport::off();
+        rt.required = true;
+        link.rt(&rt);
+        link.rt(&rt);
+        let mut rt2 = rt.clone();
+        rt2.state = notele_ipc::rtmon::State::Incomplete;
+        link.rt(&rt2);
+        let t0 = Instant::now();
+        let mut got_rt = Vec::new();
+        while got_rt.len() < 2 && t0.elapsed() < Duration::from_secs(5) {
+            let mut msgs = Vec::new();
+            server.recv(&mut msgs).unwrap();
+            got_rt.extend(
+                msgs.iter()
+                    .filter(|m| m.kind == MsgKind::RENDER_RT)
+                    .filter_map(|m| from_slice::<RtReport>(&m.payload).ok()),
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Newest wins: the unsent first report may be superseded by the
+        // second; the newest is always the incomplete one.
+        assert_eq!(got_rt.last(), Some(&rt2), "{got_rt:?}");
+        assert!(got_rt.len() <= 2, "{got_rt:?}");
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
     }

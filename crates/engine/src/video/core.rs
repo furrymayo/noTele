@@ -48,7 +48,7 @@ use notele_ipc::{
 
 use super::avcodec::{self, AncBuf};
 use super::clock::{HostClock, SPIN_NS, layer_deadline, sleep_until};
-use super::config::{Config, ConfigError, InputKind, LayerSource, Mode, OutputKind};
+use super::config::{Config, ConfigError, InputKind, LayerSource, Mode, OutputKind, RtPolicy};
 use super::events::{
     FrameQueue, FrameRecord, LogQueue, MixNoteValues, MixTable, WordBuf, flags, layer_result,
     signal,
@@ -59,6 +59,9 @@ use super::report::{RunSummary, SummaryInputs};
 use super::rt::{self, RtSetup};
 use super::sink::{CheckSink, CheckSpec, NullSink, Sink, SinkReport};
 use super::testrender;
+use notele_ipc::rtmon::{
+    Fault, FaultCell, MonitorConfig, OwnSpec, Policy, RtMonitor, RtReport, RtSlots, RtSys,
+};
 
 /// Output buffers between the mix and output threads.
 ///
@@ -84,6 +87,14 @@ const _: () = assert!(
 pub const AUDIO_SAMPLES_MAX: usize = 801 * 16;
 /// Lead-in before tick 0 so every thread is running when the clock starts.
 pub const START_DELAY_NS: u64 = 50_000_000;
+/// The core's own real-time threads, in the RT monitor's slot order
+/// (D-075).
+const RT_THREADS: [&str; 3] = ["notele-cap", "notele-mix", "notele-out"];
+/// What the `SIGXCPU` handler writes (D-075; the stable prefix the crash
+/// harness reads).
+const XCPU_LINE: &[u8] =
+    b"notele-video: rt: SIGXCPU: a real-time thread ran 100 ms without blocking \
+(soft RLIMIT_RTTIME); at 200 ms the kernel kills the core\n";
 /// Per-frame records the logger can be behind before records are dropped.
 pub const FRAME_QUEUE_LEN: usize = 4096;
 /// Log lines the logger can be behind.
@@ -667,6 +678,9 @@ pub(crate) struct Shared {
     /// The live input's source control (card M4-07), control thread only;
     /// set once at start, never touched by an RT thread.
     pub source: Option<Arc<dyn SourceControl>>,
+    /// The RT monitor's slots (D-075): the threads register in them, the
+    /// control thread reads the report; `None` when nothing is requested.
+    pub rt: Option<RtSlots>,
     pub mix_table: MixTable,
     pub frames: FrameQueue,
     /// One single-producer log queue per RT thread (`LOG_CAP`, `LOG_MIX`,
@@ -718,6 +732,7 @@ impl Shared {
             claim: std::array::from_fn(|_| AtomicU8::new(claim::FREE)),
             out: std::array::from_fn(|_| OutBuf::new(picture_bytes)),
             source: None,
+            rt: None,
         }
     }
 
@@ -771,6 +786,15 @@ pub struct CoreHandle {
 }
 
 impl CoreHandle {
+    /// The RT monitor's newest report (D-075); `off` when nothing is
+    /// requested. Control thread only (non-real-time).
+    pub fn rt_report(&self) -> RtReport {
+        self.shared
+            .rt
+            .as_ref()
+            .map_or_else(RtReport::off, RtSlots::latest)
+    }
+
     pub fn run(&self) -> RunId {
         self.shared.run
     }
@@ -1447,9 +1471,44 @@ fn present_tick(
 
 // ---- threads ----------------------------------------------------------------
 
-fn rt_start(cfg: &Config, thread: &'static str) -> Result<RtSetup, CoreError> {
-    let setup = rt::apply_rt(&cfg.rt);
-    if cfg.rt.require && !setup.all_satisfied() {
+/// What one real-time thread gets from the start: its RT monitor slot and,
+/// in a qualification build, its injected fault (D-075).
+struct RtLink {
+    slots: Option<RtSlots>,
+    index: usize,
+    fault: Option<Arc<FaultCell>>,
+}
+
+impl RtLink {
+    /// The thread ends its run on purpose: its exit is not a lost
+    /// protected thread to the RT monitor.
+    fn ended(&self) {
+        if let Some(s) = &self.slots {
+            s.ended(self.index);
+        }
+    }
+}
+
+/// Applies `[rt]` to the calling thread and registers the outcome with the
+/// RT monitor, which logs it at once and keeps checking it (D-075). A
+/// refusal stops the core only for `fifo` (and a pin or memory lock
+/// without a policy) with `rt.require` (D-035): with `rtkit` a refusal is
+/// a session or rate-limit state a restart does not fix, so the core runs
+/// on and its RT report says `incomplete`.
+fn rt_start(cfg: &Config, thread: &'static str, link: &RtLink) -> Result<RtSetup, CoreError> {
+    let setup = match &link.slots {
+        Some(s) => rt::apply_rt(&cfg.rt, &**s.sys()),
+        None => rt::apply_rt(&cfg.rt, &notele_ipc::rtmon::OsRt),
+    };
+    if let Some(s) = &link.slots {
+        s.register(
+            link.index,
+            setup.fifo.is_satisfied(),
+            setup.others_satisfied(),
+            setup.to_string(),
+        );
+    }
+    if cfg.rt.require && !setup.all_satisfied() && cfg.rt.policy != RtPolicy::Rtkit {
         return Err(CoreError::RtRefused {
             thread,
             setup: setup.to_string(),
@@ -1463,8 +1522,9 @@ fn capture_thread(
     sh: Arc<Shared>,
     clock: HostClock,
     rt_cfg: Config,
+    link: RtLink,
 ) -> Result<RtSetup, CoreError> {
-    let setup = rt_start(&rt_cfg, "notele-cap").inspect_err(|_| sh.fail())?;
+    let setup = rt_start(&rt_cfg, "notele-cap", &link).inspect_err(|_| sh.fail())?;
     // Registering reads the thread's id and allocates: before the RT mark.
     if let Some(t) = &cap.trace {
         t.register_current_thread("notele-cap");
@@ -1474,6 +1534,9 @@ fn capture_thread(
     let r = loop {
         if sh.should_abort() {
             break Ok(());
+        }
+        if let Some(f) = &link.fault {
+            f.poll();
         }
         // Frame n is complete at the end of its period: tick n + 1.
         sleep_until(clock.tick_time(n + 1), SPIN_NS);
@@ -1487,6 +1550,8 @@ fn capture_thread(
     sh.finish_capture(n);
     if r.is_err() {
         sh.fail();
+    } else {
+        link.ended();
     }
     r.map(|()| setup)
 }
@@ -1496,22 +1561,33 @@ fn mix_thread(
     sh: Arc<Shared>,
     handoff: u64,
     rt_cfg: Config,
+    link: RtLink,
 ) -> Result<RtSetup, CoreError> {
-    let setup = rt_start(&rt_cfg, "notele-mix").inspect_err(|_| sh.fail())?;
+    let setup = rt_start(&rt_cfg, "notele-mix", &link).inspect_err(|_| sh.fail())?;
     rt::mark_current_thread_rt();
-    let r = mix_loop(&mut mixer, &sh, handoff);
+    let r = mix_loop(&mut mixer, &sh, handoff, link.fault.as_deref());
     rt::unmark_current_thread_rt();
     if r.is_err() {
         sh.fail();
+    } else {
+        link.ended();
     }
     r.map(|()| setup)
 }
 
 /// The mix thread's steady loop; returns when capture has ended or on a
 /// fatal error.
-fn mix_loop(mixer: &mut Mixer, sh: &Shared, handoff: u64) -> Result<(), CoreError> {
+fn mix_loop(
+    mixer: &mut Mixer,
+    sh: &Shared,
+    handoff: u64,
+    fault: Option<&FaultCell>,
+) -> Result<(), CoreError> {
     let mut next = 0u64;
     loop {
+        if let Some(f) = fault {
+            f.poll();
+        }
         // Wait for frame `next` to be captured.
         let captured = loop {
             if sh.should_abort() {
@@ -1578,8 +1654,9 @@ fn output_thread(
     clock: HostClock,
     handoff: u64,
     rt_cfg: Config,
+    link: RtLink,
 ) -> Result<(Sink, RtSetup), CoreError> {
-    let setup = match rt_start(&rt_cfg, "notele-out") {
+    let setup = match rt_start(&rt_cfg, "notele-out", &link) {
         Ok(s) => s,
         Err(e) => {
             sh.fail();
@@ -1592,6 +1669,9 @@ fn output_thread(
     loop {
         if sh.should_abort() {
             break;
+        }
+        if let Some(f) = &link.fault {
+            f.poll();
         }
         let tick_ideal = clock.tick_time(k);
         sleep_until(tick_ideal, SPIN_NS);
@@ -1649,6 +1729,7 @@ fn output_thread(
         sh.state.store(state::STOPPED, Ordering::Release);
     }
     p.beat(&sh, None);
+    link.ended();
     Ok((p.sink, setup))
 }
 
@@ -1721,6 +1802,75 @@ pub struct VideoCore {
     control_socket: Option<std::path::PathBuf>,
     /// The input trace's writer, finished after the input is gone.
     trace: Option<InputTrace>,
+    /// The RT monitor (D-075): the threads' grants, `[rt] input_threads`,
+    /// the report `RT_STATUS` serves; stopped at finish.
+    rt_monitor: Option<RtMonitor>,
+}
+
+/// Each own real-time thread's injected fault, in [`RT_THREADS`] order.
+type RtFaults = [Option<Arc<FaultCell>>; 3];
+
+/// Starts the RT monitor when `[rt]` asks for anything on a real-time run
+/// (D-075), with the `SIGXCPU` handler installed first; returns it and each
+/// own thread's injected fault (`[fault]`, qualification builds only).
+fn start_rt_monitor(
+    cfg: &Config,
+    sys: Arc<dyn RtSys>,
+) -> Result<(Option<RtMonitor>, RtFaults), CoreError> {
+    let r = &cfg.rt;
+    let requested = r.policy != RtPolicy::None || !r.cpus.is_empty() || r.lock_memory;
+    let mut faults: RtFaults = [None, None, None];
+    if cfg.mode != Mode::RealTime || !requested {
+        return Ok((None, faults));
+    }
+    if r.policy != RtPolicy::None {
+        notele_ipc::sys::install_xcpu_handler(XCPU_LINE)
+            .map_err(|e| CoreError::Thread(format!("installing the SIGXCPU handler: {e}")))?;
+    }
+    let policy = match r.policy {
+        RtPolicy::None => Policy::None,
+        RtPolicy::Fifo => Policy::Fifo,
+        RtPolicy::Rtkit => Policy::Rtkit,
+    };
+    let want = if r.policy == RtPolicy::None {
+        0
+    } else {
+        u32::try_from(r.priority).unwrap_or(0)
+    };
+    let fault = match (&cfg.fault.rt, &cfg.fault.trigger) {
+        (Some((thread, spec)), Some(trigger)) => {
+            let cell = FaultCell::new(*spec);
+            if let Some(i) = RT_THREADS.iter().position(|t| t == thread) {
+                faults[i] = Some(Arc::clone(&cell));
+            }
+            Some(Fault {
+                cell,
+                thread: (*thread).to_owned(),
+                trigger: trigger.clone(),
+            })
+        }
+        _ => None,
+    };
+    let mcfg = MonitorConfig {
+        prefix: "notele-video",
+        thread_name: "notele-rtw".to_owned(),
+        policy,
+        required: r.require,
+        own: RT_THREADS
+            .iter()
+            .map(|n| OwnSpec {
+                name: (*n).to_owned(),
+                want,
+            })
+            .collect(),
+        external: r.input_threads.clone(),
+        // Below the core's own threads; config validation keeps it >= 1.
+        external_want: want.saturating_sub(1).max(1),
+        fault,
+    };
+    let m = RtMonitor::start(mcfg, sys, None)
+        .map_err(|e| CoreError::Thread(format!("spawning notele-rtw: {e}")))?;
+    Ok((Some(m), faults))
 }
 
 fn spawn<T: Send + 'static>(
@@ -1737,6 +1887,16 @@ impl VideoCore {
     /// Creates the rings and the status block, preallocates every buffer
     /// and starts the threads.
     pub fn start(cfg: &Config, io: CoreIo) -> Result<VideoCore, CoreError> {
+        Self::start_with(cfg, io, Arc::new(notele_ipc::rtmon::OsRt))
+    }
+
+    /// [`VideoCore::start`] with the RT monitor's host side given: the
+    /// tests' seam for a fake `rtkit` and `/proc` (D-075).
+    fn start_with(
+        cfg: &Config,
+        io: CoreIo,
+        rt_sys: Arc<dyn RtSys>,
+    ) -> Result<VideoCore, CoreError> {
         cfg.validate("config")?;
         let CoreIo {
             input,
@@ -1864,6 +2024,9 @@ impl VideoCore {
         };
         let mut shared = Shared::new(run, cfg.latency.frames(), picture_bytes);
         shared.source = source;
+        // 6: the RT monitor, before any thread asks (D-075).
+        let (rt_monitor, faults) = start_rt_monitor(cfg, rt_sys)?;
+        shared.rt = rt_monitor.as_ref().map(RtMonitor::slots);
         let shared = Arc::new(shared);
         let handoff = cfg.handoff_ticks();
         let info = RunInfo {
@@ -1920,6 +2083,12 @@ impl VideoCore {
             control: None,
             control_socket: cfg.control.socket.clone(),
             trace,
+            rt_monitor,
+        };
+        let link = |i: usize| RtLink {
+            slots: shared.rt.clone(),
+            index: i,
+            fault: faults[i].clone(),
         };
         match cfg.mode {
             Mode::RealTime => {
@@ -1927,18 +2096,21 @@ impl VideoCore {
                 let c = {
                     let sh = Arc::clone(&shared);
                     let cfg = cfg.clone();
-                    spawn("notele-cap", move || capture_thread(cap, sh, clock, cfg))?
+                    let l = link(0);
+                    spawn("notele-cap", move || capture_thread(cap, sh, clock, cfg, l))?
                 };
                 let m = {
                     let sh = Arc::clone(&shared);
                     let cfg = cfg.clone();
-                    spawn("notele-mix", move || mix_thread(mixer, sh, handoff, cfg))?
+                    let l = link(1);
+                    spawn("notele-mix", move || mix_thread(mixer, sh, handoff, cfg, l))?
                 };
                 let o = {
                     let sh = Arc::clone(&shared);
                     let cfg = cfg.clone();
+                    let l = link(2);
                     spawn("notele-out", move || {
-                        output_thread(presenter, sh, clock, handoff, cfg)
+                        output_thread(presenter, sh, clock, handoff, cfg, l)
                     })?
                 };
                 core.threads = Some(RtThreads {
@@ -2073,11 +2245,23 @@ impl VideoCore {
             sink = Some(off.presenter.sink);
         }
         sh.aux_stop.store(true, Ordering::Release);
+        let rt_final = self.rt_monitor.take().map(|m| {
+            let r = m.slots().latest();
+            m.stop();
+            r
+        });
         let records = match self.logger.take().map(JoinHandle::join) {
             Some(Ok(r)) => r,
             _ => Vec::new(),
         };
         let mut notes = Vec::new();
+        if let Some(r) = rt_final {
+            notes.push(format!(
+                "rt: state {} at the end: {}",
+                r.state.as_str(),
+                r.summary()
+            ));
+        }
         if let Some(h) = self.testrender.take() {
             match h.join() {
                 Ok(Ok(())) => {}
@@ -2237,5 +2421,121 @@ mod tests {
         let mut other = b;
         other[0] = b'X';
         assert_eq!(status_payload::decode(&other), None);
+    }
+
+    /// R1 through the real start path (review round 1 of D-075): with a
+    /// fake rtkit and `/proc`, the core's three grants hold and the input's
+    /// `ndir:video` is refused. In both `require` modes the core starts,
+    /// keeps running and answers `RT_STATUS` with `incomplete`; only
+    /// `required` differs. With rtkit refusing the core's own threads as
+    /// well, `require = true` still does not stop it (D-075's go-live
+    /// posture; D-035's start-up refusal is kept for `fifo`).
+    #[test]
+    fn a_refused_input_grant_keeps_the_core_running_and_reports_incomplete() {
+        use super::super::control::{command, request_once, result};
+        use notele_ipc::rtmon::{Outcome, State, fake::FakeRt};
+        // (require, rtkit refuses the core's own threads too)
+        for (required, own_refused) in [(true, false), (false, false), (true, true)] {
+            let fake = FakeRt::new(u64::from(std::process::id()));
+            fake.with(|s| {
+                s.now = None;
+                s.refuse_current = own_refused;
+            });
+            fake.spawn(9001, "ndir:video");
+            fake.with(|s| {
+                s.refuse.insert(9001);
+            });
+            let tag = format!("rtseam{}{}", u8::from(required), u8::from(own_refused));
+            let sock = std::env::temp_dir().join(format!("ntl-{tag}-{}.sock", std::process::id()));
+            let mut cfg = Config {
+                shm_prefix: format!(
+                    "r{}{}{:03}",
+                    u8::from(required),
+                    u8::from(own_refused),
+                    std::process::id() % 1000
+                ),
+                ..Config::default()
+            };
+            cfg.input.raster = notele_core::geometry::ImageSize {
+                width: 96,
+                height: 72,
+            };
+            cfg.output.kind = super::super::config::OutputKind::Null;
+            cfg.control.socket = Some(sock.clone());
+            cfg.rt.policy = RtPolicy::Rtkit;
+            cfg.rt.priority = 20;
+            cfg.rt.require = required;
+            cfg.rt.input_threads = vec!["ndir:video".into()];
+            let io = io_from_config(&cfg).unwrap();
+            let sys: Arc<dyn RtSys> = fake.clone();
+            let core = VideoCore::start_with(&cfg, io, sys).unwrap();
+            let handle = core.control();
+            let t0 = std::time::Instant::now();
+            let report = loop {
+                let r = request_once(&sock, command::RT_STATUS, None, Duration::from_secs(2));
+                if let Ok(r) = r
+                    && r.result == result::OK
+                    && let Some(rt) = r.rt
+                    && rt.state != State::Starting
+                    && rt.threads.iter().all(|t| t.outcome != Outcome::Pending)
+                {
+                    break rt;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(10), "no RT report");
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(report.state, State::Incomplete, "{report:?}");
+            assert_eq!(report.required, required);
+            for n in RT_THREADS {
+                let t = report.threads.iter().find(|t| t.name == n).unwrap();
+                let want = if own_refused {
+                    Outcome::Refused
+                } else {
+                    Outcome::Granted
+                };
+                assert_eq!(t.outcome, want, "{t:?}");
+                assert_eq!(t.want, 20);
+            }
+            let input = report
+                .threads
+                .iter()
+                .find(|t| t.name == "ndir:video")
+                .unwrap();
+            assert_eq!(
+                (input.tid, input.want, input.outcome),
+                (9001, 19, Outcome::Refused)
+            );
+            // Still running, not stopped by the refusal.
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(handle.state(), state::RUNNING);
+            let lines = fake.take_lines();
+            assert!(
+                lines.iter().any(
+                    |l| l.starts_with("notele-video: rt: thread notele-cap tid ")
+                        && l.contains(if own_refused {
+                            " refused - rtkit rr denied: rtkit: refused"
+                        } else {
+                            " granted - rtkit rr ok"
+                        })
+                ),
+                "{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("notele-video: rt: state incomplete")),
+                "{lines:?}"
+            );
+            handle.stop();
+            let summary = core.wait().unwrap();
+            assert!(
+                summary
+                    .notes
+                    .iter()
+                    .any(|n| n.starts_with("rt: state incomplete at the end")),
+                "{:?}",
+                summary.notes
+            );
+        }
     }
 }

@@ -180,6 +180,177 @@ pub fn lock_memory() -> Result<(), io::Error> {
     }
 }
 
+/// The kernel thread id of the calling thread (`gettid`), the id `rtkit`
+/// takes (D-075). Linux only; elsewhere `ErrorKind::Unsupported`.
+pub fn current_thread_id() -> Result<u64, io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `gettid` takes no arguments, touches no memory and cannot fail.
+        let tid = unsafe { libc::gettid() };
+        u64::try_from(tid).map_err(|_| io::Error::other(format!("gettid returned {tid}")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(unsupported("gettid"))
+    }
+}
+
+/// The effective user id of the process (`geteuid`), which a D-Bus
+/// `EXTERNAL` login names (D-075).
+pub fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// `RLIMIT_RTTIME` of the process, `(soft, hard)` in microseconds (D-075).
+/// Linux only; elsewhere `ErrorKind::Unsupported`.
+pub fn rt_time_limit() -> Result<(u64, u64), io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` is a valid, writable `rlimit` that outlives the call;
+        // `RLIMIT_RTTIME` is a valid resource on Linux.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut lim) };
+        if rc == 0 {
+            Ok((lim.rlim_cur, lim.rlim_max))
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(unsupported("RLIMIT_RTTIME"))
+    }
+}
+
+/// What [`ensure_rt_time_limit`] sets, given the limit `(cur, max)` now and
+/// the wanted `(soft, hard)`: `None` when it already holds. The hard limit
+/// is only ever lowered (raising it needs a privilege); the soft one is
+/// re-armed whenever it differs, also above the hard one, where the kernel
+/// puts it after a `SIGXCPU` (it adds 1 s to the soft limit each time).
+pub fn rt_time_target(cur: u64, max: u64, soft: u64, hard: u64) -> Option<(u64, u64)> {
+    let max2 = max.min(hard);
+    let cur2 = soft.min(max2);
+    (cur != cur2 || max != max2).then_some((cur2, max2))
+}
+
+/// Sets `RLIMIT_RTTIME` of the process to `soft` and `hard` microseconds
+/// unless it already is, and returns whether it set it (D-075): the CPU
+/// time a real-time thread may use without a blocking system call before
+/// the kernel sends `SIGXCPU` (soft, then again every second) and
+/// `SIGKILL` (hard). Called before every `rtkit` request and on every pass
+/// of the RT monitor, because a `SIGXCPU` leaves the soft limit 1 s higher.
+/// Linux only; elsewhere `ErrorKind::Unsupported`.
+pub fn ensure_rt_time_limit(soft: u64, hard: u64) -> Result<bool, io::Error> {
+    let (cur, max) = rt_time_limit()?;
+    let Some((cur2, max2)) = rt_time_target(cur, max, soft, hard) else {
+        return Ok(false);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // `rlim_t` is `u64` on Linux.
+        let lim = libc::rlimit {
+            rlim_cur: cur2,
+            rlim_max: max2,
+        };
+        // SAFETY: `lim` is a valid, initialised `rlimit` that outlives the call
+        // and is only read; `RLIMIT_RTTIME` is a valid resource on Linux.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &lim) };
+        if rc == 0 {
+            Ok(true)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cur2, max2);
+        Err(unsupported("RLIMIT_RTTIME"))
+    }
+}
+
+static XCPU_COUNT: AtomicU64 = AtomicU64::new(0);
+static XCPU_MSG: std::sync::atomic::AtomicPtr<u8> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static XCPU_MSG_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The `SIGXCPU` handler: async-signal-safe only, one `write(2)` of the
+/// fixed message and one atomic increment.
+extern "C" fn on_xcpu(_sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    XCPU_COUNT.fetch_add(1, Ordering::Relaxed);
+    let p = XCPU_MSG.load(Ordering::Acquire);
+    let n = XCPU_MSG_LEN.load(Ordering::Acquire);
+    if !p.is_null() && n > 0 {
+        // SAFETY: `p` and `n` describe a `&'static [u8]` stored by
+        // `install_xcpu_handler` (length stored before the pointer, read
+        // after it); `write(2)` is async-signal-safe and only reads it.
+        let _ = unsafe { libc::write(2, p.cast::<libc::c_void>(), n) };
+    }
+}
+
+/// Installs the process's `SIGXCPU` handler (D-075), which writes `msg` to
+/// stderr and counts the signal ([`xcpu_count`]). Its default action would
+/// end the process with a core dump at the soft `RLIMIT_RTTIME`; the hard
+/// limit's `SIGKILL` is the watchdog. Call before the first real-time
+/// request; a later call only replaces the message.
+pub fn install_xcpu_handler(msg: &'static [u8]) -> Result<(), io::Error> {
+    use std::sync::atomic::Ordering;
+    XCPU_MSG_LEN.store(msg.len(), Ordering::Release);
+    XCPU_MSG.store(msg.as_ptr().cast_mut(), Ordering::Release);
+    // SAFETY: an all-zero `sigaction` is a valid value (no handler, empty
+    // flags) that is filled in below before use.
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+    sa.sa_sigaction = on_xcpu as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    sa.sa_flags = libc::SA_RESTART;
+    // SAFETY: `sa.sa_mask` is a valid, writable `sigset_t` inside `sa`.
+    unsafe { libc::sigemptyset(&mut sa.sa_mask) };
+    // SAFETY: `sa` is a valid `sigaction` that outlives the call; the old
+    // action is not asked for (null); `SIGXCPU` is a valid signal.
+    let rc = unsafe { libc::sigaction(libc::SIGXCPU, &sa, std::ptr::null_mut()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `SIGXCPU` signals the handler has counted in this process.
+pub fn xcpu_count() -> u64 {
+    XCPU_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The calling thread's scheduling policy and priority, read back with
+/// `sched_getscheduler` and `sched_getparam` (D-075: what `rtkit` actually
+/// granted). The policy as the kernel's number (`SCHED_OTHER` 0, `SCHED_FIFO`
+/// 1, `SCHED_RR` 2, without `SCHED_RESET_ON_FORK`). Linux only; elsewhere
+/// `ErrorKind::Unsupported`.
+pub fn current_thread_sched() -> Result<(i32, i32), io::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pid 0 names the calling thread; no memory is passed.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        if policy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: pid 0 names the calling thread; `param` is a valid, writable
+        // `sched_param` that outlives the call.
+        let rc = unsafe { libc::sched_getparam(0, &mut param) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((policy & !libc::SCHED_RESET_ON_FORK, param.sched_priority))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(unsupported("sched_getscheduler"))
+    }
+}
+
 /// Checks a shared-memory object name: a leading `/`, then 1 to 29 of
 /// `[A-Za-z0-9._-]`.
 pub fn check_name(name: &str) -> Result<CString, Error> {
@@ -556,5 +727,66 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
             assert!(e.to_string().contains("Linux only"), "{e}");
         }
+    }
+
+    #[test]
+    fn rt_time_target_rearms_the_soft_limit_and_never_raises_the_hard_one() {
+        const S: u64 = 100_000;
+        const H: u64 = 200_000;
+        // Unlimited (the usual start): both set.
+        assert_eq!(rt_time_target(u64::MAX, u64::MAX, S, H), Some((S, H)));
+        assert_eq!(rt_time_target(S, H, S, H), None);
+        // After a SIGXCPU the kernel put the soft limit 1 s up, past hard.
+        assert_eq!(rt_time_target(S + 1_000_000, H, S, H), Some((S, H)));
+        // The earlier code's 200/200: the soft one comes down.
+        assert_eq!(rt_time_target(H, H, S, H), Some((S, H)));
+        // A lower hard limit set by someone else is kept; soft under it.
+        assert_eq!(rt_time_target(50_000, 50_000, S, H), None);
+        assert_eq!(
+            rt_time_target(u64::MAX, 50_000, S, H),
+            Some((50_000, 50_000))
+        );
+    }
+
+    /// On Linux: after the ensure the soft limit is below the hard one, and
+    /// a soft limit moved (as a SIGXCPU moves it) is re-armed by the next
+    /// ensure. Elsewhere: unsupported.
+    #[test]
+    fn ensure_rt_time_limit_sets_and_rearms() {
+        if !cfg!(target_os = "linux") {
+            assert_eq!(
+                ensure_rt_time_limit(100_000, 200_000).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            return;
+        }
+        ensure_rt_time_limit(100_000, 200_000).unwrap();
+        let (soft, hard) = rt_time_limit().unwrap();
+        assert!(soft < hard, "{soft} {hard}");
+        assert_eq!((soft, hard), (100_000, 200_000));
+        assert!(!ensure_rt_time_limit(100_000, 200_000).unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            let lim = libc::rlimit {
+                rlim_cur: 150_000,
+                rlim_max: 200_000,
+            };
+            // SAFETY: a valid `rlimit` read by the call; lowering is allowed.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &lim) }, 0);
+        }
+        assert!(ensure_rt_time_limit(100_000, 200_000).unwrap());
+        assert_eq!(rt_time_limit().unwrap(), (100_000, 200_000));
+    }
+
+    /// The handler replaces SIGXCPU's default action (a core dump): a raised
+    /// SIGXCPU is counted and the process lives on.
+    #[test]
+    fn xcpu_handler_counts_instead_of_dumping_core() {
+        install_xcpu_handler(b"notele-ipc test: rt: SIGXCPU: raised by a test\n").unwrap();
+        let before = xcpu_count();
+        // SAFETY: `raise` sends a valid signal to this thread; the handler
+        // installed above only writes and counts.
+        assert_eq!(unsafe { libc::raise(libc::SIGXCPU) }, 0);
+        assert_eq!(xcpu_count(), before + 1);
     }
 }
