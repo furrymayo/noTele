@@ -435,10 +435,12 @@ for i in "${!names[@]}"; do
   [ "$rc" -eq 0 ] || die 2 "eval camera-motion on ${names[$i]} failed (exit $rc)"
 done
 recovery="not run (--no-truth-check)"
+truth_findings=0
 if [ "$truth_check" -eq 1 ]; then
   say ""
   say "  Developer evidence, not a checklist step: the same report on each ingested clip beside the stand-in's"
-  say "  truth (clip.json, truth.jsonl), so recovery shows the camera file and ingest did not change what is measured"
+  say "  truth (clip.json, truth.jsonl). It must give every range verdict the stand-in clip's own report gives,"
+  say "  and recover every statistic the range check judges; per-frame accuracy is reported (D-080 g)"
   for i in "${!names[@]}"; do
     stem="${names[$i]%.mov}"
     td="$work/truth/$stem"
@@ -449,12 +451,29 @@ if [ "$truth_check" -eq 1 ]; then
     rc=0
     run "truth-$stem" "$bin" eval camera-motion "$td" "${tflag[@]+"${tflag[@]}"}" || rc=$?
     case "$rc" in
-      0) ;;
-      1) die 1 "FAIL: recovery against the stand-in's truth failed on ${names[$i]} after the camera file and ingest (rows above)" ;;
+      0|1) ;;
       *) die 2 "eval camera-motion on $td failed (exit $rc)" ;;
     esac
+    direct="$stand_in/${clips[$i]}/camera-motion.json"
+    if [ ! -f "$direct" ]; then
+      say "  the stand-in clip ${clips[$i]} has no report of its own; measuring it (once more the same time)"
+      direct_dir="$work/direct/${clips[$i]}"
+      mkdir -p "$direct_dir"
+      ln -sf "$stand_in/${clips[$i]}/clip.json" "$direct_dir/clip.json"
+      ln -sf "$stand_in/${clips[$i]}/truth.jsonl" "$direct_dir/truth.jsonl"
+      ln -sf "$stand_in/${clips[$i]}/clip.mov" "$direct_dir/clip.mov"
+      rc=0
+      run "direct-${clips[$i]}" "$bin" eval camera-motion "$direct_dir" "${tflag[@]+"${tflag[@]}"}" || rc=$?
+      [ "$rc" -le 1 ] || die 2 "eval camera-motion on $direct_dir failed (exit $rc)"
+      direct="$direct_dir/camera-motion.json"
+    fi
+    run "truthcheck-$stem" python3 "$lib" truthcheck "$td/camera-motion.json" "$direct" "$td/truth-check.json" \
+      || die 1 "FAIL: through the camera file and ingest, ${names[$i]} is not measured as the stand-in clip itself is (lines above)"
+    if grep -q "truth check FINDING" "$work/logs/truthcheck-$stem.log"; then
+      truth_findings=$((truth_findings + $(grep -c "truth check FINDING" "$work/logs/truthcheck-$stem.log")))
+    fi
   done
-  recovery="PASS on every clip"
+  recovery="every range verdict and statistic as on the stand-in itself; $truth_findings per-frame finding(s)"
 fi
 
 step "Step 3 of 6: The range check, and the out-of-range path"
@@ -526,9 +545,13 @@ python3 "$lib" summary "$work/summary.json" \
   "ingest_gstreamer_decode_checked=$gst_checked" "check_testdata=PASS" \
   "range_check_exit=$range_rc" "ranges_left=$left" "zone=off" \
   "draft=$([ -f "$work/decision/decisions-draft.md" ] && echo "$work/decision/decisions-draft.md" || echo -)" \
-  "truth_check=$recovery" "steps_4_to_6=NOT YET BUILT (stage 2)" "seconds=$((SECONDS - t0))" "result=PASS"
+  "truth_check=$recovery" "truth_findings=$truth_findings" "steps_4_to_6=NOT YET BUILT (stage 2)" "seconds=$((SECONDS - t0))" "result=PASS"
 say "  steps 1 to 3 rehearsed: hand-off, ingest check, ingest (GStreamer decode checked: $gst_checked), check-testdata PASS,"
-say "  eval camera-motion on every clip, recovery beside the truth: $recovery,"
+say "  eval camera-motion on every clip; beside the truth: $recovery"
+if [ "$truth_findings" -gt 0 ]; then
+  say "  FINDING (not a FAIL, D-080 g): per-frame registration accuracy through the camera file:"
+  grep -h "truth check FINDING" "$work"/logs/truthcheck-*.log | sed 's/^ *truth check FINDING: /    /' | tee -a "$log"
+fi
 say "  range check: ranges left: $left (as the stand-in was made); DECISIONS-entry draft: $([ -f "$work/decision/decisions-draft.md" ] && echo written || echo "not needed"); zone: OFF"
 say "  steps 4 to 6: NOT YET BUILT (stage 2)"
 passed=1

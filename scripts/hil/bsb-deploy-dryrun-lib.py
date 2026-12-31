@@ -258,9 +258,61 @@ def cmd_summary(args):
         f.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
 
 
+def cmd_truthcheck(args):
+    """The camera path did not change what is measured: <camera truth report> <stand-in's own report> <out.json>."""
+    if len(args) != 3:
+        die(2, "truthcheck: <report of the ingested clip beside the truth> <the stand-in clip's own report> <out.json>")
+    try:
+        cam, direct = (json.load(open(p)) for p in args[:2])
+    except (OSError, ValueError) as e:
+        die(2, "truthcheck: %s" % e)
+    fails = []
+    findings = []
+    rec = cam.get("recovery") if isinstance(cam.get("recovery"), dict) else {}
+    drec = direct.get("recovery") if isinstance(direct.get("recovery"), dict) else {}
+    if not rec.get("ran"):
+        fails.append("recovery did not run beside the truth")
+    drows = {r.get("parameter"): r for r in drec.get("rows") or []}
+    per_frame = []
+    for r in rec.get("rows") or []:
+        k = r.get("parameter")
+        if not r.get("judged") or r.get("ok"):
+            continue
+        if isinstance(k, str) and k.startswith("per_frame."):
+            per_frame.append(r)
+        else:
+            fails.append("recovery of %s: measured %s, generated %s, bound %s" % (
+                k, r.get("measured"), r.get("generated"), r.get("bound")))
+    for r in per_frame:
+        d = drows.get(r["parameter"], {})
+        findings.append("%s %.4f through the camera file and ingest (%.4f on the stand-in clip itself), above "
+                        "the %.4g bound D-076 (h) sets for uncompressed renders" % (
+                            r["parameter"], r["measured"], d.get("measured", float("nan")), r["bound"]))
+    def verdicts(j):
+        return {r["key"]: r["verdict"] for r in (j.get("range_check") or {}).get("rows") or []
+                if isinstance(r, dict) and "verdict" in r}
+    cv, dv = verdicts(cam), verdicts(direct)
+    if not cv or set(cv) != set(dv):
+        fails.append("the two reports judge different range rows")
+    changed = sorted(k for k in cv if k in dv and cv[k] != dv[k])
+    for k in changed:
+        fails.append("range row %s is %s through the camera file, %s on the stand-in clip itself" % (k, cv[k], dv[k]))
+    for x in fails:
+        print("  truth check FAIL: %s" % x)
+    for x in findings:
+        print("  truth check FINDING: %s" % x)
+    if not fails:
+        print("  truth check: every range verdict as on the stand-in clip itself (%d rows); every statistic the "
+              "range check judges recovered within its bound%s" % (
+                  len(cv), "" if not findings else "; per-frame accuracy: see FINDING"))
+    with open(args[2], "w") as f:
+        json.dump({"ok": not fails, "fails": fails, "findings": findings, "rows_compared": len(cv)}, f, indent=2)
+    sys.exit(1 if fails else 0)
+
+
 CMDS = {
     "standin": cmd_standin, "sha256": cmd_sha256, "handoff": cmd_handoff, "sidecar": cmd_sidecar,
-    "manifest": cmd_manifest, "expect": cmd_expect, "summary": cmd_summary,
+    "manifest": cmd_manifest, "expect": cmd_expect, "summary": cmd_summary, "truthcheck": cmd_truthcheck,
 }
 
 if __name__ == "__main__":

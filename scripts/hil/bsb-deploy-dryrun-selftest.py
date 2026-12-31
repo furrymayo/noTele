@@ -244,6 +244,33 @@ def part_b(tmp):
     check("manifest fills every <...> column and labels the rows synthetic",
           rc == 0 and "<" not in text.split("## Clips")[1] and "| cam1 |" in text and "SYNTHETIC STAND-IN" in text, out + text)
 
+    def tc_report(path, pan_ok=True, shake_ok=True, verdict="inside", ran=True):
+        rows = [
+            {"parameter": "per_frame.pan_error_rms_px", "judged": True, "ok": pan_ok, "measured": 0.1551 if not pan_ok else 0.028,
+             "generated": 0.0, "bound": 0.15},
+            {"parameter": "shake.amplitude_px", "judged": True, "ok": shake_ok, "measured": 1.51, "generated": 1.54,
+             "bound": 0.23},
+        ]
+        j = {"recovery": {"ran": ran, "ok": pan_ok and shake_ok, "rows": rows},
+             "range_check": {"rows": [{"key": "shake.amplitude_px", "verdict": verdict},
+                                      {"key": "lighting.dusk_min", "verdict": "unmeasured"}]}}
+        json.dump(j, open(path, "w"))
+        return path
+    direct = tc_report(os.path.join(tmp, "b/direct.json"))
+    tco = os.path.join(tmp, "b/tc.json")
+    for name, kw, want_rc, words in (
+        ("truthcheck passes a clip measured as the stand-in itself", {}, 0, "every range verdict as on the stand-in"),
+        ("truthcheck reports per-frame accuracy above the clean-render bound as a FINDING, not a FAIL",
+         {"pan_ok": False}, 0, "FINDING: per_frame.pan_error_rms_px 0.1551"),
+        ("truthcheck fails a statistic the range check judges", {"shake_ok": False}, 1, "FAIL: recovery of shake.amplitude_px"),
+        ("truthcheck fails a range verdict changed by the camera path", {"verdict": "outside"}, 1,
+         "FAIL: range row shake.amplitude_px is outside through the camera file"),
+        ("truthcheck fails when recovery did not run", {"ran": False}, 1, "recovery did not run"),
+    ):
+        cam = tc_report(os.path.join(tmp, "b/cam-%d.json" % count), **kw)
+        rc, out = run([sys.executable, LIB, "truthcheck", cam, direct, tco])
+        check(name, rc == want_rc and words in out, "exit %d\n%s" % (rc, out))
+
 
 def part_c(tmp):
     print("C. bsb-deploy-dryrun.sh, clean shells")
