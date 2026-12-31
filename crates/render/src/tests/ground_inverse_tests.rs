@@ -153,6 +153,30 @@ fn ground_image(h: f64) -> Graphic {
     g
 }
 
+/// Negative-control patches of `ground_inverse`: one Newton step instead
+/// of eight, and the rtsafe fallback disabled.
+const ONE_STEP: (&str, &str) = (
+    "for (var i = 0; i < 8; i++) {\n        let r2 = r * r;\n        let g = r * (1.0 + r2 * (f.radial.x",
+    "for (var i = 0; i < 1; i++) {\n        let r2 = r * r;\n        let g = r * (1.0 + r2 * (f.radial.x",
+);
+const NO_FALLBACK: (&str, &str) = ("if (!ok && paint.image.z > 0.5) {", "if (false) {");
+
+/// The production shader with only `ground_inverse` edited by `patch`
+/// (every other function, the cover and texel entry points included, as
+/// shipped).
+fn patched_production_shader(patch: &[(&str, &str)]) -> GpuContext {
+    let start = SHADER_SOURCE.find("fn ground_inverse(").unwrap();
+    let end = start + SHADER_SOURCE[start..].find("\n}\n").unwrap();
+    let mut src = SHADER_SOURCE.to_string();
+    for (from, to) in patch {
+        assert_eq!(src.matches(from).count(), 1, "{from}");
+        let at = src.find(from).unwrap();
+        assert!(at > start && at < end, "{from}: outside ground_inverse");
+        src = src.replace(from, to);
+    }
+    GpuContext::with_shader_source(&src).unwrap()
+}
+
 /// The ground texel debug entry point of a test copy of the shader writes
 /// the inverse's certificate instead: (certified error bound, the shader's
 /// undistorted point x and y, 1 + certified + 2 fallback) at fully covered
@@ -390,11 +414,7 @@ fn gpu_ground_inverse_is_certified_against_the_core() {
         );
     }
     // Negative controls.
-    let one_step = (
-        "for (var i = 0; i < 8; i++) {\n        let r2 = r * r;\n        let g = r * (1.0 + r2 * (f.radial.x",
-        "for (var i = 0; i < 1; i++) {\n        let r2 = r * r;\n        let g = r * (1.0 + r2 * (f.radial.x",
-    );
-    let no_fallback = ("if (!ok && paint.image.z > 0.5) {", "if (false) {");
+    let (one_step, no_fallback) = (ONE_STEP, NO_FALLBACK);
     let strong = envelope_camera(1_800.0, (-0.15, 0.0));
     let blind = certify(
         &certificate_shader(&[one_step, no_fallback]),
@@ -430,6 +450,97 @@ fn gpu_ground_inverse_is_certified_against_the_core() {
     assert!(
         !shrunk.over.is_empty(),
         "the comparison cannot see a bound that is too small"
+    );
+}
+
+/// The production shader's per-pixel gate (review r1 F1, D-077 (d)): a
+/// pixel whose inverse neither the eight steps nor the fallback certifies
+/// is no hit, so the image fill is transparent there, never a wrong
+/// texel. With only `ground_inverse` weakened (one Newton step, fallback
+/// off) on the strongest envelope lens, the certificate copy of the same
+/// patch marks the uncertified pixels; through the production cover and
+/// texel entry points (a) none of them is a texel hit or painted, (b)
+/// every texel that is a hit is within T-LOGO's 0.05 px of the `f64`
+/// reference, and (c) a floor of pixels is still hit and painted, so a
+/// frame that draws nothing cannot pass.
+#[test]
+#[ignore = "needs a GPU adapter (lavapipe in CI)"]
+fn gpu_ground_inverse_gate_holds_in_the_production_shader() {
+    let img = TestImage::generate(1, 128, 128);
+    let area = ground_image(100.0);
+    let item = DrawItem {
+        graphic: &area,
+        gain: 1.0,
+    };
+    let cam = envelope_camera(1_800.0, (-0.15, 0.0));
+    let w = cam.raster.width as usize;
+    // The certificate copy, same patch: per fully covered pixel, certified?
+    let cert = certificate_shader(&[ONE_STEP, NO_FALLBACK]);
+    let cert_store = store_on(&cert, &img);
+    let (flags, st) = FieldGraphicsRenderer::new(&cert, cam.raster)
+        .unwrap()
+        .draw_texel_map(&cert, &cam, &SurfaceModel::Flat, &item, &cert_store)
+        .unwrap();
+    assert!(st.drawn && st.image_skip.is_none(), "{st:?}");
+    let uncertified: Vec<usize> = (0..flags.texels.len())
+        .filter(|&k| flags.texels[k][3] > 0.5 && (flags.texels[k][3] - 1.0) % 2.0 < 0.5)
+        .collect();
+    let covered = flags.texels.iter().filter(|t| t[3] > 0.5).count();
+    assert!(
+        uncertified.len() > 100_000 && covered > uncertified.len() + 500_000,
+        "control: {} of {covered} covered pixels uncertified",
+        uncertified.len()
+    );
+    // The production shader, only `ground_inverse` patched.
+    let prod = patched_production_shader(&[ONE_STEP, NO_FALLBACK]);
+    let store = store_on(&prod, &img);
+    let r = FieldGraphicsRenderer::new(&prod, cam.raster).unwrap();
+    let (map, st) = r
+        .draw_texel_map(&prod, &cam, &SurfaceModel::Flat, &item, &store)
+        .unwrap();
+    assert!(st.drawn && st.image_skip.is_none(), "{st:?}");
+    // (a) texel entry point: no uncertified pixel is a hit.
+    let hits: Vec<String> = uncertified
+        .iter()
+        .filter(|&&k| map.texels[k][2] > 0.5)
+        .map(|&k| format!("({}, {}): {:?}", k % w, k / w, map.texels[k]))
+        .collect();
+    assert!(
+        hits.is_empty(),
+        "{} of {} uncertified pixels are texel hits in the production shader, e.g. {}",
+        hits.len(),
+        uncertified.len(),
+        hits.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+    );
+    // (a) cover entry points: nothing painted at an uncertified pixel.
+    let (layer, st) = r
+        .draw_with(&prod, &cam, &SurfaceModel::Flat, &[item], &store)
+        .unwrap();
+    assert!(st[0].drawn && st[0].image_skip.is_none(), "{st:?}");
+    let painted_uncertified = uncertified
+        .iter()
+        .filter(|&&k| layer.rgba[k][3] > 0.0)
+        .count();
+    assert_eq!(
+        painted_uncertified,
+        0,
+        "{painted_uncertified} of {} uncertified pixels painted by the cover pass",
+        uncertified.len()
+    );
+    let painted = layer.rgba.iter().filter(|p| p[3] > 0.0).count();
+    // (b) and (c): every texel hit against the `f64` reference, and a floor.
+    let (texel_px, texels, n) = texel_placement(&prod, &cam, &area, &img, &store, 1);
+    eprintln!(
+        "production gate, one Newton step, no fallback: {} of {covered} covered pixels \
+         uncertified, none a hit or painted; {n} texel hits, placement max {texel_px:.4} px \
+         ({texels:.4} texels); {painted} px painted",
+        uncertified.len()
+    );
+    assert!(texel_px <= TEXEL_LIMIT_PX, "texel placement {texel_px} px");
+    assert_eq!(n, covered - uncertified.len(), "texel hits");
+    assert!(
+        n > 500_000 && painted > 500_000,
+        "{n} hits, {painted} painted"
     );
 }
 
