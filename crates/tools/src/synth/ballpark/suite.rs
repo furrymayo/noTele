@@ -20,7 +20,7 @@
 //! <id>` re-renders it and matches the recorded checksums on the same host
 //! scope. `--keep-media` keeps it.
 
-use super::clip::{self, Built, CameraKind, Event, LightChoice, Pattern, Recipe, TrackKind};
+use super::clip::{self, Built, Event, LightChoice, Pattern, Recipe, Rig, TrackKind};
 use super::head;
 use super::light::Timeline;
 use super::park::Park;
@@ -60,14 +60,14 @@ synth suite SYN-BSB --out <dir> [--part venues,opcam,gateoff] [--plan-only] [--k
 
 /// The per-frame gate expectation of a GATEOFF case.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Gate {
+pub struct Expectation {
     pub case: String,
     /// `(t0, t1, "off", reason)`; outside every span the gate is on.
     pub spans: Vec<(f64, f64, String)>,
     pub on_reason: String,
 }
 
-impl Gate {
+impl Expectation {
     pub fn at(&self, t: f64) -> (&'static str, &str) {
         match self.spans.iter().find(|s| t >= s.0 && t < s.1) {
             Some(s) => ("off", s.2.as_str()),
@@ -171,9 +171,9 @@ pub fn apply_case(
     spec: &mut ShotSpec,
     light: &mut Timeline,
     park: &Park,
-) -> Result<Gate, String> {
+) -> Result<Expectation, String> {
     let on = "a pitch framing held, inside the sweep".to_owned();
-    let mut gate = Gate {
+    let mut gate = Expectation {
         case: case.into(),
         spans: Vec::new(),
         on_reason: on,
@@ -447,7 +447,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
             };
             let preset = venue_preset(v.id).to_owned();
             let mk = |name: &str,
-                      camera: CameraKind,
+                      camera: Rig,
                       track: TrackKind,
                       light: LightChoice,
                       model: OpcamModel,
@@ -497,7 +497,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
             )?;
             out.push(mk(
                 "cf-pregame",
-                CameraKind::Cf,
+                Rig::Cf,
                 TrackKind::Pregame,
                 LightChoice::Pregame,
                 base.clone(),
@@ -505,7 +505,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
             ));
             let mut g = mk(
                 "cf-game",
-                CameraKind::Cf,
+                Rig::Cf,
                 TrackKind::Model,
                 LightChoice::Game,
                 game_model,
@@ -515,7 +515,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
             out.push(g);
             out.push(mk(
                 "high-home",
-                CameraKind::HighHome,
+                Rig::HighHome,
                 TrackKind::Model,
                 LightChoice::Pregame,
                 base.clone(),
@@ -536,7 +536,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
             recipe: Recipe {
                 preset: "ncaa".into(),
                 venue: "stand-in".into(),
-                camera: CameraKind::Cf,
+                camera: Rig::Cf,
                 track: TrackKind::Model,
                 light: LightChoice::Game,
                 pattern,
@@ -713,7 +713,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
                 recipe: Recipe {
                     preset: "ncaa".into(),
                     venue: "stand-in".into(),
-                    camera: CameraKind::Cf,
+                    camera: Rig::Cf,
                     track: TrackKind::Model,
                     light,
                     pattern,
@@ -748,7 +748,7 @@ pub fn hard_shadow_game_h(m: &OpcamModel, seed: u64) -> Result<f64, String> {
     let r = Recipe {
         preset: "ncaa".into(),
         venue: "stand-in".into(),
-        camera: CameraKind::Cf,
+        camera: Rig::Cf,
         track: TrackKind::Model,
         light: LightChoice::Game,
         pattern: Pattern::Steady,
@@ -1043,7 +1043,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     write_json(&o.out.join("PLAN.json"), &plan)?;
     let mut rows = Vec::new();
     let mut all_pass = true;
-    let mut follow_points: Vec<FollowPoint> = Vec::new();
+    let mut follow_points: Vec<FollowSample> = Vec::new();
     let mut log = std::io::stderr();
     let mut sheets: std::collections::BTreeMap<String, Vec<Option<crate::synth::sheet::Tile>>> =
         Default::default();
@@ -1060,7 +1060,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
                 .path
                 .rsplit_once('/')
                 .map_or(String::new(), |x| x.0.to_owned());
-            if c.recipe.camera == CameraKind::HighHome {
+            if c.recipe.camera == Rig::HighHome {
                 sheets.insert(format!("{vdir}/contact-hh.ppm"), tiles);
             } else {
                 let e = sheets
@@ -1121,7 +1121,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "case": c.recipe.case,
             "seed": c.recipe.seed,
             "frames": r.frames,
-            "expected_gate": b.gate.as_ref().map(Gate::to_json),
+            "expected_gate": b.gate.as_ref().map(Expectation::to_json),
             "truth_files": ["clip.json", "truth.jsonl", "summary.json"],
             "pass": r.passes(),
             "reprojection": r.reprojection.to_json(),
@@ -1278,7 +1278,7 @@ fn run_eval(dir: &Path, threads: usize) -> Result<Value, String> {
 
 /// One point of the follow check: a lighting-axis clip or a game time bin.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FollowPoint {
+pub struct FollowSample {
     pub axis: String,
     pub level: Option<u32>,
     /// Game time bin (h) for `game`.
@@ -1300,7 +1300,7 @@ fn follow_point(
     level: Option<u32>,
     dir: &Path,
     r: &clip::ClipResult,
-) -> Result<FollowPoint, String> {
+) -> Result<FollowSample, String> {
     let rep: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join("camera-motion.json"))
             .map_err(|e| format!("{}: {e}", dir.display()))?,
@@ -1325,7 +1325,7 @@ fn follow_point(
         .filter_map(|&(n, e, g)| r.drift.get(n).filter(|d| d.0).map(|d| (e, d.2, g)))
         .collect();
     let mean = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
-    Ok(FollowPoint {
+    Ok(FollowSample {
         axis: axis.into(),
         level,
         bin_h: None,
@@ -1372,7 +1372,7 @@ pub fn spearman(x: &[f64], y: &[f64]) -> Option<f64> {
 }
 
 /// The judged follow check over the lighting axes and `game` (Accept 3).
-pub fn follow_check(points: &[FollowPoint], frozen: bool) -> Value {
+pub fn follow_check(points: &[FollowSample], frozen: bool) -> Value {
     if points.is_empty() {
         return json!({ "verdict": "NOT RUN", "reason": "no lighting-axis clip in this run" });
     }
@@ -1424,7 +1424,7 @@ pub fn follow_check(points: &[FollowPoint], frozen: bool) -> Value {
     let mut axes: Vec<&str> = points.iter().map(|p| p.axis.as_str()).collect();
     axes.dedup();
     for a in axes {
-        let mut series: Vec<&FollowPoint> = points.iter().filter(|p| p.axis == a).collect();
+        let mut series: Vec<&FollowSample> = points.iter().filter(|p| p.axis == a).collect();
         series.sort_by(|x, y| {
             x.level
                 .cmp(&y.level)
@@ -1465,7 +1465,7 @@ pub fn follow_check(points: &[FollowPoint], frozen: bool) -> Value {
 }
 
 /// Splits the `game` clip into game time bins (visit pairs).
-pub fn game_bins(dir: &Path, r: &clip::ClipResult) -> Result<Vec<FollowPoint>, String> {
+pub fn game_bins(dir: &Path, r: &clip::ClipResult) -> Result<Vec<FollowSample>, String> {
     let rep: Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join("camera-motion.json"))
             .map_err(|e| format!("{}: {e}", dir.display()))?,
@@ -1495,7 +1495,7 @@ pub fn game_bins(dir: &Path, r: &clip::ClipResult) -> Result<Vec<FollowPoint>, S
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     Ok(bins
         .into_iter()
-        .map(|(k, (e, g))| FollowPoint {
+        .map(|(k, (e, g))| FollowSample {
             axis: "game".into(),
             level: None,
             bin_h: Some(0.5 * k as f64),

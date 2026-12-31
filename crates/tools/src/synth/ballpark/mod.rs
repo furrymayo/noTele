@@ -32,7 +32,7 @@ pub mod venue;
 #[cfg(test)]
 mod tests;
 
-use clip::{CameraKind, Event, LightChoice, Pattern, Recipe, TrackKind};
+use clip::{Event, LightChoice, Pattern, Recipe, Rig, TrackKind};
 use notele_core::geometry::ImageSize;
 use notele_core::sport::SportDefinition;
 use serde_json::json;
@@ -64,7 +64,7 @@ pub struct Args {
     pub out: PathBuf,
     pub preset: String,
     pub venue: String,
-    pub camera: CameraKind,
+    pub camera: Rig,
     pub held: bool,
     pub light: LightChoice,
     pub seed: u64,
@@ -79,7 +79,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     let mut out = None;
     let mut preset = None;
     let mut venue_id = "stand-in".to_owned();
-    let mut camera = CameraKind::Cf;
+    let mut camera = Rig::Cf;
     let mut motion: Option<String> = None;
     let mut light = LightChoice::Game;
     let mut seed = 1u64;
@@ -119,7 +119,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--camera" => {
                 let v = value()?;
-                camera = CameraKind::parse(v)
+                camera = Rig::parse(v)
                     .ok_or_else(|| format!("synth: --camera '{v}' is not cf|high-home"))?;
             }
             "--motion" => {
@@ -169,10 +169,10 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
         preset.ok_or_else(|| format!("synth: --preset bsb-<preset> is required\n{USAGE}"))?;
     let out = out.ok_or_else(|| format!("synth: --out <dir> is required\n{USAGE}"))?;
     let held = match (camera, motion.as_deref()) {
-        (CameraKind::HighHome, Some("cf-operated")) => {
+        (Rig::HighHome, Some("cf-operated")) => {
             return Err("synth: --motion cf-operated drives the CF camera only; the high-home camera is static (--motion static)".into());
         }
-        (CameraKind::Cf, Some("static")) => true,
+        (Rig::Cf, Some("static")) => true,
         _ => false,
     };
     Ok(Args {

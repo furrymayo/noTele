@@ -42,22 +42,22 @@ pub const FAIL_CLOSED: &str = "plane graphics fail closed until MB-04 (no plane 
 
 /// Which camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CameraKind {
+pub enum Rig {
     Cf,
     HighHome,
 }
 
-impl CameraKind {
+impl Rig {
     pub fn as_str(self) -> &'static str {
         match self {
-            CameraKind::Cf => "cf",
-            CameraKind::HighHome => "high-home",
+            Rig::Cf => "cf",
+            Rig::HighHome => "high-home",
         }
     }
-    pub fn parse(s: &str) -> Option<CameraKind> {
+    pub fn parse(s: &str) -> Option<Rig> {
         match s {
-            "cf" => Some(CameraKind::Cf),
-            "high-home" => Some(CameraKind::HighHome),
+            "cf" => Some(Rig::Cf),
+            "high-home" => Some(Rig::HighHome),
             _ => None,
         }
     }
@@ -137,7 +137,7 @@ pub enum Event {
 pub struct Recipe {
     pub preset: String,
     pub venue: String,
-    pub camera: CameraKind,
+    pub camera: Rig,
     pub track: TrackKind,
     pub light: LightChoice,
     pub pattern: Pattern,
@@ -205,7 +205,7 @@ impl Recipe {
         Ok(Recipe {
             preset: s("preset")?,
             venue: s("venue")?,
-            camera: CameraKind::parse(&s("camera")?).ok_or("ballpark recipe: camera")?,
+            camera: Rig::parse(&s("camera")?).ok_or("ballpark recipe: camera")?,
             track: match v["track"].as_str() {
                 Some("pregame") => TrackKind::Pregame,
                 Some("held") => TrackKind::Held,
@@ -242,7 +242,7 @@ pub struct Built {
     pub refs: Vec<Reference>,
     pub ref_cams: Vec<CameraModel>,
     /// The case's per-frame gate expectation (GATEOFF clips).
-    pub gate: Option<super::suite::Gate>,
+    pub gate: Option<super::suite::Expectation>,
 }
 
 /// The baseball sport file of the workspace.
@@ -389,7 +389,7 @@ pub fn build(r: &Recipe) -> Result<Built, String> {
     let park = Park::build(&sport_path()?, &r.preset, venue)?;
     let refs: Vec<Reference> = head::references(&r.model).to_vec();
     let (mut spec, track_for_light) = match r.camera {
-        CameraKind::Cf => {
+        Rig::Cf => {
             let track = match r.track {
                 TrackKind::Model => head::game_track(&r.model, r.seed, r.raster, &park)?,
                 TrackKind::Pregame => head::pregame_track(&r.model, r.seed, r.raster, &park)?.0,
@@ -424,7 +424,7 @@ pub fn build(r: &Recipe) -> Result<Built, String> {
                 Some(t),
             )
         }
-        CameraKind::HighHome => {
+        Rig::HighHome => {
             let frames = r.frames.unwrap_or(60);
             let noise = r.model.num("noise.sigma_y_codes");
             (
@@ -445,7 +445,7 @@ pub fn build(r: &Recipe) -> Result<Built, String> {
             .collect::<Vec<_>>(),
         None => Vec::new(),
     };
-    if r.camera == CameraKind::Cf && ref_cams.len() != refs.len() {
+    if r.camera == Rig::Cf && ref_cams.len() != refs.len() {
         return Err("synth ballpark: a reference framing is outside the optics' range".into());
     }
     Ok(Built {
@@ -712,7 +712,7 @@ pub fn clip_json(b: &Built, extra: &Value) -> Value {
             "net": { "declared": b.park.venue.net, "net_rendered": false, "net_rendered_by": "MB-03b" },
             "not_rendered": "players, bat, ball, umpire, the net, dirt behaviour and cast shadows of people (card MB-03b)",
             "plane_graphics": { "expected_gain": 0, "reason": FAIL_CLOSED },
-            "gate": b.gate.as_ref().map(super::suite::Gate::to_json),
+            "gate": b.gate.as_ref().map(super::suite::Expectation::to_json),
             "extra": extra,
         },
     });

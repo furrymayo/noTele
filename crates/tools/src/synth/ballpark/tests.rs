@@ -1,7 +1,7 @@
 //! Card MB-03a's tests (`cargo test -p notele-tools synth::ballpark`): small
 //! rasters and windows only, so the filter stays well under 90 s in debug.
 
-use super::clip::{self, CameraKind, Event, LightChoice, Pattern, Recipe, TrackKind};
+use super::clip::{self, Event, LightChoice, Pattern, Recipe, Rig, TrackKind};
 use super::head;
 use super::light::{self, Timeline};
 use super::park::{GROUND, Park};
@@ -35,7 +35,7 @@ fn recipe(raster: ImageSize, track: TrackKind, light: LightChoice) -> Recipe {
     Recipe {
         preset: "ncaa".into(),
         venue: "stand-in".into(),
-        camera: CameraKind::Cf,
+        camera: Rig::Cf,
         track,
         light,
         pattern: Pattern::Steady,
@@ -392,7 +392,7 @@ fn a_moved_shadow_edge_raises_both_drift_measures() {
 /// generated drift is zero (the frozen-light control).
 #[test]
 fn the_follow_check_has_three_verdicts() {
-    let p = |axis: &str, level: u32, e: f64, g: f64| suite::FollowPoint {
+    let p = |axis: &str, level: u32, e: f64, g: f64| suite::FollowSample {
         axis: axis.into(),
         level: Some(level),
         bin_h: None,
@@ -551,7 +551,7 @@ fn the_command_line_and_its_refusals() {
     let a = super::parse(&s(&["--preset", "bsb-ncaa", "--out", "x"])).unwrap();
     assert_eq!(
         (a.venue.as_str(), a.camera, a.light, a.held, a.frames),
-        ("stand-in", CameraKind::Cf, LightChoice::Game, false, None)
+        ("stand-in", Rig::Cf, LightChoice::Game, false, None)
     );
     let a = super::parse(&s(&[
         "--preset",
@@ -562,7 +562,7 @@ fn the_command_line_and_its_refusals() {
         "x",
     ]))
     .unwrap();
-    assert_eq!((a.preset.as_str(), a.camera), ("mlb", CameraKind::HighHome));
+    assert_eq!((a.preset.as_str(), a.camera), ("mlb", Rig::HighHome));
     assert!(
         super::parse(&s(&[
             "--preset",
