@@ -633,8 +633,12 @@ fn plan_adjustments_make_the_rate_a_cap_and_clamp_the_widths() {
 /// The track of every clip that needs no adjustment is byte for byte the
 /// track b5d2eb5 built (checksums of the track JSON taken there): the
 /// adjustments consume no draws. The stand-in's two clips are among them.
+/// The pins are this host scope's (macOS aarch64, D-022 e): the track JSON
+/// holds libm results whose last bits differ between hosts. Elsewhere the
+/// test checks that those clips record no adjustment.
 #[test]
 fn unadjusted_tracks_are_unchanged_from_before_the_adjustments() {
+    let pinned_host = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let m = model();
     let h = |t: &Track| {
         format!(
@@ -650,7 +654,9 @@ fn unadjusted_tracks_are_unchanged_from_before_the_adjustments() {
         assert!(p.adjustments.is_empty(), "{}", p.path);
         let t = Track::build(&p.model, p.seed, ImageSize::HD_1080).unwrap();
         assert!(t.adjustments.is_empty(), "{}", p.path);
-        assert_eq!(h(&t), want, "stand-in {}", p.path);
+        if pinned_host {
+            assert_eq!(h(&t), want, "stand-in {}", p.path);
+        }
     }
     let before = [
         ("reframe/L0", "94c5959c9b2db1f6"),
@@ -696,10 +702,14 @@ fn unadjusted_tracks_are_unchanged_from_before_the_adjustments() {
         let t = Track::build(&p.model, p.seed, half).unwrap();
         let want = before.iter().find(|b| b.0 == p.path).unwrap().1;
         if p.adjustments.is_empty() && t.adjustments.is_empty() {
-            assert_eq!(h(&t), want, "{}", p.path);
+            if pinned_host {
+                assert_eq!(h(&t), want, "{}", p.path);
+            }
             same += 1;
         } else {
-            assert_ne!(h(&t), want, "{}", p.path);
+            if pinned_host {
+                assert_ne!(h(&t), want, "{}", p.path);
+            }
             adjusted += 1;
         }
     }
