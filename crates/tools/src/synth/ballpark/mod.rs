@@ -53,7 +53,9 @@ pub fn zone_limit_in(sport: &SportDefinition) -> Option<f64> {
         .iter()
         .find(|c| c.name == "zone_wrong_limit")
         .and_then(|c| match c.value {
-            notele_core::sport::Value::Length(m) => Some(m / venue::IN),
+            // Rounded to a micro-inch: the file's 3 in is 0.0762 m, which
+            // divides back to 2.9999999999999996 in.
+            notele_core::sport::Value::Length(m) => Some((m / venue::IN * 1e6).round() / 1e6),
             _ => None,
         })
 }
