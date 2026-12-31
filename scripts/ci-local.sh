@@ -273,6 +273,11 @@ fi
 python3 scripts/crash-test-loopdir-selftest.py
 # D-075's RT fault report, sampler, probe and qualification runner on synthetic runs.
 python3 scripts/hil/rt-fault-report-selftest.py
+# The baseball deployment-day rehearsal (MB-06p, D-080): its range check and
+# DECISIONS-entry draft on hand-made reports, its stand-in, hand-off and
+# manifest helpers, and its checks before anything big is written, in clean
+# shells.
+python3 scripts/hil/bsb-deploy-dryrun-selftest.py
 # GPU tests (notele-render) need an adapter: lavapipe on Linux/CI, the host
 # GPU on a developer Mac. They are #[ignore]d in a plain `cargo test`.
 # --include-ignored: the process feature's plain tests (degraded state,

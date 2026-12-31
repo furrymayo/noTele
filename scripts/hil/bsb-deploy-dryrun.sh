@@ -61,7 +61,9 @@
 # Environment: NOTELE_DATA (the data root outside git), CARGO_TARGET_DIR,
 # CARGO_HOME (rustup's, default ~/.cargo), BSB_DRYRUN_TOOL_DIRS (where to look
 # for ffmpeg, ffprobe and pkg-config when they are not on PATH; default
-# Homebrew's /opt/homebrew/bin, /usr/local/bin and /home/linuxbrew/.linuxbrew/bin).
+# Homebrew's /opt/homebrew/bin and /usr/local/bin),
+# BSB_DRYRUN_RUSTUP_DIRS (where Homebrew's rustup keeps cargo; default
+# /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin).
 #
 # Before it writes anything big it checks what the host needs: the tools it
 # calls (with FFmpeg's libx264 and prores_ks encoders), the stand-in, the
@@ -173,7 +175,7 @@ run() {
   local name=$1 f
   shift
   f="$work/logs/$name.log"
-  say "  \$ $*"
+  say "  \$ $(printf '%q ' "$@")"
   set +e
   "$@" 2>&1 | tee "$f" | sed 's/^/    /' | tee -a "$log"
   local rc=${PIPESTATUS[0]}
@@ -191,7 +193,7 @@ trap 'rc=$?; say "bsb-deploy-dryrun: stopped: \"$BASH_COMMAND\" failed (exit $rc
 
 # --- before anything big is written: what this host needs ------------------
 step "Before the rehearsal: tools, stand-in, space, build"
-tool_dirs=${BSB_DRYRUN_TOOL_DIRS-/opt/homebrew/bin /usr/local/bin /home/linuxbrew/.linuxbrew/bin}
+tool_dirs=${BSB_DRYRUN_TOOL_DIRS-/opt/homebrew/bin /usr/local/bin}
 # find_tool <name>: on PATH, or in one of the tool directories (added to PATH,
 # said so); else returns 1.
 find_tool() {
@@ -274,7 +276,7 @@ if [ "$build" -eq 1 ]; then
   fi
   if ! command -v cargo > /dev/null 2>&1; then
     # Homebrew's rustup (macOS) keeps cargo outside Homebrew's bin directory.
-    for d in /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin; do
+    for d in ${BSB_DRYRUN_RUSTUP_DIRS-/opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin}; do
       if [ -x "$d/cargo" ]; then
         PATH="$d:$PATH"
         export PATH
@@ -326,10 +328,12 @@ cleanup_media() {
   rm -rf "$cam" "$inc"
   rm -f "$real"/*.mov "$work"/truth/*/clip.mov
 }
+passed=0
 finish() {
   local rc=$?
-  trap - EXIT
-  if [ "$keep_media" -eq 0 ] && [ "$rc" -eq 0 ]; then
+  trap - EXIT INT TERM
+  [ "$passed" -eq 1 ] || [ "$rc" -ne 0 ] || rc=1
+  if [ "$keep_media" -eq 0 ] && [ "$passed" -eq 1 ]; then
     cleanup_media
     say "  media deleted (camera files, hand-off copies, ingested clips); reports and logs kept in $work"
   elif [ -d "$cam" ]; then
@@ -338,6 +342,9 @@ finish() {
   exit "$rc"
 }
 trap finish EXIT
+# A stop (Ctrl-C, kill) is never a PASS: the media is kept and the exit says so.
+trap 'say "bsb-deploy-dryrun: stopped by a signal; rehearsal log: $log"; exit 130' INT
+trap 'say "bsb-deploy-dryrun: stopped by a signal; rehearsal log: $log"; exit 143' TERM
 
 step "Step 1 of 6: Record the first clips: the recording's hand-off, ingest, check-testdata"
 say "  [synthetic stand-in] the camera is simulated: each stand-in clip is written as a camera file (any bit rate is valid input, D-051)"
@@ -524,4 +531,5 @@ say "  steps 1 to 3 rehearsed: hand-off, ingest check, ingest (GStreamer decode 
 say "  eval camera-motion on every clip, recovery beside the truth: $recovery,"
 say "  range check: ranges left: $left (as the stand-in was made); DECISIONS-entry draft: $([ -f "$work/decision/decisions-draft.md" ] && echo written || echo "not needed"); zone: OFF"
 say "  steps 4 to 6: NOT YET BUILT (stage 2)"
+passed=1
 say "bsb-deploy-dryrun: stage 1 [synthetic stand-in]: PASS in $((SECONDS - t0)) s; rehearsal log: $log"

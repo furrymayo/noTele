@@ -266,8 +266,9 @@ def draft(reports, left, tag, stand_in, built, rev, today):
         hi = max(proposal(r)[1] for r in rows)
         lines.append("  - **`%s`: %s to %s** (was %s to %s; proposed: the measured value and its margin, "
                      "rounded outward to two figures; <keep or change, and why>). Set it in "
-                     "`data/motion/cf-operated.toml` and in the ACCEPTANCE §11.1 table row together (a unit "
-                     "test pins the two to each other)." % (
+                     "`data/motion/cf-operated.toml`, the ACCEPTANCE §11.1 table row and the table restated in "
+                     "`crates/tools/src/synth/motion/tests.rs` together (that test pins the model file to the "
+                     "table)." % (
                          k, fmt(lo), fmt(hi), fmt(rows[0]["range"][0]), fmt(rows[0]["range"][1])))
     sweep = "`notele-tools synth suite SYN-BSB --part opcam` (MB-03a)"
     reg = "`notele-tools eval reg` (MB-04r)"
