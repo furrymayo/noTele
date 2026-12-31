@@ -23,6 +23,18 @@ reconnect (new tids, RR and granted times, kept threads, refusals from the
 state and the journal); rt-sched.csv deltas; the CLI's exit codes and JSON;
 --summary-note above the verdict, idempotent, a run before `rt` untouched.
 
+Evidence (PR #59 round-3 re-review F2a/F2b, D-075 (q)): each required source
+damaged alone on an intact run (empty, garbled, cut short, lines without
+their fields, timestamp-only rt-state/rt-threads, untyped thread classes,
+a journal of one unit or not spanning the window, events without the
+render's lifecycle, an empty or garbled manifest): `matches: no`, exit 1,
+the source named; recorded HTTP failures still observations; the
+supervisor's events from a usable journal when their file is missing,
+unusable or lacking an event (noted, and a death only the journal holds
+counts), both named when neither is usable; an expected core kill without
+the new core's heartbeat, its frame, or both, each named, still T-VCORE.
+The same damage through rt-fault-qual.sh.
+
 rt-sampler.py: ps lines with spaces in comm, sched files of both kernel
 spellings and without schedstats, a stand-in /proc tree, and `watch` against
 a stand-in control (the token sent as a header, /health latency rows,
@@ -110,18 +122,44 @@ def ren(t, msg):
     return jline(t, "notele-supervisor.service", f"notele-render: rt: {msg}")
 
 
+def frame_events(events):
+    """A run's supervisor events with the render's spawn and ready before
+    the idle window added when the caller's lack them (a real record always
+    has them: the render ran into the window)."""
+    events = list(events)
+    for what, dt in (("spawn", 10_000), ("ready", 9_000)):
+        if not any(e.get("event") == what and e.get("role") == "render" and e["t_ns"] <= W0 for e in events):
+            events.append({"t_ns": W0 - dt * MS, "event": what, "role": "render", "channel": 1, "pid": 300})
+    return sorted(events, key=lambda e: e["t_ns"])
+
+
+# journal-rt.json spans the window with entries of both units (a real
+# export runs from before the window to after it), no event in them.
+JOURNAL_FRAME = [jline(W0 - 30_000 * MS, "notele-video@1.service", "notele-video: selftest journal bracket"),
+                 jline(W0 - 30_000 * MS, "notele-supervisor.service", "notele-supervisor: selftest journal bracket"),
+                 jline(W1 + 30_000 * MS, "notele-video@1.service", "notele-video: selftest journal bracket"),
+                 jline(W1 + 30_000 * MS, "notele-supervisor.service", "notele-supervisor: selftest journal bracket")]
+
+
 def build(d, fault="core:mix:spin:300", rt="rtkit", journal=(), events=(), frames=None, sample=None, latency=None,
           state=None, threads=None, sched=None, watchdog=None, reconnect=None, trigger_left="0", omit=(), manifest_extra=None):
     """A run directory. Every case's required evidence the caller does not
     give (control-latency.csv, rt-state.jsonl, rt-threads.csv,
     supervisor-watchdog.txt) is written valid and uneventful, unless its
-    name is in `omit` (F2: a report never matches without it)."""
+    name is in `omit` (F2: a report never matches without it). The
+    journal gets its bracketing entries and the events the render's
+    lifecycle before the window (round-3 re-review F2a: the report checks
+    for them), unless "frame" is in `omit`."""
+    if "frame" not in omit:
+        journal = sorted(list(journal) + JOURNAL_FRAME, key=lambda e: int(e["__MONOTONIC_TIMESTAMP"]))
+        events = frame_events(events)
     if latency is None and "latency" not in omit:
         latency = latency_rows()
     if state is None and "state" not in omit:
         state = [rt_state(W0 + k * 1000 * MS) for k in range(60)]
     if threads is None and "threads" not in omit:
-        threads = [[W0 + k * 1000 * MS, "notele-video", 100, 100, "notele-video", "RR", 20] for k in range(60)]
+        threads = [r for k in range(60) for r in ([W0 + k * 1000 * MS, "notele-video", 100, 100, "notele-video", "RR", 20],
+                                                   [W0 + k * 1000 * MS, "notele-render", 300, 300, "notele-render", "RR", 9])]
     if watchdog is None and "watchdog" not in omit:
         watchdog = "label=idle-start\nNRestarts=0\nWatchdogUSec=3s\n\nlabel=idle-end\nNRestarts=0\nWatchdogUSec=3s\n"
     cdir = os.path.join(d, "cases", "idle")
@@ -273,7 +311,7 @@ def render_spin_hung(d, events_in_journal=False, **kw):
     journal = [ren(TRIG + 3 * MS, armed("spin:300", "notele-render")), ren(TRIG + 113 * MS, XCPU_RENDER),
                ren(kill + 240 * MS, "state complete - policy rtkit, required; 3 granted")]
     if events_in_journal:
-        journal += [jline(e["t_ns"], "notele-supervisor.service", json.dumps(e)) for e in events]
+        journal += [jline(e["t_ns"], "notele-supervisor.service", json.dumps(e)) for e in frame_events(events)]
         events = ()
     frames = []
     t = TRIG - 1000 * MS
@@ -335,6 +373,225 @@ def test_render_killers(d):
     rep = json.load(open(os.path.join(d, "rterm.json")))
     check(not rep["matches"] and any("signal 15" in w for w in rep["why_not"]),
           f"render spin killed by a TERM: matches no, said so ({rep['why_not']})")
+
+
+def core_spin(d, at=True, last_frame=True, **kw):
+    """Core spin 300 (as in test_runs): systemd's kill at +205 ms, a new
+    core (pid 200) from +400 ms; `at`/`last_frame` False blank that field
+    on every new-core row (round-3 re-review F2b)."""
+    vid = []
+    for k in range(40):
+        t = TRIG - 1000 * MS + k * 100 * MS
+        if t < TRIG + 205 * MS:
+            vid.append([t, "vid", 100, 7, 1, k, 1000 + k, t - MS] + [0] * 16)
+        elif t >= TRIG + 400 * MS:
+            lf = "" if t < TRIG + 600 * MS or not last_frame else 5
+            vid.append([t, "vid", 200, 8, 1, k, lf, t - MS if at else ""] + [0] * 16)
+    journal = [core(TRIG + 3 * MS, armed("spin:300", "notele-mix")), core(TRIG + 104 * MS, XCPU_CORE),
+               jline(TRIG + 205 * MS, "notele-video@1.service", "notele-video@1.service: Main process exited, code=killed, status=9/KILL"),
+               jline(TRIG + 206 * MS, "notele-video@1.service", "notele-video@1.service: Failed with result 'signal'.")]
+    return build(d, journal=journal, sample=vid, **kw)
+
+
+def sleep_run(d, **kw):
+    """Core sleep 500 with every piece of evidence (the F2 positive control)."""
+    j = [core(TRIG + 5 * MS, armed("sleep:500", "notele-mix")),
+         core(TRIG + 520 * MS, f"fault: ran sleep 500 ms on notele-mix: start_ns {TRIG + 10 * MS} end_ns {TRIG + 510 * MS}")]
+    return build(d, fault="core:mix:sleep:500", journal=j, **kw)
+
+
+def rewrite(path, fn):
+    """Replace a file's text by fn(text)."""
+    with open(path, newline="") as f:
+        text = f.read()
+    with open(path, "w", newline="") as f:
+        f.write(fn(text))
+
+
+def cut_last(text):
+    """The text with its last line cut in half (a writer stopped mid-line)."""
+    body = text.rstrip("\n")
+    last = body.rsplit("\n", 1)[-1]
+    return body[:len(body) - len(last) // 2]
+
+
+def keep_lines(pred):
+    return lambda text: "".join(ln + "\n" for ln in text.split("\n") if ln and pred(ln))
+
+
+def sup_event_line(ln):
+    """A journal-rt.json line that carries one of the supervisor's events."""
+    try:
+        return R.is_event(json.loads(json.loads(ln).get("MESSAGE", "")))
+    except (ValueError, AttributeError):
+        return False
+
+
+# Damage to one required source of an intact run (round-3 re-review F2a):
+# tag -> (its file, relative to cases/idle; its rewrite; the reason the
+# report must name).
+F2A = {
+    "journal-empty": ("journal-rt.json", lambda t: "", "journal-rt.json: empty"),
+    "journal-garbled": ("journal-rt.json", lambda t: "not-json\n", "journal-rt.json: 1 of 1 lines unusable (line 1 is not JSON)"),
+    "journal-truncated": ("journal-rt.json", cut_last, "journal-rt.json: truncated"),
+    "journal-no-timestamp": ("journal-rt.json", lambda t: t + json.dumps({"MESSAGE": "x"}) + "\n",
+                             "is not a journal entry with its __MONOTONIC_TIMESTAMP"),
+    "journal-one-unit": ("journal-rt.json", keep_lines(lambda ln: "notele-supervisor.service" not in ln),
+                         "journal-rt.json: no entry of notele-supervisor.service"),
+    "journal-short": ("journal-rt.json", keep_lines(lambda ln: "bracket" not in ln),
+                      "its first entry is after the idle window's start"),
+    "events-empty": ("supervisor-events.jsonl", lambda t: "", "supervisor-events.jsonl: empty"),
+    "events-garbled": ("supervisor-events.jsonl", lambda t: "not-json\n", "supervisor-events.jsonl: 1 of 1 lines unusable"),
+    "events-truncated": ("supervisor-events.jsonl", cut_last, "supervisor-events.jsonl: truncated"),
+    "events-no-t_ns": ("supervisor-events.jsonl", lambda t: t + json.dumps({"event": "spawn", "role": "render"}) + "\n",
+                       "is not a supervisor event (event, t_ns)"),
+    "events-no-render-ready": ("supervisor-events.jsonl", keep_lines(lambda ln: '"ready"' not in ln),
+                               "no render ready before the idle window"),
+    "state-timestamp-only": ("rt-state.jsonl", lambda t: "".join(json.dumps({"mono_ns": json.loads(ln)["mono_ns"]}) + "\n"
+                                                                   for ln in t.split("\n") if ln),
+                             "rt-state.jsonl: 60 of 60 lines unusable (line 1 has no http status or rt"),
+    "state-no-observation": ("rt-state.jsonl", lambda t: "".join(json.dumps({"mono_ns": json.loads(ln)["mono_ns"], "http": 0, "rt": None}) + "\n"
+                                                                   for ln in t.split("\n") if ln),
+                             "rt-state.jsonl: no channel.rt observation (http 200 with channel.rt) in the idle window"),
+    "state-bad-rt": ("rt-state.jsonl", lambda t: t + json.dumps({"mono_ns": W0, "http": 200, "rt": {"state": "fine"}}) + "\n",
+                     "rt is not a channel.rt with a known state"),
+    "state-garbled": ("rt-state.jsonl", lambda t: "not-json\n", "rt-state.jsonl: 1 of 1 lines unusable (line 1 is not JSON)"),
+    "threads-timestamp-only": ("rt-threads.csv", lambda t: f"mono_ns\n{W0 + 1000 * MS}\n", "rt-threads.csv: its header is not rt-sampler.py's"),
+    "threads-untyped": ("rt-threads.csv", lambda t: t.replace(",RR,", ",-,"),
+                        "rt-threads.csv: no typed thread class sample of notele-video in the idle window"),
+    "threads-no-render": ("rt-threads.csv", keep_lines(lambda ln: "notele-render" not in ln),
+                          "rt-threads.csv: no typed thread class sample of notele-render in the idle window"),
+    "threads-truncated": ("rt-threads.csv", cut_last, "rt-threads.csv: truncated"),
+    "latency-truncated": ("control-latency.csv", cut_last, "control-latency.csv: truncated"),
+    "manifest-empty": ("../../manifest.json", lambda t: "", "manifest.json: empty"),
+    "manifest-garbled": ("../../manifest.json", lambda t: "{", "manifest.json: not JSON"),
+}
+
+
+def damage(run, tag):
+    name, fn, _reason = F2A[tag]
+    p = os.path.normpath(os.path.join(run, "cases", "idle", name))
+    rewrite(p, fn)
+
+
+def test_evidence(d):
+    """Round-3 re-review F2a/F2b through the real CLI: each required source
+    damaged alone on an intact run, never `matches: yes`, its reason named;
+    the intact run and the legitimate shapes (a journal fallback, recorded
+    request failures) still match."""
+    ok = sleep_run(os.path.join(d, "ok"))
+    rc, out = run(ok, "--json", os.path.join(d, "ok.json"))
+    rep = json.load(open(os.path.join(d, "ok.json")))
+    check(rc == 0 and rep["matches"] and rep["unavailable"] == [] and "evidence_notes" not in rep,
+          f"F2a positive control: intact evidence matches, nothing unavailable ({rep['why_not']})", out)
+    for tag, (_n, _f, reason) in F2A.items():
+        p = sleep_run(os.path.join(d, tag))
+        damage(p, tag)
+        rc, out = run(p, "--json", os.path.join(d, f"{tag}.json"))
+        rep = json.load(open(os.path.join(d, f"{tag}.json")))
+        check(rc == 1 and not rep["matches"] and any(reason in w for w in rep["why_not"]) and "matches: no" in out,
+              f"F2a: {tag}: matches no, exit 1, `{reason}` named ({rc}, {rep['why_not']})", out)
+    # Recorded request failures are observations: a run whose sampler saw
+    # failed requests among good ones still matches.
+    p = sleep_run(os.path.join(d, "state-failures"))
+    rewrite(os.path.join(p, "cases", "idle", "rt-state.jsonl"),
+            lambda t: t + "".join(json.dumps({"mono_ns": W0 + k * 1500 * MS, "http": 0, "rt": None}) + "\n" for k in range(5))
+            + json.dumps({"mono_ns": W0 + 7 * MS, "http": 503, "rt": None}) + "\n")
+    rewrite(os.path.join(p, "cases", "idle", "control-latency.csv"),
+            lambda t: t + f"{W0 + 3 * MS},2000.000,0\n")
+    rc, out = run(p, "--json", os.path.join(d, "sf.json"))
+    rep = json.load(open(os.path.join(d, "sf.json")))
+    check(rc == 0 and rep["matches"] and rep["unavailable"] == [],
+          f"F2a: recorded HTTP failures in rt-state.jsonl and control-latency.csv stay observations, matches yes ({rep['why_not']})", out)
+    # The journal fallback, done and said: the events file missing or
+    # unusable, the same events from a usable journal.
+    def in_journal(dd, events_file):
+        p = sleep_run(dd)
+        cdir = os.path.join(p, "cases", "idle")
+        ev = [ln for ln in open(os.path.join(cdir, "supervisor-events.jsonl")).read().split("\n") if ln]
+        rewrite(os.path.join(cdir, "journal-rt.json"),
+                lambda t: t + "".join(json.dumps(jline(json.loads(e)["t_ns"], "notele-supervisor.service", e)) + "\n" for e in ev))
+        if events_file is None:
+            os.remove(os.path.join(cdir, "supervisor-events.jsonl"))
+        else:
+            rewrite(os.path.join(cdir, "supervisor-events.jsonl"), lambda t: events_file)
+        return p
+    for tag, body in (("missing", None), ("empty", ""), ("garbled", "not-json\n")):
+        p = in_journal(os.path.join(d, f"fallback-{tag}"), body)
+        rc, out = run(p, "--json", os.path.join(d, f"fb-{tag}.json"))
+        rep = json.load(open(os.path.join(d, f"fb-{tag}.json")))
+        notes = rep.get("evidence_notes") or []
+        check(rc == 0 and rep["matches"] and len(notes) == 1 and "read from journal-rt.json" in notes[0]
+              and "evidence note: supervisor-events.jsonl" in out,
+              f"F2a: events file {tag}, the journal's events usable: the fallback done and noted, matches ({rep['why_not']}, {notes})", out)
+    p = in_journal(os.path.join(d, "fallback-bad-journal"), "not-json\n")
+    rewrite(os.path.join(p, "cases", "idle", "journal-rt.json"), cut_last)
+    rc, out = run(p, "--json", os.path.join(d, "fb-bad.json"))
+    rep = json.load(open(os.path.join(d, "fb-bad.json")))
+    check(rc == 1 and any("journal-rt.json: truncated" in w for w in rep["why_not"])
+          and any(w.startswith("the supervisor's events: supervisor-events.jsonl: 1 of 1") and "journal-rt.json is unusable too" in w
+                  for w in rep["why_not"]),
+          f"F2a: events garbled and the journal cut short: both named, matches no ({rep['why_not']})", out)
+    p = sleep_run(os.path.join(d, "fallback-no-events"))
+    cdir = os.path.join(p, "cases", "idle")
+    os.remove(os.path.join(cdir, "supervisor-events.jsonl"))
+    rc, out = run(p, "--json", os.path.join(d, "fb-none.json"))
+    rep = json.load(open(os.path.join(d, "fb-none.json")))
+    check(rc == 1 and any("supervisor-events.jsonl: missing" in w and "journal-rt.json's copy: no supervisor event" in w for w in rep["why_not"]),
+          f"F2a: no events file, the journal without the supervisor's events: matches no, named ({rep['why_not']})", out)
+    # The events file lacking an event the journal has for the window: the
+    # journal's complete record is used, said so, and what the file missed
+    # counts (here a render death: not a match).
+    for tag, extra, ok_want in (("alarm", {"event": "alarm", "role": "render", "pid": 300}, True),
+                                ("death", {"event": "exit", "role": "render", "pid": 300, "reason": "exited", "exit": "signal 9"}, False)):
+        p = in_journal(os.path.join(d, f"events-lacking-{tag}"), None)
+        cdir = os.path.join(p, "cases", "idle")
+        ev = [ln for ln in open(os.path.join(cdir, "journal-rt.json")).read().split("\n") if ln and sup_event_line(ln)]
+        with open(os.path.join(cdir, "supervisor-events.jsonl"), "w") as f:
+            for ln in ev:
+                f.write(json.loads(ln)["MESSAGE"] + "\n")
+        e = dict(extra, t_ns=TRIG + 50 * MS)
+        rewrite(os.path.join(cdir, "journal-rt.json"),
+                lambda t, e=e: t + json.dumps(jline(e["t_ns"], "notele-supervisor.service", json.dumps(e))) + "\n")
+        rc, out = run(p, "--json", os.path.join(d, f"ev-lack-{tag}.json"))
+        rep = json.load(open(os.path.join(d, f"ev-lack-{tag}.json")))
+        notes = rep.get("evidence_notes") or []
+        noted = len(notes) == 1 and f"lacks 1 of the journal's supervisor events in the idle window (the first: {e['event']}" in notes[0]
+        if ok_want:
+            check(rc == 0 and rep["matches"] and noted,
+                  f"F2a: supervisor-events.jsonl lacking a journal event: the journal's record used and noted, matches ({notes})", out)
+        else:
+            check(rc == 1 and noted and any("other deaths in the window: notele-render signal 9" in w for w in rep["why_not"]),
+                  f"F2a: a render death only the journal holds: the journal's record used, the death counts, matches no ({rep['why_not']})", out)
+
+    # F2b: an expected core kill, the new core's heartbeat and frame.
+    p = core_spin(os.path.join(d, "cs-ok"))
+    rc, out = run(p, "--json", os.path.join(d, "cs-ok.json"))
+    rep = json.load(open(os.path.join(d, "cs-ok.json")))
+    check(rc == 0 and rep["matches"] and rep["recovery"]["unavailable"] == [] and rep["recovery"]["first_heartbeat_ms"] == 194.0,
+          f"F2b positive control: core kill with the new core's heartbeat and frame matches ({rep['why_not']})", out)
+    beat = "recovery: no heartbeat of the new core after the kill"
+    frame = "recovery: no frame of the new core after the kill"
+    for tag, kw, want in (("no-frame", {"last_frame": False}, [frame]),
+                          ("no-beat", {"at": False}, [beat, frame]),
+                          ("neither", {"at": False, "last_frame": False}, [beat, frame])):
+        p = core_spin(os.path.join(d, f"cs-{tag}"), **kw)
+        rc, out = run(p, "--json", os.path.join(d, f"cs-{tag}.json"))
+        rep = json.load(open(os.path.join(d, f"cs-{tag}.json")))
+        got = [w for w in rep["why_not"] if w.startswith("recovery: ")]
+        check(rc == 1 and not rep["matches"] and [g.split(" in sample.csv")[0] for g in got] == want
+              and rep["recovery"]["new_pid"] == 200 and "T-VCORE" in rep["recovery"]["label"],
+              f"F2b: {tag}: matches no, exactly {len(want)} recovery reason(s) named, still T-VCORE reported-only ({rc}, {got})", out)
+    # The reviewer's own shape: `at` and `last_frame` blank on every core
+    # row, old and new (round-3 re-review, sample.csv core-recovery probe).
+    p = core_spin(os.path.join(d, "cs-blank-all"))
+    rewrite(os.path.join(p, "cases", "idle", "sample.csv"),
+            lambda t: "".join(",".join(r[:6] + ["", ""] + r[8:]) + "\n" if r[1] == "vid" else ",".join(r) + "\n"
+                              for r in csv.reader(t.splitlines())))
+    rc, out = run(p, "--json", os.path.join(d, "cs-blank.json"))
+    rep = json.load(open(os.path.join(d, "cs-blank.json")))
+    check(rc == 1 and not rep["matches"] and any(w.startswith(beat) for w in rep["why_not"]) and any(w.startswith(frame) for w in rep["why_not"]),
+          f"F2b: the reviewer's blank sample.csv: matches no, heartbeat and frame named ({rep['why_not']})", out)
 
 
 def test_runs(d):
@@ -537,12 +794,12 @@ def test_runs(d):
             ("watchdog", {"omit": ("watchdog",)}, "supervisor-watchdog.txt"),
             ("state", {"omit": ("state",)}, "rt-state.jsonl"),
             ("threads", {"omit": ("threads",)}, "rt-threads.csv"),
-            ("latency-empty", {"latency": []}, "control-latency.csv has no /health sample in the idle window"),
-            ("latency-outside", {"latency": [[W1 + 5000 * MS, "2.0", 200]]}, "control-latency.csv has no /health sample"),
-            ("latency-garbled", {"latency": [[W0 + MS, "x", 200]]}, "control-latency.csv has no /health sample"),
+            ("latency-empty", {"latency": []}, "control-latency.csv: no /health sample in the idle window"),
+            ("latency-outside", {"latency": [[W1 + 5000 * MS, "2.0", 200]]}, "control-latency.csv: no /health sample"),
+            ("latency-garbled", {"latency": [[W0 + MS, "x", 200]]}, "control-latency.csv: 1 of 1 lines unusable"),
             ("watchdog-garbled", {"watchdog": "label=idle-start\nWatchdogUSec=3s\n"}, "supervisor-watchdog.txt has no NRestarts"),
-            ("state-empty", {"state": []}, "rt-state.jsonl has no channel.rt sample"),
-            ("threads-empty", {"threads": []}, "rt-threads.csv has no row in the idle window")):
+            ("state-empty", {"state": []}, "rt-state.jsonl: empty"),
+            ("threads-empty", {"threads": []}, "rt-threads.csv: no typed thread class sample of notele-video in the idle window")):
         p = build(os.path.join(d, f"ev-{key}"), **sleep_ok, **kw)
         rc, out = run(p, "--json", os.path.join(d, f"ev-{key}.json"))
         rep = json.load(open(os.path.join(d, f"ev-{key}.json")))
@@ -833,6 +1090,32 @@ def test_qual(d):
     rc, out, calls, summ, js = qual(os.path.join(d, "q-rc-ok"), "--only", "ndi-reconnect")
     check(rc == 0 and (js.get("cases") or [{}])[0].get("matches") is True and "--ndi-reconnect-at-s 20" in calls,
           f"rt-fault-qual: the reconnect case with its record: matches, exit 0 ({rc})", summ + out)
+    # Round-3 re-review F2a/F2b through the matrix (only crash-test.sh,
+    # the hardware run, stubbed): the intact run matches; each damaged
+    # source alone is not a matched case, its reason in the summary.
+    fixture("core_mix_sleep_500", sleep_run)
+    rc, out, calls, summ, js = qual(os.path.join(d, "q-ev-ok"), "--only", "core-sleep")
+    check(rc == 0 and (js.get("cases") or [{}])[0].get("matches") is True,
+          f"rt-fault-qual F2a: the intact sleep run matches, exit 0 ({rc})", summ + out)
+    for tag in F2A:
+        def mk(r, tag=tag):
+            sleep_run(r)
+            damage(r, tag)
+        fixture("core_mix_sleep_500", mk)
+        rc, out, calls, summ, js = qual(os.path.join(d, f"q-ev-{tag}"), "--only", "core-sleep")
+        cs = (js.get("cases") or [{}])[0]
+        check(rc == 1 and cs.get("matches") is False and cs.get("report_exit") == 1
+              and any(F2A[tag][2] in w for w in cs.get("why_not") or []) and "why not: " in summ,
+              f"rt-fault-qual F2a: {tag}: not matched, exit 1, named ({rc}, {cs.get('why_not')})", summ + out)
+    for tag, kw in (("no-frame", {"last_frame": False}), ("no-beat", {"at": False}), ("neither", {"at": False, "last_frame": False}), ("ok", {})):
+        fixture("core_mix_spin_300", lambda r, kw=kw: core_spin(r, **kw))
+        rc, out, calls, summ, js = qual(os.path.join(d, f"q-cs-{tag}"), "--only", "core-spin")
+        cs = (js.get("cases") or [{}])[0]
+        want_ok = tag == "ok"
+        check(rc == (0 if want_ok else 1) and cs.get("matches") is want_ok
+              and (want_ok or any(w.startswith("recovery: no ") for w in cs.get("why_not") or [])),
+              f"rt-fault-qual F2b: core spin {tag}: {'matches' if want_ok else 'not matched, the recovery field named'} ({rc}, {cs.get('why_not')})",
+              summ + out)
     os.makedirs(os.path.join(d, "q-full"))
     open(os.path.join(d, "q-full", "x"), "w").write("x")
     rc, *_ = qual(os.path.join(d, "q-full"))
@@ -846,6 +1129,7 @@ def main():
         test_expected()
         test_runs(os.path.join(d, "runs"))
         test_render_killers(os.path.join(d, "killers"))
+        test_evidence(os.path.join(d, "evidence"))
         test_summary_note(os.path.join(d, "notes"))
         test_sampler(os.path.join(d, "sampler"))
         test_probe(os.path.join(d, "probe"))
