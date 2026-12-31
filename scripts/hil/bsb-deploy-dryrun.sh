@@ -273,6 +273,17 @@ if [ "$build" -eq 1 ]; then
     fi
   fi
   if ! command -v cargo > /dev/null 2>&1; then
+    # Homebrew's rustup (macOS) keeps cargo outside Homebrew's bin directory.
+    for d in /opt/homebrew/opt/rustup/bin /usr/local/opt/rustup/bin; do
+      if [ -x "$d/cargo" ]; then
+        PATH="$d:$PATH"
+        export PATH
+        say "  cargo was not on this shell's PATH; using Homebrew's rustup ($d/cargo; a login shell's profile normally adds it)"
+        break
+      fi
+    done
+  fi
+  if ! command -v cargo > /dev/null 2>&1; then
     why=$(binary_stale)
     if [ -n "$why" ]; then
       if [ -r "$cargo_env" ]; then
