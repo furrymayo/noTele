@@ -40,7 +40,7 @@
 //! against the projection of the plane's points. The ground entry points
 //! are unchanged ([`Sheet::Ground`]).
 
-use notele_core::camera::{CameraModel, Projection};
+use notele_core::camera::{CameraModel, PixelUndistortError, Projection, UndistortError};
 use notele_core::conformance::ErrorStats;
 use notele_core::field::{
     ArcBand, ArcError, ArcSide, OutlineBand, OutlineError, Surface, SurfacePlane,
@@ -412,6 +412,19 @@ fn arc_outline(band: &ArcBand) -> Result<ShapeOutline, ShapeError> {
     Ok(o)
 }
 
+/// Why a frame has no [`ViewRegion`] (card t_6f038794, D-077).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewRegionError {
+    /// Not even the raster's own boundary undistorts inside the frame's
+    /// valid radius (or its hull is degenerate): the lens model does not
+    /// cover this frame.
+    OutsideValidRadius,
+    /// The distortion inverse failed to converge at a boundary sample
+    /// inside the valid radius (not expected: the core's inverse bisects
+    /// when Newton does not converge), with the pixel.
+    NotInverted(PixelUndistortError),
+}
+
 /// The part of the image plane a frame can project (step 3): the convex
 /// hull, in undistorted normalised coordinates, of the raster boundary
 /// widened by `margin_px`. Inside it the lens model is valid and monotonic.
@@ -426,8 +439,19 @@ pub struct ViewRegion {
 impl ViewRegion {
     /// The widest region from [`VIEW_MARGINS_PX`] whose boundary samples all
     /// undistort inside the frame's valid radius. `None` if not even the
-    /// raster itself does (the lens profile does not cover this frame).
+    /// raster itself does (the lens profile does not cover this frame), or
+    /// if the inverse failed to converge at a sample
+    /// ([`ViewRegion::try_for_frame`] says which).
     pub fn for_frame(cam: &CameraModel) -> Option<ViewRegion> {
+        Self::try_for_frame(cam).ok()
+    }
+
+    /// [`ViewRegion::for_frame`] with the reason for a missing region (card
+    /// t_6f038794, D-077): a sample beyond the valid radius narrows the
+    /// margin, as before; a sample the inverse could not solve is a located
+    /// failure ([`ViewRegionError::NotInverted`]), never taken for one
+    /// outside the lens's domain.
+    pub fn try_for_frame(cam: &CameraModel) -> Result<ViewRegion, ViewRegionError> {
         let limit = cam.valid_radius() * (1.0 - 1e-9);
         let w = f64::from(cam.raster.width);
         let h = f64::from(cam.raster.height);
@@ -443,21 +467,27 @@ impl ViewRegion {
                     ImagePoint::new(u1 - t * (u1 - u0), v1),
                     ImagePoint::new(u0, v1 - t * (v1 - v0)),
                 ] {
-                    match cam.undistort(p) {
-                        Some(q) if q.radius() <= limit => pts.push([q.x, q.y]),
+                    match cam.try_undistort(p) {
+                        Ok(q) if q.radius() <= limit => pts.push([q.x, q.y]),
+                        Err(
+                            e @ PixelUndistortError {
+                                error: UndistortError::NotConverged { .. },
+                                ..
+                            },
+                        ) => return Err(ViewRegionError::NotInverted(e)),
                         _ => continue 'margins,
                     }
                 }
             }
             let hull = convex_hull(pts);
             if hull.len() >= 3 {
-                return Some(ViewRegion {
+                return Ok(ViewRegion {
                     hull,
                     margin_px: margin,
                 });
             }
         }
-        None
+        Err(ViewRegionError::OutsideValidRadius)
     }
 
     /// The clip half-spaces `g(cam) >= 0` of this region, near plane first:

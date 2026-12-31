@@ -678,6 +678,7 @@ fn gpu_oblique_ring_paints_exactly_the_band() {
 
 // ---- the GPU colour keyer (card M2-04, D-027) ------------------------------
 
+mod ground_inverse_tests;
 mod image_tests;
 mod plane_tests;
 
