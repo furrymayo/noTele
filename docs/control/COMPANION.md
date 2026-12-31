@@ -17,7 +17,16 @@ The panel is generated: `python3 scripts/companion-panel.py` writes
 `docs/control/notele-basketball.companionconfig` (a Companion 5.1 export, no
 token in it); `scripts/companion-panel-selftest.py` (in `scripts/ci-local.sh`)
 fails when the committed file is stale, when key 8's order drifts from
-control's `take()`, or when a token could be in it.
+control's `take()`, or when a token could be in it. It also evaluates the
+committed export's key 8 / 7 / 13 / 24 expressions (a small Python evaluator
+that fails on any expression form it does not know) against hand-written
+`/health` cases, each with its expected key states and `take()` outcome: each
+refusal bound to its own field, first-match precedence (RT and GPU at once),
+mixed core / render RT, NO CONTROL, and a sweep of every TAKE-field
+combination. Key 8 may never read ready, RT BACK or ON AIR while TAKE is
+refused. It may show an RT or GPU refusal while TAKE would accept because
+every graphic is already on air, which `/health` cannot show; each such case
+is listed as allowed.
 
 Status: **the Stream Deck test on Caleb's own Companion is pending Caleb.** The
 scripted equivalent, `scripts/api-smoke.sh --subset first-use`, drives the
