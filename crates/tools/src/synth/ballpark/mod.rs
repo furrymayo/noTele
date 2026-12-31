@@ -224,6 +224,7 @@ pub fn recipe(a: &Args) -> Result<Recipe, String> {
         pattern: Pattern::Steady,
         event: Event::None,
         frozen: false,
+        fresh_chalk: false,
         seed: a.seed,
         frames: a.frames,
         raster: a.raster,

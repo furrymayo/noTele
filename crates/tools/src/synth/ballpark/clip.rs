@@ -143,6 +143,9 @@ pub struct Recipe {
     pub event: Event,
     /// The light frozen at the references' state (negative control).
     pub frozen: bool,
+    /// Game segments keep fresh box chalk (the lighting axes, so their
+    /// drift is the light's alone).
+    pub fresh_chalk: bool,
     pub seed: u64,
     /// Truncation of the timeline (`--frames`), frames.
     pub frames: Option<u32>,
@@ -173,6 +176,7 @@ impl Recipe {
             "pattern": pattern_json(&self.pattern),
             "event": match self.event { Event::None => "none", Event::Cloud => "cloud", Event::Dusk => "dusk" },
             "frozen_light": self.frozen,
+            "fresh_chalk": self.fresh_chalk,
             "seed": self.seed,
             "frames": self.frames,
             "raster": [self.raster.width, self.raster.height],
@@ -214,6 +218,7 @@ impl Recipe {
                 _ => Event::None,
             },
             frozen: v["frozen_light"].as_bool().unwrap_or(false),
+            fresh_chalk: v["fresh_chalk"].as_bool().unwrap_or(false),
             seed: v["seed"].as_u64().ok_or("ballpark recipe: seed")?,
             frames: v["frames"].as_u64().map(|n| n as u32),
             raster: ImageSize {
@@ -302,7 +307,7 @@ pub fn light_timeline(r: &Recipe, park: &Park, track: Option<&Track>) -> Timelin
                     .copied()
                     .unwrap_or(t_h);
                 segments.push((t0, g * 3600.0, false));
-                wear.push(GAME_WEAR);
+                wear.push(if r.fresh_chalk { 0.0 } else { GAME_WEAR });
             }
             Timeline {
                 schedule,

@@ -464,6 +464,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
                         pattern: Pattern::Steady,
                         event: Event::None,
                         frozen: false,
+                        fresh_chalk: false,
                         seed: seed_of(o.seed, &path),
                         frames,
                         raster: full,
@@ -540,7 +541,8 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
                 light: LightChoice::Game,
                 pattern,
                 event,
-                frozen: o.frozen,
+                frozen: o.frozen && follow.is_some(),
+                fresh_chalk: follow.is_some(),
                 seed: seed_of(o.seed, &path),
                 frames: None,
                 raster: o.opcam_raster,
@@ -717,6 +719,7 @@ pub fn plans(o: &Opts) -> Result<Vec<SuiteClip>, String> {
                     pattern,
                     event: Event::None,
                     frozen: false,
+                    fresh_chalk: false,
                     seed: seed_of(o.seed, &path),
                     frames: Some(case_frames(case)),
                     raster: full,
@@ -751,6 +754,7 @@ pub fn hard_shadow_game_h(m: &OpcamModel, seed: u64) -> Result<f64, String> {
         pattern: Pattern::Steady,
         event: Event::None,
         frozen: false,
+        fresh_chalk: false,
         seed,
         frames: Some(1),
         raster: HALF,
@@ -1277,7 +1281,7 @@ pub struct FollowPoint {
 }
 
 /// The follow check's thresholds (declared in DECISIONS before measuring).
-pub const FOLLOW_FLOOR: f64 = 0.05;
+pub const FOLLOW_FLOOR: f64 = 0.15;
 pub const FOLLOW_TOLERANCE: f64 = 0.03;
 pub const FOLLOW_SPEARMAN: f64 = 0.6;
 
