@@ -1023,3 +1023,31 @@ fn recovery_validates_every_delivery_not_the_mean() {
         assert_eq!(row["ok"], true, "{row}");
     }
 }
+
+/// F5 (D-076 o): three sinusoids at 0.9 f, f and 1.1 f with unequal phases
+/// (the model's shake, phases drawn per seed) read f within 3 %, at 1, 8
+/// and 15 Hz: the power-weighted centroid of the fitted lines, which is f
+/// for three equal lines. The bound: each line's frequency is refined to
+/// 0.002 Hz, so at 8 and 15 Hz the centroid reads within 0.1 %; at 1 Hz the
+/// lines 0.1 Hz apart are at the clip's resolution (1 / span, 0.11 Hz on
+/// this 9 s clip) and it reads within about 1 %; 3 % keeps a margin there
+/// and is five times inside the 15 % tolerance. The strongest line alone
+/// (b5d2eb5's estimate) is up to 10 % off; b5d2eb5's fit read 0.77 and
+/// 0.68 Hz at 1 Hz and 16.48 Hz at 15 Hz.
+#[test]
+fn shake_frequency_is_the_centroid_of_the_band() {
+    for f in [1.0, 8.0, 15.0] {
+        for seed in [2, 3] {
+            let m = motion_model(&[("shake.frequency_hz", f), ("shake.amplitude_px", 2.0)]);
+            let (series, _, _) = synthetic_holds(&m, seed);
+            let dt = crate::synth::shot::frame_time_s(1);
+            let fit = quantities::fit_holds(&series, &quantities::freq_grid(0.5, 0.45 / dt, 0.05));
+            let hz = fit.band.map(|b| b.2).unwrap_or(0.0);
+            assert!(
+                (hz - f).abs() <= 0.03 * f,
+                "{f} Hz seed {seed}: read {hz} ({:?})",
+                fit.lines
+            );
+        }
+    }
+}

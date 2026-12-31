@@ -1127,7 +1127,8 @@ fn measured_json(m: &Measured, q: &Quantities, scale: Option<&Scale>) -> Value {
         },
         "shake": {
             "rms_px": q.shake_rms,
-            "dominant_hz": q.shake_hz,
+            "frequency_hz": q.shake_hz,
+            "frequency_definition": "the power-weighted centroid of the fitted shake lines (sinusoids of one phase over the clip; D-076 l, o)",
         },
         "registered_frames": m.frames.iter().filter(|f| f.sim.is_some()).count(),
     })
@@ -1197,7 +1198,7 @@ fn clip_summary(j: &Value) -> String {
     s.push_str(&format!(
         "  shake {} px RMS at {} Hz; shimmer {} px, L {} px, {} Hz; corrections drift mean {} px, peak {} px/s, creep {} %\n",
         fmt_opt(&m["shake"]["rms_px"], 3),
-        fmt_opt(&m["shake"]["dominant_hz"], 2),
+        fmt_opt(&m["shake"]["frequency_hz"], 2),
         fmt_opt(&j["shimmer"]["displacement_px"], 3),
         fmt_opt(&j["shimmer"]["correlation_px"], 0),
         fmt_opt(&j["shimmer"]["frequency_hz"], 2),
