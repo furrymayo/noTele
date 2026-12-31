@@ -33,6 +33,12 @@ mod tests;
 #[path = "tests/basketball.rs"]
 mod basketball;
 
+// The baseball file's tests (card MB-02) run under `sport::baseball::` in
+// the same way.
+#[cfg(test)]
+#[path = "tests/baseball.rs"]
+mod baseball;
+
 use std::collections::BTreeSet;
 use std::fmt;
 

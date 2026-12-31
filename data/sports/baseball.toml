@@ -1,0 +1,554 @@
+# Baseball field, one parametric file with presets ncaa, nfhs and mlb
+# (docs/SPEC.md §9.3, §21; docs/RESEARCH.md §8.2, §8.3; docs/PLAN.md
+# MB-02; D-072 b, c, d, k, m; D-074).
+#
+# Dimensions are restated in our own numbers from docs/RESEARCH.md §8.2
+# and cited by edition and rule number; no rule text or diagram is
+# reproduced. Each literal constant and parameter says whether the rule
+# states it (documented), it was read from a diagram, derived or assumed
+# where the books are silent (inferred), or it is our presentation or
+# engineering choice (choice). Order of the presets mirrors D-036 b: NCAA
+# first and fully tested, NFHS must work, MLB as data only (D-072 b).
+# Softball is out of scope.
+#
+# Command-line names (synth, annotate; cards MB-03a, MB-06): bsb-ncaa,
+# bsb-nfhs, bsb-mlb = this file with --preset ncaa, nfhs, mlb.
+#
+# Frame (docs/SPEC.md §21.1, "stated"): origin at the back point of home
+# plate on the ground; +x from there through the centre of the pitcher's
+# plate toward second base; +y toward the third-base side; +z up. Home
+# plate is flush with the ground, so the origin is on the surface. The
+# ground is flat in the nominal model (a venue's calibration fits its own).
+#
+# Edge references: every book value is named by the edge it is measured
+# to (`_front`, `_back`, `_centre`, `_edge`), and the families are built
+# from centre lines derived from them. The plate depth, the mound's table
+# and slope positions and the zone are derived from rule values, never
+# from a diagram's printed figure.
+#
+# Surfaces (docs/SPEC.md §4.2, §21.2): four planes. The plate's front plane
+# carries the strike-zone box; the mound is three planes (the level table
+# 10 in up carrying the pitcher's plate, the front slope falling toward
+# home, the nominal back slope falling toward centre field). The skirt where
+# the slopes blend into grade carries no graphic and no marking. A venue
+# calibrates its own back slope and overrides it by id (SPEC §21.4).
+#
+# The zone (D-072 c, d; SPEC §21.7, §21.8): an outline on the plate's front
+# plane, drawn over everything, sized ONLY from operator state: the
+# batter's standing height entered from the roster times 27 % (bottom) and
+# 53.5 % (top), plus operator trims. Nothing here is measured from images;
+# no ball tracking, no ball or strike verdict. Its corner expressions are
+# linear in the height and the trims, so the loader's check at the ends of
+# the declared ranges covers every state in between (D-074 e).
+#
+# LOW CONFIDENCE (inferred): the NCAA mound centre (the NCAA diagram's
+# figure is not legible; NFHS and MLB give 59 ft); the back slope (no book
+# dimensions it); the batter's-box position along the plate's axis and the
+# edges the box dimensions are measured to; the catcher's box position.
+# Calibration gives these their sigma (D-072 m: boxes 1 to 3 in).
+#
+# Not sport data, on purpose (venue values, D-072 f, m; Caleb Q25): home
+# plate to backstop, backstop and pad height, pad corners, net coverage,
+# the infield grass line and every mowed or cut line, the outfield fence.
+# They live in the venue file. Also omitted: coaches' boxes, the next
+# batter's box, the first-base running lane, the mound's circle edge (dirt,
+# not a chalk line), logos and team, venue or league marks.
+
+format = "notele-sport"
+schema_version = 2
+id = "baseball"
+name = "Baseball field (NCAA, NFHS and MLB presets)"
+description = "Nominal field layouts for the three rule books as one parametric file, with the plate's front plane and the mound's planes; the strike-zone box is a rule graphic sized from operator state"
+
+[[source]]
+id = "decisions"
+edition = "docs/DECISIONS.md (noTele decision log)"
+
+[[source]]
+id = "ncaa"
+edition = "2027-28 NCAA Baseball Rules (Oct 2026 edition); the 2025-26 book's diagrams as read by the research report (docs/RESEARCH.md §8.1)"
+url = "https://ncaaorg.s3.amazonaws.com/championships/sports/baseball/rules/PRMBA_RulesBook.pdf"
+
+[[source]]
+id = "nfhs"
+edition = "NFHS Baseball Rules 2023, Rule 1 and Diagram 2 (docs/RESEARCH.md §8.1)"
+url = "https://www.nfhs.org/"
+
+[[source]]
+id = "mlb"
+edition = "Official Baseball Rules 2026, 2.01 to 2.04, Appendix 2 and 3, Definitions"
+url = "https://mktg.mlbstatic.com/mlb/official-information/2026-official-baseball-rules.pdf"
+
+[units]
+ft = 0.3048
+in = 0.0254
+
+[frame]
+convention = "stated"
+origin_note = "origin at the back point of home plate on the ground; +x through the centre of the pitcher's plate toward second base; +y toward the third-base side; +z up (docs/SPEC.md §21.1)"
+extent = { x_min = "-extent_behind_plate", x_max = "max(foul_line_end_along, second_base_far_x) + extent_margin", y_min = "-(foul_line_end_across + extent_margin)", y_max = "foul_line_end_across + extent_margin" }
+
+# Parameters (docs/SPEC.md §9.3.1): the values the presets set. Defaults are
+# the NCAA values. A venue file or --param may set them within the
+# declarations.
+
+[parameter.base_size]
+type = "length"
+min = "15 in"
+max = "18 in"
+default = "15 in"
+basis = "documented"
+source = "ncaa"
+rule = "1-7"
+note = "side of the square base: NCAA 15 in standard, 18 in permitted from 2027-28; MLB 2.03 states 18 in; the NFHS size is not recorded in docs/RESEARCH.md §8.2, so the nfhs preset assumes 15 in (low confidence)"
+
+[parameter.double_first_base]
+type = "bool"
+default = "true"
+basis = "documented"
+source = "ncaa"
+rule = "1-7"
+note = "NCAA requires a double first base: a second bag beside it in foul territory (coloured, so never verified); not recorded for NFHS or MLB (off)"
+
+[parameter.line_width]
+type = "length"
+min = "1 in"
+max = "4 in"
+default = "2.5 in"
+basis = "documented"
+source = "ncaa"
+rule = "1-3"
+note = "every chalk line: NCAA 1-3 allows 2 to 3 in, and the default 2 1/2 in is also the NFHS recommendation (Rule 1; docs/RESEARCH.md §8.2 gives no section); MLB gives none. A venue sets its own with --param line_width=..."
+
+[parameter.catchers_box_width]
+type = "length"
+min = "0 in"
+max = "60 in"
+default = "0 in"
+basis = "choice"
+note = "outside width of the catcher's box; 0 = not dimensioned by the preset's book, not drawn. NCAA 1-3 requires the box to be lined but docs/RESEARCH.md §8.2 records no size, so the ncaa preset borrows none from another book; NFHS 2-9-3 and MLB Appendix 2: 43 in. Set both this and catchers_box_length or neither: one alone is a located load error"
+
+[parameter.catchers_box_length]
+type = "length"
+min = "0 in"
+max = "12 ft"
+default = "0 in"
+basis = "choice"
+note = "catcher's box length, from the back point of home plate to the outside of its back line (where it starts is read from MLB Appendix 2 by card MB-02, inferred; NFHS assumed the same); 0 = not dimensioned, not drawn (see catchers_box_width); NFHS 2-9-3 and MLB Appendix 2: 8 ft"
+
+[parameter.foul_line_length]
+type = "length"
+min = "100 ft"
+max = "450 ft"
+default = "330 ft"
+basis = "choice"
+note = "how far the chalked foul lines run from the back point of home plate. The real lines end at the outfield fence, a venue value (the venue file or --param sets it); the default is a nominal outfield for synthetic rendering. Nothing else in this file depends on it but the extent"
+
+[parameter.zone_edge_margin]
+type = "length"
+min = "0 in"
+max = "3 in"
+default = "0 in"
+basis = "choice"
+note = "how far the zone box is drawn beyond each side of the plate's 17 in front edge (an edge-offset presentation choice, D-072 c teaches an operator-preset box); 0 = the plate's width"
+
+# NCAA 2027-28: bases 15 in, double first base (1-7); lines 2 to 3 in
+# (1-3; the nominal 2 1/2 in); the catcher's box is lined but not sized in
+# the record (1-3), so not drawn until a venue sets it.
+[preset.ncaa]
+base_size = "15 in"
+double_first_base = "true"
+line_width = "2.5 in"
+catchers_box_width = "0 in"
+catchers_box_length = "0 in"
+
+# NFHS 2023: catcher's box 43 in x 8 ft (2-9-3); batter's box 4 x 6 ft
+# (2-7-2); lines 2 1/2 in recommended; base size and a double base not
+# recorded (15 in assumed, single base).
+[preset.nfhs]
+base_size = "15 in"
+double_first_base = "false"
+line_width = "2.5 in"
+catchers_box_width = "43 in"
+catchers_box_length = "8 ft"
+
+# MLB 2026 (data only, D-072 b): bases 18 in (2.03); catcher's box 43 in x
+# 8 ft (Appendix 2); no line width in the book (the nominal 2 1/2 in).
+[preset.mlb]
+base_size = "18 in"
+double_first_base = "false"
+line_width = "2.5 in"
+catchers_box_width = "43 in"
+catchers_box_length = "8 ft"
+
+[constants]
+# Wrong-graphic limits (docs/SPEC.md §8.4; D-072 k, Caleb's Q22): decisions
+# of the project, cited to the decision log. The sport's limit governs every
+# graphic (logos: 3 in); the zone box carries its own, tighter one.
+wrong_graphic_limit = { value = "3 in", basis = "documented", source = "decisions", rule = "D-072 k (Q22)", note = "logos on the backstop pad and the mound" }
+zone_wrong_limit = { value = "1.5 in", basis = "documented", source = "decisions", rule = "D-072 k (Q22)", note = "PENDING revised Q22: ground-only calibration supports about 3 in (D-072 m, the recommendation to Caleb); the data keeps 1.5 in until he answers" }
+
+half_line = "line_width / 2"
+
+# Home plate: five-sided, flush with the ground. Its two back edges lie on
+# the foul lines, which meet at 90 degrees at the back point, so each runs
+# half the front edge along x and along y (computed); the depth is that
+# plus the side (17 in, computed), and each back edge works out at
+# 8 1/2 x sqrt 2 = 12.02 in, which the books round to 12 in.
+plate_front_edge = { value = "17 in", basis = "documented", source = "ncaa", rule = "1-6", note = "the edge facing the pitcher; NFHS 1-2 (Diagram 2) and MLB 2.02 state the same plate" }
+plate_side_edge = { value = "8.5 in", basis = "documented", source = "ncaa", rule = "1-6", note = "each side, from the front edge back to where the back edges start" }
+plate_back_edge_stated = { value = "12 in", basis = "documented", source = "ncaa", rule = "1-6", note = "each back edge as the books round it; the geometry uses the computed 12.02 in (plate_back_edge)" }
+plate_half_front = "plate_front_edge / 2"
+plate_corner_x = "plate_half_front"
+plate_depth = "plate_corner_x + plate_side_edge"
+plate_back_edge = "plate_corner_x * sqrt(2)"
+plate_front_x = "plate_depth"
+
+# Base paths: a 90 ft square with home plate's back point as one corner and
+# the centre of second base as the opposite one; first and third are
+# measured to the bases' back edges. The bases lie inside the square, their
+# outside edges on the foul lines (in the square's own axes: `along` from
+# home toward first base, `across` from home toward third base).
+base_path = { value = "90 ft", basis = "documented", source = "ncaa", rule = "1-2", note = "NFHS states 90 ft; MLB 2.01 the same, with home to second 127 ft 3 3/8 in, which the square gives (computed)" }
+second_base_far_x = "(base_path + base_size / 2) * sqrt(2)"
+
+# Pitcher's plate and the mound.
+pitchers_plate_length = { value = "24 in", basis = "documented", source = "ncaa", rule = "1-8", note = "across the plate's axis; NFHS and MLB 2.04 the same" }
+pitchers_plate_depth = { value = "6 in", basis = "documented", source = "ncaa", rule = "1-8", note = "along the axis; NFHS and MLB 2.04 the same" }
+pitchers_plate_front_from_plate = { value = "60.5 ft", basis = "documented", source = "ncaa", rule = "1-8", note = "60 ft 6 in, back point of home plate to the front edge of the pitcher's plate; NFHS and MLB 2.04 the same" }
+mound_height = { value = "10 in", basis = "documented", source = "ncaa", rule = "1-9", note = "top of the pitcher's plate (the level table) above home plate; NFHS and MLB 2.01 the same" }
+mound_diameter = { value = "18 ft", basis = "inferred", source = "ncaa", rule = "1-9 (diagram)", note = "the mound circle; NFHS states 18 ft and MLB 2.01 and Appendix 3 the same" }
+mound_centre_from_plate = { value = "59 ft", basis = "inferred", source = "ncaa", rule = "1-9 (diagram; the centre's figure is not legible)", note = "LOW CONFIDENCE, INFERRED FOR NCAA: back point of home plate to the circle's centre. NFHS states 59 ft and MLB Appendix 3 gives 59 ft with the pitcher's plate's front edge 18 in behind the centre, which agrees with 60 ft 6 in" }
+table_ahead_of_pitchers_plate = { value = "6 in", basis = "documented", source = "ncaa", rule = "1-9", note = "the level table runs 6 in in front of the pitcher's plate; MLB Appendix 3 the same (NFHS not recorded, the same assumed)" }
+table_behind_pitchers_plate = { value = "22 in", basis = "documented", source = "ncaa", rule = "1-9", note = "and 22 in behind it, so 34 in deep (computed); MLB Appendix 3 the same" }
+table_beside_pitchers_plate = { value = "18 in", basis = "documented", source = "ncaa", rule = "1-9", note = "and 18 in to each side, so 5 ft wide (computed); MLB Appendix 3 the same" }
+front_slope_run = { value = "6 ft", basis = "documented", source = "ncaa", rule = "1-9", note = "the front slope runs 6 ft toward home from the table's front edge, then blends to grade (the skirt, not modelled); MLB 2.01 the same" }
+front_slope_drop_per_foot = { value = "1 in", basis = "documented", source = "ncaa", rule = "1-9", note = "1 in per foot; NFHS 1-2 and MLB 2.01 the same" }
+back_slope_foot_beyond_circle = { value = "0 in", basis = "inferred", source = "ncaa", rule = "1-9 (back slope not dimensioned)", note = "LOW CONFIDENCE, NOMINAL: no book dimensions the back slope; assumed to meet grade at the circle's back edge, which makes it drop 10 in over about 5.2 ft, about 9 degrees (docs/RESEARCH.md §8.2, §8.6). Each venue calibrates its own (docs/SPEC.md §21.4)" }
+
+pitchers_plate_front_x = "pitchers_plate_front_from_plate"
+pitchers_plate_back_x = "pitchers_plate_front_x + pitchers_plate_depth"
+table_front_x = "pitchers_plate_front_x - table_ahead_of_pitchers_plate"
+table_back_x = "pitchers_plate_back_x + table_behind_pitchers_plate"
+table_depth = "table_back_x - table_front_x"
+table_half_width = "pitchers_plate_length / 2 + table_beside_pitchers_plate"
+mound_radius = "mound_diameter / 2"
+front_slope_drop = "front_slope_run / (1 ft) * front_slope_drop_per_foot"
+front_slope_foot_x = "table_front_x - front_slope_run"
+front_slope_foot_z = "mound_height - front_slope_drop"
+front_slope_tilt = "atan2(front_slope_drop_per_foot, 1 ft)"
+front_slope_face = "front_slope_run / cos(front_slope_tilt)"
+back_slope_foot_x = "mound_centre_from_plate + mound_radius + back_slope_foot_beyond_circle"
+back_slope_run = "back_slope_foot_x - table_back_x"
+back_slope_tilt = "atan2(mound_height, back_slope_run)"
+back_slope_face = "back_slope_run / cos(back_slope_tilt)"
+
+# Batter's boxes and catcher's box (chalk, worn within an inning: verify =
+# false). The box sizes are outside dimensions and the 6 in gap runs from
+# the plate's side to the near edge of the box's inside line (inferred: the
+# diagrams do not say which edge).
+batters_box_width = { value = "4 ft", basis = "documented", source = "ncaa", rule = "1-3", note = "outside width; NFHS 2-7-2 and MLB Appendix 2 the same" }
+batters_box_length = { value = "6 ft", basis = "documented", source = "ncaa", rule = "1-3", note = "outside length along the plate's axis; NFHS 2-7-2 and MLB Appendix 2 the same" }
+batters_box_from_plate = { value = "6 in", basis = "documented", source = "ncaa", rule = "1-3 (and diagram)", note = "from the plate's side to the near edge of the box's inside line (the edge is inferred); MLB Appendix 2 shows the same 6 in" }
+batters_box_ahead_of_plate_corners = { value = "3 ft", basis = "inferred", source = "ncaa", rule = "1-3 (diagram)", note = "LOW CONFIDENCE: the box's front edge 3 ft ahead of the line through the plate's side corners, so the 6 ft box is centred on that line (read from the NCAA diagram and MLB Appendix 2 by card MB-02; the NFHS diagram was not read, the same is assumed; docs/RESEARCH.md §8.2 does not record it)" }
+batters_box_front_x = "plate_corner_x + batters_box_ahead_of_plate_corners"
+batters_box_back_x = "batters_box_front_x - batters_box_length"
+batters_box_inner_edge_y = "plate_half_front + batters_box_from_plate"
+batters_box_outer_edge_y = "batters_box_inner_edge_y + batters_box_width"
+# The catcher's box: two side lines from the batter's boxes' back line to
+# its back line, which lies catchers_box_length behind the plate's back
+# point (inferred from MLB Appendix 2, low confidence).
+catchers_box_back_x = "-catchers_box_length"
+catchers_box_half_width = "catchers_box_width / 2"
+catchers_box_drawn = "catchers_box_width > 0 in or catchers_box_length > 0 in"
+catchers_box_complete = "(catchers_box_width > 0 in) == (catchers_box_length > 0 in)"
+
+# Foul lines: the geometric lines run from the back point at 45 degrees
+# through the bases' outside edges; the chalk lies in fair territory with
+# its outside edge on them (NCAA 1-3 states it at first and third base;
+# MB-02 reading). The chalk starts at the batter's box's front edge (the
+# diagrams continue the line across the box as a dashed guide, not chalk).
+foul_line_start = "sqrt(2) * batters_box_front_x - half_line"
+foul_line_end_along = "(foul_line_length + half_line) / sqrt(2)"
+foul_line_end_across = "(foul_line_length - half_line) / sqrt(2)"
+
+# The plate's front plane: vertical through the 17 in front edge, wider
+# than the plate on both sides and taller than any zone, so the zone with
+# its band stays on it over every declared state.
+plate_plane_beside_plate = { value = "24 in", basis = "choice", note = "the plate's front plane reaches this far beyond each side of the plate (room for the zone's edge margin and its band)" }
+plate_plane_height = { value = "6 ft", basis = "choice", note = "height of the plate's front plane above the ground: above the highest zone top (53.5 % of 84 in plus a 6 in trim, about 51 in)" }
+plate_plane_half_width = "plate_half_front + plate_plane_beside_plate"
+
+# The zone box (D-072 c 1, d): bottom and top as fractions of the batter's
+# standing height, from the documented MLB automated-zone convention
+# (docs/RESEARCH.md §8.3: operational, not a rule book), adopted for every
+# preset by the decision.
+zone_bottom_fraction = { value = "0.27", basis = "documented", source = "decisions", rule = "D-072 c (1)", note = "27 % of the standing height (docs/RESEARCH.md §8.3, the MLB 2026 automated-zone convention); NCAA 2-75 and NFHS 2-35 define the zone by the body, which the box does not measure" }
+zone_top_fraction = { value = "0.535", basis = "documented", source = "decisions", rule = "D-072 c (1)", note = "53.5 % of the standing height (as zone_bottom_fraction)" }
+zone_line_width = { value = "0.5 in", basis = "choice", note = "on-air width of the box's outline, centred on its edges; a presentation default (the show's look comes from the design lead's mockup, card MB-05d)" }
+zone_u_min = "plate_plane_beside_plate - zone_edge_margin"
+zone_u_max = "plate_plane_beside_plate + plate_front_edge + zone_edge_margin"
+
+# Extent: behind the plate to past the catcher's box, out past second base
+# and the foul lines' ends.
+extent_behind_plate = { value = "15 ft", basis = "choice", note = "the extent reaches this far behind the back point (past any catcher's box); the backstop is a venue plane, not part of the ground extent" }
+extent_margin = { value = "5 ft", basis = "choice", note = "margin of the extent beyond the foul lines' ends and second base" }
+
+[gate]
+wrong_limit = "wrong_graphic_limit"
+
+# Planes (docs/SPEC.md §21.2 table). A face rises to the left of its base
+# a -> b seen from above and is seen from the right of it (its normal).
+
+# The plate's front plane: base along the front edge from the first-base
+# side to the third-base side (+y), vertical, seen from +x (the CF
+# camera). u = 0 is plate_plane_beside_plate beyond the first-base corner.
+[[plane]]
+id = "plate_front"
+base_a = { x = "plate_front_x", y = "-plate_plane_half_width" }
+base_b = { x = "plate_front_x", y = "plate_plane_half_width" }
+base_z = "0 in"
+tilt = "pi / 2"
+v_min = "0 in"
+v_max = "plate_plane_height"
+
+# The level table, 10 in up: base along its front edge from the third-base
+# side to the first-base side (-y), so its depth (v) runs toward +x.
+[[plane]]
+id = "mound_table"
+base_a = { x = "table_front_x", y = "table_half_width" }
+base_b = { x = "table_front_x", y = "-table_half_width" }
+base_z = "mound_height"
+tilt = 0
+v_min = "0 in"
+v_max = "table_depth"
+
+# The front slope: base along its foot on the home side (6 ft in front of
+# the table, 6 in lower), third-base to first-base side (-y); it rises
+# toward +x to the table's front edge and is seen from above and from home.
+# As wide as the table (the rest of the circle is skirt).
+[[plane]]
+id = "mound_front"
+base_a = { x = "front_slope_foot_x", y = "table_half_width" }
+base_b = { x = "front_slope_foot_x", y = "-table_half_width" }
+base_z = "front_slope_foot_z"
+tilt = "front_slope_tilt"
+v_min = "0 in"
+v_max = "front_slope_face"
+
+# The nominal back slope: base along its foot at the circle's back edge,
+# first-base to third-base side (+y); it rises toward -x to the table's back
+# edge and is seen from above and from +x (the CF camera). As wide as the
+# table. A venue overrides it by id with its calibrated slope.
+[[plane]]
+id = "mound_back"
+base_a = { x = "back_slope_foot_x", y = "-table_half_width" }
+base_b = { x = "back_slope_foot_x", y = "table_half_width" }
+base_z = "0 in"
+tilt = "back_slope_tilt"
+v_min = "0 in"
+v_max = "back_slope_face"
+
+# Home plate: the back point, the two back corners and the two front
+# corners (counter-clockwise from above).
+[[family]]
+id = "home_plate"
+label = "home_plate"
+class = "region"
+shape = "polygon"
+vertices = [
+  { x = "0 in", y = "0 in" },
+  { x = "plate_corner_x", y = "-plate_half_front" },
+  { x = "plate_front_x", y = "-plate_half_front" },
+  { x = "plate_front_x", y = "plate_half_front" },
+  { x = "plate_corner_x", y = "plate_half_front" },
+]
+
+# The pitcher's plate on the table, in the table's (u, v): u from the
+# third-base side, v from the table's front edge.
+[[family]]
+id = "pitchers_plate"
+label = "pitchers_plate"
+class = "region"
+surface = "mound_table"
+shape = "rect"
+x_min = "table_beside_pitchers_plate"
+x_max = "table_beside_pitchers_plate + pitchers_plate_length"
+y_min = "table_ahead_of_pitchers_plate"
+y_max = "table_ahead_of_pitchers_plate + pitchers_plate_depth"
+
+# Bases i = 0, 1, 2 (first, second, third; ordinal 1 to 3). In the square's
+# axes (along toward first, across toward third) a point is at
+# x = (along + across) / sqrt 2, y = (across - along) / sqrt 2. First:
+# along base_path - base_size .. base_path, across 0 .. base_size; second:
+# centred on the far corner; third: the mirror image of first.
+[[family]]
+id = "base"
+label = "base"
+class = "region"
+count = 3
+ordinal = "i + 1"
+shape = "polygon"
+vertices = [
+  { x = "((if i == 0 then base_path - base_size else (if i == 1 then base_path - base_size / 2 else 0 in)) + (if i == 0 then 0 in else (if i == 1 then base_path - base_size / 2 else base_path - base_size))) / sqrt(2)", y = "((if i == 0 then 0 in else (if i == 1 then base_path - base_size / 2 else base_path - base_size)) - (if i == 0 then base_path - base_size else (if i == 1 then base_path - base_size / 2 else 0 in))) / sqrt(2)" },
+  { x = "((if i == 0 then base_path else (if i == 1 then base_path + base_size / 2 else base_size)) + (if i == 0 then 0 in else (if i == 1 then base_path - base_size / 2 else base_path - base_size))) / sqrt(2)", y = "((if i == 0 then 0 in else (if i == 1 then base_path - base_size / 2 else base_path - base_size)) - (if i == 0 then base_path else (if i == 1 then base_path + base_size / 2 else base_size))) / sqrt(2)" },
+  { x = "((if i == 0 then base_path else (if i == 1 then base_path + base_size / 2 else base_size)) + (if i == 0 then base_size else (if i == 1 then base_path + base_size / 2 else base_path))) / sqrt(2)", y = "((if i == 0 then base_size else (if i == 1 then base_path + base_size / 2 else base_path)) - (if i == 0 then base_path else (if i == 1 then base_path + base_size / 2 else base_size))) / sqrt(2)" },
+  { x = "((if i == 0 then base_path - base_size else (if i == 1 then base_path - base_size / 2 else 0 in)) + (if i == 0 then base_size else (if i == 1 then base_path + base_size / 2 else base_path))) / sqrt(2)", y = "((if i == 0 then base_size else (if i == 1 then base_path + base_size / 2 else base_path)) - (if i == 0 then base_path - base_size else (if i == 1 then base_path - base_size / 2 else 0 in))) / sqrt(2)" },
+]
+
+# The foul-territory half of NCAA's double first base: along as first
+# base, across -base_size .. 0. Coloured, so never verified.
+[[family]]
+id = "first_base_foul"
+label = "first_base_foul"
+class = "region"
+when = "double_first_base"
+verify = false
+shape = "polygon"
+vertices = [
+  { x = "(base_path - base_size - base_size) / sqrt(2)", y = "(-base_size - (base_path - base_size)) / sqrt(2)" },
+  { x = "(base_path - base_size) / sqrt(2)", y = "(-base_size - base_path) / sqrt(2)" },
+  { x = "base_path / sqrt(2)", y = "-base_path / sqrt(2)" },
+  { x = "(base_path - base_size) / sqrt(2)", y = "-(base_path - base_size) / sqrt(2)" },
+]
+
+# Foul lines i = 0 (first-base line, -y) and 1 (third-base line, +y). The
+# centre line is half a line width inside fair territory: at distance t
+# along the geometric line it is at x = (t + half_line) / sqrt 2,
+# |y| = (t - half_line) / sqrt 2.
+[[family]]
+id = "foul_line"
+label = "foul_line"
+class = "line"
+count = 2
+shape = "stripe"
+a = { x = "(foul_line_start + half_line) / sqrt(2)", y = "(2 * i - 1) * (foul_line_start - half_line) / sqrt(2)" }
+b = { x = "foul_line_end_along", y = "(2 * i - 1) * foul_line_end_across" }
+width = "line_width"
+
+# Batter's boxes: i = 0 on the first-base side (-y), 1 on the third-base
+# side (+y). Long sides j = 0 (inside line) and 1 (outside line) run the
+# box's whole length; the short sides j = 0 (front) and 1 (back) its whole
+# width.
+[[family]]
+id = "batters_box_side"
+label = "batters_box_side"
+class = "line"
+verify = false
+count = 2
+count_j = 2
+ordinal = "2 * i + j"
+shape = "stripe"
+a = { x = "batters_box_back_x", y = "(2 * i - 1) * (if j == 0 then batters_box_inner_edge_y + half_line else batters_box_outer_edge_y - half_line)" }
+b = { x = "batters_box_front_x", y = "(2 * i - 1) * (if j == 0 then batters_box_inner_edge_y + half_line else batters_box_outer_edge_y - half_line)" }
+width = "line_width"
+
+[[family]]
+id = "batters_box_end"
+label = "batters_box_end"
+class = "line"
+verify = false
+count = 2
+count_j = 2
+ordinal = "2 * i + j"
+shape = "stripe"
+a = { x = "if j == 0 then batters_box_front_x - half_line else batters_box_back_x + half_line", y = "(2 * i - 1) * batters_box_inner_edge_y" }
+b = { x = "if j == 0 then batters_box_front_x - half_line else batters_box_back_x + half_line", y = "(2 * i - 1) * batters_box_outer_edge_y" }
+width = "line_width"
+
+# Catcher's box, drawn when the preset (or a venue) dimensions it: i = 0
+# and 1 the side lines (-y, +y), from the batter's boxes' back line to the
+# box's back line; i = 2 the back line. A width of 0 when only one dimension is
+# set makes the load fail at this key (catchers_box_complete).
+[[family]]
+id = "catchers_box"
+label = "catchers_box"
+class = "line"
+verify = false
+count = 3
+when = "catchers_box_drawn"
+shape = "stripe"
+a = { x = "if i < 2 then batters_box_back_x else catchers_box_back_x + half_line", y = "if i < 2 then (2 * i - 1) * (catchers_box_half_width - half_line) else -catchers_box_half_width" }
+b = { x = "if i < 2 then catchers_box_back_x else catchers_box_back_x + half_line", y = "if i < 2 then (2 * i - 1) * (catchers_box_half_width - half_line) else catchers_box_half_width" }
+width = "if catchers_box_complete then line_width else 0 in"
+
+# Game state of the zone box (operator presets only, D-072 c 1): whether a
+# batter is set, the standing height entered from the roster, and the
+# operator's trims of the top and bottom. Ranges are choices: 4 ft 6 in to
+# 7 ft covers the players of all three levels; trims of up to 6 in each way.
+[state.batter_set]
+type = "bool"
+initial = false
+
+[state.batter_height]
+type = "length"
+min = "54 in"
+max = "84 in"
+initial = "72 in"
+
+[state.zone_top_trim]
+type = "length"
+min = "-6 in"
+max = "6 in"
+initial = "0 in"
+
+[state.zone_bottom_trim]
+type = "length"
+min = "-6 in"
+max = "6 in"
+initial = "0 in"
+
+[derived]
+zone_bottom = "zone_bottom_fraction * batter_height + zone_bottom_trim"
+zone_top = "zone_top_fraction * batter_height + zone_top_trim"
+
+# The strike-zone box: an outline on the plate's front plane, drawn over
+# everything (never keyed, D-072 d) and gated against its own limit. Width:
+# the plate's front edge plus the edge margin each side; bottom and top
+# from the derived values. Hidden until a batter is set; take and out per
+# pitch are the control API's (docs/SPEC.md §21.7).
+[[graphic]]
+id = 1
+name = "zone"
+plane = "over_all"
+visible = "batter_set"
+take_fade_frames = 4
+surface = "plate_front"
+shape = "outline"
+vertices = [
+  { x = "zone_u_min", y = "zone_bottom" },
+  { x = "zone_u_max", y = "zone_bottom" },
+  { x = "zone_u_max", y = "zone_top" },
+  { x = "zone_u_min", y = "zone_top" },
+]
+width = "zone_line_width"
+wrong_limit = "zone_wrong_limit"
+colour = [1.0, 1.0, 1.0]
+opacity = 0.9
+texture_through = 0
+edge_px = 1.0
+
+# Operator actions. A batter preset (card MB-05) sets the same values
+# atomically; these are the buttons' equivalents.
+[[action]]
+name = "set_batter"
+params = { height = { type = "length", min = "54 in", max = "84 in" } }
+set = { batter_set = "true", batter_height = "height", zone_top_trim = "0 in", zone_bottom_trim = "0 in" }
+
+[[action]]
+name = "trim_top"
+params = { amount = { type = "length", min = "-6 in", max = "6 in" } }
+set = { zone_top_trim = "zone_top_trim + amount" }
+
+[[action]]
+name = "trim_bottom"
+params = { amount = { type = "length", min = "-6 in", max = "6 in" } }
+set = { zone_bottom_trim = "zone_bottom_trim + amount" }
+
+[[action]]
+name = "reset_trims"
+set = { zone_top_trim = "0 in", zone_bottom_trim = "0 in" }
+
+[[action]]
+name = "clear_batter"
+set = { batter_set = "false", zone_top_trim = "0 in", zone_bottom_trim = "0 in" }
