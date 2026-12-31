@@ -559,3 +559,305 @@ fn surface_point_type_round_trip() {
     assert_eq!(p.surface_point(), SurfacePoint::new(1.0, 2.0));
     assert_eq!(p.offset(FieldVector::new(1.0, 0.0, 0.0), 2.0).x, 3.0);
 }
+
+/// The review's camera for R4-S1 (MB-01 round 5): k1 = 3, k2 = -1 at its
+/// conditioned radius, focal 60 px, a 192 x 108 raster with a principal
+/// point just off the half pixel, looking at a wall from (20, -6, 10).
+fn r4_convergence_camera() -> CameraModel {
+    let k = RadialDistortion { k1: 3.0, k2: -1.0 };
+    let mut cam = crate::conformance::aimed_camera(
+        FieldPoint::new(20.0, -6.0, 10.0),
+        FieldPoint::new(20.0, 0.0, 10.0),
+        60.0,
+        k,
+    );
+    cam.raster = ImageSize {
+        width: 192,
+        height: 108,
+    };
+    cam.principal_point = ImagePoint::new(96.1250001, 54.4999999);
+    cam.max_valid_radius = k.conditioned_radius().min(20.0);
+    cam
+}
+
+/// `main`'s distortion inverse (bdf0540, `RadialDistortion::undistort_radius`),
+/// verbatim but for `self` -> `k`: the reference that MB-01 leaves the core
+/// inverse unchanged.
+fn mains_undistort_radius(k: &RadialDistortion, rd: f64, r_max: f64) -> Option<f64> {
+    if !rd.is_finite()
+        || rd < 0.0
+        || r_max.is_nan()
+        || r_max < 0.0
+        || !k.k1.is_finite()
+        || !k.k2.is_finite()
+    {
+        return None;
+    }
+    if rd == 0.0 {
+        return Some(0.0);
+    }
+    let limit = r_max.min(k.conditioned_radius());
+    let mut lo = 0.0_f64;
+    let mut hi = if limit.is_finite() {
+        if k.distorted_radius(limit) < rd * (1.0 - 8.0 * f64::EPSILON) {
+            return None;
+        }
+        limit
+    } else {
+        let mut h = rd.max(1.0);
+        let mut n = 0;
+        while k.distorted_radius(h) < rd {
+            h *= 2.0;
+            n += 1;
+            if n > 64 || !h.is_finite() {
+                return None;
+            }
+        }
+        h
+    };
+    let mut r = rd.clamp(lo, hi);
+    let mut tried_hi = false;
+    for _ in 0..UNDISTORT_MAX_ITERATIONS {
+        let f = k.distorted_radius(r) - rd;
+        if f < 0.0 {
+            lo = r;
+        } else {
+            hi = r;
+        }
+        if f == 0.0 {
+            return Some(r);
+        }
+        let slope = k.distorted_radius_slope(r);
+        let newton = r - f / slope;
+        let newton_ok = slope > 0.0 && newton.is_finite();
+        if newton_ok && (newton - r).abs() <= UNDISTORT_TOLERANCE {
+            return Some(newton.clamp(lo, hi));
+        }
+        let next = if newton_ok && newton > lo && newton < hi {
+            newton
+        } else if newton_ok && newton >= hi && !tried_hi {
+            tried_hi = true;
+            hi
+        } else {
+            0.5 * (lo + hi)
+        };
+        if !next.is_finite() {
+            return None;
+        }
+        if (next - r).abs() <= UNDISTORT_TOLERANCE {
+            return Some(next);
+        }
+        r = next;
+    }
+    None
+}
+
+/// Card t_6f038794 (MB-01 review carry-over 1; review R4-S1): the core
+/// inverse no longer returns `None` where `main`'s Newton converges only on
+/// its last update or cycles inside its bracket. Against `main`'s function
+/// copied verbatim, over a grid of profiles and distorted radii past the
+/// valid one and the two review profiles (R4-S1's k1 = 3, k2 = -1, focal
+/// 60 px camera, every pixel; R5-B1's k1 = 0, k2 = 1, focal 1 px, valid
+/// radius 100): every root `main` returns is returned bit for bit; every
+/// case `main` has no root for is either `BeyondValidRadius` by `main`'s
+/// own test (`g(limit) < rd (1 - 8 eps)`) or bad input, or now a root
+/// whose forward residual is within rounding and which lies within 1e-11
+/// of an independent bisection root; and nothing is `NotConverged`.
+#[test]
+fn the_core_inverse_keeps_mains_roots_and_solves_where_main_cycled() {
+    let cam = r4_convergence_camera();
+    let mut cases: Vec<(RadialDistortion, f64, f64)> = Vec::new();
+    let f = cam.pose.ptz.focal_px;
+    for j in 0..108 {
+        for i in 0..192 {
+            let rd = ((f64::from(i) + 0.5 - cam.principal_point.u) / f)
+                .hypot((f64::from(j) + 0.5 - cam.principal_point.v) / f);
+            cases.push((cam.pose.distortion, rd, cam.max_valid_radius));
+        }
+    }
+    let r5 = RadialDistortion { k1: 0.0, k2: 1.0 };
+    for i in 0..=2000 {
+        cases.push((r5, 120.0 * f64::from(i) / 2000.0, 100.0));
+    }
+    for k1 in [-3.0, -1.0, -0.3, -0.1, 0.0, 0.1, 0.3, 1.0, 3.0] {
+        for k2 in [-1.0, -0.1, 0.0, 0.05, 0.2, 1.0, 10.0] {
+            let k = RadialDistortion { k1, k2 };
+            for r_max in [0.5, 3.0, 20.0, 100.0, k.conditioned_radius()] {
+                let limit = r_max.min(k.conditioned_radius()).min(50.0);
+                let top = 1.2 * k.distorted_radius(limit);
+                for i in 0..=400 {
+                    cases.push((k, top * f64::from(i) / 400.0, r_max));
+                }
+            }
+        }
+    }
+    let (mut kept, mut beyond, mut solved) = (0, 0, 0);
+    for (k, rd, r_max) in cases {
+        let main = mains_undistort_radius(&k, rd, r_max);
+        let now = k.try_undistort_radius(rd, r_max);
+        let what = format!("k {k:?} rd {rd} r_max {r_max}: main {main:?}, now {now:?}");
+        match (main, now) {
+            (Some(m), Ok(r)) => {
+                assert_eq!(m.to_bits(), r.to_bits(), "{what}");
+                kept += 1;
+            }
+            (Some(_), Err(_)) => panic!("{what}: a root main returned is lost"),
+            (None, Err(UndistortError::BeyondValidRadius { rd: e_rd, limit })) => {
+                assert_eq!((e_rd, limit), (rd, r_max.min(k.conditioned_radius())));
+                assert!(k.distorted_radius(limit) < rd * (1.0 - 8.0 * f64::EPSILON));
+                beyond += 1;
+            }
+            (None, Err(e)) => panic!("{what}: {e}"),
+            (None, Ok(r)) => {
+                let limit = r_max.min(k.conditioned_radius());
+                let reference = bisection_root(&k, rd, limit);
+                assert!(
+                    (r - reference).abs() <= 1e-11,
+                    "{what}: reference {reference}"
+                );
+                solved += 1;
+            }
+        }
+    }
+    eprintln!(
+        "core inverse against main: {kept} roots bit for bit, {beyond} beyond the valid radius \
+         (as main), {solved} that main had no root for now solved"
+    );
+    assert!(solved > 1000, "{solved}");
+}
+
+/// An independent root of `g(r) = rd` on `[0, limit]` by plain bisection
+/// (`g` is increasing there), to well below the core's tolerance.
+fn bisection_root(k: &RadialDistortion, rd: f64, limit: f64) -> f64 {
+    let mut hi = limit;
+    if !hi.is_finite() {
+        hi = rd.max(1.0);
+        while k.distorted_radius(hi) < rd {
+            hi *= 2.0;
+        }
+    }
+    let mut lo = 0.0_f64;
+    for _ in 0..2000 {
+        let m = lo + 0.5 * (hi - lo);
+        if m <= lo || m >= hi {
+            break;
+        }
+        if k.distorted_radius(m) < rd {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    lo + 0.5 * (hi - lo)
+}
+
+/// Card t_6f038794: the review's R4-S1 pixel (28.5, 17.5), where `main`'s
+/// Newton cycles (k1 = 3, k2 = -1, focal 60 px), now has a ray, and every
+/// pixel of that camera does; each projects back to its pixel.
+#[test]
+fn a_pixel_where_newton_cycles_is_inverted() {
+    let cam = r4_convergence_camera();
+    let px = ImagePoint::new(28.5, 17.5);
+    let f = cam.pose.ptz.focal_px;
+    let rd = ((px.u - cam.principal_point.u) / f).hypot((px.v - cam.principal_point.v) / f);
+    assert_eq!(
+        mains_undistort_radius(&cam.pose.distortion, rd, cam.valid_radius()),
+        None
+    );
+    let mut worst = 0.0_f64;
+    for j in 0..108 {
+        for i in 0..192 {
+            let px = ImagePoint::new(f64::from(i) + 0.5, f64::from(j) + 0.5);
+            let n = cam.try_undistort(px).unwrap_or_else(|e| panic!("{e}"));
+            let back = cam.normalised_to_image(n).unwrap();
+            worst = worst.max(back.distance(px));
+        }
+    }
+    assert!(worst <= 1e-8, "{worst}");
+    assert!(cam.pixel_ray(px).is_some());
+}
+
+/// Card t_6f038794: a missing root is a located failure. Bad input and a
+/// point beyond the valid radius say so (with the radius and the limit);
+/// a pixel's failure carries the pixel; and a Newton run that cycles,
+/// with the bisection fallback cut short, reports `NotConverged` with the
+/// bracket it kept, which holds the root. A lens profile whose corner
+/// fails that way is refused as `CornerNotInverted`, never as outside its
+/// valid radius.
+#[test]
+fn a_missing_root_is_a_located_failure() {
+    let k = RadialDistortion { k1: 0.0, k2: 1.0 };
+    assert_eq!(
+        k.try_undistort_radius(f64::NAN, 1.0),
+        Err(UndistortError::BadInput)
+    );
+    assert_eq!(
+        k.try_undistort_radius(3.0, 1.0),
+        Err(UndistortError::BeyondValidRadius {
+            rd: 3.0,
+            limit: 1.0
+        })
+    );
+    // R5-B1's lens: Newton from r = 110 needs more than 20 updates; the
+    // fallback is what solves it.
+    let root = k.try_undistort_radius(110.0, 100.0).unwrap();
+    assert!((k.distorted_radius(root) - 110.0).abs() <= 1e-9);
+    match k.solve_radius(110.0, 100.0, 3) {
+        Err(UndistortError::NotConverged { rd, lo, hi }) => {
+            assert_eq!(rd, 110.0);
+            assert!(lo <= root && root <= hi && hi - lo > UNDISTORT_TOLERANCE);
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut cam = r4_convergence_camera();
+    let px = ImagePoint::new(1e9, 0.0);
+    assert!(matches!(
+        cam.try_undistort(px),
+        Err(PixelUndistortError {
+            px: p,
+            error: UndistortError::BeyondValidRadius { .. }
+        }) if p == px
+    ));
+    cam.pose.ptz.focal_px = 0.0;
+    assert_eq!(
+        cam.try_undistort(px).map_err(|e| e.error),
+        Err(UndistortError::BadInput)
+    );
+    // The corner check reports what the inverse said.
+    let e = UndistortError::NotConverged {
+        rd: 1.0,
+        lo: 0.0,
+        hi: 2.0,
+    };
+    let text = LensProfileError::CornerNotInverted(2, e).to_string();
+    assert!(
+        text.contains("corner 2") && text.contains("did not converge"),
+        "{text}"
+    );
+}
+
+/// Card t_6f038794: R5-B1's lens (k1 = 0, k2 = 1, focal 1 px, valid radius
+/// 100, 192 x 108) is a valid lens that `main`'s check refused only
+/// because its Newton ran out of updates at the corners; it is accepted
+/// now (the renderer's ground path then certifies its own inverse, D-077).
+#[test]
+fn a_lens_main_refused_only_for_newton_is_accepted() {
+    let raster = ImageSize {
+        width: 192,
+        height: 108,
+    };
+    let distortion = RadialDistortion { k1: 0.0, k2: 1.0 };
+    let profile = LensProfile {
+        raster,
+        principal_point: ImagePoint::new(96.0, 54.0),
+        samples: vec![LensSample {
+            focal_px: 1.0,
+            distortion,
+        }],
+        focal_range_px: (1.0, 1.0),
+        max_valid_radius: 100.0,
+    };
+    let rd = 96.0_f64.hypot(54.0);
+    assert_eq!(mains_undistort_radius(&distortion, rd, 100.0), None);
+    assert_eq!(profile.check(), Ok(()));
+}

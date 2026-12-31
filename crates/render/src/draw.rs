@@ -13,21 +13,24 @@
 //! share of its alpha that the occlusion matte applies to (`Plane`).
 
 use crate::drape::{
-    DrapeStats, DrapedOutline, EdgeKind, ShapeError, ViewRegion, drape_outline, shape_outline,
+    DrapeStats, DrapedOutline, EdgeKind, ShapeError, Sheet, ViewRegion, ViewRegionError,
+    drape_outline, drape_outline_on, shape_outline,
 };
 use crate::gpu::{
     GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform_with, u32_bytes,
 };
 use crate::image::{ANISOTROPY, IMAGE_FORMAT, ImageStore};
-use notele_core::camera::CameraModel;
-use notele_core::field::Surface;
-use notele_core::geometry::{ImagePoint, ImageSize};
+use notele_core::camera::{CameraModel, PixelUndistortError, Projection};
+use notele_core::field::{MAX_RAY_RANGE_M, Surface, SurfacePlane, SurfaceRef};
+use notele_core::geometry::{FieldVector, ImagePoint, ImageSize};
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Style};
 use std::fmt;
 use wgpu::util::DeviceExt;
 
-/// `Paint` uniform of `field.wgsl`: six `vec4<f32>`.
-const PAINT_FLOATS: usize = 24;
+/// `Paint` uniform of `field.wgsl`: eleven `vec4<f32>` (the last five are
+/// the surface plane of an item on a plane and its lens bounds, zero on the
+/// ground).
+const PAINT_FLOATS: usize = 44;
 /// The T-LOGO texel debug target (`fs_cover_texel`).
 const TEXEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
@@ -73,6 +76,10 @@ pub enum DrawError {
     },
     /// The lens model does not cover the raster for this frame.
     NoViewRegion,
+    /// The distortion inverse failed to converge at a pixel of the view
+    /// region's boundary (card t_6f038794, D-077; not expected): the frame
+    /// is refused with the pixel, never treated as outside the lens.
+    LensNotInverted(PixelUndistortError),
     Gpu(GpuError),
 }
 
@@ -93,6 +100,7 @@ impl fmt::Display for DrawError {
             DrawError::NoViewRegion => {
                 write!(f, "lens model is not valid over the raster for this frame")
             }
+            DrawError::LensNotInverted(e) => write!(f, "view region: {e}"),
             DrawError::Gpu(e) => write!(f, "{e}"),
         }
     }
@@ -121,6 +129,42 @@ pub struct ItemStats {
     /// Why an image-filled item was left undrawn, if it was (SPEC §9.4:
     /// never a guess, never a block; the caller raises the alarm).
     pub image_skip: Option<ImageSkip>,
+    /// Why an item on a surface plane was refused this frame, if it was
+    /// (SPEC §11.2): nothing of it is drawn.
+    pub plane_skip: Option<PlaneSkip>,
+}
+
+/// Why a graphic on a surface plane was not drawn this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneSkip {
+    /// The surface passed to the draw carries no plane with the graphic's
+    /// id (for example a bare ground model).
+    NoSuchPlane,
+    /// The camera centre is behind the plane or in it: the face is seen
+    /// from its back side, so the graphic is refused like a point behind
+    /// the camera (SPEC §11.2 back-face refusal).
+    BackFace,
+    /// The graphic's footprint leaves the extent of the plane it is drawn
+    /// on (SPEC §9.3.1; it was checked against another extent).
+    OffPlane,
+    /// The frame's lens gives the plane path no certified inverse
+    /// ([`plane_lens`]: no finite valid radius, a raster beyond 1e6
+    /// normalised units, or a radial slope that is not positive over the
+    /// raster), so no plane pixel could be certified (review R3-B1).
+    LensUncertified,
+}
+
+impl fmt::Display for PlaneSkip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlaneSkip::NoSuchPlane => write!(f, "the surface carries no such plane"),
+            PlaneSkip::BackFace => write!(f, "the camera is behind the plane (back face)"),
+            PlaneSkip::OffPlane => write!(f, "the graphic leaves the plane's extent"),
+            PlaneSkip::LensUncertified => {
+                write!(f, "the frame's lens has no certified inverse for planes")
+            }
+        }
+    }
 }
 
 /// Why an image-filled area was not drawn this frame.
@@ -133,6 +177,11 @@ pub enum ImageSkip {
     SurfaceUnsupported,
     /// The fill rectangle is empty or not finite.
     BadRectangle,
+    /// A ground image fill on a frame whose lens the ground path's
+    /// inverse cannot certify within [`GROUND_INVERSE_TOL_PX`]
+    /// ([`ground_lens`]; card t_6f038794, D-077): left undrawn rather than
+    /// sampled at uncertain texels.
+    LensUncertified,
 }
 
 impl fmt::Display for ImageSkip {
@@ -143,6 +192,10 @@ impl fmt::Display for ImageSkip {
                 write!(f, "surface has no closed form for per-pixel sampling")
             }
             ImageSkip::BadRectangle => write!(f, "image rectangle is empty or not finite"),
+            ImageSkip::LensUncertified => write!(
+                f,
+                "the frame's lens has no inverse certified within {GROUND_INVERSE_TOL_PX} px for ground images"
+            ),
         }
     }
 }
@@ -214,6 +267,163 @@ impl Layer {
     }
 }
 
+/// The shader's rows of a surface plane (`Paint::plane_*`, `field.wgsl`):
+/// the base point minus the projection centre (f64, then f32; w = 1), e_u
+/// with the side tolerance in w, e_v with the range cap in w, n. The
+/// tolerance is the CPU's (`SurfacePlane::side_epsilon`) plus the f32
+/// rounding of the shader's `n . o` (8 ulps of `|o|`), so the GPU never
+/// paints a pixel the CPU would call in the face or behind it (review S2).
+/// The range cap is the core's `MAX_RAY_RANGE_M`, the same range policy as
+/// `SurfacePlane::intersect`; the shader judges it conservatively against
+/// the physical hit distance (review R2-S1).
+pub(crate) fn plane_uniform(pl: &SurfacePlane, cam: &CameraModel, lens: [f32; 2]) -> [[f32; 4]; 5] {
+    let c = cam.centre();
+    let o = pl.origin().minus(c);
+    let eps = pl.side_epsilon(c) + 8.0 * f64::from(f32::EPSILON) * o.norm();
+    let v = |f: FieldVector, w: f64| [f.x as f32, f.y as f32, f.z as f32, w as f32];
+    [
+        v(o, 1.0),
+        v(pl.e_u(), eps),
+        v(pl.e_v(), MAX_RAY_RANGE_M),
+        v(pl.normal(), 0.0),
+        [lens[0], lens[1], 0.0, 0.0],
+    ]
+}
+
+/// The plane path's lens bounds (`Paint::plane_lens`, `field.wgsl`
+/// `plane_ray`; reviews R3-B1, R4-B1): `r_hi`, an undistorted radius whose
+/// distorted radius covers every pixel of the raster (the inverse of the
+/// farthest raster corner, slightly enlarged, at most the frame's valid
+/// radius), taken as the largest `f32` at or below that value, so the
+/// endpoint the shader receives never passes the valid radius; and
+/// `g'_min`, the exact minimum of the radial map's slope
+/// `g'(r) = 1 + 3 k1 r^2 + 5 k2 r^4` over exactly `[0, r_hi]` (a quadratic
+/// in `r^2`: its ends and its vertex), less its f64 evaluation error and
+/// rounded down to an `f32`. Inside the valid radius
+/// `g'_min >= MIN_RADIAL_SLOPE` (0.1) by the valid radius's definition.
+/// `None` when the frame's lens cannot be certified: no finite positive
+/// valid radius or focal length, a raster beyond 1e6 normalised units,
+/// terms of `g` at `r_hi` beyond 1e30, or a slope minimum that is not
+/// positive and finite. (A frame with no view region at all, for example a
+/// non-finite lens, is refused earlier, `DrawError::NoViewRegion`.)
+pub(crate) fn plane_lens(cam: &CameraModel) -> Option<[f32; 2]> {
+    let valid = cam.valid_radius();
+    let f = cam.pose.ptz.focal_px;
+    let k = cam.pose.distortion;
+    if !(valid.is_finite() && valid > 0.0 && f.is_finite() && f > 0.0) {
+        return None;
+    }
+    let pp = cam.principal_point;
+    let rd_max = cam
+        .raster
+        .corners()
+        .iter()
+        .map(|c| (c.u - pp.u).hypot(c.v - pp.v) / f)
+        .fold(0.0, f64::max);
+    if !(rd_max.is_finite() && rd_max <= 1e6) {
+        return None;
+    }
+    let r_hi = match k.undistort_radius(rd_max, valid) {
+        Some(r) => (r * (1.0 + 1e-4) + 1e-6).min(valid),
+        None => valid,
+    };
+    // The endpoint the shader receives is an f32: pick it first, at or
+    // below `r_hi` (so never above the valid radius), and analyse exactly
+    // that value (review R4-B1: a cast rounding up enlarged the bracket
+    // past the analysed interval). The per-pixel `bracketed` check covers
+    // any slack lost to the rounding.
+    let r_hi = f64::from(f32_at_or_below(r_hi)?);
+    if r_hi <= 0.0 {
+        return None;
+    }
+    let q = r_hi * r_hi;
+    let size = r_hi * (1.0 + q * (k.k1.abs() + k.k2.abs() * q));
+    if !(r_hi.is_finite() && r_hi <= 1e6 && size.is_finite() && size <= 1e30) {
+        return None;
+    }
+    let slope = |q: f64| 1.0 + q * (3.0 * k.k1 + 5.0 * k.k2 * q);
+    let mut slope_min = slope(0.0).min(slope(q));
+    if k.k2 != 0.0 {
+        let vertex = -3.0 * k.k1 / (10.0 * k.k2);
+        if vertex > 0.0 && vertex < q {
+            slope_min = slope_min.min(slope(vertex));
+        }
+    }
+    // Less the f64 rounding of the quadratic's evaluation (4 ulps of the
+    // size of its terms), then rounded down to an f32.
+    let terms = 1.0 + q * (3.0 * k.k1.abs() + 5.0 * k.k2.abs() * q);
+    let slope_min = slope_min - 4.0 * f64::EPSILON * terms;
+    if !(slope_min.is_finite() && slope_min > 0.0) {
+        return None;
+    }
+    let slope_min = f32_at_or_below(slope_min)?;
+    if slope_min <= 0.0 {
+        return None;
+    }
+    Some([r_hi as f32, slope_min])
+}
+
+/// The ground path's inverse-lens tolerance (card t_6f038794, D-077): the
+/// shader uses an image fill's undistorted point only where its certified
+/// error, times the focal length, is at most this, px (an undistorted
+/// image-plane pixel). That is two fifths of T-LOGO's 0.05 px texel limit
+/// at most, and the bound is worst-case rounding: measured errors are a
+/// fraction of it (STATUS, t_6f038794).
+pub const GROUND_INVERSE_TOL_PX: f64 = 0.02;
+
+/// The ground path's lens bounds (`Paint::plane_lens` of a ground image
+/// item, `field.wgsl` `ground_inverse`; card t_6f038794, D-077): the plane
+/// path's `[r_hi, g'_min]` ([`plane_lens`]) and the tolerance
+/// `GROUND_INVERSE_TOL_PX / f` in undistorted normalised units, the
+/// largest `f32` at or below it. `None`, and the item is refused
+/// (`ImageSkip::LensUncertified`), when the plane path's bounds are
+/// unavailable or when the certificate's bound at an exact root (its
+/// residual-free part, largest over the raster: `g`'s evaluation error at
+/// `r_hi` and the farthest corner's distorted radius, the coordinate error
+/// at the farthest corner, over `g'_min`) exceeds half the tolerance, so
+/// a pixel of an accepted frame fails its certificate only through a
+/// residual the shader's Newton or rtsafe leaves, never by the lens alone.
+pub(crate) fn ground_lens(cam: &CameraModel) -> Option<[f32; 3]> {
+    let [r_hi, slope_min] = plane_lens(cam)?;
+    let f = cam.pose.ptz.focal_px;
+    let k = cam.pose.distortion;
+    let pp = cam.principal_point;
+    let rd_max = cam
+        .raster
+        .corners()
+        .iter()
+        .map(|c| (c.u - pp.u).hypot(c.v - pp.v) / f)
+        .fold(0.0, f64::max);
+    // f32 unit roundoff, as in the shader.
+    let u = f64::from(f32::EPSILON) / 2.0;
+    let r = f64::from(r_hi);
+    let q = r * r;
+    let size = r * (1.0 + q * (k.k1.abs() + k.k2.abs() * q));
+    // |x_d| + |y_d| <= 2 r_d at every pixel.
+    let e0 = u * ((pp.u.abs() + pp.v.abs()) / f + 6.0 * rd_max);
+    let bound = (8.0 * u * (size + rd_max) + 3.0 * e0 + 2.0 * u * rd_max) / f64::from(slope_min)
+        + 3.0 * u * r;
+    let tol_n = GROUND_INVERSE_TOL_PX / f;
+    if !(bound.is_finite() && tol_n.is_finite() && bound <= 0.5 * tol_n) {
+        return None;
+    }
+    let tol = f32_at_or_below(tol_n)?;
+    (tol > 0.0).then_some([r_hi, slope_min, tol])
+}
+
+/// The largest `f32` at or below `x` (round toward negative infinity);
+/// `None` for a NaN, an infinity, or an `x` above `f32::MAX` or below
+/// `-f32::MAX` (refused, not saturated; review R5-N2).
+pub(crate) fn f32_at_or_below(x: f64) -> Option<f32> {
+    let max = f64::from(f32::MAX);
+    if !(x.is_finite() && (-max..=max).contains(&x)) {
+        return None;
+    }
+    let y = x as f32;
+    let y = if f64::from(y) > x { y.next_down() } else { y };
+    y.is_finite().then_some(y)
+}
+
 fn style_ok(s: &Style, gain: f32) -> bool {
     let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
     unit(s.colour.r)
@@ -247,6 +457,12 @@ pub struct FieldGraphicsRenderer {
     cover_inside: wgpu::RenderPipeline,
     cover_outside: wgpu::RenderPipeline,
     cover_texel: wgpu::RenderPipeline,
+    /// The cover passes of items on a surface plane (`fs_cover_plane_*`):
+    /// separate entry points, so the ground ones compile exactly as before
+    /// the plane work (review R2-N2).
+    cover_plane_inside: wgpu::RenderPipeline,
+    cover_plane_outside: wgpu::RenderPipeline,
+    cover_plane_texel: wgpu::RenderPipeline,
 }
 
 impl FieldGraphicsRenderer {
@@ -569,35 +785,49 @@ impl FieldGraphicsRenderer {
             "fs_cover_outside",
             wgpu::CompareFunction::Equal,
         );
-        let cover_texel = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cover texel debug"),
-            layout: Some(&cover_layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_cover"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive,
-            depth_stencil: Some(stencil_state(
-                wgpu::CompareFunction::NotEqual,
-                wgpu::StencilOperation::Keep,
-                0,
-            )),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs_cover_texel"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TEXEL_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let cover_plane_inside = cover(
+            "cover plane inside",
+            "fs_cover_plane_inside",
+            wgpu::CompareFunction::NotEqual,
+        );
+        let cover_plane_outside = cover(
+            "cover plane outside",
+            "fs_cover_plane_outside",
+            wgpu::CompareFunction::Equal,
+        );
+        let texel = |label: &str, entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&cover_layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_cover"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive,
+                depth_stencil: Some(stencil_state(
+                    wgpu::CompareFunction::NotEqual,
+                    wgpu::StencilOperation::Keep,
+                    0,
+                )),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TEXEL_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let cover_texel = texel("cover texel debug", "fs_cover_texel");
+        let cover_plane_texel = texel("cover plane texel debug", "fs_cover_plane_texel");
 
         Ok(FieldGraphicsRenderer {
             raster,
@@ -618,6 +848,9 @@ impl FieldGraphicsRenderer {
             cover_inside,
             cover_outside,
             cover_texel,
+            cover_plane_inside,
+            cover_plane_outside,
+            cover_plane_texel,
         })
     }
 
@@ -638,20 +871,39 @@ impl FieldGraphicsRenderer {
     }
 
     /// Drapes, clips and tessellates every item for `cam` on `surface`
-    /// (CPU, `f64`) without touching the GPU.
+    /// (CPU, `f64`) without touching the GPU. An item on a surface plane is
+    /// tessellated in the plane's `(u, v)` (`surface` must carry the plane,
+    /// [`Surface::plane`]); one refused this frame ([`PlaneSkip`]) has an
+    /// empty outline.
     pub fn prepare(
         &self,
         cam: &CameraModel,
         surface: &dyn Surface,
         items: &[DrawItem<'_>],
     ) -> Result<Vec<DrapedOutline>, DrawError> {
+        Ok(self
+            .prepare_items(cam, surface, items)?
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect())
+    }
+
+    fn prepare_items(
+        &self,
+        cam: &CameraModel,
+        surface: &dyn Surface,
+        items: &[DrawItem<'_>],
+    ) -> Result<Vec<(DrapedOutline, Option<PlaneSkip>)>, DrawError> {
         if cam.raster != self.raster {
             return Err(DrawError::RasterMismatch {
                 renderer: self.raster,
                 camera: cam.raster,
             });
         }
-        let region = ViewRegion::for_frame(cam).ok_or(DrawError::NoViewRegion)?;
+        let region = ViewRegion::try_for_frame(cam).map_err(|e| match e {
+            ViewRegionError::OutsideValidRadius => DrawError::NoViewRegion,
+            ViewRegionError::NotInverted(px) => DrawError::LensNotInverted(px),
+        })?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let g = item.graphic;
@@ -663,7 +915,33 @@ impl FieldGraphicsRenderer {
                 error,
             };
             let o = shape_outline(&g.anchor, &g.shape).map_err(shape)?;
-            out.push(drape_outline(cam, surface, &region, &o).map_err(shape)?);
+            match g.surface() {
+                Some(SurfaceRef::Plane(id)) => match surface.plane(&id) {
+                    None => out.push((DrapedOutline::default(), Some(PlaneSkip::NoSuchPlane))),
+                    // Back-face refusal: n . (C - p) <= 0.
+                    Some(pl) if !pl.faces(cam.centre()) => {
+                        out.push((DrapedOutline::default(), Some(PlaneSkip::BackFace)));
+                    }
+                    // Never drawn past the plane it is drawn on (a graphic
+                    // checked against another extent, review B3).
+                    Some(pl) if g.plane_extent_error(pl).is_some() => {
+                        out.push((DrapedOutline::default(), Some(PlaneSkip::OffPlane)));
+                    }
+                    // No certified inverse lens for the plane path (review
+                    // R3-B1): refused, never painted on trust.
+                    Some(_) if plane_lens(cam).is_none() => {
+                        out.push((DrapedOutline::default(), Some(PlaneSkip::LensUncertified)));
+                    }
+                    Some(pl) => out.push((
+                        drape_outline_on(cam, Sheet::Plane(pl), &region, &o).map_err(shape)?,
+                        None,
+                    )),
+                },
+                _ => out.push((
+                    drape_outline(cam, surface, &region, &o).map_err(shape)?,
+                    None,
+                )),
+            }
         }
         Ok(out)
     }
@@ -867,7 +1145,7 @@ impl FieldGraphicsRenderer {
         images: &ImageStore,
         texel_target: Option<&wgpu::TextureView>,
     ) -> Result<Vec<ItemStats>, DrawError> {
-        let prepared = self.prepare(cam, surface, items)?;
+        let prepared = self.prepare_items(cam, surface, items)?;
         let device = &gpu.device;
         let quadric = surface.quadric();
         gpu.queue.write_buffer(
@@ -877,9 +1155,10 @@ impl FieldGraphicsRenderer {
         );
         let (w, h) = (f64::from(self.raster.width), f64::from(self.raster.height));
         let mut stats = Vec::with_capacity(items.len());
-        for (item, d) in items.iter().zip(&prepared) {
+        for (item, (d, plane_skip)) in items.iter().zip(&prepared) {
             let mut st = ItemStats {
                 drape: d.stats,
+                plane_skip: *plane_skip,
                 ..Default::default()
             };
             let style = item.graphic.style;
@@ -904,11 +1183,37 @@ impl FieldGraphicsRenderer {
             // Image fill (SPEC §9.1, §11.2): the texture, the anchor frame
             // and the rectangle; or the reasons the item is left undrawn.
             let mut fill_rows = [[0.0f32; 4], [0.0; 4], [1.0, 1.0, 0.0, 0.0]];
+            // The plane of every item on a plane (SPEC §11.2; reviews B2,
+            // R2-B1, R2-S1): its base point relative to the projection
+            // centre (made camera-relative in f64; w = 1 marks a plane),
+            // e_u (w: the shader's side tolerance, m), e_v (w: the range
+            // cap, m) and the visible normal, drawn by the plane cover
+            // passes. Those paint only pixels whose ray certainly meets the
+            // face from its front within range, for flat colour and image
+            // fills alike. Ground items keep zero rows and the ground
+            // passes, unchanged.
+            let mut plane_rows = [[0.0f32; 4]; 5];
+            let mut on_plane = false;
+            if let Some(pl) = item
+                .graphic
+                .surface()
+                .and_then(|on| on.plane().copied())
+                .and_then(|id| surface.plane(&id))
+            {
+                let Some(lens) = plane_lens(cam) else {
+                    st.plane_skip = Some(PlaneSkip::LensUncertified);
+                    stats.push(st);
+                    continue;
+                };
+                plane_rows = plane_uniform(pl, cam, lens);
+                on_plane = true;
+            }
             let mut image_group: Option<wgpu::BindGroup> = None;
             if let Some(ai) = item.graphic.shape.image() {
                 let Anchor::Field {
                     origin,
                     heading_rad,
+                    surface: on,
                 } = item.graphic.anchor
                 else {
                     stats.push(st);
@@ -919,7 +1224,7 @@ impl FieldGraphicsRenderer {
                     stats.push(st);
                     continue;
                 }
-                if quadric.is_none() {
+                if on.is_ground() && quadric.is_none() {
                     st.image_skip = Some(ImageSkip::SurfaceUnsupported);
                     stats.push(st);
                     continue;
@@ -929,6 +1234,16 @@ impl FieldGraphicsRenderer {
                     stats.push(st);
                     continue;
                 };
+                // The ground path's certified inverse lens (card t_6f038794,
+                // D-077): its bounds and tolerance, or the item is refused.
+                if on.is_ground() {
+                    let Some(lens) = ground_lens(cam) else {
+                        st.image_skip = Some(ImageSkip::LensUncertified);
+                        stats.push(st);
+                        continue;
+                    };
+                    plane_rows[4] = [lens[0], lens[1], lens[2], 0.0];
+                }
                 let (s, c) = heading_rad.sin_cos();
                 fill_rows = [
                     [origin.x as f32, origin.y as f32, c as f32, s as f32],
@@ -991,7 +1306,7 @@ impl FieldGraphicsRenderer {
                 bounds[2] as f32,
                 bounds[3] as f32,
             ]);
-            for row in &fill_rows {
+            for row in fill_rows.iter().chain(&plane_rows) {
                 paint.extend_from_slice(row);
             }
             debug_assert_eq!(paint.len(), PAINT_FLOATS);
@@ -1100,9 +1415,14 @@ impl FieldGraphicsRenderer {
                         rp.set_bind_group(1, &self.distance_group, &[]);
                         rp.set_bind_group(2, image_group, &[]);
                         rp.set_stencil_reference(0);
-                        rp.set_pipeline(&self.cover_inside);
+                        let (inside, outside) = if on_plane {
+                            (&self.cover_plane_inside, &self.cover_plane_outside)
+                        } else {
+                            (&self.cover_inside, &self.cover_outside)
+                        };
+                        rp.set_pipeline(inside);
                         rp.draw(0..6, 0..1);
-                        rp.set_pipeline(&self.cover_outside);
+                        rp.set_pipeline(outside);
                         rp.draw(0..6, 0..1);
                     }
                     Some(target) => {
@@ -1118,7 +1438,11 @@ impl FieldGraphicsRenderer {
                         rp.set_bind_group(1, &self.distance_group, &[]);
                         rp.set_bind_group(2, image_group, &[]);
                         rp.set_stencil_reference(0);
-                        rp.set_pipeline(&self.cover_texel);
+                        rp.set_pipeline(if on_plane {
+                            &self.cover_plane_texel
+                        } else {
+                            &self.cover_texel
+                        });
                         rp.draw(0..6, 0..1);
                     }
                 }

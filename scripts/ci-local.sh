@@ -27,7 +27,8 @@
 #      and T-SYNLINE on it (eval synline), T-MATTE, T-PASS (composite), the reduced
 #      SYN-BB court set (M2-14: synth suite SYN-BB --set ci, verify, T-SYNLINE court,
 #      eval logo --suite), T-LOGO
-#      (testimage + eval logo, M2-12), the notele-ipc stress
+#      (testimage + eval logo, M2-12), T-PLANE (eval plane --reduced,
+#      MB-01), the notele-ipc stress
 #      tests (T-IPC, M4-01), the T-HYGIENE report
 #   7. report verify: every registered in-CI test wrote a valid, non-failing
 #      report for this run (T-REPORT); on GitHub Actions also --strict, so a
@@ -276,6 +277,11 @@ python3 scripts/hil/rt-fault-report-selftest.py
 # notele-tools, the only crate that turns the feature on.
 echo "--- GPU tests + process tests (notele-render --features process, --include-ignored)"
 cargo test -p notele-render --features process --locked -- --include-ignored
+# T-PLANE's negative controls (card MB-01, review S1): eval plane must FAIL
+# on the toy's wall outline at opacity 0 and on a graphic whose reference is
+# moved by 0.2 px, and pass the same run unshifted (GPU: lavapipe in CI).
+echo "--- T-PLANE negative controls (notele-tools, --ignored plane::)"
+cargo test -p notele-tools --locked -- --ignored plane::
 # The synth end-to-end test runs the T-FILEIO checks through the FFmpeg CLI,
 # a bootstrap tier-2 package that CI installs through `bootstrap.sh --ci`
 # (D-025). It runs wherever ffprobe and ffmpeg are installed and is reported
@@ -476,6 +482,16 @@ tools testimage --seed 1 --out "$logo_dir/test-1.png" \
        --contact-sheet "$logo_dir/t-logo.ppm" || gates_rc=1
 echo "T-LOGO: $(( $(date +%s) - logo_t0 )) s"
 rm -rf "$logo_dir"
+# T-PLANE (card MB-01): graphics on surface planes. The reduced set (two
+# poses per plane and pose family, the head-on fiducial poses, the back
+# sides and the off-plane load refusal) on the toy sport's wall, 9 degree
+# bank and raised dais, with the image areas of data/graphics/toy-planes.toml
+# (generated test images matched by hash; nothing written). The full set is
+# developer evidence: eval plane --sport data/sports/toy.toml.
+plane_t0=$(date +%s)
+echo "--- T-PLANE (eval plane --reduced on data/sports/toy.toml)"
+tools eval plane --sport data/sports/toy.toml --reduced || gates_rc=1
+echo "T-PLANE: $(( $(date +%s) - plane_t0 )) s"
 # T-IPC (card M4-01, D-033): the notele-ipc stress tests, in release, one at
 # a time so the timing phases do not share the CPU with each other. Each test
 # writes its metrics (name=value lines); the report carries all of them, and

@@ -257,6 +257,7 @@ pub fn load(
             let lines: Vec<String> = e.errors.iter().map(|x| x.to_string()).collect();
             format!("graphics file did not load:\n{}", lines.join("\n"))
         })?;
+    ground_graphics_only(&file, graphics_path, "eval logo (T-LOGO)")?;
     let beside = graphics_path.parent().unwrap_or(Path::new("."));
     let mut images = Vec::new();
     let mut refusals = Vec::new();
@@ -298,6 +299,38 @@ pub fn load(
     })
 }
 
+/// Card MB-01: T-LOGO and T-CONFCAL measure graphics on the ground (the
+/// floor e95 map, the surface quadric). A graphics file with a graphic on
+/// a surface plane is refused, naming the graphic and its plane (`eval
+/// plane` measures plane graphics, ACCEPTANCE T-PLANE); it is never
+/// measured as if it lay on the ground.
+pub(crate) fn ground_graphics_only(
+    file: &GraphicsFile,
+    path: &Path,
+    tool: &str,
+) -> Result<(), String> {
+    let on_planes: Vec<String> = file
+        .graphics()
+        .iter()
+        .zip(file.graphic_names())
+        .filter_map(|(g, name)| match g.surface() {
+            Some(notele_core::field::SurfaceRef::Plane(id)) => {
+                Some(format!("graphic {} '{name}' is on plane '{id}'", g.id.0))
+            }
+            _ => None,
+        })
+        .collect();
+    if on_planes.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: {tool} measures ground graphics only; {} (use eval plane)",
+            path.display(),
+            on_planes.join("; ")
+        ))
+    }
+}
+
 /// Loads a sport and a graphics file as [`load`] does, but the images are
 /// the generated test images `(seed, width, height)` instead of files: an
 /// `[[image]]` row is satisfied by the generated image whose PNG hash it
@@ -327,6 +360,7 @@ pub fn load_generated(
             let lines: Vec<String> = e.errors.iter().map(|x| x.to_string()).collect();
             format!("graphics file did not load:\n{}", lines.join("\n"))
         })?;
+    ground_graphics_only(&file, graphics_path, "eval logo (T-LOGO)")?;
     let decoded: Vec<_> = generated
         .iter()
         .map(|&(seed, w, h)| (seed, TestImage::generate(seed, w, h).decoded()))
@@ -1005,8 +1039,10 @@ fn marking_graphics(field: &FieldModel, first_id: u32) -> Vec<Graphic> {
                 MarkingGeometry::Polygon { .. } => return None,
             };
             Some(Graphic {
+                wrong_limit_m: None,
                 id: GraphicId(first_id + k as u32),
                 anchor: Anchor::Field {
+                    surface: notele_core::field::SurfaceRef::Ground,
                     origin: SurfacePoint::new(0.0, 0.0),
                     heading_rad: 0.0,
                 },
@@ -1429,5 +1465,65 @@ mod tests {
                 .iter()
                 .any(|m| m.name == "poses_expected_out_of_view")
         );
+    }
+
+    /// Card MB-01: T-LOGO (and T-CONFCAL's floor maps) refuse a graphics
+    /// file with a graphic on a surface plane, naming it; a ground file
+    /// passes.
+    #[test]
+    fn plane_graphics_are_refused_by_the_ground_measurements() {
+        let sport_text = r#"
+format = "notele-sport"
+schema_version = 2
+id = "face-test"
+name = "Face test"
+[[source]]
+id = "invented"
+edition = "invented"
+[units]
+m = 1.0
+[constants]
+half = { value = "10 m", basis = "choice", note = "test" }
+[frame]
+extent = { x_min = "-half", x_max = "half", y_min = "-half", y_max = "half" }
+[[plane]]
+id = "face"
+base_a = { x = "-8 m", y = "-3 m" }
+base_b = { x = "-8 m", y = "3 m" }
+base_z = "0 m"
+tilt = "pi / 2"
+v_min = "0 m"
+v_max = "2 m"
+"#;
+        let sport = SportDefinition::from_toml_str("face.toml", sport_text).unwrap();
+        let graphics = |surface: &str| {
+            format!(
+                r#"
+format = "notele-graphics"
+schema_version = 2
+sport = "face-test"
+[[graphic]]
+id = 7
+name = "box"
+plane = "over_all"
+visible = true
+take_fade_frames = 1
+{surface}
+shape = "area"
+vertices = [{{ x = "1 m", y = "0.5 m" }}, {{ x = "2 m", y = "0.5 m" }}, {{ x = "2 m", y = "1 m" }}]
+colour = [1, 1, 1]
+opacity = 1
+texture_through = 0
+edge_px = 1
+"#
+            )
+        };
+        let path = Path::new("g.toml");
+        let on_face =
+            GraphicsFile::from_toml_str("g.toml", &graphics("surface = \"face\""), &sport).unwrap();
+        let e = ground_graphics_only(&on_face, path, "eval logo (T-LOGO)").unwrap_err();
+        assert!(e.contains("graphic 7 'box' is on plane 'face'"), "{e}");
+        let ground = GraphicsFile::from_toml_str("g.toml", &graphics(""), &sport).unwrap();
+        assert!(ground_graphics_only(&ground, path, "eval logo (T-LOGO)").is_ok());
     }
 }

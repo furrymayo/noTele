@@ -33,10 +33,18 @@
 //! Each output vertex carries its field-frame vector from the projection
 //! centre in `f64` (SPEC §4.8: made camera-relative on the CPU before the
 //! `f32` upload) and its `f64` reference image position.
+//!
+//! On a surface plane (SPEC §11.2; card MB-01) the same steps run in the
+//! plane's `(u, v)` ([`Sheet::Plane`]): the outline is mapped to field
+//! points exactly (a plane needs no draping), and chords are refined
+//! against the projection of the plane's points. The ground entry points
+//! are unchanged ([`Sheet::Ground`]).
 
-use notele_core::camera::{CameraModel, Projection};
+use notele_core::camera::{CameraModel, PixelUndistortError, Projection, UndistortError};
 use notele_core::conformance::ErrorStats;
-use notele_core::field::{ArcBand, ArcError, ArcSide, Surface};
+use notele_core::field::{
+    ArcBand, ArcError, ArcSide, OutlineBand, OutlineError, Surface, SurfacePlane,
+};
 use notele_core::geometry::{CameraPoint, FieldPoint, ImagePoint, Rotation, SurfacePoint};
 use notele_core::scene::{Anchor, Shape};
 use std::f64::consts::{PI, TAU};
@@ -88,6 +96,8 @@ pub enum ShapeError {
     /// The shape has curved edges, which [`outline`] cannot describe as a
     /// polygon; use [`shape_outline`].
     Curved,
+    /// An outline's polygon or width cannot make a band (SPEC §9.1).
+    Outline(OutlineError),
 }
 
 impl fmt::Display for ShapeError {
@@ -108,6 +118,7 @@ impl fmt::Display for ShapeError {
                 write!(f, "arc sweep must be non-zero and at most a full turn")
             }
             ShapeError::Curved => write!(f, "shape has curved edges; use shape_outline"),
+            ShapeError::Outline(e) => write!(f, "{e}"),
         }
     }
 }
@@ -161,10 +172,15 @@ pub struct ShapeOutline {
 }
 
 /// The field-frame placement of an anchor: `local -> field`.
+///
+/// On a surface plane the same formula places the shape in the plane's
+/// `(u, v)` (SPEC §9.1: the origin is `(u, v)`, the heading turns within
+/// the plane).
 fn placement(anchor: &Anchor) -> Result<impl Fn(SurfacePoint) -> SurfacePoint, ShapeError> {
     let Anchor::Field {
         origin,
         heading_rad,
+        ..
     } = *anchor
     else {
         return Err(ShapeError::AnchorNotDrawn);
@@ -287,7 +303,40 @@ pub fn shape_outline(anchor: &Anchor, shape: &Shape) -> Result<ShapeOutline, Sha
             };
             arc_outline(&band)
         }
+        Shape::Outline { vertices, width_m } => {
+            let band = OutlineBand::new(vertices, *width_m).map_err(ShapeError::Outline)?;
+            Ok(outline_band_outline(&band, &place))
+        }
     }
+}
+
+/// An outline band as one closed outline (step 1), the keyhole of a full
+/// ring with straight edges: the outer loop counter-clockwise from its
+/// first point all the way round (its first and last vertex coincide), a
+/// [`EdgeKind::Seam`] edge in to the inner loop, the inner loop clockwise
+/// all the way back and a second seam out, coincident with the first. The
+/// seams cancel in the even-odd fill, leaving the band; every loop edge is
+/// an outline edge (anti-aliased), bevels included.
+fn outline_band_outline(
+    band: &OutlineBand,
+    place: &impl Fn(SurfacePoint) -> SurfacePoint,
+) -> ShapeOutline {
+    let (o, i) = (&band.outer, &band.inner);
+    let mut out = ShapeOutline::default();
+    out.xy.extend(o.iter().map(|p| place(*p)));
+    out.xy.push(place(o[0]));
+    out.kinds
+        .extend(std::iter::repeat_n(EdgeKind::Outline, o.len()));
+    out.kinds.push(EdgeKind::Seam);
+    out.xy.push(place(i[0]));
+    out.xy.extend(i.iter().skip(1).rev().map(|p| place(*p)));
+    out.xy.push(place(i[0]));
+    out.kinds
+        .extend(std::iter::repeat_n(EdgeKind::Outline, i.len()));
+    out.kinds.push(EdgeKind::Seam);
+    out.curves = vec![EdgeCurve::Line; out.xy.len()];
+    debug_assert_eq!(out.xy.len(), out.kinds.len());
+    out
 }
 
 /// Pieces an arc edge of radius `r` over `sweep` radians is pre-subdivided
@@ -363,6 +412,19 @@ fn arc_outline(band: &ArcBand) -> Result<ShapeOutline, ShapeError> {
     Ok(o)
 }
 
+/// Why a frame has no [`ViewRegion`] (card t_6f038794, D-077).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewRegionError {
+    /// Not even the raster's own boundary undistorts inside the frame's
+    /// valid radius (or its hull is degenerate): the lens model does not
+    /// cover this frame.
+    OutsideValidRadius,
+    /// The distortion inverse failed to converge at a boundary sample
+    /// inside the valid radius (not expected: the core's inverse bisects
+    /// when Newton does not converge), with the pixel.
+    NotInverted(PixelUndistortError),
+}
+
 /// The part of the image plane a frame can project (step 3): the convex
 /// hull, in undistorted normalised coordinates, of the raster boundary
 /// widened by `margin_px`. Inside it the lens model is valid and monotonic.
@@ -377,8 +439,19 @@ pub struct ViewRegion {
 impl ViewRegion {
     /// The widest region from [`VIEW_MARGINS_PX`] whose boundary samples all
     /// undistort inside the frame's valid radius. `None` if not even the
-    /// raster itself does (the lens profile does not cover this frame).
+    /// raster itself does (the lens profile does not cover this frame), or
+    /// if the inverse failed to converge at a sample
+    /// ([`ViewRegion::try_for_frame`] says which).
     pub fn for_frame(cam: &CameraModel) -> Option<ViewRegion> {
+        Self::try_for_frame(cam).ok()
+    }
+
+    /// [`ViewRegion::for_frame`] with the reason for a missing region (card
+    /// t_6f038794, D-077): a sample beyond the valid radius narrows the
+    /// margin, as before; a sample the inverse could not solve is a located
+    /// failure ([`ViewRegionError::NotInverted`]), never taken for one
+    /// outside the lens's domain.
+    pub fn try_for_frame(cam: &CameraModel) -> Result<ViewRegion, ViewRegionError> {
         let limit = cam.valid_radius() * (1.0 - 1e-9);
         let w = f64::from(cam.raster.width);
         let h = f64::from(cam.raster.height);
@@ -394,21 +467,27 @@ impl ViewRegion {
                     ImagePoint::new(u1 - t * (u1 - u0), v1),
                     ImagePoint::new(u0, v1 - t * (v1 - v0)),
                 ] {
-                    match cam.undistort(p) {
-                        Some(q) if q.radius() <= limit => pts.push([q.x, q.y]),
+                    match cam.try_undistort(p) {
+                        Ok(q) if q.radius() <= limit => pts.push([q.x, q.y]),
+                        Err(
+                            e @ PixelUndistortError {
+                                error: UndistortError::NotConverged { .. },
+                                ..
+                            },
+                        ) => return Err(ViewRegionError::NotInverted(e)),
                         _ => continue 'margins,
                     }
                 }
             }
             let hull = convex_hull(pts);
             if hull.len() >= 3 {
-                return Some(ViewRegion {
+                return Ok(ViewRegion {
                     hull,
                     margin_px: margin,
                 });
             }
         }
-        None
+        Err(ViewRegionError::OutsideValidRadius)
     }
 
     /// The clip half-spaces `g(cam) >= 0` of this region, near plane first:
@@ -598,24 +677,43 @@ pub fn drape(
     drape_outline(cam, surface, region, &o)
 }
 
-/// Lifts field points onto the surface, camera-relative.
+/// What an outline lies on: the ground, whose `(x, y)` are field `(x, y)`
+/// and whose height comes from the surface (draped), or a surface plane,
+/// whose `(x, y)` are the plane's `(u, v)` (flat, mapped exactly).
+#[derive(Clone, Copy)]
+pub enum Sheet<'a> {
+    Ground(&'a dyn Surface),
+    Plane(&'a SurfacePlane),
+}
+
+impl Sheet<'_> {
+    /// The field point at sheet coordinates `p`.
+    pub fn point(&self, p: SurfacePoint) -> FieldPoint {
+        match self {
+            Sheet::Ground(s) => s.point(p),
+            Sheet::Plane(pl) => pl.point(p),
+        }
+    }
+}
+
+/// Lifts sheet points onto the surface, camera-relative.
 struct Lift<'a> {
-    surface: &'a dyn Surface,
+    sheet: Sheet<'a>,
     centre: FieldPoint,
     rot: Rotation,
 }
 
 impl<'a> Lift<'a> {
-    fn new(cam: &CameraModel, surface: &'a dyn Surface) -> Lift<'a> {
+    fn new(cam: &CameraModel, sheet: Sheet<'a>) -> Lift<'a> {
         Lift {
-            surface,
+            sheet,
             centre: cam.centre(),
             rot: cam.rotation(),
         }
     }
 
     fn on_surface(&self, p: SurfacePoint) -> ClipVertex {
-        let f = self.surface.point(p);
+        let f = self.sheet.point(p);
         let rel = [
             f.x - self.centre.x,
             f.y - self.centre.y,
@@ -627,8 +725,18 @@ impl<'a> Lift<'a> {
         }
     }
 
+    /// The sheet coordinates of a camera-relative point (a point of the
+    /// sheet, or a chord between two): field `(x, y)` on the ground, the
+    /// plane's `(u, v)` on a plane.
     fn xy_of(&self, rel: [f64; 3]) -> SurfacePoint {
-        SurfacePoint::new(rel[0] + self.centre.x, rel[1] + self.centre.y)
+        match self.sheet {
+            Sheet::Ground(_) => SurfacePoint::new(rel[0] + self.centre.x, rel[1] + self.centre.y),
+            Sheet::Plane(pl) => pl.coords(FieldPoint::new(
+                rel[0] + self.centre.x,
+                rel[1] + self.centre.y,
+                rel[2] + self.centre.z,
+            )),
+        }
     }
 
     fn rel_of(&self, f: FieldPoint) -> [f64; 3] {
@@ -660,14 +768,26 @@ fn on_curve(curve: &EdgeCurve, p: SurfacePoint) -> SurfacePoint {
     }
 }
 
-/// Steps 2 to 4 for one outline and one frame.
+/// Steps 2 to 4 for one outline on the ground and one frame.
 pub fn drape_outline(
     cam: &CameraModel,
     surface: &dyn Surface,
     region: &ViewRegion,
     outline: &ShapeOutline,
 ) -> Result<DrapedOutline, ShapeError> {
-    let lift = Lift::new(cam, surface);
+    drape_outline_on(cam, Sheet::Ground(surface), region, outline)
+}
+
+/// Steps 2 to 4 for one outline on `sheet` (the ground or a plane, whose
+/// outline is in plane coordinates) and one frame. The result's `xy` are
+/// sheet coordinates.
+pub fn drape_outline_on(
+    cam: &CameraModel,
+    sheet: Sheet<'_>,
+    region: &ViewRegion,
+    outline: &ShapeOutline,
+) -> Result<DrapedOutline, ShapeError> {
+    let lift = Lift::new(cam, sheet);
     // Step 2: straight edges are cut into metre pieces; arc edges were
     // pre-subdivided in angle by shape_outline and stay as they are.
     let n = outline.xy.len();
@@ -765,7 +885,7 @@ pub fn drape_outline(
             let mut extra = Vec::new();
             refine(
                 cam,
-                surface,
+                sheet,
                 &tags[i].curve,
                 (lift.xy_of(v.rel), images[i]),
                 (lift.xy_of(verts[j].rel), images[j]),
@@ -828,7 +948,7 @@ type Refined = (SurfacePoint, FieldPoint, ImagePoint);
 #[allow(clippy::too_many_arguments)]
 fn refine(
     cam: &CameraModel,
-    surface: &dyn Surface,
+    surface: Sheet<'_>,
     curve: &EdgeCurve,
     a: (SurfacePoint, ImagePoint),
     b: (SurfacePoint, ImagePoint),
@@ -917,7 +1037,7 @@ type Piece = ((SurfacePoint, ImagePoint), (SurfacePoint, ImagePoint));
 /// Measures one piece of `curve` at `samples` interior points.
 fn chord_piece(
     cam: &CameraModel,
-    surface: &dyn Surface,
+    surface: Sheet<'_>,
     curve: &EdgeCurve,
     (a, b): Piece,
     samples: u32,
@@ -952,6 +1072,17 @@ pub fn chord_error_by_curve(
 pub fn chord_errors_into(
     cam: &CameraModel,
     surface: &dyn Surface,
+    d: &DrapedOutline,
+    samples: u32,
+    out: &mut ChordErrors,
+) {
+    chord_errors_into_on(cam, Sheet::Ground(surface), d, samples, out);
+}
+
+/// [`chord_errors_into`] for an outline draped on `sheet`.
+pub fn chord_errors_into_on(
+    cam: &CameraModel,
+    surface: Sheet<'_>,
     d: &DrapedOutline,
     samples: u32,
     out: &mut ChordErrors,
@@ -1017,6 +1148,7 @@ pub fn tessellate_curve(
     a: SurfacePoint,
     b: SurfacePoint,
 ) -> (Vec<CurveRun>, DrapeStats) {
+    let surface = Sheet::Ground(surface);
     let lift = Lift::new(cam, surface);
     let mut stats = DrapeStats::default();
     // Pre-subdivision as for an outline edge.
@@ -1151,6 +1283,7 @@ pub fn chord_error_runs(
     stats: &mut ErrorStats,
 ) -> u64 {
     let mut skipped = 0;
+    let surface = Sheet::Ground(surface);
     for run in runs {
         for i in 0..run.xy.len().saturating_sub(1) {
             chord_piece(

@@ -1,0 +1,35 @@
+format = "notele-venue"
+schema_version = 1
+revision = 1
+written_by = "test\n\"\\\t\u0001 λ"
+reference_sideline = "reference-sideline-minus-y"
+survey_correction = []
+not_verifiable = []
+lens = []
+camera = []
+fixed_pose = []
+
+[sport]
+file = "data/sports/basketball.toml"
+id = "basketball"
+preset = "ncaa"
+params = {"a\"" = "1 ft", "z" = "2 ft"}
+field_digest = "abababababababababababababababababababababababababababababababab"
+
+[surface]
+model = "flat"
+
+[surface.crown_fit]
+height_m = 0.02
+se_m = 0.001
+adopted = false
+
+[calibration]
+residual_px_rms = 0.25
+iterations = 30
+dropped_outside_extent = 1
+dropped_outliers = 2
+skipped_frames = 3
+reflection_points_used = 4
+notes = ["synthetic only"]
+source = []

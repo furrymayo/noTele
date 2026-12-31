@@ -34,6 +34,7 @@ pub(crate) fn aim(centre: FieldPoint, target: FieldPoint, focal_px: f64, k1: f64
 
 fn field(x: f64, y: f64) -> Anchor {
     Anchor::Field {
+        surface: notele_core::field::SurfaceRef::Ground,
         origin: SurfacePoint::new(x, y),
         heading_rad: 0.0,
     }
@@ -49,6 +50,8 @@ fn stripe(x: f64, width_m: f64) -> Shape {
 
 fn venue(surface: SurfaceModel) -> FieldModel {
     FieldModel {
+        plane_markings: Vec::new(),
+        planes: Vec::new(),
         sport: "test".into(),
         venue_revision: 0,
         extent: FieldExtent {
@@ -109,6 +112,7 @@ fn stripe_outline_is_its_rectangle() {
 #[test]
 fn anchor_heading_rotates_about_origin() {
     let anchor = Anchor::Field {
+        surface: notele_core::field::SurfaceRef::Ground,
         origin: SurfacePoint::new(5.0, 1.0),
         heading_rad: std::f64::consts::FRAC_PI_2,
     };
@@ -488,6 +492,7 @@ fn negative_sweep_gives_the_same_outline() {
 #[test]
 fn arc_through_a_rotated_anchor_lands_where_the_maths_says() {
     let anchor = Anchor::Field {
+        surface: notele_core::field::SurfaceRef::Ground,
         origin: SurfacePoint::new(5.0, 1.0),
         heading_rad: std::f64::consts::FRAC_PI_2,
     };

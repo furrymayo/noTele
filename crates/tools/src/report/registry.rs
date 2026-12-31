@@ -137,6 +137,17 @@ pub const REGISTRY: &[Registered] = &[
         in_ci: true,
         command: "cargo run -p notele-tools --release -- eval logo --sport data/sports/basketball.toml --preset ncaa --graphics data/graphics/bb-test.toml",
     },
+    // T-PLANE (card MB-01): graphics on surface planes (walls, slopes,
+    // raised level faces) on seeded far long-lens and near-high poses: GPU
+    // texels against the f64 ray-plane reference, edges, fiducials, chords,
+    // the back side never drawn, an off-plane graphic refused at load. CI
+    // runs the reduced set on data/sports/toy.toml with lavapipe.
+    Registered {
+        id: "T-PLANE",
+        required: Ci,
+        in_ci: true,
+        command: "cargo run -p notele-tools --release -- eval plane --sport data/sports/toy.toml",
+    },
     // T-IPC (card M4-01, D-033): torn reads detected and discarded under a
     // stress writer, version mismatch refused, no producer blocked by a
     // stalled reader or peer. The stress tests write their metrics and

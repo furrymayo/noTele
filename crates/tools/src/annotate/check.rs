@@ -265,7 +265,10 @@ impl FieldIndex {
     pub fn new(model: &FieldModel) -> FieldIndex {
         let mut markings = Vec::new();
         let mut by_id = BTreeMap::new();
-        for m in &model.markings {
+        // Card MB-01: annotation, snapping and the calibration solve are on
+        // the ground; markings on surface planes (`plane_markings`, or one
+        // put in `markings` by mistake) are never indexed as ground.
+        for m in model.markings.iter().filter(|m| m.surface.is_ground()) {
             let (stripe, arc, outline) = match &m.geometry {
                 MarkingGeometry::Stripe { a, b, width_m } => (
                     Some(Stripe {
@@ -882,4 +885,65 @@ pub fn stats(errors: &[f64]) -> MissStats {
 /// to spare.
 pub fn inside(p: ImagePoint, w: f64, h: f64, margin: f64) -> bool {
     p.u >= margin && p.v >= margin && p.u <= w - margin && p.v <= h - margin
+}
+
+#[cfg(test)]
+mod mb01_tests {
+    use super::*;
+
+    /// A flat field with three line markings: one ordinary, one
+    /// `verify = false`, one marked as on a plane (put in the ground list
+    /// on purpose, to exercise the explicit filter).
+    fn mb01_field() -> notele_core::field::FieldModel {
+        use notele_core::field::{
+            FieldExtent, FieldModel, Marking, MarkingClass, MarkingGeometry, PlaneId, SurfaceModel,
+            SurfaceRef,
+        };
+        use notele_core::geometry::SurfacePoint;
+        let line = |id: &str, x: f64, surface: SurfaceRef, verify: bool| Marking {
+            id: id.into(),
+            class: MarkingClass::Line,
+            label: id.into(),
+            ordinal: None,
+            surface,
+            verify,
+            geometry: MarkingGeometry::Stripe {
+                a: SurfacePoint::new(x, -5.0),
+                b: SurfacePoint::new(x, 5.0),
+                width_m: 0.1,
+            },
+        };
+        FieldModel {
+            sport: "test".into(),
+            venue_revision: 1,
+            extent: FieldExtent {
+                x_min_m: -10.0,
+                x_max_m: 10.0,
+                y_min_m: -10.0,
+                y_max_m: 10.0,
+            },
+            surface: SurfaceModel::Flat,
+            markings: vec![
+                line("kept", -2.0, SurfaceRef::Ground, true),
+                line("worn", 0.0, SurfaceRef::Ground, false),
+                line(
+                    "on_face",
+                    2.0,
+                    SurfaceRef::Plane(PlaneId::new("face").unwrap()),
+                    true,
+                ),
+            ],
+            planes: Vec::new(),
+            plane_markings: Vec::new(),
+        }
+    }
+
+    /// Card MB-01: annotation, snapping and the calibration solve index the
+    /// ground only; a marking on a plane is never indexed as ground.
+    #[test]
+    fn plane_markings_are_not_indexed_as_ground() {
+        let idx = FieldIndex::new(&mb01_field());
+        let ids: Vec<&str> = idx.markings.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["kept", "worn"], "verify = false still calibrates");
+    }
 }

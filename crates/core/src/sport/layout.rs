@@ -4,7 +4,9 @@
 //! instance is kept when `when` holds. Polygons are normalised to
 //! counter-clockwise winding; every point must lie inside the extent. Arcs
 //! are validated and normalised by [`ArcBand::new`] (positive sweep) and the
-//! whole band must lie inside the extent.
+//! whole band must lie inside the extent. A family on a surface plane is
+//! written in the plane's `(u, v)` and must lie inside the plane's extent
+//! (`u` along the base, `v` up the face; card MB-01).
 
 use std::collections::HashSet;
 
@@ -12,7 +14,7 @@ use super::def::{ArcComp, Comp, FamilyDef, FamilyShape, PointComp};
 use super::error::Sink;
 use super::expr::eval::{Env, eval, is_true};
 use super::load::report_eval_error;
-use crate::field::{ArcBand, ArcError, FieldExtent, Marking, MarkingGeometry};
+use crate::field::{ArcBand, ArcError, FieldExtent, Marking, MarkingGeometry, PlaneId};
 use crate::geometry::SurfacePoint;
 
 /// Smallest polygon area accepted, square metres.
@@ -52,6 +54,36 @@ pub(crate) fn inside(extent: &FieldExtent, p: SurfacePoint) -> bool {
         && p.x <= extent.x_max_m + t
         && p.y >= extent.y_min_m - t
         && p.y <= extent.y_max_m + t
+}
+
+/// Where a family's markings must lie: the field extent, or a plane's
+/// `(u, v)` extent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Bounds {
+    Ground(FieldExtent),
+    Plane(FieldExtent, PlaneId),
+}
+
+impl Bounds {
+    fn extent(&self) -> &FieldExtent {
+        match self {
+            Bounds::Ground(e) | Bounds::Plane(e, _) => e,
+        }
+    }
+
+    /// "the extent x ..., y ..." or "plane 'id' (u ..., v ...)".
+    fn describe(&self) -> String {
+        match self {
+            Bounds::Ground(e) => format!(
+                "the extent x {:.4}..{:.4}, y {:.4}..{:.4}",
+                e.x_min_m, e.x_max_m, e.y_min_m, e.y_max_m
+            ),
+            Bounds::Plane(e, id) => format!(
+                "plane '{id}' (u {:.4}..{:.4}, v {:.4}..{:.4})",
+                e.x_min_m, e.x_max_m, e.y_min_m, e.y_max_m
+            ),
+        }
+    }
 }
 
 struct Gen<'a, 's, 't> {
@@ -101,14 +133,16 @@ impl Gen<'_, '_, '_> {
         p: SurfacePoint,
         pc_key: &str,
         pc_span: super::error::Span,
-        extent: &FieldExtent,
+        bounds: &Bounds,
     ) -> bool {
-        if inside(extent, p) {
+        if inside(bounds.extent(), p) {
             return true;
         }
         let msg = format!(
-            "marking '{id}' has a point ({:.4}, {:.4}) outside the extent x {:.4}..{:.4}, y {:.4}..{:.4}",
-            p.x, p.y, extent.x_min_m, extent.x_max_m, extent.y_min_m, extent.y_max_m
+            "marking '{id}' has a point ({:.4}, {:.4}) outside {}",
+            p.x,
+            p.y,
+            bounds.describe()
         );
         self.once(pc_key, |sink| sink.span(pc_span, pc_key, msg.clone()));
         false
@@ -116,7 +150,7 @@ impl Gen<'_, '_, '_> {
 
     /// Evaluates and validates an arc family instance; `None` after
     /// reporting (once per key) when a value fails or the band does not fit.
-    fn arc(&mut self, id: &str, arc: &ArcComp, extent: &FieldExtent) -> Option<ArcBand> {
+    fn arc(&mut self, id: &str, arc: &ArcComp, bounds: &Bounds) -> Option<ArcBand> {
         let centre = self.point(&arc.centre);
         let radius = self.eval(&arc.radius);
         let start = self.eval(&arc.start);
@@ -161,19 +195,16 @@ impl Gen<'_, '_, '_> {
             SurfacePoint::new(b.x_min_m, b.y_min_m),
             SurfacePoint::new(b.x_max_m, b.y_max_m),
         ];
-        if corners.iter().all(|p| inside(extent, *p)) {
+        if corners.iter().all(|p| inside(bounds.extent(), *p)) {
             return Some(band);
         }
         let msg = format!(
-            "marking '{id}' has an arc band spanning x {:.4}..{:.4}, y {:.4}..{:.4}, outside the extent x {:.4}..{:.4}, y {:.4}..{:.4}",
+            "marking '{id}' has an arc band spanning x {:.4}..{:.4}, y {:.4}..{:.4}, outside {}",
             b.x_min_m,
             b.x_max_m,
             b.y_min_m,
             b.y_max_m,
-            extent.x_min_m,
-            extent.x_max_m,
-            extent.y_min_m,
-            extent.y_max_m
+            bounds.describe()
         );
         let (key, span) = (&arc.centre.key, arc.centre.span);
         self.once(key, |sink| sink.span(span, key, msg.clone()));
@@ -185,7 +216,7 @@ impl Gen<'_, '_, '_> {
 pub(crate) fn generate(
     fam: &FamilyDef,
     consts: &[f64],
-    extent: &FieldExtent,
+    extent: &Bounds,
     sink: &mut Sink<'_>,
     out: &mut Vec<Marking>,
     seen_ids: &mut HashSet<String>,
@@ -257,6 +288,38 @@ pub(crate) fn generate(
                     let ok_b = g.check_inside(&id, pb, &b.key, b.span, extent);
                     if !(ok_a && ok_b) {
                         continue;
+                    }
+                    // On a plane the painted band must lie on the face: its
+                    // four width-offset corners (as for a graphic stripe);
+                    // a zero-length stripe has no band. The ground keeps its
+                    // centre-line rule (schema 1).
+                    if let Bounds::Plane(..) = extent {
+                        match crate::field::stripe_band(pa, pb, w) {
+                            None => {
+                                let ctx = g.context();
+                                let msg = format!(
+                                    "marking '{id}' {ctx}: a stripe on a plane has zero length"
+                                );
+                                g.once(&b.key, |sink| sink.span(b.span, &b.key, msg.clone()));
+                                continue;
+                            }
+                            Some(corners) => {
+                                if let Some(c) =
+                                    corners.iter().find(|c| !inside(extent.extent(), **c))
+                                {
+                                    let msg = format!(
+                                        "marking '{id}' has a painted corner ({:.4}, {:.4}) of its {w} m width outside {}",
+                                        c.x,
+                                        c.y,
+                                        extent.describe()
+                                    );
+                                    g.once(&width.key, |sink| {
+                                        sink.span(width.span, &width.key, msg.clone())
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     MarkingGeometry::Stripe {
                         a: pa,
@@ -350,6 +413,8 @@ pub(crate) fn generate(
                 class: fam.class,
                 label: fam.label.clone(),
                 ordinal,
+                surface: fam.surface,
+                verify: fam.verify,
                 geometry,
             });
         }

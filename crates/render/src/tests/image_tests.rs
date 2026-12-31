@@ -105,10 +105,12 @@ fn gpu_image_texel_map_matches_f64_reference() {
     store.insert(&g, ImageId(7), &texels).unwrap();
     let anchors = [
         Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(0.0, 0.0),
             heading_rad: 0.0,
         },
         Anchor::Field {
+            surface: notele_core::field::SurfaceRef::Ground,
             origin: SurfacePoint::new(0.8, -0.4),
             heading_rad: 0.35,
         },
@@ -202,6 +204,7 @@ fn gpu_image_fiducials_and_edges_land_within_limit() {
     let ppm = overhead_scale(16_800.0);
     let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
     let anchor = Anchor::Field {
+        surface: notele_core::field::SurfaceRef::Ground,
         origin: SurfacePoint::new(-4.1, -5.7),
         heading_rad: 0.0,
     };
@@ -356,6 +359,7 @@ fn gpu_image_colour_alpha_and_chroma_match_the_references() {
     let cam = overhead(16_800.0);
     let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
     let anchor = Anchor::Field {
+        surface: notele_core::field::SurfaceRef::Ground,
         origin: SurfacePoint::new(-4.1, -5.7),
         heading_rad: 0.0,
     };
@@ -540,6 +544,7 @@ fn gpu_image_missing_leaves_the_graphic_undrawn_and_reports() {
     let cam = overhead(4000.0);
     let r = FieldGraphicsRenderer::new(&g, cam.raster).unwrap();
     let anchor = Anchor::Field {
+        surface: notele_core::field::SurfaceRef::Ground,
         origin: SurfacePoint::new(0.0, 0.0),
         heading_rad: 0.0,
     };

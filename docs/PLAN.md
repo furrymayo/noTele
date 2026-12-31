@@ -582,7 +582,7 @@ Headings only.
   - graphics leaving a plane's extent, and per-graphic limits above the sport's, are located load errors;
   - T-LOGO, T-CONV and T-PASS unchanged on `SYN-BB`;
   - `lint-types`, `lint-sport`, `lint-crates` and `lint-licences` all 0.
-- Prove: `cargo test -p notele-core scene:: field:: sport:: venue::`; `cargo test -p notele-render -- --include-ignored plane`; `cargo run -p notele-tools -- sport check data/sports/*.toml`; `cargo run -p notele-tools --release -- eval plane --sport data/sports/toy.toml`; `cargo run -p notele-tools -- lint-sport`.
+- Prove: `cargo test -p notele-core scene:: field:: sport:: venue::`; `cargo test -p notele-render -- --include-ignored plane`; `cargo run -p notele-tools -- sport check data/sports/{nfl,ncaa,nfhs,toy}.toml` and `cargo run -p notele-tools -- sport check --preset ncaa --preset nfhs --preset nba data/sports/basketball.toml` (two commands: `basketball.toml` has presets and must be loaded with one, so a glob over every file fails on it, on main too); `cargo run -p notele-tools --release -- eval plane --sport data/sports/toy.toml`; `cargo run -p notele-tools -- lint-sport`.
 - Crates / SPEC: core, render, tools (eval), data/sports (toy only) / §4.1, §4.2, §8.4, §9.1 to §9.3, §11.2, §21.
 - After: MB-00 approved. Lane: eng. Effort: about 6 eng-days. Caleb: —
 
