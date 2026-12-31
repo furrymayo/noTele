@@ -13,8 +13,9 @@
 //!    matches within the framing tolerance, else it is a new framing and
 //!    its reference. References are related to each other by registering
 //!    them to one another (any earlier reference they overlap, partial
-//!    overlap allowed), so every frame of a connected run has one pose in
-//!    reference 0's pixels.
+//!    overlap allowed; from the coarse chain's seed and from starts about it,
+//!    the most inliers winning: [`link`]), so every frame of a connected run
+//!    has one pose in reference 0's pixels.
 //! 3. **Fine pass.** Every frame is registered at full resolution to its
 //!    hold's reference, or in a transition to the previous and the next
 //!    hold's references (the one with more inliers wins), seeded by the
@@ -204,6 +205,43 @@ fn coarse_pass(coarse: &[Img], threads: usize) -> Vec<(usize, Similarity, bool)>
     out
 }
 
+/// Offsets of the link's starts about its seed, 1080p px (D-076 p).
+pub const LINK_STARTS_PX: [f64; 5] = [0.0, -8.0, 8.0, -16.0, 16.0];
+
+/// Relates reference `frame` to `reference` (partial overlap allowed): the
+/// registration from the seed and from starts offset from it by
+/// [`LINK_STARTS_PX`] in x and y, the one with the most inliers (then the
+/// least residual). A turf texture regular across the image can hold a
+/// registration in a basin a period away from the truth when its seed is
+/// off by more than half a period (on joint-worst a link from the coarse
+/// chain's seed locked 11 px off, with a fifth fewer inliers than the true
+/// basin); the coarse chain's seed is a guide, so the link searches its
+/// neighbourhood.
+fn link(
+    reference: &Reference,
+    frame: &Pyramid,
+    seed: &Similarity,
+    unc: f64,
+    threads: usize,
+) -> Option<Registration> {
+    let mut best: Option<Registration> = None;
+    for dx in LINK_STARTS_PX {
+        for dy in LINK_STARTS_PX {
+            let start =
+                Similarity::from_parts(seed.scale(), seed.roll(), seed.tx + dx, seed.ty + dy);
+            let plan = SearchPlan::for_uncertainty(unc, LEVELS);
+            if let Ok(r) = register_with(reference, frame, &start, plan, threads, 1)
+                && best
+                    .as_ref()
+                    .is_none_or(|b| (r.inliers, -r.residual_px) > (b.inliers, -b.residual_px))
+            {
+                best = Some(r);
+            }
+        }
+    }
+    best
+}
+
 /// Runs every pass on one video.
 pub fn analyse(path: &Path, threads: usize, log: &mut dyn Write) -> Result<Measured, String> {
     let info = decode::probe(path)?;
@@ -316,14 +354,12 @@ pub fn analyse(path: &Path, threads: usize, log: &mut dyn Write) -> Result<Measu
                 Some(s) => (s, 3.0 * cs),
                 None => (Similarity::IDENTITY, info.width as f64 / 8.0),
             };
-            let plan = SearchPlan::for_uncertainty(unc, LEVELS);
-            if let Ok(reg) = register_with(
+            if let Some(reg) = link(
                 &framings[h].reference,
                 &framings[g].reference.pyr,
                 &seed,
-                plan,
+                unc,
                 threads,
-                1,
             ) {
                 linked = Some((reg.sim.after(&framings[h].pose), framings[h].component));
                 break;

@@ -24,7 +24,8 @@ use crate::synth::motion::similarity::{Similarity, solve_n};
 
 /// Least model-error sigma in the fit, 1080p-equivalent px ([`model_sigma`]).
 pub const FLOOR_PX: f64 = 0.005;
-/// The isotropic prior of every patch in the fit ([`regular`]), px.
+/// The isotropic prior of [`regular`], px: only for a fit the patches'
+/// information leaves singular ([`fit_weighted`]).
 pub const PRIOR_PX: f64 = 4.0;
 /// Huber threshold, in units of a patch's sigma.
 pub const HUBER_K: f64 = 2.0;
@@ -639,12 +640,8 @@ pub fn robust_fit(matches: &[Match], k: f64) -> Option<RobustFit> {
     // Start from the information-weighted fit: an unweighted start is pulled
     // by the many weakly textured patches, and the precise ones would then
     // look like outliers to the Huber weights.
-    let start: Vec<[f64; 3]> = info
-        .iter()
-        .map(|h| regular(floored(*h, FLOOR_PX)))
-        .collect();
-    let mut s =
-        Similarity::fit(&src, &dst, &start).or_else(|| Similarity::fit_plain(&src, &dst))?;
+    let start: Vec<[f64; 3]> = info.iter().map(|h| floored(*h, FLOOR_PX)).collect();
+    let mut s = fit_weighted(&src, &dst, &start).or_else(|| Similarity::fit_plain(&src, &dst))?;
     let mut floor = FLOOR_PX;
     let mut norm = vec![0.0; matches.len()];
     let mut weights = Vec::new();
@@ -660,7 +657,7 @@ pub fn robust_fit(matches: &[Match], k: f64) -> Option<RobustFit> {
         floor = model_sigma(&info, &res);
         let mut w = Vec::with_capacity(matches.len());
         for (i, (h, r)) in info.iter().zip(&res).enumerate() {
-            let he = regular(floored(*h, floor));
+            let he = floored(*h, floor);
             let q = (r.0 * (he[0] * r.0 + he[1] * r.1) + r.1 * (he[1] * r.0 + he[2] * r.1))
                 .max(0.0)
                 .sqrt();
@@ -668,7 +665,7 @@ pub fn robust_fit(matches: &[Match], k: f64) -> Option<RobustFit> {
             let hw = if q <= HUBER_K { 1.0 } else { HUBER_K / q };
             w.push([he[0] * hw, he[1] * hw, he[2] * hw]);
         }
-        let next = Similarity::fit(&src, &dst, &w)?;
+        let next = fit_weighted(&src, &dst, &w)?;
         let change = (next.tx - s.tx).abs() + (next.ty - s.ty).abs() + 1e3 * (next.a - s.a).abs();
         s = next;
         weights = w;
@@ -733,9 +730,20 @@ pub fn model_sigma(info: &[[f64; 3]], res: &[(f64, f64)]) -> f64 {
     hi
 }
 
-/// Every patch's information gets an isotropic prior of sigma
-/// [`PRIOR_PX`] (1080p px): a patch with no texture in some direction
-/// counts weakly there instead of making the fit singular.
+/// The information-weighted similarity fit; only when the patches'
+/// information leaves it singular, every patch gets the prior of
+/// [`regular`]. Not by default: along a patch's untextured direction its
+/// matched position is wherever the search started (the seed's
+/// prediction), so a prior there pulls the fit toward the seed (D-076 p).
+fn fit_weighted(src: &[(f64, f64)], dst: &[(f64, f64)], w: &[[f64; 3]]) -> Option<Similarity> {
+    Similarity::fit(src, dst, w).or_else(|| {
+        let r: Vec<[f64; 3]> = w.iter().map(|h| regular(*h)).collect();
+        Similarity::fit(src, dst, &r)
+    })
+}
+
+/// An isotropic prior of sigma [`PRIOR_PX`] (1080p px) on a patch's
+/// information: the fallback of [`fit_weighted`] for a singular fit.
 pub fn regular(h: [f64; 3]) -> [f64; 3] {
     let p = 1.0 / (PRIOR_PX * PRIOR_PX);
     [h[0] + p, h[1], h[2] + p]
@@ -875,6 +883,12 @@ pub fn par_map<T: Send, F: Fn(usize) -> T + Sync>(n: usize, threads: usize, f: F
     parts.into_iter().flatten().collect()
 }
 
+/// Dense rounds of [`register_with`]: at least two, then until the fit moves
+/// less than [`SETTLED_PX`] (1080p px, plus 1000 times the scale change), at
+/// most this many.
+pub const MAX_ROUNDS: usize = 4;
+pub const SETTLED_PX: f64 = 0.01;
+
 /// Search settings for one registration: the pyramid level and radius of
 /// the anchors' integer search.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -900,8 +914,9 @@ impl SearchPlan {
 }
 
 /// Registers `frame` to `reference` from `seed`: the anchors' coarse-to-
-/// fine search, a robust fit, then two rounds of every patch refined at the
-/// current fit with a small local search and a robust fit.
+/// fine search, a robust fit, then rounds of every patch refined at the
+/// current fit with a small local search and a robust fit, until the fit
+/// settles ([`MAX_ROUNDS`]).
 pub fn register(
     reference: &Reference,
     frame: &Pyramid,
@@ -969,7 +984,7 @@ pub fn register_with(
     };
     let mut matches = Vec::new();
     let mut attempted = 0;
-    for round in 0..2 {
+    for round in 0..MAX_ROUNDS {
         let radius = if round == 0 { 2 } else { 1 };
         let s = sim;
         let found: Vec<(bool, Option<Match>)> = par_map(reference.patches.len(), threads, |pi| {
@@ -1006,6 +1021,12 @@ pub fn register_with(
             return Err(Refusal::TooFewInliers(matches.len()));
         }
         sim = robust_fit(&matches, k).ok_or(Refusal::NoFit)?.sim;
+        // Until the fit settles: the patches' searches start where the
+        // previous fit put them.
+        let change = (sim.tx - s.tx).abs() + (sim.ty - s.ty).abs() + 1e3 * (sim.a - s.a).abs();
+        if round >= 1 && change < SETTLED_PX {
+            break;
+        }
     }
     let RobustFit {
         sim,

@@ -1081,8 +1081,9 @@ fn project(m: &[f64], j: &[[f64; 4]], inv: &[[f64; 4]; 4]) -> Vec<f64> {
 /// least squares per candidate length `L` and the best `L` wins, over
 /// lengths whose correlation one patch apart is at least
 /// [`MIN_NEIGHBOUR_CORR`] of its zero-lag value (shorter fields look like
-/// noise to these patches). Displacement is the total 2D RMS `sqrt(2)
-/// sigma`.
+/// noise to these patches), refined between the candidates (8.7 % apart) by
+/// a parabola through the best one's and its neighbours' residuals in ln L.
+/// Displacement is the total 2D RMS `sqrt(2) sigma`.
 pub fn shimmer_fit(fields: &[ResidualField], patch_px: f64) -> Option<ShimmerFit> {
     let bin_w = patch_px.max(8.0);
     let max_r = 1200.0;
@@ -1187,6 +1188,7 @@ pub fn shimmer_fit(fields: &[ResidualField], patch_px: f64) -> Option<ShimmerFit
         return None;
     }
     let mut best: Option<(f64, usize, f64)> = None;
+    let mut rss_of = vec![f64::INFINITY; lengths.len()];
     for (li, ms) in mod_s.iter().enumerate() {
         // One non-negative variance over the bins (pair-weighted).
         let (mut ss, mut es) = (0.0, 0.0);
@@ -1206,11 +1208,28 @@ pub fn shimmer_fit(fields: &[ResidualField], patch_px: f64) -> Option<ShimmerFit
             }
             rss += (emp[k] - a * ms[k]).powi(2) / pairs[k] as f64;
         }
+        rss_of[li] = rss;
         if best.is_none_or(|x| rss < x.0) {
             best = Some((rss, li, a));
         }
     }
     let (_, li, a) = best?;
+    // Between the candidates: a parabola through the residuals of the best
+    // length and its two neighbours, in ln L (the candidates are 8.7 %
+    // apart, coarser than the fit can tell).
+    let length = if li > 0 && li + 1 < lengths.len() {
+        let (r0, r1, r2) = (rss_of[li - 1], rss_of[li], rss_of[li + 1]);
+        let den = r0 - 2.0 * r1 + r2;
+        let off = if den > 1e-30 {
+            (0.5 * (r0 - r2) / den).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let (l0, l1, l2) = (lengths[li - 1].ln(), lengths[li].ln(), lengths[li + 1].ln());
+        (l1 + off * if off < 0.0 { l1 - l0 } else { l2 - l1 }).exp()
+    } else {
+        lengths[li]
+    };
     let bins = (0..nb)
         .filter(|&k| pairs[k] > 0)
         .map(|k| {
@@ -1225,7 +1244,7 @@ pub fn shimmer_fit(fields: &[ResidualField], patch_px: f64) -> Option<ShimmerFit
         .collect();
     Some(ShimmerFit {
         displacement_px: (2.0 * a).sqrt(),
-        correlation_px: lengths[li],
+        correlation_px: length,
         bins,
         patches,
         frames,

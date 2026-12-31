@@ -1051,3 +1051,94 @@ fn shake_frequency_is_the_centroid_of_the_band() {
         }
     }
 }
+
+/// A `w` x `h` image of `scene` seen through `s`, warped by `warp` (the
+/// content at `q` shows the scene at `q + d(q)`, 1080p px), plus Gaussian
+/// code noise of `noise` (seeded).
+fn render_scene(
+    w: usize,
+    h: usize,
+    s: &Similarity,
+    scene: &dyn Fn(f64, f64) -> f64,
+    warp: Option<&Shimmer>,
+    noise: f64,
+    seed: u64,
+) -> Img {
+    let k = 1920.0 / w as f64;
+    let inv = s.inverse().unwrap();
+    let mut rng = draw_stream(seed, 31);
+    let mut px = Vec::with_capacity(w * h);
+    for j in 0..h {
+        for i in 0..w {
+            let (mut x, mut y) = (i as f64 * k, j as f64 * k);
+            if let Some(d) = warp {
+                let v = d.at(x, y, 0.0);
+                x += v[0];
+                y += v[1];
+            }
+            let (sx, sy) = inv.apply(x, y);
+            let (u1, u2) = (1.0 - rng.unit(), rng.unit());
+            let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            px.push((scene(sx, sy) + noise * g) as f32);
+        }
+    }
+    Img::new(w, h, px)
+}
+
+/// R4-1 (D-076 p): the result does not follow the seed along a weakly
+/// textured direction. Strong horizontal stripes everywhere (they constrain
+/// y), x constrained only by two vertical edges, and
+/// the frame warped by a 1.5 px shimmer (so the fit's model-error floor is
+/// near a pixel, as on joint-worst): registered from the exact seed and
+/// from seeds 3 px off in x, the results agree within 0.05 px. 3711436's
+/// fit gave every patch an isotropic prior about its matched position,
+/// which along a stripe is wherever the seed put it, so the fit followed
+/// the seed.
+#[test]
+fn registration_does_not_follow_the_seed_along_a_weak_direction() {
+    let edge = |t: f64| 1.0 / (1.0 + (-t).exp());
+    let scene = move |x: f64, y: f64| {
+        400.0
+            + 60.0 * (0.21 * y).sin()
+            + 35.0 * (0.13 * y + 1.0).sin()
+            + 80.0 * edge((x - 960.0) / 3.0)
+    };
+    let (w, h) = (384, 216);
+    let reference = Reference::new(
+        0,
+        Pyramid::new(
+            render_scene(w, h, &Similarity::IDENTITY, &scene, None, 1.5, 1),
+            6,
+        ),
+    );
+    let truth = Similarity::from_parts(1.0, 0.0, 6.0, -3.0);
+    let warp = Shimmer::draw(&mut draw_stream(3, 8), 3.0, 40.0, 2.0);
+    let frame = Pyramid::new(render_scene(w, h, &truth, &scene, Some(&warp), 1.5, 2), 6);
+    let reg = |dx: f64| {
+        let seed = Similarity::from_parts(1.0, 0.0, truth.tx + dx, truth.ty);
+        register(
+            &reference,
+            &frame,
+            &seed,
+            SearchPlan::for_uncertainty(2.0, 6),
+            2,
+        )
+        .unwrap()
+        .sim
+    };
+    let at = reg(0.0);
+    // Near the camera's motion (the warp adds its own global part).
+    assert!(
+        (at.tx - truth.tx).abs() < 1.0 && (at.ty - truth.ty).abs() < 1.0,
+        "{at:?}"
+    );
+    for dx in [-3.0, 3.0] {
+        let s = reg(dx);
+        assert!(
+            (s.tx - at.tx).abs() < 0.05,
+            "seed off {dx} px: tx {} vs {} from the exact seed",
+            s.tx,
+            at.tx
+        );
+    }
+}
