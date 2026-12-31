@@ -580,31 +580,10 @@ fn r4_convergence_camera() -> CameraModel {
     cam
 }
 
-/// Review R4-S1 (MB-01 round 5): an inverse whose last update converged
-/// returns its root. At pixel (28.5, 17.5) of the review's camera the
-/// twentieth update lands within the tolerance of the root
-/// (r = 0.6310183933...), which the round-4 inverse only checked on a
-/// next pass it never made, returning no ray.
-#[test]
-fn an_inverse_converged_on_its_last_update_returns_its_root() {
-    let cam = r4_convergence_camera();
-    let px = ImagePoint::new(28.5, 17.5);
-    let n = cam
-        .undistort(px)
-        .expect("a root converged on the last update");
-    let f = cam.pose.ptz.focal_px;
-    let d = NormalisedPoint::new(
-        (px.u - cam.principal_point.u) / f,
-        (px.v - cam.principal_point.v) / f,
-    );
-    let r = n.radius();
-    assert!((r - 0.631_018_393_3).abs() < 1e-9, "{r}");
-    assert!((cam.pose.distortion.distorted_radius(r) - d.radius()).abs() < 1e-12);
-    assert!(cam.pixel_ray(px).is_some());
-}
-
-/// The round-4 inverse, verbatim, as the reference for the property below.
-fn round4_undistort_radius(k: &RadialDistortion, rd: f64, r_max: f64) -> Option<f64> {
+/// `main`'s distortion inverse (bdf0540, `RadialDistortion::undistort_radius`),
+/// verbatim but for `self` -> `k`: the reference that MB-01 leaves the core
+/// inverse unchanged.
+fn mains_undistort_radius(k: &RadialDistortion, rd: f64, r_max: f64) -> Option<f64> {
     if !rd.is_finite()
         || rd < 0.0
         || r_max.is_nan()
@@ -673,27 +652,34 @@ fn round4_undistort_radius(k: &RadialDistortion, rd: f64, r_max: f64) -> Option<
     None
 }
 
-/// Review R4-S1 (MB-01 round 5): the last-update check changes nothing the
-/// round-4 inverse answered. Over a grid of profiles (k1, k2, valid radius)
-/// and distorted radii up to past the valid one, every root it returned is
-/// returned again bit for bit; only cases it answered `None` may now give
-/// a root, and each such root agrees with an independent bisection root
-/// within 1e-11 (relative above 1); the review's pixel is one of them. Nothing loosened: the tolerance and the iteration
-/// count are unchanged.
+/// Review R5-B1 (MB-01 round 6): MB-01 does not change the core inverse.
+/// The inverse every core ray, `LensProfile::check`, the corner checks and
+/// the renderer's view region come from returns exactly what `main`'s
+/// returns, roots bit for bit and `None` alike, over a grid of profiles and
+/// distorted radii past the valid one; with the two review profiles: R4-S1's
+/// (k1 = 3, k2 = -1, focal 60 px: its pixels, (28.5, 17.5) among them,
+/// where main's Newton has no root) and R5-B1's (k1 = 0, k2 = 1, focal 1
+/// px, valid radius 100: the 192 x 108 raster's border, which main refuses).
 #[test]
-fn the_last_update_check_changes_no_earlier_root() {
+fn the_core_inverse_is_mains_bit_for_bit() {
     let cam = r4_convergence_camera();
-    let review_rd = {
-        let f = cam.pose.ptz.focal_px;
-        ((28.5 - cam.principal_point.u) / f).hypot((17.5 - cam.principal_point.v) / f)
-    };
-    let (mut same, mut gained, mut still_none, mut review_gained) = (0, 0, 0, false);
-    let mut cases: Vec<(RadialDistortion, f64, f64)> =
-        vec![(cam.pose.distortion, review_rd, cam.max_valid_radius)];
+    let mut cases: Vec<(RadialDistortion, f64, f64)> = Vec::new();
+    let f = cam.pose.ptz.focal_px;
+    for j in 0..108 {
+        for i in 0..192 {
+            let rd = ((f64::from(i) + 0.5 - cam.principal_point.u) / f)
+                .hypot((f64::from(j) + 0.5 - cam.principal_point.v) / f);
+            cases.push((cam.pose.distortion, rd, cam.max_valid_radius));
+        }
+    }
+    let r5 = RadialDistortion { k1: 0.0, k2: 1.0 };
+    for i in 0..=2000 {
+        cases.push((r5, 120.0 * f64::from(i) / 2000.0, 100.0));
+    }
     for k1 in [-3.0, -1.0, -0.3, -0.1, 0.0, 0.1, 0.3, 1.0, 3.0] {
         for k2 in [-1.0, -0.1, 0.0, 0.05, 0.2, 1.0, 10.0] {
             let k = RadialDistortion { k1, k2 };
-            for r_max in [0.5, 3.0, 20.0, k.conditioned_radius()] {
+            for r_max in [0.5, 3.0, 20.0, 100.0, k.conditioned_radius()] {
                 let limit = r_max.min(k.conditioned_radius()).min(50.0);
                 let top = 1.2 * k.distorted_radius(limit);
                 for i in 0..=400 {
@@ -702,42 +688,23 @@ fn the_last_update_check_changes_no_earlier_root() {
             }
         }
     }
+    let (mut roots, mut none) = (0, 0);
     for (k, rd, r_max) in cases {
-        let old = round4_undistort_radius(&k, rd, r_max);
-        let new = k.undistort_radius(rd, r_max);
-        match (old, new) {
-            (Some(a), Some(b)) => {
-                assert_eq!(a.to_bits(), b.to_bits(), "k {k:?} rd {rd} r_max {r_max}");
-                same += 1;
-            }
-            (Some(a), None) => panic!("lost the root {a} at k {k:?} rd {rd} r_max {r_max}"),
-            (None, Some(b)) => {
-                // An independent reference: 200 bisections of g(r) = rd on
-                // [0, b + 1] (g increases there; b is inside the bracket).
-                let (mut lo, mut hi) = (0.0, b + 1.0);
-                for _ in 0..200 {
-                    let m = 0.5 * (lo + hi);
-                    if k.distorted_radius(m) < rd {
-                        lo = m;
-                    } else {
-                        hi = m;
-                    }
-                }
-                let reference = 0.5 * (lo + hi);
-                assert!(
-                    (b - reference).abs() <= 1e-11 * reference.max(1.0),
-                    "k {k:?} rd {rd}: new root {b}, reference {reference}"
-                );
-                gained += 1;
-                review_gained |= rd == review_rd;
-            }
-            (None, None) => still_none += 1,
+        let main = mains_undistort_radius(&k, rd, r_max);
+        let now = k.undistort_radius(rd, r_max);
+        assert_eq!(
+            main.map(f64::to_bits),
+            now.map(f64::to_bits),
+            "k {k:?} rd {rd} r_max {r_max}: main {main:?}, now {now:?}"
+        );
+        if now.is_some() {
+            roots += 1;
+        } else {
+            none += 1;
         }
     }
-    eprintln!(
-        "inverse property: {same} roots unchanged bit for bit, {gained} new roots, \
-         {still_none} still none"
-    );
-    assert!(review_gained, "the review's pixel still has no root");
-    assert!(same > 50_000);
+    eprintln!("core inverse against main: {roots} roots and {none} None, all identical");
+    // The review pixel is one main has no root for (the known R4-S1
+    // limitation, outside MB-01).
+    assert!(cam.undistort(ImagePoint::new(28.5, 17.5)).is_none());
 }

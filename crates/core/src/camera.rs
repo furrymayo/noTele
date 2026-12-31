@@ -189,15 +189,8 @@ impl Ptz {
 /// (SPEC §4.6).
 pub const UNDISTORT_TOLERANCE: f64 = 1e-12;
 
-/// Iteration limit of the distortion inverse (SPEC §4.6): updates of the
-/// iterate; the iterate of the last update is still checked for
-/// convergence (review R4-S1).
+/// Iteration limit of the distortion inverse (SPEC §4.6).
 pub const UNDISTORT_MAX_ITERATIONS: u32 = 20;
-
-/// Bisection limit of the distortion inverse's fallback, after Newton has
-/// not converged (SPEC §4.6; review R4-S1): 128 halvings take any bracket
-/// up to 1e26 below the tolerance.
-pub const UNDISTORT_MAX_BISECTIONS: u32 = 128;
 
 /// Smallest radial magnification `g'(r) = d(r s(r))/dr` inside the valid
 /// radius (SPEC §4.6). Where `g'` approaches zero the inverse is ill
@@ -284,13 +277,8 @@ impl RadialDistortion {
     /// `[0, min(r_max, conditioned_radius)]` by safeguarded Newton iteration
     /// (a Newton step that leaves the current bracket is replaced by a
     /// bisection step). Converged when a step is at most
-    /// [`UNDISTORT_TOLERANCE`], checked after every update including the
-    /// last; when the iterate of the last of [`UNDISTORT_MAX_ITERATIONS`]
-    /// updates has not converged either, the bracket Newton kept is
-    /// bisected to a width of the tolerance (at most
-    /// [`UNDISTORT_MAX_BISECTIONS`] halvings; review R4-S1). `None` when
-    /// that fails too, or when `rd` lies beyond the valid radius (SPEC
-    /// §4.6).
+    /// [`UNDISTORT_TOLERANCE`]; `None` after [`UNDISTORT_MAX_ITERATIONS`]
+    /// or when `rd` lies beyond the valid radius (SPEC §4.6).
     pub fn undistort_radius(&self, rd: f64, r_max: f64) -> Option<f64> {
         if !rd.is_finite()
             || rd < 0.0
@@ -332,11 +320,7 @@ impl RadialDistortion {
         // rounding of it, where every Newton step overshoots. Try it once
         // before bisecting.
         let mut tried_hi = false;
-        // UNDISTORT_MAX_ITERATIONS updates; the pass after the last one
-        // only checks its iterate (review R4-S1: an update that lands within
-        // the tolerance is a root even when it was the last), and takes no
-        // further step.
-        for pass in 0..=UNDISTORT_MAX_ITERATIONS {
+        for _ in 0..UNDISTORT_MAX_ITERATIONS {
             let f = self.distorted_radius(r) - rd;
             if f < 0.0 {
                 lo = r;
@@ -354,9 +338,6 @@ impl RadialDistortion {
             if newton_ok && (newton - r).abs() <= UNDISTORT_TOLERANCE {
                 return Some(newton.clamp(lo, hi));
             }
-            if pass == UNDISTORT_MAX_ITERATIONS {
-                break;
-            }
             let next = if newton_ok && newton > lo && newton < hi {
                 newton
             } else if newton_ok && newton >= hi && !tried_hi {
@@ -372,24 +353,6 @@ impl RadialDistortion {
                 return Some(next);
             }
             r = next;
-        }
-        // Newton did not converge in UNDISTORT_MAX_ITERATIONS updates: it
-        // can cycle between two points that both stay inside a bracket it
-        // barely shrinks (review R4-S1). The bracket [lo, hi] it kept still
-        // holds the root (g(lo) < rd <= g(hi), up to the valid limit's
-        // rounding slack), so bisect it down to the same tolerance. This
-        // runs only where the Newton phase returned nothing, so every root
-        // that phase returns is unchanged.
-        for _ in 0..UNDISTORT_MAX_BISECTIONS {
-            if hi - lo <= UNDISTORT_TOLERANCE {
-                return Some(0.5 * (lo + hi));
-            }
-            let m = 0.5 * (lo + hi);
-            if self.distorted_radius(m) < rd {
-                lo = m;
-            } else {
-                hi = m;
-            }
         }
         None
     }
