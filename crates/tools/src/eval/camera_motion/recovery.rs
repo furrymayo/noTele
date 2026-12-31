@@ -26,8 +26,10 @@
 //! and its index shown, the means as information), the return spreads over
 //! every measured return, the shake RMS over every fitted hold's frames.
 //! Generated values are the realised ones where the model draws (return
-//! offsets through the same spread estimator, shake and shimmer RMS over the
-//! same frames, each hold's delivery, the creep realised over the hold's own
+//! offsets between the same two samples the report measures, from the
+//! truth's base framings, through the same spread estimator
+//! ([`return_offset_truth`], D-076 s); shake and shimmer RMS over the same
+//! frames, each hold's delivery, the creep realised over the hold's own
 //! frames); the shimmer's correlation length is the length the same fit
 //! reads on the clip's true field at the same patches and frames
 //! ([`shimmer_length_truth`], D-076 q); frequencies are the model's
@@ -462,7 +464,7 @@ fn limit_row(parameter: &str, measured: Option<f64>, limit: f64, note: &str) -> 
 }
 
 /// A reference patch's gradient energy per axis on 5 x 5 sub-cells.
-fn gradient_cells(p: &super::register::Pyramid, x: usize, y: usize) -> [[f64; 2]; 25] {
+pub(super) fn gradient_cells(p: &super::register::Pyramid, x: usize, y: usize) -> [[f64; 2]; 25] {
     let h = super::register::patch_half(p.base().w) as isize;
     let side = 2 * h + 1;
     let mut out = [[0.0; 2]; 25];
@@ -562,7 +564,7 @@ pub fn correction_rows(
 /// and [`quantities::shimmer_fit`]. No matching noise and no texture. A
 /// random field of 128 modes, seen over a clip's few holds and one frame's
 /// patches, has its own covariance: this is the length the clip carries,
-/// as the return spread's generated value is its realised draws.
+/// as the return spread's generated value is its realised offsets.
 pub fn shimmer_length_truth(
     fields: &[ResidualField],
     shimmer: &Shimmer,
@@ -666,6 +668,26 @@ pub fn length_row(
     row["resolution_px"] = json!(l_min);
     row["both_below_resolution"] = json!(both_below);
     row
+}
+
+/// The realised offset of a return (D-076 s): the truth's base framing at
+/// `t_land` (the landing hold's first sample) against the one at `t_leave`
+/// (the left hold's last), in the left framing's widths, `(dx, dy, zoom)`
+/// as the report measures them (`dy` up, `zoom` the width ratio less 1).
+/// The generator's draw is the landing against the framing at the
+/// delivery's end; the hold ends a few frames before that (the segmentation
+/// gives them to the move out), and the creep goes on over them.
+pub fn return_offset_truth(
+    tr: &crate::synth::motion::track::Track,
+    t_leave: f64,
+    t_land: f64,
+) -> (f64, f64, f64) {
+    let (a, b) = (tr.state(t_leave).base, tr.state(t_land).base);
+    (
+        (b.h_ft - a.h_ft) / a.width_ft,
+        (a.v_ft - b.v_ft) / a.width_ft,
+        b.width_ft / a.width_ft - 1.0,
+    )
 }
 
 /// The recovery check of one synth clip.
@@ -818,10 +840,11 @@ pub fn recover(
         "every reframe between consecutive batters' framings: width ratio (>= 1), against the truth's at the same frames",
     ));
 
-    // Returns against the realised draws: the measured spread over every
+    // Returns against the realised offsets: the measured spread over every
     // measured return (the range check's statistic), the generated one over
-    // the draws they land at; a measured return that lands at no draw fails.
-    let (mut gen_offs, mut meas_offs) = (Vec::new(), Vec::new());
+    // the truth's base framings at the same two samples (D-076 s); a
+    // measured return that lands at no realised draw fails.
+    let (mut gen_offs, mut meas_offs, mut draws) = (Vec::new(), Vec::new(), Vec::new());
     let mut unmatched = 0usize;
     if let Some(tr) = track {
         for r in &q.returns {
@@ -831,7 +854,10 @@ pub fn recover(
                 .iter()
                 .find(|d| (d.t_land - r.t_land).abs() <= 0.35)
             {
-                Some(d) => gen_offs.push((d.dx_fw, d.dy_fw, d.zoom)),
+                Some(d) => {
+                    gen_offs.push(return_offset_truth(tr, r.t_leave, r.t_land));
+                    draws.push((d.dx_fw, d.dy_fw, d.zoom));
+                }
                 None => unmatched += 1,
             }
         }
@@ -841,15 +867,16 @@ pub fn recover(
     } else {
         (None, spread(&meas_offs))
     };
+    let ds = spread(&draws);
     let has_returns = track.is_some_and(|tr| !tr.returns.is_empty());
     let nominal = |k: &str| model.value(k);
     let ret_note = format!(
-        "every measured return ({}; {unmatched} land at no realised draw) against the realised draws they land at (of {} in the truth), through the same estimator; nominal sigma {} %",
+        "every measured return ({}; {unmatched} land at no realised draw, of {} in the truth) against the realised offsets between the same two samples (the truth's base framings at the left hold's last and the landing hold's first sample), through the same estimator; the draws are relative to the delivery's end, and the creep goes on past the hold's last sample; nominal sigma {} %",
         meas_offs.len(),
         track.map_or(0, |tr| tr.returns.len()),
         nominal("return.spread_pan_tilt_fw")
     );
-    rows.push(tol_row(
+    let mut row = tol_row(
         "return.spread_pan_tilt_fw",
         gs.map(|g| g.0),
         ms.map(|m| m.0),
@@ -857,16 +884,23 @@ pub fn recover(
         tol("return.spread_pan_tilt_fw").1,
         has_returns,
         &ret_note,
-    ));
-    rows.push(tol_row(
+    );
+    row["draws"] = json!(ds.map(|d| d.0));
+    rows.push(row);
+    let mut row = tol_row(
         "return.spread_zoom",
         gs.map(|g| g.1),
         ms.map(|m| m.1),
         tol("return.spread_zoom").0,
         tol("return.spread_zoom").1,
         has_returns,
-        &format!("nominal sigma {} %", nominal("return.spread_zoom")),
-    ));
+        &format!(
+            "against the realised offsets, as return.spread_pan_tilt_fw; nominal sigma {} %",
+            nominal("return.spread_zoom")
+        ),
+    );
+    row["draws"] = json!(ds.map(|d| d.1));
+    rows.push(row);
 
     // Corrections, every hold the range check reads, each against its own
     // truth.

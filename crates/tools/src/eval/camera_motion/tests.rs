@@ -1323,3 +1323,174 @@ fn range_check_length_below_resolution_is_unresolved() {
     );
     assert_eq!(r["ranges_unresolved"].as_array().unwrap().len(), 0);
 }
+
+/// PR #60 R7 F7 (D-076 s): turf seen at a grazing angle, as joint-worst's
+/// framings see it (fine streaks across the image, strong in y; a slow
+/// variation along it, a ramp in x inside every patch; two lines up the
+/// image, the only clean x), at half raster, each frame warped by its own
+/// 1.5 px shimmer of length 20 px, with noise. The pan error against the
+/// true image motion (the camera plus the warp's patch-window part as the
+/// fit's weights see it, the report's truth) is within 0.05 px RMS over
+/// four frames. 5ea9d91 read 0.18 px: its floor left a patch's weak
+/// direction its own information, far better than the warp's leak from the
+/// strong direction allows, so hundreds of streak patches outvoted the
+/// lines in x (joint-worst's x-only per-frame error).
+#[test]
+fn a_weak_direction_does_not_take_the_warp_into_the_fit() {
+    let edge = |t: f64| 1.0 / (1.0 + (-t).exp());
+    let scene = move |x: f64, y: f64| {
+        let mut v = 500.0;
+        for (ky, kx, a, ph) in [
+            (0.23, 0.011, 30.0, 0.0),
+            (0.37, -0.017, 22.0, 1.0),
+            (0.61, 0.023, 14.0, 2.0),
+            (0.15, 0.007, 25.0, 3.0),
+        ] {
+            v += a * (ky * y + kx * x + ph).sin();
+        }
+        v + 60.0 * (0.0045 * x + 0.3).sin()
+            + 120.0 * (edge((x - 610.0) / 2.0) - edge((x - 640.0) / 2.0))
+            + 120.0 * (edge((x - 1310.0) / 2.0) - edge((x - 1340.0) / 2.0))
+    };
+    let (w, h) = (960, 540);
+    let k = 1920.0 / w as f64;
+    let window = (2 * register::patch_half(w) + 1) as f64 * k;
+    let reference = Reference::new(
+        0,
+        Pyramid::new(
+            render_scene(w, h, &Similarity::IDENTITY, &scene, None, 3.0, 1),
+            6,
+        ),
+    );
+    let (mut sx, mut sy) = (0.0, 0.0);
+    let frames = 4u64;
+    for f in 0..frames {
+        let truth = Similarity::from_parts(1.0, 0.0, 3.0 + 1.7 * f as f64, -2.0 + 0.9 * f as f64);
+        let warp = Shimmer::draw(&mut draw_stream(100 + f, 8), 1.5, 20.0, 5.0);
+        let frame = Pyramid::new(
+            render_scene(w, h, &truth, &scene, Some(&warp), 3.0, 10 + f),
+            6,
+        );
+        let r = register(
+            &reference,
+            &frame,
+            &truth,
+            SearchPlan::for_uncertainty(2.0, 6),
+            4,
+        )
+        .unwrap();
+        // The truth as the report's: content at frame q shows scene
+        // S^-1(q + d(q)), so a patch sits at S(x0) less the warp averaged
+        // over its window (5 x 5 cells by the patch's gradient energy per
+        // axis), fitted with the fit's own weights.
+        let (mut src, mut dst) = (Vec::new(), Vec::new());
+        for m in &r.matches {
+            let p = (m.x0.0 * k, m.x0.1 * k);
+            let q = truth.apply(p.0, p.1);
+            let cells = recovery::gradient_cells(&reference.pyr, m.x0.0 as usize, m.x0.1 as usize);
+            let (mut acc, mut ws) = ([0.0; 2], [0.0; 2]);
+            for cj in 0..5 {
+                for ci in 0..5 {
+                    let v = warp.at(
+                        q.0 + (ci as f64 - 2.0) * window / 5.0,
+                        q.1 + (cj as f64 - 2.0) * window / 5.0,
+                        0.0,
+                    );
+                    for a in 0..2 {
+                        acc[a] += cells[cj * 5 + ci][a] * v[a];
+                        ws[a] += cells[cj * 5 + ci][a];
+                    }
+                }
+            }
+            src.push(p);
+            dst.push((q.0 - acc[0] / ws[0], q.1 - acc[1] / ws[1]));
+        }
+        let t = Similarity::fit(&src, &dst, &r.weights).unwrap();
+        sx += (r.sim.tx - t.tx).powi(2);
+        sy += (r.sim.ty - t.ty).powi(2);
+    }
+    let (rx, ry) = ((sx / frames as f64).sqrt(), (sy / frames as f64).sqrt());
+    assert!(rx < 0.05 && ry < 0.05, "pan {rx:.4} tilt {ry:.4} px RMS");
+}
+
+/// D-076 s: a ramp carries no displacement information. A patch whose only
+/// x structure is a linear ramp (streaks in y) matches a copy shifted in x
+/// as well as the true one once its offset is fitted: its x information is
+/// zero and its y information is kept. 5ea9d91 counted the ramp's whole
+/// gradient energy as x information.
+#[test]
+fn a_ramp_carries_no_displacement_information() {
+    let scene =
+        |x: f64, y: f64| 500.0 + 0.4 * x + 40.0 * (0.21 * y).sin() + 25.0 * (0.13 * y + 1.0).sin();
+    let (w, h) = (384, 216);
+    let k = 1920.0 / w as f64;
+    let s = Similarity::from_parts(1.0, 0.0, 2.4, -1.3);
+    let r = Pyramid::new(
+        render_scene(w, h, &Similarity::IDENTITY, &scene, None, 1.0, 1),
+        6,
+    );
+    let f = Pyramid::new(render_scene(w, h, &s, &scene, None, 1.0, 2), 6);
+    let (_, info, _) = register::refine(&r, &f, &s, k, (190.0, 108.0), (0.0, 0.0)).unwrap();
+    assert!(info[2] > 1.0, "y information {info:?}");
+    assert!(info[0] < 1e-3 * info[2], "x information {info:?}");
+    // Exactly: a constant gradient is the offset's column.
+    let mut nm = [[0.0; 4]; 4];
+    for (i, t) in [10.0, 20.0, 35.0, 50.0].into_iter().enumerate() {
+        let j = [0.7, (i as f64).sin(), -t, -1.0];
+        for u in 0..4 {
+            for v in 0..4 {
+                nm[u][v] += j[u] * j[v];
+            }
+        }
+    }
+    let h = register::displacement_information(&nm);
+    assert!(h[0].abs() < 1e-9 && h[1].abs() < 1e-9, "{h:?}");
+}
+
+/// D-076 s: a return's generated offset is the realised one between the two
+/// samples the report measures. On joint-worst's track: from the delivery's
+/// end (where the generator draws a return) to the landing it is the draw;
+/// from five frames earlier (where the hold the segmentation leaves ends)
+/// its zoom differs from the draw by the creep over those frames, about
+/// 0.07 percentage point at joint-worst's 1 % creep, most of the 0.1 point
+/// tolerance (seed 3's render read 0.098 against the draws).
+#[test]
+fn a_returns_truth_is_the_realised_offset_between_the_measured_samples() {
+    use crate::synth::motion::track::{Phase, Track};
+    let m = OpcamModel::default_model().unwrap();
+    let keys: Vec<String> = m
+        .params
+        .iter()
+        .filter(|p| p.rendered())
+        .map(|p| p.key())
+        .collect();
+    let jw: Vec<(&str, f64)> = keys
+        .iter()
+        .map(|k| (k.as_str(), m.param(k).map_or(0.0, |p| p.worst())))
+        .collect();
+    let track = Track::build(
+        &motion_model(&jw),
+        3,
+        notele_core::geometry::ImageSize::HD_1080,
+    )
+    .unwrap();
+    let dt = crate::synth::shot::frame_time_s(1);
+    assert!(!track.returns.is_empty());
+    for d in &track.returns {
+        let del = track
+            .segs
+            .iter()
+            .find(|s| s.phase == Phase::Delivery && s.pitch == Some(d.pitch))
+            .unwrap();
+        let c = del.correction.unwrap();
+        let end = recovery::return_offset_truth(&track, del.t1, d.t_land);
+        for (a, b) in [(end.0, d.dx_fw), (end.1, d.dy_fw), (end.2, d.zoom)] {
+            assert!((a - b).abs() < 1e-12, "{end:?} vs the draw {d:?}");
+        }
+        let early = recovery::return_offset_truth(&track, del.t1 - 5.0 * dt, d.t_land);
+        let r = 1.0 - 5.0 * dt / (c.creep_t1 - c.creep_t0);
+        let want = (1.0 + d.zoom) * (1.0 + c.creep) / (1.0 + c.creep * r) - 1.0;
+        assert!((early.2 - want).abs() < 1e-12, "{} vs {want}", early.2);
+        assert!((early.2 - d.zoom).abs() > 5e-4, "{} vs {}", early.2, d.zoom);
+    }
+}

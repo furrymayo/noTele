@@ -13,12 +13,15 @@
 //! `S(x0 + u + delta)` for the patch offsets `u` (bilinear), so a zoom or a
 //! roll between the two never distorts the comparison; the search finds the
 //! integer `delta`, Lucas-Kanade the fractional one. A patch's information
-//! matrix (from the Gauss-Newton normal equations, mapped into frame
+//! matrix (from the Gauss-Newton normal equations with the patch's gain and
+//! offset marginalised, [`displacement_information`], mapped into frame
 //! pixels) carries the aperture problem: a patch on a straight line only
-//! constrains across it. An isotropic model-error variance, estimated per
-//! frame so the normalised residuals behave as the information predicts
-//! ([`model_sigma`]), keeps sharp edges from dominating when the residuals
-//! are not matching noise (shimmer).
+//! constrains across it, and a ramp constrains nothing. A model-error
+//! variance, estimated per frame so the normalised residuals behave as the
+//! information predicts ([`model_sigma`]), floors every patch by its strong
+//! direction ([`floored`]): sharp edges do not dominate, and a weak
+//! direction does not carry the warp's leak from the strong one, when the
+//! residuals are not matching noise (shimmer; D-076 s).
 
 use crate::synth::motion::similarity::{Similarity, solve_n};
 
@@ -563,14 +566,18 @@ pub fn refine(
         }
     }
     let mut ss = 0.0;
-    let (mut hxx, mut hxy, mut hyy) = (0.0, 0.0, 0.0);
+    let mut nm = [[0.0f64; 4]; 4];
     for q in 0..n {
         let res = fs[q] - (alpha * tpl[q] + beta);
         ss += res * res;
-        hxx += gs[q].0 * gs[q].0;
-        hxy += gs[q].0 * gs[q].1;
-        hyy += gs[q].1 * gs[q].1;
+        let jrow = [gs[q].0, gs[q].1, -tpl[q], -1.0];
+        for u in 0..4 {
+            for v in 0..4 {
+                nm[u][v] += jrow[u] * jrow[v];
+            }
+        }
     }
+    let [hxx, hxy, hyy] = displacement_information(&nm);
     let var = (ss / (n as f64 - 4.0)).max(1e-9);
     // The structure tensor of noisy gradients holds the noise's energy too
     // (the smoothed gradient's noise variance per axis per pixel, times the
@@ -582,6 +589,34 @@ pub fn refine(
     let h = clamp_psd([hxx - nu, hxy, hyy - nu]);
     let v = var * frame.corr;
     Some((d, [h[0] / v, h[1] / v, h[2] / v], ncc(&tpl, &fs)))
+}
+
+/// The displacement block of Lucas-Kanade's normal matrix with the gain
+/// and the offset marginalised (the Schur complement `A - B C^-1 B'` of
+/// `[A B; B' C]`, unknowns `(dx, dy, gain, offset)`): the information the
+/// patch has about its displacement when its gain and offset are fitted
+/// with it. A gradient the template's intensity or a constant explains (a
+/// ramp) moves the match no more than a change of offset does, so it
+/// carries none; the raw gradient energy counts it.
+pub fn displacement_information(nm: &[[f64; 4]; 4]) -> [f64; 3] {
+    let (c00, c01, c11) = (nm[2][2], nm[2][3], nm[3][3]);
+    let det = c00 * c11 - c01 * c01;
+    // `C^-1`; a flat template (no gain information) marginalises the
+    // offset alone.
+    let ci = if det > 1e-12 * c00.abs().max(1.0) * c11.abs().max(1.0) {
+        [c11 / det, -c01 / det, c00 / det]
+    } else if c11 > 0.0 {
+        [0.0, 0.0, 1.0 / c11]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let mut h = [0.0; 3];
+    for (k, (u, v)) in [(0, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+        let (bu, bv) = ([nm[u][2], nm[u][3]], [nm[v][2], nm[v][3]]);
+        let q = bu[0] * (ci[0] * bv[0] + ci[1] * bv[1]) + bu[1] * (ci[1] * bv[0] + ci[2] * bv[1]);
+        h[k] = nm[u][v] - q;
+    }
+    h
 }
 
 /// A symmetric 2 x 2 matrix with its negative eigenvalues set to zero.
@@ -761,16 +796,21 @@ pub fn eigen2(h: [f64; 3]) -> (f64, f64, (f64, f64)) {
     (l1, l2, (theta.cos(), theta.sin()))
 }
 
-/// `(H^-1 + f^2 I)^-1` for a positive semi-definite 2 x 2 information
-/// matrix, per eigenvalue `l / (1 + f^2 l)` (stable for rank one or zero).
+/// A positive semi-definite 2 x 2 information matrix under a model error of
+/// sigma `f` (px): every eigenvalue divided by `1 + f^2 l1`, `l1` the
+/// largest, so the strong direction is `(1 / l1 + f^2)^-1` (the floor) and
+/// the weak one keeps its share of it (D-076 s). The model error is a warp
+/// that differs across the patch (shimmer, a blur unlike the reference's),
+/// not white noise: its misfit along the strong direction leaks into the
+/// weak one through the texture, so a weak direction's variance is about
+/// `(1 + f^2 l1) / l2` px^2, not `1 / l2 + f^2`. On joint-worst's turf
+/// (strong across the grass, weak along it) the weak axis's error was flat
+/// over the search window wherever the information promised better than
+/// about 2 px. Isotropic patches and a vanishing `f` are as before.
 pub fn floored(h: [f64; 3], f: f64) -> [f64; 3] {
     let (l1, l2, (ux, uy)) = eigen2(h);
-    let f2 = f * f;
-    let g = |l: f64| {
-        let l = l.max(0.0);
-        l / (1.0 + f2 * l)
-    };
-    let (g1, g2) = (g(l1), g(l2));
+    let c = 1.0 / (1.0 + f * f * l1.max(0.0));
+    let (g1, g2) = (l1.max(0.0) * c, l2.max(0.0) * c);
     // u = (ux, uy), v = (-uy, ux).
     [
         g1 * ux * ux + g2 * uy * uy,

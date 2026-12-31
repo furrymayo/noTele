@@ -389,6 +389,9 @@ pub struct ReturnOffset {
     pub transition: usize,
     pub from_hold: usize,
     pub to_hold: usize,
+    /// The hold it leaves's last sample and the hold it lands at's first,
+    /// s: the two poses the offset is taken between.
+    pub t_leave: f64,
     pub t_land: f64,
     pub dx_fw: f64,
     pub dy_fw: f64,
@@ -584,6 +587,7 @@ pub fn measure_quantities(m: &Measured) -> Quantities {
             transition: ti,
             from_hold: a,
             to_hold: b,
+            t_leave: ta,
             t_land: tb,
             dx_fw: x / 1920.0,
             dy_fw: y / 1920.0,
