@@ -569,6 +569,7 @@ Headings only.
 - Prove: stage 1 `bash scripts/hil/bsb-deploy-dryrun.sh --stage 1 --stand-in "$NOTELE_DATA/synth/opcam-standin"`; stage 2 `bash scripts/hil/bsb-deploy-dryrun.sh --stage 2 --stand-in "$NOTELE_DATA/synth/SYN-BSB/stand-in"`.
 - Crates / SPEC: scripts, docs/RUNBOOK.md / §21.4.
 - After: MB-06a for stage 1; MB-03a, MB-04 and MB-05 for stage 2. Lane: eng. Effort: about 1.5 eng-days for stage 1, plus about half a day for stage 2 and for each later re-rehearsal. **Caleb: reads the checklist; the deployment date.**
+- Stage 1: built and rehearsed 2026-12-31 (D-080; docs/STATUS.md "MB-06p"). Stage 2: not yet built (`--stage 2` says so and exits 3).
 
 **MB-01 Surface planes in the engine: vertical, tilted and raised level faces, the outline shape, per-graphic limits** (shared engine work; SPEC §21.1 to §21.5)
 - Outcome:

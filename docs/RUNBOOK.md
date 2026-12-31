@@ -470,40 +470,82 @@ The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (
 
 ### Baseball deployment day: from the first CF clips to a calibrated venue (MB-06p; rehearsed on a synthetic stand-in before deployment)
 
-"Ready to go" at deployment (Caleb, Q24) means this checklist exists and has been rehearsed end to end on a synthetic stand-in venue, as the first-use runbook was rehearsed with the operator dry run (M6-06, D-058).
+"Ready to go" at deployment (Caleb, Q24) means this checklist exists and has been rehearsed end to end on a synthetic stand-in venue, as the first-use runbook was rehearsed with the operator dry run (M6-06, D-058). Steps 1 to 3 are built and rehearsed (stage 1, below and docs/STATUS.md "MB-06p"); steps 4 to 6 are **not yet built** and are marked so where they stand: their commands land with MB-03a, MB-04, MB-04r and MB-05, and stage 2 rehearses them then. Recording on deployment day never waits for them.
 
 **The honest limit:** synthetic motion cannot prove how the real camera behaves, so the zone's go-live depends on step 2's measurement on deployment day.
 
+Every command runs from a checkout of `main` in a clean login shell, with `CARGO_TARGET_DIR` unset and `$NOTELE_DATA` the data root outside git. `D` below is the day's working folder; `<date>` is the recording date, never the place.
+
+```sh
+cargo build --release -p notele-tools --features fileio     # once; seconds when nothing changed
+B=target/release/notele-tools
+D="$NOTELE_DATA/deploy/<date>"
+mkdir -p "$NOTELE_DATA/incoming" "$NOTELE_DATA/real" "$D"
+```
+
 1. **Record the first clips.**
-   - Record the pre-game reference framings and at least two innings, as in "Shooting baseball footage" above, through the recorder or the camera's own files.
-   - Bring them in with `notele-tools ingest` ("Bringing camera files in") and check them with `bash scripts/check-testdata.sh --require-footage`.
-   - Label them by camera position, lens and day or night, never by venue.
+   - Record the pre-game reference framings and at least two innings, as in "Shooting baseball footage" above, through the recorder or the camera's own files. Any bit rate the camera or recorder writes is valid input (D-051): never ask for an upconvert or a higher bit rate.
+   - The hand-off: copy the card or recorder folders as they are into `$NOTELE_DATA/incoming/` (on a Mac `cp -cR`, an APFS clone that takes no extra space). The originals stay with whoever recorded them until step 1 passes.
+   - Bring them in as in "Bringing camera files in" below, one `--out` name per clip, by camera position and shot, never by venue:
+     ```sh
+     $B ingest check "$NOTELE_DATA/incoming/<card folder>/<file>"...
+     $B ingest "$NOTELE_DATA/incoming/<card folder>/<file>" --out "$NOTELE_DATA/real/cam1-cfpitch-001.mov"
+     ```
+   - Paste the `SHA256SUMS` line and the `MANIFEST.md` row that `ingest` prints into `testdata/real/` (camera `cam1`, the lens, `day` or `night`, the shot described, never the place), then:
+     ```sh
+     bash scripts/check-testdata.sh --require-footage
+     ```
 2. **Measure how the CF camera moves (MB-06's first real measurement).**
-   - Run `notele-tools eval camera-motion <clip>`. It needs no calibration.
+   - Run, per clip (it needs no calibration; a camera file always needs `--label`, and on deployment day it is `real`, D-076 d):
+     ```sh
+     $B eval camera-motion "$NOTELE_DATA/real/cam1-cfpitch-001.mov" --label real --out "$D/motion/cam1-cfpitch-001"
+     ```
+     About 15 minutes per 22 s of 1080p59.94 on the Mac Studio (it decodes every frame at full raster). Without a scale the rows in ft (the zoom's frame width) are listed as not measured; once step 4 has calibrated the venue, run it again with `--frame-width-ft <ft>`.
    - It reports the reframes, the zoom steps, the return-to-pitch-shot spread, the corrections during the pitch, the shake and the shimmer, and where each falls on the `SYN-BSB-OPCAM` ranges (docs/ACCEPTANCE.md §11.1).
    - It also reports how fast the light drifts against the first pitch framings over the recording (sun shadows moving, dusk, clouds), which says how fast the pre-game references go stale.
    - This is the first real number of the baseball milestone. Before it, every baseball result is labelled synthetic.
-3. **If the real motion or lighting drift falls outside a synthetic range:**
-   - widen the range in the suite manifest;
-   - re-run the sweep (`synth suite SYN-BSB --part opcam` and `eval reg`, MB-04r);
-   - record the new ranges and where registration now breaks down in a DECISIONS entry.
+3. **The range check, and if the real motion or lighting drift falls outside a synthetic range.**
+   - Judge every clip's report together:
+     ```sh
+     python3 scripts/hil/bsb-range-check.py --tools "$B" --out "$D/decision" "$D/motion/"*
+     ```
+     It prints, per clip, each `SYN-BSB-OPCAM` row inside, at the edge (beyond the range by no more than the measurement margin, which is not a range left, D-076 j) or outside, and the rows not measured with the reason. It always writes `zone.json` saying the zone is off: this tool never turns the zone on. Exit 0: no range left. Exit 1: a range left.
+   - **When a range is left** (exit 1), it writes `$D/decision/decisions-draft.md`, the draft of the DECISIONS entry: each row left, the clip, the measured value and by how much it is beyond, a proposed new range (the measured value and its margin, rounded outward), the sweep to re-run, and `<...>` for what a person fills in. Then:
+     - widen the range in `data/motion/cf-operated.toml`, the docs/ACCEPTANCE.md §11.1 row and the table restated in `crates/tools/src/synth/motion/tests.rs`, together (that test pins the model file to the table);
+     - re-run the sweep on the new range: `synth suite SYN-BSB --part opcam` (MB-03a) and `eval reg` (MB-04r). **Not yet built:** the draft says which of the two this revision has;
+     - fill in the draft, take the next free D-number on `main`, and land it in docs/DECISIONS.md with the new ranges and where registration now breaks down.
 
    Until that entry lands, the zone does not go live.
-4. **Calibrate the venue from the same clips.**
+4. **Calibrate the venue from the same clips.** **Not yet built** (MB-03a's stand-in venue and MB-04's `calibrate venue` on planes; stage 2 rehearses it):
    - Choose the reference framings from the pre-game segment (or an earlier calibration recording at the same venue). The references are never made from, or updated with, frames of the show they serve (docs/SPEC.md §18, the US 8,599,317 row).
    - Run `calibrate venue` with the baseball preset on those frames (no survey file; optional extras as priors).
    - Read the per-reference residuals and e95 maps, and the zone's availability per framing at 1.5 in and at 3 in (revised Q22: the limit is 3 in, D-078, reviewed on these numbers).
    - The venue file stays outside git.
-5. **Registration and the zone, offline, on the real clips.**
+5. **Registration and the zone, offline, on the real clips.** **Not yet built** (MB-04r's registration report and MB-05's zone; stage 2 rehearses it):
    - Run `composite` with the zone on the game segments, the T-REG report, and T-WRONG (zone) on a re-annotated sample.
    - The share of pitches with the box shown, per framing, is the go-live number for Caleb (MB-05's real rows, then MB-07).
-6. **Annotate for `REAL-ANN-BSB`** (MB-06) and fix the tuning and held-out split before anything is tuned on real frames.
+6. **Annotate for `REAL-ANN-BSB`** (MB-06) and fix the tuning and held-out split before anything is tuned on real frames. **Not yet built** for baseball (annotation with the baseball preset lands with MB-06; stage 2 rehearses it).
 
-The rehearsal runs these same commands on a synthetic stand-in, with its clips passed through the intake as if they were camera files (`scripts/hil/bsb-deploy-dryrun.sh`, MB-06p), in two stages:
-- **Stage 1, before the camera is deployed:** the stand-in is MB-06a's operated-motion render over the existing synthetic generator (`$NOTELE_DATA/synth/opcam-standin`: one clip inside every range, one outside a stated range). It rehearses steps 1 to 3: the hand-off of the recording, `ingest`, `check-testdata.sh --require-footage` on a scratch footage root, `eval camera-motion`, the range check, and the out-of-range path (the DECISIONS-entry draft, the zone kept off). It needs nothing that lands after MB-06a.
-- **Stage 2, once MB-03a, MB-04 and MB-05 exist:** the stand-in is MB-03a's `SYN-BSB-VENUES` stand-in venue (`$NOTELE_DATA/synth/SYN-BSB/stand-in`), and it rehearses steps 4 to 6 (calibration, the zone offline, annotation) before they touch the real clips.
+#### The rehearsal (`scripts/hil/bsb-deploy-dryrun.sh`, MB-06p, D-080)
+
+The rehearsal runs these same commands on a synthetic stand-in, with its clips passed through the intake as if they were camera files, in two stages:
+- **Stage 1, before the camera is deployed (built):** the stand-in is MB-06a's operated-motion render over the existing synthetic generator (`$NOTELE_DATA/synth/opcam-standin`: one clip inside every range, one outside a stated range). It rehearses steps 1 to 3: the hand-off of the recording, `ingest`, `check-testdata.sh --require-footage` on a scratch footage root, `eval camera-motion`, the range check, and the out-of-range path (the DECISIONS-entry draft, the zone kept off). It needs nothing that lands after MB-06a.
+- **Stage 2, once MB-03a, MB-04 and MB-05 exist (not yet built):** the stand-in is MB-03a's `SYN-BSB-VENUES` stand-in venue (`$NOTELE_DATA/synth/SYN-BSB/stand-in`), and it rehearses steps 4 to 6 (calibration, the zone offline, annotation) before they touch the real clips. `--stage 2` says so today and exits 3 with nothing run.
 
 Until stage 2, the real clips wait for steps 4 to 6, so recording on deployment day never waits for the build.
+
+```sh
+bash scripts/hil/bsb-deploy-dryrun.sh --stage 1 --stand-in "$NOTELE_DATA/synth/opcam-standin"
+```
+
+What stage 1 does, in the checklist's order, all of it labelled `synthetic stand-in`:
+- **Before anything big is written** it checks the host and stops at the first gap with exit 3 and a line naming what is missing and the fix, never bash's bare `command not found`: the base tools, `python3`, `ffmpeg` and `ffprobe` (looked for in Homebrew's directories when a clean shell's PATH lacks them, and said so) with FFmpeg's `libx264` and `prores_ks` encoders, the stand-in (its MANIFEST, labels and file sizes), about 5 GiB free, and a build: cargo on PATH, else rustup's `~/.cargo/env`, else Homebrew's rustup, else the binary already built only if it was built from this checkout and is newer than every source file. With `--features fileio` (the default) GStreamer's development files must be found by `pkg-config`; `--no-fileio` rehearses without `ingest`'s GStreamer decode check and says so. No step needs root; where a fix does, the line says it is Caleb's.
+- **Step 1.** Each stand-in clip is written as a camera writes it: the first as a camera card's H.264 4:2:0 8-bit MP4 at 30 Mb/s with a 90 kHz track timescale and AAC audio under `PRIVATE/M4ROOT/CLIP/`, the second as a recorder's ProRes 422 HQ MOV with PCM audio and timecode, named with a space. The folders are copied into `incoming/` as on the day and checked byte for byte; `ingest check` must accept both (the 90 kHz rate is a `note:`, the audio is ignored); `ingest` brings each in under `cam1-cfpitch-<nnn>.mov`, and its `<clip>.ingest.json` must name the camera file by its SHA-256; the printed manifest rows are filled in for a scratch manifest; `check-testdata.sh --require-footage --footage <scratch> --manifest-dir <scratch>` must pass.
+- **Step 2.** The checklist's `eval camera-motion` on each ingested clip (`--label synthetic`). Then, as developer evidence and not a checklist step, the same report on each ingested clip beside the stand-in's truth. Every range verdict must equal the stand-in clip's own report, and every range row with a measured verdict must have a judged recovery row within its bound: the camera file and the ingest did not change what the checklist measures. Per-frame accuracy above its clean-render bound prints as a FINDING, not a FAIL, up to 2x that bound; above 2x it is a FAIL (D-080 g). `--no-truth-check` skips this, about half the time.
+- **Step 3.** `bsb-range-check.py` on every clip's report: the inside clip must leave no range, the outside clip exactly the range it was made outside; the draft must be written and the zone off. The inside clip is then checked alone (no draft, exit 0), and with the truth's scale the ft rows are measured too and must still leave only the intended range.
+- **Steps 4 to 6** are printed as NOT YET BUILT; nothing is run or simulated for them.
+
+Results go to `$NOTELE_DATA/rehearsal/bsb-deploy-stage1/<UTC time>/` (`--work` elsewhere; it must be new): `rehearsal.log`, `logs/` per command, `motion/` (the reports), `decision/` (`range-check.txt`, `range-check.json`, `zone.json`, `decisions-draft.md`), `summary.json`. The camera files and ingested clips (about 2.6 GB) are deleted after a PASS unless `--keep-media` is given, and kept after anything else. It takes about 70 minutes on the Mac Studio (four 15-minute reports) and does not need the camera, the network or a GPU. On a shared host, start it like any long render (the Studio's quiet window and `disk-guard`, docs/STATUS.md "MB-06p"). Exit: 0 PASS; 1 FAIL (a step's result is not what the stand-in was made to show); 2 usage, build or step error; 3 NOT RUN (a tool, the stand-in, the space or stage 2 is missing). `scripts/hil/bsb-deploy-dryrun-selftest.py` checks the range check, the draft, the helpers and the checks before anything is written, in seconds, and runs in `ci-local.sh`.
 
 ### Bringing camera files in (M2-13a, `notele-tools ingest`)
 
