@@ -1038,6 +1038,9 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         }
     }
     prepare_root(&o.out)?;
+    // The plan first, so an interrupted run's directory is still the
+    // suite's (a rerun replaces it).
+    write_json(&o.out.join("PLAN.json"), &plan)?;
     let mut rows = Vec::new();
     let mut all_pass = true;
     let mut follow_points: Vec<FollowPoint> = Vec::new();
@@ -1246,6 +1249,11 @@ pub fn venue_json(b: &Built) -> Value {
 fn run_eval(dir: &Path, threads: usize) -> Result<Value, String> {
     use crate::eval::camera_motion::{run_clip, truth::ClipTruth, write_reports};
     let model = OpcamModel::default_model()?;
+    let threads = if threads == 0 {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        threads
+    };
     let t = ClipTruth::load(dir)?;
     let mut sink = std::io::sink();
     let r = run_clip(
@@ -1385,6 +1393,15 @@ pub fn follow_check(points: &[FollowPoint], frozen: bool) -> Value {
             "verdict": "no drift",
             "reason": "the generated drift is zero on every point (the light is frozen at the references' state or nothing changed); the check judges nothing",
             "eval_within_floor": quiet,
+            "frozen_light": frozen,
+            "thresholds": thresholds,
+            "points": pts,
+        });
+    }
+    if points.iter().filter(|p| p.eval_share.is_some()).count() < 3 {
+        return json!({
+            "verdict": "NOT JUDGED",
+            "reason": "fewer than 3 points with an eval share (a subset run): no rank correlation; the full suite has 20 lighting-axis clips and game/'s time bins",
             "frozen_light": frozen,
             "thresholds": thresholds,
             "points": pts,

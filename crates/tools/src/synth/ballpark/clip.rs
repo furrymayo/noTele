@@ -114,7 +114,8 @@ pub enum Pattern {
     /// `lighting.time_since_references_h`.
     Steady,
     /// The first `pregame` visits at game time 0 (the references' light);
-    /// visit `pregame + i` at `game_h[i]` hours (the last value repeats).
+    /// visit `pregame + i` ends at `game_h[i]` hours (the last value
+    /// repeats; it starts that long before, never before 0).
     Visits { pregame: usize, game_h: Vec<f64> },
 }
 
@@ -306,7 +307,10 @@ pub fn light_timeline(r: &Recipe, park: &Park, track: Option<&Track>) -> Timelin
                     .or(game_h.last())
                     .copied()
                     .unwrap_or(t_h);
-                segments.push((t0, g * 3600.0, false));
+                // The visit ends at its game time (never before 0), so no
+                // frame passes the axis value it stands for.
+                let t_end = starts.get(i + 1).copied().unwrap_or(track.duration_s);
+                segments.push((t0, (g * 3600.0 - (t_end - t0)).max(0.0), false));
                 wear.push(if r.fresh_chalk { 0.0 } else { GAME_WEAR });
             }
             Timeline {
