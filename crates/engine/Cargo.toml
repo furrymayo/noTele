@@ -15,6 +15,11 @@ file = ["notele-io/file"]
 # through notele-io's `ndi` backend (card M4-07; the NDI runtime is loaded at
 # run time, never vendored, D-029). Implies `file`.
 ndi = ["file", "notele-io/ndi"]
+# Qualification-only fault injection (D-075, card t_91918edb): `[fault]` in
+# the video-core configuration spins or sleeps one real-time thread once
+# when a trigger file appears. Off by default; a build without it refuses
+# `[fault]` at start-up. Never a show build.
+fault-inject = []
 
 [dependencies]
 notele-core = { path = "../core" }

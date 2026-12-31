@@ -12,10 +12,14 @@
 //! [`VcoreStatus`] (status, the mix commands and a successful select);
 //! [`body::SOURCES`] `u32 count` then `count` × (`str name, str url`) (a
 //! successful list); [`body::TEXT`] a string (the reason of a
-//! [`result::FAILED`]). Every 100 ms each client that has sent a request
-//! also gets [`crate::MsgKind::VIDEO_COUNTERS`] (newest wins): `u64 run, 16
-//! x u64 counters`.
+//! [`result::FAILED`]); [`body::RT`] an [`RtReport`] (the reply to
+//! [`command::RT_STATUS`], D-075). Every 100 ms each client that has sent
+//! a request also gets [`crate::MsgKind::VIDEO_COUNTERS`] (newest wins):
+//! `u64 run, 16 x u64 counters`. A core older than `RT_STATUS` answers it
+//! [`result::BAD_REQUEST`]; control then treats the core's RT state as
+//! unknown.
 
+use crate::rtmon::RtReport;
 use crate::status::STATUS_COUNTERS;
 use crate::wire::{Reader, WireError, Writer};
 
@@ -26,6 +30,8 @@ pub mod command {
     pub const MIX_DISABLE: u8 = 3;
     pub const LIST_SOURCES: u8 = 4;
     pub const SELECT_SOURCE: u8 = 5;
+    /// The core's RT monitor report (D-075, card t_91918edb).
+    pub const RT_STATUS: u8 = 6;
 }
 
 /// Reply results.
@@ -46,6 +52,7 @@ pub mod body {
     pub const STATUS: u8 = 1;
     pub const SOURCES: u8 = 2;
     pub const TEXT: u8 = 3;
+    pub const RT: u8 = 4;
 }
 
 /// A decoded request.
@@ -80,6 +87,8 @@ pub struct Reply {
     pub sources: Option<Vec<(String, String)>>,
     /// The reason of a `FAILED` result.
     pub text: Option<String>,
+    /// The RT report (an `RT_STATUS` reply).
+    pub rt: Option<RtReport>,
 }
 
 impl Reply {
@@ -91,6 +100,7 @@ impl Reply {
             status: None,
             sources: None,
             text: None,
+            rt: None,
         }
     }
 }
@@ -161,6 +171,8 @@ pub fn encode_reply(reply: &Reply) -> Vec<u8> {
         }
     } else if let Some(t) = &reply.text {
         w.u8(body::TEXT).str(t);
+    } else if let Some(r) = &reply.rt {
+        w.u8(body::RT).put(r);
     } else {
         w.u8(body::NONE);
     }
@@ -203,6 +215,7 @@ pub fn decode_reply(payload: &[u8]) -> Result<Reply, WireError> {
             reply.sources = Some(list);
         }
         body::TEXT => reply.text = Some(r.string()?),
+        body::RT => reply.rt = Some(r.get()?),
         tag => {
             return Err(WireError::BadTag {
                 what: "reply body",
@@ -288,6 +301,28 @@ mod tests {
         assert_eq!(decode_reply(&encode_reply(&failed)).unwrap(), failed);
         // An unknown body tag is refused.
         assert!(decode_reply(&[0, 0, 0, 1, 0, 9]).is_err());
+        let mut rt = Reply::new(5, result::OK);
+        rt.rt = Some(RtReport {
+            policy: crate::rtmon::Policy::Rtkit,
+            required: true,
+            state: crate::rtmon::State::Incomplete,
+            threads: vec![crate::rtmon::ThreadReport {
+                name: "ndir:video".to_owned(),
+                tid: 4242,
+                want: 19,
+                outcome: crate::rtmon::Outcome::Refused,
+                detail: "rtkit: refused".to_owned(),
+            }],
+            xcpu: 1,
+            transitions: 2,
+        });
+        assert_eq!(decode_reply(&encode_reply(&rt)).unwrap(), rt);
+        assert_eq!(
+            decode_request(&encode_request(6, command::RT_STATUS, None))
+                .unwrap()
+                .command,
+            command::RT_STATUS
+        );
         let cm = CountersMsg { run: 5, counters };
         assert_eq!(decode_counters(&encode_counters(&cm)).unwrap(), cm);
     }

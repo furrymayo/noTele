@@ -13,14 +13,14 @@
 //! share of its alpha that the occlusion matte applies to (`Plane`).
 
 use crate::drape::{
-    DrapeStats, DrapedOutline, EdgeKind, ShapeError, Sheet, ViewRegion, drape_outline,
-    drape_outline_on, shape_outline,
+    DrapeStats, DrapedOutline, EdgeKind, ShapeError, Sheet, ViewRegion, ViewRegionError,
+    drape_outline, drape_outline_on, shape_outline,
 };
 use crate::gpu::{
     GpuContext, GpuError, f16_to_f32, f32_bytes, f32_to_f16, frame_uniform_with, u32_bytes,
 };
 use crate::image::{ANISOTROPY, IMAGE_FORMAT, ImageStore};
-use notele_core::camera::{CameraModel, Projection};
+use notele_core::camera::{CameraModel, PixelUndistortError, Projection};
 use notele_core::field::{MAX_RAY_RANGE_M, Surface, SurfacePlane, SurfaceRef};
 use notele_core::geometry::{FieldVector, ImagePoint, ImageSize};
 use notele_core::scene::{Anchor, Graphic, GraphicId, Plane, Style};
@@ -76,6 +76,10 @@ pub enum DrawError {
     },
     /// The lens model does not cover the raster for this frame.
     NoViewRegion,
+    /// The distortion inverse failed to converge at a pixel of the view
+    /// region's boundary (card t_6f038794, D-077; not expected): the frame
+    /// is refused with the pixel, never treated as outside the lens.
+    LensNotInverted(PixelUndistortError),
     Gpu(GpuError),
 }
 
@@ -96,6 +100,7 @@ impl fmt::Display for DrawError {
             DrawError::NoViewRegion => {
                 write!(f, "lens model is not valid over the raster for this frame")
             }
+            DrawError::LensNotInverted(e) => write!(f, "view region: {e}"),
             DrawError::Gpu(e) => write!(f, "{e}"),
         }
     }
@@ -172,6 +177,11 @@ pub enum ImageSkip {
     SurfaceUnsupported,
     /// The fill rectangle is empty or not finite.
     BadRectangle,
+    /// A ground image fill on a frame whose lens the ground path's
+    /// inverse cannot certify within [`GROUND_INVERSE_TOL_PX`]
+    /// ([`ground_lens`]; card t_6f038794, D-077): left undrawn rather than
+    /// sampled at uncertain texels.
+    LensUncertified,
 }
 
 impl fmt::Display for ImageSkip {
@@ -182,6 +192,10 @@ impl fmt::Display for ImageSkip {
                 write!(f, "surface has no closed form for per-pixel sampling")
             }
             ImageSkip::BadRectangle => write!(f, "image rectangle is empty or not finite"),
+            ImageSkip::LensUncertified => write!(
+                f,
+                "the frame's lens has no inverse certified within {GROUND_INVERSE_TOL_PX} px for ground images"
+            ),
         }
     }
 }
@@ -347,6 +361,54 @@ pub(crate) fn plane_lens(cam: &CameraModel) -> Option<[f32; 2]> {
         return None;
     }
     Some([r_hi as f32, slope_min])
+}
+
+/// The ground path's inverse-lens tolerance (card t_6f038794, D-077): the
+/// shader uses an image fill's undistorted point only where its certified
+/// error, times the focal length, is at most this, px (an undistorted
+/// image-plane pixel). That is two fifths of T-LOGO's 0.05 px texel limit
+/// at most, and the bound is worst-case rounding: measured errors are a
+/// fraction of it (STATUS, t_6f038794).
+pub const GROUND_INVERSE_TOL_PX: f64 = 0.02;
+
+/// The ground path's lens bounds (`Paint::plane_lens` of a ground image
+/// item, `field.wgsl` `ground_inverse`; card t_6f038794, D-077): the plane
+/// path's `[r_hi, g'_min]` ([`plane_lens`]) and the tolerance
+/// `GROUND_INVERSE_TOL_PX / f` in undistorted normalised units, the
+/// largest `f32` at or below it. `None`, and the item is refused
+/// (`ImageSkip::LensUncertified`), when the plane path's bounds are
+/// unavailable or when the certificate's bound at an exact root (its
+/// residual-free part, largest over the raster: `g`'s evaluation error at
+/// `r_hi` and the farthest corner's distorted radius, the coordinate error
+/// at the farthest corner, over `g'_min`) exceeds half the tolerance, so
+/// a pixel of an accepted frame fails its certificate only through a
+/// residual the shader's Newton or rtsafe leaves, never by the lens alone.
+pub(crate) fn ground_lens(cam: &CameraModel) -> Option<[f32; 3]> {
+    let [r_hi, slope_min] = plane_lens(cam)?;
+    let f = cam.pose.ptz.focal_px;
+    let k = cam.pose.distortion;
+    let pp = cam.principal_point;
+    let rd_max = cam
+        .raster
+        .corners()
+        .iter()
+        .map(|c| (c.u - pp.u).hypot(c.v - pp.v) / f)
+        .fold(0.0, f64::max);
+    // f32 unit roundoff, as in the shader.
+    let u = f64::from(f32::EPSILON) / 2.0;
+    let r = f64::from(r_hi);
+    let q = r * r;
+    let size = r * (1.0 + q * (k.k1.abs() + k.k2.abs() * q));
+    // |x_d| + |y_d| <= 2 r_d at every pixel.
+    let e0 = u * ((pp.u.abs() + pp.v.abs()) / f + 6.0 * rd_max);
+    let bound = (8.0 * u * (size + rd_max) + 3.0 * e0 + 2.0 * u * rd_max) / f64::from(slope_min)
+        + 3.0 * u * r;
+    let tol_n = GROUND_INVERSE_TOL_PX / f;
+    if !(bound.is_finite() && tol_n.is_finite() && bound <= 0.5 * tol_n) {
+        return None;
+    }
+    let tol = f32_at_or_below(tol_n)?;
+    (tol > 0.0).then_some([r_hi, slope_min, tol])
 }
 
 /// The largest `f32` at or below `x` (round toward negative infinity);
@@ -838,7 +900,10 @@ impl FieldGraphicsRenderer {
                 camera: cam.raster,
             });
         }
-        let region = ViewRegion::for_frame(cam).ok_or(DrawError::NoViewRegion)?;
+        let region = ViewRegion::try_for_frame(cam).map_err(|e| match e {
+            ViewRegionError::OutsideValidRadius => DrawError::NoViewRegion,
+            ViewRegionError::NotInverted(px) => DrawError::LensNotInverted(px),
+        })?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let g = item.graphic;
@@ -1169,6 +1234,16 @@ impl FieldGraphicsRenderer {
                     stats.push(st);
                     continue;
                 };
+                // The ground path's certified inverse lens (card t_6f038794,
+                // D-077): its bounds and tolerance, or the item is refused.
+                if on.is_ground() {
+                    let Some(lens) = ground_lens(cam) else {
+                        st.image_skip = Some(ImageSkip::LensUncertified);
+                        stats.push(st);
+                        continue;
+                    };
+                    plane_rows[4] = [lens[0], lens[1], lens[2], 0.0];
+                }
                 let (s, c) = heading_rad.sin_cos();
                 fill_rows = [
                     [origin.x as f32, origin.y as f32, c as f32, s as f32],

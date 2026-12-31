@@ -41,8 +41,8 @@ pub mod show;
 mod gpu_tests;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use notele_core::ChannelId;
@@ -52,6 +52,7 @@ use notele_core::scene::SceneSnapshot;
 use notele_core::time::{FrameId, MonoNs, Stage};
 use notele_core::video::PixelLayout;
 use notele_ipc::frame_ring::InputSignal;
+use notele_ipc::rtmon::{FaultCell, RtReport};
 use notele_ipc::scene::{GateReport, RenderHealth};
 use notele_ipc::status::STATUS_COUNTERS;
 use notele_ipc::{
@@ -204,6 +205,16 @@ pub struct RunOptions {
     /// pace the input to the render).
     #[allow(clippy::type_complexity, reason = "one hook")]
     pub on_record: Option<Box<dyn FnMut(&FrameRecord) + Send>>,
+    /// The RT report control gets as `RENDER_RT` (D-075) before the
+    /// monitor's first one (`None`: none is sent unless `rt_reports` has
+    /// one).
+    pub rt_initial: Option<RtReport>,
+    /// The RT monitor's reports (on change and every second), read without
+    /// blocking at the heartbeat; the newest goes to control.
+    pub rt_reports: Option<mpsc::Receiver<RtReport>>,
+    /// A qualification fault on the frame thread (`--fault-rt`, feature
+    /// `fault-inject`; D-075): polled once per loop iteration.
+    pub rt_fault: Option<Arc<FaultCell>>,
 }
 
 impl RunOptions {
@@ -223,6 +234,9 @@ impl RunOptions {
             on_publish: None,
             matte_for: None,
             on_record: None,
+            rt_initial: None,
+            rt_reports: None,
+            rt_fault: None,
         }
     }
 }
@@ -476,6 +490,7 @@ pub fn run(
     let mut degraded = degraded::Degraded::default();
     let mut gaps = degraded::Gaps::default();
     let mut last_beat = Instant::now();
+    let mut rt_latest = opts.rt_initial.take();
     let deadline_ns = records::budget_us(Stage::LayerDeadline)
         .map(|us| u64::from(us) * 1_000)
         .ok_or("no layer deadline in the stage table")?;
@@ -487,6 +502,9 @@ pub fn run(
         if opts.frames.is_some_and(|n| summary.frames_taken >= n) {
             summary.why_stopped = "frame count reached".into();
             break;
+        }
+        if let Some(f) = &opts.rt_fault {
+            f.poll();
         }
         // Between frames: control messages, finished images, heartbeat.
         while opts
@@ -524,6 +542,14 @@ pub fn run(
                     graphics: pipeline.gates(),
                 });
                 l.health(&render_health(&summary, committed, late));
+            }
+            if let Some(rx) = &opts.rt_reports {
+                while let Ok(r) = rx.try_recv() {
+                    rt_latest = Some(r);
+                }
+            }
+            if let (Some(l), Some(r)) = (link.as_mut(), &rt_latest) {
+                l.rt(r);
             }
         }
         let Some(f) = reader.latest() else {

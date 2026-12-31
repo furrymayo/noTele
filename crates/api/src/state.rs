@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use notele_core::gate::{CutReason, GateState, GateThresholds};
 use notele_core::scene::{Graphic, GraphicId, SceneSnapshot};
+use notele_ipc::rtmon::{RtReport, State as RtState};
 use notele_ipc::scene::{GateReport, GraphicGate, ImageLoad, RenderHealth};
 use notele_ipc::vcore::VcoreStatus;
 use serde_json::{Value, json};
@@ -106,6 +107,109 @@ impl RenderView {
     }
 }
 
+/// The video core's and the render's RT monitor reports (D-075, card
+/// t_91918edb): `None` = unknown (not received: an older peer, a core that
+/// answers `RT_STATUS` with `NOT_AVAILABLE` or `BAD_REQUEST`, a render not
+/// connected). An unknown report raises no alarm and gates nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RtView {
+    pub core: Option<RtReport>,
+    pub render: Option<RtReport>,
+}
+
+impl RtView {
+    fn known(&self) -> impl Iterator<Item = (&'static str, &RtReport)> {
+        [("video core", &self.core), ("render", &self.render)]
+            .into_iter()
+            .filter_map(|(w, r)| r.as_ref().map(|r| (w, r)))
+    }
+
+    /// The channel's RT state: `incomplete` if any report is, else
+    /// `starting` if any is, else `unknown` if a report is missing, else
+    /// `complete` if any asked for anything, else `off`.
+    pub fn state(&self) -> &'static str {
+        let any = |s: RtState| self.known().any(|(_, r)| r.state == s);
+        if any(RtState::Incomplete) {
+            "incomplete"
+        } else if any(RtState::Starting) {
+            "starting"
+        } else if self.core.is_none() || self.render.is_none() {
+            "unknown"
+        } else if any(RtState::Complete) {
+            "complete"
+        } else {
+            "off"
+        }
+    }
+
+    /// The status-block code of [`RtView::state`]: 0 unknown, 1 off, 2
+    /// starting, 3 complete, 4 incomplete.
+    pub fn state_code(&self) -> u64 {
+        match self.state() {
+            "off" => 1,
+            "starting" => 2,
+            "complete" => 3,
+            "incomplete" => 4,
+            _ => 0,
+        }
+    }
+
+    /// Some known report is required.
+    pub fn required(&self) -> bool {
+        self.known().any(|(_, r)| r.required)
+    }
+
+    /// The reporters that are required and in `state`.
+    fn required_in(&self, state: RtState) -> Vec<(&'static str, &RtReport)> {
+        self.known()
+            .filter(|(_, r)| r.required && r.state == state)
+            .collect()
+    }
+
+    /// Why TAKE is held back now (the 409 code): a required reporter
+    /// incomplete (`rt_incomplete`) or starting (`rt_starting`).
+    pub fn take_block(&self) -> Option<&'static str> {
+        if !self.required_in(RtState::Incomplete).is_empty() {
+            Some("rt_incomplete")
+        } else if !self.required_in(RtState::Starting).is_empty() {
+            Some("rt_starting")
+        } else {
+            None
+        }
+    }
+
+    /// One line per incomplete reporter: who, required or not, and the
+    /// threads that lack their grant.
+    pub fn incomplete_text(&self) -> String {
+        self.known()
+            .filter(|(_, r)| r.state == RtState::Incomplete)
+            .map(|(w, r)| {
+                let bad: Vec<String> = r
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        t.outcome.is_bad() || t.outcome == notele_ipc::rtmon::Outcome::Exited
+                    })
+                    .take(4)
+                    .map(|t| {
+                        if t.detail.is_empty() {
+                            format!("{} {}", t.name, t.outcome.as_str())
+                        } else {
+                            format!("{} {} ({})", t.name, t.outcome.as_str(), t.detail)
+                        }
+                    })
+                    .collect();
+                format!(
+                    "{w}{}: {}",
+                    if r.required { " (required)" } else { "" },
+                    bad.join("; ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
 /// Why a request was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -134,6 +238,11 @@ pub enum Refusal {
         settle_ms: u64,
         error: Option<String>,
     },
+    /// A required RT report is incomplete (409 `rt_incomplete`; D-075):
+    /// which, and what lacks its grant.
+    RtIncomplete { what: String },
+    /// A required RT report is still starting (409 `rt_starting`).
+    RtStarting { who: String },
 }
 
 impl Refusal {
@@ -156,10 +265,23 @@ impl Refusal {
                 ..
             } => "gpu_unread",
             Refusal::GpuNotReady { .. } => "gpu_settling",
+            Refusal::RtIncomplete { .. } => "rt_incomplete",
+            Refusal::RtStarting { .. } => "rt_starting",
         }
     }
     pub fn message(&self) -> String {
         match self {
+            Refusal::RtIncomplete { what } => format!(
+                "RT INCOMPLETE: TAKE refused: real-time protection is required on this channel \
+                 ([rt] require, --rt-require) and not every requested thread holds its grant: \
+                 {what}. Graphics stay out until it is complete (alarm rt_incomplete; \
+                 docs/RUNBOOK.md §4)"
+            ),
+            Refusal::RtStarting { who } => format!(
+                "RT STARTING: TAKE refused: the {who}'s required real-time protection has not \
+                 settled yet (a requested thread is not seen or not registered; at most 10 s \
+                 after it starts). Wait a few seconds and press TAKE again"
+            ),
             Refusal::Revision { expected, current } => {
                 format!("if_revision {expected} but the current revision is {current}")
             }
@@ -291,6 +413,8 @@ pub struct Control {
     started_ms: u64,
     /// The GPU clock watch (card t_18ac951a); no watch = no GPU alarms.
     gpu: GpuView,
+    /// The RT reports (D-075).
+    rt: RtView,
     /// Revisions the connected render has not reported applying, oldest
     /// first, with when control made each (or, for a revision the render
     /// was found behind without a press, when that was first seen). Empty
@@ -335,6 +459,7 @@ impl Control {
             cleans: 0,
             started_ms: now_ms,
             gpu: GpuView::default(),
+            rt: RtView::default(),
             unapplied: VecDeque::new(),
             state_not_restored: None,
             state_not_saved: None,
@@ -445,6 +570,81 @@ impl Control {
         while self.render.health.len() > 512 {
             self.render.health.pop_front();
         }
+    }
+
+    /// The RT reports (D-075).
+    pub fn rt(&self) -> &RtView {
+        &self.rt
+    }
+
+    /// Records the video core's RT report (`RT_STATUS`; `None` = unknown).
+    /// Returns `true` when it took every graphic out
+    /// ([`Control::enforce_rt`]): the caller publishes the scene.
+    pub fn note_core_rt(&mut self, now_ms: u64, report: Option<RtReport>) -> bool {
+        self.note_rt(now_ms, "video core", report, |v| &mut v.core)
+    }
+
+    /// Records the render's RT report (`RENDER_RT`; `None` = unknown).
+    /// Returns as [`Control::note_core_rt`].
+    pub fn note_render_rt(&mut self, now_ms: u64, report: Option<RtReport>) -> bool {
+        self.note_rt(now_ms, "render", report, |v| &mut v.render)
+    }
+
+    /// The core's `RT_STATUS`, or its status request with a connection
+    /// error, failed: the core's RT report is unknown at once (logged
+    /// once), like a render that disconnects. A core that is gone or
+    /// restarting has no RT state; the next core reports `starting`, then
+    /// `complete`. An older core's refusal of `RT_STATUS` is unknown too.
+    /// Returns as [`Control::note_core_rt`].
+    pub fn note_core_rt_error(&mut self, now_ms: u64, e: &crate::vcore::VcoreError) -> bool {
+        if self.rt.core.take().is_some() {
+            let why = if e.is_connection() {
+                format!("the video core is not reachable: {e}")
+            } else {
+                format!("no report: {e}")
+            };
+            self.log(now_ms, "rt", format!("video core RT unknown ({why})"));
+        }
+        self.enforce_rt(now_ms)
+    }
+
+    fn note_rt(
+        &mut self,
+        now_ms: u64,
+        who: &'static str,
+        report: Option<RtReport>,
+        slot: fn(&mut RtView) -> &mut Option<RtReport>,
+    ) -> bool {
+        let before = slot(&mut self.rt).as_ref().map(|r| (r.state, r.required));
+        let after = report.as_ref().map(|r| (r.state, r.required));
+        if before != after {
+            let line = match &report {
+                Some(r) => format!("{who} RT {}: {}", r.state.as_str(), r.summary()),
+                None => format!("{who} RT unknown (no report)"),
+            };
+            self.log(now_ms, "rt", line);
+        }
+        *slot(&mut self.rt) = report;
+        self.enforce_rt(now_ms)
+    }
+
+    /// The go-live posture (D-075): while a required RT report is
+    /// incomplete nothing stays on air, so every taken graphic is taken out
+    /// (logged, a new revision). Returns `true` when it took any out.
+    /// Called on every RT report and after a restored take.
+    pub fn enforce_rt(&mut self, now_ms: u64) -> bool {
+        if self.rt.take_block() != Some("rt_incomplete") || self.taken.is_empty() {
+            return false;
+        }
+        self.taken.clear();
+        self.bump_revision(now_ms);
+        let what = self.rt.incomplete_text();
+        self.log(
+            now_ms,
+            "out",
+            format!("every graphic taken out: required real-time protection incomplete: {what}"),
+        );
+        true
     }
 
     pub fn revision(&self) -> u64 {
@@ -564,6 +764,28 @@ impl Control {
             }
             None => show.graphics.iter().map(|g| g.graphic.id).collect(),
         };
+        // Going live without the required real-time protection is refused
+        // (D-075); what is already taken changes nothing.
+        if ids.iter().any(|id| !self.taken.contains(id)) {
+            match self.rt.take_block() {
+                Some("rt_incomplete") => {
+                    return Err(Refusal::RtIncomplete {
+                        what: self.rt.incomplete_text(),
+                    });
+                }
+                Some(_) => {
+                    let who = self
+                        .rt
+                        .required_in(RtState::Starting)
+                        .iter()
+                        .map(|(w, _)| *w)
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    return Err(Refusal::RtStarting { who });
+                }
+                None => {}
+            }
+        }
         // Going live on a GPU measured too slow to carry the show is
         // refused (card t_18ac951a); a TAKE of what is already taken
         // changes nothing and is not refused.
@@ -773,6 +995,9 @@ impl Control {
         self.output = saved.output;
         self.taken = ids;
         self.bump_revision(now_ms);
+        // A restored take is not a new TAKE, but it is never on air while a
+        // required RT report is incomplete (D-075).
+        let rt_out = self.enforce_rt(now_ms);
         let what = format!(
             "restored the live state: output {}, taken {}",
             self.output.as_str(),
@@ -786,6 +1011,11 @@ impl Control {
                     .join(", ")
             }
         );
+        let what = if rt_out {
+            format!("{what}; then taken out: required real-time protection incomplete")
+        } else {
+            what
+        };
         self.log(now_ms, "state", what.clone());
         Ok(what)
     }
@@ -978,6 +1208,10 @@ impl Control {
         if !connected {
             self.render.report = None;
             self.render.health.clear();
+            // A gone render's RT report says nothing about the next one.
+            if self.rt.render.take().is_some() {
+                self.log(now_ms, "rt", "render RT unknown (disconnected)".to_owned());
+            }
         }
     }
 
@@ -1268,6 +1502,25 @@ impl Control {
                 ),
             });
         }
+        if self.rt.state() == "incomplete" {
+            let red = self.rt.take_block() == Some("rt_incomplete");
+            out.push(Alarm {
+                code: "rt_incomplete",
+                severity: if red { "red" } else { "amber" },
+                message: format!(
+                    "REAL-TIME PROTECTION INCOMPLETE: {}. {}",
+                    self.rt.incomplete_text(),
+                    if red {
+                        "It is required: TAKE is refused and every graphic was taken out until it is \
+                         complete. Restart the process named from the local session (docs/RUNBOOK.md \
+                         §4, §6)"
+                    } else {
+                        "Not required: TAKE is allowed, but a CPU-heavy job on this host can make \
+                         graphics drop out (D-075)"
+                    }
+                ),
+            });
+        }
         if let Some(why) = &self.state_not_restored {
             out.push(Alarm {
                 code: "state_not_restored",
@@ -1465,8 +1718,20 @@ impl Control {
                 "missed_window_s": MISSED_WINDOW.as_secs(),
             },
             "gpu": self.gpu_json(now_ms),
+            "rt": self.rt_json(),
             "thresholds": thresholds_json(&self.thresholds()),
             "graphics": self.graphics_json(),
+        })
+    }
+
+    /// `channel.rt` (D-075).
+    pub fn rt_json(&self) -> Value {
+        json!({
+            "state": self.rt.state(),
+            "required": self.rt.required(),
+            "take_block": self.rt.take_block(),
+            "core": self.rt.core.as_ref().map(rt_report_json),
+            "render": self.rt.render.as_ref().map(rt_report_json),
         })
     }
 
@@ -1563,6 +1828,9 @@ impl Control {
             "gpu_mem_clock_mhz": self.gpu.watch.as_ref().and(self.gpu.last.as_ref()).map(|s| s.mem_clock_mhz),
             "gpu_slow": self.gpu.slow(),
             "gpu_take_block": self.gpu_take_block(),
+            "rt_state": self.rt.state(),
+            "rt_required": self.rt.required(),
+            "rt_take_block": self.rt.take_block(),
         })
     }
 
@@ -1625,6 +1893,33 @@ impl Control {
         if let Some((p, _)) = self.render.missed_pct() {
             s.push_str(&format!("notele_render_missed_pct {}\n", round1(p)));
         }
+        s.push_str(&format!("notele_rt_state {}\n", self.rt.state_code()));
+        s.push_str(&format!(
+            "notele_rt_take_blocked {}\n",
+            u8::from(self.rt.take_block().is_some())
+        ));
+        for (who, r) in [("core", &self.rt.core), ("render", &self.rt.render)] {
+            if let Some(r) = r {
+                let code = match r.state {
+                    RtState::Off => 1,
+                    RtState::Starting => 2,
+                    RtState::Complete => 3,
+                    RtState::Incomplete => 4,
+                };
+                s.push_str(&format!(
+                    "notele_rt_process_state{{process=\"{who}\"}} {code}\n"
+                ));
+                s.push_str(&format!(
+                    "notele_rt_required{{process=\"{who}\"}} {}\n",
+                    u8::from(r.required)
+                ));
+                s.push_str(&format!("notele_rt_xcpu{{process=\"{who}\"}} {}\n", r.xcpu));
+                s.push_str(&format!(
+                    "notele_rt_transitions{{process=\"{who}\"}} {}\n",
+                    r.transitions
+                ));
+            }
+        }
         if self.gpu.watch.is_some() {
             s.push_str(&format!("notele_gpu_slow {}\n", u8::from(self.gpu.slow())));
             s.push_str(&format!(
@@ -1637,6 +1932,24 @@ impl Control {
         }
         s
     }
+}
+
+/// One RT report as `channel.rt.core` / `.render` show it.
+pub fn rt_report_json(r: &RtReport) -> Value {
+    json!({
+        "policy": r.policy.as_str(),
+        "required": r.required,
+        "state": r.state.as_str(),
+        "threads": r.threads.iter().map(|t| json!({
+            "name": t.name,
+            "tid": t.tid,
+            "want": t.want,
+            "outcome": t.outcome.as_str(),
+            "detail": t.detail,
+        })).collect::<Vec<_>>(),
+        "xcpu": r.xcpu,
+        "transitions": r.transitions,
+    })
 }
 
 /// One decimal, for percentages in JSON.
@@ -2487,5 +2800,369 @@ pub(crate) mod tests {
         assert_eq!(c.events().len(), EVENT_LOG_MAX);
         let last = c.events().back().unwrap().seq;
         assert_eq!(c.events_json(last - 1).as_array().unwrap().len(), 1);
+    }
+
+    fn rt_report(state: notele_ipc::rtmon::State, required: bool) -> RtReport {
+        use notele_ipc::rtmon::{Outcome, Policy, ThreadReport};
+        RtReport {
+            policy: Policy::Rtkit,
+            required,
+            state,
+            threads: vec![ThreadReport {
+                name: "ndir:video".into(),
+                tid: 501,
+                want: 19,
+                outcome: match state {
+                    notele_ipc::rtmon::State::Incomplete => Outcome::Refused,
+                    notele_ipc::rtmon::State::Starting => Outcome::Pending,
+                    _ => Outcome::Granted,
+                },
+                detail: "rtkit: refused".into(),
+            }],
+            xcpu: 0,
+            transitions: 1,
+        }
+    }
+
+    fn alarm<'a>(a: &'a [Alarm], code: &str) -> Option<&'a Alarm> {
+        a.iter().find(|x| x.code == code)
+    }
+
+    /// D-075's go-live posture: a required report incomplete raises the
+    /// red alarm, refuses TAKE with 409 rt_incomplete and takes out what
+    /// is taken; once complete, TAKE is allowed and the alarm clears.
+    #[test]
+    fn a_required_incomplete_report_refuses_take_and_takes_out() {
+        use notele_ipc::rtmon::State as S;
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        assert_eq!(c.take(2, Some(GraphicId(1001)), None), Ok(true));
+        let rev = c.revision();
+        assert!(c.note_core_rt(3, Some(rt_report(S::Incomplete, true))));
+        assert!(c.taken().is_empty(), "taken out");
+        assert_eq!(c.revision(), rev + 1);
+        assert!(!c.snapshot().graphics.iter().any(|g| g.taken));
+        assert!(
+            c.events()
+                .iter()
+                .any(|e| e.kind == "out" && e.message.contains("real-time protection incomplete")),
+            "{:?}",
+            c.events()
+        );
+        let a = c.alarms(4);
+        let al = alarm(&a, "rt_incomplete").unwrap();
+        assert_eq!(al.severity, "red");
+        assert!(
+            al.message
+                .contains("video core (required): ndir:video refused"),
+            "{}",
+            al.message
+        );
+        let e = c.take(5, Some(GraphicId(1001)), None).unwrap_err();
+        assert_eq!((e.status(), e.code()), (409, "rt_incomplete"));
+        assert!(
+            e.message().contains("ndir:video refused"),
+            "{}",
+            e.message()
+        );
+        assert_eq!(c.rt_json()["take_block"], "rt_incomplete");
+        assert_eq!(c.rt_json()["state"], "incomplete");
+        assert_eq!(c.rt_json()["core"]["threads"][0]["outcome"], "refused");
+        assert_eq!(c.health_json(5)["rt_take_block"], "rt_incomplete");
+        assert_eq!(c.health_json(5)["status"], "alarm");
+        assert!(c.metrics_text(5).contains("notele_rt_state 4\n"));
+        assert!(
+            c.metrics_text(5)
+                .contains("notele_rt_process_state{process=\"core\"} 4\n")
+        );
+        assert_eq!(c.rt().state_code(), 4);
+        // OUT and CLEAN are never refused.
+        assert_eq!(c.out(6, None, None), Ok(false));
+        // Complete again: TAKE allowed (the render still unknown: no gate).
+        assert!(!c.note_core_rt(7, Some(rt_report(S::Complete, true))));
+        assert!(alarm(&c.alarms(8), "rt_incomplete").is_none());
+        assert_eq!(c.take(8, Some(GraphicId(1001)), None), Ok(true));
+        assert_eq!(c.rt().state(), "unknown");
+        // The render's required report incomplete takes it out again.
+        assert!(c.note_render_rt(9, Some(rt_report(S::Incomplete, true))));
+        assert!(c.taken().is_empty());
+        let a = c.alarms(10);
+        assert!(
+            alarm(&a, "rt_incomplete")
+                .unwrap()
+                .message
+                .contains("render (required)")
+        );
+    }
+
+    /// Not required: amber, TAKE allowed, nothing taken out.
+    #[test]
+    fn a_not_required_incomplete_report_is_amber_and_allows_take() {
+        use notele_ipc::rtmon::State as S;
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        assert!(!c.note_core_rt(2, Some(rt_report(S::Incomplete, false))));
+        assert_eq!(c.take(3, Some(GraphicId(1001)), None), Ok(true));
+        assert!(!c.note_core_rt(4, Some(rt_report(S::Incomplete, false))));
+        assert_eq!(c.taken().len(), 1);
+        let a = c.alarms(5);
+        assert_eq!(alarm(&a, "rt_incomplete").unwrap().severity, "amber");
+        assert_eq!(c.rt_json()["take_block"], Value::Null);
+        assert_eq!(c.rt_json()["required"], false);
+    }
+
+    /// A required reporter starting: TAKE refused with rt_starting, no
+    /// alarm, nothing taken out; what is taken stays.
+    #[test]
+    fn a_required_starting_report_refuses_take_without_an_alarm() {
+        use notele_ipc::rtmon::State as S;
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        assert_eq!(c.take(2, Some(GraphicId(1001)), None), Ok(true));
+        assert!(!c.note_render_rt(3, Some(rt_report(S::Starting, true))));
+        assert_eq!(c.taken().len(), 1);
+        let e = c.take(4, Some(GraphicId(1002)), None).unwrap_err();
+        assert_eq!((e.status(), e.code()), (409, "rt_starting"));
+        assert!(e.message().contains("render's required"), "{}", e.message());
+        // Already taken: no change, not refused.
+        assert_eq!(c.take(5, Some(GraphicId(1001)), None), Ok(false));
+        assert!(alarm(&c.alarms(6), "rt_incomplete").is_none());
+        assert_eq!(c.rt_json()["take_block"], "rt_starting");
+    }
+
+    /// Unknown reports (an older peer, no render) gate nothing; a render
+    /// disconnect clears the render's report.
+    #[test]
+    fn unknown_reports_gate_nothing_and_a_disconnect_clears_the_render_report() {
+        use notele_ipc::rtmon::State as S;
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        assert_eq!(c.rt().state(), "unknown");
+        assert_eq!(c.rt_json()["core"], Value::Null);
+        assert!(!c.note_core_rt(2, None));
+        assert_eq!(c.take(3, Some(GraphicId(1001)), None), Ok(true));
+        assert!(alarm(&c.alarms(3), "rt_incomplete").is_none());
+        c.note_render_connected(4, true);
+        assert!(!c.note_render_rt(5, Some(rt_report(S::Starting, true))));
+        assert_eq!(
+            c.take(6, Some(GraphicId(1002)), None).map_err(|e| e.code()),
+            Err("rt_starting")
+        );
+        c.note_render_connected(7, false);
+        assert_eq!(c.rt().render, None);
+        assert!(
+            c.events()
+                .iter()
+                .any(|e| e.message == "render RT unknown (disconnected)")
+        );
+        assert_eq!(c.take(8, Some(GraphicId(1002)), None), Ok(true));
+        // Both off: off, no gate.
+        c.note_core_rt(9, Some(RtReport::off()));
+        c.note_render_rt(9, Some(RtReport::off()));
+        assert_eq!((c.rt().state(), c.rt().state_code()), ("off", 1));
+        c.note_core_rt(10, Some(rt_report(S::Complete, true)));
+        assert_eq!(c.rt().state(), "complete");
+    }
+
+    /// A restored take is not a new TAKE, but a required incomplete report
+    /// takes it out: at once when the report is already known, else when
+    /// the report arrives.
+    #[test]
+    fn a_restored_take_is_taken_out_by_a_required_incomplete_report() {
+        use crate::live::{LiveState, SavedShow};
+        use notele_ipc::rtmon::State as S;
+        let saved = LiveState {
+            show: Some(SavedShow {
+                name: "Test".into(),
+                digest: [7; 32],
+            }),
+            taken: vec![1001],
+            output: OutputMode::Normal,
+        };
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.restore_live(2, &saved).unwrap();
+        assert_eq!(c.taken().len(), 1);
+        assert!(c.note_core_rt(3, Some(rt_report(S::Incomplete, true))));
+        assert!(c.taken().is_empty());
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(rt_report(S::Incomplete, true)));
+        let what = c.restore_live(3, &saved).unwrap();
+        assert!(c.taken().is_empty(), "{what}");
+        assert!(what.contains("then taken out"), "{what}");
+    }
+
+    /// A core that is gone or restarting (its request fails with a
+    /// connection error) has no RT state: unknown at once, logged once;
+    /// the new core then reports starting, then complete.
+    #[test]
+    fn a_core_connection_failure_makes_its_rt_report_unknown() {
+        use crate::vcore::VcoreError;
+        use notele_ipc::rtmon::State as S;
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(rt_report(S::Complete, true)));
+        assert!(c.rt().core.is_some());
+        assert!(!c.note_core_rt_error(3, &VcoreError::Io("peer closed the connection".into())));
+        assert_eq!(c.rt().core, None, "a dead core's report is not kept");
+        c.note_core_rt_error(4, &VcoreError::Connect("no socket".into()));
+        let gone: Vec<&Event> = c
+            .events()
+            .iter()
+            .filter(|e| e.kind == "rt" && e.message.starts_with("video core RT unknown"))
+            .collect();
+        assert_eq!(gone.len(), 1, "{:?}", c.events());
+        assert!(
+            gone[0].message.contains("not reachable"),
+            "{}",
+            gone[0].message
+        );
+        // The restarted core: starting (TAKE held), then complete.
+        c.note_core_rt(5, Some(rt_report(S::Starting, true)));
+        assert_eq!(
+            c.take(6, Some(GraphicId(1001)), None).map_err(|e| e.code()),
+            Err("rt_starting")
+        );
+        c.note_core_rt(7, Some(rt_report(S::Complete, true)));
+        assert_eq!(c.take(8, Some(GraphicId(1001)), None), Ok(true));
+        // A refusal by an older core is unknown too.
+        assert!(!c.note_core_rt_error(9, &VcoreError::BadRequest));
+        assert_eq!(c.rt().core, None);
+    }
+
+    /// F1 (PR #59 re-review), end to end through the real monitor and
+    /// `Control::note_core_rt`: a refused input thread then a failed
+    /// thread listing (`EMFILE`), and a demoted own thread whose
+    /// scheduling read-back fails, keep TAKE refused (`rt_incomplete`) and
+    /// every graphic out. Positive controls: the input thread really ending
+    /// lets TAKE through; a read-back that works shows the loss and keeps
+    /// TAKE refused until the regrant.
+    #[test]
+    fn a_failed_rt_observation_keeps_take_refused() {
+        use notele_ipc::rtkit::Task;
+        use notele_ipc::rtmon::fake::FakeRt;
+        use notele_ipc::rtmon::{
+            Monitor, MonitorConfig, OwnReg, OwnSpec, PERIOD, Policy, RETRY_AFTER, RtSys,
+        };
+        use std::sync::OnceLock;
+        const PID: u64 = 100;
+        let cfg = MonitorConfig {
+            prefix: "notele-video",
+            thread_name: "notele-rtw".into(),
+            policy: Policy::Rtkit,
+            required: true,
+            own: ["notele-cap", "notele-mix", "notele-out"]
+                .iter()
+                .map(|n| OwnSpec {
+                    name: (*n).into(),
+                    want: 20,
+                })
+                .collect(),
+            external: vec!["ndir:video".into()],
+            external_want: 19,
+            fault: None,
+        };
+        let setup = || {
+            let fake = FakeRt::new(PID);
+            let regs: Vec<OnceLock<OwnReg>> = (0..3u64)
+                .map(|i| {
+                    let tid = 201 + i;
+                    fake.with(|s| {
+                        s.tasks.push(Task {
+                            tid,
+                            name: ["notele-cap", "notele-mix", "notele-out"][i as usize].into(),
+                            policy: 0,
+                        });
+                        s.sched.insert(tid, (2, 20));
+                    });
+                    let l = OnceLock::new();
+                    let _ = l.set(OwnReg {
+                        tid,
+                        sched_ok: true,
+                        others_ok: true,
+                        detail: "rtkit rr ok".into(),
+                    });
+                    l
+                })
+                .collect();
+            fake.spawn(501, "ndir:video");
+            let m = Monitor::new(cfg.clone(), PID, Some(101), fake.now());
+            (fake, regs, m)
+        };
+
+        // 1: refused, then the listing fails.
+        let (fake, regs, mut m) = setup();
+        fake.with(|s| {
+            s.refuse.insert(501);
+        });
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), Some("rt_incomplete"));
+        fake.with(|s| s.tasks_error = Some(24));
+        for t in 0..10u64 {
+            fake.advance(PERIOD);
+            c.note_core_rt(3 + t, Some(m.pass(&*fake, &regs).clone()));
+            assert_eq!(c.rt().take_block(), Some("rt_incomplete"), "pass {t}");
+        }
+        let e = c.take(20, Some(GraphicId(1001)), None).unwrap_err();
+        assert_eq!((e.status(), e.code()), (409, "rt_incomplete"));
+        assert!(
+            e.message().contains("ndir:video refused"),
+            "{}",
+            e.message()
+        );
+        // Positive control: the listing works and the thread really ended.
+        fake.with(|s| s.tasks_error = None);
+        fake.end(501);
+        fake.advance(PERIOD);
+        c.note_core_rt(21, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), None);
+        assert_eq!(c.take(22, Some(GraphicId(1001)), None), Ok(true));
+
+        // 2: a granted own thread demoted, its read-back failing.
+        let (fake, regs, mut m) = setup();
+        let mut c = Control::new(0);
+        c.load_show(1, show(), None).unwrap();
+        c.note_core_rt(2, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), None);
+        assert_eq!(c.take(3, Some(GraphicId(1001)), None), Ok(true));
+        fake.with(|s| {
+            s.sched.insert(202, (0, 0));
+            s.sched_error.insert(202, 5);
+        });
+        fake.advance(PERIOD);
+        let r = m.pass(&*fake, &regs).clone();
+        assert!(
+            r.threads
+                .iter()
+                .any(|t| t.tid == 202 && t.outcome == notele_ipc::rtmon::Outcome::Unverified),
+            "{r:?}"
+        );
+        assert!(c.note_core_rt(4, Some(r)), "taken out");
+        assert!(c.taken().is_empty());
+        assert_eq!(c.rt().take_block(), Some("rt_incomplete"));
+        let e = c.take(5, Some(GraphicId(1001)), None).unwrap_err();
+        assert!(
+            e.message().contains("notele-mix unverified"),
+            "{}",
+            e.message()
+        );
+        // Positive control: the read works and shows the loss.
+        fake.with(|s| s.sched_error.clear());
+        fake.advance(PERIOD);
+        let r = m.pass(&*fake, &regs).clone();
+        assert!(
+            r.threads
+                .iter()
+                .any(|t| t.tid == 202 && t.outcome == notele_ipc::rtmon::Outcome::Lost),
+            "{r:?}"
+        );
+        c.note_core_rt(6, Some(r));
+        assert_eq!(c.rt().take_block(), Some("rt_incomplete"));
+        fake.advance(RETRY_AFTER);
+        c.note_core_rt(7, Some(m.pass(&*fake, &regs).clone()));
+        assert_eq!(c.rt().take_block(), None, "regranted");
     }
 }

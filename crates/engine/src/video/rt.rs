@@ -17,6 +17,8 @@ use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use notele_ipc::rtmon::RtSys;
+
 use super::config::{RtConfig, RtPolicy};
 
 thread_local! {
@@ -91,36 +93,56 @@ impl fmt::Display for RtOutcome {
 /// The outcome of [`apply_rt`] on one thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtSetup {
+    /// The scheduling policy: `SCHED_FIFO` directly, or `SCHED_RR` through
+    /// `rtkit` (D-075); [`RtSetup::sched`] says which was asked for.
     pub fifo: RtOutcome,
     pub pin: RtOutcome,
     pub lock_memory: RtOutcome,
+    /// What `fifo` was asked for with.
+    pub sched: RtPolicy,
 }
 
 impl RtSetup {
     /// `true` when every requested setting was applied.
     pub fn all_satisfied(&self) -> bool {
-        self.fifo.is_satisfied() && self.pin.is_satisfied() && self.lock_memory.is_satisfied()
+        self.fifo.is_satisfied() && self.others_satisfied()
+    }
+
+    /// `true` when the pin and the memory lock were applied (or not asked).
+    pub fn others_satisfied(&self) -> bool {
+        self.pin.is_satisfied() && self.lock_memory.is_satisfied()
     }
 }
 
 impl fmt::Display for RtSetup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sched = match self.sched {
+            RtPolicy::None | RtPolicy::Fifo => "fifo",
+            RtPolicy::Rtkit => "rtkit rr",
+        };
         write!(
             f,
-            "fifo {}; pin {}; lock_memory {}",
+            "{sched} {}; pin {}; lock_memory {}",
             self.fifo, self.pin, self.lock_memory
         )
     }
 }
 
 /// Applies the `[rt]` settings to the calling thread: `SCHED_FIFO` at the
-/// configured priority, CPU pinning, and `mlockall` at most once per process
-/// (every later caller sees the first outcome). Nothing here panics; the
-/// caller decides whether a refusal is fatal (`rt.require`).
-pub fn apply_rt(cfg: &RtConfig) -> RtSetup {
+/// configured priority (or `SCHED_RR` through `rtkit`, D-075), CPU pinning,
+/// and `mlockall` at most once per process (every later caller sees the
+/// first outcome). The `rtkit` request goes through `sys` (the host, or a
+/// test's fake). Nothing here panics; the caller decides what a refusal
+/// does (`rt.require`, D-035 and D-075).
+pub fn apply_rt(cfg: &RtConfig, sys: &dyn RtSys) -> RtSetup {
     let fifo = match cfg.policy {
         RtPolicy::None => RtOutcome::NotRequested,
         RtPolicy::Fifo => RtOutcome::from_result(notele_ipc::set_thread_fifo(cfg.priority)),
+        RtPolicy::Rtkit => RtOutcome::from_result(
+            u32::try_from(cfg.priority)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+                .and_then(|p| sys.make_current_realtime(p)),
+        ),
     };
     let pin = if cfg.cpus.is_empty() {
         RtOutcome::NotRequested
@@ -138,6 +160,7 @@ pub fn apply_rt(cfg: &RtConfig) -> RtSetup {
         fifo,
         pin,
         lock_memory,
+        sched: cfg.policy,
     }
 }
 
@@ -171,14 +194,16 @@ mod tests {
             cpus: Vec::new(),
             lock_memory: false,
             require: true,
+            input_threads: Vec::new(),
         };
-        let s = apply_rt(&cfg);
+        let s = apply_rt(&cfg, &notele_ipc::rtmon::OsRt);
         assert_eq!(
             s,
             RtSetup {
                 fifo: RtOutcome::NotRequested,
                 pin: RtOutcome::NotRequested,
                 lock_memory: RtOutcome::NotRequested,
+                sched: RtPolicy::None,
             }
         );
         assert!(s.all_satisfied());
@@ -199,8 +224,11 @@ mod tests {
             cpus: vec![0],
             lock_memory: false,
             require: false,
+            input_threads: Vec::new(),
         };
-        let s = std::thread::spawn(move || apply_rt(&cfg)).join().unwrap();
+        let s = std::thread::spawn(move || apply_rt(&cfg, &notele_ipc::rtmon::OsRt))
+            .join()
+            .unwrap();
         for o in [&s.fifo, &s.pin] {
             assert!(
                 matches!(
@@ -216,6 +244,17 @@ mod tests {
             assert!(!s.all_satisfied());
         }
         assert_eq!(s.lock_memory, RtOutcome::NotRequested);
+        let rr = RtSetup {
+            fifo: RtOutcome::Denied("rtkit: no system bus".into()),
+            pin: RtOutcome::NotRequested,
+            lock_memory: RtOutcome::NotRequested,
+            sched: RtPolicy::Rtkit,
+        };
+        assert_eq!(
+            rr.to_string(),
+            "rtkit rr denied: rtkit: no system bus; pin not requested; lock_memory not requested"
+        );
+        assert!(!rr.all_satisfied());
         assert_eq!(
             RtOutcome::from_result(Err(io::Error::from_raw_os_error(1))).to_string(),
             format!("denied: {}", io::Error::from_raw_os_error(1))
