@@ -44,6 +44,7 @@
 
 pub mod clip;
 pub mod model;
+pub mod realise;
 pub mod shimmer;
 pub mod similarity;
 pub mod track;
@@ -238,9 +239,58 @@ pub struct ClipPlan {
     pub axis: String,
     pub level: Option<u32>,
     pub seed: u64,
+    /// The values asked for (the level, mid, `--param`).
+    pub requested: OpcamModel,
+    /// The values the clip is made with ([`realise::realise`]).
     pub model: OpcamModel,
-    /// For the stand-in: the range the clip is meant to leave.
+    /// Parameters the plan adjustments leave alone: the swept axis's and
+    /// every `--param`.
+    pub protected: Vec<String>,
+    /// The plan adjustments made (`requested` to `model`).
+    pub adjustments: Vec<Value>,
+    /// The ranges the clip is meant to leave: every parameter whose
+    /// requested value is outside its range (the stand-in's shake, a
+    /// `--param` beyond a range), comma-separated.
     pub intended_outside: Option<String>,
+}
+
+impl ClipPlan {
+    /// A plan of `requested` with `protected` parameters, its values
+    /// realised.
+    pub fn new(
+        path: String,
+        axis: String,
+        level: Option<u32>,
+        seed: u64,
+        requested: OpcamModel,
+        protected: Vec<String>,
+    ) -> Result<ClipPlan, String> {
+        let (model, adjustments) =
+            realise::realise(&requested, &protected).map_err(|e| format!("{e} (clip {path})"))?;
+        let left: Vec<String> = ranges_left(&requested).into_iter().map(|r| r.0).collect();
+        Ok(ClipPlan {
+            path,
+            axis,
+            level,
+            seed,
+            requested,
+            model,
+            protected,
+            adjustments,
+            intended_outside: (!left.is_empty()).then(|| left.join(",")),
+        })
+    }
+}
+
+/// The parameters given with `--param`.
+fn param_overrides(m: &OpcamModel) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (k, _) in &m.overrides {
+        if m.param(k).is_some() && !out.contains(k) {
+            out.push(k.clone());
+        }
+    }
+    out
 }
 
 /// A clip's seed: FNV-1a 64 of `<seed>/<position>`.
@@ -298,14 +348,14 @@ pub fn sweep_plans(
                     p.value = p.worst();
                 }
             }
-            plans.push(ClipPlan {
-                path: "joint-worst".into(),
-                axis: axis.clone(),
-                level: None,
-                seed: clip_seed(seed, "joint-worst"),
+            plans.push(ClipPlan::new(
+                "joint-worst".into(),
+                axis.clone(),
+                None,
+                clip_seed(seed, "joint-worst"),
                 model,
-                intended_outside: None,
-            });
+                param_overrides(m),
+            )?);
             continue;
         }
         let keys: Vec<String> = if MOTION_GROUPS.contains(&axis.as_str()) {
@@ -322,20 +372,26 @@ pub fn sweep_plans(
                 MOTION_GROUPS.join(", ")
             ));
         };
+        let mut protected = keys.clone();
+        for k in param_overrides(m) {
+            if !protected.contains(&k) {
+                protected.push(k);
+            }
+        }
         for &k in levels {
             let mut model = base.clone();
             for key in &keys {
                 let v = model.param(key).map_or(0.0, |p| p.level(k));
                 model.set_value(key, v)?;
             }
-            plans.push(ClipPlan {
-                path: format!("{axis}/L{k}"),
-                axis: axis.clone(),
-                level: Some(k),
-                seed: clip_seed(seed, &format!("{axis}/L{k}")),
+            plans.push(ClipPlan::new(
+                format!("{axis}/L{k}"),
+                axis.clone(),
+                Some(k),
+                clip_seed(seed, &format!("{axis}/L{k}")),
                 model,
-                intended_outside: None,
-            });
+                protected.clone(),
+            )?);
         }
     }
     Ok(plans)
@@ -360,23 +416,24 @@ pub fn stand_in_plans(m: &OpcamModel, seed: u64) -> Result<Vec<ClipPlan>, String
         .ok_or("synth motion: no shake.amplitude_px")?;
     outside.set_value("shake.amplitude_px", STAND_IN_SHAKE_FACTOR * top)?;
     let s = clip_seed(seed, "stand-in");
+    let protected = param_overrides(m);
     Ok(vec![
-        ClipPlan {
-            path: "inside".into(),
-            axis: "stand-in".into(),
-            level: None,
-            seed: s,
-            model: inside,
-            intended_outside: None,
-        },
-        ClipPlan {
-            path: "outside-shake".into(),
-            axis: "stand-in".into(),
-            level: None,
-            seed: s,
-            model: outside,
-            intended_outside: Some("shake.amplitude_px".into()),
-        },
+        ClipPlan::new(
+            "inside".into(),
+            "stand-in".into(),
+            None,
+            s,
+            inside,
+            protected.clone(),
+        )?,
+        ClipPlan::new(
+            "outside-shake".into(),
+            "stand-in".into(),
+            None,
+            s,
+            outside,
+            protected,
+        )?,
     ])
 }
 
@@ -462,34 +519,60 @@ fn prepare_root(out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
-/// The `opcam.extra` block of a clip's `clip.json`.
+/// The `opcam.extra` block of a clip's `clip.json`: `outside` lists the
+/// values outside their range; with plan adjustments, the requested values
+/// and the adjustments too (absent otherwise, so an unadjusted clip keeps
+/// its bytes).
 fn clip_extra(kind: &str, p: &ClipPlan) -> Value {
-    if kind == "single" {
-        return json!({ "kind": kind, "outside": outside_json(&p.model) });
+    let mut v = if kind == "single" {
+        json!({ "kind": kind, "outside": outside_json(&p.model) })
+    } else {
+        json!({
+            "kind": kind,
+            "axis": p.axis,
+            "level": p.level,
+            "inside_every_range": ranges_left(&p.model).is_empty(),
+            "outside": outside_json(&p.model),
+        })
+    };
+    if !p.adjustments.is_empty() {
+        v["requested"] = p.requested.values_json();
+        v["adjustments"] = Value::Array(p.adjustments.clone());
+        v["protected"] = json!(p.protected);
     }
-    json!({
-        "kind": kind,
-        "axis": p.axis,
-        "level": p.level,
-        "inside_every_range": ranges_left(&p.model).is_empty(),
-        "outside": outside_json(&p.model),
-    })
+    v
 }
 
-/// A clip's record in `PLAN.json`.
-fn plan_json(p: &ClipPlan) -> Value {
-    let left = ranges_left(&p.model);
+/// A clip's record in `PLAN.json` and the MANIFEST from its built track:
+/// requested and realised values, every adjustment (the plan's, then the
+/// draws'), every realised statistic against its range, and
+/// `inside_every_range` from those statistics.
+fn plan_record(p: &ClipPlan, track: &track::Track) -> Value {
+    let stats = realise::realised(&p.model, track);
+    let outside: Vec<Value> = stats
+        .iter()
+        .filter(|r| !r.inside())
+        .map(realise::Realised::to_json)
+        .collect();
+    let adjustments: Vec<Value> = p
+        .adjustments
+        .iter()
+        .cloned()
+        .chain(track.adjustments.iter().cloned())
+        .collect();
     json!({
         "path": p.path,
         "axis": p.axis,
         "level": p.level,
         "seed": p.seed,
         "label": clip::LABEL,
-        "requested": p.model.values_json(),
+        "requested": p.requested.values_json(),
         "realised": p.model.values_json(),
-        "adjustments": [],
-        "inside_every_range": left.is_empty(),
-        "outside": outside_json(&p.model),
+        "protected": p.protected,
+        "adjustments": adjustments,
+        "realised_statistics": stats.iter().map(realise::Realised::to_json).collect::<Vec<_>>(),
+        "inside_every_range": outside.is_empty(),
+        "outside": outside,
         "intended_outside": p.intended_outside,
     })
 }
@@ -510,7 +593,7 @@ fn main_plan_only(
     let mut clips = Vec::new();
     let mut all_inside = true;
     for p in plans {
-        clip::plan_clip(
+        let track = clip::plan_clip(
             &a.out.join(&p.path),
             &p.model,
             p.seed,
@@ -519,7 +602,7 @@ fn main_plan_only(
             sport,
             &clip_extra(kind, p),
         )?;
-        let rec = plan_json(p);
+        let rec = plan_record(p, &track);
         if p.intended_outside.is_none() && rec["inside_every_range"] != true {
             all_inside = false;
             eprintln!(
@@ -571,30 +654,29 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let plans = match (&a.sweep, a.stand_in) {
         (Some(axes), _) => sweep_plans(&m, axes, &a.levels, a.seed)?,
         (None, true) => stand_in_plans(&m, a.seed)?,
-        (None, false) if a.plan_only => {
-            let p = ClipPlan {
-                path: String::new(),
-                axis: "single".into(),
-                level: None,
-                seed: a.seed,
-                model: m.clone(),
-                intended_outside: None,
-            };
-            let raster = a.raster.unwrap_or(ImageSize::HD_1080);
-            return main_plan_only(&a, "single", &[p], raster, &sport);
-        }
         (None, false) => {
+            let p = ClipPlan::new(
+                String::new(),
+                "single".into(),
+                None,
+                a.seed,
+                m.clone(),
+                param_overrides(&m),
+            )?;
             let raster = a.raster.unwrap_or(ImageSize::HD_1080);
+            if a.plan_only {
+                return main_plan_only(&a, "single", &[p], raster, &sport);
+            }
             let r = clip::render_clip(
                 &a.out,
-                &m,
+                &p.model,
                 a.seed,
                 raster,
                 a.occluders,
                 a.threads,
                 true,
                 &sport,
-                &json!({ "kind": "single", "outside": outside_json(&m) }),
+                &clip_extra("single", &p),
                 &mut log,
             )?;
             return Ok(r.passes());
@@ -617,7 +699,6 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     let mut all_pass = true;
     for p in &plans {
         let dir = a.out.join(&p.path);
-        let left = ranges_left(&p.model);
         let extra = clip_extra(kind, p);
         let r = clip::render_clip(
             &dir,
@@ -632,6 +713,8 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             &mut log,
         )?;
         all_pass &= r.passes();
+        let track = track::Track::build(&p.model, p.seed, raster)?;
+        let rec = plan_record(p, &track);
         clips.push(json!({
             "path": p.path,
             "axis": p.axis,
@@ -639,8 +722,12 @@ pub fn main(args: &[String]) -> Result<bool, String> {
             "seed": p.seed,
             "label": clip::LABEL,
             "values": p.model.values_json(),
-            "inside_every_range": left.is_empty(),
-            "outside": outside_json(&p.model),
+            "requested": rec["requested"],
+            "protected": rec["protected"],
+            "adjustments": rec["adjustments"],
+            "realised_statistics": rec["realised_statistics"],
+            "inside_every_range": rec["inside_every_range"],
+            "outside": rec["outside"],
             "intended_outside": p.intended_outside,
             "frames": r.frames,
             "pass": r.passes(),
@@ -659,6 +746,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         "seed_rule": "a clip's seed is the FNV-1a 64 of the text <seed>/<axis>/L<k> (<seed>/joint-worst; both stand-in clips <seed>/stand-in)",
         "levels": a.levels,
         "level_rule": "level k sets a parameter (or every parameter of a group axis) to lo + k / 4 * (hi - lo); every other rendered parameter is at mid unless given with --param; joint-worst puts every rendered parameter at its worst end; --sweep all is every rendered parameter one at a time in model file order, then joint-worst",
+        "adjustment_rule": "every clip of a sweep level and of joint-worst has every realised value inside every range: w is clamped to [lo sqrt(step), hi / sqrt(step)]; the rate is a cap: when pi drift / (2 rate) exceeds the delivery, (a) the delivery is lengthened up to its top, (b) the rate raised up to its top, (c) the drift lowered to 2 rate delivery / pi, never on a protected parameter (the swept axis's and every --param; joint-worst protects none), else refused; after the draws (no draw added, removed or reordered) a return's width is clamped into the width range, a creep that would leave it has its sign flipped, and the return spreads' sample sigmas, the shake's RMS and the shimmer's RMS, length and frequency are scaled into their ranges when the draws leave them; nothing is adjusted on a parameter whose value is outside its range (intended_outside); each clip's adjustments and realised statistics are listed",
         "raster": { "width": raster.width, "height": raster.height },
         "units": "pixel quantities are 1080p-equivalent px",
         "occluders": a.occluders,

@@ -117,7 +117,7 @@ fn sweep_levels_joint_worst_and_seeds() {
         crate::synth::hash::fnv1a64(b"7/shake/L1")
     );
     let worst = plans.iter().find(|p| p.axis == "joint-worst").unwrap();
-    for q in &worst.model.params {
+    for q in &worst.requested.params {
         if q.rendered() {
             assert_eq!(q.value, q.worst(), "{}", q.key());
         } else {
@@ -125,7 +125,7 @@ fn sweep_levels_joint_worst_and_seeds() {
         }
     }
     assert_eq!(worst.model.value("shimmer.correlation_px"), 20.0);
-    assert_eq!(worst.model.value("corrections.delivery_s"), 1.0);
+    assert_eq!(worst.requested.value("corrections.delivery_s"), 1.0);
     // One parameter as its own axis; others at mid; --param values kept.
     let mut short = m.clone();
     short
@@ -191,13 +191,21 @@ fn track_timeline_framings_corrections_and_returns() {
         assert!((c.creep.abs() - 0.005).abs() < 1e-15);
     }
     assert_eq!(t.returns.len(), 2, "batters x (pitches - 1)");
-    // A move that cannot fit the delivery at the rate is clamped to it.
+    // The rate is a cap: a move that cannot fit the delivery at the rate is
+    // refused by the track, and the plan makes it fit (D-076 n).
     let mut slow = m.clone();
     slow.set_value("corrections.rate_px_s", 5.0).unwrap();
-    let ts = Track::build(&slow, 3, ImageSize::HD_1080).unwrap();
+    assert!(Track::build(&slow, 3, ImageSize::HD_1080).is_err());
+    let (fit, adj) = super::realise::realise(&slow, &["corrections.rate_px_s".into()]).unwrap();
+    assert_eq!(fit.value("corrections.delivery_s"), 2.0);
+    assert!(
+        (fit.value("corrections.drift_px") - 2.0 * 5.0 * 2.0 / std::f64::consts::PI).abs() < 1e-12
+    );
+    assert_eq!(adj.len(), 2);
+    let ts = Track::build(&fit, 3, ImageSize::HD_1080).unwrap();
     let c = ts.segs.iter().find_map(|s| s.correction).unwrap();
-    assert!((c.move_s - 1.5).abs() < 1e-12);
-    assert!((c.peak_px_s - std::f64::consts::PI * 15.0 / 3.0).abs() < 1e-9);
+    assert!((c.move_s - 2.0).abs() < 1e-12);
+    assert!((c.peak_px_s - 5.0).abs() < 1e-9);
     // Draws are a function of the seed only.
     assert_eq!(Track::build(&m, 3, ImageSize::HD_1080).unwrap(), t);
     assert_ne!(
@@ -329,7 +337,8 @@ fn tiny_model() -> OpcamModel {
         ("timeline.pitches_per_batter", "1"),
         ("timeline.lead_in_s", "0.02"),
         ("timeline.reframe_s", "0.05"),
-        ("corrections.delivery_s", "0.03"),
+        ("corrections.delivery_s", "0.05"),
+        ("corrections.drift_px", "0.5"),
     ] {
         m.apply_override(k, v).unwrap();
     }
@@ -461,10 +470,12 @@ fn sweep_all_is_every_rendered_parameter_one_at_a_time() {
             assert_eq!(plan.axis, *key);
             assert_eq!(plan.path, format!("{key}/L{k}"));
             assert_eq!(plan.seed, clip_seed(1, &format!("{key}/L{k}")));
+            // The values asked for, before the plan adjustments (D-076 n),
+            // which may then move a coupled parameter (a width, the rate).
             let want = base.param(key).unwrap().level(k);
-            assert_eq!(plan.model.value(key), want, "{}", plan.path);
+            assert_eq!(plan.requested.value(key), want, "{}", plan.path);
             let differ: Vec<String> = plan
-                .model
+                .requested
                 .params
                 .iter()
                 .zip(&base.params)
@@ -480,4 +491,220 @@ fn sweep_all_is_every_rendered_parameter_one_at_a_time() {
         }
     }
     assert_eq!(plans[75].axis, "joint-worst");
+}
+
+/// Every group axis, as named axes.
+fn group_axes() -> Vec<String> {
+    super::model::MOTION_GROUPS
+        .iter()
+        .map(|g| (*g).to_owned())
+        .collect()
+}
+
+/// Every plan of `--sweep all` (76) and of every group axis has every
+/// realised value inside every rendered range (D-076 n): the widths of
+/// every hold over its creep, offsets, rate, drift, delivery, creep, the
+/// realised shake and shimmer RMS, length and frequency, and the return
+/// spreads' sample sigmas.
+#[test]
+fn every_sweep_and_joint_worst_clip_is_inside_every_range() {
+    let m = model();
+    let half = ImageSize {
+        width: 960,
+        height: 540,
+    };
+    let mut plans = sweep_plans(&m, &["all".to_owned()], &[0, 1, 2, 3, 4], 1).unwrap();
+    plans.extend(sweep_plans(&m, &group_axes(), &[0, 1, 2, 3, 4], 1).unwrap());
+    let mut bad = Vec::new();
+    let mut checked = 0;
+    for p in &plans {
+        assert!(p.intended_outside.is_none(), "{}", p.path);
+        let t = Track::build(&p.model, p.seed, half).unwrap();
+        for r in super::realise::realised(&p.model, &t) {
+            checked += 1;
+            if !r.inside() {
+                bad.push(format!(
+                    "{}: {} ({}) = {} outside {}..{}",
+                    p.path, r.key, r.statistic, r.value, r.lo, r.hi
+                ));
+            }
+        }
+    }
+    assert!(checked > 76 * 20, "{checked}");
+    assert!(bad.is_empty(), "{} outside:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// The realised statistics are what they say: the shimmer's analytic RMS
+/// against a dense direct sum, its length and frequency against the modes.
+#[test]
+fn realised_shimmer_statistics_match_direct_evaluation() {
+    let s = Shimmer::draw(&mut draw_stream(4, 9), 1.2, 60.0, 2.0);
+    let frames = 30u32;
+    let (mut sq, mut n) = (0.0, 0usize);
+    for f in 0..frames {
+        let t = crate::synth::shot::frame_time_s(f);
+        for j in 0..36 {
+            for i in 0..64 {
+                let d = s.at(15.0 + 30.0 * f64::from(i), 15.0 + 30.0 * f64::from(j), t);
+                sq += d[0] * d[0] + d[1] * d[1];
+                n += 1;
+            }
+        }
+    }
+    let direct = (sq / n as f64).sqrt();
+    let exact = super::realise::shimmer_rms(&s, frames);
+    assert!(
+        (exact - direct).abs() < 0.01 * direct,
+        "{exact} vs {direct}"
+    );
+    assert!((super::realise::shimmer_length(&s) - 60.0).abs() < 0.15 * 60.0);
+    assert!((super::realise::shimmer_frequency(&s) - 2.0).abs() < 0.05);
+}
+
+/// The plan adjustments of the card (D-076 n), by value.
+#[test]
+fn plan_adjustments_make_the_rate_a_cap_and_clamp_the_widths() {
+    let m = model();
+    let one = |axis: &str, k: u32| {
+        sweep_plans(&m, &[axis.to_owned()], &[k], 1)
+            .unwrap()
+            .remove(0)
+    };
+    let jw = one("joint-worst", 0);
+    let (pi, close) = (std::f64::consts::PI, |a: f64, b: f64| (a - b).abs() < 1e-9);
+    assert_eq!(jw.model.value("corrections.drift_px"), 30.0);
+    assert_eq!(jw.model.value("corrections.rate_px_s"), 40.0);
+    assert!(close(
+        jw.model.value("corrections.delivery_s"),
+        pi * 30.0 / 80.0
+    ));
+    let t = Track::build(&jw.model, jw.seed, ImageSize::HD_1080).unwrap();
+    assert!(close(t.nominal[0].width_ft, 35.0) && close(t.nominal[1].width_ft, 17.5));
+    assert!(jw.protected.is_empty());
+    // drift L4: delivery to its top, then the rate raised.
+    let d4 = one("corrections.drift_px", 4);
+    assert_eq!(d4.model.value("corrections.drift_px"), 30.0);
+    assert_eq!(d4.model.value("corrections.delivery_s"), 2.0);
+    assert!(close(
+        d4.model.value("corrections.rate_px_s"),
+        pi * 30.0 / 4.0
+    ));
+    // rate L0 and L1: delivery to its top, then the drift lowered.
+    let r0 = one("corrections.rate_px_s", 0);
+    assert_eq!(r0.model.value("corrections.rate_px_s"), 0.0);
+    assert_eq!(r0.model.value("corrections.delivery_s"), 2.0);
+    assert_eq!(r0.model.value("corrections.drift_px"), 0.0);
+    let r1 = one("corrections.rate_px_s", 1);
+    assert_eq!(r1.model.value("corrections.delivery_s"), 2.0);
+    assert!(close(r1.model.value("corrections.drift_px"), 40.0 / pi));
+    // delivery L0 (1 s): the rate raised.
+    let l0 = one("corrections.delivery_s", 0);
+    assert_eq!(l0.model.value("corrections.delivery_s"), 1.0);
+    assert!(close(
+        l0.model.value("corrections.rate_px_s"),
+        pi * 15.0 / 2.0
+    ));
+    // Widths: L0 gives a 12 ft narrowest framing, L4 a 35 ft widest.
+    for (k, h, want) in [(0, 1, 12.0), (4, 0, 35.0)] {
+        let w = one("zoom.frame_width_ft", k);
+        let t = Track::build(&w.model, w.seed, ImageSize::HD_1080).unwrap();
+        assert!(close(t.nominal[h].width_ft, want), "L{k}");
+        assert_eq!(
+            w.requested.value("zoom.frame_width_ft"),
+            m.param("zoom.frame_width_ft").unwrap().level(k)
+        );
+        assert_eq!(w.adjustments.len(), 1);
+    }
+    // A mid clip needs nothing; a protected combination that cannot fit
+    // is refused.
+    assert!(one("shake.amplitude_px", 2).adjustments.is_empty());
+    let mut stuck = m.clone();
+    for (k, v) in [
+        ("corrections.drift_px", "30"),
+        ("corrections.rate_px_s", "10"),
+        ("corrections.delivery_s", "1"),
+    ] {
+        stuck.apply_override(k, v).unwrap();
+    }
+    let e = sweep_plans(&stuck, &["shake.amplitude_px".to_owned()], &[2], 1).unwrap_err();
+    assert!(e.contains("refusing"), "{e}");
+}
+
+/// The track of every clip that needs no adjustment is byte for byte the
+/// track b5d2eb5 built (checksums of the track JSON taken there): the
+/// adjustments consume no draws. The stand-in's two clips are among them.
+#[test]
+fn unadjusted_tracks_are_unchanged_from_before_the_adjustments() {
+    let m = model();
+    let h = |t: &Track| {
+        format!(
+            "{:016x}",
+            crate::synth::hash::fnv1a64(serde_json::to_string(&t.to_json()).unwrap().as_bytes())
+        )
+    };
+    for (p, want) in stand_in_plans(&m, 1)
+        .unwrap()
+        .iter()
+        .zip(["4cdbcfd5c1a0499e", "a05c375a0ac4d50d"])
+    {
+        assert!(p.adjustments.is_empty(), "{}", p.path);
+        let t = Track::build(&p.model, p.seed, ImageSize::HD_1080).unwrap();
+        assert!(t.adjustments.is_empty(), "{}", p.path);
+        assert_eq!(h(&t), want, "stand-in {}", p.path);
+    }
+    let before = [
+        ("reframe/L0", "94c5959c9b2db1f6"),
+        ("reframe/L1", "5979a0a28480f587"),
+        ("reframe/L2", "e47bb1e0e754bc82"),
+        ("reframe/L3", "2f041f7f17648e9b"),
+        ("reframe/L4", "c8ca07f86f50818c"),
+        ("zoom/L0", "14f63402eb9e1e0d"),
+        ("zoom/L1", "a2b2aa2c294d1e2e"),
+        ("zoom/L2", "9220c67a4e49d2bd"),
+        ("zoom/L3", "3f4a7ea8ecce5256"),
+        ("zoom/L4", "b61cd94a6432dc8d"),
+        ("return/L0", "83d66468bd84b62a"),
+        ("return/L1", "66ae80e71f44d69d"),
+        ("return/L2", "cb31b575f63c791c"),
+        ("return/L3", "f730b68ad71d4062"),
+        ("return/L4", "a14ad83280a3beb2"),
+        ("corrections/L0", "7a4780233e973527"),
+        ("corrections/L1", "55bfb60483b0f430"),
+        ("corrections/L2", "56d13981c1213fb5"),
+        ("corrections/L3", "2ecee5ef0983ff9e"),
+        ("corrections/L4", "26d14b1420e988ff"),
+        ("shake/L0", "eae51555579bb2fc"),
+        ("shake/L1", "5aaa41b42db85f62"),
+        ("shake/L2", "42fdbd7950c472ab"),
+        ("shake/L3", "e6e32681d21d471d"),
+        ("shake/L4", "447db1df76c8ea09"),
+        ("shimmer/L0", "a9bb68ccf41f33f3"),
+        ("shimmer/L1", "4661c5f5addab969"),
+        ("shimmer/L2", "6a356580e7fd0f17"),
+        ("shimmer/L3", "67d0a8d42f0645b6"),
+        ("shimmer/L4", "64022f715fa654f4"),
+        ("joint-worst", "b27f625b3d54fe9b"),
+    ];
+    let half = ImageSize {
+        width: 960,
+        height: 540,
+    };
+    let mut axes = group_axes();
+    axes.push("joint-worst".into());
+    let (mut same, mut adjusted) = (0, 0);
+    for p in sweep_plans(&m, &axes, &[0, 1, 2, 3, 4], 1).unwrap() {
+        let t = Track::build(&p.model, p.seed, half).unwrap();
+        let want = before.iter().find(|b| b.0 == p.path).unwrap().1;
+        if p.adjustments.is_empty() && t.adjustments.is_empty() {
+            assert_eq!(h(&t), want, "{}", p.path);
+            same += 1;
+        } else {
+            assert_ne!(h(&t), want, "{}", p.path);
+            adjusted += 1;
+        }
+    }
+    assert!(
+        same >= 10 && adjusted >= 1,
+        "{same} same, {adjusted} adjusted"
+    );
 }

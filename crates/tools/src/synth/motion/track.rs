@@ -14,9 +14,14 @@
 //! ([`draw_stream`]), in a fixed order whatever the values: shake phases,
 //! then per delivery (direction, start, creep sign), then per excursion
 //! (side, pan, tilt, zoom). The shimmer field has its own stream. Neither
-//! touches the legacy generator's streams.
+//! touches the legacy generator's streams. Every draw is taken before any
+//! is applied, so the adjustments of [`super::realise`] (a return's width
+//! clamped, a creep sign flipped, a realised statistic scaled into its
+//! range) never change what is drawn; each is recorded in the track's
+//! `adjustments`.
 
 use super::model::OpcamModel;
+use super::realise::{self, INSIDE_REL_EPS, range, value_inside};
 use super::shimmer::Shimmer;
 use crate::synth::hash;
 use crate::synth::shot::frame_time_s;
@@ -391,6 +396,27 @@ pub struct Track {
     pub shimmer: Option<Shimmer>,
     pub cut: Option<Cut>,
     pub duration_s: f64,
+    /// The draw adjustments made (empty for most clips), as recorded.
+    pub adjustments: Vec<Value>,
+}
+
+/// One delivery's draws, in the stream's order.
+struct PitchDraw {
+    dir: f64,
+    u: f64,
+    sign: f64,
+    side: f64,
+    g: [f64; 3],
+}
+
+/// The factor that brings a realised `value` down to `hi` (1 when it is
+/// not above).
+fn cap(value: f64, hi: f64) -> f64 {
+    if value > hi && value > 0.0 {
+        hi / value
+    } else {
+        1.0
+    }
 }
 
 /// `[R, L]` index of a handedness.
@@ -427,15 +453,11 @@ impl Track {
                 *p = std::f64::consts::TAU * rng.unit();
             }
         }
-        let shake = Shake {
-            amplitude_px: v("shake.amplitude_px").max(0.0),
-            frequency_hz: v("shake.frequency_hz"),
-            phases,
-        };
         let delivery = v("corrections.delivery_s");
         if delivery.is_nan() || delivery <= 0.0 {
             return Err("synth motion: corrections.delivery_s must be > 0".into());
         }
+        let mut adjustments = Vec::new();
         let (drift, rate, creep) = (
             v("corrections.drift_px").max(0.0),
             v("corrections.rate_px_s").max(0.0),
@@ -462,6 +484,69 @@ impl Track {
                 m.num("events.whip.hold_s"),
             )
         });
+
+        // The rate is a cap (realise.rs): the move must fit the delivery.
+        let move_s = if rate > 0.0 && drift > 0.0 {
+            let need = PI * drift / (2.0 * rate);
+            if need > delivery * (1.0 + INSIDE_REL_EPS) {
+                return Err(format!(
+                    "synth motion: a drift of {drift} px at the rate cap {rate} px/s needs {need} s, longer than the {delivery} s delivery (the plan adjusts this; see realise.rs)"
+                ));
+            }
+            need.min(delivery)
+        } else if drift > 0.0 {
+            return Err(format!(
+                "synth motion: a drift of {drift} px with a rate cap of 0 px/s (the plan adjusts this; see realise.rs)"
+            ));
+        } else {
+            delivery
+        };
+        let draws: Vec<PitchDraw> = (0..batters.len() * ppb)
+            .map(|_| {
+                let dir = std::f64::consts::TAU * rng.unit();
+                let u = rng.unit();
+                let sign = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+                let side = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+                let g = [gaussian(&mut rng), gaussian(&mut rng), gaussian(&mut rng)];
+                PitchDraw {
+                    dir,
+                    u,
+                    sign,
+                    side,
+                    g,
+                }
+            })
+            .collect();
+        // The return spreads' sample sigmas over this clip's returns, scaled
+        // to the range's top when the draws exceed it.
+        let raw: Vec<(f64, f64, f64)> = draws
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % ppb + 1 < ppb)
+            .map(|(_, d)| (s_pt * d.g[0], s_pt * d.g[1], (s_z * d.g[2]).max(-0.5)))
+            .collect();
+        let (mut k_pt, mut k_z) = (1.0, 1.0);
+        if let Some((pt, z)) = realise::return_sigmas(&raw) {
+            for (key, val, k) in [
+                ("return.spread_pan_tilt_fw", pt, &mut k_pt),
+                ("return.spread_zoom", z, &mut k_z),
+            ] {
+                if value_inside(m, key) {
+                    *k = cap(val, range(m, key).1);
+                    if *k != 1.0 {
+                        adjustments.push(json!({
+                            "key": key,
+                            "requested": val,
+                            "realised": val * *k,
+                            "reason": "the returns' sample sigma exceeded the range's top; every return's draw scaled by the same factor",
+                            "factor": *k,
+                        }));
+                    }
+                }
+            }
+        }
+        let clamp_widths = value_inside(m, "zoom.frame_width_ft");
+        let (w_lo, w_hi) = range(m, "zoom.frame_width_ft");
 
         let mut segs = Vec::new();
         let mut returns = Vec::new();
@@ -501,18 +586,27 @@ impl Track {
                 cur = target;
             }
             for p in 0..ppb {
-                let dir = std::f64::consts::TAU * rng.unit();
-                let u = rng.unit();
-                let sign = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
-                let move_s = if rate > 0.0 && drift > 0.0 {
-                    (PI * drift / (2.0 * rate)).min(delivery)
-                } else {
-                    delivery
-                };
+                let d = &draws[pitch];
+                let mut sign = d.sign;
+                // A creep that would take the hold outside the width range
+                // runs the other way.
+                if clamp_widths {
+                    let end = cur.width_ft * (1.0 + sign * creep);
+                    if end > w_hi || end < w_lo {
+                        sign = -sign;
+                        adjustments.push(json!({
+                            "key": "corrections.zoom_creep",
+                            "pitch": pitch,
+                            "requested": d.sign * creep,
+                            "realised": sign * creep,
+                            "reason": format!("the delivery's creep would take its width from {} to {end} ft, outside {w_lo} to {w_hi} ft; its sign flipped", cur.width_ft),
+                        }));
+                    }
+                }
                 let c = Correction {
-                    dir_rad: dir,
+                    dir_rad: d.dir,
                     drift_px: drift,
-                    move_t0: t + u * (delivery - move_s),
+                    move_t0: t + d.u * (delivery - move_s),
                     move_s,
                     peak_px_s: PI * drift / (2.0 * move_s),
                     creep: sign * creep,
@@ -576,26 +670,39 @@ impl Track {
                 }
                 // Side, then pan, tilt and zoom offsets: drawn for every
                 // delivery so the stream does not depend on the timeline.
-                let side = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
-                let (gx, gy, gz) = (gaussian(&mut rng), gaussian(&mut rng), gaussian(&mut rng));
+                let side = d.side;
+                let [gx, gy, gz] = d.g;
                 if p + 1 < ppb {
                     let out = Framing {
                         h_ft: cur.h_ft + side * aside * cur.width_ft,
                         v_ft: cur.v_ft,
                         width_ft: cur.width_ft * wider,
                     };
-                    let draw = ReturnDraw {
+                    let mut draw = ReturnDraw {
                         pitch,
                         side,
-                        dx_fw: s_pt * gx,
-                        dy_fw: s_pt * gy,
-                        zoom: (s_z * gz).max(-0.5),
+                        dx_fw: s_pt * gx * k_pt,
+                        dy_fw: s_pt * gy * k_pt,
+                        zoom: (s_z * gz).max(-0.5) * k_z,
                         t_land: t + out_s + hold_s + back_s,
                     };
+                    let mut width_ft = cur.width_ft * (1.0 + draw.zoom);
+                    if clamp_widths && (width_ft > w_hi || width_ft < w_lo) {
+                        let c = width_ft.clamp(w_lo, w_hi);
+                        adjustments.push(json!({
+                            "key": "return.spread_zoom",
+                            "pitch": pitch,
+                            "requested": draw.zoom,
+                            "realised": c / cur.width_ft - 1.0,
+                            "reason": format!("the return's width {width_ft} ft clamped into {w_lo} to {w_hi} ft"),
+                        }));
+                        draw.zoom = c / cur.width_ft - 1.0;
+                        width_ft = c;
+                    }
                     let landed = Framing {
                         h_ft: cur.h_ft + draw.dx_fw * cur.width_ft,
                         v_ft: cur.v_ft - draw.dy_fw * cur.width_ft,
-                        width_ft: cur.width_ft * (1.0 + draw.zoom),
+                        width_ft,
                     };
                     push(
                         &mut segs,
@@ -656,15 +763,36 @@ impl Track {
         } else {
             None
         };
+        let frames = (t / dt + 1e-9).floor() as u32 + 1;
+        let mut shake = Shake {
+            amplitude_px: v("shake.amplitude_px").max(0.0),
+            frequency_hz: v("shake.frequency_hz"),
+            phases,
+        };
+        if value_inside(m, "shake.amplitude_px") {
+            let rms = realise::shake_rms(&shake, frames);
+            let k = cap(rms, range(m, "shake.amplitude_px").1);
+            if k != 1.0 {
+                adjustments.push(json!({
+                    "key": "shake.amplitude_px",
+                    "requested": shake.amplitude_px,
+                    "realised": shake.amplitude_px * k,
+                    "reason": format!("the shake's RMS over the clip's frames, {rms} px, exceeded the range's top; amplitude scaled by {k}"),
+                }));
+                shake.amplitude_px *= k;
+            }
+        }
         let shimmer = {
             let d = v("shimmer.displacement_px");
             (d > 0.0).then(|| {
-                Shimmer::draw(
+                let mut s = Shimmer::draw(
                     &mut draw_stream(seed, SHIMMER_STREAM),
                     d,
                     v("shimmer.correlation_px"),
                     v("shimmer.frequency_hz"),
-                )
+                );
+                adjust_shimmer(m, &mut s, frames, &mut adjustments);
+                s
             })
         };
         Ok(Track {
@@ -678,6 +806,7 @@ impl Track {
             shimmer,
             cut,
             duration_s: t,
+            adjustments,
         })
     }
 
@@ -754,8 +883,18 @@ impl Track {
         CameraModel::from_profile(mount.clone(), lens, self.geometry.ptz(f, self.scale()))
     }
 
-    /// The clip-level record (`clip.json`): every realised draw.
+    /// The clip-level record (`clip.json`): every realised draw (and the
+    /// draw adjustments, only when there are any, so a clip without keeps
+    /// its bytes).
     pub fn to_json(&self) -> Value {
+        let mut v = self.record();
+        if !self.adjustments.is_empty() {
+            v["adjustments"] = Value::Array(self.adjustments.clone());
+        }
+        v
+    }
+
+    fn record(&self) -> Value {
         json!({
             "geometry": self.geometry.to_json(),
             "raster": { "width": self.raster.width, "height": self.raster.height },
@@ -807,5 +946,60 @@ impl Track {
                 "pan_ft": c.pan_ft,
             })),
         })
+    }
+}
+
+/// The shimmer's realised length and frequency into their ranges, then its
+/// RMS down to the range's top (each only for a parameter inside its
+/// range, and only when the draws leave it).
+fn adjust_shimmer(m: &OpcamModel, s: &mut Shimmer, frames: u32, adj: &mut Vec<Value>) {
+    if value_inside(m, "shimmer.correlation_px") {
+        let (lo, hi) = range(m, "shimmer.correlation_px");
+        let l = realise::shimmer_length(s);
+        let target = l.clamp(lo, hi);
+        if target != l {
+            // k ~ 1 / L.
+            let k = l / target;
+            for md in s.modes.iter_mut().flatten() {
+                md.kx *= k;
+                md.ky *= k;
+            }
+            adj.push(json!({
+                "key": "shimmer.correlation_px",
+                "requested": l,
+                "realised": realise::shimmer_length(s),
+                "reason": format!("the modes' realised length sqrt(2 / mean |k|^2) left {lo} to {hi} px; wave vectors scaled by {k}"),
+            }));
+        }
+    }
+    if value_inside(m, "shimmer.frequency_hz") {
+        let (lo, hi) = range(m, "shimmer.frequency_hz");
+        let f = realise::shimmer_frequency(s);
+        let target = f.clamp(lo, hi);
+        if target != f && f > 0.0 {
+            let k = target / f;
+            for md in s.modes.iter_mut().flatten() {
+                md.omega *= k;
+            }
+            adj.push(json!({
+                "key": "shimmer.frequency_hz",
+                "requested": f,
+                "realised": realise::shimmer_frequency(s),
+                "reason": format!("the modes' mean frequency left {lo} to {hi} Hz; frequencies scaled by {k}"),
+            }));
+        }
+    }
+    if value_inside(m, "shimmer.displacement_px") {
+        let rms = realise::shimmer_rms(s, frames);
+        let k = cap(rms, range(m, "shimmer.displacement_px").1);
+        if k != 1.0 {
+            adj.push(json!({
+                "key": "shimmer.displacement_px",
+                "requested": s.displacement_px,
+                "realised": s.displacement_px * k,
+                "reason": format!("the field's RMS over the frame and the clip's frames, {rms} px, exceeded the range's top; displacement scaled by {k}"),
+            }));
+            s.displacement_px *= k;
+        }
     }
 }

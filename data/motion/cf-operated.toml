@@ -21,6 +21,12 @@
 # to lo + k / 4 * (hi - lo); `joint-worst` sets every swept parameter to its worst
 # end. `judged = false` marks a parameter that has a range but no row of its own in
 # the report's range check. `rendered_by` marks a row this card does not render.
+#
+# Every clip of a sweep level and of joint-worst has every realised value inside
+# every range (D-076 n): the generator adjusts coupled values (the definitions below
+# say how) after the draws, never on a parameter whose value is outside its range
+# (only the stand-in's `outside-shake` or a `--param` beyond a range leaves one), and
+# records the requested and realised values and every adjustment.
 
 [model]
 name = "cf-operated"
@@ -136,7 +142,7 @@ mid = 23.5
 value = 23.5
 worst = "hi"
 row = "Zoom between batters and at-bats: frame width at the plate, 12 to 35 ft"
-definition = "w, the geometric mean of the two framings' widths: the left-handed framing is w / sqrt(step) wide and the right-handed one w * sqrt(step). The report gives every framing's width and judges this range on the narrowest and the widest framing, so a level with w * sqrt(step) > 35 ft or w / sqrt(step) < 12 ft is reported outside it by design. Worst end hi: the widest framings have the fewest pixels per ft and reach beyond the turf."
+definition = "w, the geometric mean of the two framings' widths: the left-handed framing is w / sqrt(step) wide and the right-handed one w * sqrt(step). The generator clamps w to [lo * sqrt(step), hi / sqrt(step)] so both framings lie in lo to hi (requested and realised w recorded: level 0 gives a 12 ft narrowest framing, level 4 a 35 ft widest), clamps a return's width into lo to hi, and flips the sign of a delivery's creep that would take it outside; the excursion is not a framing and is not judged. The report judges this range on the narrowest and the widest batter's framing. Worst end hi: the widest framings have the fewest pixels per ft and reach beyond the turf."
 
 [param.zoom.step]
 unit = "ratio"
@@ -157,7 +163,7 @@ mid = 2.5
 value = 2.5
 worst = "hi"
 row = "Return to the pitch shot: spread of pan and tilt about the last framing (sigma), 0 to 5 % of frame width"
-definition = "each return lands at the batter's last framing (where the previous delivery hold ended) plus independent Gaussian pan and tilt offsets of this sigma (a random walk); the realised draws are in the ground truth"
+definition = "each return lands at the batter's last framing (where the previous delivery hold ended) plus independent Gaussian pan and tilt offsets of this sigma (a random walk); when the clip's returns' sample sigma sqrt(mean((dx^2 + dy^2) / 2)) exceeds hi every return's offsets are scaled down to it; the realised draws are in the ground truth"
 
 [param.return.spread_zoom]
 unit = "%"
@@ -167,7 +173,7 @@ mid = 2.5
 value = 2.5
 worst = "hi"
 row = "Return to the pitch shot: spread of zoom (sigma), 0 to 5 %"
-definition = "the return's width is the last framing's times (1 + e), e Gaussian with this sigma"
+definition = "the return's width is the last framing's times (1 + e), e Gaussian with this sigma (at least -0.5); when the returns' sample sigma sqrt(mean(e^2)) exceeds hi every e is scaled down to it, and a width outside zoom.frame_width_ft's range is clamped into it"
 
 # ---- corrections during the pitch ----------------------------------------
 [param.corrections.drift_px]
@@ -189,7 +195,7 @@ value = 1.5
 worst = "lo"
 judged = false
 row = "Corrections during the pitch: the 1 to 2 s delivery of the drift row"
-definition = "length of each delivery hold; the report gives every hold's length and judges the drift, rate and creep rows. Worst end lo: the same drift in less time"
+definition = "length of each delivery hold (lengthened, up to hi, when the move does not fit it: see rate_px_s); the report gives every hold's length and judges the drift, rate and creep rows. Worst end lo: the same drift in less time"
 
 [param.corrections.rate_px_s]
 unit = "px/s"
@@ -199,7 +205,7 @@ mid = 20.0
 value = 20.0
 worst = "hi"
 row = "Corrections during the pitch: rate, up to 40 px/s"
-definition = "the move's peak speed: it lasts T = pi * drift / (2 * rate); when T would exceed the delivery (or rate is 0) T is the delivery and the realised peak speed pi * drift / (2 * T) is recorded; the move starts at a drawn time inside the delivery"
+definition = "a cap on the move's peak speed: the move lasts T = pi * drift / (2 * rate) and starts at a drawn time inside the delivery. When T would exceed the delivery the generator, in order and only while the move still does not fit, (a) lengthens the delivery up to its range's hi, (b) raises the rate up to its range's hi so the move fits, (c) lowers the drift to 2 * rate * delivery / pi, never changing a protected parameter (the swept axis's and every --param; joint-worst protects none), else refuses the combination; rate 0 is a cap of 0 (drift 0). Requested and realised values are recorded"
 
 [param.corrections.zoom_creep]
 unit = "%"
@@ -209,7 +215,7 @@ mid = 0.5
 value = 0.5
 worst = "hi"
 row = "Corrections during the pitch: zoom creep, up to 1 %"
-definition = "the width changes by this share, linearly over each delivery hold, sign drawn per hold"
+definition = "the width changes by this share, linearly over each delivery hold, sign drawn per hold (flipped when the drawn sign would take the hold outside zoom.frame_width_ft's range)"
 
 # ---- long-lens shake -----------------------------------------------------
 [param.shake.amplitude_px]
@@ -220,7 +226,7 @@ mid = 1.5
 value = 1.5
 worst = "hi"
 row = "Long-lens shake: amplitude, 0 to 3 px RMS"
-definition = "continuous over the whole clip: per image axis three sinusoids at 0.9 f, f and 1.1 f, each of amplitude A / sqrt(3), phases drawn per axis and sinusoid, so the total 2D RMS over a long clip is A; applied as an aim offset"
+definition = "continuous over the whole clip: per image axis three sinusoids at 0.9 f, f and 1.1 f, each of amplitude A / sqrt(3), phases drawn per axis and sinusoid, so the total 2D RMS over a long clip is A (when the RMS over the clip's frames exceeds hi the amplitude is scaled down to it); applied as an aim offset"
 
 [param.shake.frequency_hz]
 unit = "Hz"
@@ -230,7 +236,7 @@ mid = 8.0
 value = 8.0
 worst = "hi"
 row = "Long-lens shake: frequency, 1 to 15 Hz"
-definition = "f, the centre of the three sinusoids"
+definition = "f, the centre of the three equal sinusoids and their power-weighted centroid"
 
 # ---- heat shimmer --------------------------------------------------------
 [param.shimmer.displacement_px]
@@ -241,7 +247,7 @@ mid = 0.75
 value = 0.75
 worst = "hi"
 row = "Heat shimmer (day): local displacement, 0 to 1.5 px RMS"
-definition = "a local, time-varying warp in image coordinates: per image axis a seeded sum of M = 128 random Fourier modes, d(p, t) = (D / sqrt 2) sqrt(2 / M) sum cos(k . p + 2 pi f_m t + phi), k drawn from N(0, I / L^2), f_m uniform in [0.9 f, 1.1 f], phi uniform; total 2D RMS D in expectation. The renderer samples the scene at p + d(p, t_frame), evaluated on a grid of spacing about L / 8 and bilinearly interpolated; the clean measurement pass has no shimmer"
+definition = "a local, time-varying warp in image coordinates: per image axis a seeded sum of M = 128 random Fourier modes, d(p, t) = (D / sqrt 2) sqrt(2 / M) sum cos(k . p + 2 pi f_m t + phi), k drawn from N(0, I / L^2), f_m uniform in [0.9 f, 1.1 f], phi uniform; total 2D RMS D in expectation. The renderer samples the scene at p + d(p, t_frame), evaluated on a grid of spacing about L / 8 and bilinearly interpolated; the clean measurement pass has no shimmer. When the field's RMS over the frame and the clip's frames exceeds hi, D is scaled down to it"
 
 [param.shimmer.correlation_px]
 unit = "px"
@@ -251,7 +257,7 @@ mid = 110.0
 value = 110.0
 worst = "lo"
 row = "Heat shimmer (day): correlation length, 20 to 200 px"
-definition = "L: covariance of each axis exp(-r^2 / (2 L^2)) in expectation. Worst end lo: the patch window averages the short field away"
+definition = "L: covariance of each axis exp(-r^2 / (2 L^2)) in expectation; the modes' realised length sqrt(2 / mean |k|^2) is scaled into lo to hi when the draws leave it. Worst end lo: the patch window averages the short field away"
 
 [param.shimmer.frequency_hz]
 unit = "Hz"
@@ -261,7 +267,7 @@ mid = 2.75
 value = 2.75
 worst = "hi"
 row = "Heat shimmer (day): frequency, 0.5 to 5 Hz"
-definition = "f, the centre of the modes' temporal frequencies"
+definition = "f, the centre of the modes' temporal frequencies; the modes' realised mean frequency (their power-weighted centroid) is scaled into lo to hi when the draws leave it"
 
 # ---- lighting drift (rendered by MB-03a; ranges here for the report) -------
 [param.lighting.time_since_references_h]
