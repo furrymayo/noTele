@@ -1601,11 +1601,12 @@ fn the_uploaded_lens_bracket_is_the_analysed_one() {
 /// core's inverse converges on its last update. The review's case: k1 = 3,
 /// k2 = -1 at the conditioned radius, focal 60 px, 192 x 108, principal
 /// point (96.1250001, 54.4999999), a wall 0..20 m seen from (20, -6, 10),
-/// an area over most of it with a 2 px ramp; the round-4 core returned no
-/// ray for four painted pixels (its Newton converges on the last update,
-/// or cycles; R4-S1, outside MB-01: the core inverse is main's). Every
-/// painted pixel has a front-side hit under the reference: the core ray,
-/// or the test-only robust inverse where the core has none (counted).
+/// an area over most of it with a 2 px ramp; `main`'s core returned no ray
+/// for four painted pixels (its Newton converges on the last update, or
+/// cycles). Since card t_6f038794 (D-077) the core inverts every one of
+/// them (its bisection fallback), (28.5, 17.5) among them, and its ray
+/// agrees with the test-only robust inverse; every painted pixel has a
+/// front-side hit under the core ray, and none needs the robust one.
 #[test]
 #[ignore = "needs a GPU adapter (lavapipe in CI)"]
 fn gpu_plane_paints_only_where_the_core_inverts() {
@@ -1665,29 +1666,41 @@ fn gpu_plane_paints_only_where_the_core_inverts() {
         "core parity: {painted} painted, {no_hit} without a front-side hit; {core_none} \
          where the core had no ray (robust reference: all hits)"
     );
-    // The core (main's inverse, unchanged by MB-01) has no root at
-    // (28.5, 17.5); the robust reference does, and it is a hit.
+    // `main`'s core had no root at (28.5, 17.5); this one does (card
+    // t_6f038794), the robust reference's to 1e-9, and it is a hit.
     let px = ImagePoint::new(28.5, 17.5);
-    assert!(cam.pixel_ray(px).is_none());
-    assert!(robust_pixel_ray(&cam, px).is_some_and(|ray| plane.intersect(&ray).is_some()));
-    assert!(core_none >= 1);
+    let core = cam.pixel_ray(px).expect("the core inverts the R4-S1 pixel");
+    let robust = robust_pixel_ray(&cam, px).unwrap();
+    let gap = core
+        .direction
+        .to_array()
+        .iter()
+        .zip(robust.direction.to_array())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(gap <= 1e-9, "{gap}");
+    assert!(plane.intersect(&core).is_some());
+    assert_eq!(core_none, 0, "the core has a ray for every painted pixel");
     assert_eq!(no_hit, 0, "{painted} painted");
     assert!(painted > 15_000);
 }
 
-/// Review R5-B1 (MB-01 round 6): MB-01 leaves ground drawing's lens
-/// admission as it was. The review's ground scene: k1 = 0, k2 = 1, focal
-/// 1 px, valid radius 100, 192 x 108, looking straight down from 10 m at a
-/// 200 m image area. `main` refuses that frame (`NoViewRegion`: its core
-/// inverse leaves the view's border unsolved); a broader core inverse had
-/// admitted it, and the ground shader's eight-step Newton then sampled the
-/// image up to 110 m off. Required: either no drawing, or every painted
-/// pixel's texel within 0.05 px of the core reference. A control on a mild
-/// lens (focal 60 px, k2 = 0.05) draws with accurate texels.
+/// Review R5-B1 (MB-01 round 6), revisited by card t_6f038794 (D-077). The
+/// review's ground scene: k1 = 0, k2 = 1, focal 1 px, valid radius 100,
+/// 192 x 108, looking straight down from 10 m at a 200 m image area.
+/// `main` refused that frame (`NoViewRegion`: its core inverse left the
+/// view's border unsolved); round 5's broader core inverse admitted it, and
+/// the ground shader's uncertified eight-step Newton then sampled the
+/// image up to 110 m off. Since t_6f038794 the core inverts the border
+/// (the frame is admitted) and the ground image item is refused as
+/// `LensUncertified` (its inverse cannot be certified within 0.02 px).
+/// Required: either no drawing, or every painted pixel's texel within
+/// 0.05 px of the core reference. A control on a mild lens (focal 60 px,
+/// k2 = 0.05) draws with accurate texels.
 #[test]
 #[ignore = "needs a GPU adapter (lavapipe in CI)"]
-fn gpu_ground_images_keep_mains_lens_admission() {
-    use crate::draw::DrawError;
+fn gpu_ground_images_on_the_review_lenses_draw_accurate_texels_or_nothing() {
+    use crate::draw::{DrawError, ImageSkip};
     use crate::image::local_under_pixel;
     use notele_core::camera::RadialDistortion;
     let g = gpu();
@@ -1742,6 +1755,11 @@ fn gpu_ground_images_keep_mains_lens_admission() {
             Err(DrawError::NoViewRegion) => {
                 assert!(!must_draw, "{name}: refused");
                 eprintln!("{name}: refused (NoViewRegion)");
+                continue;
+            }
+            Ok((_, st)) if st[0].image_skip == Some(ImageSkip::LensUncertified) => {
+                assert!(!must_draw, "{name}: refused");
+                eprintln!("{name}: image item refused (LensUncertified)");
                 continue;
             }
             other => other.unwrap().0,

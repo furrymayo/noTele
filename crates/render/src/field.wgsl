@@ -103,12 +103,36 @@ fn image_to_clip(f: Frame, p: vec2<f32>) -> vec4<f32> {
 
 // ---- image fill: the surface point under a pixel (SPEC §4.7, §11.2) ----
 
-// Distorted image position -> undistorted normalised coordinates: Newton on
-// the radial model's g(r) = r (1 + k1 r^2 + k2 r^4) = r_d, from r = r_d.
-// The CPU clips graphics to the lens's valid region, where g is monotonic,
-// so the iteration converges there; elsewhere the result is masked off by
-// the stencil and the rectangle test.
-fn undistort_normalised(f: Frame, p: vec2<f32>) -> vec2<f32> {
+// Distorted image position -> undistorted normalised coordinates on the
+// ground path. Until card t_6f038794 this was `undistort_normalised`:
+// eight unsafeguarded Newton steps on the radial model's
+// g(r) = r (1 + k1 r^2 + k2 r^4) = r_d from r = r_d, used whatever they
+// gave (on an accepted strong lens they need not converge; MB-01 review
+// R5-B1). `ground_inverse` keeps those eight steps and certifies them.
+
+// The ground path's inverse lens, certified (card t_6f038794, D-077). The
+// eight Newton steps of `undistort_normalised` are kept, arithmetic for
+// arithmetic, and their result is used only when the shared certificate
+// (`lens_certificate`, the plane path's, D-074 (i)) holds and bounds the
+// error of the undistorted point within the uploaded tolerance. Otherwise
+// the plane path's safeguarded Newton (`lens_rtsafe`) is run and
+// certified the same way; a pixel neither certifies is not a hit (never a
+// wrong texel). The CPU uploads, per ground image item, `plane_lens` =
+// (r_hi, g'_min, tol_n, 0) as for a plane item plus `tol_n`, the
+// tolerance in undistorted normalised units (GROUND_INVERSE_TOL_PX / f);
+// a lens it cannot bound within half of it refuses the item
+// (`ImageSkip::LensUncertified`). Flat-colour ground items upload zeros:
+// they never read the inverse's result, so the fallback is skipped.
+struct GroundInverse {
+    n: vec2<f32>,
+    err_n: f32,
+    certified: bool,
+    fallback: bool,
+};
+
+fn ground_inverse(f: Frame, p: vec2<f32>) -> GroundInverse {
+    // The eight steps of the pre-t_6f038794 `undistort_normalised`,
+    // unchanged (the ground fixture frames stay byte-identical).
     let d = (p - f.lens.yz) / f.lens.x;
     let rd = length(d);
     var r = rd;
@@ -120,19 +144,34 @@ fn undistort_normalised(f: Frame, p: vec2<f32>) -> vec2<f32> {
             r = r - g / dg;
         }
     }
+    let e0 = F32_U * ((abs(f.lens.y) + abs(f.lens.z)) / f.lens.x + 3.0 * (abs(d.x) + abs(d.y)));
+    let r_hi = paint.plane_lens.x;
+    let slope_min = paint.plane_lens.y;
+    let tol = paint.plane_lens.z;
+    var c = lens_certificate(f, rd, e0, r, r_hi, slope_min);
+    var ok = c.y > 0.5 && c.x <= tol;
+    var fallback = false;
+    if (!ok && paint.image.z > 0.5) {
+        fallback = true;
+        r = lens_rtsafe(f, rd, r_hi, slope_min);
+        c = lens_certificate(f, rd, e0, r, r_hi, slope_min);
+        ok = c.y > 0.5 && c.x <= tol;
+    }
     var scale = 1.0;
     if (rd > 0.0) {
         scale = r / rd;
     }
-    return d * scale;
+    return GroundInverse(d * scale, c.x, ok, fallback);
 }
 
 // Where the ray through the pixel centre `p` meets `z = -k y^2` (field
 // frame), as the anchor-local point and a hit flag (z). The ray is
 // C + t D with D = R^T (n, 1); the surface equation is a quadratic in t
-// (linear for k = 0); the nearer positive root is the hit.
+// (linear for k = 0); the nearer positive root is the hit. Only a pixel
+// whose inverse is certified (`ground_inverse`) is a hit.
 fn local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
-    let n = undistort_normalised(f, p);
+    let gi = ground_inverse(f, p);
+    let n = gi.n;
     let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
     let c = f.centre.xyz;
     let k = f.centre.w;
@@ -155,7 +194,7 @@ fn local_under_pixel(f: Frame, p: vec2<f32>) -> vec3<f32> {
             t = select(hi, lo, lo > 0.0);
         }
     }
-    let hit = t > 0.0;
+    let hit = t > 0.0 && gi.certified;
     let tt = max(t, 0.0);
     let hx = c.x + tt * d.x - paint.anchor.x;
     let hy = c.y + tt * d.y - paint.anchor.y;
@@ -170,7 +209,8 @@ const F32_U: f32 = 5.9604645e-8;
 // ---- surface planes: the certified inverse lens and the plane hit ----
 //
 // The plane path has its own inverse lens (review R3-B1); the ground path
-// keeps `undistort_normalised` unchanged. The CPU uploads, per plane item,
+// certifies its eight Newton steps with the same certificate and falls
+// back to the same rtsafe (`ground_inverse`, D-077). The CPU uploads, per plane item,
 // `plane_lens` = (r_hi, g'_min, 0, 0): `r_hi`, the undistorted radius
 // bracketing every pixel of the raster (the inverse of the raster's
 // farthest corner, at most the camera's valid radius), and `g'_min`, a
@@ -231,9 +271,30 @@ fn plane_ray(f: Frame, p: vec2<f32>) -> PlaneRay {
     let e0 = F32_U * ((abs(f.lens.y) + abs(f.lens.z)) / f.lens.x + 3.0 * (abs(d0.x) + abs(d0.y)));
     let r_hi = paint.plane_lens.x;
     let slope_min = paint.plane_lens.y;
-    // Safeguarded Newton on g(r) = rd over the bracket [lo, hi] = [0, r_hi]
-    // (Numerical Recipes' rtsafe): a step that leaves the bracket, or is
-    // not at most half the step before last, bisects instead.
+    let r = lens_rtsafe(f, rd, r_hi, slope_min);
+    let c = lens_certificate(f, rd, e0, r, r_hi, slope_min);
+    let err_n = c.x;
+    var n = vec2<f32>(0.0, 0.0);
+    if (rd > 0.0) {
+        n = d0 * (r / rd);
+    }
+    let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
+    // n . D for a unit n, and |D|: the coordinate error passes through the
+    // rotation unchanged in length (|R^T v| = |v|), so it is at most err_n
+    // (times 2 for safety); the rotation rows rounded to f32 and the
+    // three-term sum (4 u (1 + |x| + |y|) per component), and the normal
+    // rounded plus the dot product (4 u |D|_1), give under 14 u (1 + |x| +
+    // |y|); e_dn takes 32.
+    let e_dn = 2.0 * err_n + 32.0 * F32_U * (1.0 + abs(n.x) + abs(n.y));
+    let certified = c.y > 0.5;
+    return PlaneRay(d, n, err_n, e_dn, certified);
+}
+
+// Safeguarded Newton on g(r) = rd over the bracket [lo, hi] = [0, r_hi]
+// (Numerical Recipes' rtsafe): a step that leaves the bracket, or is not
+// at most half the step before last, bisects instead. The plane path's
+// inverse (D-074 (i)) and the ground path's fallback (D-077).
+fn lens_rtsafe(f: Frame, rd: f32, r_hi: f32, slope_min: f32) -> f32 {
     var lo = 0.0;
     var hi = r_hi;
     var r = min(rd, r_hi);
@@ -261,34 +322,30 @@ fn plane_ray(f: Frame, p: vec2<f32>) -> PlaneRay {
             break;
         }
     }
-    // The certificate. g is evaluated in f32 with k1, k2 rounded to f32:
-    // within 8 u (size of its terms + rd) of the exact g. With g' >= g'_min
-    // on [0, r_hi] and the root inside it, |r - g^-1(rd)| is at most
-    // (|g(r) - rd| + that) / g'_min; rd itself is within e0 + 2 u rd of the
-    // exact radius, which moves the root by that over g'_min; and n = d0 r /
-    // rd moves by twice e0 over g'_min through the direction d0 / rd (its
-    // error times r, with r / rd <= 1 / g'_min), plus 3 u r for the
-    // product. Hence err_n. The root is inside the bracket only when g(r_hi),
-    // less its rounding, is at least the exact rd's upper bound.
+    return r;
+}
+
+// The certificate of an iterate `r` for the distorted radius `rd` (with
+// `e0` its distorted coordinate error), from `r` whatever produced it:
+// (err_n, 1 when certified else 0). g is evaluated in f32 with k1, k2
+// rounded to f32: within 8 u (size of its terms + rd) of the exact g.
+// With g' >= g'_min on [0, r_hi] and the root inside it, |r - g^-1(rd)|
+// is at most (|g(r) - rd| + that) / g'_min; rd itself is within e0 + 2 u
+// rd of the exact radius, which moves the root by that over g'_min; and
+// n = d0 r / rd moves by twice e0 over g'_min through the direction
+// d0 / rd (its error times r, with r / rd <= 1 / g'_min), plus 3 u r for
+// the product. Hence err_n. The root is inside the bracket only when
+// g(r_hi), less its rounding, is at least the exact rd's upper bound.
+// Certified when the root is bracketed, 0 <= r <= r_hi, g'_min > 0 and
+// err_n < 1.
+fn lens_certificate(f: Frame, rd: f32, e0: f32, r: f32, r_hi: f32, slope_min: f32) -> vec2<f32> {
     let eval_err = 8.0 * F32_U * (plane_g_size(f, r) + rd);
     let residual = abs(plane_g(f, r) - rd);
     let err_n = (residual + eval_err + 3.0 * e0 + 2.0 * F32_U * rd) / slope_min + 3.0 * F32_U * r;
     let top = plane_g(f, r_hi) - 8.0 * F32_U * (plane_g_size(f, r_hi) + rd);
     let bracketed = rd + e0 + 2.0 * F32_U * rd <= top;
-    var n = vec2<f32>(0.0, 0.0);
-    if (rd > 0.0) {
-        n = d0 * (r / rd);
-    }
-    let d = f.rot0.xyz * n.x + f.rot1.xyz * n.y + f.rot2.xyz;
-    // n . D for a unit n, and |D|: the coordinate error passes through the
-    // rotation unchanged in length (|R^T v| = |v|), so it is at most err_n
-    // (times 2 for safety); the rotation rows rounded to f32 and the
-    // three-term sum (4 u (1 + |x| + |y|) per component), and the normal
-    // rounded plus the dot product (4 u |D|_1), give under 14 u (1 + |x| +
-    // |y|); e_dn takes 32.
-    let e_dn = 2.0 * err_n + 32.0 * F32_U * (1.0 + abs(n.x) + abs(n.y));
     let certified = slope_min > 0.0 && bracketed && r >= 0.0 && r <= r_hi && err_n < 1.0;
-    return PlaneRay(d, n, err_n, e_dn, certified);
+    return vec2<f32>(err_n, select(0.0, 1.0, certified));
 }
 
 // The one plane-hit predicate (SPEC §11.2; card MB-01, reviews R2-B1,

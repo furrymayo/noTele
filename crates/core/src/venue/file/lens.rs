@@ -122,7 +122,8 @@ impl LensFile {
                 LensProfileError::BadFocalRange => "focal_range_px".into(),
                 LensProfileError::BadValidRadius
                 | LensProfileError::ValidRadiusBeyondConditioned(_)
-                | LensProfileError::CornerOutsideValidRadius(_) => "max_valid_radius".into(),
+                | LensProfileError::CornerOutsideValidRadius(_)
+                | LensProfileError::CornerNotInverted(..) => "max_valid_radius".into(),
                 LensProfileError::BadPrincipalPoint => "principal_point".into(),
             };
             FileError::new(key, e.to_string())

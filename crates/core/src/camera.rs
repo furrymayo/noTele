@@ -189,8 +189,74 @@ impl Ptz {
 /// (SPEC §4.6).
 pub const UNDISTORT_TOLERANCE: f64 = 1e-12;
 
-/// Iteration limit of the distortion inverse (SPEC §4.6).
+/// Iteration limit of the distortion inverse's Newton phase (SPEC §4.6):
+/// updates of the iterate; the iterate of the last update is still checked
+/// for convergence (MB-01 review R4-S1, card t_6f038794).
 pub const UNDISTORT_MAX_ITERATIONS: u32 = 20;
+
+/// Halving limit of the distortion inverse's bisection fallback, which
+/// runs when the Newton phase has not converged (SPEC §4.6; card
+/// t_6f038794, D-077). Every bracket the inverse forms is finite, at most
+/// `2^1024` wide, and a halving stops once the width is at most
+/// [`UNDISTORT_TOLERANCE`] (> `2^-40`) or the midpoint is an end (adjacent
+/// floats): at most 1 064 halvings, so 1 100 always suffice and
+/// [`UndistortError::NotConverged`] cannot come from this limit.
+pub const UNDISTORT_MAX_BISECTIONS: u32 = 1100;
+
+/// Why the distortion inverse has no root (SPEC §4.6; card t_6f038794,
+/// D-077): the located failure the `Option` forms collapse to `None`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UndistortError {
+    /// A non-finite or negative distorted radius or radius limit, or a
+    /// non-finite coefficient (or, for a pixel, a focal length that is not
+    /// finite and positive).
+    BadInput,
+    /// The distorted radius `rd` lies beyond the distorted radius of the
+    /// valid radius `limit` (`min(r_max, conditioned radius)`): the point
+    /// is outside the lens model's domain.
+    BeyondValidRadius { rd: f64, limit: f64 },
+    /// Neither Newton nor the bisection of the bracket `[lo, hi]` it kept
+    /// converged, or no finite bracket was found (`hi` the last tried).
+    /// The bisection cannot end here with [`UNDISTORT_MAX_BISECTIONS`]
+    /// (see there); it is reported, never folded into a silent `None`, by
+    /// the checks that admit lenses and frames
+    /// ([`LensProfile::check`], the renderer's view region).
+    NotConverged { rd: f64, lo: f64, hi: f64 },
+}
+
+impl fmt::Display for UndistortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UndistortError::BadInput => write!(f, "distortion inverse: input not finite"),
+            UndistortError::BeyondValidRadius { rd, limit } => write!(
+                f,
+                "distorted radius {rd} is beyond the valid radius {limit} (undistorted)"
+            ),
+            UndistortError::NotConverged { rd, lo, hi } => write!(
+                f,
+                "distortion inverse did not converge for distorted radius {rd} \
+                 (bracket [{lo}, {hi}])"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UndistortError {}
+
+/// A pixel the distortion inverse could not undistort, and why.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelUndistortError {
+    pub px: ImagePoint,
+    pub error: UndistortError,
+}
+
+impl fmt::Display for PixelUndistortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pixel ({}, {}): {}", self.px.u, self.px.v, self.error)
+    }
+}
+
+impl std::error::Error for PixelUndistortError {}
 
 /// Smallest radial magnification `g'(r) = d(r s(r))/dr` inside the valid
 /// radius (SPEC §4.6). Where `g'` approaches zero the inverse is ill
@@ -274,12 +340,35 @@ impl RadialDistortion {
     }
 
     /// Solves `g(r) = rd` for the undistorted radius `r` in
-    /// `[0, min(r_max, conditioned_radius)]` by safeguarded Newton iteration
-    /// (a Newton step that leaves the current bracket is replaced by a
-    /// bisection step). Converged when a step is at most
-    /// [`UNDISTORT_TOLERANCE`]; `None` after [`UNDISTORT_MAX_ITERATIONS`]
-    /// or when `rd` lies beyond the valid radius (SPEC §4.6).
+    /// `[0, min(r_max, conditioned_radius)]` (SPEC §4.6): safeguarded
+    /// Newton iteration (a Newton step that leaves the current bracket is
+    /// replaced by a bisection step), converged when a step is at most
+    /// [`UNDISTORT_TOLERANCE`], checked after every update including the
+    /// last of [`UNDISTORT_MAX_ITERATIONS`]; when that has not converged
+    /// (Newton can cycle inside a bracket it barely shrinks, MB-01 review
+    /// R4-S1), the bracket it kept is bisected to a width of the tolerance
+    /// (card t_6f038794, D-077). Every root the Newton phase returned
+    /// before that card is returned bit for bit. `None` exactly when
+    /// [`RadialDistortion::try_undistort_radius`] gives an error: bad
+    /// input, or `rd` beyond the valid radius.
     pub fn undistort_radius(&self, rd: f64, r_max: f64) -> Option<f64> {
+        self.try_undistort_radius(rd, r_max).ok()
+    }
+
+    /// [`RadialDistortion::undistort_radius`] with the located reason for
+    /// a missing root ([`UndistortError`]).
+    pub fn try_undistort_radius(&self, rd: f64, r_max: f64) -> Result<f64, UndistortError> {
+        self.solve_radius(rd, r_max, UNDISTORT_MAX_BISECTIONS)
+    }
+
+    /// The inverse with a given bisection limit (tests force
+    /// [`UndistortError::NotConverged`] with a small one).
+    pub(crate) fn solve_radius(
+        &self,
+        rd: f64,
+        r_max: f64,
+        max_bisections: u32,
+    ) -> Result<f64, UndistortError> {
         if !rd.is_finite()
             || rd < 0.0
             || r_max.is_nan()
@@ -287,10 +376,10 @@ impl RadialDistortion {
             || !self.k1.is_finite()
             || !self.k2.is_finite()
         {
-            return None;
+            return Err(UndistortError::BadInput);
         }
         if rd == 0.0 {
-            return Some(0.0);
+            return Ok(0.0);
         }
         let limit = r_max.min(self.conditioned_radius());
         let mut lo = 0.0_f64;
@@ -299,7 +388,7 @@ impl RadialDistortion {
             // A few ulps of slack: a point projected from just inside the
             // limit must come back, whatever the rounding of g.
             if self.distorted_radius(limit) < rd * (1.0 - 8.0 * f64::EPSILON) {
-                return None;
+                return Err(UndistortError::BeyondValidRadius { rd, limit });
             }
             limit
         } else {
@@ -310,7 +399,7 @@ impl RadialDistortion {
                 h *= 2.0;
                 n += 1;
                 if n > 64 || !h.is_finite() {
-                    return None;
+                    return Err(UndistortError::NotConverged { rd, lo: 0.0, hi: h });
                 }
             }
             h
@@ -320,7 +409,11 @@ impl RadialDistortion {
         // rounding of it, where every Newton step overshoots. Try it once
         // before bisecting.
         let mut tried_hi = false;
-        for _ in 0..UNDISTORT_MAX_ITERATIONS {
+        // UNDISTORT_MAX_ITERATIONS updates; the pass after the last one
+        // only checks its iterate (review R4-S1: an update that lands within
+        // the tolerance is a root even when it was the last) and takes no
+        // further step. The passes before it are main's, unchanged.
+        for pass in 0..=UNDISTORT_MAX_ITERATIONS {
             let f = self.distorted_radius(r) - rd;
             if f < 0.0 {
                 lo = r;
@@ -328,7 +421,7 @@ impl RadialDistortion {
                 hi = r;
             }
             if f == 0.0 {
-                return Some(r);
+                return Ok(r);
             }
             let slope = self.distorted_radius_slope(r);
             let newton = r - f / slope;
@@ -336,7 +429,10 @@ impl RadialDistortion {
             // A Newton step this small has converged, even when rounding
             // puts it on the bracket's edge.
             if newton_ok && (newton - r).abs() <= UNDISTORT_TOLERANCE {
-                return Some(newton.clamp(lo, hi));
+                return Ok(newton.clamp(lo, hi));
+            }
+            if pass == UNDISTORT_MAX_ITERATIONS {
+                break;
             }
             let next = if newton_ok && newton > lo && newton < hi {
                 newton
@@ -347,26 +443,54 @@ impl RadialDistortion {
                 0.5 * (lo + hi)
             };
             if !next.is_finite() {
-                return None;
+                break;
             }
             if (next - r).abs() <= UNDISTORT_TOLERANCE {
-                return Some(next);
+                return Ok(next);
             }
             r = next;
         }
-        None
+        // Newton did not converge: it can cycle between two points that
+        // both stay inside a bracket it barely shrinks (review R4-S1, the
+        // k1 = 3, k2 = -1 lens: steps alternating between r 0.0012 and
+        // 1.285). The bracket [lo, hi] it kept holds the root (g(lo) < rd
+        // <= g(hi), up to the valid limit's rounding slack), so bisect it
+        // to the same tolerance, or until the midpoint is an end (adjacent
+        // floats: the root to machine precision).
+        for _ in 0..max_bisections {
+            let m = lo + 0.5 * (hi - lo);
+            if hi - lo <= UNDISTORT_TOLERANCE || m <= lo || m >= hi {
+                return Ok(m.clamp(lo, hi));
+            }
+            if self.distorted_radius(m) < rd {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        Err(UndistortError::NotConverged { rd, lo, hi })
     }
 
     /// Distorted normalised point back to undistorted normalised point
     /// (SPEC §4.6), limited to undistorted radius `r_max`.
     pub fn undistort(&self, d: NormalisedPoint, r_max: f64) -> Option<NormalisedPoint> {
+        self.try_undistort(d, r_max).ok()
+    }
+
+    /// [`RadialDistortion::undistort`] with the located reason for a
+    /// missing point.
+    pub fn try_undistort(
+        &self,
+        d: NormalisedPoint,
+        r_max: f64,
+    ) -> Result<NormalisedPoint, UndistortError> {
         let rd = d.radius();
-        let r = self.undistort_radius(rd, r_max)?;
+        let r = self.try_undistort_radius(rd, r_max)?;
         if rd == 0.0 {
-            return Some(NormalisedPoint::new(0.0, 0.0));
+            return Ok(NormalisedPoint::new(0.0, 0.0));
         }
         let k = r / rd;
-        Some(NormalisedPoint::new(k * d.x, k * d.y))
+        Ok(NormalisedPoint::new(k * d.x, k * d.y))
     }
 }
 
@@ -398,6 +522,11 @@ pub enum LensProfileError {
     /// `max_valid_radius`, so it could not be undistorted. Index of the
     /// corner in [`ImageSize::corners`] order.
     CornerOutsideValidRadius(usize),
+    /// At the shortest focal length the distortion inverse did not
+    /// converge at a raster corner inside the valid radius (card
+    /// t_6f038794, D-077: not expected; reported, never taken for "outside
+    /// the valid radius"). Index of the corner and the inverse's error.
+    CornerNotInverted(usize, UndistortError),
 }
 
 impl fmt::Display for LensProfileError {
@@ -428,6 +557,9 @@ impl fmt::Display for LensProfileError {
                 f,
                 "raster corner {i} is outside max_valid_radius at the shortest focal length"
             ),
+            LensProfileError::CornerNotInverted(i, e) => {
+                write!(f, "raster corner {i} at the shortest focal length: {e}")
+            }
         }
     }
 }
@@ -479,8 +611,12 @@ impl LensProfile {
                 (c.u - self.principal_point.u) / fmin,
                 (c.v - self.principal_point.v) / fmin,
             );
-            if k.undistort(d, self.max_valid_radius).is_none() {
-                return Err(LensProfileError::CornerOutsideValidRadius(i));
+            match k.try_undistort(d, self.max_valid_radius) {
+                Ok(_) => {}
+                Err(e @ UndistortError::NotConverged { .. }) => {
+                    return Err(LensProfileError::CornerNotInverted(i, e));
+                }
+                Err(_) => return Err(LensProfileError::CornerOutsideValidRadius(i)),
             }
         }
         Ok(())
@@ -560,6 +696,25 @@ impl CameraModel {
         FieldVector::from_array(self.rotation().apply_transpose([0.0, 0.0, 1.0]))
     }
 
+    /// [`Projection::undistort`] with the located reason for a missing
+    /// point: the pixel and the inverse's [`UndistortError`] (card
+    /// t_6f038794, D-077).
+    pub fn try_undistort(&self, px: ImagePoint) -> Result<NormalisedPoint, PixelUndistortError> {
+        let located = |error| PixelUndistortError { px, error };
+        let f = self.pose.ptz.focal_px;
+        if !(f.is_finite() && f > 0.0) {
+            return Err(located(UndistortError::BadInput));
+        }
+        let d = NormalisedPoint::new(
+            (px.u - self.principal_point.u) / f,
+            (px.v - self.principal_point.v) / f,
+        );
+        self.pose
+            .distortion
+            .try_undistort(d, self.valid_radius())
+            .map_err(located)
+    }
+
     /// Camera-frame point to field frame (the inverse of
     /// [`Projection::field_to_camera`]).
     pub fn camera_to_field(&self, p: CameraPoint) -> FieldPoint {
@@ -623,15 +778,7 @@ impl Projection for CameraModel {
     }
 
     fn undistort(&self, px: ImagePoint) -> Option<NormalisedPoint> {
-        let f = self.pose.ptz.focal_px;
-        if !(f.is_finite() && f > 0.0) {
-            return None;
-        }
-        let d = NormalisedPoint::new(
-            (px.u - self.principal_point.u) / f,
-            (px.v - self.principal_point.v) / f,
-        );
-        self.pose.distortion.undistort(d, self.valid_radius())
+        self.try_undistort(px).ok()
     }
 
     fn pixel_ray(&self, px: ImagePoint) -> Option<FieldRay> {
