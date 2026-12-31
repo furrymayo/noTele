@@ -14,9 +14,10 @@
 //! move is kept only if it lowers the residual by at least
 //! [`MOVE_SIGNIFICANCE`] residual variances (else the drift is 0), a line
 //! by [`LINE_SIGNIFICANCE`]. The correction is the move: drift `|D|`, peak
-//! rate `pi |D| / (2 T)`. The scale is fitted with a ramp clamped to [0, 1]
-//! between two searched times (up to 0.2 s outside the hold): the creep is
-//! the ramp's whole width change. The shake is what the move leaves
+//! rate `pi |D| / (2 T)`. The creep is the fitted width change across the
+//! hold, from a line of ln scale over the hold (or a hinge from a searched
+//! time inside it, when that is significant: a creep that starts after the
+//! hold, as after the lead-in). The shake is what the move leaves
 //! (`x - c - D m`), its RMS over the hold frames; its frequency is the
 //! power-weighted centroid of the lines.
 //!
@@ -81,6 +82,8 @@ pub struct HoldFit {
     pub ls_fit: (f64, f64, f64, f64),
     /// Per frame `x - c - D m` and `y - ...`, px.
     pub shake: Vec<(f64, f64)>,
+    /// The hold's sample times (its registered hold frames), s.
+    pub t: Vec<f64>,
 }
 
 /// The shortest correction move the hold fit considers, s: shorter moves
@@ -166,35 +169,38 @@ fn search_move(t: &[f64], x: &[f64], y: &[f64]) -> Option<(f64, f64, bool)> {
     Some((t0, if kept { big_t } else { dur.max(MIN_MOVE_S) }, kept))
 }
 
-/// The creep of a hold: a clamped ramp of ln scale between two searched
-/// times; the creep is the ramp's whole width change.
+/// The creep of a hold (D-076 m): the change of ln scale across the hold,
+/// from a least-squares line over the hold, or a hinge (constant, then a
+/// line from a searched time inside the hold: a creep that starts after
+/// the hold does, as after the lead-in) when the hinge lowers the residual
+/// by at least [`MOVE_SIGNIFICANCE`] residual variances. The creep is the
+/// fitted width change from the hold's first frame to its last; its knots
+/// lie inside the hold, so nothing is extrapolated past the frames.
 fn creep_fit(s: &HoldSeries) -> Option<(f64, (f64, f64, f64, f64))> {
     let n = s.t.len();
     let (ta, tb) = (s.t[0], s.t[n - 1]);
-    let dur = tb - ta;
     let ones = vec![1.0; n];
-    let mut best_ls: Option<(f64, f64, f64, f64, f64)> = None;
-    let steps = 16usize;
-    for i in 0..=steps {
-        let t1 = ta - 0.2 + (dur + 0.2) * i as f64 / steps as f64;
-        for j in i + 1..=steps + 2 {
-            let t2 = ta - 0.2 + (dur + 0.4) * j as f64 / (steps + 2) as f64;
-            if t2 <= t1 + 1e-6 {
-                continue;
-            }
-            let r: Vec<f64> =
-                s.t.iter()
-                    .map(|t| ((t - t1) / (t2 - t1)).clamp(0.0, 1.0))
-                    .collect();
-            let (b, rss) = lsq(&[ones.clone(), r], &s.ls)?;
-            if best_ls.as_ref().is_none_or(|x| rss < x.0) {
-                best_ls = Some((rss, b[0], b[1], t1, t2));
-            }
+    let ramp = |t1: f64| -> Vec<f64> {
+        s.t.iter()
+            .map(|t| ((t - t1) / (tb - t1)).clamp(0.0, 1.0))
+            .collect()
+    };
+    let (b, rss_line) = lsq(&[ones.clone(), ramp(ta)], &s.ls)?;
+    let mut best = (rss_line, b[0], b[1], ta);
+    // Knots at every frame but the last three.
+    for &t1 in s.t.iter().take(n.saturating_sub(3)).skip(1) {
+        let (b, rss) = lsq(&[ones.clone(), ramp(t1)], &s.ls)?;
+        if rss < best.0 {
+            best = (rss, b[0], b[1], t1);
         }
     }
-    let (_, l0, dl, t1, t2) = best_ls?;
-    // The fitted ramp's whole change: width ratio = 1 / scale ratio.
-    Some(((-dl).exp() - 1.0, (l0, dl, t1, t2)))
+    let dof = n.saturating_sub(3).max(1) as f64;
+    if rss_line - best.0 < MOVE_SIGNIFICANCE * best.0 / dof {
+        best = (rss_line, b[0], b[1], ta);
+    }
+    let (_, l0, dl, t1) = best;
+    // Width ratio = 1 / scale ratio.
+    Some(((-dl).exp() - 1.0, (l0, dl, t1, tb)))
 }
 
 impl HoldFit {
@@ -229,6 +235,7 @@ impl HoldFit {
             creep,
             ls_fit,
             shake,
+            t: s.t.clone(),
         })
     }
 

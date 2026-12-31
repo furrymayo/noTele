@@ -950,3 +950,76 @@ fn hold_fit_over_the_shake_range() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// A fitted hold over `[a, b]` with these corrections (60 samples).
+fn fitted_hold(a: f64, b: f64, drift: f64, peak: f64, creep_pct: f64) -> HoldFit {
+    HoldFit {
+        t0: a,
+        move_s: 1.0,
+        c: (0.0, 0.0),
+        d: (drift, 0.0),
+        drift_px: drift,
+        peak_px_s: peak,
+        creep: creep_pct / 100.0,
+        ls_fit: (0.0, 0.0, a, b),
+        shake: vec![],
+        t: (0..60).map(|k| a + (b - a) * f64::from(k) / 59.0).collect(),
+    }
+}
+
+/// F3 (D-076 m): recovery validates the statistic the range check reports,
+/// the largest per delivery: a joint-worst-like clip (four deliveries of
+/// 30 px at 40 px/s and 1 % creep) where one hold reads 4 px, 7.5 px/s and
+/// 0.25 percentage point off (each beyond its tolerance) while the means
+/// stay inside them fails on drift, rate and creep, at that hold; with
+/// that hold right it passes. b5d2eb5 checked the means and passed it.
+#[test]
+fn recovery_validates_every_delivery_not_the_mean() {
+    let deliveries: Vec<(f64, f64, f64, f64, f64)> = (0..4)
+        .map(|i| {
+            let t0 = 0.3 + 2.0 * f64::from(i);
+            (t0, t0 + 1.178, 30.0, 40.0, 0.01)
+        })
+        .collect();
+    let width_at = |t: f64| {
+        let r = deliveries
+            .iter()
+            .find(|d| t >= d.0 - 1e-9 && t <= d.1 + 1e-9)
+            .map_or(0.0, |d| ((t - d.0) / (d.1 - d.0)).clamp(0.0, 1.0));
+        24.75 * (1.0 + 0.01 * r)
+    };
+    let quantities = |last: (f64, f64, f64)| {
+        let mut q = no_quantities();
+        for (i, d) in deliveries.iter().enumerate() {
+            let (dr, pk, cr) = match i {
+                0 => (30.2, 40.5, 1.0),
+                1 => (29.9, 39.0, 1.0),
+                2 => (30.1, 40.2, 1.0),
+                _ => last,
+            };
+            q.hold_fits.push(Some(fitted_hold(d.0, d.1, dr, pk, cr)));
+            q.hold_t.push((d.0, d.1));
+        }
+        q
+    };
+    let rows = |q: &Quantities| {
+        recovery::correction_rows(q, &deliveries, Some(&width_at as &dyn Fn(f64) -> f64))
+    };
+    for row in rows(&quantities((34.0, 47.5, 1.25))) {
+        assert_eq!(row["ok"], false, "{row}");
+        assert_eq!(row["worst_index"], 3, "{row}");
+        // The mean is inside the tolerance: only the per-delivery rule fails.
+        let (g, m) = (
+            row["mean_generated"].as_f64().unwrap(),
+            row["mean_measured"].as_f64().unwrap(),
+        );
+        let b = row["abs_tolerance"]
+            .as_f64()
+            .unwrap()
+            .max(row["rel_tolerance"].as_f64().unwrap() * g);
+        assert!((m - g).abs() <= b, "{row}");
+    }
+    for row in rows(&quantities((30.3, 40.8, 1.02))) {
+        assert_eq!(row["ok"], true, "{row}");
+    }
+}

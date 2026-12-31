@@ -14,12 +14,19 @@
 //!
 //! **Recovery check** (synth clips only): per parameter the generated
 //! value, the measured value, the tolerance (the larger of an absolute and
-//! a relative bound) and whether it holds. Generated values are the
-//! realised ones where the model draws (return offsets through the same
-//! spread estimator, shake and shimmer RMS over the judged frames, the
-//! corrections of the matched holds); frequencies and the correlation
-//! length are the model's parameters. Tolerances (D-076, unchanged from the
-//! card):
+//! a relative bound) and whether it holds. It validates exactly the
+//! statistic each range-check row reports (D-076 m): a row the range check
+//! takes over a set (every hold's drift, peak rate and creep; every
+//! between-batter reframe's pan, tilt and width ratio; every batter's
+//! framing width) is checked element by element against that element's own
+//! truth ([`set_row`]: every element within its bound; the worst element
+//! and its index shown, the means as information), the return spreads over
+//! every measured return, the shake RMS over every fitted hold's frames.
+//! Generated values are the realised ones where the model draws (return
+//! offsets through the same spread estimator, shake and shimmer RMS over the
+//! same frames, each hold's delivery, the creep realised over the hold's own
+//! frames); frequencies and the correlation length are the model's
+//! parameters. Tolerances (D-076, unchanged from the card):
 //!
 //! | quantity | bound |
 //! |---|---|
@@ -29,9 +36,9 @@
 //! | reframe offsets | 0.05 ft or 2 % |
 //! | framing widths, zoom step | 1 % |
 //! | return spread (against the realised offsets) | 0.1 % of frame width or 10 % |
-//! | correction drift | 1 px or 10 % |
-//! | correction peak rate | 3 px/s or 15 % |
-//! | zoom creep | 0.1 percentage point |
+//! | correction drift (every hold) | 1 px or 10 % |
+//! | correction peak rate (every hold) | 3 px/s or 15 % |
+//! | zoom creep (every hold, over its frames) | 0.1 percentage point |
 //! | shake amplitude | 0.15 px or 15 % |
 //! | shake frequency (when amplitude >= 0.3 px) | 0.5 Hz or 15 % |
 //! | shimmer displacement | 0.1 px or 25 % |
@@ -71,7 +78,6 @@ use super::{
     spread,
 };
 use crate::synth::motion::model::OpcamModel;
-use crate::synth::motion::track::hand_index;
 use serde_json::{Value, json};
 
 /// Per-frame tolerances.
@@ -365,6 +371,52 @@ pub fn tol_row(
     })
 }
 
+/// A recovery row over a set (deliveries, reframes, framings; D-076 m):
+/// every element `(label, generated, measured)` within its bound (the
+/// larger of `abs` and `rel` times its generated value). The row shows the
+/// worst element (largest error over its bound) and its index, plus the
+/// means as information; it fails when judged and empty.
+pub fn set_row(
+    parameter: &str,
+    elems: &[(String, f64, f64)],
+    abs: f64,
+    rel: f64,
+    judged: bool,
+    note: &str,
+) -> Value {
+    let rows: Vec<(f64, f64, bool)> = elems
+        .iter()
+        .map(|(_, g, m)| {
+            let b = abs.max(rel * g.abs());
+            ((m - g).abs(), b, (m - g).abs() <= b)
+        })
+        .collect();
+    let worst = (0..rows.len()).max_by(|&i, &j| {
+        let r = |k: usize| rows[k].0 / rows[k].1.max(1e-300);
+        r(i).total_cmp(&r(j))
+    });
+    let ok = !elems.is_empty() && rows.iter().all(|r| r.2);
+    let n = elems.len().max(1) as f64;
+    json!({
+        "parameter": parameter,
+        "generated": worst.map(|i| elems[i].1),
+        "measured": worst.map(|i| elems[i].2),
+        "abs_tolerance": abs,
+        "rel_tolerance": rel,
+        "bound": worst.map(|i| rows[i].1),
+        "worst_index": worst,
+        "worst_element": worst.map(|i| elems[i].0.clone()),
+        "worst_error": worst.map(|i| rows[i].0),
+        "mean_generated": (!elems.is_empty()).then(|| elems.iter().map(|e| e.1).sum::<f64>() / n),
+        "mean_measured": (!elems.is_empty()).then(|| elems.iter().map(|e| e.2).sum::<f64>() / n),
+        "elements": elems.iter().zip(&rows).map(|(e, r)| json!({ "element": e.0, "generated": e.1, "measured": e.2, "bound": r.1, "ok": r.2 })).collect::<Vec<_>>(),
+        "rule": "every element within its bound; generated, measured and bound are the worst element's",
+        "judged": judged,
+        "ok": !judged || ok,
+        "note": note,
+    })
+}
+
 fn limit_row(parameter: &str, measured: Option<f64>, limit: f64, note: &str) -> Value {
     json!({
         "parameter": parameter,
@@ -405,8 +457,68 @@ fn rms(v: &[f64]) -> Option<f64> {
     (!v.is_empty()).then(|| (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt())
 }
 
-fn mean(v: &[f64]) -> Option<f64> {
-    (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+/// The corrections' recovery rows (D-076 m): every fitted hold (the range
+/// check reads their largest) against its own truth: the delivery it lies
+/// in, more than half of it (`(t0, t1, drift px, peak px/s, creep)`; else a
+/// still hold, drift and rate 0), and the creep realised over the hold's
+/// own frames from `width_at` (the truth's base width at a time).
+pub fn correction_rows(
+    q: &Quantities,
+    deliveries: &[(f64, f64, f64, f64, f64)],
+    width_at: Option<&dyn Fn(f64) -> f64>,
+) -> Vec<Value> {
+    let (mut drift_e, mut rate_e, mut creep_e) = (vec![], vec![], vec![]);
+    for (hi, fit) in q.hold_fits.iter().enumerate() {
+        let Some(fit) = fit else { continue };
+        let (Some(&a), Some(&b)) = (fit.t.first(), fit.t.last()) else {
+            continue;
+        };
+        let d = deliveries
+            .iter()
+            .map(|d| (b.min(d.1) - a.max(d.0), d))
+            .filter(|(ov, _)| *ov > 0.5 * (b - a))
+            .max_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, d)| *d);
+        let (gd, gp) = d.map_or((0.0, 0.0), |d| (d.2, d.3));
+        let label = format!("hold {hi}");
+        drift_e.push((label.clone(), gd, fit.drift_px));
+        rate_e.push((label.clone(), gp, fit.peak_px_s));
+        if let Some(w) = width_at {
+            let gc = w(b) / w(a) - 1.0;
+            creep_e.push((label, 100.0 * gc.abs(), 100.0 * fit.creep.abs()));
+        }
+    }
+    let note = format!(
+        "every one of the {} fitted holds (the range check reads their largest) against its own delivery's truth; the creep over the hold's own frames",
+        drift_e.len()
+    );
+    let has = !deliveries.is_empty();
+    vec![
+        set_row(
+            "corrections.drift_px",
+            &drift_e,
+            tol("corrections.drift_px").0,
+            tol("corrections.drift_px").1,
+            has,
+            &note,
+        ),
+        set_row(
+            "corrections.rate_px_s (realised peak)",
+            &rate_e,
+            tol("corrections.rate_px_s").0,
+            tol("corrections.rate_px_s").1,
+            has,
+            &note,
+        ),
+        set_row(
+            "corrections.zoom_creep (|%|)",
+            &creep_e,
+            tol("corrections.zoom_creep").0,
+            tol("corrections.zoom_creep").1,
+            has,
+            &note,
+        ),
+    ]
 }
 
 /// The recovery check of one synth clip.
@@ -489,101 +601,104 @@ pub fn recover(
         &pf_note,
     ));
 
-    // Framings by hand.
-    let hand_of = |f: &FramingStart| -> Option<usize> {
-        let h = m.seg.holds.get(f.hold)?;
-        let mid = (h.start + h.end) / 2;
-        t.frames.get(mid)?.hand.as_deref().map(hand_index)
+    // Reframes between batters and the batters' framings: each one the
+    // range check reads, against the truth at the same frames (the base
+    // framing, shake-free, at each hold's first sample).
+    let first_t = |hold: usize| {
+        q.hold_fits
+            .get(hold)
+            .and_then(|f| f.as_ref())
+            .and_then(|f| f.t.first().copied())
     };
-    let mut by_hand: [Option<&FramingStart>; 2] = [None, None];
-    for f in q.framings.iter().filter(|f| f.pitch) {
-        if let Some(h) = hand_of(f)
-            && by_hand[h].is_none()
-        {
-            by_hand[h] = Some(f);
-        }
-    }
-    let nominal = |k: &str| model.value(k);
     let two_hands = track.is_some_and(|tr| {
         tr.batters.iter().any(|b| b == "L") && tr.batters.iter().any(|b| b == "R")
     });
-    let (mut pan_ft, mut tilt_ft, mut step) = (None, None, None);
-    if let (Some(r), Some(l)) = (by_hand[0], by_hand[1])
-        && r.component == l.component
-        && let Some(rel) = segment::relative(&r.pose, &l.pose)
-        && let Some((x, y)) = rel.aim_offset()
-    {
-        if let Some(s) = scale {
-            let ft = s.ft_per_px0 / r.pose.scale();
-            pan_ft = Some((x * ft).abs());
-            tilt_ft = Some((y * ft).abs());
-        }
-        step = Some(l.pose.scale() / r.pose.scale());
-    }
-    let ft_note =
-        "between the first right- and left-handed framings' fitted starts, in ft at the plate";
-    rows.push(tol_row(
-        "reframe.pan_offset_ft",
-        Some(nominal("reframe.pan_offset_ft")),
-        pan_ft,
-        tol("reframe.pan_offset_ft").0,
-        tol("reframe.pan_offset_ft").1,
-        two_hands,
-        ft_note,
-    ));
-    rows.push(tol_row(
-        "reframe.tilt_offset_ft",
-        Some(nominal("reframe.tilt_offset_ft")),
-        tilt_ft,
-        tol("reframe.tilt_offset_ft").0,
-        tol("reframe.tilt_offset_ft").1,
-        two_hands,
-        ft_note,
-    ));
+    let (mut pan_e, mut tilt_e, mut step_e, mut width_e) = (vec![], vec![], vec![], vec![]);
     if let Some(tr) = track {
-        for (h, name) in [(0usize, "R"), (1, "L")] {
-            let present = tr.batters.iter().any(|b| b == name);
-            let w = by_hand[h].and_then(|f| scale.map(|s| 1920.0 * s.ft_per_px0 / f.pose.scale()));
-            rows.push(tol_row(
-                &format!("zoom.framing_width_ft.{name}"),
-                Some(tr.nominal[h].width_ft),
-                w,
-                tol("zoom.frame_width_ft").0,
-                tol("zoom.frame_width_ft").1,
-                present,
-                "the framing's fitted start width at the plate",
-            ));
+        for (a, b, x, y, ft, ratio) in batter_reframes(q, scale) {
+            let (Some(ta), Some(tb)) = (first_t(a), first_t(b)) else {
+                continue;
+            };
+            let (fa, fb) = (tr.state(ta).base, tr.state(tb).base);
+            let label = format!("holds {a} -> {b}");
+            if let Some(f) = ft {
+                pan_e.push((label.clone(), fb.h_ft - fa.h_ft, x * f));
+                tilt_e.push((label.clone(), fb.v_ft - fa.v_ft, y * f));
+            }
+            let r = fb.width_ft / fa.width_ft;
+            step_e.push((label, r.max(1.0 / r), ratio));
         }
-        rows.push(tol_row(
-            "zoom.step",
-            Some(tr.nominal[0].width_ft / tr.nominal[1].width_ft),
-            step,
-            tol("zoom.step").0,
-            tol("zoom.step").1,
+        if let Some(s) = scale {
+            for f in &q.batter_framings {
+                if let Some(t0) = first_t(f.hold) {
+                    width_e.push((
+                        format!("hold {}", f.hold),
+                        tr.state(t0).base.width_ft,
+                        1920.0 * s.ft_per_px0 / f.pose.scale(),
+                    ));
+                }
+            }
+        }
+    }
+    let ft_note = "every reframe between consecutive batters' framings (hold start to hold start, as the range check), signed, ft at the plate, against the truth's base framings at the same frames";
+    for (key, elems) in [
+        ("reframe.pan_offset_ft", &pan_e),
+        ("reframe.tilt_offset_ft", &tilt_e),
+    ] {
+        rows.push(set_row(
+            key,
+            elems,
+            tol(key).0,
+            tol(key).1,
             two_hands,
-            "right-handed width over left-handed width",
+            ft_note,
         ));
     }
+    rows.push(set_row(
+        "zoom.frame_width_ft (every batter's framing)",
+        &width_e,
+        tol("zoom.frame_width_ft").0,
+        tol("zoom.frame_width_ft").1,
+        track.is_some(),
+        "every batter's framing the range check reads (its hold's fitted start), ft at the plate, against the truth's base width at that frame",
+    ));
+    rows.push(set_row(
+        "zoom.step",
+        &step_e,
+        tol("zoom.step").0,
+        tol("zoom.step").1,
+        two_hands,
+        "every reframe between consecutive batters' framings: width ratio (>= 1), against the truth's at the same frames",
+    ));
 
-    // Returns against the realised draws.
+    // Returns against the realised draws: the measured spread over every
+    // measured return (the range check's statistic), the generated one over
+    // the draws they land at; a measured return that lands at no draw fails.
     let (mut gen_offs, mut meas_offs) = (Vec::new(), Vec::new());
+    let mut unmatched = 0usize;
     if let Some(tr) = track {
         for r in &q.returns {
-            if let Some(d) = tr
+            meas_offs.push((r.dx_fw, r.dy_fw, r.zoom));
+            match tr
                 .returns
                 .iter()
                 .find(|d| (d.t_land - r.t_land).abs() <= 0.35)
             {
-                gen_offs.push((d.dx_fw, d.dy_fw, d.zoom));
-                meas_offs.push((r.dx_fw, r.dy_fw, r.zoom));
+                Some(d) => gen_offs.push((d.dx_fw, d.dy_fw, d.zoom)),
+                None => unmatched += 1,
             }
         }
     }
-    let (gs, ms) = (spread(&gen_offs), spread(&meas_offs));
+    let (gs, ms) = if unmatched == 0 {
+        (spread(&gen_offs), spread(&meas_offs))
+    } else {
+        (None, spread(&meas_offs))
+    };
     let has_returns = track.is_some_and(|tr| !tr.returns.is_empty());
+    let nominal = |k: &str| model.value(k);
     let ret_note = format!(
-        "{} returns matched to the realised draws (of {} in the truth); nominal sigma {} %",
-        gen_offs.len(),
+        "every measured return ({}; {unmatched} land at no realised draw) against the realised draws they land at (of {} in the truth), through the same estimator; nominal sigma {} %",
+        meas_offs.len(),
         track.map_or(0, |tr| tr.returns.len()),
         nominal("return.spread_pan_tilt_fw")
     );
@@ -606,38 +721,19 @@ pub fn recover(
         &format!("nominal sigma {} %", nominal("return.spread_zoom")),
     ));
 
-    // Corrections of the matched holds.
+    // Corrections, every hold the range check reads, each against its own
+    // truth.
     let deliveries = t.deliveries();
-    let (mut gd, mut md, mut gp, mut mp, mut gc, mut mc) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
-    let (mut shake_t, mut shake_m) = (vec![], vec![]);
-    for (hi, fit) in q.hold_fits.iter().enumerate() {
-        let Some(fit) = fit else { continue };
-        let (a, b) = q.hold_t[hi];
-        let Some(d) = deliveries.iter().find(|d| {
-            let ov = b.min(d.1) - a.max(d.0);
-            ov > 0.5 * (b - a)
-        }) else {
-            continue;
-        };
-        gd.push(d.2);
-        md.push(fit.drift_px);
-        gp.push(d.3);
-        mp.push(fit.peak_px_s);
-        gc.push(100.0 * d.4.abs());
-        mc.push(100.0 * fit.creep.abs());
-        let h = &m.seg.holds[hi];
-        for (f, lab) in m
-            .seg
-            .labels
-            .iter()
-            .enumerate()
-            .take(h.end + 1)
-            .skip(h.start)
-        {
-            if *lab == Label::Hold
-                && let Some(ft) = t.frames.get(f)
-            {
+    let width_at = |x: f64| track.map_or(f64::NAN, |tr| tr.state(x).base.width_ft);
+    rows.extend(correction_rows(
+        q,
+        &deliveries,
+        track.is_some().then_some(&width_at as &dyn Fn(f64) -> f64),
+    ));
+    let mut shake_t = Vec::new();
+    for fit in q.hold_fits.iter().flatten() {
+        for &ts in &fit.t {
+            if let Some(ft) = t.frames.get((ts / m.dt).round() as usize) {
                 // The shake plus the shimmer's global translation: both are
                 // global image motion besides the move.
                 let (sx, sy) = (
@@ -647,49 +743,21 @@ pub fn recover(
                 shake_t.push(sx.hypot(sy));
             }
         }
-        shake_m.extend(fit.shake.iter().map(|(x, y)| x.hypot(*y)));
     }
-    let c_note = format!("mean over {} holds matched to delivery holds", gd.len());
     let has = !deliveries.is_empty();
-    rows.push(tol_row(
-        "corrections.drift_px",
-        mean(&gd),
-        mean(&md),
-        tol("corrections.drift_px").0,
-        tol("corrections.drift_px").1,
-        has,
-        &c_note,
-    ));
-    rows.push(tol_row(
-        "corrections.rate_px_s (realised peak)",
-        mean(&gp),
-        mean(&mp),
-        tol("corrections.rate_px_s").0,
-        tol("corrections.rate_px_s").1,
-        has,
-        &c_note,
-    ));
-    rows.push(tol_row(
-        "corrections.zoom_creep (|%|)",
-        mean(&gc),
-        mean(&mc),
-        tol("corrections.zoom_creep").0,
-        tol("corrections.zoom_creep").1,
-        has,
-        &c_note,
-    ));
 
-    // Shake.
+    // Shake: the RMS the range check reads (every fitted hold's shake)
+    // against the realised RMS over the same frames.
     let g_shake = rms(&shake_t);
     rows.push(tol_row(
         "shake.amplitude_px",
         g_shake,
-        rms(&shake_m),
+        q.shake_rms,
         tol("shake.amplitude_px").0,
         tol("shake.amplitude_px").1,
         has,
         &format!(
-            "realised RMS over the matched hold frames of the shake plus the shimmer's global translation (both global image motion besides the move); nominal shake {} px",
+            "realised RMS over every fitted hold's frames of the shake plus the shimmer's global translation (both global image motion besides the move); nominal shake {} px",
             nominal("shake.amplitude_px")
         ),
     ));
@@ -700,7 +768,7 @@ pub fn recover(
         tol("shake.frequency_hz").0,
         tol("shake.frequency_hz").1,
         has && g_shake.is_some_and(|a| a >= SHAKE_FREQ_FROM_PX),
-        "judged when the realised amplitude is at least 0.3 px",
+        "judged when the realised amplitude is at least 0.3 px; the power-weighted centroid of the fitted shake lines",
     ));
 
     // Shimmer.

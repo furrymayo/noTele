@@ -215,7 +215,7 @@ mid = 0.5
 value = 0.5
 worst = "hi"
 row = "Corrections during the pitch: zoom creep, up to 1 %"
-definition = "the width changes by this share, linearly over each delivery hold, sign drawn per hold (flipped when the drawn sign would take the hold outside zoom.frame_width_ft's range)"
+definition = "the width changes by this share, linearly over each delivery hold, sign drawn per hold (flipped when the drawn sign would take the hold outside zoom.frame_width_ft's range). The report reads the width change across each measured hold, the delivery less the few frames the segmentation gives to the moves either side, so a delivery's creep reads a little below its share"
 
 # ---- long-lens shake -----------------------------------------------------
 [param.shake.amplitude_px]
