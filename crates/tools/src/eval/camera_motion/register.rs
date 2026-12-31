@@ -17,9 +17,9 @@
 //! offset marginalised, [`displacement_information`], mapped into frame
 //! pixels) carries the aperture problem: a patch on a straight line only
 //! constrains across it, and a ramp constrains nothing. A model-error
-//! variance, estimated per frame so the normalised residuals behave as the
-//! information predicts ([`model_sigma`]), floors every patch by its strong
-//! direction ([`floored`]): sharp edges do not dominate, and a weak
+//! variance, estimated per frame so the residuals along each patch's strong
+//! direction behave as the information predicts ([`model_sigma`]), floors
+//! every patch by its strong direction ([`floored`]): sharp edges do not dominate, and a weak
 //! direction does not carry the warp's leak from the strong one, when the
 //! residuals are not matching noise (shimmer; D-076 s).
 
@@ -728,35 +728,45 @@ pub struct RobustFit {
     pub weights: Vec<[f64; 3]>,
 }
 
-/// The isotropic model-error sigma (px) that makes the median normalised
-/// residual `e' (H^-1 + s^2 I)^-1 e` that of a chi-square with 2 degrees
-/// of freedom (`2 ln 2`): near 0 when the residuals are matching noise as
-/// the information matrices predict, the shimmer's per-axis RMS when the
-/// image warps locally. At least [`FLOOR_PX`], at most 8 px (bisection).
+/// The model-error sigma (px) that makes the median of the residuals along
+/// each patch's strong direction, normalised by `1 / l1 + s^2`, that of a
+/// chi-square with 1 degree of freedom: near 0 when the residuals are
+/// matching noise as the information matrices predict, the shimmer's
+/// per-axis RMS when the image warps locally. Along the strong direction
+/// only: the weak one carries the warp's leak ([`floored`]), and with it in
+/// the statistic the floor of the weak directions pulled the median down,
+/// so sigma read below the shimmer and the fit leant on a few strong
+/// patches (D-076 s). At least [`FLOOR_PX`], at most 8 px (bisection).
 pub fn model_sigma(info: &[[f64; 3]], res: &[(f64, f64)]) -> f64 {
-    let target = 2.0 * std::f64::consts::LN_2;
+    // The median of a chi-square with 1 degree of freedom.
+    const MEDIAN_CHI2_1: f64 = 0.454_936_423_119_573;
+    let strong: Vec<(f64, f64)> = info
+        .iter()
+        .zip(res)
+        .filter_map(|(h, r)| {
+            let (l1, _, (ux, uy)) = eigen2(*h);
+            let r1 = ux * r.0 + uy * r.1;
+            (l1 > 0.0).then_some((l1, r1 * r1))
+        })
+        .collect();
     let median_q2 = |sig: f64| {
-        let mut q: Vec<f64> = info
+        let mut q: Vec<f64> = strong
             .iter()
-            .zip(res)
-            .map(|(h, r)| {
-                let he = floored(*h, sig);
-                r.0 * (he[0] * r.0 + he[1] * r.1) + r.1 * (he[1] * r.0 + he[2] * r.1)
-            })
+            .map(|(l1, r2)| r2 / (1.0 / l1 + sig * sig))
             .collect();
         q.sort_by(f64::total_cmp);
         q.get(q.len() / 2).copied().unwrap_or(0.0)
     };
-    if median_q2(FLOOR_PX) <= target {
+    if median_q2(FLOOR_PX) <= MEDIAN_CHI2_1 {
         return FLOOR_PX;
     }
     let (mut lo, mut hi) = (FLOOR_PX, 8.0);
-    if median_q2(hi) > target {
+    if median_q2(hi) > MEDIAN_CHI2_1 {
         return hi;
     }
     for _ in 0..40 {
         let mid = (lo * hi).sqrt();
-        if median_q2(mid) > target {
+        if median_q2(mid) > MEDIAN_CHI2_1 {
             lo = mid;
         } else {
             hi = mid;
