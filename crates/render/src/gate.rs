@@ -148,6 +148,7 @@ impl FixedGraphicGate {
             confidence,
             identity_epoch: self.revision,
             stillness: Some(stillness),
+            not_registered: None,
         };
         GateStep {
             output: self.gate.step(&input),

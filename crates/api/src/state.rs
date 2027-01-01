@@ -2063,6 +2063,7 @@ pub fn cut_word(r: CutReason) -> &'static str {
         CutReason::InputLost => "input lost",
         CutReason::Emergency => "emergency clean",
         CutReason::CameraMoved => "camera moved",
+        CutReason::NotRegistered => "not registered",
     }
 }
 
@@ -2110,6 +2111,7 @@ pub fn cut_code(r: CutReason) -> &'static str {
         CutReason::InputLost => "input_lost",
         CutReason::Emergency => "emergency",
         CutReason::CameraMoved => "camera_moved",
+        CutReason::NotRegistered => "not_registered",
     }
 }
 

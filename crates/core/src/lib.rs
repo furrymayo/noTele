@@ -34,6 +34,7 @@ pub mod field;
 pub mod gate;
 pub mod geometry;
 pub mod hash;
+pub mod pose;
 pub mod scene;
 pub mod sport;
 pub mod time;

@@ -39,6 +39,17 @@ pub enum PoseSource {
     /// ([`crate::gate::fixed::calibration_revision`]), so a graphic shown on
     /// one calibration is never carried onto another.
     Fixed { calibration_revision: u64 },
+    /// An operated camera's pose registered on this frame against one of the
+    /// venue's static reference framings (SPEC §7.7, §21.4; card MB-04r):
+    /// measured on this frame's pixels, never predicted across a refused
+    /// frame. `reference` is the index of the reference in the venue's
+    /// `[[reference]]` list; `calibration_revision` identifies the venue
+    /// calibration ([`crate::gate::fixed::calibration_revision`]), so a
+    /// graphic shown on one calibration is never carried onto another.
+    Registered {
+        calibration_revision: u64,
+        reference: u16,
+    },
 }
 
 /// Evidence from one solve (SPEC §7.3).
@@ -139,6 +150,27 @@ impl PoseEstimate {
     }
 }
 
+impl PoseEstimate {
+    /// The estimate of an operated camera registered on its frame against
+    /// reference `reference` (SPEC §7.7), made from the
+    /// [`PoseEstimate::fixed`] of the composed camera: the composed pose,
+    /// zero rate (nothing is predicted from it), the registration's
+    /// covariance mapped to `(pan, tilt, ln focal)` (for reports; the gate
+    /// uses the full 4 x 4 through `pose::registered::registration_e95_m`),
+    /// its solve quality and the calibration's identity (the references of
+    /// one calibration share its markings' labelling).
+    pub fn into_registered(self, reference: u16) -> PoseEstimate {
+        let calibration_revision = self.identity.epoch;
+        PoseEstimate {
+            source: PoseSource::Registered {
+                calibration_revision,
+                reference,
+            },
+            ..self
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +213,15 @@ mod tests {
                 calibration_revision: 43
             }
         );
+        let r = e.into_registered(3);
+        assert_eq!(
+            r.source,
+            PoseSource::Registered {
+                calibration_revision: 42,
+                reference: 3
+            }
+        );
+        assert_eq!(r.rate, PtzRate::default());
+        assert_eq!(r.identity.epoch, 42);
     }
 }

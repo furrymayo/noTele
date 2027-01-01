@@ -15,7 +15,7 @@
 //! | `SurfaceRef` | 0 `Ground`, 1 `Plane` (then the plane id as a string) |
 //! | `Plane` | 0 `UnderForeground`, 1 `OverAll` |
 //! | `Shape` | 0 `Stripe`, 1 `Area`, 2 `Arc`, 3 `Outline` |
-//! | `CutReason` | 0 `ErrorTooLarge`, 1 `IdentityUncertain`, 2 `VerifierFailed`, 3 `PredictionTooLong`, 4 `NoPose`, 5 `InputLost`, 6 `Emergency`, 7 `CameraMoved` |
+//! | `CutReason` | 0 `ErrorTooLarge`, 1 `IdentityUncertain`, 2 `VerifierFailed`, 3 `PredictionTooLong`, 4 `NoPose`, 5 `InputLost`, 6 `Emergency`, 7 `CameraMoved`, 8 `NotRegistered` |
 //! | `GateState` | 0 `Off`, 1 `FadingIn`, 2 `On`, 3 `FadingOut`, 4 `Cut` |
 //!
 //! A `SceneImage` path travels as a UTF-8 string: the control process
@@ -23,7 +23,8 @@
 //! render machine, written by the operator). A new variant in any of these
 //! enums is a `PROTOCOL_VERSION` bump (D-033). Card MB-01 (protocol 4) added
 //! `Anchor::Field`'s surface (after the heading), `Shape::Outline` and
-//! `Graphic::wrong_limit_m` (an option after `take_fade_frames`).
+//! `Graphic::wrong_limit_m` (an option after `take_fade_frames`). Card
+//! MB-04r (protocol 5) added `CutReason::NotRegistered` (tag 8).
 
 use notele_core::field::{PlaneId, SurfaceRef};
 use notele_core::gate::{CutReason, GateState, GateThresholds, GraphicConfidence};
@@ -400,6 +401,7 @@ impl Wire for CutReason {
             CutReason::InputLost => 5,
             CutReason::Emergency => 6,
             CutReason::CameraMoved => 7,
+            CutReason::NotRegistered => 8,
         });
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
@@ -412,6 +414,7 @@ impl Wire for CutReason {
             5 => CutReason::InputLost,
             6 => CutReason::Emergency,
             7 => CutReason::CameraMoved,
+            8 => CutReason::NotRegistered,
             tag => {
                 return Err(WireError::BadTag {
                     what: "cut reason",
@@ -912,6 +915,7 @@ mod tests {
             CutReason::InputLost,
             CutReason::Emergency,
             CutReason::CameraMoved,
+            CutReason::NotRegistered,
         ]
         .iter()
         .enumerate()
@@ -919,7 +923,7 @@ mod tests {
             assert_eq!(to_vec(reason), vec![i as u8]);
             assert_eq!(from_slice::<CutReason>(&[i as u8]).unwrap(), *reason);
         }
-        assert!(from_slice::<CutReason>(&[8]).is_err());
+        assert!(from_slice::<CutReason>(&[9]).is_err());
         assert!(from_slice::<GateState>(&[5]).is_err());
         // Every image load state has a distinct tag and comes back.
         for (i, s) in [

@@ -10,6 +10,7 @@
 
 pub mod fixed;
 
+use crate::pose::registered::Refusal;
 use crate::time::FrameId;
 use crate::tracking::PoseSource;
 
@@ -147,8 +148,15 @@ pub enum CutReason {
     Emergency,
     /// Fixed pose (SPEC §7.6): the stillness check saw the floor move by more
     /// than [`STILL_CUT_PX`], or fewer than [`STILL_MIN_PATCHES`] usable
-    /// patches for more than [`STILL_LOW_PATCH_FRAMES`] frames.
+    /// patches for more than [`STILL_LOW_PATCH_FRAMES`] frames. Registered
+    /// pose (SPEC §7.7): the registration saw the camera move on its mount
+    /// ([`Refusal::MountShift`]).
     CameraMoved,
+    /// Registered pose (SPEC §7.7, §21.4; card MB-04r): the frame's
+    /// registration was refused, so there is no pose on it; the reason is
+    /// the gate input's [`GateInput::not_registered`] (status word
+    /// `not_registered`).
+    NotRegistered,
 }
 
 /// Per-graphic gate state (SPEC §8.4). `step` counts frames into a fade.
@@ -224,6 +232,12 @@ pub struct GateInput {
     /// Fixed pose only: this frame's stillness reading. `None` on a fixed
     /// pose is read as no usable patch.
     pub stillness: Option<StillnessReading>,
+    /// Registered pose only (SPEC §7.7): why this frame's registration was
+    /// refused; `None` when it was accepted or the pose is not registered.
+    /// A refusal cuts on the frame (`NotRegistered`, or `CameraMoved` for a
+    /// mount shift), whatever the other fields say: there is no coasting on
+    /// prediction across a refused frame.
+    pub not_registered: Option<Refusal>,
 }
 
 /// Which row of the SPEC §8.4 table decided a frame.
@@ -311,6 +325,13 @@ impl Gate {
     fn decide(&mut self, input: &GateInput) -> GateDecision {
         let t = &self.thresholds;
         let fixed = matches!(input.source, Some(PoseSource::Fixed { .. }));
+        // A registered pose (SPEC §7.7) keeps the fixed pose's verifier rows
+        // (a fade-in needs a verifier result on its frame; 15 frames without
+        // one fade) and none of its stillness rows: its stillness check is
+        // the registration itself.
+        let registered = matches!(input.source, Some(PoseSource::Registered { .. }))
+            || input.not_registered.is_some();
+        let verified_pose = fixed || registered;
         // The fixed-pose run counters advance on every frame they apply to,
         // whatever row decides it, so a cut does not reset them.
         let reading = if fixed {
@@ -321,26 +342,26 @@ impl Gate {
         } else {
             None
         };
-        if fixed {
-            self.no_reading_frames = if reading.is_none() {
-                self.no_reading_frames.saturating_add(1)
-            } else {
-                0
-            };
-            self.unverified_frames = if input.confidence.verifier.is_none() {
-                self.unverified_frames.saturating_add(1)
-            } else {
-                0
-            };
+        self.no_reading_frames = if fixed && reading.is_none() {
+            self.no_reading_frames.saturating_add(1)
         } else {
-            self.no_reading_frames = 0;
-            self.unverified_frames = 0;
-        }
+            0
+        };
+        self.unverified_frames = if verified_pose && input.confidence.verifier.is_none() {
+            self.unverified_frames.saturating_add(1)
+        } else {
+            0
+        };
         if input.emergency {
             return GateDecision::Cut(CutReason::Emergency);
         }
         if input.input_lost {
             return GateDecision::Cut(CutReason::InputLost);
+        }
+        match input.not_registered {
+            Some(Refusal::MountShift) => return GateDecision::Cut(CutReason::CameraMoved),
+            Some(_) => return GateDecision::Cut(CutReason::NotRegistered),
+            None => {}
         }
         let Some(source) = input.source else {
             return GateDecision::Cut(CutReason::NoPose);
@@ -383,12 +404,13 @@ impl Gate {
         if fixed && displaced(STILL_FADE_PX) {
             return GateDecision::Fade(FadeReason::CameraDisplaced);
         }
-        if fixed && self.unverified_frames >= FIXED_UNVERIFIED_FADE_FRAMES {
+        if verified_pose && self.unverified_frames >= FIXED_UNVERIFIED_FADE_FRAMES {
             return GateDecision::Fade(FadeReason::VerifierSilent);
         }
-        // Show: e95 at or below the show threshold. A fixed pose needs a
-        // verifier result on the frame the fade-in starts (`show_ready`).
-        self.verified_now = !fixed || c.verifier.is_some();
+        // Show: e95 at or below the show threshold. A fixed or registered
+        // pose needs a verifier result on the frame the fade-in starts
+        // (`show_ready`).
+        self.verified_now = !verified_pose || c.verifier.is_some();
         if c.e95_m <= t.show_e95_m && (!fixed || reading.is_some()) {
             GateDecision::Good
         } else {
@@ -644,6 +666,7 @@ mod tests {
                 displacement_px: still_px,
                 usable_patches: patches,
             }),
+            not_registered: None,
         }
     }
 
@@ -889,6 +912,121 @@ mod tests {
         assert_eq!(
             g.step(&m).decision,
             GateDecision::Cut(CutReason::PredictionTooLong)
+        );
+    }
+
+    fn registered() -> GateInput {
+        let mut m = good();
+        m.source = Some(PoseSource::Registered {
+            calibration_revision: 7,
+            reference: 2,
+        });
+        m.stillness = None;
+        m
+    }
+
+    #[test]
+    fn a_refused_registration_cuts_on_its_frame_with_its_reason() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        let n = (1..=100)
+            .find(|_| g.step(&registered()).state == GateState::On)
+            .unwrap();
+        assert_eq!(n, t.reshow_frames + t.fade_in_frames);
+        // No coasting: the refused frame is cut at once, whatever the rest
+        // of the input says.
+        let mut refused = registered();
+        refused.not_registered = Some(Refusal::Residual);
+        let out = g.step(&refused);
+        assert_eq!(out.decision, GateDecision::Cut(CutReason::NotRegistered));
+        assert_eq!(out.alpha, 0.0);
+        // Back only through the hysteresis and the fade-in.
+        let n = (1..=100)
+            .find(|_| g.step(&registered()).state == GateState::On)
+            .unwrap();
+        assert_eq!(n, t.reshow_frames + t.fade_in_frames);
+        // A refusal without a pose (no source) is still NotRegistered, not
+        // NoPose; a mount shift is CameraMoved.
+        refused.source = None;
+        assert_eq!(
+            g.step(&refused).decision,
+            GateDecision::Cut(CutReason::NotRegistered)
+        );
+        refused.not_registered = Some(Refusal::MountShift);
+        assert_eq!(
+            g.step(&refused).decision,
+            GateDecision::Cut(CutReason::CameraMoved)
+        );
+        refused.not_registered = Some(Refusal::LensUncertified { reference: 1 });
+        assert_eq!(
+            g.step(&refused).decision,
+            GateDecision::Cut(CutReason::NotRegistered)
+        );
+    }
+
+    #[test]
+    fn stillness_thresholds_apply_to_a_fixed_pose_and_not_to_a_registered_one() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        // A registered frame carrying a large stillness reading (or none) is
+        // not cut or faded for it: its stillness is the registration.
+        let mut g = Gate::new(t);
+        let mut r = registered();
+        r.stillness = Some(StillnessReading {
+            displacement_px: Some(STILL_CUT_PX * 4.0),
+            usable_patches: 40,
+        });
+        let n = (1..=100)
+            .find(|_| g.step(&r).state == GateState::On)
+            .unwrap();
+        assert_eq!(n, t.reshow_frames + t.fade_in_frames);
+        r.stillness = None;
+        for _ in 0..(STILL_LOW_PATCH_FRAMES + 5) {
+            assert_eq!(g.step(&r).state, GateState::On);
+        }
+        // The same readings on a fixed pose fade and cut as before.
+        let mut g = Gate::new(t);
+        bring_on(&mut g);
+        let faded = fixed_input(0.01, Some(1.0), Some(STILL_FADE_PX * 1.2), 40);
+        assert_eq!(
+            g.step(&faded).decision,
+            GateDecision::Fade(FadeReason::CameraDisplaced)
+        );
+        let cut = fixed_input(0.01, Some(1.0), Some(STILL_CUT_PX * 1.2), 40);
+        assert_eq!(
+            g.step(&cut).decision,
+            GateDecision::Cut(CutReason::CameraMoved)
+        );
+    }
+
+    #[test]
+    fn a_registered_pose_keeps_the_verifier_rows() {
+        let t = GateThresholds::for_limit(COURT_LIMIT_M);
+        let mut g = Gate::new(t);
+        let mut r = registered();
+        r.confidence.verifier = None;
+        r.confidence.e95_m = t.show_e95_m * 0.5;
+        // Never fades in without a verifier result on the frame.
+        for _ in 0..100 {
+            assert!(g.step(&r).alpha == 0.0);
+        }
+        let n = (1..=100)
+            .find(|_| g.step(&registered()).state == GateState::On)
+            .unwrap();
+        assert_eq!(n, t.reshow_frames + t.fade_in_frames);
+        // Fifteen frames without one fade it out.
+        let decisions: Vec<GateDecision> = (0..FIXED_UNVERIFIED_FADE_FRAMES)
+            .map(|_| g.step(&r).decision)
+            .collect();
+        assert_eq!(
+            decisions.last(),
+            Some(&GateDecision::Fade(FadeReason::VerifierSilent))
+        );
+        // A verifier contradiction cuts.
+        let mut v = registered();
+        v.confidence.verifier = Some(0.5);
+        assert_eq!(
+            g.step(&v).decision,
+            GateDecision::Cut(CutReason::VerifierFailed)
         );
     }
 }
