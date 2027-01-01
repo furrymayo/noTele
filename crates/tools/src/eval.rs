@@ -103,6 +103,9 @@ eval camera-motion <synth clip dir | synth motion MANIFEST dir | video file>
 eval synline <SYN-P1 dir | MANIFEST.json | synth clip dir> [--clip <sub-suite/name>]...
              [--threads <n>] [--contact-sheet <file.ppm>]
 eval acc-real --hand --venue <venue.toml> --annotations <DIR>
+eval zone-plan [--sport <baseball.toml>]
+eval ref-light --venue <venue.toml> --pregame <pre-game clip dir> --clip <clip dir> [--step N] [--out <file.json>]
+eval confcal --pose registered --venue <venue.toml> --annotations <DIR> [--graphics <file>] [--recording <clip>]
 eval fileio [--out <dir>] [--keep]   (needs --features fileio)
 eval plane --sport <file> [--preset <name>] [--graphics <file>] [--reduced]";
 
@@ -118,6 +121,10 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         Some("wrong") => crate::fixedgate::wrong_main(&args[1..]),
         Some("still") => crate::fixedgate::still_main(&args[1..]),
         Some("confcal") => crate::fixedgate::confcal_main(&args[1..]),
+        // Card MB-04: SPEC §21.4's zone-top table with the real solver.
+        Some("zone-plan") => crate::calibrate::plan_check::main(&args[1..]),
+        // Card MB-04: reference patches under light and motion (truth motion).
+        Some("ref-light") => crate::calibrate::ref_light::main(&args[1..]),
         Some(other) => Err(format!(
             "eval: unknown evaluation '{other}'\n{USAGE}\n{}",
             crate::matte::eval::USAGE

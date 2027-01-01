@@ -128,7 +128,7 @@ pub struct Measured {
     pub timing_s: BTreeMap<&'static str, f64>,
 }
 
-fn downsample(mut img: Img, max_w: usize) -> Img {
+pub fn downsample(mut img: Img, max_w: usize) -> Img {
     while img.w > max_w {
         img = img.half();
     }
@@ -137,7 +137,7 @@ fn downsample(mut img: Img, max_w: usize) -> Img {
 
 /// The coarse chained pass: per frame `(component, pose)` (pose against
 /// the component's first frame).
-fn coarse_pass(coarse: &[Img], threads: usize) -> Vec<(usize, Similarity, bool)> {
+pub fn coarse_pass(coarse: &[Img], threads: usize) -> Vec<(usize, Similarity, bool)> {
     let n = coarse.len();
     let mut out: Vec<(usize, Similarity, bool)> = Vec::with_capacity(n);
     let mut last_of: Vec<usize> = Vec::new();
@@ -217,7 +217,7 @@ pub const LINK_STARTS_PX: [f64; 5] = [0.0, -8.0, 8.0, -16.0, 16.0];
 /// chain's seed locked 11 px off, with a fifth fewer inliers than the true
 /// basin); the coarse chain's seed is a guide, so the link searches its
 /// neighbourhood.
-fn link(
+pub fn link(
     reference: &Reference,
     frame: &Pyramid,
     seed: &Similarity,

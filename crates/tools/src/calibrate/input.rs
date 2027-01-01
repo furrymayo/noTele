@@ -41,6 +41,10 @@ pub fn sport(entry: &SportEntry) -> Result<(SportDefinition, SportRef), String> 
     // This is the name annotate records for the built-in court presets.
     let recorded = if def.id() == "basketball" {
         format!("bb-{}", entry.preset)
+    } else if def.id() == "baseball" {
+        // Card MB-04: annotate records the ballpark presets by their prefix
+        // name (D-081 a).
+        format!("bsb-{}", entry.preset)
     } else {
         Path::new(&entry.file)
             .file_stem()

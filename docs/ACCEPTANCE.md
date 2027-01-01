@@ -393,6 +393,8 @@ On `SYN-BSB-VENUES`, every pad height from 3 to 10 ft and every pad distance fro
 
 If T-CONFCAL fails at height, MB-04 records a narrower rule in DECISIONS, with the venues and errors that broke it, never a wider one. On real footage (after deployment), the same report goes per framing in the venue's calibration notes.
 
+**Built (synthetic, card MB-04, D-082):** `scripts/bsb-confcal-matrix.sh <out dir>` runs, per `SYN-BSB-VENUES` venue and the stand-in, `annotate simulate --frames-in-holds 4 --marking-bias 0.5|1.26 [--inject-k1 | --inject-nodal 0.3m | --inject-rotate home_plate=1in:plate_front]` -> `calibrate venue --recording <cf-pregame> --references auto` -> `eval confcal --pose registered --graphics data/graphics/bsb-test.toml`, and the pad independence (the same calibration without the pad's plane: identical evidenced zone nodes, e95 within 1e-9 relative). The injections move the simulated clicks; the images are not re-rendered (D-082). Results (docs/STATUS.md "MB-04", D-082): over the matrix (nine venues x 0.5 and 1.26 px x five injection sets; 90 of 90 cells at de9484c, with one D-049 cluster per marking across the references) the ground and zone-height nodes pass in every cell, the pad and back-slope nodes wherever solved; the pad independence holds exactly on all nine venues; the pad and back-slope maps are still written unverified (fail-closed) until a later card decides. The height rule ships as proposed. The real rows stay **pending deployment clips**.
+
 ### 11.3 Baseball variants of the tests above
 
 | Test | Baseball variant | Dataset | Threshold | Built by |
@@ -403,6 +405,8 @@ If T-CONFCAL fails at height, MB-04 records a narrower rule in DECISIONS, with t
 | T-WRONG | in-plane 2D error against each graphic's limit; fault injection as the court row, plus the whole `SYN-BSB-OPCAM` sweep and `-GATEOFF` | `SYN-BSB` all sub-suites; `REAL-ANN-BSB` after deployment | **0** wrong-graphic frames; availability per framing and per sweep level reported | MB-04r, MB-05, MB-08, MB-09 |
 | T-STILL | for a fixed pose only, as §10.4; a registered pose is judged by T-REG instead | `SYN-BSB-GATEOFF` | as §10.4 | MB-04r |
 | T-MATTE | footprint = the pad graphic or mound graphic plus 0.5 m; net-covered pixels and cast shadows reported separately; plates in plane coordinates reused across registered framings | `SYN-BSB-OCCL`, `-NET`, `-DIRT`; `REAL-ANN-BSB` masks | provisional as the court's (0.5 % occluder-painted, 2 % field holes), fixed with MB-08 and MB-09 evidence; **Caleb's sign-off** on each contact sheet | MB-08, MB-09 |
+
+**T-CONFCAL, baseball row: built (synthetic part, card MB-04, D-082).** `eval confcal --pose registered --venue <venue.toml> --annotations <dir> --graphics data/graphics/bsb-test.toml [--recording <clip>]` judges every evidenced node of each reference's floor, `plate_front` (zone height), pad and back-slope maps at the reference's own frame against the true camera (M3-07's rule: published = map x 1.5 covers at least 95 %, none above 2x, per node class and overall) and prints the zone's published e95 and verdict at 1.5 in and 3 in for batter heights 5 ft to 6 ft 8 in per framing width, and each logo region at the sport's limit. The registered-pose rows over `SYN-BSB-OPCAM` (the registration covariance, later frames) are MB-04r's; the `REAL-ANN-BSB` rows (T-ACC-REAL, T-CONFCAL) are **pending deployment clips**.
 
 ### 11.4 New tests
 

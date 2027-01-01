@@ -470,7 +470,7 @@ The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (
 
 ### Baseball deployment day: from the first CF clips to a calibrated venue (MB-06p; rehearsed on a synthetic stand-in before deployment)
 
-"Ready to go" at deployment (Caleb, Q24) means this checklist exists and has been rehearsed end to end on a synthetic stand-in venue, as the first-use runbook was rehearsed with the operator dry run (M6-06, D-058). Steps 1 to 3 are built and rehearsed (stage 1, below and docs/STATUS.md "MB-06p"); steps 4 to 6 are **not yet built** and are marked so where they stand: their commands land with MB-03a, MB-04, MB-04r and MB-05, and stage 2 rehearses them then. Recording on deployment day never waits for them.
+"Ready to go" at deployment (Caleb, Q24) means this checklist exists and has been rehearsed end to end on a synthetic stand-in venue, as the first-use runbook was rehearsed with the operator dry run (M6-06, D-058). Steps 1 to 3 are built and rehearsed (stage 1, below and docs/STATUS.md "MB-06p"); step 4 is built (MB-04, D-082) and not yet rehearsed; steps 5 and 6 are **not yet built** and are marked so where they stand: their commands land with MB-04r, MB-05 and MB-06, and stage 2 rehearses steps 4 to 6 then. Recording on deployment day never waits for them.
 
 **The honest limit:** synthetic motion cannot prove how the real camera behaves, so the zone's go-live depends on step 2's measurement on deployment day.
 
@@ -516,10 +516,25 @@ mkdir -p "$NOTELE_DATA/incoming" "$NOTELE_DATA/real" "$D"
      - fill in the draft, take the next free D-number on `main`, and land it in docs/DECISIONS.md with the new ranges and where registration now breaks down.
 
    Until that entry lands, the zone does not go live.
-4. **Calibrate the venue from the same clips.** **Not yet built** (MB-03a's stand-in venue and MB-04's `calibrate venue` on planes; stage 2 rehearses it):
-   - Choose the reference framings from the pre-game segment (or an earlier calibration recording at the same venue). The references are never made from, or updated with, frames of the show they serve (docs/SPEC.md §18, the US 8,599,317 row).
-   - Run `calibrate venue` with the baseball preset on those frames (no survey file; optional extras as priors).
-   - Read the per-reference residuals and e95 maps, and the zone's availability per framing at 1.5 in and at 3 in (revised Q22: the limit is 3 in, D-078, reviewed on these numbers).
+4. **Calibrate the venue from the same clips.** Built (MB-04, D-082); stage 2 rehearses it. The references come from the pre-game segment (or an earlier calibration recording at the same venue), never from, or updated with, frames of the show they serve (docs/SPEC.md §18, the US 8,599,317 row).
+   - **Measure the chalk width first** (a tape across a foul line; NCAA allows 2 to 3 in) and pass it as `--param line_width=<width>` to `annotate` and to `calibrate venue` alike: the centre lines move by half the difference, and on the synthetic venues calibrating 2 or 3 in chalk as the book's 2.5 in broke T-CONFCAL (D-082).
+   - Annotate the pre-game clip's holds (image clicks, snapped; the baseball page's feature curves for the plate's corners and edges, the pitcher's plate, the pad's foot, top and seams, the back slope's foot and hinge are MB-06's page; `annotate check` checks them):
+     ```sh
+     $B annotate --sport bsb-ncaa --param "line_width=2.5 in" "$NOTELE_DATA/real/cam1-cfpitch-001.mov" --split tuning --out "$D/ann/pregame.json"
+     $B annotate check "$D/ann/pregame.json" --clip "$NOTELE_DATA/real/cam1-cfpitch-001.mov" --require-split
+     ```
+   - Calibrate (no survey file; the priors are optional and each says what it buys in the venue notes):
+     ```sh
+     $B calibrate venue --sport data/sports/baseball.toml --preset ncaa --param "line_width=2.5 in" \
+        --recording "$NOTELE_DATA/real/cam1-cfpitch-001.mov" --references auto \
+        --annotations "$D/ann" --out "$D/venue.toml" \
+        [--prior pad-distance=52ft±3in] [--prior back-slope=9.2±0.3] [--prior pole=8ft±0.25in:pole:one]
+     ```
+     It prints each reference (frame, holds, focal, frames accumulated and dropped with the reason, the registration residuals, patches, maps), a LENS UNCERTIFIED line for any reference the render cannot certify, and error-budget flags, and writes `$D/venue.toml` (schema 3) and `$D/venue.calibration.json`.
+   - Read the per-reference residuals and e95 maps, and the zone's availability per framing at 1.5 in and at 3 in (revised Q22: the limit is 3 in, D-078, reviewed on these numbers). On real footage there is no truth, so `eval confcal --pose registered` prints availability and the maps, and its T-CONFCAL lines say NOT JUDGED:
+     ```sh
+     $B eval confcal --pose registered --venue "$D/venue.toml" --annotations "$D/ann" --graphics data/graphics/bsb-test.toml --recording "$NOTELE_DATA/real/cam1-cfpitch-001.mov"
+     ```
    - The venue file stays outside git.
 5. **Registration and the zone, offline, on the real clips.** **Not yet built** (MB-04r's registration report and MB-05's zone; stage 2 rehearses it):
    - Run `composite` with the zone on the game segments, the T-REG report, and T-WRONG (zone) on a re-annotated sample.
@@ -530,7 +545,7 @@ mkdir -p "$NOTELE_DATA/incoming" "$NOTELE_DATA/real" "$D"
 
 The rehearsal runs these same commands on a synthetic stand-in, with its clips passed through the intake as if they were camera files, in two stages:
 - **Stage 1, before the camera is deployed (built):** the stand-in is MB-06a's operated-motion render over the existing synthetic generator (`$NOTELE_DATA/synth/opcam-standin`: one clip inside every range, one outside a stated range). It rehearses steps 1 to 3: the hand-off of the recording, `ingest`, `check-testdata.sh --require-footage` on a scratch footage root, `eval camera-motion`, the range check, and the out-of-range path (the DECISIONS-entry draft, the zone kept off). It needs nothing that lands after MB-06a.
-- **Stage 2, once MB-03a, MB-04 and MB-05 exist (the script's stage 2 not yet built):** the stand-in is MB-03a's `SYN-BSB-VENUES` stand-in venue (`$NOTELE_DATA/synth/SYN-BSB/stand-in`), and it rehearses steps 4 to 6 (calibration, the zone offline, annotation) before they touch the real clips. `--stage 2` says so today and exits 3 with nothing run. The stand-in venue itself is built (MB-03a, D-081): the full `synth suite SYN-BSB --part venues,opcam,gateoff --out "$NOTELE_DATA/synth/SYN-BSB"` writes `stand-in/` with `venue.json` (its four pre-game references as true cameras), `cf-pregame/` (the references held), `cf-game/` and `high-home/`. To make the stand-in alone, run `synth suite SYN-BSB --part venues --venue stand-in --out <scratch>` and use `<scratch>/stand-in` (a suite run replaces its `--out` directory, so never point a subset run at the full suite's).
+- **Stage 2, once MB-03a, MB-04 and MB-05 exist (the script's stage 2 not yet built; MB-04's step 4 can now be called: `annotate simulate <stand-in>/cf-pregame --frames-in-holds 4 --split tuning --out <scratch>/ann/pregame.json`, then step 4's `calibrate venue --recording <stand-in>/cf-pregame --references auto --annotations <scratch>/ann` and `eval confcal --pose registered ... --recording <stand-in>/cf-pregame`, which on the stand-in also judges T-CONFCAL against truth; D-082):** the stand-in is MB-03a's `SYN-BSB-VENUES` stand-in venue (`$NOTELE_DATA/synth/SYN-BSB/stand-in`), and it rehearses steps 4 to 6 (calibration, the zone offline, annotation) before they touch the real clips. `--stage 2` says so today and exits 3 with nothing run. The stand-in venue itself is built (MB-03a, D-081): the full `synth suite SYN-BSB --part venues,opcam,gateoff --out "$NOTELE_DATA/synth/SYN-BSB"` writes `stand-in/` with `venue.json` (its four pre-game references as true cameras), `cf-pregame/` (the references held), `cf-game/` and `high-home/`. To make the stand-in alone, run `synth suite SYN-BSB --part venues --venue stand-in --out <scratch>` and use `<scratch>/stand-in` (a suite run replaces its `--out` directory, so never point a subset run at the full suite's).
 
 Until stage 2, the real clips wait for steps 4 to 6, so recording on deployment day never waits for the build.
 

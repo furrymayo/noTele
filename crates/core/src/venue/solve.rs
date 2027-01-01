@@ -15,6 +15,27 @@ use crate::field::CrownProfile;
 use crate::geometry::{ImagePoint, ImageSize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// D-049's moment estimator, for the reference solve (card MB-04).
+pub(in crate::venue) fn moments_components(
+    r: &[f64],
+    clusters: &[Vec<usize>],
+    j: &[Vec<f64>],
+    inverse: &[Vec<f64>],
+    floor_px: f64,
+) -> Result<ErrorModel, CalError> {
+    uncertainty::moment_components(r, clusters, j, inverse, floor_px)
+}
+
+/// The court solver's residual of one observation on the flat ground (no
+/// crown), for the reference solve's ground targets (card MB-04): the same
+/// arithmetic, one function.
+pub(in crate::venue) fn observation_residual(
+    cam: &CameraModel,
+    obs: &Observation,
+) -> Option<([f64; 2], usize)> {
+    observation::residual(cam, obs, 0.0, 1.0)
+}
+
 fn ptz(x: &[f64]) -> Ptz {
     Ptz {
         pan_rad: x[0],

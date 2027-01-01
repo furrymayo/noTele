@@ -26,9 +26,10 @@ pub const REFERENCE_SIDELINE: &str = "reference-sideline-minus-y";
 /// sideline to choose.
 pub const SPORT_FRAME: &str = "sport-frame";
 /// The venue-file schemas this build reads; 1 is written whenever the
-/// content needs nothing of 2 (so a schema-1 file writes back byte for
-/// byte).
-pub const VENUE_SCHEMA_VERSIONS: [u64; 2] = [1, 2];
+/// content needs nothing of 2, and 2 whenever it needs nothing of 3 (so a
+/// schema-1 or schema-2 file writes back byte for byte). Schema 3 (card
+/// MB-04) adds `[[reference]]` and `[[prior]]`.
+pub const VENUE_SCHEMA_VERSIONS: [u64; 3] = [1, 2, 3];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileError {
@@ -70,6 +71,162 @@ pub struct VenueFile {
     pub planes: Vec<VenuePlane>,
     /// Schema 2: markings the rule books do not describe.
     pub venue_markings: Vec<VenueMarking>,
+    /// Schema 3: calibrated reference framings of a registered camera
+    /// (SPEC §9.2, §21.4; card MB-04). Written only by `calibrate venue`
+    /// from a calibration recording; read-only everywhere else.
+    pub references: Vec<ReferenceEntry>,
+    /// Schema 3: the optional priors a calibration used, with provenance.
+    pub priors: Vec<PriorEntry>,
+}
+
+/// A `[[reference]]` (schema 3, SPEC §9.2): one calibrated reference framing
+/// of a registered camera, where it came from, its pose and optics, the
+/// focal-ratio range it is validated for, the render's lens certificate at
+/// that range, its registration patches and its e95 maps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReferenceEntry {
+    pub id: String,
+    pub camera: String,
+    /// The calibration recording: its path relative to the annotation set
+    /// (a file name or a synthetic clip id), its bytes' SHA-256 and the frame.
+    pub recording: String,
+    pub recording_sha256: String,
+    pub frame: u64,
+    pub pan_rad: f64,
+    pub tilt_rad: f64,
+    pub focal_px: f64,
+    pub k1: f64,
+    pub k2: f64,
+    /// The camera's shared principal point (every reference carries it).
+    pub principal_point: [f64; 2],
+    /// `[lo, hi]` focal ratio against this reference it is validated for,
+    /// `lo < 1 < hi` (SPEC §21.4 default 0.85 to 1.15).
+    pub focal_ratio_range: [f64; 2],
+    /// Over (pan, tilt, ln focal): this reference's block of the joint
+    /// covariance (for reports; the maps carry the full joint covariance).
+    pub covariance: [[f64; 3]; 3],
+    pub residual_px_rms: f64,
+    /// The recording frames whose observations were accumulated onto it.
+    pub frames: Vec<String>,
+    /// The render's ground and plane lens certificates at the focal and at
+    /// both ends of the range all hold (D-077); otherwise the failing bound.
+    pub lens_certified: bool,
+    pub lens_note: String,
+    pub patches: Vec<StillnessPatch>,
+    pub patch_exclude: Vec<PatchExclude>,
+    pub floor_e95: Option<FloorE95Map>,
+    /// Per plane id, its e95 grid in the plane's `(u, v)` (`x0_m`, `y0_m`
+    /// are `u0`, `v0`) and whether its honesty is established.
+    pub plane_e95: Vec<PlaneE95Entry>,
+}
+
+/// A reference's e95 grid on one plane with its verification marker
+/// (card MB-04, D-082 (i)): the map of a plane solved from the image (the pad,
+/// the back slope) is written `verified = false` until a later card's
+/// DECISIONS entry establishes its coverage; every lookup and graphic e95 on
+/// an unverified map is infinite (fail-closed). The marker goes by plane
+/// kind, not by a venue's result: a real venue has no truth to judge it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneE95Entry {
+    pub plane: crate::field::PlaneId,
+    pub map: FloorE95Map,
+    pub verified: bool,
+    pub note: String,
+}
+
+impl PlaneE95Entry {
+    /// The map for gating: `None` when it is not verified.
+    pub fn gating_map(&self) -> Option<&FloorE95Map> {
+        self.verified.then_some(&self.map)
+    }
+
+    /// The e95 at a plane position for gating: infinite when unverified.
+    pub fn at(&self, u: f64, v: f64) -> f64 {
+        self.gating_map().map_or(f64::INFINITY, |m| m.at(u, v))
+    }
+
+    /// A graphic's published e95 on this plane for gating (SPEC §8.2):
+    /// infinite when unverified.
+    pub fn graphic_e95_m(&self, samples_uv: &[[f64; 2]]) -> f64 {
+        crate::gate::fixed::graphic_e95_m(self.gating_map(), samples_uv)
+    }
+}
+
+/// Gating reads of a reference's maps (card MB-04, D-082 (j)). The maps of a
+/// reference whose lens is uncertified (`lens_certified = false`) stay in the
+/// file as diagnostics (the truth-judging eval still reads the raw fields),
+/// and every gating lookup on them is `None` or infinite (fail-closed): the
+/// same posture as a `verified = false` plane map. Every gate, availability
+/// report or publisher reads the maps through these, never the raw fields.
+impl ReferenceEntry {
+    /// The floor map for gating: `None` when the lens is uncertified.
+    pub fn floor_gating_map(&self) -> Option<&FloorE95Map> {
+        self.lens_certified
+            .then_some(self.floor_e95.as_ref())
+            .flatten()
+    }
+
+    /// A plane's map for gating: `None` when the lens is uncertified, when
+    /// the reference has no map on that plane, or when the map is unverified.
+    pub fn plane_gating_map(&self, plane: &crate::field::PlaneId) -> Option<&FloorE95Map> {
+        if !self.lens_certified {
+            return None;
+        }
+        self.plane_e95
+            .iter()
+            .find(|e| e.plane == *plane)
+            .and_then(PlaneE95Entry::gating_map)
+    }
+
+    /// The floor e95 at a floor position for gating: infinite when there is
+    /// no gating map.
+    pub fn floor_at(&self, x_m: f64, y_m: f64) -> f64 {
+        self.floor_gating_map()
+            .map_or(f64::INFINITY, |m| m.at(x_m, y_m))
+    }
+
+    /// The e95 at a plane position for gating: infinite when there is no
+    /// gating map on that plane.
+    pub fn plane_at(&self, plane: &crate::field::PlaneId, u: f64, v: f64) -> f64 {
+        self.plane_gating_map(plane)
+            .map_or(f64::INFINITY, |m| m.at(u, v))
+    }
+
+    /// A floor graphic's published e95 for gating (SPEC §8.2): infinite when
+    /// there is no gating map.
+    pub fn floor_graphic_e95_m(&self, samples: &[[f64; 2]]) -> f64 {
+        crate::gate::fixed::graphic_e95_m(self.floor_gating_map(), samples)
+    }
+
+    /// A graphic's published e95 on a plane for gating (SPEC §8.2): infinite
+    /// when there is no gating map on that plane.
+    pub fn plane_graphic_e95_m(
+        &self,
+        plane: &crate::field::PlaneId,
+        samples_uv: &[[f64; 2]],
+    ) -> f64 {
+        crate::gate::fixed::graphic_e95_m(self.plane_gating_map(plane), samples_uv)
+    }
+}
+
+/// An image polygon of a reference where patches may not be chosen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchExclude {
+    pub vertices: Vec<[f64; 2]>,
+}
+
+/// A `[[prior]]` (schema 3): an optional prior a calibration used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriorEntry {
+    /// The prior's name as entered (`pad-distance`, `back-slope`, `pole`).
+    pub name: String,
+    /// The plane or segment it constrains.
+    pub target: String,
+    pub value: f64,
+    pub sigma: f64,
+    /// `m` or `rad`.
+    pub unit: String,
+    pub provenance: Provenance,
 }
 
 /// Where a venue plane's parameters come from (SPEC §9.2, schema 2).
@@ -431,6 +588,8 @@ mod tests {
         VenueFile {
             planes: Vec::new(),
             venue_markings: Vec::new(),
+            references: Vec::new(),
+            priors: Vec::new(),
             revision: 1,
             written_by: "test\n\"\\\t\u{0001} λ".into(),
             sport: SportEntry {
@@ -568,6 +727,12 @@ mod tests {
             text
         } else {
             format!("{text} {:?} {:?}", v.planes, v.venue_markings)
+        };
+        // Card MB-04: present only in a schema-3 file that has them.
+        let text = if v.references.is_empty() && v.priors.is_empty() {
+            text
+        } else {
+            format!("{text} {:?} {:?}", v.references, v.priors)
         };
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in text.bytes() {
@@ -792,8 +957,8 @@ mod tests {
             VenueFile::parse as fn(&str) -> Result<VenueFile, FileError>,
         )] {
             for (from, to, key) in [
-                // Venue schema 2 is read since card MB-01; 3 is not.
-                ("schema_version = 1", "schema_version = 3", "schema_version"),
+                // Venue schema 2 is read since card MB-01, 3 since MB-04; 4 is not.
+                ("schema_version = 1", "schema_version = 4", "schema_version"),
                 ("format = \"notele-venue\"", "format = \"other\"", "format"),
                 ("revision = 1", "revision = \"1\"", "revision"),
                 ("revision = 1\n", "", "revision"),
@@ -1312,9 +1477,13 @@ mod tests {
             e.message.contains("sport-frame needs schema_version 2"),
             "{e}"
         );
+        // Schema 3 is read since card MB-04 (its lists are required); 4 is not.
         let three = one.replace("schema_version = 1", "schema_version = 3");
         let e = VenueFile::parse(&three).unwrap_err();
-        assert_eq!(e.message, "unsupported 3; this build reads 1 and 2");
+        assert_eq!(e.key, "plane");
+        let four = one.replace("schema_version = 1", "schema_version = 4");
+        let e = VenueFile::parse(&four).unwrap_err();
+        assert_eq!(e.message, "unsupported 4; this build reads 1 and 2 and 3");
         let text = venue2().to_toml().unwrap();
         let e = VenueFile::parse(&text.replace(SPORT_FRAME, "sport-frames")).unwrap_err();
         assert_eq!(e.key, "reference_sideline");
@@ -1782,6 +1951,206 @@ width = "0.05 m"
             errs.iter()
                 .any(|m| m.contains("graphic 'wall_logo' leaves plane 'end_wall'")),
             "{errs:?}"
+        );
+    }
+
+    // ----- venue schema 3 (card MB-04) ------------------------------------
+
+    fn reference_entry() -> ReferenceEntry {
+        ReferenceEntry {
+            id: "ref-1".into(),
+            camera: "cf".into(),
+            recording: "venue/cf-pregame".into(),
+            recording_sha256: "ab".repeat(32),
+            frame: 60,
+            pan_rad: -1.5988,
+            tilt_rad: 0.0595,
+            focal_px: 28618.5,
+            k1: -0.0005,
+            k2: 0.0,
+            principal_point: [961.5, 538.25],
+            focal_ratio_range: [0.85, 1.15],
+            covariance: [[1e-10, 0.0, 0.0], [0.0, 2e-10, 0.0], [0.0, 0.0, 3e-6]],
+            residual_px_rms: 0.31,
+            frames: vec!["ann.json#52".into(), "ann.json#56".into()],
+            lens_certified: true,
+            lens_note: "ground and plane certificates hold at 0.85, 1 and 1.15".into(),
+            patches: vec![StillnessPatch {
+                u: 100.5,
+                v: 200.5,
+                size_px: 2,
+                texture: 3.0,
+                luma: "0000100203ff".into(),
+            }],
+            patch_exclude: vec![PatchExclude {
+                vertices: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 5.0]],
+            }],
+            floor_e95: Some(FloorE95Map {
+                x0_m: -1.0,
+                y0_m: -2.0,
+                step_m: 0.25,
+                nx: 2,
+                ny: 1,
+                e95_m: vec![0.001, f64::INFINITY],
+            }),
+            plane_e95: vec![PlaneE95Entry {
+                plane: crate::field::PlaneId::new("plate_front").unwrap(),
+                verified: true,
+                note: "attached to the plate; judged by the matrix".into(),
+                map: FloorE95Map {
+                    x0_m: 0.0,
+                    y0_m: 0.0,
+                    step_m: 0.2,
+                    nx: 1,
+                    ny: 2,
+                    e95_m: vec![0.002, 0.004],
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn schema3_references_and_priors_round_trip_and_schema2_stays_2() {
+        let base = venue2();
+        assert_eq!(base.schema_version(), 2);
+        let mut v = base.clone();
+        v.references.push(reference_entry());
+        v.priors.push(PriorEntry {
+            name: "pad-distance".into(),
+            target: "backstop_pad".into(),
+            value: 15.85,
+            sigma: 0.05,
+            unit: "m".into(),
+            provenance: Provenance::Entered,
+        });
+        assert_eq!(v.schema_version(), 3);
+        let text = v.to_toml().unwrap();
+        assert!(text.starts_with("format = \"notele-venue\"\nschema_version = 3\n"));
+        assert!(text.contains("[reference.plane_e95.plate_front]"));
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        // A schema-2 writer never mentions the new keys.
+        let old = base.to_toml().unwrap();
+        assert!(
+            !old.contains("\nreference = ")
+                && !old.contains("[[reference]]")
+                && !old.contains("\nprior = ")
+        );
+    }
+
+    #[test]
+    fn unverified_plane_maps_fail_closed_and_the_marker_is_required() {
+        let mut e = reference_entry().plane_e95[0].clone();
+        assert_eq!(e.at(0.0, 0.0), 0.002);
+        assert!((e.graphic_e95_m(&[[0.0, 0.0]]) - 1.5 * 0.002).abs() < 1e-15);
+        e.verified = false;
+        assert_eq!(e.at(0.0, 0.0), f64::INFINITY);
+        assert_eq!(e.graphic_e95_m(&[[0.0, 0.0]]), f64::INFINITY);
+        assert!(e.gating_map().is_none());
+        // Written and read back with the marker; a schema-3 plane map
+        // without it is a located load error.
+        let mut v = venue2();
+        let mut r = reference_entry();
+        r.plane_e95[0].verified = false;
+        r.plane_e95[0].note = "D-082 finding 4: coverage not established".into();
+        v.references.push(r);
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("verified = false"));
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        let bad = text.replacen("verified = false\n", "", 1);
+        let err = VenueFile::parse(&bad).unwrap_err();
+        assert_eq!(
+            err.key, "reference[0].plane_e95.plate_front.verified",
+            "{err}"
+        );
+    }
+
+    /// D-082 (j): the reference's gating accessors follow the lens
+    /// certificate and the plane marker; the raw maps stay as diagnostics.
+    #[test]
+    fn an_uncertified_reference_fails_closed_on_every_gating_map() {
+        let zone = crate::field::PlaneId::new("plate_front").unwrap();
+        let pad = crate::field::PlaneId::new("backstop_pad").unwrap();
+        let mut r = reference_entry();
+        // In the file's order (by plane id).
+        r.plane_e95.insert(
+            0,
+            PlaneE95Entry {
+                plane: pad,
+                verified: false,
+                note: "D-082 finding 4: coverage not established".into(),
+                map: r.plane_e95[0].map.clone(),
+            },
+        );
+        // Certified: the floor and the verified plane gate; the unverified
+        // plane does not.
+        assert_eq!(r.floor_gating_map(), r.floor_e95.as_ref());
+        assert_eq!(r.floor_at(-1.0, -2.0), 0.001);
+        assert!((r.floor_graphic_e95_m(&[[-1.0, -2.0]]) - 1.5 * 0.001).abs() < 1e-15);
+        assert_eq!(r.plane_gating_map(&zone), Some(&r.plane_e95[1].map));
+        assert_eq!(r.plane_at(&zone, 0.0, 0.0), 0.002);
+        assert!((r.plane_graphic_e95_m(&zone, &[[0.0, 0.0]]) - 1.5 * 0.002).abs() < 1e-15);
+        assert!(r.plane_gating_map(&pad).is_none());
+        assert_eq!(r.plane_at(&pad, 0.0, 0.0), f64::INFINITY);
+        assert_eq!(r.plane_graphic_e95_m(&pad, &[[0.0, 0.0]]), f64::INFINITY);
+        // Uncertified: every gating read is None or infinite, the verified
+        // zone plane's included, while the raw maps are kept.
+        r.lens_certified = false;
+        r.lens_note = "LENS UNCERTIFIED: plane certificate fails at focal ratio 1.15".into();
+        assert!(r.floor_gating_map().is_none());
+        assert_eq!(r.floor_at(-1.0, -2.0), f64::INFINITY);
+        assert_eq!(r.floor_graphic_e95_m(&[[-1.0, -2.0]]), f64::INFINITY);
+        for plane in [zone, pad] {
+            assert!(r.plane_gating_map(&plane).is_none());
+            assert_eq!(r.plane_at(&plane, 0.0, 0.0), f64::INFINITY);
+            assert_eq!(r.plane_graphic_e95_m(&plane, &[[0.0, 0.0]]), f64::INFINITY);
+        }
+        assert!(r.floor_e95.is_some() && r.plane_e95[1].verified);
+        // And so after a round trip through the file.
+        let mut v = venue2();
+        v.references.push(r);
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("lens_certified = false"));
+        let back = VenueFile::parse(&text).unwrap();
+        assert_eq!(back, v);
+        assert!(back.references[0].floor_gating_map().is_none());
+        assert!(back.references[0].plane_gating_map(&zone).is_none());
+    }
+
+    #[test]
+    fn schema3_keys_are_refused_below_3_and_located_when_malformed() {
+        let mut v = venue2();
+        v.references.push(reference_entry());
+        let text = v.to_toml().unwrap();
+        let old = text.replacen("schema_version = 3", "schema_version = 2", 1);
+        let e = VenueFile::parse(&old).unwrap_err();
+        assert_eq!(e.key, "reference");
+        assert!(e.message.contains("schema_version 3"), "{e}");
+        let bad = text.replacen(
+            "focal_ratio_range = [0.85, 1.15]",
+            "focal_ratio_range = [1.05, 1.15]",
+            1,
+        );
+        let e = VenueFile::parse(&bad).unwrap_err();
+        assert_eq!(e.key, "reference[0].focal_ratio_range", "{e}");
+        let bad = text.replacen(
+            "frames = [\"ann.json#52\", \"ann.json#56\"]",
+            "frames = []",
+            1,
+        );
+        assert_eq!(
+            VenueFile::parse(&bad).unwrap_err().key,
+            "reference[0].frames"
+        );
+        let bad = text.replacen(
+            "[reference.plane_e95.plate_front]",
+            "[reference.plane_e95.Plate]",
+            1,
+        );
+        assert!(
+            VenueFile::parse(&bad)
+                .unwrap_err()
+                .key
+                .starts_with("reference[0].plane_e95")
         );
     }
 }

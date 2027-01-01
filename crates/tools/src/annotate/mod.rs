@@ -21,9 +21,10 @@
 
 pub mod check;
 pub mod clip;
+pub mod curves;
 pub mod format;
 mod server;
-mod simulate;
+pub mod simulate;
 pub mod snap;
 
 #[cfg(test)]
@@ -87,6 +88,8 @@ usage:
   notele-tools annotate simulate <synth clip dir> [--frames <list>] [--click-error <px>]
                         [--seed <n>] [--out <file.json>] [--shot locked|moving] [--split tuning|held-out]
                         [--marking-bias <px> [--bias-seed <n>]]
+                        [--frames-in-holds <n>] [--curve-error <px>]
+                        [--inject-k1 <k1>] [--inject-nodal <len>] [--inject-rotate <marking>=<len>[:<plane>,...]]
 
 <clip> is a video file or a `synth` clip directory. A video file must be in
 the internal format (ProRes 422 HQ or v210, 10-bit 4:2:2, 1080p59.94, BT.709
@@ -132,6 +135,30 @@ struct Opts {
     marking_bias: f64,
     bias_seed: u64,
     shot: Option<format::Shot>,
+    frames_in_holds: Option<u32>,
+    curve_error: f64,
+    injection: simulate::Injection,
+}
+
+/// `simulate` on a ballpark clip: normal placement error of a feature
+/// curve's samples, pixels per axis (card MB-04; feature curves have no
+/// snap, MB-06 builds their page).
+const DEFAULT_CURVE_ERROR_PX: f64 = 0.3;
+
+/// A length: metres, or a number followed by `in` or `ft`.
+fn parse_length(v: &str) -> Option<f64> {
+    let (num, scale) = if let Some(n) = v.strip_suffix("in") {
+        (n, 0.0254)
+    } else if let Some(n) = v.strip_suffix("ft") {
+        (n, 0.3048)
+    } else {
+        (v.strip_suffix('m').unwrap_or(v), 1.0)
+    };
+    num.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .map(|x| x * scale)
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -151,6 +178,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         marking_bias: 0.0,
         bias_seed: 1,
         shot: None,
+        frames_in_holds: None,
+        curve_error: DEFAULT_CURVE_ERROR_PX,
+        injection: simulate::Injection::default(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -210,6 +240,51 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.bias_seed = value("--bias-seed")?
                     .parse()
                     .map_err(|_| "--bias-seed needs a whole number".to_owned())?;
+            }
+            "--frames-in-holds" => {
+                o.frames_in_holds = Some(
+                    value("--frames-in-holds")?
+                        .parse()
+                        .ok()
+                        .filter(|n: &u32| *n >= 1)
+                        .ok_or("--frames-in-holds needs a whole number >= 1")?,
+                );
+            }
+            "--curve-error" => {
+                o.curve_error = value("--curve-error")?
+                    .parse()
+                    .ok()
+                    .filter(|x: &f64| x.is_finite() && *x >= 0.0)
+                    .ok_or("--curve-error needs a number of pixels >= 0")?;
+            }
+            "--inject-k1" => {
+                o.injection.k1 = Some(
+                    value("--inject-k1")?
+                        .parse()
+                        .ok()
+                        .filter(|x: &f64| x.is_finite() && x.abs() <= 0.5)
+                        .ok_or("--inject-k1 needs a number within +/-0.5")?,
+                );
+            }
+            "--inject-nodal" => {
+                o.injection.nodal_m = Some(
+                    parse_length(&value("--inject-nodal")?)
+                        .filter(|x| x.abs() <= 2.0)
+                        .ok_or("--inject-nodal needs a length within 2 m")?,
+                );
+            }
+            "--inject-rotate" => {
+                let v = value("--inject-rotate")?;
+                let (spec, planes) = match v.split_once(':') {
+                    Some((s, p)) => (s.to_owned(), p.split(',').map(str::to_owned).collect()),
+                    None => (v.clone(), Vec::new()),
+                };
+                let (m, d) = spec
+                    .split_once('=')
+                    .and_then(|(m, d)| Some((m.to_owned(), parse_length(d)?)))
+                    .ok_or("--inject-rotate needs <marking>=<length>[:<plane>,...], e.g. home_plate=1in:plate_front")?;
+                o.injection.rotate = Some((m, d));
+                o.injection.rotate_planes = planes;
             }
             "--no-browser" => o.no_browser = true,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -825,7 +900,18 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
         .out
         .clone()
         .unwrap_or_else(|| clip.default_out(&format!("{ANN_DIR}-simulated")));
-    let frames = clip::choose_frames(o.frames.as_deref(), clip.frames)?;
+    let frames = match o.frames_in_holds {
+        Some(step) => {
+            let f = simulate::frames_in_holds(&truth, step);
+            if f.is_empty() {
+                return Err(format!(
+                    "{arg}: --frames-in-holds needs a ballpark clip with hold frames in its truth"
+                ));
+            }
+            f
+        }
+        None => clip::choose_frames(o.frames.as_deref(), clip.frames)?,
+    };
     let lumas = simulate::load_lumas(&clip, &frames)?;
     let base = empty_annotations(&clip, sref, o.split);
     let (mut a, counts) = simulate::simulate(
@@ -837,7 +923,55 @@ fn run_simulate(o: &Opts) -> Result<bool, String> {
         &lumas,
         o.click_error,
         o.seed,
+        truth.ballpark.is_some().then_some(o.curve_error),
     );
+    if counts.unsnapped > 0 {
+        println!(
+            "  ballpark: {} features the snap refused placed unsnapped at their true position plus {} px per axis (card MB-04)",
+            counts.unsnapped, o.curve_error
+        );
+    }
+    if truth.ballpark.is_some() {
+        // Card MB-04: feature curves from the venue's truth, and the
+        // injected model errors on every placed position.
+        for &n in &frames {
+            let mut fa = a.frames.remove(&n).unwrap_or_default();
+            simulate::inject_ground(&truth, n, &mut fa, &o.injection);
+            fa.curves = simulate::ballpark_curves(
+                &truth,
+                &idx,
+                n,
+                f64::from(clip.width),
+                f64::from(clip.height),
+                o.curve_error,
+                &o.injection,
+                o.seed,
+            );
+            if !fa.is_empty() {
+                a.frames.insert(n, fa);
+            }
+        }
+        println!(
+            "  ballpark: feature curves from the venue's truth (placement error {} px per axis, no snap)",
+            o.curve_error
+        );
+    } else if !o.injection.is_none() {
+        return Err(format!(
+            "{arg}: --inject-* needs a ballpark clip (card MB-04)"
+        ));
+    }
+    if !o.injection.is_none() {
+        let side = out.with_extension("injection.json");
+        let text = serde_json::to_string_pretty(&o.injection.to_json(&idx)).unwrap_or_default();
+        std::fs::create_dir_all(side.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| format!("{}: {e}", side.display()))?;
+        std::fs::write(&side, text + "\n").map_err(|e| format!("{}: {e}", side.display()))?;
+        println!(
+            "  evidence switch: injected model error {:?} (diagnostic only, D-054 e; the rendered images are unchanged) -> {}",
+            o.injection,
+            side.display()
+        );
+    }
     simulate::set_shot(&mut a, o.shot);
     if o.marking_bias > 0.0 {
         simulate::add_marking_bias(&mut a, o.marking_bias, o.bias_seed);

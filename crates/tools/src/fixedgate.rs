@@ -1237,17 +1237,23 @@ pub fn confcal_main(args: &[String]) -> Result<bool, String> {
     let mut graphics: Option<PathBuf> = None;
     let mut venue: Option<PathBuf> = None;
     let mut annotations: Option<PathBuf> = None;
+    let mut registered = false;
+    let mut recording: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(x) = it.next() {
         if x == "--pose" {
             match it.next().map(String::as_str) {
                 Some("fixed") => {}
+                // Card MB-04: each calibrated reference's maps.
+                Some("registered") => registered = true,
                 other => {
                     return Err(format!(
-                        "--pose {other:?}: only fixed poses are built (M3-07)"
+                        "--pose {other:?}: fixed (M3-07) or registered (MB-04)"
                     ));
                 }
             }
+        } else if x == "--recording" {
+            recording = Some(PathBuf::from(it.next().ok_or("--recording: missing clip")?));
         } else if x == "--graphics" {
             graphics = Some(PathBuf::from(it.next().ok_or("--graphics: missing file")?));
         } else {
@@ -1267,10 +1273,27 @@ pub fn confcal_main(args: &[String]) -> Result<bool, String> {
     }
     let (Some(venue), Some(annotations)) = (venue, annotations) else {
         return Err(
-            "eval confcal --pose fixed needs --venue <venue.toml> --annotations <dir> [--graphics <file>]"
+            "eval confcal --pose fixed|registered needs --venue <venue.toml> --annotations <dir> [--graphics <file>] [--recording <clip>]"
                 .into(),
         );
     };
+    if registered {
+        return match crate::calibrate::confcal_registered::run(
+            &venue,
+            &annotations,
+            graphics.as_deref(),
+            recording.as_deref(),
+        ) {
+            Ok(pass) => Ok(pass),
+            Err(e) => {
+                eprintln!("eval confcal --pose registered refused: {e}");
+                Ok(false)
+            }
+        };
+    }
+    if recording.is_some() {
+        return Err("--recording goes with --pose registered".into());
+    }
     println!(
         "T-CONFCAL (fixed pose, court): held-out floor-equivalent error against the venue's floor e95 map (full joint covariance, 2D rule), judged on the published value (map x safety factor); the floor-equivalent error adds annotation noise but cannot see a snap bias the held-out frames share with the tuning frames, so the synthetic truth check below is the honesty test"
     );

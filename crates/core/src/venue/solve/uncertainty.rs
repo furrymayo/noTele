@@ -160,6 +160,18 @@ fn propagate(
     c
 }
 
+/// D-049's moment estimator for another solver in `venue` (the reference
+/// solve, card MB-04): the same arithmetic as [`estimate`] uses.
+pub(super) fn moment_components(
+    r: &[f64],
+    clusters: &[Vec<usize>],
+    j: &[Vec<f64>],
+    inverse: &[Vec<f64>],
+    floor_px: f64,
+) -> Result<ErrorModel, CalError> {
+    moments::components(r, clusters, j, inverse, floor_px)
+}
+
 pub(super) fn estimate(joint: &Joint<'_>, fit: &lm::Fit) -> Result<Covariance, CalError> {
     // A includes every Jacobian row (including the existing radial priors).
     let inverse =
