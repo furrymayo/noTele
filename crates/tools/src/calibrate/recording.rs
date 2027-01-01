@@ -30,8 +30,8 @@ use notele_core::field::{PlaneId, SurfacePlane};
 use notele_core::geometry::{ImagePoint, SurfacePoint};
 use notele_core::venue::file::{
     self as vfile, CalibrationSummary, CameraEntry, FloorE95Map, PatchExclude, PlanRole,
-    PriorEntry, Provenance, ReferenceEntry, SourceEntry, SportEntry, StillnessPatch, VenueFile,
-    VenuePlane,
+    PlaneE95Entry, PriorEntry, Provenance, ReferenceEntry, SourceEntry, SportEntry, StillnessPatch,
+    VenueFile, VenuePlane,
 };
 use notele_core::venue::reference::{
     self as refsolve, MapSurface, NuisanceGroup, Prior, RefInput, RefSettings, RefSolution,
@@ -42,6 +42,15 @@ use notele_core::venue::{CentreCurve, CrownFit, Target};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// The marker of a plane map whose coverage the T-CONFCAL matrix judged
+/// (the plate's front plane).
+pub const VERIFIED_NOTE: &str =
+    "sport plane attached to the plate as set; coverage judged by the T-CONFCAL matrix (D-082)";
+/// The marker of a plane map solved from the image (the pad, the back
+/// slope): every lookup on it is infinite until a later card flips it.
+pub const UNVERIFIED_NOTE: &str =
+    "D-082 finding 4: coverage not established (a plane solved from the image; fail-closed)";
 
 /// Two holds are one framing when their focal ratio is within this of 1 ...
 pub const SAME_FOCAL_RATIO: f64 = 0.05;
@@ -1393,7 +1402,14 @@ fn finish(
             )
             && e95_grid_note(&m).0 > 0
         {
-            plane_e95.push((zp.id, m));
+            // The plate's front plane is a sport plane (attached to the
+            // plate as set): its coverage is what the matrix judged.
+            plane_e95.push(PlaneE95Entry {
+                plane: zp.id,
+                map: m,
+                verified: true,
+                note: VERIFIED_NOTE.into(),
+            });
         }
         for (k, spec) in solution.input.solved_planes.iter().enumerate() {
             if solution.planes[k].is_none() {
@@ -1410,7 +1426,14 @@ fn finish(
                 HeightRule::Footprint,
             ) && e95_grid_note(&m).0 > 0
             {
-                plane_e95.push((spec.id, m));
+                // A plane solved from the image: fail-closed until a later
+                // card's DECISIONS entry establishes its coverage (D-082).
+                plane_e95.push(PlaneE95Entry {
+                    plane: spec.id,
+                    map: m,
+                    verified: false,
+                    note: UNVERIFIED_NOTE.into(),
+                });
             }
         }
         // Registration patches: up to 64 of 32 px, 16 per quadrant where
@@ -1522,7 +1545,12 @@ fn finish(
             )),
             plane_e95
                 .iter()
-                .map(|(id, m)| format!("{id} {} nodes", e95_grid_note(m).0))
+                .map(|e| format!(
+                    "{} {} nodes{}",
+                    e.plane,
+                    e95_grid_note(&e.map).0,
+                    if e.verified { "" } else { " (unverified)" }
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -1549,8 +1577,9 @@ fn finish(
             "patches": patches.len(),
             "patch_quadrants": quadrants,
             // Full precision, for ACCEPTANCE §11.2a's pad independence check.
-            "plane_maps": plane_e95.iter().map(|(id, m)| json!({
+            "plane_maps": plane_e95.iter().map(|e| (e.plane, &e.map, e.verified)).map(|(id, m, verified)| json!({
                 "plane": id.to_string(),
+                "verified": verified,
                 "x0_m": m.x0_m,
                 "y0_m": m.y0_m,
                 "step_m": m.step_m,

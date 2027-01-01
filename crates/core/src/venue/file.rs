@@ -116,8 +116,40 @@ pub struct ReferenceEntry {
     pub patch_exclude: Vec<PatchExclude>,
     pub floor_e95: Option<FloorE95Map>,
     /// Per plane id, its e95 grid in the plane's `(u, v)` (`x0_m`, `y0_m`
-    /// are `u0`, `v0`).
-    pub plane_e95: Vec<(crate::field::PlaneId, FloorE95Map)>,
+    /// are `u0`, `v0`) and whether its honesty is established.
+    pub plane_e95: Vec<PlaneE95Entry>,
+}
+
+/// A reference's e95 grid on one plane with its verification marker
+/// (card MB-04, D-082 (i)): the map of a plane solved from the image (the pad,
+/// the back slope) is written `verified = false` until a later card's
+/// DECISIONS entry establishes its coverage; every lookup and graphic e95 on
+/// an unverified map is infinite (fail-closed). The marker goes by plane
+/// kind, not by a venue's result: a real venue has no truth to judge it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaneE95Entry {
+    pub plane: crate::field::PlaneId,
+    pub map: FloorE95Map,
+    pub verified: bool,
+    pub note: String,
+}
+
+impl PlaneE95Entry {
+    /// The map for gating: `None` when it is not verified.
+    pub fn gating_map(&self) -> Option<&FloorE95Map> {
+        self.verified.then_some(&self.map)
+    }
+
+    /// The e95 at a plane position for gating: infinite when unverified.
+    pub fn at(&self, u: f64, v: f64) -> f64 {
+        self.gating_map().map_or(f64::INFINITY, |m| m.at(u, v))
+    }
+
+    /// A graphic's published e95 on this plane for gating (SPEC §8.2):
+    /// infinite when unverified.
+    pub fn graphic_e95_m(&self, samples_uv: &[[f64; 2]]) -> f64 {
+        crate::gate::fixed::graphic_e95_m(self.gating_map(), samples_uv)
+    }
 }
 
 /// An image polygon of a reference where patches may not be chosen.
@@ -1904,9 +1936,11 @@ width = "0.05 m"
                 ny: 1,
                 e95_m: vec![0.001, f64::INFINITY],
             }),
-            plane_e95: vec![(
-                crate::field::PlaneId::new("plate_front").unwrap(),
-                FloorE95Map {
+            plane_e95: vec![PlaneE95Entry {
+                plane: crate::field::PlaneId::new("plate_front").unwrap(),
+                verified: true,
+                note: "attached to the plate; judged by the matrix".into(),
+                map: FloorE95Map {
                     x0_m: 0.0,
                     y0_m: 0.0,
                     step_m: 0.2,
@@ -1914,7 +1948,7 @@ width = "0.05 m"
                     ny: 2,
                     e95_m: vec![0.002, 0.004],
                 },
-            )],
+            }],
         }
     }
 
@@ -1943,6 +1977,33 @@ width = "0.05 m"
             !old.contains("\nreference = ")
                 && !old.contains("[[reference]]")
                 && !old.contains("\nprior = ")
+        );
+    }
+
+    #[test]
+    fn unverified_plane_maps_fail_closed_and_the_marker_is_required() {
+        let mut e = reference_entry().plane_e95[0].clone();
+        assert_eq!(e.at(0.0, 0.0), 0.002);
+        assert!((e.graphic_e95_m(&[[0.0, 0.0]]) - 1.5 * 0.002).abs() < 1e-15);
+        e.verified = false;
+        assert_eq!(e.at(0.0, 0.0), f64::INFINITY);
+        assert_eq!(e.graphic_e95_m(&[[0.0, 0.0]]), f64::INFINITY);
+        assert!(e.gating_map().is_none());
+        // Written and read back with the marker; a schema-3 plane map
+        // without it is a located load error.
+        let mut v = venue2();
+        let mut r = reference_entry();
+        r.plane_e95[0].verified = false;
+        r.plane_e95[0].note = "D-082 finding 4: coverage not established".into();
+        v.references.push(r);
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("verified = false"));
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        let bad = text.replacen("verified = false\n", "", 1);
+        let err = VenueFile::parse(&bad).unwrap_err();
+        assert_eq!(
+            err.key, "reference[0].plane_e95.plate_front.verified",
+            "{err}"
         );
     }
 

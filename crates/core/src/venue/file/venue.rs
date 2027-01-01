@@ -676,8 +676,10 @@ fn write_reference(w: &mut Writer, r: &ReferenceEntry) {
     if let Some(m) = &r.floor_e95 {
         write_e95(w, "reference.floor_e95", m);
     }
-    for (id, m) in &r.plane_e95 {
-        write_e95(w, &format!("reference.plane_e95.{id}"), m);
+    for e in &r.plane_e95 {
+        write_e95(w, &format!("reference.plane_e95.{}", e.plane), &e.map);
+        w.raw("verified", e.verified);
+        w.string("note", &e.note);
     }
     for p in &r.patches {
         write_patch(w, "reference.patch", p);
@@ -700,7 +702,15 @@ impl Decode for ReferenceEntry {
                         "expected a plane id ([a-z0-9_]+, at most 32 characters)",
                     )
                 })?;
-                plane_e95.push((plane, parse_floor_e95(grids.get::<Table>(&id)?)?));
+                let mut grid = grids.get::<Table>(&id)?;
+                let verified: bool = grid.get("verified")?;
+                let note: String = grid.get("note")?;
+                plane_e95.push(PlaneE95Entry {
+                    plane,
+                    map: parse_floor_e95(grid)?,
+                    verified,
+                    note,
+                });
             }
             grids.finish()?;
         }
@@ -766,7 +776,7 @@ impl Decode for ReferenceEntry {
             "expected at most 64 registration patches",
         )?;
         check_unique(
-            r.plane_e95.iter().map(|(id, _)| id.to_string()),
+            r.plane_e95.iter().map(|e| e.plane.to_string()),
             &t.key("plane_e95"),
             "plane id",
         )?;

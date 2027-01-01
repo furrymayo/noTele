@@ -348,6 +348,10 @@ pub fn run(
         .map(|b| venue_planes(&b.venue))
         .unwrap_or_default();
     let mut classes: BTreeMap<String, Tally> = BTreeMap::new();
+    // Classes whose maps are written unverified (fail-closed for gating);
+    // they are still judged here: this is the evidence that may one day
+    // flip the marker (D-082).
+    let mut unverified_classes: std::collections::BTreeSet<String> = Default::default();
     let mut report_refs = Vec::new();
     let mut availability = Vec::new();
     for r in &venue.references {
@@ -375,7 +379,9 @@ pub fn run(
                     }
                 }
             }
-            for (id, m) in &r.plane_e95 {
+            for entry in &r.plane_e95 {
+                let (id, m) = (&entry.plane, &entry.map);
+                unverified_classes.extend((!entry.verified).then(|| format!("plane {id}")));
                 let class = if Some(*id) == zone_plane_id {
                     "zone height (plate_front)".to_owned()
                 } else {
@@ -451,8 +457,13 @@ pub fn run(
         }
         // Availability: the zone at each batter height and limit, the logos.
         let mut zone_rows = Vec::new();
-        let zmap =
-            zone_plane_id.and_then(|id| r.plane_e95.iter().find(|(p, _)| *p == id).map(|(_, m)| m));
+        // Gating lookups go through the marker: an unverified map is infinite.
+        let zmap = zone_plane_id.and_then(|id| {
+            r.plane_e95
+                .iter()
+                .find(|e| e.plane == id)
+                .and_then(|e| e.gating_map())
+        });
         for h in BATTER_HEIGHTS_IN {
             let (e95, in_frame) = match zone_outline(&sport, h) {
                 Some((pid, uv, _)) => {
@@ -524,7 +535,9 @@ pub fn run(
                     })
                     .collect();
                 let samples = plane_area_samples(&uv);
-                let map = r.plane_e95.iter().find(|(p, _)| *p == pid).map(|(_, m)| m);
+                let entry = r.plane_e95.iter().find(|e| e.plane == pid);
+                let map = entry.and_then(|e| e.gating_map());
+                let unverified = entry.is_some_and(|e| !e.verified);
                 let plane = sport.plane(&pid);
                 let in_frame = plane.is_some_and(|p| {
                     samples.iter().any(|s| {
@@ -538,6 +551,8 @@ pub fn run(
                     format!("unavailable: {}", r.lens_note)
                 } else if !in_frame {
                     "not in frame".into()
+                } else if unverified {
+                    "never shown: its plane map is unverified (D-082 finding 4; fail-closed)".into()
                 } else {
                     verdict(e95, limit).into()
                 };
@@ -572,7 +587,7 @@ pub fn run(
         };
         pass &= p != Some(false);
         println!(
-            "T-CONFCAL {k}: {} nodes, covered {:.1} % (>= 95 %), above 1.5x {}, above 2x {} (none allowed), worst {:.2}x: {}",
+            "T-CONFCAL {k}: {} nodes, covered {:.1} % (>= 95 %), above 1.5x {}, above 2x {} (none allowed), worst {:.2}x: {}{}",
             t.n,
             t.coverage(),
             t.above_15,
@@ -582,6 +597,13 @@ pub fn run(
                 Some(true) => "PASS",
                 Some(false) => "FAIL",
                 None => "not judged",
+            },
+            if unverified_classes.contains(k) {
+                " [map written verified = false: fail-closed for gating, D-082 finding 4]"
+            } else if k.starts_with("zone height (plate_front)") {
+                " [map written verified = true]"
+            } else {
+                ""
             }
         );
     }
@@ -610,6 +632,7 @@ pub fn run(
         "reported_limits_in": REPORTED_LIMITS_IN,
         "rule": "published = map x 1.5; >= 95 % covered and none above 2x published (M3-07)",
         "classes": classes.iter().map(|(k, t)| (k.clone(), t.json())).collect::<serde_json::Map<_, _>>(),
+        "unverified_classes": unverified_classes,
         "overall": overall.json(),
         "pass": pass,
         "references": report_refs,
