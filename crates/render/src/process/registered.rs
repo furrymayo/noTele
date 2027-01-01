@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn with_the_shipped_rule_an_uncovered_accepted_frame_never_fades_in() {
         // D-083 round 2 (D3): the consensus does not verify.
-        assert!(!CONSENSUS_VERIFIES);
+        const { assert!(!CONSENSUS_VERIFIES) };
         let r = reading(None, None);
         assert_eq!(r.verifier_for_gate(CONSENSUS_VERIFIES), None);
         // 60 accepted frames with a tiny e95 and no line coverage: the zone
