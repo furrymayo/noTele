@@ -1021,6 +1021,124 @@ pub fn judge(
     None
 }
 
+/// Reference choice by geometry (SPEC §21.4, D-083; never a shot
+/// classifier): every reference of a camera shares one calibrated mount, so
+/// a frame camera measured against one gives its motion against any other.
+/// Of the references whose validated focal-ratio range contains the frame's
+/// focal ratio against them, the one whose optical axis is nearest the
+/// frame's (smallest angle), then the smallest `|ln focal ratio|`, then the
+/// lowest index. Returns its index and the frame's motion against it;
+/// `None` when no range contains the frame.
+pub fn choose_reference(
+    references: &[(&CameraModel, [f64; 2])],
+    frame: &CameraModel,
+) -> Option<(usize, Motion)> {
+    let axis = frame.optical_axis();
+    let mut best: Option<(usize, Motion, f64)> = None;
+    for (i, (cam, range)) in references.iter().enumerate() {
+        let Some(m) = Motion::between(cam, frame) else {
+            continue;
+        };
+        let ratio = m.focal_ratio();
+        if !(ratio >= range[0] && ratio <= range[1]) {
+            continue;
+        }
+        let angle = cam.optical_axis().dot(axis).clamp(-1.0, 1.0).acos();
+        let better = match &best {
+            None => true,
+            Some((_, bm, ba)) => {
+                angle < *ba - 1e-12
+                    || ((angle - ba).abs() <= 1e-12
+                        && m.ln_focal_ratio.abs() < bm.ln_focal_ratio.abs())
+            }
+        };
+        if better {
+            best = Some((i, m, angle));
+        }
+    }
+    best.map(|(i, m, _)| (i, m))
+}
+
+/// The patch consensus at a given motion, without a refit (D-083, the
+/// verifier change of SPEC §21.4): each correspondence's residual against
+/// `motion`'s prediction, the inliers by [`fit`]'s outlier rule (robust
+/// scale of these residuals, floored), their quadrants and RMS.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Consensus {
+    pub inliers: usize,
+    pub quadrants: usize,
+    /// Inlier RMS residual length, 1080p-equivalent px.
+    pub rms_px: f64,
+}
+
+/// [`Consensus`] of `matches` at `motion`.
+pub fn consensus(
+    reference: &CameraModel,
+    matches: &[Correspondence],
+    motion: &Motion,
+    raster: ImageSize,
+    px_scale: f64,
+) -> Consensus {
+    let to_raster = 1.0 / px_scale;
+    let lens: Vec<Option<f64>> = matches
+        .iter()
+        .map(|c| {
+            if c.ncc < MIN_INLIER_NCC {
+                return None;
+            }
+            let p = warp(reference, motion, c.reference_px)?;
+            Some((p.u - c.frame_px.u).hypot(p.v - c.frame_px.v))
+        })
+        .collect();
+    let scale =
+        (median(lens.iter().flatten().copied().collect()) / 1.1774).max(SCALE_FLOOR_PX * to_raster);
+    let cut = (OUTLIER_SCALES * scale).max(MAX_RESIDUAL_PX * to_raster);
+    let (mut n, mut ss, mut quads) = (0, 0.0, [false; 4]);
+    for (c, l) in matches.iter().zip(&lens) {
+        if let Some(l) = l
+            && *l <= cut
+        {
+            n += 1;
+            ss += l * l;
+            quads[quadrant(raster, c.frame_px)] = true;
+        }
+    }
+    Consensus {
+        inliers: n,
+        quadrants: quads.iter().filter(|q| **q).count(),
+        rms_px: if n > 0 {
+            (ss / n as f64).sqrt() * px_scale
+        } else {
+            f64::INFINITY
+        },
+    }
+}
+
+/// The refusal rules on a [`Consensus`] (the count rules, inliers,
+/// quadrants and residual; there is no fit, so no model check or focal
+/// rule).
+pub fn judge_consensus(counts: &MatchCounts, c: &Consensus) -> Option<Refusal> {
+    if counts.usable < MIN_INLIERS {
+        return Some(Refusal::PatchCount);
+    }
+    if counts.bracketed < MIN_INLIERS {
+        return Some(Refusal::SearchRange);
+    }
+    if counts.above_floor < MIN_INLIERS {
+        return Some(Refusal::NccFloor);
+    }
+    if c.inliers < MIN_INLIERS {
+        return Some(Refusal::TooFewInliers);
+    }
+    if c.quadrants < MIN_QUADRANTS {
+        return Some(Refusal::TooFewQuadrants);
+    }
+    if !c.rms_px.is_finite() || above(c.rms_px, MAX_RESIDUAL_PX) {
+        return Some(Refusal::Residual);
+    }
+    None
+}
+
 /// The reference camera with `m` applied (module docs): rotation
 /// `m.rotation() * R_ref` exactly, focal `f_ref x ratio`, the reference's
 /// distortion and principal point, and the calibrated rotation centre and
@@ -1088,24 +1206,46 @@ pub fn compose(reference: &CameraModel, m: &Motion) -> Option<CameraModel> {
 
 /// The registration covariance propagated to one surface sample (module
 /// docs): the image Jacobian of the sample's drawn position with respect
-/// to the motion (central differences through [`compose`]), the image
-/// covariance, mapped into the surface through the local surface-to-image
-/// Jacobian, `R95 sqrt(largest eigenvalue)` (D-054's 2D rule; no safety
-/// factor). `place` maps the surface's 2D coordinates to the field (the
-/// ground `(x, y, 0)`, a plane's `(u, v)`). Infinite when the sample does
-/// not project.
+/// to the motion, the image covariance, mapped into the surface through the
+/// local surface-to-image Jacobian, `R95 sqrt(largest eigenvalue)` (D-054's
+/// 2D rule; no safety factor). `composed` is [`compose`] of the reference
+/// with `motion`; `place` maps the surface's 2D coordinates to the field
+/// (the ground `(x, y, 0)`, a plane's `(u, v)`). The rotation part of the
+/// Jacobian perturbs the sample's camera-frame point by a small rotation
+/// (central differences) times the left Jacobian of the rotation vector, so
+/// it is exact for the parameterisation the covariance is over. Infinite
+/// when the sample does not project.
 pub fn registration_e95_m(
-    reference: &CameraModel,
+    composed: &CameraModel,
     motion: &Motion,
     covariance: &[[f64; 4]; 4],
     place: &dyn Fn([f64; 2]) -> FieldPoint,
     at: [f64; 2],
 ) -> f64 {
-    registration_e95_inner(reference, motion, covariance, place, at).unwrap_or(f64::INFINITY)
+    registration_e95_inner(composed, motion, covariance, place, at).unwrap_or(f64::INFINITY)
+}
+
+/// The left Jacobian of the rotation vector: `exp(w + d) = exp(J d) exp(w)`
+/// to first order.
+fn left_jacobian(w: [f64; 3]) -> [[f64; 3]; 3] {
+    let t2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    let t = t2.sqrt();
+    let (a, b) = if t < 1e-4 {
+        (0.5 - t2 / 24.0, 1.0 / 6.0 - t2 / 120.0)
+    } else {
+        ((1.0 - t.cos()) / t2, (t - t.sin()) / (t2 * t))
+    };
+    let k = [[0.0, -w[2], w[1]], [w[2], 0.0, -w[0]], [-w[1], w[0], 0.0]];
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let kk: f64 = (0..3).map(|l| k[i][l] * k[l][j]).sum();
+            f64::from(u8::from(i == j)) + a * k[i][j] + b * kk
+        })
+    })
 }
 
 fn registration_e95_inner(
-    reference: &CameraModel,
+    composed: &CameraModel,
     motion: &Motion,
     covariance: &[[f64; 4]; 4],
     place: &dyn Fn([f64; 2]) -> FieldPoint,
@@ -1113,26 +1253,38 @@ fn registration_e95_inner(
 ) -> Option<f64> {
     const H: f64 = 1e-7;
     const HS: f64 = 1e-3;
-    let x = place(at);
-    let p = motion.params();
-    let mut jq = [[0.0; 4]; 2];
-    for k in 0..4 {
-        let (mut a, mut b) = (p, p);
-        a[k] += H;
-        b[k] -= H;
-        let qa = compose(reference, &Motion::from_params(a))?.project(x)?;
-        let qb = compose(reference, &Motion::from_params(b))?.project(x)?;
-        jq[0][k] = (qa.u - qb.u) / (2.0 * H);
-        jq[1][k] = (qa.v - qb.v) / (2.0 * H);
+    let xc = composed.field_to_camera(place(at));
+    let q0 = composed.project_camera_point(xc)?;
+    let turned = |d: [f64; 3]| -> Option<ImagePoint> {
+        let v = rotation_vector(d).apply([xc.x, xc.y, xc.z]);
+        composed.project_camera_point(crate::geometry::CameraPoint::new(v[0], v[1], v[2]))
+    };
+    let mut jphi = [[0.0; 3]; 2];
+    for k in 0..3 {
+        let (mut a, mut b) = ([0.0; 3], [0.0; 3]);
+        a[k] = H;
+        b[k] = -H;
+        let (qa, qb) = (turned(a)?, turned(b)?);
+        jphi[0][k] = (qa.u - qb.u) / (2.0 * H);
+        jphi[1][k] = (qa.v - qb.v) / (2.0 * H);
     }
-    let cam = compose(reference, motion)?;
+    let jl = left_jacobian([motion.right_rad, motion.down_rad, motion.axis_rad]);
+    let mut jq = [[0.0; 4]; 2];
+    for r in 0..2 {
+        for k in 0..3 {
+            jq[r][k] = (0..3).map(|l| jphi[r][l] * jl[l][k]).sum();
+        }
+    }
+    // The focal scales the distorted offset from the principal point.
+    jq[0][3] = q0.u - composed.principal_point.u;
+    jq[1][3] = q0.v - composed.principal_point.v;
     let mut g = [[0.0; 2]; 2];
     for k in 0..2 {
         let (mut a, mut b) = (at, at);
         a[k] += HS;
         b[k] -= HS;
-        let qa = cam.project(place(a))?;
-        let qb = cam.project(place(b))?;
+        let qa = composed.project(place(a))?;
+        let qb = composed.project(place(b))?;
         g[0][k] = (qa.u - qb.u) / (2.0 * HS);
         g[1][k] = (qa.v - qb.v) / (2.0 * HS);
     }

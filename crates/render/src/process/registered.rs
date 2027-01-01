@@ -1,0 +1,329 @@
+//! The registered-pose path of the render (SPEC §7.7, §21.4; card MB-04r,
+//! D-083): the twin of [`super::fixed`] for an operated camera. The pose
+//! comes from registering each frame against the venue's static reference
+//! framings ([`crate::register`]), not from analysis and not from one
+//! calibrated pose.
+//!
+//! A [`RegisteredShot`] is what the render needs of one registered camera:
+//! the venue's references and patches (loaded once, read-only, behind an
+//! `Arc`), the venue's sport and field (the line verifier's markings and the
+//! planes graphics stand on) and the calibration revision. Per frame,
+//! [`RegisteredShot::read`] runs the source and the line verifier on the
+//! composed camera; per graphic, [`RegisteredGraphicGate`] feeds the core
+//! gate with the registered `e95_m` (the reference's gating map combined
+//! with the registration covariance at every SPEC §8.2 sample,
+//! `pose::registered::graphic_e95_m`), the verifier result and the refusal.
+//!
+//! **Opt-in, and what is drawn.** Nothing on the live loop builds a
+//! `RegisteredShot` unless the render's configuration names a venue and a
+//! registered camera; no shipped show turns it on. A registered pose draws
+//! only what a fixed pose may draw today ([`super::fixed::fixed_pose_draws`]:
+//! ground graphics); the gate decisions of plane graphics (the zone) are
+//! computed, which is what `notele-tools eval reg` judges, and not drawn by
+//! the live process in this card (the zone on air is card MB-07's). The pad
+//! and back-slope maps are `verified = false` and gate nothing (D-082 (q)).
+//! TODO(docs/PLAN.md MB-04r): the live frame loop (`process::run`,
+//! `pipeline::Pipeline`) still takes a `FixedShot`; switching it to a
+//! `RegisteredShot` by configuration is not built here (MB-07 drives it).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use notele_core::camera::CameraModel;
+use notele_core::confidence::plane_area_samples;
+use notele_core::field::{FieldModel, SurfaceRef};
+use notele_core::gate::fixed::calibration_revision;
+use notele_core::gate::{Gate, GateInput, GateOutput, GateThresholds, GraphicConfidence};
+use notele_core::geometry::{FieldPoint, ImageSize, SurfacePoint};
+use notele_core::pose::registered::{self as reg, Refusal};
+use notele_core::scene::{Anchor, Graphic, Shape};
+use notele_core::sport::SportDefinition;
+use notele_core::time::FrameId;
+use notele_core::tracking::PoseSource;
+use notele_core::venue::DEFAULT_VERIFY_CONTRAST_CODES;
+use notele_core::venue::file::VenueFile;
+
+use super::fixed::{graphic_samples, graphic_thresholds, venue_field, venue_sport};
+use crate::register::{Outcome, ReferenceSet, Registrar};
+use crate::stillness::MatteView;
+use crate::verifier::{MIN_VALID_SAMPLES, VerifierScore, sample_groups, verify_groups};
+
+/// Whether a frame without the line verifier's coverage (D-054 (f): 8 valid
+/// samples in each of 12 directions) is judged by the registration's patch
+/// consensus (SPEC §21.4's proposed change). Adopted on the verifier-change
+/// evidence of D-083: on `SYN-BSB-OPCAM` and `-GATEOFF` the consensus cut
+/// every injected wrong pose the line verifier cut.
+pub const CONSENSUS_VERIFIES: bool = true;
+
+/// One registered camera as the render uses it (module docs).
+#[derive(Clone, Debug)]
+pub struct RegisteredShot {
+    pub set: Arc<ReferenceSet>,
+    pub sport: SportDefinition,
+    pub field: FieldModel,
+    pub contrast_codes: f64,
+    /// `PoseSource::Registered { calibration_revision }`.
+    pub revision: u64,
+    /// The venue sport's gate thresholds; the render never gates looser.
+    pub limit: GateThresholds,
+    /// Whether an uncovered frame is verified by the consensus
+    /// ([`CONSENSUS_VERIFIES`]; evaluation reports both ways).
+    pub consensus_verifies: bool,
+}
+
+/// What one frame gave: the source's outcome and, on an accepted frame, the
+/// line verifier on the composed camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    pub frame: FrameId,
+    pub outcome: Outcome,
+    pub verifier: VerifierScore,
+    /// The line verifier's score under D-054 (f)'s coverage rule (`None`
+    /// without coverage).
+    pub line_score: Option<f64>,
+}
+
+impl Reading {
+    /// The verifier result the gate reads: the line score where it has
+    /// coverage, else (when the consensus verifies) the accepted
+    /// registration's consensus, 1.0.
+    pub fn verifier_for_gate(&self, consensus_verifies: bool) -> Option<f64> {
+        match self.line_score {
+            Some(s) => Some(s),
+            None if consensus_verifies && self.outcome.refusal.is_none() => Some(1.0),
+            None => None,
+        }
+    }
+}
+
+impl RegisteredShot {
+    /// The registered camera of the venue file at `venue_path` for frames
+    /// of `raster`: the file opened read-only, its sport file (relative to
+    /// the venue's directory, field digest checked), its field and its
+    /// references.
+    pub fn from_venue(venue_path: &Path, raster: ImageSize) -> Result<RegisteredShot, String> {
+        let dir = venue_path.parent().unwrap_or(Path::new("."));
+        let text = std::fs::read_to_string(venue_path)
+            .map_err(|e| format!("{}: {e}", venue_path.display()))?;
+        let venue =
+            VenueFile::parse(&text).map_err(|e| format!("{}: {e}", venue_path.display()))?;
+        let sport = venue_sport(&venue, dir)?;
+        let field = venue_field(&venue, dir)?;
+        Self::from_parts(venue, sport, field, raster)
+    }
+
+    /// From a parsed venue and its (venue-applied) sport and field.
+    pub fn from_parts(
+        venue: VenueFile,
+        sport: SportDefinition,
+        field: FieldModel,
+        raster: ImageSize,
+    ) -> Result<RegisteredShot, String> {
+        let revision = calibration_revision(&venue);
+        let limit = sport.gate_thresholds();
+        let set = Arc::new(ReferenceSet::from_venue(venue, raster, revision)?);
+        Ok(RegisteredShot {
+            set,
+            sport,
+            field,
+            contrast_codes: DEFAULT_VERIFY_CONTRAST_CODES,
+            revision,
+            limit,
+            consensus_verifies: CONSENSUS_VERIFIES,
+        })
+    }
+
+    /// A new source on this shot's references (no seed).
+    pub fn source(&self) -> Registrar {
+        Registrar::new(Arc::clone(&self.set))
+    }
+
+    /// One frame: the source's step and the line verifier on the composed
+    /// camera of an accepted frame.
+    pub fn read(
+        &self,
+        src: &mut Registrar,
+        frame: FrameId,
+        luma: &[u16],
+        matte: &MatteView<'_>,
+    ) -> Reading {
+        let outcome = src.step(luma, matte);
+        let (verifier, line_score) = match &outcome.camera {
+            Some(cam) => self.verify(cam, luma, matte),
+            None => (VerifierScore::default(), None),
+        };
+        Reading {
+            frame,
+            outcome,
+            verifier,
+            line_score,
+        }
+    }
+
+    /// The line verifier (SPEC §8.3, D-054's fixed-pose score) at `cam`.
+    pub fn verify(
+        &self,
+        cam: &CameraModel,
+        luma: &[u16],
+        matte: &MatteView<'_>,
+    ) -> (VerifierScore, Option<f64>) {
+        let groups = sample_groups(&self.field, cam, &Default::default());
+        let r = self.set.raster();
+        let v = verify_groups(&groups, luma, r.width, r.height, matte, self.contrast_codes);
+        (v, v.fixed_score(MIN_VALID_SAMPLES))
+    }
+
+    /// The gate of `graphic` on this camera, made no looser than its own
+    /// limit.
+    pub fn gate(&self, graphic: &Graphic, thresholds: GateThresholds) -> RegisteredGraphicGate {
+        RegisteredGraphicGate {
+            gate: Gate::new(graphic_thresholds(graphic, thresholds)),
+            revision: self.revision,
+        }
+    }
+
+    /// The graphic's published `e95_m` on an accepted frame (module docs);
+    /// infinite on a refused frame, without samples, or with any sample
+    /// whose map or registration value is not finite.
+    pub fn graphic_e95(&self, reading: &Reading, graphic: &Graphic) -> f64 {
+        let o = &reading.outcome;
+        let (Some(cam), Some(fit), Some(i)) = (&o.camera, &o.fit, o.reference) else {
+            return f64::INFINITY;
+        };
+        let Some(entry) = self.set.entry(i) else {
+            return f64::INFINITY;
+        };
+        let Some((surface, samples)) = surface_samples(graphic) else {
+            return f64::INFINITY;
+        };
+        match surface {
+            SurfaceRef::Ground => {
+                let place = |s: [f64; 2]| FieldPoint::new(s[0], s[1], 0.0);
+                reg::graphic_e95_m(samples.iter().map(|s| {
+                    (
+                        entry.floor_at(s[0], s[1]),
+                        reg::registration_e95_m(cam, &fit.motion, &fit.covariance, &place, *s),
+                    )
+                }))
+            }
+            SurfaceRef::Plane(pid) => {
+                let Some(plane) = self.sport.plane(&pid) else {
+                    return f64::INFINITY;
+                };
+                let place = |s: [f64; 2]| plane.point(SurfacePoint::new(s[0], s[1]));
+                reg::graphic_e95_m(samples.iter().map(|s| {
+                    (
+                        entry.plane_at(&pid, s[0], s[1]),
+                        reg::registration_e95_m(cam, &fit.motion, &fit.covariance, &place, *s),
+                    )
+                }))
+            }
+        }
+    }
+}
+
+/// A graphic's surface and its SPEC §8.2 samples in that surface's 2D
+/// coordinates: the ground's field `(x, y)` ([`graphic_samples`]), or a
+/// plane's `(u, v)` (`confidence::plane_area_samples` of its outline);
+/// `None` for a graphic not anchored to the field or with a degenerate
+/// shape.
+pub fn surface_samples(graphic: &Graphic) -> Option<(SurfaceRef, Vec<[f64; 2]>)> {
+    let Anchor::Field {
+        origin,
+        heading_rad,
+        surface,
+    } = &graphic.anchor
+    else {
+        return None;
+    };
+    match surface {
+        SurfaceRef::Ground => {
+            let s = graphic_samples(graphic);
+            (!s.is_empty()).then_some((SurfaceRef::Ground, s))
+        }
+        SurfaceRef::Plane(pid) => {
+            let outline: Vec<SurfacePoint> = match &graphic.shape {
+                Shape::Outline { vertices, .. } | Shape::Area { vertices, .. } => vertices.clone(),
+                _ => return None,
+            };
+            let (sh, ch) = heading_rad.sin_cos();
+            let uv: Vec<[f64; 2]> = outline
+                .iter()
+                .map(|v| {
+                    [
+                        origin.x + ch * v.x - sh * v.y,
+                        origin.y + sh * v.x + ch * v.y,
+                    ]
+                })
+                .collect();
+            let s = plane_area_samples(&uv);
+            (!s.is_empty()).then_some((SurfaceRef::Plane(*pid), s))
+        }
+    }
+}
+
+/// The gate of one graphic on a registered camera (SPEC §7.7, §8.4).
+#[derive(Clone, Debug)]
+pub struct RegisteredGraphicGate {
+    gate: Gate,
+    revision: u64,
+}
+
+/// What one registered gate step read and decided.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegisteredStep {
+    pub output: GateOutput,
+    pub e95_m: f64,
+    pub confidence: GraphicConfidence,
+    pub refusal: Option<Refusal>,
+}
+
+impl RegisteredGraphicGate {
+    pub fn thresholds(&self) -> GateThresholds {
+        self.gate.thresholds()
+    }
+
+    /// Steps the gate on one frame's reading with the graphic's `e95_m`
+    /// ([`RegisteredShot::graphic_e95`]) and the verifier result the shot
+    /// chose ([`Reading::verifier_for_gate`]). A refused frame cuts on the
+    /// frame (no coasting on prediction).
+    pub fn step(
+        &mut self,
+        reading: &Reading,
+        e95_m: f64,
+        verifier: Option<f64>,
+        emergency: bool,
+        input_lost: bool,
+    ) -> RegisteredStep {
+        let o = &reading.outcome;
+        let refusal = o.refusal;
+        let source = match (refusal, o.reference) {
+            (None, Some(reference)) => Some(PoseSource::Registered {
+                calibration_revision: self.revision,
+                reference,
+            }),
+            _ => None,
+        };
+        let confidence = GraphicConfidence {
+            frame: reading.frame,
+            e95_m,
+            identity_p: 1.0,
+            verifier,
+        };
+        let input = GateInput {
+            emergency,
+            input_lost,
+            source,
+            confidence,
+            identity_epoch: self.revision,
+            stillness: None,
+            not_registered: refusal,
+        };
+        RegisteredStep {
+            output: self.gate.step(&input),
+            e95_m,
+            confidence,
+            refusal,
+        }
+    }
+}

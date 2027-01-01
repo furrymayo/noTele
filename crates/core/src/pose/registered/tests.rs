@@ -427,7 +427,7 @@ fn the_propagated_e95_covers_sampled_motion_errors() {
     let cam = compose(&r, &f.motion).unwrap();
     let place = |s: [f64; 2]| FieldPoint::new(s[0], s[1], 0.0);
     let x = ground_points(&r)[20];
-    let e = registration_e95_m(&r, &f.motion, &f.covariance_plain, &place, [x.x, x.y]);
+    let e = registration_e95_m(&cam, &f.motion, &f.covariance_plain, &place, [x.x, x.y]);
     assert!(e.is_finite() && e > 0.0 && e < 0.05, "{e} m");
     // Cholesky of C.
     let cv = f.covariance_plain;
@@ -455,6 +455,49 @@ fn the_propagated_e95_covers_sampled_motion_errors() {
         let h = ray.at(-ray.origin.z / ray.direction.z);
         inside += usize::from((h.x - x.x).hypot(h.y - x.y) <= e);
     }
+    // The left-perturbation Jacobian agrees with differences through
+    // compose (the parameterisation the covariance is over).
+    let through_compose = {
+        let p = f.motion.params();
+        let mut worst: f64 = 0.0;
+        for k in 0..4 {
+            let (mut a, mut b) = (p, p);
+            a[k] += 1e-7;
+            b[k] -= 1e-7;
+            let qa = compose(&r, &Motion::from_params(a))
+                .unwrap()
+                .project(x)
+                .unwrap();
+            let qb = compose(&r, &Motion::from_params(b))
+                .unwrap()
+                .project(x)
+                .unwrap();
+            let mut c1 = [[0.0; 4]; 4];
+            c1[k][k] = 1e-8;
+            let e1 = registration_e95_m(&cam, &f.motion, &c1, &place, [x.x, x.y]);
+            let mut g = [[0.0; 2]; 2];
+            for s in 0..2 {
+                let (mut u, mut v) = ([x.x, x.y], [x.x, x.y]);
+                u[s] += 1e-3;
+                v[s] -= 1e-3;
+                let (pu, pv) = (
+                    cam.project(place(u)).unwrap(),
+                    cam.project(place(v)).unwrap(),
+                );
+                g[0][s] = (pu.u - pv.u) / 2e-3;
+                g[1][s] = (pu.v - pv.v) / 2e-3;
+            }
+            let gi = invert(g).unwrap();
+            let dq = [(qa.u - qb.u) / 2e-7 * 1e-4, (qa.v - qb.v) / 2e-7 * 1e-4];
+            let ds = [
+                gi[0][0] * dq[0] + gi[0][1] * dq[1],
+                gi[1][0] * dq[0] + gi[1][1] * dq[1],
+            ];
+            worst = worst.max((e1 - R95 * ds[0].hypot(ds[1])).abs() / e1);
+        }
+        worst
+    };
+    assert!(through_compose < 1e-4, "{through_compose}");
     assert!(
         inside as f64 / f64::from(trials) >= 0.94,
         "{inside} of {trials}"
@@ -462,7 +505,7 @@ fn the_propagated_e95_covers_sampled_motion_errors() {
     // Off the lens: infinite.
     let far = |_s: [f64; 2]| FieldPoint::new(130.0, 2000.0, 0.0);
     assert_eq!(
-        registration_e95_m(&r, &f.motion, &f.covariance_plain, &far, [0.0, 0.0]),
+        registration_e95_m(&cam, &f.motion, &f.covariance_plain, &far, [0.0, 0.0]),
         f64::INFINITY
     );
 }
@@ -479,4 +522,83 @@ fn published_sample_and_graphic_e95_follow_the_rule() {
         f64::INFINITY
     );
     assert_eq!(graphic_e95_m(std::iter::empty()), f64::INFINITY);
+}
+
+#[test]
+fn the_reference_is_chosen_by_geometry_inside_its_range() {
+    let a = reference();
+    // A second framing 0.01 rad to the side at the same zoom, and a narrow
+    // one (focal x 1.41) on a's aim.
+    let b = compose(
+        &a,
+        &Motion {
+            down_rad: 0.01,
+            ..Motion::IDENTITY
+        },
+    )
+    .unwrap();
+    let c = compose(
+        &a,
+        &Motion {
+            ln_focal_ratio: 1.41f64.ln(),
+            ..Motion::IDENTITY
+        },
+    )
+    .unwrap();
+    let range = DEFAULT_FOCAL_RATIO_RANGE;
+    let refs = [(&a, range), (&b, range), (&c, range)];
+    // A frame near b.
+    let f = compose(
+        &a,
+        &Motion {
+            down_rad: 0.009,
+            ..Motion::IDENTITY
+        },
+    )
+    .unwrap();
+    let (i, m) = choose_reference(&refs, &f).unwrap();
+    assert_eq!(i, 1);
+    assert!((m.down_rad + 0.001).abs() < 1e-9 && m.ln_focal_ratio.abs() < 1e-12);
+    // On a's aim at focal x 1.3: a's range ends at 1.15, c's contains it.
+    let f = compose(
+        &a,
+        &Motion {
+            ln_focal_ratio: 1.3f64.ln(),
+            ..Motion::IDENTITY
+        },
+    )
+    .unwrap();
+    assert_eq!(choose_reference(&refs, &f).unwrap().0, 2);
+    // Between the ranges (x 1.18): a's ends at 1.15, c's starts at 1.2.
+    let f = compose(
+        &a,
+        &Motion {
+            ln_focal_ratio: 1.18f64.ln(),
+            ..Motion::IDENTITY
+        },
+    )
+    .unwrap();
+    assert!(choose_reference(&refs, &f).is_none());
+}
+
+#[test]
+fn the_consensus_at_a_forced_motion_refuses_a_wrong_one() {
+    let r = reference();
+    let t = truth_motion();
+    let mut rng = SplitMix64::new(37);
+    let c = matches(&r, &t, &grid(8, 6), 0.08, &mut rng);
+    let k = counts(c.len());
+    let ok = consensus(&r, &c, &t, RASTER, 1.0);
+    assert_eq!(judge_consensus(&k, &ok), None);
+    // 1 px of pan error: every residual near 1 px.
+    let wrong = Motion {
+        down_rad: t.down_rad + 1.0 / 30_000.0,
+        ..t
+    };
+    let bad = consensus(&r, &c, &wrong, RASTER, 1.0);
+    assert_eq!(
+        judge_consensus(&k, &bad),
+        Some(Refusal::Residual),
+        "{bad:?}"
+    );
 }
