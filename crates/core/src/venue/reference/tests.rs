@@ -639,3 +639,44 @@ fn a_reference_with_too_few_observations_is_refused_by_name() {
     let e = calibrate(&input).unwrap_err();
     assert!(e.to_string().contains("ref2"), "{e}");
 }
+
+#[test]
+fn one_marking_seen_by_several_references_is_one_cluster() {
+    // The generated venue's biases are drawn per reference and label; the
+    // error model must count one cluster per (label, component) whatever the
+    // number of references that see it (D-082 (c)).
+    let (input, _) = scene(SceneOptions::DEFAULT);
+    let s = calibrate(&input).unwrap();
+    let mut keys = std::collections::BTreeSet::new();
+    let mut per_reference = std::collections::BTreeSet::new();
+    for (r, reference) in s.input.references.iter().enumerate() {
+        for o in &reference.obs {
+            if s.layout.dependent(&s.input, &o.target) {
+                continue;
+            }
+            for c in 0..o.target.rows() {
+                keys.insert((o.label.clone(), c));
+                per_reference.insert((r, o.label.clone(), c));
+            }
+        }
+    }
+    assert!(per_reference.len() > keys.len());
+    // Outlier rejection can only remove whole clusters' rows, never add any.
+    assert!(
+        s.error_model.clusters <= keys.len(),
+        "{} clusters for {} (label, component) pairs",
+        s.error_model.clusters,
+        keys.len()
+    );
+    assert!(s.error_model.clusters + 2 >= keys.len());
+    // "pent#0" is seen by every reference: one cluster per component.
+    let seen: std::collections::BTreeSet<usize> = s
+        .input
+        .references
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.obs.iter().any(|o| o.label == "pent#0"))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(seen.len() >= 2);
+}

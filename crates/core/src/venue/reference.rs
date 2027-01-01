@@ -6,9 +6,10 @@
 //! point under a prior, and per reference its pan, tilt, focal length and
 //! distortion (`k1`, `k2` under the sweep steps' N(0, 0.5) prior, D-052's
 //! fixed-focal optics, one per reference). D-049's error model is unchanged:
-//! observation clusters are `(reference, label, component)`, so a marking seen
-//! on many registered frames of one reference is one cluster, and the bias
-//! floor applies.
+//! observation clusters are `(label, component)` across every reference of the
+//! camera, so a marking seen on many registered frames and by several
+//! references is one cluster (its bias is the marking's, D-082 (c)), and the
+//! bias floor applies.
 //!
 //! Beyond the court solver this adds, generically:
 //! - **targets off the ground**: points and straight lines on known surface
@@ -1853,13 +1854,15 @@ fn calibrate_once(input: &RefInput) -> Result<RefSolution, Attempt> {
         let n2 = qp.len();
         let mut noise = vec![vec![0.0; n2]; n2];
         let mut bias = vec![vec![0.0; n2]; n2];
-        let mut clusters: BTreeMap<(usize, &str, usize), Vec<usize>> = BTreeMap::new();
+        // One cluster per (label, component) across the references, as in
+        // the camera stage (D-082 (c)).
+        let mut clusters: BTreeMap<(&str, usize), Vec<usize>> = BTreeMap::new();
         for (r, reference) in input.references.iter().enumerate() {
             for &(o, row) in &dep.active[r] {
                 let obs = &reference.obs[o];
                 for c in 0..obs.target.rows() {
                     clusters
-                        .entry((r, obs.label.as_str(), c))
+                        .entry((obs.label.as_str(), c))
                         .or_default()
                         .push(row + c);
                 }
@@ -2229,9 +2232,14 @@ fn covariance(
             singular_detail(input, joint, fit)
         ))
     })?;
-    // Clusters (reference, label, component) over observation rows; each
+    // Clusters (label, component) over observation rows, across every
+    // reference of the camera: a marking's bias is a property of the marking
+    // (its painted edge, its chalk, how it is clicked), so every reference
+    // that sees it shares it (D-082 (c), franky's review: per-reference
+    // clusters counted about 46 independent biases as 202 and made the maps
+    // over-confident). D-049's within term stays per row. Each cluster is
     // tagged ground or off-ground for the budget.
-    let mut clusters: BTreeMap<(usize, &str, u8), (Vec<usize>, bool)> = BTreeMap::new();
+    let mut clusters: BTreeMap<(&str, u8), (Vec<usize>, bool)> = BTreeMap::new();
     let mut off_rows = vec![false; joint.observation_rows];
     for (r, reference) in input.references.iter().enumerate() {
         for &(o, row) in &joint.active[r] {
@@ -2239,7 +2247,7 @@ fn covariance(
             let off = obs.target.off_ground();
             for c in 0..obs.target.rows() {
                 let e = clusters
-                    .entry((r, obs.label.as_str(), c as u8))
+                    .entry((obs.label.as_str(), c as u8))
                     .or_insert((Vec::new(), off));
                 e.0.push(row + c);
                 off_rows[row + c] = off;
