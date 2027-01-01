@@ -60,10 +60,13 @@ pub const MIN_INLIER_NCC: f64 = 0.5;
 /// Inliers fewer than this share of the usable patches and the frame is
 /// refused as [`RegistrationRefusal::TooFewInliers`] (D-083; a rule narrower
 /// than SPEC §21.4's, set on `SYN-BSB-OPCAM`: during a reframe the robust fit
-/// can keep a self-consistent wrong subset of exactly 16 of 34 patches and
-/// publish a pose 11 to 16 px off; a fit most of the reference's usable
-/// patches disagree with is not trusted).
-pub const MIN_INLIER_SHARE: f64 = 0.5;
+/// can keep a self-consistent wrong subset of 16 to 19 of 34 patches and
+/// publish a pose 11 to 16 px off, up to 2.8 in at the zone; on the sweep
+/// every published frame beyond the zone's 1 in cut threshold had a share
+/// between 0.47 and 0.6, none at or above 0.6 (largest error there 0.52 in):
+/// a fit that too many of the reference's usable patches disagree with is
+/// not trusted).
+pub const MIN_INLIER_SHARE: f64 = 0.6;
 /// Inlier RMS residual above this (1080p-equivalent px, the 2D residual
 /// length) and the frame is refused.
 pub const MAX_RESIDUAL_PX: f64 = 0.5;
