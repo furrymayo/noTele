@@ -2133,6 +2133,49 @@ pub fn thresholds_json(t: &GateThresholds) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn every_cut_reason_has_its_word_and_code() {
+        // The control page's words and the API's codes, one per reason
+        // (D-083 (j) added not registered).
+        let all = [
+            (
+                CutReason::ErrorTooLarge,
+                "error too large",
+                "error_too_large",
+            ),
+            (
+                CutReason::IdentityUncertain,
+                "identity uncertain",
+                "identity_uncertain",
+            ),
+            (
+                CutReason::VerifierFailed,
+                "verifier failed",
+                "verifier_failed",
+            ),
+            (
+                CutReason::PredictionTooLong,
+                "prediction too long",
+                "prediction_too_long",
+            ),
+            (CutReason::NoPose, "no pose", "no_pose"),
+            (CutReason::InputLost, "input lost", "input_lost"),
+            (CutReason::Emergency, "emergency clean", "emergency"),
+            (CutReason::CameraMoved, "camera moved", "camera_moved"),
+            (CutReason::NotRegistered, "not registered", "not_registered"),
+        ];
+        for (r, word, code) in all {
+            assert_eq!(cut_word(r), word, "{r:?}");
+            assert_eq!(cut_code(r), code, "{r:?}");
+        }
+        assert_eq!(
+            gate_word(&GateState::Cut {
+                reason: CutReason::NotRegistered
+            }),
+            "cut: not registered"
+        );
+    }
     use crate::show::ShowGraphic;
     use notele_core::scene::{Anchor, Plane, Rgb709, Shape, Style};
     use notele_core::sport::{LoadOptions, SportDefinition};

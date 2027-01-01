@@ -391,6 +391,27 @@ fn an_uncertified_reference_is_refused_by_name_and_never_publishes() {
 }
 
 #[test]
+fn the_consensus_refuses_an_uncertified_reference_by_name_at_a_motion_that_passes() {
+    // Two references of one framing: 0 certified, 1 not. At the frame's
+    // true motion the consensus on 0 passes; on 1 it is the located refusal
+    // naming 1, never a pass (the forced-motion tool path, D-083 (i)).
+    let scene = Scene::new(19);
+    let base = camera(-1.5894, 28_600.0);
+    let v = venue(&scene, &[(base.clone(), true), (base.clone(), false)]);
+    let set = Arc::new(ReferenceSet::from_venue(v, HALF, 7).unwrap());
+    let src = Registrar::new(Arc::clone(&set));
+    let matte = all_paintable(HALF);
+    let mut rng = SplitMix64::new(12);
+    let truth = motion(20.0, 10.0, 0.0, 1.0);
+    let luma = scene.frame(&base, &truth, HALF, 2.0, &mut rng);
+    assert_eq!(src.consensus(&luma, &view(&matte, HALF), 0, &truth), None);
+    assert_eq!(
+        src.consensus(&luma, &view(&matte, HALF), 1, &truth),
+        Some(RegistrationRefusal::LensUncertified { reference: 1 })
+    );
+}
+
+#[test]
 fn no_api_takes_a_live_frame_into_a_reference() {
     // Review check in code (SPEC §18, D-083): the reference types have no
     // `&mut self` method and no interior mutability, and nothing in this
