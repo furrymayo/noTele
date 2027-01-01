@@ -2644,7 +2644,7 @@ stand-in  references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node 
 pad independence: PASS on every venue
 ```
 
-**Accept classes:** zone height PASS in 90 of 90 cells; ground PASS in 87 of 90 (v04 at 1.26 px none/k1/nodal: 92.7 %, worst 1.11x). **The synthetic Accept holds in 87 of 90 cells; the 3 v04 ground cells fail until a reviewer decides.** Pad and back-slope failures are outside the Accept and are findings for MB-08 and MB-09 (D-082). Two earlier runs were stopped and kept as evidence: without the chalk width (v01 zone 11.4 %, v02 ground 22.7 % at 0.5 px) and without the plate's set-up nuisance (v01 zone 27.0 %, v02 1.6 % under the plate injection, worst at the plane's foot).
+**Accept classes:** zone height PASS in 90 of 90 cells; ground PASS in 87 of 90 (v04 at 1.26 px none/k1/nodal: 92.7 %, worst 1.11x). **At ca2445d the synthetic Accept held in 87 of 90 cells; superseded by the R3 matrix below (every ground and zone-height cell passes).** Pad and back-slope failures are outside the Accept and are findings for MB-08 and MB-09 (D-082). Two earlier runs were stopped and kept as evidence: without the chalk width (v01 zone 11.4 %, v02 ground 22.7 % at 0.5 px) and without the plate's set-up nuisance (v01 zone 27.0 %, v02 1.6 % under the plate injection, worst at the plane's foot).
 
 ### References found (auto)
 All four on all nine venues: each reference frame's true motion to its `venue.json` reference within 2.3 px of aim at focal ratio 1.000.
@@ -2708,3 +2708,120 @@ No flag: at the zone's top corners the marking bias is a median 79 % of the vari
 ### Review update (R1, R2)
 - **R1, v04 ground at 1.26 px, no injection** (release build, the matrix cell's own annotations unless stated): as committed 92.7 % (worst 1.11x); without the plate's nuisance 100.0 % (0.67x); without batter's box 0's nuisance 81.7 % (1.52x), box 1's 72.3 % (1.37x); bias seed 104 instead of 4: 100.0 % (0.72x). Between sigma read 1.004 px (202 clusters; 95 % band for that count 0.90 to 1.10 of the truth, so 1.00 against 1.26 injected is outside it). Fitted offsets: boxes x +1.95 / +3.1 in (drawn +1.0), y +2.54 / +2.70 (drawn +2.5), plate x +2.84 in se 0.83 (drawn 0). The injected draw: the eight box lines' biases average -1.00 px, foul line #0 -2.15 px. Cause: the simulator's marking bias is shared across the four references while the error model clusters per reference (about 46 independent biases counted as 202). Uncommitted experiment with clusters per marking across references: 51 clusters, between 1.124 px, ground 100.0 % (0.62x), zone published e95 at 6 ft 8 in on the 28.8 ft references 0.58 in (0.39 to 0.41 as committed): shows at 3 in, not at 1.5 in. Proposed in D-082, not applied.
 - **R2:** plane maps solved from the image are written `verified = false` and fail closed (core `PlaneE95Entry`, unit test; a missing marker is a load error); the plate's front plane is `verified = true`. The stand-in Prove again (release): calibrate exit 0, eval confcal exit 0, every class PASS (ground 11 474 nodes 100 %, zone 315 100 % worst 0.60x, pad and slope still judged 100 %, printed with the marker); zone published 0.072 in at 6 ft 8 in, shows at 1.5 in and 3 in; both logos now "never shown: its plane map is unverified".
+
+### Review update R3: one cluster per marking across the references (applied, de9484c)
+`JOBS=4 bash scripts/bsb-confcal-matrix.sh <scratch>/matrix-r3` (90 of 90 cells; this table replaces the one above for the current code):
+
+```
+T-CONFCAL matrix (synthetic; published = map x 1.5; PASS: >= 95 % covered and none above 2x published, per class)
+venue     bias  inject | ground          | zone            | pad             | slope           | verdict
+v01       0.5   none   | 100.0% 0.21x    | 100.0% 0.28x    | 100.0% 0.30x    | 100.0% 0.33x    | PASS
+v01       0.5   k1     | 100.0% 0.21x    | 100.0% 0.28x    | 100.0% 0.30x    | 100.0% 0.33x    | PASS
+v01       0.5   nodal  | 100.0% 0.22x    | 100.0% 0.28x    | 100.0% 0.30x    | 100.0% 0.33x    | PASS
+v01       0.5   plate  | 100.0% 0.23x    | 100.0% 0.32x    | 100.0% 0.28x    | 100.0% 0.33x    | PASS
+v01       0.5   all    | 100.0% 0.23x    | 100.0% 0.32x    | 100.0% 0.28x    | 100.0% 0.33x    | PASS
+v01       1.26  none   | 100.0% 0.27x    | 100.0% 0.34x    | 100.0% 0.24x    | 100.0% 0.34x    | PASS
+v01       1.26  k1     | 100.0% 0.26x    | 100.0% 0.34x    | 100.0% 0.24x    | 100.0% 0.34x    | PASS
+v01       1.26  nodal  | 100.0% 0.27x    | 100.0% 0.33x    | 100.0% 0.24x    | 100.0% 0.34x    | PASS
+v01       1.26  plate  | 100.0% 0.33x    | 100.0% 0.29x    | 100.0% 0.25x    | 100.0% 0.33x    | PASS
+v01       1.26  all    | 100.0% 0.33x    | 100.0% 0.29x    | 100.0% 0.25x    | 100.0% 0.33x    | PASS
+v02       0.5   none   | 100.0% 0.40x    | 100.0% 0.55x    | 100.0% 0.50x    | 100.0% 0.68x    | PASS
+v02       0.5   k1     | 100.0% 0.40x    | 100.0% 0.55x    | 100.0% 0.50x    | 100.0% 0.68x    | PASS
+v02       0.5   nodal  | 100.0% 0.40x    | 100.0% 0.55x    | 100.0% 0.50x    | 100.0% 0.68x    | PASS
+v02       0.5   plate  | 100.0% 0.39x    | 100.0% 0.59x    | 100.0% 0.51x    | 100.0% 0.68x    | PASS
+v02       0.5   all    | 100.0% 0.39x    | 100.0% 0.59x    | 100.0% 0.51x    | 100.0% 0.68x    | PASS
+v02       1.26  none   | 100.0% 0.40x    | 100.0% 0.55x    | 100.0% 0.62x    | 100.0% 0.64x    | PASS
+v02       1.26  k1     | 100.0% 0.41x    | 100.0% 0.55x    | 100.0% 0.62x    | 100.0% 0.64x    | PASS
+v02       1.26  nodal  | 100.0% 0.41x    | 100.0% 0.55x    | 100.0% 0.61x    | 100.0% 0.64x    | PASS
+v02       1.26  plate  | 100.0% 0.40x    | 100.0% 0.58x    | 100.0% 0.62x    | 100.0% 0.65x    | PASS
+v02       1.26  all    | 100.0% 0.40x    | 100.0% 0.58x    | 100.0% 0.62x    | 100.0% 0.65x    | PASS
+v03       0.5   none   | 100.0% 0.56x    | 100.0% 0.25x    | 100.0% 0.44x    | 100.0% 0.24x    | PASS
+v03       0.5   k1     | 100.0% 0.56x    | 100.0% 0.25x    | 100.0% 0.44x    | 100.0% 0.24x    | PASS
+v03       0.5   nodal  | 100.0% 0.55x    | 100.0% 0.26x    | 100.0% 0.44x    | 100.0% 0.24x    | PASS
+v03       0.5   plate  | 100.0% 0.61x    | 100.0% 0.30x    | 100.0% 0.47x    | 100.0% 0.25x    | PASS
+v03       0.5   all    | 100.0% 0.61x    | 100.0% 0.31x    | 100.0% 0.47x    | 100.0% 0.25x    | PASS
+v03       1.26  none   | 100.0% 0.54x    | 100.0% 0.16x    | 100.0% 0.47x    | 100.0% 0.22x    | PASS
+v03       1.26  k1     | 100.0% 0.54x    | 100.0% 0.16x    | 100.0% 0.47x    | 100.0% 0.22x    | PASS
+v03       1.26  nodal  | 100.0% 0.54x    | 100.0% 0.16x    | 100.0% 0.47x    | 100.0% 0.22x    | PASS
+v03       1.26  plate  | 100.0% 0.59x    | 100.0% 0.29x    | 100.0% 0.50x    | 100.0% 0.23x    | PASS
+v03       1.26  all    | 100.0% 0.59x    | 100.0% 0.29x    | 100.0% 0.50x    | 100.0% 0.23x    | PASS
+v04       0.5   none   | 100.0% 0.57x    | 100.0% 0.47x    | 100.0% 0.18x    | 100.0% 0.21x    | PASS
+v04       0.5   k1     | 100.0% 0.57x    | 100.0% 0.47x    | 100.0% 0.18x    | 100.0% 0.21x    | PASS
+v04       0.5   nodal  | 100.0% 0.58x    | 100.0% 0.46x    | 100.0% 0.18x    | 100.0% 0.21x    | PASS
+v04       0.5   plate  | 100.0% 0.55x    | 100.0% 0.38x    | 100.0% 0.18x    | 100.0% 0.21x    | PASS
+v04       0.5   all    | 100.0% 0.56x    | 100.0% 0.37x    | 100.0% 0.19x    | 100.0% 0.22x    | PASS
+v04       1.26  none   | 100.0% 0.62x    | 100.0% 0.42x    | 100.0% 0.12x    | 100.0% 0.14x    | PASS
+v04       1.26  k1     | 100.0% 0.62x    | 100.0% 0.42x    | 100.0% 0.12x    | 100.0% 0.14x    | PASS
+v04       1.26  nodal  | 100.0% 0.63x    | 100.0% 0.42x    | 100.0% 0.12x    | 100.0% 0.14x    | PASS
+v04       1.26  plate  | 100.0% 0.60x    | 100.0% 0.30x    | 100.0% 0.12x    | 100.0% 0.14x    | PASS
+v04       1.26  all    | 100.0% 0.60x    | 100.0% 0.30x    | 100.0% 0.11x    | 100.0% 0.14x    | PASS
+v05       0.5   none   | 100.0% 0.54x    | 100.0% 0.34x    | 100.0% 0.64x    | 100.0% 0.28x    | PASS
+v05       0.5   k1     | 100.0% 0.54x    | 100.0% 0.33x    | 100.0% 0.64x    | 100.0% 0.28x    | PASS
+v05       0.5   nodal  | 100.0% 0.53x    | 100.0% 0.33x    | 100.0% 0.64x    | 100.0% 0.28x    | PASS
+v05       0.5   plate  | 100.0% 0.53x    | 100.0% 0.37x    | 100.0% 0.64x    | 100.0% 0.31x    | PASS
+v05       0.5   all    | 100.0% 0.52x    | 100.0% 0.38x    | 100.0% 0.65x    | 100.0% 0.31x    | PASS
+v05       1.26  none   | 100.0% 0.50x    | 100.0% 0.41x    | 100.0% 0.65x    | 100.0% 0.23x    | PASS
+v05       1.26  k1     | 100.0% 0.49x    | 100.0% 0.41x    | 100.0% 0.66x    | 100.0% 0.23x    | PASS
+v05       1.26  nodal  | 100.0% 0.49x    | 100.0% 0.40x    | 100.0% 0.65x    | 100.0% 0.23x    | PASS
+v05       1.26  plate  | 100.0% 0.48x    | 100.0% 0.44x    | 100.0% 0.68x    | 100.0% 0.25x    | PASS
+v05       1.26  all    | 100.0% 0.48x    | 100.0% 0.43x    | 100.0% 0.68x    | 100.0% 0.25x    | PASS
+v06       0.5   none   | 100.0% 0.53x    | 100.0% 0.53x    | 100.0% 0.78x    | 100.0% 0.27x    | PASS
+v06       0.5   k1     | 100.0% 0.53x    | 100.0% 0.53x    | 100.0% 0.78x    | 100.0% 0.27x    | PASS
+v06       0.5   nodal  | 100.0% 0.53x    | 100.0% 0.52x    | 100.0% 0.77x    | 100.0% 0.27x    | PASS
+v06       0.5   plate  | 100.0% 0.61x    | 100.0% 0.41x    | 100.0% 0.85x    | 100.0% 0.32x    | PASS
+v06       0.5   all    | 100.0% 0.60x    | 100.0% 0.41x    | 100.0% 0.85x    | 100.0% 0.32x    | PASS
+v06       1.26  none   | 100.0% 0.48x    | 100.0% 0.55x    | 100.0% 0.85x    | 100.0% 0.25x    | PASS
+v06       1.26  k1     | 100.0% 0.48x    | 100.0% 0.55x    | 100.0% 0.85x    | 100.0% 0.25x    | PASS
+v06       1.26  nodal  | 100.0% 0.48x    | 100.0% 0.55x    | 100.0% 0.85x    | 100.0% 0.25x    | PASS
+v06       1.26  plate  | 100.0% 0.52x    | 100.0% 0.40x    | 100.0% 0.90x    | -               | PASS
+v06       1.26  all    | 100.0% 0.52x    | 100.0% 0.40x    | 100.0% 0.90x    | -               | PASS
+v07       0.5   none   | 100.0% 0.73x    | 100.0% 0.38x    | 100.0% 0.63x    | 100.0% 0.61x    | PASS
+v07       0.5   k1     | 100.0% 0.74x    | 100.0% 0.38x    | 100.0% 0.63x    | 100.0% 0.61x    | PASS
+v07       0.5   nodal  | 100.0% 0.74x    | 100.0% 0.39x    | 100.0% 0.64x    | 100.0% 0.61x    | PASS
+v07       0.5   plate  | 100.0% 0.72x    | 100.0% 0.29x    | 100.0% 0.56x    | 100.0% 0.61x    | PASS
+v07       0.5   all    | 100.0% 0.73x    | 100.0% 0.30x    | 100.0% 0.57x    | 100.0% 0.61x    | PASS
+v07       1.26  none   | 100.0% 0.67x    | 100.0% 0.34x    | 100.0% 0.71x    | 100.0% 0.60x    | PASS
+v07       1.26  k1     | 100.0% 0.67x    | 100.0% 0.34x    | 100.0% 0.71x    | 100.0% 0.60x    | PASS
+v07       1.26  nodal  | 100.0% 0.67x    | 100.0% 0.34x    | 100.0% 0.71x    | 100.0% 0.60x    | PASS
+v07       1.26  plate  | 100.0% 0.66x    | 100.0% 0.24x    | 100.0% 0.64x    | 100.0% 0.58x    | PASS
+v07       1.26  all    | 100.0% 0.66x    | 100.0% 0.24x    | 100.0% 0.65x    | 100.0% 0.58x    | PASS
+v08       0.5   none   | 100.0% 0.47x    | 100.0% 0.45x    | 100.0% 0.18x    | 100.0% 0.61x    | PASS
+v08       0.5   k1     | 100.0% 0.46x    | 100.0% 0.45x    | 100.0% 0.19x    | 100.0% 0.61x    | PASS
+v08       0.5   nodal  | 100.0% 0.46x    | 100.0% 0.45x    | 100.0% 0.18x    | 100.0% 0.61x    | PASS
+v08       0.5   plate  | 100.0% 0.47x    | 100.0% 0.37x    | 100.0% 0.14x    | 100.0% 0.60x    | PASS
+v08       0.5   all    | 100.0% 0.47x    | 100.0% 0.37x    | 100.0% 0.15x    | 100.0% 0.59x    | PASS
+v08       1.26  none   | 100.0% 0.51x    | 100.0% 0.47x    | 100.0% 0.22x    | 100.0% 0.63x    | PASS
+v08       1.26  k1     | 100.0% 0.51x    | 100.0% 0.47x    | 100.0% 0.22x    | 100.0% 0.63x    | PASS
+v08       1.26  nodal  | 100.0% 0.51x    | 100.0% 0.47x    | 100.0% 0.22x    | 100.0% 0.63x    | PASS
+v08       1.26  plate  | 100.0% 0.52x    | 100.0% 0.39x    | 100.0% 0.18x    | -               | PASS
+v08       1.26  all    | 100.0% 0.52x    | 100.0% 0.39x    | 100.0% 0.18x    | -               | PASS
+stand-in  0.5   none   | 100.0% 0.32x    | 100.0% 0.48x    | 100.0% 0.20x    | 100.0% 0.32x    | PASS
+stand-in  0.5   k1     | 100.0% 0.32x    | 100.0% 0.48x    | 100.0% 0.20x    | 100.0% 0.32x    | PASS
+stand-in  0.5   nodal  | 100.0% 0.32x    | 100.0% 0.48x    | 100.0% 0.20x    | 100.0% 0.32x    | PASS
+stand-in  0.5   plate  | 100.0% 0.32x    | 100.0% 0.49x    | 100.0% 0.19x    | 100.0% 0.32x    | PASS
+stand-in  0.5   all    | 100.0% 0.32x    | 100.0% 0.50x    | 100.0% 0.19x    | 100.0% 0.32x    | PASS
+stand-in  1.26  none   | 100.0% 0.22x    | 100.0% 0.38x    | 100.0% 0.26x    | -               | PASS
+stand-in  1.26  k1     | 100.0% 0.22x    | 100.0% 0.38x    | 100.0% 0.26x    | -               | PASS
+stand-in  1.26  nodal  | 100.0% 0.22x    | 100.0% 0.37x    | 100.0% 0.26x    | 100.0% 0.32x    | PASS
+stand-in  1.26  plate  | 100.0% 0.22x    | 100.0% 0.38x    | 100.0% 0.25x    | 100.0% 0.32x    | PASS
+stand-in  1.26  all    | 100.0% 0.22x    | 100.0% 0.39x    | 100.0% 0.25x    | -               | PASS
+cells: 90, failed: 0 []
+
+Pad independence (ACCEPTANCE 11.2a; bias 0.5, no injection): plate_front maps with and without the pad's plane and observations
+v01       references ['ref-152', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v02       references ['ref-152', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v03       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v04       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v05       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v06       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v07       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v08       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+stand-in  references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+pad independence: PASS on every venue
+```
+
+- **Accept classes:** ground PASS in every cell (worst 0.74x), zone height PASS in every cell (worst 0.59x). Pad PASS everywhere (worst 0.90x); back slope PASS wherever solved (worst 0.68x; not solved in 7 cells at 1.26 px, shown `-`). Pad independence PASS on all venues (relative change 0).
+- Clusters 49 to 63 per calibration (167 to 216 before); between sigma 0.42 to 0.61 px (0.5 px injected), 1.02 to 1.56 px (1.26 px). v04 seed-104: between 1.331 px, ground 100 % (0.40x).
+- **Availability** (zone, 6 ft 8 in batter, no injection), before -> after: 0.5 px: 28.8 ft 0.162-0.244 -> 0.234-0.358 in, 19.2 ft 0.131-0.199 -> 0.211-0.332 in, shows at 1.5 in and 3 in on all 36 references both times; 1.26 px: 28.8 ft 0.379-0.576 -> 0.577-0.848 in, 19.2 ft 0.310-0.467 -> 0.520-0.791 in; at 1.5 in 30 of 36 -> 0 of 36 references show; at 3 in 36 of 36 both times.
+- **Error budget:** no flag; at the zone top the marking bias is a median 93 % (up to 98 %), per-sample noise 3 %, plane features 2 %, every nuisance at most 0.1 %.
+- The stand-in Prove again: calibrate exit 0 (51 clusters, between 0.064 px), eval confcal exit 0, every class 100 % (zone worst 0.60x); zone published 0.064 to 0.092 in, shows at 1.5 in and 3 in.
