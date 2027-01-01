@@ -85,6 +85,11 @@ pub const SIGMA_FLOOR_PX: f64 = 0.02;
 /// Side of the image blocks of the cluster covariance, 1080p-equivalent px
 /// (SPEC §21.4's shimmer correlation length reaches 200 px).
 pub const CLUSTER_BLOCK_PX: f64 = 240.0;
+/// The correlation length of the correlated-error covariance
+/// ([`CovarianceKind::PlainInflatedToCorrelated`]), 1080p-equivalent px: the
+/// top of SPEC §21.4's heat-shimmer range (20 to 200 px), a stated model,
+/// not a value fitted to any venue.
+pub const CORRELATION_PX: f64 = 200.0;
 /// Gauss-Newton iterations of the 4-parameter fit at most.
 pub const MAX_ITERATIONS: u32 = 40;
 
@@ -251,12 +256,78 @@ pub fn unwarp(reference: &CameraModel, m: &ReferenceMotion, p: ImagePoint) -> Op
 }
 
 /// One matched patch: where its centre is in the reference and in the frame
-/// (raster pixels of the frame being registered), and its NCC there.
+/// (raster pixels of the frame being registered), its NCC there, and the
+/// shape of its 2 x 2 information in the frame (`[xx, xy, yy]`, normalised
+/// to trace 2: [`ISOTROPIC`] for a patch textured in every direction; a
+/// patch along an edge constrains only across it, the aperture problem).
+/// Every residual is measured in that metric (`sqrt(rᵀ H r)`), so a patch
+/// on a line does not pull the fit along the line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Correspondence {
     pub reference_px: ImagePoint,
     pub frame_px: ImagePoint,
     pub ncc: f64,
+    pub info: [f64; 3],
+}
+
+/// The information shape of an isotropic match.
+pub const ISOTROPIC: [f64; 3] = [1.0, 0.0, 1.0];
+
+/// The least eigenvalue of a match's information shape, as a share of the
+/// largest (a floor: no direction is free, D-083).
+pub const INFO_FLOOR: f64 = 0.02;
+
+/// `info` normalised to trace 2 with its smaller eigenvalue floored at
+/// [`INFO_FLOOR`] of the larger; [`ISOTROPIC`] for a malformed one.
+pub fn info_shape(info: [f64; 3]) -> [f64; 3] {
+    let [a, b, c] = info;
+    let tr = a + c;
+    let det = a * c - b * b;
+    if !(tr.is_finite() && det.is_finite() && tr > 0.0 && det >= 0.0) {
+        return ISOTROPIC;
+    }
+    let disc = (0.25 * tr * tr - det).max(0.0).sqrt();
+    let (l1, l2) = (0.5 * tr + disc, (0.5 * tr - disc).max(0.0));
+    let l2f = l2.max(INFO_FLOOR * l1);
+    // Eigenvector of l1.
+    let (vx, vy) = if b.abs() > 1e-300 {
+        (l1 - c, b)
+    } else if a >= c {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    let n = vx.hypot(vy);
+    let (vx, vy) = (vx / n, vy / n);
+    let k = 2.0 / (l1 + l2f);
+    [
+        k * (l1 * vx * vx + l2f * vy * vy),
+        k * (l1 - l2f) * vx * vy,
+        k * (l1 * vy * vy + l2f * vx * vx),
+    ]
+}
+
+/// The whitening `U` (upper triangular, `UᵀU = H`) of an information shape.
+fn whitening(info: [f64; 3]) -> [[f64; 2]; 2] {
+    let [a, b, c] = info_shape(info);
+    // H = L Lᵀ with L lower; U = Lᵀ.
+    let l11 = a.sqrt();
+    let l21 = b / l11;
+    let l22 = (c - l21 * l21).max(0.0).sqrt();
+    [[l11, l21], [0.0, l22]]
+}
+
+fn white(u: &[[f64; 2]; 2], r: (f64, f64)) -> (f64, f64) {
+    (u[0][0] * r.0 + u[0][1] * r.1, u[1][1] * r.1)
+}
+
+fn white_rows(u: &[[f64; 2]; 2], j: [[f64; 4]; 2]) -> [[f64; 4]; 2] {
+    let mut out = [[0.0; 4]; 2];
+    for k in 0..4 {
+        out[0][k] = u[0][0] * j[0][k] + u[0][1] * j[1][k];
+        out[1][k] = u[1][1] * j[1][k];
+    }
+    out
 }
 
 /// The 8-parameter diagnostic (module docs), on the 4-parameter fit's
@@ -287,6 +358,12 @@ pub struct Fit {
     /// The cluster (sandwich) estimate over [`CLUSTER_BLOCK_PX`] image
     /// blocks; `None` with fewer than 3 blocks holding inliers.
     pub covariance_cluster: Option<[[f64; 4]; 4]>,
+    /// The delete-one-block jackknife over the same blocks (the fit
+    /// repeated without each block, weights and inliers held); `None` with
+    /// fewer than 4 blocks.
+    pub covariance_jackknife: Option<[[f64; 4]; 4]>,
+    /// The correlated-error sandwich ([`CovarianceKind::PlainInflatedToCorrelated`]).
+    pub covariance_correlated: Option<[[f64; 4]; 4]>,
     /// Residual sigma `s` of the plain covariance, 1080p-equivalent px.
     pub sigma_px: f64,
     /// Per correspondence: an inlier of the fit.
@@ -313,10 +390,17 @@ pub enum CovarianceKind {
     /// both in every direction (a correction for spatially correlated
     /// matching error, in the spirit of D-049's clusters).
     PlainInflatedToCluster,
+    /// The plain covariance inflated the same way to the jackknife.
+    PlainInflatedToJackknife,
+    /// The plain covariance inflated the same way to the sandwich under a
+    /// spatially correlated matching error (D-083): every pair of matches
+    /// `i`, `j` correlated by `exp(-d²/(2 L²))` at their frame distance `d`,
+    /// `L` = [`CORRELATION_PX`], with the plain `s²`.
+    PlainInflatedToCorrelated,
 }
 
 /// The covariance the gate uses (D-083).
-pub const COVARIANCE_IN_USE: CovarianceKind = CovarianceKind::Plain;
+pub const COVARIANCE_IN_USE: CovarianceKind = CovarianceKind::PlainInflatedToCorrelated;
 
 /// `max(1, λmax(a⁻¹ b))` for symmetric positive definite `a` and symmetric
 /// positive semi-definite `b` (power iteration); `None` when `a` is singular.
@@ -479,18 +563,28 @@ pub fn fit(
         return None;
     }
     let to_raster = 1.0 / px_scale;
+    let wm: Vec<[[f64; 2]; 2]> = matches.iter().map(|c| whitening(c.info)).collect();
+    let residuals = |pred: &[Option<ImagePoint>]| -> Vec<Option<(f64, f64)>> {
+        pred.iter()
+            .zip(matches)
+            .zip(&wm)
+            .map(|((q, c), u)| q.map(|q| white(u, (q.u - c.frame_px.u, q.v - c.frame_px.v))))
+            .collect()
+    };
+    let jac_white = |p: [f64; 4]| -> Vec<Option<[[f64; 4]; 2]>> {
+        jacobian(reference, &rays, p)
+            .into_iter()
+            .zip(&wm)
+            .map(|(j, u)| j.map(|j| white_rows(u, j)))
+            .collect()
+    };
     let mut p = seed.params();
     let mut active: Vec<bool> = rays.iter().map(Option::is_some).collect();
     let mut w = vec![0.0; n];
     let mut iterations = 0;
     for it in 0..MAX_ITERATIONS {
         iterations = it + 1;
-        let pred = predict_all(reference, &rays, p);
-        let res: Vec<Option<(f64, f64)>> = pred
-            .iter()
-            .zip(matches)
-            .map(|(q, c)| q.map(|q| (q.u - c.frame_px.u, q.v - c.frame_px.v)))
-            .collect();
+        let res = residuals(&predict_all(reference, &rays, p));
         // Robust scale from the median residual length of the active set
         // (2D Gaussian: median length = 1.1774 sigma), floored.
         let lens: Vec<f64> = res
@@ -523,7 +617,7 @@ pub fn fit(
         if active.iter().filter(|a| **a).count() < 3 {
             return None;
         }
-        let jac = jacobian(reference, &rays, p);
+        let jac = jac_white(p);
         let mut a = [[0.0; 4]; 4];
         let mut b = [0.0; 4];
         for i in 0..n {
@@ -553,12 +647,7 @@ pub fn fit(
         }
     }
     // Final residuals, inliers and weights at the solution.
-    let pred = predict_all(reference, &rays, p);
-    let res: Vec<Option<(f64, f64)>> = pred
-        .iter()
-        .zip(matches)
-        .map(|(q, c)| q.map(|q| (q.u - c.frame_px.u, q.v - c.frame_px.v)))
-        .collect();
+    let res = residuals(&predict_all(reference, &rays, p));
     let lens: Vec<f64> = res
         .iter()
         .zip(&active)
@@ -599,7 +688,7 @@ pub fn fit(
         f64::INFINITY
     };
     // Covariance at the solution.
-    let jac = jacobian(reference, &rays, p);
+    let jac = jac_white(p);
     let mut info = [[0.0; 4]; 4];
     let mut wss = 0.0;
     for i in 0..n {
@@ -623,20 +712,33 @@ pub fn fit(
     let inv = invert(info)?;
     let covariance_plain = scaled(&inv, s2);
     let covariance_cluster = cluster_covariance(&inv, &jac, &res, &w, matches, px_scale, inliers);
-    let covariance = match (COVARIANCE_IN_USE, covariance_cluster) {
-        (CovarianceKind::PlainInflatedToCluster, Some(c)) => scaled(
-            &covariance_plain,
-            inflation(&covariance_plain, &c).unwrap_or(1.0),
-        ),
-        _ => covariance_plain,
+    let covariance_jackknife = jackknife(&jac, &res, &w, matches, px_scale, &inv);
+    let covariance_correlated = correlated(&inv, &jac, &w, matches, px_scale, s2);
+    let inflate = |c: Option<[[f64; 4]; 4]>| {
+        c.map_or(covariance_plain, |c| {
+            scaled(
+                &covariance_plain,
+                inflation(&covariance_plain, &c).unwrap_or(1.0),
+            )
+        })
+    };
+    let covariance = match COVARIANCE_IN_USE {
+        CovarianceKind::PlainInflatedToCluster => inflate(covariance_cluster),
+        CovarianceKind::PlainInflatedToJackknife => inflate(covariance_jackknife),
+        CovarianceKind::PlainInflatedToCorrelated => inflate(covariance_correlated),
+        CovarianceKind::Plain => covariance_plain,
     };
     let motion = ReferenceMotion::from_params(p);
-    let model_check = model_check(reference, &rays, matches, &inlier, &w, &motion, px_scale);
+    let model_check = model_check(
+        reference, &rays, matches, &wm, &inlier, &w, &motion, px_scale,
+    );
     Some(Fit {
         motion,
         covariance,
         covariance_plain,
         covariance_cluster,
+        covariance_jackknife,
+        covariance_correlated,
         sigma_px: s2.sqrt() * px_scale,
         inlier,
         residual_px,
@@ -721,6 +823,125 @@ fn cluster_covariance(
     Some(out)
 }
 
+/// The delete-one-block jackknife of the fit at its solution (linearised:
+/// one Gauss-Newton step from the solution without the block, weights and
+/// inliers held), `(G-1)/G Σ (θ_b - θ̄)(θ_b - θ̄)ᵀ` over the
+/// [`CLUSTER_BLOCK_PX`] blocks holding inliers.
+fn jackknife(
+    jac: &[Option<[[f64; 4]; 2]>],
+    res: &[Option<(f64, f64)>],
+    w: &[f64],
+    matches: &[Correspondence],
+    px_scale: f64,
+    full_inv: &[[f64; 4]; 4],
+) -> Option<[[f64; 4]; 4]> {
+    let _ = full_inv;
+    let key = |i: usize| {
+        (
+            (matches[i].frame_px.u * px_scale / CLUSTER_BLOCK_PX).floor() as i64,
+            (matches[i].frame_px.v * px_scale / CLUSTER_BLOCK_PX).floor() as i64,
+        )
+    };
+    let mut blocks: Vec<(i64, i64)> = (0..matches.len())
+        .filter(|&i| w[i] > 0.0 && jac[i].is_some() && res[i].is_some())
+        .map(key)
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    let g = blocks.len();
+    if g < 4 {
+        return None;
+    }
+    let mut thetas = Vec::with_capacity(g);
+    for b in &blocks {
+        let mut a = [[0.0; 4]; 4];
+        let mut rhs = [0.0; 4];
+        for i in 0..matches.len() {
+            let (Some(j), Some(r)) = (jac[i], res[i]) else {
+                continue;
+            };
+            if w[i] == 0.0 || key(i) == *b {
+                continue;
+            }
+            let e = [r.0, r.1];
+            for row in 0..2 {
+                for k in 0..4 {
+                    rhs[k] -= w[i] * j[row][k] * e[row];
+                    for l in 0..4 {
+                        a[k][l] += w[i] * j[row][k] * j[row][l];
+                    }
+                }
+            }
+        }
+        thetas.push(solve_dense(a, rhs)?);
+    }
+    let mean: [f64; 4] =
+        std::array::from_fn(|k| thetas.iter().map(|t| t[k]).sum::<f64>() / g as f64);
+    let f = (g as f64 - 1.0) / g as f64;
+    let mut out = [[0.0; 4]; 4];
+    for t in &thetas {
+        for k in 0..4 {
+            for l in 0..4 {
+                out[k][l] += f * (t[k] - mean[k]) * (t[l] - mean[l]);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `s² A⁻¹ B A⁻¹` with `B = Σ_ij w_i w_j ρ_ij (J_iᵀ J_j)` row by row (the
+/// whitened residual axes), `ρ_ij = exp(-d_ij² / (2 L²))` over the frame
+/// distance of the two matches, `L` = [`CORRELATION_PX`].
+fn correlated(
+    inv: &[[f64; 4]; 4],
+    jac: &[Option<[[f64; 4]; 2]>],
+    w: &[f64],
+    matches: &[Correspondence],
+    px_scale: f64,
+    s2: f64,
+) -> Option<[[f64; 4]; 4]> {
+    let l = CORRELATION_PX / px_scale;
+    let used: Vec<usize> = (0..matches.len())
+        .filter(|&i| w[i] > 0.0 && jac[i].is_some())
+        .collect();
+    if used.len() < 5 {
+        return None;
+    }
+    let mut b = [[0.0; 4]; 4];
+    for &i in &used {
+        let ji = jac[i]?;
+        for &j in &used {
+            let jj = jac[j]?;
+            let d = matches[i].frame_px.distance(matches[j].frame_px);
+            let rho = (-(d * d) / (2.0 * l * l)).exp();
+            if rho < 1e-6 {
+                continue;
+            }
+            let k = w[i] * w[j] * rho;
+            for row in 0..2 {
+                for p in 0..4 {
+                    for q in 0..4 {
+                        b[p][q] += k * ji[row][p] * jj[row][q];
+                    }
+                }
+            }
+        }
+    }
+    let mut out = [[0.0; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            let mut v = 0.0;
+            for k in 0..4 {
+                for m in 0..4 {
+                    v += inv[i][k] * b[k][m] * inv[m][j];
+                }
+            }
+            out[i][j] = s2 * v;
+        }
+    }
+    Some(out)
+}
+
 /// Undistorted pixels of a frame pixel for a frame camera of focal `focal`
 /// with the reference's distortion and principal point.
 fn undistorted_px(reference: &CameraModel, focal: f64, p: ImagePoint) -> Option<(f64, f64)> {
@@ -747,10 +968,12 @@ fn apply_h(h: &[f64; 8], x: (f64, f64)) -> Option<(f64, f64)> {
 /// The 8-parameter check (module docs). Coordinates are centred on the
 /// principal point and scaled by the reference focal so the homography's
 /// normal equations are well conditioned; residuals stay in raster pixels.
+#[allow(clippy::too_many_arguments)]
 fn model_check(
     reference: &CameraModel,
     rays: &[Option<[f64; 3]>],
     matches: &[Correspondence],
+    wm: &[[[f64; 2]; 2]],
     inlier: &[bool],
     w: &[f64],
     motion: &ReferenceMotion,
@@ -763,6 +986,7 @@ fn model_check(
     let mut src = Vec::new();
     let mut dst = Vec::new();
     let mut ww = Vec::new();
+    let mut us = Vec::new();
     let mut rss4 = 0.0;
     for i in 0..matches.len() {
         if !inlier[i] || w[i] == 0.0 {
@@ -777,7 +1001,9 @@ fn model_check(
             continue;
         };
         let pred = (pp.u + f * x[0] / x[2], pp.v + f * x[1] / x[2]);
-        rss4 += w[i] * ((pred.0 - m.0).powi(2) + (pred.1 - m.1).powi(2));
+        let e = white(&wm[i], (pred.0 - m.0, pred.1 - m.1));
+        rss4 += w[i] * (e.0 * e.0 + e.1 * e.1);
+        us.push(wm[i]);
         // Normalised: reference ray (x/z = ray), frame (m - pp) / f_ref.
         src.push((ray[0], ray[1]));
         dst.push(((m.0 - pp.u) / f_ref, (m.1 - pp.v) / f_ref));
@@ -808,7 +1034,8 @@ fn model_check(
         let mut s = 0.0;
         for i in 0..n {
             let p = apply_h(h, src[i])?;
-            s += ww[i] * ((p.0 - dst[i].0).powi(2) + (p.1 - dst[i].1).powi(2));
+            let e = white(&us[i], (p.0 - dst[i].0, p.1 - dst[i].1));
+            s += ww[i] * (e.0 * e.0 + e.1 * e.1);
         }
         Some(s * f_ref * f_ref)
     };
@@ -986,6 +1213,18 @@ pub fn judge(
     fit: Option<&Fit>,
     focal_ratio_range: [f64; 2],
 ) -> Option<RegistrationRefusal> {
+    judge_with(counts, fit, focal_ratio_range, MAX_RESIDUAL_PX)
+}
+
+/// [`judge`] with another residual bound (1080p-equivalent px): for an
+/// evaluation's labelled diagnostic only (D-083); the render's live path
+/// uses [`judge`]'s SPEC value.
+pub fn judge_with(
+    counts: &MatchCounts,
+    fit: Option<&Fit>,
+    focal_ratio_range: [f64; 2],
+    max_residual_px: f64,
+) -> Option<RegistrationRefusal> {
     if counts.usable < MIN_INLIERS {
         return Some(RegistrationRefusal::PatchCount);
     }
@@ -1005,7 +1244,7 @@ pub fn judge(
         return Some(RegistrationRefusal::TooFewQuadrants);
     }
     // NaN is never good enough.
-    if !fit.rms_px.is_finite() || above(fit.rms_px, MAX_RESIDUAL_PX) {
+    if !fit.rms_px.is_finite() || above(fit.rms_px, max_residual_px) {
         return Some(RegistrationRefusal::Residual);
     }
     let ratio = fit.motion.focal_ratio();
@@ -1087,7 +1326,8 @@ pub fn consensus(
                 return None;
             }
             let p = warp(reference, motion, c.reference_px)?;
-            Some((p.u - c.frame_px.u).hypot(p.v - c.frame_px.v))
+            let e = white(&whitening(c.info), (p.u - c.frame_px.u, p.v - c.frame_px.v));
+            Some(e.0.hypot(e.1))
         })
         .collect();
     let scale =

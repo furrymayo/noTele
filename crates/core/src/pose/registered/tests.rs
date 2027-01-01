@@ -74,6 +74,7 @@ fn matches(
                 reference_px: q,
                 frame_px: ImagePoint::new(p.u + sigma * gauss(rng), p.v + sigma * gauss(rng)),
                 ncc: 0.9,
+                info: ISOTROPIC,
             })
         })
         .collect()
@@ -371,6 +372,7 @@ fn the_model_check_fires_on_a_translated_camera_and_not_on_a_turned_one() {
                     b.v + 0.03 * gauss(&mut rng),
                 ),
                 ncc: 0.9,
+                info: ISOTROPIC,
             })
         })
         .collect();
@@ -619,4 +621,31 @@ fn the_consensus_at_a_forced_motion_refuses_a_wrong_one() {
         Some(RegistrationRefusal::Residual),
         "{bad:?}"
     );
+}
+
+#[test]
+fn an_edge_patch_does_not_pull_the_fit_along_its_edge() {
+    // A third of the patches lie on horizontal edges (information across,
+    // y, only) and are off by 3 px along x; with their information shape
+    // they do not move the fit, isotropic they would.
+    let r = reference();
+    let t = truth_motion();
+    let mut rng = SplitMix64::new(41);
+    let mut c = matches(&r, &t, &grid(8, 6), 0.05, &mut rng);
+    for m in c.iter_mut().step_by(3) {
+        m.frame_px.u += 3.0;
+        m.info = [0.0, 0.0, 2.0];
+    }
+    let f = fit(&r, &c, t, RASTER, 1.0).unwrap();
+    assert!(
+        image_gap(&r, &f.motion, &t) < 0.1,
+        "{}",
+        image_gap(&r, &f.motion, &t)
+    );
+    assert!(f.rms_px < 0.2, "{}", f.rms_px);
+    let s = info_shape([0.0, 0.0, 2.0]);
+    assert!((s[0] + s[2] - 2.0).abs() < 1e-12 && s[0] > 0.0 && s[0] < 0.05);
+    assert_eq!(info_shape([f64::NAN, 0.0, 1.0]), ISOTROPIC);
+    let rot = info_shape([1.0, 0.99, 1.0]);
+    assert!((rot[0] + rot[2] - 2.0).abs() < 1e-12);
 }

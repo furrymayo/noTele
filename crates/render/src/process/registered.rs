@@ -186,6 +186,20 @@ impl RegisteredShot {
     /// infinite on a refused frame, without samples, or with any sample
     /// whose map or registration value is not finite.
     pub fn graphic_e95(&self, reading: &Reading, graphic: &Graphic) -> f64 {
+        match &reading.outcome.fit {
+            Some(fit) => self.graphic_e95_with(reading, graphic, &fit.covariance),
+            None => f64::INFINITY,
+        }
+    }
+
+    /// [`RegisteredShot::graphic_e95`] with another motion covariance (an
+    /// evaluation's comparison of covariance estimates, D-083).
+    pub fn graphic_e95_with(
+        &self,
+        reading: &Reading,
+        graphic: &Graphic,
+        covariance: &[[f64; 4]; 4],
+    ) -> f64 {
         let o = &reading.outcome;
         let (Some(cam), Some(fit), Some(i)) = (&o.camera, &o.fit, o.reference) else {
             return f64::INFINITY;
@@ -202,7 +216,7 @@ impl RegisteredShot {
                 reg::graphic_e95_m(samples.iter().map(|s| {
                     (
                         entry.floor_at(s[0], s[1]),
-                        reg::registration_e95_m(cam, &fit.motion, &fit.covariance, &place, *s),
+                        reg::registration_e95_m(cam, &fit.motion, covariance, &place, *s),
                     )
                 }))
             }
@@ -214,7 +228,7 @@ impl RegisteredShot {
                 reg::graphic_e95_m(samples.iter().map(|s| {
                     (
                         entry.plane_at(&pid, s[0], s[1]),
-                        reg::registration_e95_m(cam, &fit.motion, &fit.covariance, &place, *s),
+                        reg::registration_e95_m(cam, &fit.motion, covariance, &place, *s),
                     )
                 }))
             }

@@ -32,16 +32,22 @@
 //!    Lucas-Kanade with a gain and an offset to sub-pixel; the robust
 //!    4-parameter fit and SPEC §21.4's refusal rules
 //!    (`pose::registered::judge`).
-//! 4. **Loss and re-acquire.** After [`LOST_AFTER`] refused frames whose
+//! 4. **Seed.** The next frame looks from the last accepted frame's fit, or
+//!    from a refused frame's fit when its matching found the camera (at
+//!    least 16 inliers in 3 quadrants, refused only for its residual, focal
+//!    range or model check): where to look, never published, never a
+//!    reference. A focal-range refusal so hands over to the reference whose
+//!    range holds the next frame.
+//! 5. **Loss and re-acquire.** After [`LOST_AFTER`] refused frames whose
 //!    reason says the matching lost the camera (search range, NCC floor,
-//!    too few inliers or quadrants, focal range, no reference), the source
-//!    is lost: each frame first tries the seed, then searches one reference
-//!    (in order of geometric nearness to the seed) coarse to fine: stage 0
-//!    at the level where a patch is 8 px, a joint NCC of
-//!    [`REACQUIRE_PATCHES`] patches over a ±[`REACQUIRE_RADIUS_PX`] shift
-//!    grid at [`REACQUIRE_RATIOS`], then stages 1 and 2. Every frame before an
-//!    accepted fit is refused [`RegistrationRefusal::SearchLost`].
-//! 5. **Mount shift.** The model check failing on [`MOUNT_SHIFT_FRAMES`]
+//!    too few inliers or quadrants, no reference), the source is lost: each
+//!    frame first tries the seed, then searches one reference (in order of
+//!    geometric nearness to the seed) coarse to fine: stage 0 at the level
+//!    where a patch is 8 px, a joint NCC of [`REACQUIRE_PATCHES`] patches
+//!    over a ±[`REACQUIRE_RADIUS_PX`] shift grid at [`REACQUIRE_RATIOS`],
+//!    then stages 1 and 2. Every frame before an accepted fit is refused
+//!    ([`RegistrationRefusal::SearchLost`], or the found fit's own reason).
+//! 6. **Mount shift.** The model check failing on [`MOUNT_SHIFT_FRAMES`]
 //!    consecutive frames with otherwise good matches is reported as
 //!    [`RegistrationRefusal::MountShift`] (the gate cuts `CameraMoved`).
 //!
@@ -70,7 +76,7 @@ pub const TRACK_RADIUS_PX: f64 = 12.0;
 /// Stage-1 patches.
 pub const TRACK_PATCHES: usize = 20;
 /// Stage-2 integer search radius, raster px, around the stage-1 motion.
-pub const FINE_RADIUS: i32 = 2;
+pub const FINE_RADIUS: i32 = 3;
 /// Re-acquire: the stage-0 shift range about each reference's own aim,
 /// 1080p-equivalent px (ACCEPTANCE §11.1's return spread reaches 5 % of the
 /// frame width, 96 px, as a sigma).
@@ -79,6 +85,11 @@ pub const REACQUIRE_RADIUS_PX: f64 = 256.0;
 pub const REACQUIRE_RATIOS: [f64; 3] = [0.94, 1.0, 1.06];
 /// Re-acquire: stage-0 patches.
 pub const REACQUIRE_PATCHES: usize = 24;
+/// Re-acquire: the stage-0 best must beat the best score anywhere more than
+/// [`REACQUIRE_APART`] level px away by this much (an ambiguous search, a
+/// repeated texture, is refused, never locked on a wrong period).
+pub const REACQUIRE_MARGIN: f64 = 0.1;
+pub const REACQUIRE_APART: i32 = 6;
 /// Consecutive refused frames with a lost-matching reason before the
 /// source searches the references.
 pub const LOST_AFTER: u32 = 2;
@@ -91,8 +102,13 @@ pub const MOUNT_SHIFT_FRAMES: u32 = 8;
 pub const LK_ITERATIONS: u32 = 8;
 pub const LK_STEP: f64 = 0.002;
 /// A sub-pixel refinement that travels farther than this from its integer
-/// peak (template px) is not bracketed.
-pub const LK_MAX_TRAVEL: f64 = 1.0;
+/// peak (template px, across an edge patch's edge) is not bracketed.
+pub const LK_MAX_TRAVEL: f64 = 1.5;
+/// A patch whose shift information has its smaller eigenvalue below this
+/// share of the larger is an edge patch (the aperture problem): it is
+/// searched, bracketed and refined across its edge only, and its position
+/// along the edge carries no weight in the fit (its information shape).
+pub const EDGE_ANISOTROPY: f64 = 0.1;
 
 /// A reference patch at one pyramid level (mean-free, with its energy).
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +154,12 @@ pub struct RefPatch {
     /// The interior pixels mean-free, and their energy (the refined NCC).
     lk_centred: Vec<f64>,
     lk_energy: f64,
+    /// The shift's information in template px (`[xx, xy, yy]`, the gain and
+    /// offset marginalised): the aperture of the patch.
+    lk_info: [f64; 3],
+    /// For an edge patch ([`EDGE_ANISOTROPY`]), the unit direction across
+    /// its edge (template px); `None` for a patch textured both ways.
+    across: Option<(f64, f64)>,
 }
 
 fn box_down(values: &[f64], size: usize) -> Vec<f64> {
@@ -197,6 +219,38 @@ impl RefPatch {
         let mean = lk_t.iter().sum::<f64>() / lk_t.len().max(1) as f64;
         let lk_centred: Vec<f64> = lk_t.iter().map(|t| t - mean).collect();
         let lk_energy = lk_centred.iter().map(|v| v * v).sum();
+        // The shift block of the inverse normal matrix is the shift's
+        // covariance shape; its inverse the information.
+        let (cxx, cxy, cyy) = (
+            lk_inv[2][2],
+            0.5 * (lk_inv[2][3] + lk_inv[3][2]),
+            lk_inv[3][3],
+        );
+        let det = cxx * cyy - cxy * cxy;
+        let lk_info = if det > 0.0 {
+            [cyy / det, -cxy / det, cxx / det]
+        } else {
+            reg::ISOTROPIC
+        };
+        let across = {
+            let [a, b, c] = lk_info;
+            let tr = a + c;
+            let disc = (0.25 * tr * tr - (a * c - b * b)).max(0.0).sqrt();
+            let (l1, l2) = (0.5 * tr + disc, 0.5 * tr - disc);
+            if l1 > 0.0 && l2 < EDGE_ANISOTROPY * l1 {
+                let (vx, vy) = if b.abs() > 1e-300 {
+                    (l1 - c, b)
+                } else if a >= c {
+                    (1.0, 0.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                let n = vx.hypot(vy);
+                Some((vx / n, vy / n))
+            } else {
+                None
+            }
+        };
         Some(RefPatch {
             u,
             v,
@@ -210,6 +264,8 @@ impl RefPatch {
             lk_inv,
             lk_centred,
             lk_energy,
+            lk_info,
+            across,
         })
     }
 
@@ -573,8 +629,13 @@ pub enum PatchMatch {
     /// Searched; the NCC peak on the window's edge (or the refinement
     /// travelled off it): not bracketed.
     NotBracketed,
-    /// Matched: its centre's position in the frame and its NCC.
-    Found { frame_px: ImagePoint, ncc: f64 },
+    /// Matched: its centre's position in the frame, its NCC and its
+    /// information shape in the frame.
+    Found {
+        frame_px: ImagePoint,
+        ncc: f64,
+        info: [f64; 3],
+    },
 }
 
 /// Integer NCC search of a patch level around `p` (level px) over `±r`
@@ -692,7 +753,12 @@ fn refine(
         if !(gain.is_finite() && gain.abs() > 1e-6) {
             return None;
         }
-        let step = (x[2] / gain, x[3] / gain);
+        let mut step = (x[2] / gain, x[3] / gain);
+        if let Some(v) = patch.across {
+            // An edge patch moves across its edge only.
+            let t = step.0 * v.0 + step.1 * v.1;
+            step = (t * v.0, t * v.1);
+        }
         d = (d.0 + step.0, d.1 + step.1);
         if (d.0 - d0.0).hypot(d.1 - d0.1) > LK_MAX_TRAVEL {
             return None;
@@ -743,12 +809,30 @@ impl Outcome {
     }
 }
 
+/// The refusal bound a source applies. [`Registrar::new`] uses SPEC
+/// §21.4's value; [`Registrar::diagnostic`] takes another one for
+/// evaluation only (`eval reg --diagnostic-max-residual-px`, every report of
+/// it labelled a diagnostic, D-083): the render's live path never builds one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    /// Inlier RMS residual bound, 1080p-equivalent px.
+    pub max_residual_px: f64,
+}
+
+impl Bounds {
+    /// SPEC §21.4's bound.
+    pub const SPEC: Bounds = Bounds {
+        max_residual_px: reg::MAX_RESIDUAL_PX,
+    };
+}
+
 /// The registered pose source of one camera (module docs). It holds the
 /// reference set behind a shared, immutable `Arc` and, per frame, only the
 /// search seed and the loss state.
 #[derive(Clone, Debug)]
 pub struct Registrar {
     set: Arc<ReferenceSet>,
+    bounds: Bounds,
     seed: Option<(u16, ReferenceMotion)>,
     refused_run: u32,
     lost: bool,
@@ -765,8 +849,15 @@ struct Measured {
 impl Registrar {
     /// A source with no seed: its first frame searches the references.
     pub fn new(set: Arc<ReferenceSet>) -> Registrar {
+        Registrar::diagnostic(set, Bounds::SPEC)
+    }
+
+    /// A source with another residual bound, for evaluation only (see
+    /// [`Bounds`]).
+    pub fn diagnostic(set: Arc<ReferenceSet>, bounds: Bounds) -> Registrar {
         Registrar {
             set,
+            bounds,
             seed: None,
             refused_run: 0,
             lost: true,
@@ -798,7 +889,6 @@ impl Registrar {
             self.accept(&out);
             return out;
         }
-        self.refused_run += 1;
         // Mount shift: the model check failing with otherwise good matches.
         let good_matches_model_fails = out.fit.as_ref().is_some_and(|f| {
             f.inliers >= reg::MIN_INLIERS
@@ -814,6 +904,14 @@ impl Registrar {
         } else {
             0
         };
+        if self.matched(&out) {
+            // The matching found the camera (the frame is refused for its
+            // residual, focal range or model): the fit is where the next
+            // frame looks (a search start only, never published).
+            self.look_from(&out);
+        } else {
+            self.refused_run += 1;
+        }
         if self.model_run >= MOUNT_SHIFT_FRAMES {
             out.refusal = Some(RegistrationRefusal::MountShift);
             return out;
@@ -827,7 +925,6 @@ impl Registrar {
                     | RegistrationRefusal::NccFloor
                     | RegistrationRefusal::TooFewInliers
                     | RegistrationRefusal::TooFewQuadrants
-                    | RegistrationRefusal::FocalRange
             )
         );
         if lost_reason && (self.lost || self.refused_run >= LOST_AFTER) {
@@ -842,12 +939,43 @@ impl Registrar {
             if matches!(r.refusal, Some(RegistrationRefusal::LensUncertified { .. })) {
                 return r;
             }
+            if self.matched(&r) {
+                self.look_from(&r);
+                return r;
+            }
             out = Outcome {
                 refusal: Some(RegistrationRefusal::SearchLost),
                 ..r
             };
         }
         out
+    }
+
+    /// A refused outcome whose matching found the camera: at least
+    /// `MIN_INLIERS` inliers in `MIN_QUADRANTS` quadrants, refused only for
+    /// its residual, focal range or model check.
+    fn matched(&self, o: &Outcome) -> bool {
+        matches!(
+            o.refusal,
+            Some(
+                RegistrationRefusal::Residual
+                    | RegistrationRefusal::FocalRange
+                    | RegistrationRefusal::ModelCheck
+            )
+        ) && o
+            .fit
+            .as_ref()
+            .is_some_and(|f| f.inliers >= reg::MIN_INLIERS && f.quadrants >= reg::MIN_QUADRANTS)
+    }
+
+    /// Where the next frame looks from a refused but matched outcome (a
+    /// search start; the frame stays refused).
+    fn look_from(&mut self, o: &Outcome) {
+        if let (Some(r), Some(f)) = (o.reference, &o.fit) {
+            self.seed = Some((r, f.motion));
+        }
+        self.refused_run = 0;
+        self.lost = false;
     }
 
     fn accept(&mut self, o: &Outcome) {
@@ -919,7 +1047,12 @@ impl Registrar {
             self.set.raster,
             self.set.px_scale,
         );
-        let refusal = reg::judge(&meas.counts, fit.as_ref(), r.focal_ratio_range);
+        let refusal = reg::judge_with(
+            &meas.counts,
+            fit.as_ref(),
+            r.focal_ratio_range,
+            self.bounds.max_residual_px,
+        );
         let camera = match (&refusal, &fit) {
             (None, Some(f)) => reg::compose(&r.camera, &f.motion),
             _ => None,
@@ -988,6 +1121,7 @@ impl Registrar {
                     p.v + a[1][0] * ox + a[1][1] * oy,
                 ),
                 ncc,
+                info: reg::ISOTROPIC,
             });
         }
         if matches.len() < 6 {
@@ -1018,7 +1152,11 @@ impl Registrar {
             match self.match_patch(img, matte, r, patch, m) {
                 PatchMatch::NotUsable => {}
                 PatchMatch::NotBracketed => counts.usable += 1,
-                PatchMatch::Found { frame_px, ncc } => {
+                PatchMatch::Found {
+                    frame_px,
+                    ncc,
+                    info,
+                } => {
                     counts.usable += 1;
                     counts.bracketed += 1;
                     counts.above_floor += usize::from(ncc >= reg::MIN_INLIER_NCC);
@@ -1026,6 +1164,7 @@ impl Registrar {
                         reference_px: ImagePoint::new(patch.u, patch.v),
                         frame_px,
                         ncc,
+                        info,
                     });
                 }
             }
@@ -1066,12 +1205,46 @@ impl Registrar {
         let Some(((dx, dy), ncc, _)) = search(img, t, (p.u, p.v), a, FINE_RADIUS) else {
             return PatchMatch::NotUsable;
         };
-        if dx.abs() >= FINE_RADIUS || dy.abs() >= FINE_RADIUS || ncc < 0.2 {
+        let start = match patch.across {
+            // An edge patch: bracketed across its edge (its peak along the
+            // edge is noise), and refined from the peak's across component.
+            Some(v) => {
+                let t = f64::from(dx) * v.0 + f64::from(dy) * v.1;
+                if t.abs() >= f64::from(FINE_RADIUS) - 0.5 || ncc < 0.2 {
+                    return PatchMatch::NotBracketed;
+                }
+                (t * v.0, t * v.1)
+            }
+            None => {
+                if dx.abs() >= FINE_RADIUS || dy.abs() >= FINE_RADIUS || ncc < 0.2 {
+                    return PatchMatch::NotBracketed;
+                }
+                (f64::from(dx), f64::from(dy))
+            }
+        };
+        let Some((d, ncc)) = refine(img, patch, (p.u, p.v), a, start) else {
             return PatchMatch::NotBracketed;
-        }
-        let Some((d, ncc)) = refine(img, patch, (p.u, p.v), a, (f64::from(dx), f64::from(dy)))
-        else {
-            return PatchMatch::NotBracketed;
+        };
+        // The information in frame px: A⁻ᵀ H A⁻¹ (d_frame = A d_template).
+        let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+        let info = if det.abs() > 1e-12 {
+            let ai = [
+                [a[1][1] / det, -a[0][1] / det],
+                [-a[1][0] / det, a[0][0] / det],
+            ];
+            let h = patch.lk_info;
+            let hm = [[h[0], h[1]], [h[1], h[2]]];
+            let mut out = [[0.0; 2]; 2];
+            for i in 0..2 {
+                for j in 0..2 {
+                    out[i][j] = (0..2)
+                        .map(|k| (0..2).map(|l| ai[k][i] * hm[k][l] * ai[l][j]).sum::<f64>())
+                        .sum();
+                }
+            }
+            reg::info_shape([out[0][0], 0.5 * (out[0][1] + out[1][0]), out[1][1]])
+        } else {
+            reg::ISOTROPIC
         };
         PatchMatch::Found {
             frame_px: ImagePoint::new(
@@ -1079,6 +1252,7 @@ impl Registrar {
                 p.v + a[1][0] * d.0 + a[1][1] * d.1,
             ),
             ncc,
+            info,
         }
     }
 
@@ -1193,16 +1367,36 @@ impl Registrar {
                 *best = Some((v, ratio, dx, dy));
             }
         }
+        let mut grid: Vec<(f64, i32, i32)> = Vec::new();
         for ratio in REACQUIRE_RATIOS {
             let mut dy = -radius;
             while dy <= radius {
                 let mut dx = -radius;
                 while dx <= radius {
-                    consider(&mut best, score(ratio, dx, dy), ratio, dx, dy);
+                    let v = score(ratio, dx, dy);
+                    if let Some(v) = v {
+                        grid.push((v, dx, dy));
+                    }
+                    consider(&mut best, v, ratio, dx, dy);
                     dx += 2;
                 }
                 dy += 2;
             }
+        }
+        // The best must stand clear of every other place (a repeated
+        // texture, pad seams or mowing stripes, would otherwise lock on a
+        // wrong period): the best score elsewhere, more than
+        // REACQUIRE_APART level px away, is at least REACQUIRE_MARGIN below.
+        let (top, _, bx, by) = best?;
+        let elsewhere = grid
+            .iter()
+            .filter(|(_, x, y)| {
+                (x - bx).abs() > REACQUIRE_APART || (y - by).abs() > REACQUIRE_APART
+            })
+            .map(|g| g.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if top - elsewhere < REACQUIRE_MARGIN {
+            return None;
         }
         // Then every level px around the best and finer ratios.
         let (_, ratio, bx, by) = best?;
