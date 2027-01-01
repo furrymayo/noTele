@@ -419,14 +419,14 @@ pub(crate) fn ground_lens(cam: &CameraModel) -> Option<[f32; 3]> {
 /// are, for calibration to refuse a reference visibly; it has no arithmetic
 /// or skip rule of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LensCertificate {
+pub struct DrawCertificate {
     pub ground: bool,
     pub plane: bool,
 }
 
-/// The render's lens certificates for `cam` ([`LensCertificate`]).
-pub fn lens_certificate(cam: &CameraModel) -> LensCertificate {
-    LensCertificate {
+/// The render's lens certificates for `cam` ([`DrawCertificate`]).
+pub fn lens_certificate(cam: &CameraModel) -> DrawCertificate {
+    DrawCertificate {
         ground: ground_lens(cam).is_some(),
         plane: plane_lens(cam).is_some(),
     }

@@ -154,7 +154,7 @@ pub fn near_hull(hull: &[[f64; 2]], p: [f64; 2], tol_m: f64) -> bool {
 
 /// The calibrated parameters and their joint covariance (every parameter
 /// free, in the covariance's order) with the difference step of each.
-pub struct Joint<'a> {
+pub struct JointCovariance<'a> {
     pub x: &'a [f64],
     pub steps: &'a [f64],
     pub covariance: &'a [Vec<f64>],
@@ -190,7 +190,7 @@ fn surface_point(plane: Option<&SurfacePlane>, p: [f64; 2]) -> FieldPoint {
 /// The node values of one map: nodes in the surface's coordinates, the
 /// evidenced flags, the world at the solution and its perturbations.
 fn values(
-    joint: &Joint<'_>,
+    joint: &JointCovariance<'_>,
     world: &dyn World,
     nodes: &[[f64; 2]],
     evidenced: &[bool],
@@ -254,7 +254,7 @@ fn values(
 /// A reference's floor map (D-054 a): 0.25 m nodes over its ground hull,
 /// infinite outside it.
 pub fn floor_map(
-    joint: &Joint<'_>,
+    joint: &JointCovariance<'_>,
     world: &dyn World,
     footprints: &[[f64; 2]],
 ) -> Option<FloorE95Map> {
@@ -313,7 +313,7 @@ pub fn plane_node_evidenced(
 /// in its `(u, v)` at [`plane_step`], evidenced by `rule` against the
 /// reference's ground hull; the grid's `x`/`y` are the plane's `u`/`v`.
 pub fn plane_map(
-    joint: &Joint<'_>,
+    joint: &JointCovariance<'_>,
     world: &dyn World,
     footprints: &[[f64; 2]],
     rule: HeightRule,
@@ -349,7 +349,11 @@ pub fn plane_map(
 
 /// The in-surface 2 x 2 covariance at one surface point and its sensitivity
 /// to every parameter (for the error budget): `A = G⁻¹ J`, as P columns.
-pub fn sensitivity(joint: &Joint<'_>, world: &dyn World, at: [f64; 2]) -> Option<Vec<[f64; 2]>> {
+pub fn sensitivity(
+    joint: &JointCovariance<'_>,
+    world: &dyn World,
+    at: [f64; 2],
+) -> Option<Vec<[f64; 2]>> {
     let n = joint.x.len();
     let cam = world.camera(joint.x)?;
     let plane = world.plane(joint.x)?;

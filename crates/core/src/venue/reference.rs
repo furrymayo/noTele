@@ -289,7 +289,7 @@ impl std::error::Error for RefError {}
 
 /// Indices of the parameter vector.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Layout {
+pub struct RefLayout {
     /// `[cx, cy, cz, roll, pitch, nodal]` start at 0; the principal point at 6.
     pub references: Vec<usize>,
     pub nuisances: Vec<usize>,
@@ -351,7 +351,7 @@ pub struct PlaneFit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefSolution {
     pub input: RefInput,
-    pub layout: Layout,
+    pub layout: RefLayout,
     pub x: Vec<f64>,
     pub steps: Vec<f64>,
     /// Free parameters (every parameter here is free), full joint covariance.
@@ -455,8 +455,8 @@ fn plane_vector(p: &SurfacePlane) -> [f64; 6] {
     ]
 }
 
-impl Layout {
-    fn build(input: &RefInput, solved: &[bool]) -> Layout {
+impl RefLayout {
+    fn build(input: &RefInput, solved: &[bool]) -> RefLayout {
         let mut len = 8;
         let references = input
             .references
@@ -510,7 +510,7 @@ impl Layout {
                 place(&mut len, k);
             }
         }
-        Layout {
+        RefLayout {
             references,
             nuisances,
             planes,
@@ -549,7 +549,7 @@ impl RefSolution {
     }
 }
 
-fn camera_at(input: &RefInput, layout: &Layout, x: &[f64], r: usize) -> CameraModel {
+fn camera_at(input: &RefInput, layout: &RefLayout, x: &[f64], r: usize) -> CameraModel {
     let b = layout.references[r];
     let distortion = RadialDistortion {
         k1: x[b + 3],
@@ -658,7 +658,7 @@ fn upright(plane: &SurfacePlane, u: f64) -> (FieldPoint, FieldVector) {
 
 fn evaluate(
     input: &RefInput,
-    layout: &Layout,
+    layout: &RefLayout,
     x: &[f64],
     cam: &CameraModel,
     obs: &SpaceObservation,
@@ -733,7 +733,7 @@ fn evaluate(
 /// ground hull): the target's point, or the pixel ray on the ground.
 fn footprint(
     input: &RefInput,
-    layout: &Layout,
+    layout: &RefLayout,
     x: &[f64],
     cam: &CameraModel,
     obs: &SpaceObservation,
@@ -785,9 +785,9 @@ fn footprint(
     }
 }
 
-struct Joint<'a> {
+struct Stage<'a> {
     input: &'a RefInput,
-    layout: &'a Layout,
+    layout: &'a RefLayout,
     /// Per reference: `(observation index, first row)` of active observations.
     active: Vec<Vec<(usize, usize)>>,
     kept: Vec<Vec<bool>>,
@@ -802,7 +802,7 @@ struct Joint<'a> {
     dependent: bool,
 }
 
-impl Joint<'_> {
+impl Stage<'_> {
     fn rebuild(&mut self, x: &[f64]) {
         let mut row = 0;
         for r in 0..self.input.references.len() {
@@ -823,7 +823,7 @@ impl Joint<'_> {
     }
 }
 
-impl Problem for Joint<'_> {
+impl Problem for Stage<'_> {
     fn residuals(&self, x: &[f64], changed: Option<usize>, baseline: &[f64]) -> Vec<f64> {
         let mut out = if changed.is_some() {
             baseline.to_vec()
@@ -1275,7 +1275,7 @@ fn rms(v: &[f64]) -> f64 {
 }
 
 /// Starting parameters, or why there are none.
-fn start(input: &RefInput, layout: &Layout) -> Result<Vec<f64>, RefError> {
+fn start(input: &RefInput, layout: &RefLayout) -> Result<Vec<f64>, RefError> {
     let centre_px = [
         f64::from(input.raster.width) / 2.0,
         f64::from(input.raster.height) / 2.0,
@@ -1385,7 +1385,7 @@ fn start(input: &RefInput, layout: &Layout) -> Result<Vec<f64>, RefError> {
     Ok(x)
 }
 
-fn priors(input: &RefInput, layout: &Layout) -> Vec<PriorRow> {
+fn priors(input: &RefInput, layout: &RefLayout) -> Vec<PriorRow> {
     let s = input.settings;
     let mut v = vec![
         PriorRow {
@@ -1473,7 +1473,7 @@ fn priors(input: &RefInput, layout: &Layout) -> Vec<PriorRow> {
     v
 }
 
-fn steps(input: &RefInput, layout: &Layout) -> Vec<f64> {
+fn steps(input: &RefInput, layout: &RefLayout) -> Vec<f64> {
     let mut s = vec![1e-6; layout.len];
     s[3] = 1e-7;
     s[4] = 1e-7;
@@ -1555,8 +1555,8 @@ fn dependent_part(n1: usize, m: &[Vec<f64>]) -> Vec<Vec<f64>> {
 )]
 fn solve_rounds(
     input: &RefInput,
-    layout: &Layout,
-    joint: &mut Joint<'_>,
+    layout: &RefLayout,
+    joint: &mut Stage<'_>,
     x: &mut Vec<f64>,
     steps: &[f64],
     dropped: &mut Vec<(String, String, String)>,
@@ -1604,7 +1604,7 @@ impl From<RefError> for Attempt {
 }
 
 /// The stage's solved planes and uprights with no active observation.
-fn emptied(input: &RefInput, joint: &Joint<'_>) -> Vec<Empty> {
+fn emptied(input: &RefInput, joint: &Stage<'_>) -> Vec<Empty> {
     let mut seen = std::collections::BTreeSet::new();
     for (r, reference) in input.references.iter().enumerate() {
         for &(o, _) in &joint.active[r] {
@@ -1706,7 +1706,7 @@ fn calibrate_once(input: &RefInput) -> Result<RefSolution, Attempt> {
             })
         })
         .collect();
-    let layout = Layout::build(input, &solved);
+    let layout = RefLayout::build(input, &solved);
     let mut notes = Vec::new();
     for (spec, on) in input.solved_planes.iter().zip(&solved) {
         if !on {
@@ -1742,7 +1742,7 @@ fn calibrate_once(input: &RefInput) -> Result<RefSolution, Attempt> {
         .iter()
         .map(|r| vec![true; r.obs.len()])
         .collect();
-    let mut joint = Joint {
+    let mut joint = Stage {
         input,
         layout: &layout,
         active: vec![Vec::new(); n_refs],
@@ -1801,7 +1801,7 @@ fn calibrate_once(input: &RefInput) -> Result<RefSolution, Attempt> {
     let residual_px_rms = rms(&fit.residuals[..obs_rows1]);
     // The dependent planes on the solved cameras.
     let (matrix, budget) = if layout.len > n1 {
-        let mut dep = Joint {
+        let mut dep = Stage {
             input,
             layout: &layout,
             active: vec![Vec::new(); n_refs],
@@ -2100,7 +2100,7 @@ fn calibrate_once(input: &RefInput) -> Result<RefSolution, Attempt> {
     })
 }
 
-fn check_coverage(input: &RefInput, joint: &Joint<'_>) -> Result<(), RefError> {
+fn check_coverage(input: &RefInput, joint: &Stage<'_>) -> Result<(), RefError> {
     for (r, reference) in input.references.iter().enumerate() {
         let rows: usize = joint.active[r]
             .iter()
@@ -2124,8 +2124,8 @@ fn check_coverage(input: &RefInput, joint: &Joint<'_>) -> Result<(), RefError> {
 
 fn reject(
     input: &RefInput,
-    layout: &Layout,
-    joint: &mut Joint<'_>,
+    layout: &RefLayout,
+    joint: &mut Stage<'_>,
     fit: &lm::Fit,
     dropped: &mut Vec<(String, String, String)>,
 ) -> usize {
@@ -2158,7 +2158,7 @@ fn reject(
 type CovarianceParts = (Vec<Vec<f64>>, ErrorModel, Vec<BudgetPart>);
 
 /// The names of the parameters, for messages.
-fn parameter_names(input: &RefInput, layout: &Layout) -> Vec<String> {
+fn parameter_names(input: &RefInput, layout: &RefLayout) -> Vec<String> {
     let mut n: Vec<String> = ["cx", "cy", "cz", "roll", "pitch", "nodal", "cu", "cv"]
         .map(String::from)
         .to_vec();
@@ -2195,7 +2195,7 @@ fn parameter_names(input: &RefInput, layout: &Layout) -> Vec<String> {
 
 /// Why the information of a stage is singular: its parameters with no
 /// information, by name.
-fn singular_detail(input: &RefInput, joint: &Joint<'_>, fit: &lm::Fit) -> String {
+fn singular_detail(input: &RefInput, joint: &Stage<'_>, fit: &lm::Fit) -> String {
     let names = parameter_names(input, joint.layout);
     let free: Vec<usize> = (0..joint.layout.len)
         .filter(|&k| (k < joint.layout.stage1_len) != joint.dependent)
@@ -2220,7 +2220,7 @@ fn singular_detail(input: &RefInput, joint: &Joint<'_>, fit: &lm::Fit) -> String
 /// The sandwich covariance, its error model and its parts by source.
 fn covariance(
     input: &RefInput,
-    joint: &Joint<'_>,
+    joint: &Stage<'_>,
     fit: &lm::Fit,
 ) -> Result<CovarianceParts, RefError> {
     let inverse = lm::information_inverse(&fit.jacobian).ok_or_else(|| {
@@ -2499,8 +2499,8 @@ impl crate::confidence::World for ReferenceWorld<'_> {
 
 impl RefSolution {
     /// The confidence module's view of the solution's parameters.
-    pub fn joint(&self) -> crate::confidence::Joint<'_> {
-        crate::confidence::Joint {
+    pub fn joint(&self) -> crate::confidence::JointCovariance<'_> {
+        crate::confidence::JointCovariance {
             x: &self.x,
             steps: &self.steps,
             covariance: &self.covariance,
