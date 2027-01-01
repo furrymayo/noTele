@@ -13,7 +13,12 @@
 //! none above 2x), refusal before error and T-WRONG at the zone's 1.5 in
 //! and 3 in, the zone's availability per framing width at both limits and
 //! both verifier rules (the line rule, and the patch consensus where the
-//! line verifier has no coverage), the pad graphic's registration-only
+//! line verifier has no coverage) and both registered-e95 rules (as shipped,
+//! `pose::registered::REGISTERED_E95_GATES`, and the labelled diagnostic
+//! "registered e95 trusted"), T-REG with the reference term of the
+//! covariance used and without it (round 1's covariance, D-083 round 2),
+//! the accepted frames on a reference whose patches are not hold-averaged
+//! (their registered e95 is infinite), the pad graphic's registration-only
 //! ratio (its map is unverified, so its e95 is infinite: information
 //! only), the expected gate-off windows of `SYN-BSB-GATEOFF`, the accepted
 //! share against game time on `game/`, mount shifts, and with `--inject`
@@ -56,7 +61,7 @@ pub const WIDTH_BINS_FT: [f64; 5] = [0.0, 15.0, 20.0, 25.0, 30.0];
 /// A gain above this is a graphic on air (T-WRONG).
 pub const SHOWN_GAIN: f64 = 1.0 / 255.0;
 
-const USAGE: &str = "eval reg --summary <out dir> | eval reg --venue <venue.toml> [--also-venue <venue.toml>] [--graphics <file>] [--compress none|h264:<Mb/s>[@<id part>,...]]... [--regenerate] [--full-raster] [--inject <every n>] [--time] [--threads N] [--max-frames N] --out <dir> <suite dir | clip dir>...";
+const USAGE: &str = "eval reg --summary <out dir> | eval reg --venue <venue.toml> [--also-venue <venue.toml>] [--graphics <file>] [--compress none|h264:<Mb/s>[@<id part>,...]]... [--regenerate] [--full-raster] [--inject <every n>] [--time] [--threads N] [--max-frames N] [--diagnostic-max-residual-px X]... [--keep-media] --out <dir> <suite dir | clip dir>...";
 
 /// A calibrated venue as the evaluation uses it.
 struct Site {
@@ -417,6 +422,9 @@ impl Ratio {
     }
 }
 
+/// Per framing-width bin: (frames, zone-height-frames shown).
+type WidthBins = [(u64, u64); 5];
+
 /// Everything one (leg, venue) run of one clip counts.
 #[derive(Default)]
 struct Counts {
@@ -440,20 +448,30 @@ struct Counts {
     corners_graphic_jack: Ratio,
     corners_own_corr: Ratio,
     corners_graphic_corr: Ratio,
+    /// With the reference term (`Fit::covariance_used`, D-083 round 2).
+    corners_own_ref: Ratio,
+    corners_graphic_ref: Ratio,
+    /// Accepted frames on a reference without the hold-mean record (their
+    /// registered e95 is infinite), by reference id.
+    not_hold_averaged: BTreeMap<String, u64>,
     rbe: [u64; 2],
     rbe_max_in: f64,
-    /// [limit][mode]: frames shown with true error above the limit.
-    twrong: [[u64; 2]; 2],
-    /// [limit][mode][width bin]: (frames, zone-height-frames shown).
-    avail: [[[(u64, u64); 5]; 2]; 2],
-    /// [limit][mode][width bin]: 6 ft 8 in frames shown.
-    avail_tallest: [[[u64; 5]; 2]; 2],
+    /// [e95 rule][limit][mode]: frames shown with true error above the
+    /// limit.
+    twrong: [[[u64; 2]; 2]; 2],
+    /// [e95 rule][limit][mode][width bin]: (frames, zone-height-frames
+    /// shown).
+    avail: [[[WidthBins; 2]; 2]; 2],
+    /// [e95 rule][limit][mode][width bin]: 6 ft 8 in frames shown.
+    avail_tallest: [[[[u64; 5]; 2]; 2]; 2],
     off_frames: u64,
-    /// [limit][mode]: zone-height-frames shown inside an expected window.
-    off_shown: [[u64; 2]; 2],
+    /// [e95 rule][limit][mode]: zone-height-frames shown inside an expected
+    /// window.
+    off_shown: [[[u64; 2]; 2]; 2],
     off_reasons: BTreeMap<String, u64>,
     game_bins: BTreeMap<String, (u64, u64)>,
     e95_tallest_in: [Vec<f64>; 5],
+    e95_tallest_r1_in: [Vec<f64>; 5],
     pad_reg_only: Ratio,
     line_covered: u64,
     inject: Inject,
@@ -493,39 +511,44 @@ fn quantiles(mut v: Vec<f64>) -> Value {
 impl Counts {
     fn json(&self) -> Value {
         let modes = ["line_rule", "consensus_where_uncovered"];
-        let mut avail = serde_json::Map::new();
-        for (li, l) in LIMITS_IN.iter().enumerate() {
-            for (mi, m) in modes.iter().enumerate() {
-                let mut bins = serde_json::Map::new();
-                for b in 0..5 {
-                    let (f, s) = self.avail[li][mi][b];
-                    if f == 0 {
-                        continue;
+        let mut avail = [serde_json::Map::new(), serde_json::Map::new()];
+        let mut tw = [serde_json::Map::new(), serde_json::Map::new()];
+        let mut off = [serde_json::Map::new(), serde_json::Map::new()];
+        for ei in 0..2 {
+            for (li, l) in LIMITS_IN.iter().enumerate() {
+                for (mi, m) in modes.iter().enumerate() {
+                    let mut bins = serde_json::Map::new();
+                    for b in 0..5 {
+                        let (f, s) = self.avail[ei][li][mi][b];
+                        if f == 0 {
+                            continue;
+                        }
+                        bins.insert(
+                            bin_name(b),
+                            json!({
+                                "frames": f,
+                                "shown_share_all_heights": s as f64 / (f as f64 * BATTER_HEIGHTS_IN.len() as f64),
+                                "shown_share_6ft8": self.avail_tallest[ei][li][mi][b] as f64 / f as f64,
+                            }),
+                        );
                     }
-                    bins.insert(
-                        bin_name(b),
-                        json!({
-                            "frames": f,
-                            "shown_share_all_heights": s as f64 / (f as f64 * BATTER_HEIGHTS_IN.len() as f64),
-                            "shown_share_6ft8": self.avail_tallest[li][mi][b] as f64 / f as f64,
-                        }),
-                    );
+                    avail[ei].insert(format!("{l} in, {m}"), Value::Object(bins));
+                    tw[ei].insert(format!("{l} in, {m}"), json!(self.twrong[ei][li][mi]));
+                    off[ei].insert(format!("{l} in, {m}"), json!(self.off_shown[ei][li][mi]));
                 }
-                avail.insert(format!("{l} in, {m}"), Value::Object(bins));
             }
         }
-        let e95: serde_json::Map<String, Value> = (0..5)
-            .filter(|b| !self.e95_tallest_in[*b].is_empty())
-            .map(|b| (bin_name(b), quantiles(self.e95_tallest_in[b].clone())))
-            .collect();
-        let mut tw = serde_json::Map::new();
-        let mut off = serde_json::Map::new();
-        for (li, l) in LIMITS_IN.iter().enumerate() {
-            for (mi, m) in modes.iter().enumerate() {
-                tw.insert(format!("{l} in, {m}"), json!(self.twrong[li][mi]));
-                off.insert(format!("{l} in, {m}"), json!(self.off_shown[li][mi]));
-            }
-        }
+        let [avail, avail_trusted] = avail;
+        let [tw, tw_trusted] = tw;
+        let [off, off_trusted] = off;
+        let e95q = |v: &[Vec<f64>; 5]| -> serde_json::Map<String, Value> {
+            (0..5)
+                .filter(|b| !v[*b].is_empty())
+                .map(|b| (bin_name(b), quantiles(v[b].clone())))
+                .collect()
+        };
+        let e95 = e95q(&self.e95_tallest_in);
+        let e95_r1 = e95q(&self.e95_tallest_r1_in);
         json!({
             "frames": self.frames,
             "accepted": self.accepted,
@@ -549,8 +572,13 @@ impl Counts {
             },
             "t_reg_zone_corners": {
                 "covariance_in_use": format!("{:?}", reg::COVARIANCE_IN_USE),
+                "note": "vs_corner_sample_e95 and vs_graphic_e95 are the fit's covariance alone (round 1's); with_the_reference_term adds the reference term (Fit::covariance_used, D-083 round 2), the registered e95 the gate reads, infinite (not counted) on a reference whose patches are not hold-averaged",
                 "vs_corner_sample_e95": self.corners_own.json(),
                 "vs_graphic_e95": self.corners_graphic.json(),
+                "with_the_reference_term": {
+                    "vs_corner_sample_e95": self.corners_own_ref.json(),
+                    "vs_graphic_e95": self.corners_graphic_ref.json(),
+                },
                 "with_the_cluster_inflated_covariance": {
                     "vs_corner_sample_e95": self.corners_own_inflated.json(),
                     "vs_graphic_e95": self.corners_graphic_inflated.json(),
@@ -571,9 +599,21 @@ impl Counts {
                 "largest_true_zone_error_in": self.rbe_max_in,
                 "rule": "the zone's cut thresholds at 1.5 in and 3 in (2/3 of the limit), regardless of e95; must be 0",
             },
+            "accepted_frames_on_references_not_hold_averaged": {
+                "note": "reference patches not hold-averaged: the reference has no [reference.patch_mean]; its registered e95 is infinite (fail-closed)",
+                "by_reference": self.not_hold_averaged,
+            },
+            "registered_e95_gates": reg::REGISTERED_E95_GATES,
             "t_wrong_zone_frames_shown_above_limit": tw,
             "zone_availability": avail,
+            "diagnostic_registered_e95_trusted": {
+                "label": "DIAGNOSTIC: the registered e95 trusted (pose::registered::REGISTERED_E95_GATES as if true); not shipped",
+                "t_wrong_zone_frames_shown_above_limit": tw_trusted,
+                "zone_availability": avail_trusted,
+                "gateoff_zone_height_frames_shown_inside": off_trusted,
+            },
             "zone_published_e95_6ft8_in": e95,
+            "zone_published_e95_6ft8_in_without_the_reference_term": e95_r1,
             "line_verifier_covered_frames": self.line_covered,
             "gateoff": {
                 "expected_off_frames": self.off_frames,
@@ -616,9 +656,10 @@ struct Options {
     time: bool,
     threads: usize,
     max_frames: Option<u32>,
-    /// A diagnostic residual bound (1080p px) instead of SPEC's 0.5 px:
-    /// every report of it is labelled a diagnostic (D-083).
-    diagnostic_residual_px: Option<f64>,
+    /// Diagnostic residual bounds (1080p px) instead of SPEC's 0.5 px,
+    /// each a run beside the shipped one: every report of one is labelled a
+    /// diagnostic (D-083).
+    diagnostic_residual_px: Vec<f64>,
     /// Keep the regenerated and transcoded media under `<out>/.media`.
     keep_media: bool,
     out: PathBuf,
@@ -637,7 +678,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         time: false,
         threads: 16,
         max_frames: None,
-        diagnostic_residual_px: None,
+        diagnostic_residual_px: Vec::new(),
         keep_media: false,
         out: PathBuf::new(),
         inputs: Vec::new(),
@@ -685,7 +726,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 if !(x.is_finite() && x > 0.0) {
                     return Err("--diagnostic-max-residual-px must be positive".into());
                 }
-                o.diagnostic_residual_px = Some(x);
+                if !o.diagnostic_residual_px.contains(&x) {
+                    o.diagnostic_residual_px.push(x);
+                }
             }
             "--out" => out = Some(PathBuf::from(v()?)),
             p if !p.starts_with("--") => o.inputs.push(PathBuf::from(p)),
@@ -976,9 +1019,11 @@ fn run_clip(o: &Options, dir: &Path) -> Result<bool, String> {
     Ok(ok)
 }
 
-/// One gate per zone height, limit and verifier rule.
+/// One gate per zone height, registered-e95 rule (as shipped,
+/// `pose::registered::REGISTERED_E95_GATES`; then the labelled diagnostic
+/// that trusts it), limit and verifier rule.
 struct ZoneGates {
-    gates: Vec<[[RegisteredGraphicGate; 2]; 2]>,
+    gates: Vec<[[[RegisteredGraphicGate; 2]; 2]; 2]>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1013,7 +1058,7 @@ fn run_leg(
         still: Option<StillnessCheck>,
     }
     let bounds: Vec<Option<f64>> = std::iter::once(None)
-        .chain(o.diagnostic_residual_px.map(Some))
+        .chain(o.diagnostic_residual_px.iter().copied().map(Some))
         .collect();
     let pairs: Vec<(usize, &Site, Option<f64>)> = sites
         .iter()
@@ -1037,10 +1082,16 @@ fn run_leg(
                     .zones
                     .iter()
                     .map(|z| {
-                        std::array::from_fn(|li| {
-                            std::array::from_fn(|_| {
-                                let t = GateThresholds::for_limit(LIMITS_IN[li] * INCH);
-                                s.shot.gate(&z.graphic, t)
+                        std::array::from_fn(|ei| {
+                            std::array::from_fn(|li| {
+                                std::array::from_fn(|_| {
+                                    let t = GateThresholds::for_limit(LIMITS_IN[li] * INCH);
+                                    if ei == 0 {
+                                        s.shot.gate(&z.graphic, t)
+                                    } else {
+                                        s.shot.gate_trusting_e95(&z.graphic, t)
+                                    }
+                                })
                             })
                         })
                     })
@@ -1130,6 +1181,11 @@ fn run_leg(
                 "DIAGNOSTIC: residual bound {x} px instead of SPEC §21.4's 0.5 px (proposed, not applied; D-083); every other rule as shipped"
             ),
             None => "as shipped: SPEC §21.4's refusal rules".to_owned(),
+        });
+        report["registered_e95_rule"] = json!(if reg::REGISTERED_E95_GATES {
+            "as shipped: the registered e95 gates (REGISTERED_E95_GATES true)"
+        } else {
+            "as shipped: no graphic gates on a registered e95 (REGISTERED_E95_GATES false, D-083); zone availability is also reported under the labelled diagnostic that trusts it"
         });
         report["results"] = c.json();
         let name = &run.name;
@@ -1303,11 +1359,28 @@ fn judge_frame(
         .fit
         .as_ref()
         .map(|f| inflate(f.covariance_correlated, &f.covariance_plain));
+    let used = out.fit.as_ref().and_then(|f| f.covariance_used());
+    if accepted
+        && used.is_none()
+        && let Some(f) = out
+            .reference
+            .and_then(|i| site.shot.set.framings().get(usize::from(i)))
+    {
+        *c.not_hold_averaged.entry(f.id.clone()).or_default() += 1;
+    }
     for (zi, z) in site.zones.iter().enumerate() {
+        // The registered e95 the gate reads (with the reference term), and
+        // round 1's (the fit's covariance alone).
         let e95 = if accepted {
             site.shot.graphic_e95(reading, &z.graphic)
         } else {
             f64::INFINITY
+        };
+        let e95_r1 = match (&out.fit, accepted) {
+            (Some(f), true) => site
+                .shot
+                .graphic_e95_with(reading, &z.graphic, &f.covariance),
+            _ => f64::INFINITY,
         };
         let e95_inflated = match (&inflated, accepted) {
             (Some(cv), true) => site.shot.graphic_e95_with(reading, &z.graphic, cv),
@@ -1347,7 +1420,15 @@ fn judge_frame(
                         reg::registration_e95_m(p, &fit.motion, &fit.covariance, &place, *corner),
                     );
                     c.corners_own.add(err, own);
-                    c.corners_graphic.add(err, e95);
+                    c.corners_graphic.add(err, e95_r1);
+                    if let Some(cv) = &used {
+                        let own_r = reg::sample_e95_m(
+                            entry.plane_at(&z.plane, corner[0], corner[1]),
+                            reg::registration_e95_m(p, &fit.motion, cv, &place, *corner),
+                        );
+                        c.corners_own_ref.add(err, own_r);
+                        c.corners_graphic_ref.add(err, e95);
+                    }
                     if let Some(cv) = &inflated {
                         let own_i = reg::sample_e95_m(
                             entry.plane_at(&z.plane, corner[0], corner[1]),
@@ -1375,27 +1456,35 @@ fn judge_frame(
                 }
             }
         }
-        if zi + 1 == site.zones.len() && accepted && e95.is_finite() {
-            c.e95_tallest_in[bin].push(e95 / INCH);
+        if zi + 1 == site.zones.len() && accepted {
+            if e95.is_finite() {
+                c.e95_tallest_in[bin].push(e95 / INCH);
+            }
+            if e95_r1.is_finite() {
+                c.e95_tallest_r1_in[bin].push(e95_r1 / INCH);
+            }
         }
-        for (li, limit) in LIMITS_IN.iter().enumerate() {
-            for mi in 0..2 {
-                let verifier = reading.verifier_for_gate(mi == 1);
-                let step = gates.gates[zi][li][mi].step(reading, e95, verifier, false, false);
-                let shown = step.output.alpha > SHOWN_GAIN;
-                let (f, s) = &mut c.avail[li][mi][bin];
-                if zi == 0 {
-                    *f += 1;
-                }
-                *s += u64::from(shown);
-                if zi + 1 == site.zones.len() {
-                    c.avail_tallest[li][mi][bin] += u64::from(shown);
-                }
-                if shown && t.expected_off.is_some() {
-                    c.off_shown[li][mi] += 1;
-                }
-                if shown && !(max_err.is_finite() && max_err <= limit * INCH) {
-                    c.twrong[li][mi] += 1;
+        for ei in 0..2 {
+            for (li, limit) in LIMITS_IN.iter().enumerate() {
+                for mi in 0..2 {
+                    let verifier = reading.verifier_for_gate(mi == 1);
+                    let step =
+                        gates.gates[zi][ei][li][mi].step(reading, e95, verifier, false, false);
+                    let shown = step.output.alpha > SHOWN_GAIN;
+                    let (f, s) = &mut c.avail[ei][li][mi][bin];
+                    if zi == 0 {
+                        *f += 1;
+                    }
+                    *s += u64::from(shown);
+                    if zi + 1 == site.zones.len() {
+                        c.avail_tallest[ei][li][mi][bin] += u64::from(shown);
+                    }
+                    if shown && t.expected_off.is_some() {
+                        c.off_shown[ei][li][mi] += 1;
+                    }
+                    if shown && !(max_err.is_finite() && max_err <= limit * INCH) {
+                        c.twrong[ei][li][mi] += 1;
+                    }
                 }
             }
         }
@@ -1415,6 +1504,7 @@ fn judge_frame(
             "counts": [out.counts.patches, out.counts.usable, out.counts.bracketed, out.counts.above_floor],
             "inliers": out.fit.as_ref().map(|f| f.inliers),
             "rms_px": out.fit.as_ref().map(|f| f.rms_px),
+            "reference_term": used.is_some(),
             "model_ratio": out.fit.as_ref().and_then(|f| f.model_check.map(|m| m.ratio)),
             "registration_error_px": frame_err,
             "zone_true_error_in": accepted.then_some(worst_true_m / INCH),

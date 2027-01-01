@@ -12,7 +12,12 @@
 //! composed camera; per graphic, [`RegisteredGraphicGate`] feeds the core
 //! gate with the registered `e95_m` (the reference's gating map combined
 //! with the registration covariance at every SPEC §8.2 sample,
-//! `pose::registered::graphic_e95_m`), the verifier result and the refusal.
+//! `pose::registered::graphic_e95_m`; the covariance used is the fit's plus
+//! the reference term, infinite without the reference's hold-mean record,
+//! D-083 round 2), the verifier result and the refusal. While
+//! `pose::registered::REGISTERED_E95_GATES` is false the gate reads every
+//! registered e95 as infinite, so no registered graphic fades in
+//! ([`RegisteredStep::note`] says why).
 //!
 //! **Opt-in, and what is drawn.** Nothing on the live loop builds a
 //! `RegisteredShot` unless the render's configuration names a venue and a
@@ -181,20 +186,44 @@ impl RegisteredShot {
     }
 
     /// The gate of `graphic` on this camera, made no looser than its own
-    /// limit.
+    /// limit, gating on the registered e95 only as
+    /// [`reg::REGISTERED_E95_GATES`] says.
     pub fn gate(&self, graphic: &Graphic, thresholds: GateThresholds) -> RegisteredGraphicGate {
         RegisteredGraphicGate {
             gate: Gate::new(graphic_thresholds(graphic, thresholds)),
             revision: self.revision,
+            e95_gates: reg::REGISTERED_E95_GATES,
         }
     }
 
-    /// The graphic's published `e95_m` on an accepted frame (module docs);
-    /// infinite on a refused frame, without samples, or with any sample
-    /// whose map or registration value is not finite.
+    /// [`RegisteredShot::gate`] that trusts the registered e95 whatever
+    /// [`reg::REGISTERED_E95_GATES`] says: for evaluation only (`eval reg`'s
+    /// "diagnostic: registered e95 trusted", every report of it labelled);
+    /// the live path never builds one.
+    pub fn gate_trusting_e95(
+        &self,
+        graphic: &Graphic,
+        thresholds: GateThresholds,
+    ) -> RegisteredGraphicGate {
+        RegisteredGraphicGate {
+            e95_gates: true,
+            ..self.gate(graphic, thresholds)
+        }
+    }
+
+    /// The graphic's published `e95_m` on an accepted frame (module docs)
+    /// with the covariance used (`Fit::covariance_used`: the fit's plus the
+    /// reference term); infinite on a refused frame, on a reference without
+    /// the hold-mean record, without samples, or with any sample whose map
+    /// or registration value is not finite.
     pub fn graphic_e95(&self, reading: &Reading, graphic: &Graphic) -> f64 {
-        match &reading.outcome.fit {
-            Some(fit) => self.graphic_e95_with(reading, graphic, &fit.covariance),
+        match reading
+            .outcome
+            .fit
+            .as_ref()
+            .and_then(|f| f.covariance_used())
+        {
+            Some(cv) => self.graphic_e95_with(reading, graphic, &cv),
             None => f64::INFINITY,
         }
     }
@@ -288,15 +317,25 @@ pub fn surface_samples(graphic: &Graphic) -> Option<(SurfaceRef, Vec<[f64; 2]>)>
 pub struct RegisteredGraphicGate {
     gate: Gate,
     revision: u64,
+    /// Whether the registered e95 is gated on ([`reg::REGISTERED_E95_GATES`]).
+    e95_gates: bool,
 }
+
+/// Why a registered e95 was read as infinite while
+/// [`reg::REGISTERED_E95_GATES`] is false.
+pub const E95_NOT_TRUSTED: &str = "registered e95 not trusted: no graphic gates on it until T-REG's accuracy row passes (D-083; pose::registered::REGISTERED_E95_GATES)";
 
 /// What one registered gate step read and decided.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RegisteredStep {
     pub output: GateOutput,
+    /// The e95 the gate read (infinite while the registered e95 does not
+    /// gate).
     pub e95_m: f64,
     pub confidence: GraphicConfidence,
     pub refusal: Option<RegistrationRefusal>,
+    /// Why the gate read the e95 as infinite ([`E95_NOT_TRUSTED`]).
+    pub note: Option<&'static str>,
 }
 
 impl RegisteredGraphicGate {
@@ -307,7 +346,8 @@ impl RegisteredGraphicGate {
     /// Steps the gate on one frame's reading with the graphic's `e95_m`
     /// ([`RegisteredShot::graphic_e95`]) and the verifier result the shot
     /// chose ([`Reading::verifier_for_gate`]). A refused frame cuts on the
-    /// frame (no coasting on prediction).
+    /// frame (no coasting on prediction). While the registered e95 does not
+    /// gate, `e95_m` is read as infinite.
     pub fn step(
         &mut self,
         reading: &Reading,
@@ -318,6 +358,11 @@ impl RegisteredGraphicGate {
     ) -> RegisteredStep {
         let o = &reading.outcome;
         let refusal = o.refusal;
+        let (e95_m, note) = if self.e95_gates {
+            (e95_m, None)
+        } else {
+            (f64::INFINITY, Some(E95_NOT_TRUSTED))
+        };
         let source = match (refusal, o.reference) {
             (None, Some(reference)) => Some(PoseSource::Registered {
                 calibration_revision: self.revision,
@@ -345,6 +390,7 @@ impl RegisteredGraphicGate {
             e95_m,
             confidence,
             refusal,
+            note,
         }
     }
 }
@@ -380,6 +426,7 @@ mod tests {
         let mut g = RegisteredGraphicGate {
             gate: Gate::new(GateThresholds::for_limit(0.0762)),
             revision: 9,
+            e95_gates: true,
         };
         let mut out = None;
         for _ in 0..n {
@@ -402,6 +449,34 @@ mod tests {
         // Where the line verifier has coverage and passes, it fades in.
         let out = run(&reading(None, Some(1.0)), CONSENSUS_VERIFIES, 60);
         assert!(out.alpha > 0.99, "{out:?}");
+    }
+
+    #[test]
+    fn while_the_registered_e95_does_not_gate_no_registered_graphic_fades_in() {
+        // D-083 round 2: shipped fail-closed until T-REG passes.
+        const { assert!(!reg::REGISTERED_E95_GATES) };
+        let r = reading(None, Some(1.0));
+        let mut shipped = RegisteredGraphicGate {
+            gate: Gate::new(GateThresholds::for_limit(0.0762)),
+            revision: 9,
+            e95_gates: reg::REGISTERED_E95_GATES,
+        };
+        let mut trusted = RegisteredGraphicGate {
+            e95_gates: true,
+            ..shipped.clone()
+        };
+        let (mut a, mut b) = (None, None);
+        // A good sequence: accepted, the line verifier passing, a tiny e95.
+        for _ in 0..60 {
+            a = Some(shipped.step(&r, 0.001, Some(1.0), false, false));
+            b = Some(trusted.step(&r, 0.001, Some(1.0), false, false));
+        }
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.output.alpha, 0.0, "{a:?}");
+        assert_eq!(a.e95_m, f64::INFINITY);
+        assert_eq!(a.note, Some(E95_NOT_TRUSTED));
+        assert!(b.output.alpha > 0.99, "{b:?}");
+        assert_eq!((b.e95_m, b.note), (0.001, None));
     }
 
     #[test]
@@ -428,6 +503,7 @@ mod tests {
         let mut g = RegisteredGraphicGate {
             gate: Gate::new(GateThresholds::for_limit(0.0762)),
             revision: 9,
+            e95_gates: true,
         };
         let s = g.step(
             &reading(Some(RegistrationRefusal::NccFloor), None),

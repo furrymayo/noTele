@@ -649,3 +649,178 @@ fn an_edge_patch_does_not_pull_the_fit_along_its_edge() {
     let rot = info_shape([1.0, 0.99, 1.0]);
     assert!((rot[0] + rot[2] - 2.0).abs() < 1e-12);
 }
+
+// ----- the reference term (D-083 review round 2) ---------------------------
+
+/// Lower Cholesky factor of a symmetric positive definite matrix.
+fn cholesky(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = a.len();
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let s: f64 = (0..j).map(|k| l[i][k] * l[j][k]).sum();
+            if i == j {
+                l[i][j] = (a[i][i] - s).max(0.0).sqrt();
+            } else {
+                l[i][j] = (a[i][j] - s) / l[j][j];
+            }
+        }
+    }
+    l
+}
+
+/// χ² with 4 degrees of freedom at 95 %.
+const CHI2_4_95: f64 = 9.487_729;
+
+/// Per draw: a new reference whose stored patches are displaced by a field
+/// drawn at `sigma` px per axis, correlated by `exp(-d²/(2 L²))`, and whose
+/// coordinates are off by a motion drawn from `motion`; a frame registered
+/// against it with 0.05 px of matching noise. Returns the share of draws
+/// whose motion error is inside the 95 % ellipsoid of each covariance:
+/// [used, used without Σ_motion, used without Σ_patch, the fit's alone].
+fn reference_term_coverage(sigma: f64, motion: [[f64; 4]; 4], draws: u32) -> [f64; 4] {
+    let r = reference();
+    let pts = grid(8, 5);
+    let n = pts.len();
+    let corr: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| {
+                    let d = pts[i].distance(pts[j]);
+                    (-(d * d) / (2.0 * CORRELATION_PX * CORRELATION_PX)).exp()
+                        + if i == j { 1e-9 } else { 0.0 }
+                })
+                .collect()
+        })
+        .collect();
+    let l = cholesky(&corr);
+    let pm = PatchMean {
+        frames: 41,
+        dropped: 0,
+        patch_sigma_px: sigma,
+        motion_covariance: motion,
+        note: String::new(),
+    };
+    let t = truth_motion();
+    let mut rng = SplitMix64::new(29);
+    let mut hits = [0u32; 4];
+    for _ in 0..draws {
+        let z: Vec<[f64; 2]> = (0..n).map(|_| [gauss(&mut rng), gauss(&mut rng)]).collect();
+        let field: Vec<[f64; 2]> = (0..n)
+            .map(|i| {
+                let mut e = [0.0; 2];
+                for (k, zk) in z.iter().enumerate().take(i + 1) {
+                    e[0] += l[i][k] * zk[0] * sigma;
+                    e[1] += l[i][k] * zk[1] * sigma;
+                }
+                e
+            })
+            .collect();
+        let eps: [f64; 4] = std::array::from_fn(|k| motion[k][k].sqrt() * gauss(&mut rng));
+        let total = ReferenceMotion::from_params(std::array::from_fn(|k| t.params()[k] + eps[k]));
+        // A stored patch at `q` shows the content at `q + δ`: the match finds
+        // that content's frame position.
+        let c: Vec<Correspondence> = pts
+            .iter()
+            .zip(&field)
+            .filter_map(|(q, e)| {
+                let p = warp(&r, &total, ImagePoint::new(q.u + e[0], q.v + e[1]))?;
+                Some(Correspondence {
+                    reference_px: *q,
+                    frame_px: ImagePoint::new(
+                        p.u + 0.05 * gauss(&mut rng),
+                        p.v + 0.05 * gauss(&mut rng),
+                    ),
+                    ncc: 0.9,
+                    info: ISOTROPIC,
+                })
+            })
+            .collect();
+        let f = fit_with_reference(&r, &c, t, RASTER, 1.0, Some(&pm)).unwrap();
+        let d: [f64; 4] = std::array::from_fn(|k| f.motion.params()[k] - t.params()[k]);
+        let used = f.covariance_used().unwrap();
+        let reference = f.covariance_reference.unwrap();
+        let no_motion: [[f64; 4]; 4] =
+            std::array::from_fn(|i| std::array::from_fn(|j| used[i][j] - motion[i][j]));
+        let no_patch: [[f64; 4]; 4] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| f.covariance[i][j] + motion[i][j] + 0.0 * reference[i][j])
+        });
+        for (k, cv) in [used, no_motion, no_patch, f.covariance].iter().enumerate() {
+            hits[k] += u32::from(chi2(cv, d) <= CHI2_4_95);
+        }
+    }
+    hits.map(|h| f64::from(h) / f64::from(draws))
+}
+
+fn motion_of_px(pan_tilt_px: f64, roll_zoom: f64) -> [[f64; 4]; 4] {
+    let f = reference().pose.ptz.focal_px;
+    let mut m = [[0.0; 4]; 4];
+    m[0][0] = (pan_tilt_px / f).powi(2);
+    m[1][1] = (pan_tilt_px / f).powi(2);
+    m[2][2] = roll_zoom.powi(2);
+    m[3][3] = roll_zoom.powi(2);
+    m
+}
+
+#[test]
+fn the_reference_term_covers_a_fixed_displacement_field_of_the_stored_patches() {
+    // Patch-dominated: a 0.3 px field of the stored patches, 0.05 px of
+    // common-mode motion. Covered at the stated sigma; without Σ_patch not.
+    let [used, _, no_patch, alone] = reference_term_coverage(0.3, motion_of_px(0.05, 1e-5), 400);
+    assert!(
+        used >= 0.95,
+        "patch-dominated, with the reference term: {used}"
+    );
+    assert!(
+        no_patch < 0.95,
+        "patch-dominated, without Σ_patch: {no_patch}"
+    );
+    assert!(
+        alone < 0.9,
+        "patch-dominated, the fit's covariance alone: {alone}"
+    );
+    // Motion-dominated: 0.3 px of common-mode pan and tilt (1e-4 roll and
+    // ln zoom), a 0.1 px field. Without Σ_motion not covered.
+    let [used, no_motion, _, alone] = reference_term_coverage(0.1, motion_of_px(0.3, 1e-4), 400);
+    assert!(
+        used >= 0.95,
+        "motion-dominated, with the reference term: {used}"
+    );
+    assert!(
+        no_motion < 0.5,
+        "motion-dominated, without Σ_motion: {no_motion}"
+    );
+    assert!(
+        alone < 0.5,
+        "motion-dominated, the fit's covariance alone: {alone}"
+    );
+}
+
+#[test]
+fn a_reference_without_the_hold_mean_record_has_no_covariance_used() {
+    let r = reference();
+    let t = truth_motion();
+    let mut rng = SplitMix64::new(31);
+    let c = matches(&r, &t, &grid(8, 6), 0.1, &mut rng);
+    let f = fit(&r, &c, t, RASTER, 1.0).unwrap();
+    assert_eq!(f.covariance_reference, None);
+    assert_eq!(f.covariance_used(), None);
+    // With the record (zero sigma and motion) it is the fit's own.
+    let pm = PatchMean {
+        frames: 30,
+        dropped: 0,
+        patch_sigma_px: 0.0,
+        motion_covariance: [[0.0; 4]; 4],
+        note: String::new(),
+    };
+    let g = fit_with_reference(&r, &c, t, RASTER, 1.0, Some(&pm)).unwrap();
+    assert_eq!(g.motion, f.motion);
+    assert_eq!(g.covariance, f.covariance);
+    assert_eq!(g.covariance_used(), Some(f.covariance));
+}
+
+#[test]
+fn registered_e95_does_not_gate_until_t_reg_passes() {
+    // D-083 round 2: built fail-closed; the sweep decides.
+    const { assert!(!REGISTERED_E95_GATES) };
+}

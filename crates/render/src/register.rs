@@ -66,7 +66,7 @@ use notele_core::geometry::{ImagePoint, ImageSize};
 use notele_core::pose::registered::{
     self as reg, Correspondence, Fit, MatchCounts, ReferenceMotion, RegistrationRefusal,
 };
-use notele_core::venue::file::{ReferenceEntry, VenueFile};
+use notele_core::venue::file::{PatchMean, ReferenceEntry, VenueFile};
 
 use crate::stillness::{MatteView, bilinear, raster_valid};
 
@@ -286,6 +286,10 @@ pub struct RefFraming {
     pub lens_certified: bool,
     pub lens_note: String,
     pub patches: Vec<RefPatch>,
+    /// The venue's hold-mean record of the patches (D-083 round 2): the
+    /// reference term of the registered covariance; `None` gives an
+    /// infinite registered e95.
+    pub patch_mean: Option<PatchMean>,
     /// The calibrated camera at each pyramid level (level 0 = `camera`).
     level_cameras: Vec<CameraModel>,
     /// Stage-1 and stage-0 patch choices (indices into `patches`).
@@ -450,6 +454,7 @@ impl ReferenceSet {
                 lens_certified: r.lens_certified,
                 lens_note: r.lens_note.clone(),
                 patches,
+                patch_mean: r.patch_mean.clone(),
                 level_cameras,
                 track_pick,
                 reacquire_pick,
@@ -518,6 +523,12 @@ impl ReferenceSet {
                 f64::from(u8::from(r.lens_certified)),
             ] {
                 f(x);
+            }
+            if let Some(m) = &r.patch_mean {
+                f(m.patch_sigma_px);
+                for v in m.motion_covariance.iter().flatten() {
+                    f(*v);
+                }
             }
             for p in &r.patches {
                 f(p.u);
@@ -1040,12 +1051,13 @@ impl Registrar {
         }
         let start = self.coarse(pyr, r, start, TRACK_RADIUS_PX).unwrap_or(start);
         let meas = self.fine(pyr, matte, r, &start);
-        let fit = reg::fit(
+        let fit = reg::fit_with_reference(
             &r.camera,
             &meas.matches,
             start,
             self.set.raster,
             self.set.px_scale,
+            r.patch_mean.as_ref(),
         );
         let refusal = reg::judge_with(
             &meas.counts,

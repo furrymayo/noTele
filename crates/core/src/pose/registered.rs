@@ -33,7 +33,16 @@
 //!   one (the mount attitude is re-expressed, see [`compose`]).
 //! - **Error** ([`registration_e95_m`], [`sample_e95_m`]): the motion
 //!   covariance propagated to any surface sample as an in-surface 2D e95
-//!   (D-054's rule), combined with the reference's map value.
+//!   (D-054's rule), combined with the reference's map value. The
+//!   covariance used ([`Fit::covariance_used`], D-083 review round 2) is the
+//!   fit's ([`Fit::covariance`]) plus a **reference term** for what the
+//!   frame's residuals cannot see: the stored patches' own remaining
+//!   displacement and the common-mode error of the reference, both measured
+//!   at calibration from the hold ([`Fit::covariance_reference`],
+//!   `venue::file::PatchMean`). A reference without that record has no
+//!   covariance used: its registered e95 is infinite (fail-closed). Whether
+//!   any graphic may gate on a registered e95 at all is
+//!   [`REGISTERED_E95_GATES`].
 //!
 //! Nothing here stores or changes a reference: every function takes the
 //! reference camera by shared reference and returns new values (SPEC §18,
@@ -47,6 +56,7 @@ use crate::camera::{CameraModel, MountAttitude, Projection};
 use crate::confidence::R95;
 use crate::gate::fixed::FIXED_E95_SAFETY;
 use crate::geometry::{FieldPoint, ImagePoint, ImageSize, NormalisedPoint, Rotation};
+use crate::venue::file::PatchMean;
 
 /// Fewer inlier patches than this and the frame is refused (SPEC §21.4).
 pub const MIN_INLIERS: usize = 16;
@@ -102,6 +112,11 @@ pub const CLUSTER_BLOCK_PX: f64 = 240.0;
 pub const CORRELATION_PX: f64 = 200.0;
 /// Gauss-Newton iterations of the 4-parameter fit at most.
 pub const MAX_ITERATIONS: u32 = 40;
+/// Whether any graphic may gate on a registered e95; false until T-REG's
+/// accuracy row passes on the synthetic sweep (D-083). While false the
+/// registered graphic gate reads every registered e95 as infinite (a
+/// registered graphic never fades in) and says why.
+pub const REGISTERED_E95_GATES: bool = false;
 
 /// The motion of a frame against one reference (module docs): a rotation
 /// vector about the reference camera's axes (right `+x`, down `+y`,
@@ -374,6 +389,14 @@ pub struct Fit {
     pub covariance_jackknife: Option<[[f64; 4]; 4]>,
     /// The correlated-error sandwich ([`CovarianceKind::PlainInflatedToCorrelated`]).
     pub covariance_correlated: Option<[[f64; 4]; 4]>,
+    /// The reference term (D-083 review round 2): `Σ_motion + Σ_patch`, the
+    /// reference's common-mode `motion_covariance` and its stored patches'
+    /// remaining displacement `A⁻¹ Jᵀ W C W J A⁻¹` over this fit's inliers
+    /// (`C` the 2 x 2 blocks `σ² exp(-d²/(2 L²)) I₂`, `σ` the reference's
+    /// `patch_sigma_px` times the focal ratio, `d` the two matches' frame
+    /// distance, `L` = [`CORRELATION_PX`]). `None` when the reference has no
+    /// hold-mean record ([`fit_with_reference`]).
+    pub covariance_reference: Option<[[f64; 4]; 4]>,
     /// Residual sigma `s` of the plain covariance, 1080p-equivalent px.
     pub sigma_px: f64,
     /// Per correspondence: an inlier of the fit.
@@ -387,6 +410,17 @@ pub struct Fit {
     pub rms_px: f64,
     pub iterations: u32,
     pub model_check: Option<ModelCheck>,
+}
+
+impl Fit {
+    /// The covariance the registered e95 uses: [`Fit::covariance`] plus
+    /// [`Fit::covariance_reference`]; `None` (an infinite e95) without the
+    /// reference term.
+    pub fn covariance_used(&self) -> Option<[[f64; 4]; 4]> {
+        self.covariance_reference.map(|r| {
+            std::array::from_fn(|i| std::array::from_fn(|j| self.covariance[i][j] + r[i][j]))
+        })
+    }
 }
 
 /// Which covariance [`Fit::covariance`] is (D-083: decided on T-REG's
@@ -550,13 +584,28 @@ pub fn quadrant(raster: ImageSize, p: ImagePoint) -> usize {
 /// above [`MIN_INLIER_NCC`], from `seed`. `raster` is the frame's raster
 /// (quadrants), `px_scale` its 1080p-equivalent pixels per raster pixel.
 /// `None` when fewer than 3 correspondences can be used or the normal
-/// equations are singular.
+/// equations are singular. Without a reference's hold-mean record: its
+/// [`Fit::covariance_reference`] is `None` ([`fit_with_reference`]).
 pub fn fit(
     reference: &CameraModel,
     matches: &[Correspondence],
     seed: ReferenceMotion,
     raster: ImageSize,
     px_scale: f64,
+) -> Option<Fit> {
+    fit_with_reference(reference, matches, seed, raster, px_scale, None)
+}
+
+/// [`fit`] against a reference whose stored patches carry the hold-mean
+/// record `patch_mean` (the venue's `[reference.patch_mean]`): the fit is
+/// the same; [`Fit::covariance_reference`] is computed from the record.
+pub fn fit_with_reference(
+    reference: &CameraModel,
+    matches: &[Correspondence],
+    seed: ReferenceMotion,
+    raster: ImageSize,
+    px_scale: f64,
+    patch_mean: Option<&PatchMean>,
 ) -> Option<Fit> {
     let n = matches.len();
     let rays: Vec<Option<[f64; 3]>> = matches
@@ -739,6 +788,11 @@ pub fn fit(
         CovarianceKind::Plain => covariance_plain,
     };
     let motion = ReferenceMotion::from_params(p);
+    let covariance_reference = patch_mean.map(|pm| {
+        let sigma = pm.patch_sigma_px * motion.focal_ratio();
+        let sp = reference_patches(&inv, &jac, &w, &wm, matches, px_scale, sigma);
+        std::array::from_fn(|i| std::array::from_fn(|j| sp[i][j] + pm.motion_covariance[i][j]))
+    });
     let model_check = model_check(
         reference, &rays, matches, &wm, &inlier, &w, &motion, px_scale,
     );
@@ -749,6 +803,7 @@ pub fn fit(
         covariance_cluster,
         covariance_jackknife,
         covariance_correlated,
+        covariance_reference,
         sigma_px: s2.sqrt() * px_scale,
         inlier,
         residual_px,
@@ -950,6 +1005,65 @@ fn correlated(
         }
     }
     Some(out)
+}
+
+/// `Σ_patch = A⁻¹ (Σ_ij w_i w_j ρ_ij G_i G_jᵀ) A⁻¹ σ²` (the reference
+/// term's patch part, [`Fit::covariance_reference`]): `G_i = J_iᵀ U_i` maps a
+/// raw displacement of match `i`'s frame position through its whitening
+/// `U_i` and whitened Jacobian rows `J_i` into the parameters; `ρ_ij =
+/// exp(-d_ij²/(2 L²))` over the frame distance, `L` = [`CORRELATION_PX`];
+/// `sigma_px` in 1080p-equivalent px.
+fn reference_patches(
+    inv: &[[f64; 4]; 4],
+    jac: &[Option<[[f64; 4]; 2]>],
+    w: &[f64],
+    wm: &[[[f64; 2]; 2]],
+    matches: &[Correspondence],
+    px_scale: f64,
+    sigma_px: f64,
+) -> [[f64; 4]; 4] {
+    let l = CORRELATION_PX / px_scale;
+    let s2 = (sigma_px / px_scale).powi(2);
+    let g: Vec<Option<[[f64; 2]; 4]>> = (0..matches.len())
+        .map(|i| {
+            let j = jac[i]?;
+            (w[i] > 0.0).then(|| {
+                let u = &wm[i];
+                std::array::from_fn(|k| {
+                    std::array::from_fn(|c| (0..2).map(|r| j[r][k] * u[r][c]).sum())
+                })
+            })
+        })
+        .collect();
+    let mut b = [[0.0; 4]; 4];
+    for (i, gi) in g.iter().enumerate() {
+        let Some(gi) = gi else { continue };
+        for (j, gj) in g.iter().enumerate() {
+            let Some(gj) = gj else { continue };
+            let d = matches[i].frame_px.distance(matches[j].frame_px);
+            let rho = (-(d * d) / (2.0 * l * l)).exp();
+            if rho < 1e-6 {
+                continue;
+            }
+            let k = w[i] * w[j] * rho;
+            for p in 0..4 {
+                for q in 0..4 {
+                    b[p][q] += k * (gi[p][0] * gj[q][0] + gi[p][1] * gj[q][1]);
+                }
+            }
+        }
+    }
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let mut v = 0.0;
+            for k in 0..4 {
+                for m in 0..4 {
+                    v += inv[i][k] * b[k][m] * inv[m][j];
+                }
+            }
+            s2 * v
+        })
+    })
 }
 
 /// Undistorted pixels of a frame pixel for a frame camera of focal `focal`
