@@ -2664,15 +2664,16 @@ Zone top of a 6 ft 4 in batter before the 1.5 factor, range over six head positi
 | 30 ft | 0.5 px | 0.37 to 0.65 | 0.14 to 0.15 | 0.21 to 0.23 |
 | 30 ft | 1.26 px | 0.56 to 1.03 | 0.34 to 0.38 | 0.53 to 0.57 (within 25 %) |
 
-Every per-feature cell is below the table by 1.5 to 3.5x (outside ±25 %); explained in D-082 (m). The rendered venues' zone top at their reference widths: 0.5 px 0.11 to 0.16 in (28.8 ft), 0.087 to 0.133 in (19.2 ft); 1.26 px 0.25 to 0.38 in and 0.21 to 0.31 in.
+Every per-feature cell is below the table by 1.5 to 3.5x (outside ±25 %); explained in D-082 (m). The rendered venues' zone top at their reference widths (R3's matrix at de9484c, no injection, published e95 / 1.5, the same for 6 ft 4 in and 6 ft 8 in): 0.5 px 0.156 to 0.238 in (28.8 ft), 0.141 to 0.221 in (19.2 ft); 1.26 px 0.384 to 0.566 in and 0.347 to 0.527 in: at or above the per-marking grouping except the 28.8 ft references' low ends, and below the table except the tops at 1.26 px (0.50 to 0.53 in inside the 20 ft row, 0.56 to 0.57 in at the 30 ft row's lower bound; D-082 (m)). Before R3: 0.11 to 0.16, 0.087 to 0.133, 0.25 to 0.38 and 0.21 to 0.31 in (superseded). `eval zone-plan` rerun at the r4 code: the table above unchanged.
 
 ### Availability per framing width (no injection; published e95 of the zone for a 6 ft 8 in batter, the worst of §11.2a's heights)
+*At ca2445d, superseded by R3 (the "Review update R3" section below has the current values: at 1.26 px the zone shows at 1.5 in on none of the 36 references, at 3 in on all).*
 - **0.5 px:** 28.8 ft references 0.162 to 0.244 in, 19.2 ft 0.131 to 0.199 in: **the zone shows at 1.5 in and at 3 in on every reference of every venue**, for every batter height 5 ft to 6 ft 8 in.
 - **1.26 px:** 28.8 ft 0.379 to 0.576 in, 19.2 ft 0.310 to 0.467 in: **at 3 in it shows everywhere; at 1.5 in the 28.8 ft references of v01, v06 and the stand-in do not show** (0.50 to 0.58 in, above 0.5 in), the rest show.
-- Logos at the sport's 3 in: the pad logo shows on v01 and v07 at 0.5 px (0.44 to 0.54 in) and on v01's L-wide at 1.26 px, elsewhere it is above the show threshold (1.45 to 3.7 in) or out of frame; the slope logo never shows (1.56 to 7.1 in). No reference was lens-uncertified.
+- Logos at the sport's 3 in *(before R2's fail-closed plane maps; superseded)*: the pad logo showed on v01 and v07 at 0.5 px (0.44 to 0.54 in) and on v01's L-wide at 1.26 px, elsewhere above the show threshold (1.45 to 3.7 in) or out of frame; the slope logo never showed (1.56 to 7.1 in). **At R3 (de9484c), 360 reference rows:** the pad logo is "never shown: its plane map is unverified" on 330 and not in frame on 30; the slope logo unverified on 261, never shown with a sample outside the evidenced region (no slope map) on 59, not in frame on 40. No reference was lens-uncertified (360 of 360 certified).
 
 ### Error budget
-No flag: at the zone's top corners the marking bias is a median 79 % of the variance (up to 94 %), the plane-feature observations 12 % (up to 31 %), the per-sample noise 5 % (up to 23 %); every nuisance group at most 0.3 %; each prior under 1.5 %.
+*R3's numbers (de9484c; D-082 (n), recomputed from every matrix calibration report):* no flag on any of the 99 calibrations (90 cells, 9 pad-independence runs); at the zone's top corners (792 points) the marking bias is a median 92.5 % of the variance (62.0 % to 98.6 %), the per-sample noise 3.8 % (up to 10.6 %), the plane-feature observations 2.2 % (up to 31.9 %); the largest nuisance group at most 0.18 %; each prior at most 0.75 %. *Before R3 (superseded):* marking bias median 79 % (up to 94 %), plane features 12 % (up to 31 %), noise 5 % (up to 23 %), nuisances at most 0.3 %, priors under 1.5 %.
 
 ### References under light and motion (a statement for MB-04r; `eval ref-light`, truth motion, the stand-in's stored patches)
 - OPCAM time since the references, levels 0 to 4: mean share of patches at NCC >= 0.5 0.886 (0 h), 0.885 (0.5 h), 0.829 (1.5 h), 0.810 (2.5 h), 0.839 (3.0 h); 100 % of frames keep >= 16 in >= 3 quadrants.
@@ -2684,12 +2685,13 @@ No flag: at the zone's top corners the marking bias is a median 79 % of the vari
 1. MB-03a's `box_family` gives both batter's boxes the -y box's offsets (the realised stripes are right, `box_offsets_m` is not).
 2. The SYN-BSB clips do not record the chalk width the generator drew; calibrating with the book's 2.5 in on 2 or 3 in chalk fails T-CONFCAL; the RUNBOOK now says to measure it.
 3. At 1.26 px D-049's outlier rule sometimes rejects every back-slope observation (7 cells).
-4. Pad maps (v02, v05, v06, v07) and back-slope maps (v07) are not honest yet; cause not established.
+4. *(At ca2445d; superseded by R3: the pad passes in every matrix cell and the back slope wherever solved.)* Pad maps (v02, v05, v06, v07) and back-slope maps (v07) were not honest with per-reference clusters; with R3's one cluster per marking they pass. The maps stay written `verified = false` (fail-closed): R3's pass does not flip the marker; that needs a later card's DECISIONS entry.
 5. What the optional priors buy is small on a generated venue (pad distance se 0.0466 to 0.0455 m with a 0.05 m prior; tilt 0.094 to 0.093 degree with 0.5 degree; zone 0.1375 to 0.1367 in with a 1 cm pole).
 
 ### Tests and gates
 - `cargo test -p notele-core venue::` 97 passed (31 s); `confidence::` 6 passed (4 s); `golden` 10 passed; `schema1_venue` 1 passed; full `cargo test -p notele-core` 368 passed, 2 ignored (29 s). New: `venue::reference::tests` (5: the joint solve recovers a generated venue with no prior, a dependent plane leaves the cameras and the zone map bit-identical, what each prior buys, nuisance offsets in the budget, a too-small reference refused by name), `confidence::tests` (6, including map honesty against generated truth: floor 3 396 of 3 396 nodes, zone plane 81 of 81), schema 3 (2).
 - `cargo test -p notele-render` 65 passed, 41 ignored (2 s).
+- Review r4 adds one core and one tools test (the uncertified reference; "Review update r4" below): `venue::` 100 passed, `calibrate::` 46 passed, 1 ignored.
 - `cargo test -p notele-tools -- calibrate:: annotate::` 104 passed, 1 ignored (137 s); full `cargo test -p notele-tools` 397 passed, 9 ignored (186 s; 390 at c78fa8d). New: metadata (2, pinning the shipped file), recording (3), curves (2); `plan_check` is `#[ignore]`d (run: `cargo test -p notele-tools --release -- --ignored plan_check`, or `eval zone-plan`, 7 s).
 - `lint-types` foreign_geometry_types 0, `lint-sport` 0, `lint-crates` 0, `lint-licences` 0 (on the committed tree); hygiene OK; clippy clean; ci-local: see the card's report.
 
@@ -2701,7 +2703,7 @@ No flag: at the zone's top corners the marking bias is a median 79 % of the vari
 ### NOT proven / not done
 - Nothing real: the deployment clips' rows (T-ACC-REAL, T-CONFCAL on `REAL-ANN-BSB`) are pending.
 - No rendered cross-check of a distortion or nodal offset (the generator can render a nodal offset, but the pre-game recipe has no single-clip path).
-- The pad and back-slope maps' honesty on v02, v05, v06, v07; v04's ground maps at 1.26 px.
+- *(Superseded by R3: the pad and back-slope maps on v02, v05, v06, v07 and v04's ground maps at 1.26 px now pass.)* Not proven: the pad and back-slope maps' honesty on any real venue; their `verified` marker stays false until a later card decides.
 - The annotation page for feature curves (MB-06); `annotate simulate` places what the court snap refuses at truth plus 0.3 px, which a person's clicks may not match.
 - The planning table is not reproduced within ±25 %.
 
@@ -2823,5 +2825,13 @@ pad independence: PASS on every venue
 - **Accept classes:** ground PASS in every cell (worst 0.74x), zone height PASS in every cell (worst 0.59x). Pad PASS everywhere (worst 0.90x); back slope PASS wherever solved (worst 0.68x; not solved in 7 cells at 1.26 px, shown `-`). Pad independence PASS on all venues (relative change 0).
 - Clusters 49 to 63 per calibration (167 to 216 before); between sigma 0.42 to 0.61 px (0.5 px injected), 1.02 to 1.56 px (1.26 px). v04 seed-104: between 1.331 px, ground 100 % (0.40x).
 - **Availability** (zone, 6 ft 8 in batter, no injection), before -> after: 0.5 px: 28.8 ft 0.162-0.244 -> 0.234-0.358 in, 19.2 ft 0.131-0.199 -> 0.211-0.332 in, shows at 1.5 in and 3 in on all 36 references both times; 1.26 px: 28.8 ft 0.379-0.576 -> 0.577-0.848 in, 19.2 ft 0.310-0.467 -> 0.520-0.791 in; at 1.5 in 30 of 36 -> 0 of 36 references show; at 3 in 36 of 36 both times.
-- **Error budget:** no flag; at the zone top the marking bias is a median 93 % (up to 98 %), per-sample noise 3 %, plane features 2 %, every nuisance at most 0.1 %.
+- **Error budget:** no flag; at the zone top the marking bias is a median 92.5 % (up to 98.6 %), per-sample noise 3.8 % (up to 10.6 %), plane features 2.2 % (up to 31.9 %), the largest nuisance group at most 0.18 % (corrected in review r4 from the matrix-r3 JSON; this line said "per-sample noise 3 %, plane features 2 %, every nuisance at most 0.1 %").
 - The stand-in Prove again: calibrate exit 0 (51 clusters, between 0.064 px), eval confcal exit 0, every class 100 % (zone worst 0.60x); zone published 0.064 to 0.092 in, shows at 1.5 in and 3 in.
+
+### Review update r4: an uncertified reference fails closed (F1), R3's numbers (F2)
+- **F1 (D-082 (j)):** `ReferenceEntry::floor_gating_map`, `plane_gating_map`, `floor_at`, `plane_at`, `floor_graphic_e95_m`, `plane_graphic_e95_m` are `None` or infinite when `lens_certified = false` (a plane's unverified map stays `None` through its marker); the maps are still written, as diagnostics. `eval confcal --pose registered` reads the zone and logo maps through them (`reference_availability`); its truth judging reads the raw maps. The calibrate branch is `certify_reference_lens`.
+- **Tests:** core `venue::file::tests::an_uncertified_reference_fails_closed_on_every_gating_map`; tools `calibrate::reference_lens_tests::an_uncertified_reference_is_written_refused_and_never_gates` (the render's uncertifiable lens, `k1 = -0.5` at 2 050 px: note `LENS UNCERTIFIED: ground image certificate fails at focal ratio 0.85; ground image certificate fails at focal ratio 1`, `lens_certified = false` in the written venue, every zone verdict at 1.5 in and 3 in `unavailable: <note>`, `published_e95_in` null; a certified control shows). `cargo test --locked -p notele-core -- venue::` 100 passed (99 before); `-- confidence::` 6 passed; `cargo test --locked -p notele-tools -- calibrate::` 46 passed, 1 ignored (45 before).
+- **RED:** with the accessors' `lens_certified` guard removed both tests fail (the tools test at its accessor asserts; with those skipped, at the availability rows: 0.118 in published for the uncertified reference); restored, both pass.
+- **Certified output unchanged:** two R3 matrix cells rerun at the r4 code (`scripts/bsb-confcal-matrix.sh --cell`, v01 1.26 px none and v04 0.5 px all, release): `venue.toml` and the annotations byte-identical to the R3 matrix's; the calibration and confcal reports and logs identical except the output directory path.
+- **For MB-04r:** its registered-pose gate must still refuse a reference with `lens_certified = false` and name it in its status (the maps are infinite for gating; the refusal must be located and visible).
+- **F2:** D-082 (m)'s rendered-venue comparison and (n)'s error budget restated on R3's numbers (recomputed from the matrix-r3 reports); the pre-R3 values above in this section are marked superseded.
