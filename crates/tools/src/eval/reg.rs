@@ -1560,3 +1560,60 @@ fn inject(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legs_parse_and_name() {
+        assert_eq!(Leg::parse("none").unwrap(), Leg::Clean);
+        assert_eq!(Leg::parse("h264:30").unwrap(), Leg::H264 { mbps: 30.0 });
+        assert_eq!(Leg::parse("h264:10").unwrap().name(), "h264-10mbps");
+        assert!(Leg::parse("h264:-1").is_err() && Leg::parse("prores").is_err());
+    }
+
+    #[test]
+    fn widths_bin_at_their_lower_edges() {
+        assert_eq!(width_bin(12.0), 0);
+        assert_eq!(width_bin(19.2), 1);
+        assert_eq!(width_bin(28.8), 3);
+        assert_eq!(width_bin(31.0), 4);
+        assert_eq!(bin_name(1), "15 to 20 ft");
+        assert_eq!(bin_name(4), "30 ft and over");
+    }
+
+    #[test]
+    fn the_zone_is_the_sports_rule_graphic_on_its_plane() {
+        let def = crate::synth::load_sport(&crate::synth::SportRef {
+            path: PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/sports/baseball.toml"
+            )),
+            options: notele_core::sport::LoadOptions::preset("ncaa"),
+        })
+        .unwrap();
+        let short = zone_graphic(&def, 60.0).unwrap();
+        let tall = zone_graphic(&def, 80.0).unwrap();
+        assert_eq!(short.plane, tall.plane);
+        assert_eq!(short.corners.len(), 4);
+        let top = |z: &Zone| z.corners.iter().map(|c| c[1]).fold(f64::MIN, f64::max);
+        // 53.5 % of the height: 80 in is 10.7 in above 60 in's top.
+        assert!(((top(&tall) - top(&short)) / INCH - 0.535 * 20.0).abs() < 1e-6);
+        assert!(short.samples.len() > short.corners.len());
+    }
+
+    #[test]
+    fn a_ratio_tally_judges_coverage_and_the_2x_tail() {
+        let mut r = Ratio::default();
+        for k in 0..100 {
+            r.add(if k < 96 { 0.5 } else { 1.2 }, 1.0);
+        }
+        let j = r.json();
+        assert_eq!(j["pass"], json!(true));
+        r.add(2.5, 1.0);
+        assert_eq!(r.json()["pass"], json!(false));
+        r.add(f64::NAN, 1.0);
+        assert_eq!(r.n, 101);
+    }
+}
