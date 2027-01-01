@@ -12,6 +12,7 @@ pub(crate) mod acc;
 mod cli;
 mod compare;
 pub(crate) mod confcal;
+pub mod confcal_registered;
 pub mod contrast;
 mod input;
 pub mod metadata;

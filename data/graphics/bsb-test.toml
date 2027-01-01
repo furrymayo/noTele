@@ -1,0 +1,70 @@
+# noTele test graphics file for the ballpark (docs/SPEC.md §9.5; card MB-04):
+# one generated test image area on the backstop pad face and one on the back
+# slope of the mound, generic test content with no marks. The zone box is the
+# sport's own rule graphic (data/sports/baseball.toml), not listed here.
+# Used by `eval confcal --pose registered` (docs/ACCEPTANCE.md §11.3,
+# T-CONFCAL) to report each logo region's availability.
+#
+# `backstop_pad` is a venue plane: it exists only in a venue file that
+# `calibrate venue --recording` wrote (data/calibration/baseball.toml: its
+# base runs along +y from 40 ft on the first-base side, so u = y + 40 ft),
+# and the file loads only against that venue. `mound_back` is the sport's
+# back slope, which the calibrated venue overrides by id (u along its foot,
+# v up the face). Positions are plane coordinates.
+#
+# Images are never committed (SPEC §9.5): the hash is that of
+#   notele-tools testimage --seed 1 --out <dir>/test-1.png  (256 x 256)
+
+format = "notele-graphics"
+schema_version = 2
+sport = "baseball"
+
+[[image]]
+id = "test-1"
+path = "test-1.png"
+sha256 = "e301760e281ea944366859989446dd59d9663cdb86a54b949a92f07f72b91eec"
+
+# 8 ft wide, centred behind the plate (u = y + 40 ft); 10 to 33 in up,
+# under the lowest pad of the synthetic venues (3 ft). The sport's units are
+# inches and feet.
+[[graphic]]
+id = 201
+name = "pad_logo"
+plane = "over_all"
+visible = true
+take_fade_frames = 12
+surface = "backstop_pad"
+shape = "area"
+vertices = [
+  { x = "432 in", y = "10 in" },
+  { x = "528 in", y = "10 in" },
+  { x = "528 in", y = "33 in" },
+  { x = "432 in", y = "33 in" },
+]
+image = { id = "test-1", x_min = "432 in", x_max = "528 in", y_min = "10 in", y_max = "33 in" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0
+edge_px = 1.5
+
+# 3 ft across the slope's middle, 12 to 39 in up the face (inside the face
+# for back slopes of 7 to 11 degrees).
+[[graphic]]
+id = 202
+name = "slope_logo"
+plane = "over_all"
+visible = true
+take_fade_frames = 12
+surface = "mound_back"
+shape = "area"
+vertices = [
+  { x = "12 in", y = "12 in" },
+  { x = "48 in", y = "12 in" },
+  { x = "48 in", y = "39 in" },
+  { x = "12 in", y = "39 in" },
+]
+image = { id = "test-1", x_min = "12 in", x_max = "48 in", y_min = "12 in", y_max = "39 in" }
+colour = [0, 0, 0]
+opacity = 1
+texture_through = 0
+edge_px = 1.5

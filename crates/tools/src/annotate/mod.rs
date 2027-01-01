@@ -24,7 +24,7 @@ pub mod clip;
 pub mod curves;
 pub mod format;
 mod server;
-mod simulate;
+pub mod simulate;
 pub mod snap;
 
 #[cfg(test)]

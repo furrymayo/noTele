@@ -546,7 +546,6 @@ impl Injection {
     }
 
     /// Reads a sidecar written by [`Injection::to_json`].
-    #[expect(dead_code, reason = "read by eval confcal --pose registered (MB-04 C)")]
     pub fn from_json(v: &serde_json::Value) -> Option<Injection> {
         if v["format"].as_str() != Some("notele-annotate-injection") {
             return None;
@@ -851,7 +850,7 @@ pub fn ballpark_curves(
             continue;
         };
         let (lo, _) = super::curves::samples_needed(l.kind);
-        let spread_pts = spread(&placed, 5);
+        let spread_pts = spread_ends(&placed, 5);
         if spread_pts.len() >= lo {
             let samples = if lo == 1 {
                 spread_pts[..1].to_vec()
@@ -862,6 +861,16 @@ pub fn ballpark_curves(
         }
     }
     out
+}
+
+/// Up to `k` items spread over `v`, its first and last included.
+fn spread_ends<T: Clone>(v: &[T], k: usize) -> Vec<T> {
+    if v.len() <= k || k < 2 {
+        return v.iter().take(k.max(v.len().min(k))).cloned().collect();
+    }
+    (0..k)
+        .map(|i| v[i * (v.len() - 1) / (k - 1)].clone())
+        .collect()
 }
 
 /// Moves every snapped spot and trace sample of a ground frame by the

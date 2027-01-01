@@ -135,9 +135,11 @@ pub struct Prior {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SolvedPlaneKind {
     /// A vertical face seen from the side of `facing` (a horizontal unit
-    /// vector, the nominal visible normal). Parameters: its distance `d` from
-    /// `origin` against `facing` (the foot passes through
-    /// `origin - d * n(yaw)`) and its yaw about `z` from `facing`.
+    /// vector, the nominal visible normal). Parameters: its distance `d`
+    /// from `origin` against `facing` (its foot passes through the pivot
+    /// `origin - d * facing`) and its yaw about `z` at that pivot, so a yaw
+    /// error turns the face about its middle instead of sliding it along
+    /// itself. Its base runs `half_width_m` to each side of the pivot.
     Vertical {
         origin: [f64; 2],
         facing: [f64; 2],
@@ -361,9 +363,10 @@ pub fn solved_plane(spec: &SolvedPlaneSpec, p: &[f64]) -> Option<SurfacePlane> {
             height_m,
             ..
         } => {
-            let n = rot2(unit2(*facing)?, *p.get(1)?);
+            let f = unit2(*facing)?;
+            let n = rot2(f, *p.get(1)?);
             let d = *p.first()?;
-            let foot = [origin[0] - d * n[0], origin[1] - d * n[1]];
+            let foot = [origin[0] - d * f[0], origin[1] - d * f[1]];
             let eu = [-n[1], n[0]];
             SurfacePlane {
                 id: spec.id,
@@ -721,7 +724,19 @@ fn footprint(
             Some([p.x, p.y])
         }
         SpaceTarget::Fixed(p) => Some([p[0], p[1]]),
-        SpaceTarget::FixedLine { a, .. } => Some([a[0], a[1]]),
+        SpaceTarget::FixedLine { a, b } => {
+            // The line's point nearest the pixel's ray.
+            let ray = cam.pixel_ray(obs.px)?;
+            let pa = FieldPoint::new(a[0], a[1], a[2]);
+            let dir = FieldPoint::new(b[0], b[1], b[2]).minus(pa).normalised()?;
+            let w0 = pa.minus(ray.origin);
+            let (bb, d, e) = (dir.dot(ray.direction), dir.dot(w0), ray.direction.dot(w0));
+            let den = 1.0 - bb * bb;
+            (den.abs() > 1e-15).then(|| {
+                let q = pa.offset(dir, (bb * e - d) / den);
+                [q.x, q.y]
+            })
+        }
         SpaceTarget::Upright { plane, line } => {
             let (s, u) = layout.planes.get(plane).copied().flatten()?;
             let pl = solved_plane(&input.solved_planes[plane], &x[s..])?;
