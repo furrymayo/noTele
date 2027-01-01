@@ -50,10 +50,17 @@ use crate::verifier::{MIN_VALID_SAMPLES, VerifierScore, sample_groups, verify_gr
 
 /// Whether a frame without the line verifier's coverage (D-054 (f): 8 valid
 /// samples in each of 12 directions) is judged by the registration's patch
-/// consensus (SPEC §21.4's proposed change). Adopted on the verifier-change
-/// evidence of D-083: on `SYN-BSB-OPCAM` and `-GATEOFF` the consensus cut
-/// every injected wrong pose the line verifier cut.
-pub const CONSENSUS_VERIFIES: bool = true;
+/// consensus (SPEC §21.4's proposed change). **Not adopted** (D-083, review
+/// round 2, Rayleigh's D3): the verifier-change evidence is vacuous (the
+/// line verifier cut 0 of the injected wrong poses, because it never has
+/// coverage in the CF pitch framings, so "the consensus cuts every wrong
+/// pose the line verifier cuts" holds by having nothing to compare), and the
+/// consensus cannot see calibration error (on the 1.26 px calibration it
+/// passed 0.5x injections whose true zone error was 1.09 to 1.20 in, above
+/// the 1.5 in zone's 1 in cut). So an accepted frame without line coverage
+/// has no verifier result and no graphic fades in on it. The consensus stays
+/// computed; `eval reg` reports availability under both rules.
+pub const CONSENSUS_VERIFIES: bool = false;
 
 /// One registered camera as the render uses it (module docs).
 #[derive(Clone, Debug)]
@@ -365,6 +372,42 @@ mod tests {
             verifier: VerifierScore::default(),
             line_score: line,
         }
+    }
+
+    /// Steps the gate `n` times on `r` with the shot's verifier rule
+    /// `consensus_verifies` and a small e95; the last step's output.
+    fn run(r: &Reading, consensus_verifies: bool, n: u32) -> GateOutput {
+        let mut g = RegisteredGraphicGate {
+            gate: Gate::new(GateThresholds::for_limit(0.0762)),
+            revision: 9,
+        };
+        let mut out = None;
+        for _ in 0..n {
+            let v = r.verifier_for_gate(consensus_verifies);
+            out = Some(g.step(r, 0.001, v, false, false).output);
+        }
+        out.unwrap()
+    }
+
+    #[test]
+    fn with_the_shipped_rule_an_uncovered_accepted_frame_never_fades_in() {
+        // D-083 round 2 (D3): the consensus does not verify.
+        assert!(!CONSENSUS_VERIFIES);
+        let r = reading(None, None);
+        assert_eq!(r.verifier_for_gate(CONSENSUS_VERIFIES), None);
+        // 60 accepted frames with a tiny e95 and no line coverage: the zone
+        // stays off (no verifier result, never a fade-in).
+        let out = run(&r, CONSENSUS_VERIFIES, 60);
+        assert!(out.alpha == 0.0, "{out:?}");
+        // Where the line verifier has coverage and passes, it fades in.
+        let out = run(&reading(None, Some(1.0)), CONSENSUS_VERIFIES, 60);
+        assert!(out.alpha > 0.99, "{out:?}");
+    }
+
+    #[test]
+    fn the_consensus_rule_constructed_explicitly_still_verifies_an_uncovered_frame() {
+        let out = run(&reading(None, None), true, 60);
+        assert!(out.alpha > 0.99, "{out:?}");
     }
 
     #[test]
