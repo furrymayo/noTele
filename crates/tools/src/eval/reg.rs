@@ -273,7 +273,8 @@ fn truth_lines(dir: &Path, clip: &Value) -> Result<Vec<Truth>, String> {
             for (i, row) in rows.iter().enumerate().take(3) {
                 for j in 0..3 {
                     let want = row[j].as_f64().unwrap_or(f64::NAN);
-                    if (r.m[i][j] - want).abs().partial_cmp(&1e-9) != Some(std::cmp::Ordering::Less) {
+                    if (r.m[i][j] - want).abs().partial_cmp(&1e-9) != Some(std::cmp::Ordering::Less)
+                    {
                         return Err(format!(
                             "{}:{}: the truth camera does not reproduce rotation_field_to_camera",
                             p.display(),
