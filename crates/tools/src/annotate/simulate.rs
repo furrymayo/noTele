@@ -501,6 +501,10 @@ pub struct Injection {
     /// A polygon marking rotated about its first vertex so that its
     /// farthest vertex moves by this many metres.
     pub rotate: Option<(String, f64)>,
+    /// Planes attached to the rotated marking (the plate's front plane to
+    /// the plate), which turn with it in the perturbed world: evaluation
+    /// takes them as turned.
+    pub rotate_planes: Vec<String>,
 }
 
 impl Injection {
@@ -529,10 +533,17 @@ impl Injection {
     /// The sidecar JSON `eval confcal` reads to rebuild the true camera.
     pub fn to_json(&self, idx: &FieldIndex) -> serde_json::Value {
         let rotate = self.rotate.as_ref().map(|(m, d)| {
+            let pivot = idx
+                .polygons
+                .get(m)
+                .and_then(|(_, v)| v.first().copied())
+                .unwrap_or((0.0, 0.0));
             serde_json::json!({
                 "marking": m,
                 "farthest_vertex_moves_m": d,
                 "angle_rad": rotation_angle(idx, m, *d),
+                "pivot_m": [pivot.0, pivot.1],
+                "planes": self.rotate_planes,
             })
         });
         serde_json::json!({
@@ -561,7 +572,22 @@ impl Injection {
                         .unwrap_or(0.0),
                 )
             }),
+            rotate_planes: v["rotate"]["planes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(str::to_owned))
+                .collect(),
         })
+    }
+
+    /// The rotation of the sidecar `v` as `(pivot, angle)`, when present.
+    pub fn rotation(v: &serde_json::Value) -> Option<([f64; 2], f64)> {
+        let p = v["rotate"]["pivot_m"].as_array()?;
+        Some((
+            [p.first()?.as_f64()?, p.get(1)?.as_f64()?],
+            v["rotate"]["angle_rad"].as_f64()?,
+        ))
     }
 }
 

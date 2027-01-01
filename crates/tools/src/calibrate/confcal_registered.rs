@@ -154,6 +154,20 @@ fn aligned(truth: &SurfacePlane, cal: &SurfacePlane) -> SurfacePlane {
     }
 }
 
+/// `p` turned about `pivot` (field `(x, y)`) by `a` about `z`.
+fn turn(p: &SurfacePlane, pivot: [f64; 2], a: f64) -> SurfacePlane {
+    let (sa, ca) = a.sin_cos();
+    let r = |q: SurfacePoint| {
+        let (dx, dy) = (q.x - pivot[0], q.y - pivot[1]);
+        SurfacePoint::new(pivot[0] + ca * dx - sa * dy, pivot[1] + sa * dx + ca * dy)
+    };
+    SurfacePlane {
+        base_a: r(p.base_a),
+        base_b: r(p.base_b),
+        ..p.clone()
+    }
+}
+
 /// The true in-surface error of one node (module docs); `None` when the
 /// node is not drawn in the raster or its pixel does not see the surface.
 fn node_error(
@@ -287,10 +301,19 @@ pub fn run(
         .ok_or("no annotation file of the venue's recording in the annotation directory")?;
     let clip = find_recording(recording, dir, &ann)?;
     let truth = SynthTruth::open(&clip)?;
-    let injection = std::fs::read_to_string(ann_file.with_extension("injection.json"))
+    let sidecar = std::fs::read_to_string(ann_file.with_extension("injection.json"))
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| Injection::from_json(&v));
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let injection = sidecar.as_ref().and_then(Injection::from_json);
+    // A plane attached to a rotated marking turns with it (the zone is over
+    // the plate as set): the judged truth; the render's unturned plane is
+    // reported beside it as a diagnostic.
+    let turned: Option<([f64; 2], f64)> = sidecar.as_ref().and_then(Injection::rotation);
+    let turns = |id: &str| {
+        injection
+            .as_ref()
+            .is_some_and(|i| i.rotate_planes.iter().any(|p| p == id))
+    };
     let graphics_file = match graphics {
         Some(g) => {
             let text = std::fs::read_to_string(g).map_err(|e| format!("{}: {e}", g.display()))?;
@@ -364,9 +387,24 @@ pub fn run(
                     .iter()
                     .find(|p| p.id == *id)
                     .map_or_else(|| cal.clone(), |t| aligned(t, &cal));
+                let judged = match turned {
+                    Some((pivot, a)) if turns(id.as_str()) => {
+                        let diag = ref_classes
+                            .entry(format!("{class}, unturned (diagnostic, not judged)"))
+                            .or_default();
+                        for (uv, v) in nodes(m) {
+                            if let Some(e) = node_error(&cam, &true_cam, Some(&cal), Some(&tp), uv)
+                            {
+                                diag.add(e, v);
+                            }
+                        }
+                        turn(&cal, pivot, a)
+                    }
+                    _ => tp,
+                };
                 let tally = ref_classes.entry(class).or_default();
                 for (uv, v) in nodes(m) {
-                    if let Some(e) = node_error(&cam, &true_cam, Some(&cal), Some(&tp), uv) {
+                    if let Some(e) = node_error(&cam, &true_cam, Some(&cal), Some(&judged), uv) {
                         tally.add(e, v);
                     }
                 }
@@ -501,12 +539,18 @@ pub fn run(
         report_refs.push(json!({"reference": r.id, "frame": r.frame, "frame_width_at_plate_ft": width_ft, "focal_px": r.focal_px, "focal_ratio_range": FOCAL_RATIO_RANGE, "classes": ref_classes.iter().map(|(k, t)| (k.clone(), t.json())).collect::<serde_json::Map<_, _>>()}));
     }
     let mut overall = Tally::default();
-    for t in classes.values() {
-        overall.merge(t);
+    for (k, t) in &classes {
+        if !k.contains("diagnostic") {
+            overall.merge(t);
+        }
     }
     let mut pass = truth.is_some();
     for (k, t) in &classes {
-        let p = t.pass();
+        let p = if k.contains("diagnostic") {
+            None
+        } else {
+            t.pass()
+        };
         pass &= p != Some(false);
         println!(
             "T-CONFCAL {k}: {} nodes, covered {:.1} % (>= 95 %), above 1.5x {}, above 2x {} (none allowed), worst {:.2}x: {}",

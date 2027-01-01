@@ -1480,6 +1480,16 @@ fn finish(
             "dropped": dropped_here.iter().map(|(id, why)| json!({"frame": id, "reason": why})).collect::<Vec<_>>(),
             "patches": patches.len(),
             "patch_quadrants": quadrants,
+            // Full precision, for ACCEPTANCE §11.2a's pad independence check.
+            "plane_maps": plane_e95.iter().map(|(id, m)| json!({
+                "plane": id.to_string(),
+                "x0_m": m.x0_m,
+                "y0_m": m.y0_m,
+                "step_m": m.step_m,
+                "nx": m.nx,
+                "ny": m.ny,
+                "e95_m": m.e95_m.iter().map(|v| v.is_finite().then_some(*v)).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
         }));
         references.push(ReferenceEntry {
             id: format!("ref-{}", cl.frame),

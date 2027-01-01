@@ -1523,8 +1523,118 @@ fn solve_rounds(
     Err(RefError::NoConvergence(format!("{what}: no fit")))
 }
 
-/// Calibrate every reference of one camera jointly (module docs).
+/// A solved plane or upright left with no observation (all rejected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Empty {
+    Plane(usize),
+    Upright(usize, usize),
+}
+
+/// Why one attempt stopped.
+enum Attempt {
+    Failed(RefError),
+    Empty(Vec<Empty>),
+}
+
+impl From<RefError> for Attempt {
+    fn from(e: RefError) -> Attempt {
+        Attempt::Failed(e)
+    }
+}
+
+/// The stage's solved planes and uprights with no active observation.
+fn emptied(input: &RefInput, joint: &Joint<'_>) -> Vec<Empty> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (r, reference) in input.references.iter().enumerate() {
+        for &(o, _) in &joint.active[r] {
+            match reference.obs[o].target {
+                SpaceTarget::Foot { plane } => {
+                    seen.insert(Empty::Plane(plane));
+                }
+                SpaceTarget::Upright { plane, line } => {
+                    seen.insert(Empty::Upright(plane, line));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (k, spec) in input.solved_planes.iter().enumerate() {
+        if joint.layout.planes[k].is_none() || spec.dependent != joint.dependent {
+            continue;
+        }
+        if !seen.contains(&Empty::Plane(k)) {
+            out.push(Empty::Plane(k));
+            continue;
+        }
+        for l in 0..spec.uprights {
+            if !seen.contains(&Empty::Upright(k, l)) {
+                out.push(Empty::Upright(k, l));
+            }
+        }
+    }
+    out
+}
+
+/// Calibrate every reference of one camera jointly (module docs). A solved
+/// plane (or one of its uprights) whose observations are all rejected as
+/// outliers is dropped, with a note, and the solve is repeated: it is then
+/// not evidenced, never solved from nothing.
 pub fn calibrate(input: &RefInput) -> Result<RefSolution, RefError> {
+    let mut work = input.clone();
+    let mut notes = Vec::new();
+    for _ in 0..8 {
+        match calibrate_once(&work) {
+            Ok(mut s) => {
+                s.notes.splice(0..0, notes);
+                return Ok(s);
+            }
+            Err(Attempt::Failed(e)) => return Err(e),
+            Err(Attempt::Empty(list)) => {
+                for e in list.into_iter().rev() {
+                    match e {
+                        Empty::Plane(k) => {
+                            notes.push(format!(
+                                "plane {}: every observation was rejected as an outlier, so it is not solved (no plane e95 for it)",
+                                work.solved_planes[k].id
+                            ));
+                            for r in &mut work.references {
+                                r.obs.retain(|o| {
+                                    !matches!(o.target, SpaceTarget::Foot { plane } | SpaceTarget::Upright { plane, .. } if plane == k)
+                                });
+                            }
+                        }
+                        Empty::Upright(k, l) => {
+                            notes.push(format!(
+                                "plane {}: upright {l}'s observations were all rejected as outliers; dropped",
+                                work.solved_planes[k].id
+                            ));
+                            for r in &mut work.references {
+                                r.obs.retain(|o| {
+                                    o.target != SpaceTarget::Upright { plane: k, line: l }
+                                });
+                                for o in &mut r.obs {
+                                    if let SpaceTarget::Upright { plane, line } = &mut o.target
+                                        && *plane == k
+                                        && *line > l
+                                    {
+                                        *line -= 1;
+                                    }
+                                }
+                            }
+                            work.solved_planes[k].uprights -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(RefError::NoConvergence(
+        "planes kept losing every observation".into(),
+    ))
+}
+
+fn calibrate_once(input: &RefInput) -> Result<RefSolution, Attempt> {
     validate(input)?;
     let solved: Vec<bool> = (0..input.solved_planes.len())
         .map(|k| {
@@ -1603,6 +1713,10 @@ pub fn calibrate(input: &RefInput) -> Result<RefSolution, RefError> {
         &mut iterations,
         "pass 1",
     )?;
+    let empty = emptied(input, &joint);
+    if !empty.is_empty() {
+        return Err(Attempt::Empty(empty));
+    }
     let (_, model, _) = covariance(input, &joint, &fit)?;
     joint.prior_px = (model.within_px.powi(2) + model.between_px.powi(2))
         .sqrt()
@@ -1617,6 +1731,10 @@ pub fn calibrate(input: &RefInput) -> Result<RefSolution, RefError> {
         &mut iterations,
         "pass 2",
     )?;
+    let empty = emptied(input, &joint);
+    if !empty.is_empty() {
+        return Err(Attempt::Empty(empty));
+    }
     let (c1, error_model, budget1) = covariance(input, &joint, &fit)?;
     let obs_rows1 = joint.observation_rows;
     let residual_px_rms = rms(&fit.residuals[..obs_rows1]);
@@ -1648,6 +1766,10 @@ pub fn calibrate(input: &RefInput) -> Result<RefSolution, RefError> {
             &mut iterations,
             "dependent planes",
         )?;
+        let empty = emptied(input, &dep);
+        if !empty.is_empty() {
+            return Err(Attempt::Empty(empty));
+        }
         joint.kept.clone_from(&dep.kept);
         let rows = dep.observation_rows;
         let jp: Vec<Vec<f64>> = f2.jacobian.clone();
@@ -1751,9 +1873,9 @@ pub fn calibrate(input: &RefInput) -> Result<RefSolution, RefError> {
         (c1, budget1)
     };
     if matrix.iter().flatten().any(|v| !v.is_finite()) || matrix.len() != layout.len {
-        return Err(RefError::NoConvergence(
-            "non-finite or misshapen joint covariance".into(),
-        ));
+        return Err(
+            RefError::NoConvergence("non-finite or misshapen joint covariance".into()).into(),
+        );
     }
     let final_x = x;
     let se: Vec<f64> = (0..layout.len)
@@ -1803,7 +1925,8 @@ pub fn calibrate(input: &RefInput) -> Result<RefSolution, RefError> {
             return Err(RefError::NoConvergence(format!(
                 "plane {}: solved outside its range",
                 spec.id
-            )));
+            ))
+            .into());
         };
         let n = match spec.kind {
             SolvedPlaneKind::Vertical { .. } => 2,
@@ -1973,6 +2096,63 @@ fn reject(
 
 type CovarianceParts = (Vec<Vec<f64>>, ErrorModel, Vec<BudgetPart>);
 
+/// The names of the parameters, for messages.
+fn parameter_names(input: &RefInput, layout: &Layout) -> Vec<String> {
+    let mut n: Vec<String> = ["cx", "cy", "cz", "roll", "pitch", "nodal", "cu", "cv"]
+        .map(String::from)
+        .to_vec();
+    n.resize(layout.len, String::new());
+    for (r, &b) in layout.references.iter().enumerate() {
+        for (i, w) in ["pan", "tilt", "ln_f", "k1", "k2"].iter().enumerate() {
+            n[b + i] = format!("{}:{w}", input.references[r].id);
+        }
+    }
+    for (g, &i) in layout.nuisances.iter().enumerate() {
+        n[i] = format!("{}:dx", input.nuisances[g].name);
+        n[i + 1] = format!("{}:dy", input.nuisances[g].name);
+    }
+    for (k, slot) in layout.planes.iter().enumerate() {
+        if let Some((s, u)) = slot {
+            let spec = &input.solved_planes[k];
+            n[*s] = format!("{}:first", spec.id);
+            if matches!(spec.kind, SolvedPlaneKind::Vertical { .. }) {
+                n[s + 1] = format!("{}:yaw", spec.id);
+                for l in 0..spec.uprights {
+                    n[u + l] = format!("{}:upright{l}", spec.id);
+                }
+            }
+        }
+    }
+    for (k, &i) in layout.segments.iter().enumerate() {
+        n[i] = format!("{}:length", input.segments[k].name);
+    }
+    n
+}
+
+/// Why the information of a stage is singular: its parameters with no
+/// information, by name.
+fn singular_detail(input: &RefInput, joint: &Joint<'_>, fit: &lm::Fit) -> String {
+    let names = parameter_names(input, joint.layout);
+    let free: Vec<usize> = (0..joint.layout.len)
+        .filter(|&k| (k < joint.layout.stage1_len) != joint.dependent)
+        .collect();
+    let empty: Vec<String> = free
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| {
+            fit.jacobian
+                .iter()
+                .all(|row| row.get(*c).is_none_or(|v| *v == 0.0))
+        })
+        .map(|(_, &k)| names[k].clone())
+        .collect();
+    if empty.is_empty() {
+        "every parameter has observations; a combination is undetermined".into()
+    } else {
+        format!("no observation constrains {}", empty.join(", "))
+    }
+}
+
 /// The sandwich covariance, its error model and its parts by source.
 fn covariance(
     input: &RefInput,
@@ -1980,7 +2160,10 @@ fn covariance(
     fit: &lm::Fit,
 ) -> Result<CovarianceParts, RefError> {
     let inverse = lm::information_inverse(&fit.jacobian).ok_or_else(|| {
-        RefError::NoConvergence("joint information is singular; covariance is undefined".into())
+        RefError::NoConvergence(format!(
+            "joint information is singular; covariance is undefined ({})",
+            singular_detail(input, joint, fit)
+        ))
     })?;
     // Clusters (reference, label, component) over observation rows; each
     // tagged ground or off-ground for the budget.

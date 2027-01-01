@@ -89,7 +89,7 @@ usage:
                         [--seed <n>] [--out <file.json>] [--shot locked|moving] [--split tuning|held-out]
                         [--marking-bias <px> [--bias-seed <n>]]
                         [--frames-in-holds <n>] [--curve-error <px>]
-                        [--inject-k1 <k1>] [--inject-nodal <len>] [--inject-rotate <marking>=<len>]
+                        [--inject-k1 <k1>] [--inject-nodal <len>] [--inject-rotate <marking>=<len>[:<plane>,...]]
 
 <clip> is a video file or a `synth` clip directory. A video file must be in
 the internal format (ProRes 422 HQ or v210, 10-bit 4:2:2, 1080p59.94, BT.709
@@ -275,11 +275,16 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--inject-rotate" => {
                 let v = value("--inject-rotate")?;
-                let (m, d) = v
+                let (spec, planes) = match v.split_once(':') {
+                    Some((s, p)) => (s.to_owned(), p.split(',').map(str::to_owned).collect()),
+                    None => (v.clone(), Vec::new()),
+                };
+                let (m, d) = spec
                     .split_once('=')
                     .and_then(|(m, d)| Some((m.to_owned(), parse_length(d)?)))
-                    .ok_or("--inject-rotate needs <marking>=<length>, e.g. home_plate=1in")?;
+                    .ok_or("--inject-rotate needs <marking>=<length>[:<plane>,...], e.g. home_plate=1in:plate_front")?;
                 o.injection.rotate = Some((m, d));
+                o.injection.rotate_planes = planes;
             }
             "--no-browser" => o.no_browser = true,
             "-h" | "--help" => return Err(USAGE.into()),
