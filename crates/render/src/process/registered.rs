@@ -341,3 +341,73 @@ impl RegisteredGraphicGate {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::register::Outcome;
+    use notele_core::gate::{CutReason, GateDecision};
+    use notele_core::pose::registered::MatchCounts;
+
+    fn reading(refusal: Option<RegistrationRefusal>, line: Option<f64>) -> Reading {
+        Reading {
+            frame: FrameId(3),
+            outcome: Outcome {
+                reference: Some(1),
+                counts: MatchCounts::default(),
+                fit: None,
+                refusal,
+                camera: None,
+                matches: Vec::new(),
+                reacquire: false,
+                seed: None,
+            },
+            verifier: VerifierScore::default(),
+            line_score: line,
+        }
+    }
+
+    #[test]
+    fn the_consensus_verifies_only_an_accepted_frame_without_line_coverage() {
+        assert_eq!(reading(None, None).verifier_for_gate(true), Some(1.0));
+        assert_eq!(reading(None, None).verifier_for_gate(false), None);
+        // The line verifier, where it has coverage, always decides.
+        assert_eq!(reading(None, Some(0.6)).verifier_for_gate(true), Some(0.6));
+        // A refused frame is never verified by the consensus.
+        assert_eq!(
+            reading(Some(RegistrationRefusal::Residual), None).verifier_for_gate(true),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refused_frame_cuts_its_graphic_as_not_registered() {
+        let mut g = RegisteredGraphicGate {
+            gate: Gate::new(GateThresholds::for_limit(0.0762)),
+            revision: 9,
+        };
+        let s = g.step(
+            &reading(Some(RegistrationRefusal::NccFloor), None),
+            0.001,
+            Some(1.0),
+            false,
+            false,
+        );
+        assert_eq!(
+            s.output.decision,
+            GateDecision::Cut(CutReason::NotRegistered)
+        );
+        assert_eq!(s.refusal, Some(RegistrationRefusal::NccFloor));
+        let s = g.step(
+            &reading(Some(RegistrationRefusal::MountShift), None),
+            0.001,
+            Some(1.0),
+            false,
+            false,
+        );
+        assert_eq!(s.output.decision, GateDecision::Cut(CutReason::CameraMoved));
+        // An accepted frame with a finite, small e95 counts toward showing.
+        let s = g.step(&reading(None, None), 0.001, Some(1.0), false, false);
+        assert_eq!(s.output.decision, GateDecision::Good);
+    }
+}

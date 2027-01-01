@@ -22,6 +22,7 @@
 //! paintable: MB-03a draws no players), labelled `matte truth`.
 
 pub mod media;
+pub mod summary;
 
 use crate::annotate::simulate::venue_planes;
 use crate::calibrate::confcal_registered::BATTER_HEIGHTS_IN;
@@ -55,7 +56,7 @@ pub const WIDTH_BINS_FT: [f64; 5] = [0.0, 15.0, 20.0, 25.0, 30.0];
 /// A gain above this is a graphic on air (T-WRONG).
 pub const SHOWN_GAIN: f64 = 1.0 / 255.0;
 
-const USAGE: &str = "eval reg --venue <venue.toml> [--also-venue <venue.toml>] [--graphics <file>] [--compress none|h264:<Mb/s>[@<id part>,...]]... [--regenerate] [--full-raster] [--inject <every n>] [--time] [--threads N] [--max-frames N] --out <dir> <suite dir | clip dir>...";
+const USAGE: &str = "eval reg --summary <out dir> | eval reg --venue <venue.toml> [--also-venue <venue.toml>] [--graphics <file>] [--compress none|h264:<Mb/s>[@<id part>,...]]... [--regenerate] [--full-raster] [--inject <every n>] [--time] [--threads N] [--max-frames N] --out <dir> <suite dir | clip dir>...";
 
 /// A calibrated venue as the evaluation uses it.
 struct Site {
@@ -272,7 +273,7 @@ fn truth_lines(dir: &Path, clip: &Value) -> Result<Vec<Truth>, String> {
             for (i, row) in rows.iter().enumerate().take(3) {
                 for j in 0..3 {
                     let want = row[j].as_f64().unwrap_or(f64::NAN);
-                    if !((r.m[i][j] - want).abs() < 1e-9) {
+                    if (r.m[i][j] - want).abs().partial_cmp(&1e-9) != Some(std::cmp::Ordering::Less) {
                         return Err(format!(
                             "{}:{}: the truth camera does not reproduce rotation_field_to_camera",
                             p.display(),
@@ -410,7 +411,7 @@ impl Ratio {
             "above_1_5x": self.above_15,
             "above_2x": self.above_2,
             "worst_ratio": self.worst,
-            "pass": (self.n > 0).then(|| self.covered as f64 >= 0.95 * self.n as f64 && self.above_2 == 0),
+            "pass": (self.n > 0).then_some(self.covered as f64 >= 0.95 * self.n as f64 && self.above_2 == 0),
         })
     }
 }
@@ -728,6 +729,11 @@ fn clips_under(p: &Path, out: &mut Vec<PathBuf>) {
 
 /// `eval reg` (module docs).
 pub fn main(args: &[String]) -> Result<bool, String> {
+    if let [flag, dir] = args
+        && flag == "--summary"
+    {
+        return summary::main(Path::new(dir));
+    }
     let o = parse(args)?;
     std::fs::create_dir_all(&o.out).map_err(|e| format!("{}: {e}", o.out.display()))?;
     let mut clips = Vec::new();
@@ -863,7 +869,7 @@ fn run_clip(o: &Options, dir: &Path) -> Result<bool, String> {
     )
     .map_err(|e| format!("{}: {e}", venue_json.display()))?;
     let true_planes = venue_planes(&vj);
-    let mut sites = vec![load_site(
+    let mut sites = [load_site(
         &o.venues[0],
         o.graphics.as_deref(),
         raster,
@@ -1065,7 +1071,7 @@ fn run_leg(
             }
         })
         .collect();
-    let mut rng = notele_core::conformance::SplitMix64::new(0x4d42_3034_72);
+    let mut rng = notele_core::conformance::SplitMix64::new(0x004d_4230_3472);
     let max = o.max_frames.unwrap_or(u32::MAX);
     let decoded = media::luma_frames(file, |n, luma, w, h| {
         if n >= max || (n as usize) >= truth.len() {
@@ -1427,7 +1433,7 @@ fn judge_frame(
     // The verifier change (decision 8): wrong poses forced on accepted
     // frames.
     if let (Some(every), true, Some(fit), Some(i)) = (o.inject, accepted, &out.fit, out.reference)
-        && c.accepted % u64::from(every.max(1)) == 0
+        && c.accepted.is_multiple_of(u64::from(every.max(1)))
     {
         inject(
             site,
