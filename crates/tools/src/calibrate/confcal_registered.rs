@@ -23,12 +23,13 @@ use crate::annotate::{check::SynthTruth, format};
 use notele_core::camera::{
     CameraModel, CameraMount, CameraPose, MountAttitude, Projection, Ptz, RadialDistortion,
 };
-use notele_core::confidence::{SAFETY, plane_area_samples, plane_graphic_e95_m};
-use notele_core::field::SurfacePlane;
+use notele_core::confidence::{SAFETY, plane_area_samples};
+use notele_core::field::{PlaneId, SurfacePlane};
 use notele_core::gate::GateThresholds;
 use notele_core::gate::fixed::FloorE95Map;
 use notele_core::geometry::{FieldPoint, ImagePoint, SurfacePoint};
 use notele_core::scene::{Anchor, Shape};
+use notele_core::sport::SportDefinition;
 use notele_core::sport::graphics::GraphicsFile;
 use notele_core::venue::file::{ReferenceEntry, VenueFile};
 use serde_json::{Value, json};
@@ -235,6 +236,141 @@ fn verdict(e95: f64, limit_m: f64) -> &'static str {
     }
 }
 
+/// A reference's frame width at the plate, feet.
+fn frame_width_at_plate_ft(cam: &CameraModel, r: &ReferenceEntry) -> f64 {
+    let plate = FieldPoint::new(0.2159, 0.0, 0.0);
+    f64::from(cam.raster.width) * plate.distance(cam.mount.rotation_centre) / r.focal_px / 0.3048
+}
+
+/// What the gate does with one reference (the report's `availability`
+/// entry, printed as it goes): the zone at each batter height and reported
+/// limit, and each logo region of a graphics file on a plane. Every map is
+/// read through the reference's gating accessors, so an uncertified lens or
+/// an unverified plane map is infinite here (D-082 (j)); an uncertified
+/// reference is reported unavailable for every graphic with its failing
+/// bound.
+pub fn reference_availability(
+    r: &ReferenceEntry,
+    cam: &CameraModel,
+    sport: &SportDefinition,
+    zone_plane_id: Option<PlaneId>,
+    graphics_file: Option<&GraphicsFile>,
+) -> Value {
+    let sport_limit = sport.wrong_limit_m();
+    let mut zone_rows = Vec::new();
+    for h in BATTER_HEIGHTS_IN {
+        let (e95, in_frame) = match zone_outline(sport, h) {
+            Some((pid, uv, _)) => {
+                let samples = plane_area_samples(&uv);
+                let plane = sport.plane(&pid);
+                let in_frame = plane.is_some_and(|p| {
+                    samples.iter().all(|s| {
+                        cam.project(p.point(SurfacePoint::new(s[0], s[1])))
+                            .is_some_and(|q| in_raster(cam, q))
+                    })
+                });
+                (
+                    zone_plane_id.map_or(f64::INFINITY, |id| r.plane_graphic_e95_m(&id, &samples)),
+                    in_frame,
+                )
+            }
+            None => (f64::INFINITY, false),
+        };
+        let verdicts: Vec<Value> = REPORTED_LIMITS_IN
+            .iter()
+            .map(|l| {
+                let word = if !r.lens_certified {
+                    format!("unavailable: {}", r.lens_note)
+                } else if !in_frame {
+                    "not in frame".into()
+                } else {
+                    verdict(e95, l * INCH).into()
+                };
+                json!({"limit_in": l, "verdict": word})
+            })
+            .collect();
+        println!(
+            "  {} zone, batter {:.0} ft {:.0} in: published e95 {}; at 1.5 in: {}; at 3 in: {}",
+            r.id,
+            (h / 12.0).floor(),
+            h % 12.0,
+            if e95.is_finite() {
+                format!("{:.3} in", e95 / INCH)
+            } else {
+                "infinite".into()
+            },
+            verdicts[0]["verdict"].as_str().unwrap_or(""),
+            verdicts[1]["verdict"].as_str().unwrap_or("")
+        );
+        zone_rows.push(json!({"batter_height_in": h, "published_e95_in": e95.is_finite().then_some(e95 / INCH), "in_frame": in_frame, "verdicts": verdicts}));
+    }
+    let mut logo_rows = Vec::new();
+    if let Some(file) = graphics_file {
+        for (g, name) in file.graphics().iter().zip(file.graphic_names()) {
+            let (
+                Anchor::Field {
+                    origin,
+                    heading_rad,
+                    surface,
+                },
+                Shape::Area { vertices, .. },
+            ) = (&g.anchor, &g.shape)
+            else {
+                continue;
+            };
+            let Some(pid) = surface.plane().copied() else {
+                continue;
+            };
+            let (sh, ch) = heading_rad.sin_cos();
+            let uv: Vec<[f64; 2]> = vertices
+                .iter()
+                .map(|v| {
+                    [
+                        origin.x + ch * v.x - sh * v.y,
+                        origin.y + sh * v.x + ch * v.y,
+                    ]
+                })
+                .collect();
+            let samples = plane_area_samples(&uv);
+            let unverified = r
+                .plane_e95
+                .iter()
+                .find(|e| e.plane == pid)
+                .is_some_and(|e| !e.verified);
+            let plane = sport.plane(&pid);
+            let in_frame = plane.is_some_and(|p| {
+                samples.iter().any(|s| {
+                    cam.project(p.point(SurfacePoint::new(s[0], s[1])))
+                        .is_some_and(|q| in_raster(cam, q))
+                })
+            });
+            let e95 = r.plane_graphic_e95_m(&pid, &samples);
+            let limit = g.wrong_limit_m.map_or(sport_limit, |w| w.min(sport_limit));
+            let word = if !r.lens_certified {
+                format!("unavailable: {}", r.lens_note)
+            } else if !in_frame {
+                "not in frame".into()
+            } else if unverified {
+                "never shown: its plane map is unverified (D-082 finding 4; fail-closed)".into()
+            } else {
+                verdict(e95, limit).into()
+            };
+            println!(
+                "  {} {name} on {pid}: published e95 {} at the sport's {:.1} in limit: {word}",
+                r.id,
+                if e95.is_finite() {
+                    format!("{:.3} in", e95 / INCH)
+                } else {
+                    "infinite".into()
+                },
+                limit / INCH
+            );
+            logo_rows.push(json!({"graphic": name, "plane": pid.to_string(), "published_e95_in": e95.is_finite().then_some(e95 / INCH), "limit_in": limit / INCH, "verdict": word}));
+        }
+    }
+    json!({"reference": r.id, "frame_width_at_plate_ft": frame_width_at_plate_ft(cam, r), "lens_certified": r.lens_certified, "lens_note": r.lens_note, "zone": zone_rows, "logos": logo_rows})
+}
+
 /// Where the recording of an annotation file is: `--recording`, else its
 /// clip path under the annotation directory or one of its ancestors.
 fn find_recording(
@@ -278,7 +414,6 @@ pub fn run(
     let (nominal, _) = super::input::sport(&venue.sport)?;
     let sport = venue.sport(&nominal).map_err(|e| e.to_string())?;
     let zone_limit_in = crate::synth::ballpark::zone_limit_in(&sport);
-    let sport_limit = sport.wrong_limit_m();
     // The annotation file of the recording, its truth and any injection.
     let mut ann_path = None;
     let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -358,10 +493,7 @@ pub fn run(
         let Some(cam) = reference_camera(&venue, r) else {
             continue;
         };
-        let plate = FieldPoint::new(0.2159, 0.0, 0.0);
-        let width_ft = f64::from(cam.raster.width) * plate.distance(cam.mount.rotation_centre)
-            / r.focal_px
-            / 0.3048;
+        let width_ft = frame_width_at_plate_ft(&cam, r);
         let mut ref_classes: BTreeMap<String, Tally> = BTreeMap::new();
         if let Some(t) = &truth {
             let frame = u32::try_from(r.frame).map_err(|_| "frame number")?;
@@ -455,121 +587,13 @@ pub fn run(
                 }
             );
         }
-        // Availability: the zone at each batter height and limit, the logos.
-        let mut zone_rows = Vec::new();
-        // Gating lookups go through the marker: an unverified map is infinite.
-        let zmap = zone_plane_id.and_then(|id| {
-            r.plane_e95
-                .iter()
-                .find(|e| e.plane == id)
-                .and_then(|e| e.gating_map())
-        });
-        for h in BATTER_HEIGHTS_IN {
-            let (e95, in_frame) = match zone_outline(&sport, h) {
-                Some((pid, uv, _)) => {
-                    let samples = plane_area_samples(&uv);
-                    let plane = sport.plane(&pid);
-                    let in_frame = plane.is_some_and(|p| {
-                        samples.iter().all(|s| {
-                            cam.project(p.point(SurfacePoint::new(s[0], s[1])))
-                                .is_some_and(|q| in_raster(&cam, q))
-                        })
-                    });
-                    (plane_graphic_e95_m(zmap, &samples), in_frame)
-                }
-                None => (f64::INFINITY, false),
-            };
-            let verdicts: Vec<Value> = REPORTED_LIMITS_IN
-                .iter()
-                .map(|l| {
-                    let word = if !r.lens_certified {
-                        format!("unavailable: {}", r.lens_note)
-                    } else if !in_frame {
-                        "not in frame".into()
-                    } else {
-                        verdict(e95, l * INCH).into()
-                    };
-                    json!({"limit_in": l, "verdict": word})
-                })
-                .collect();
-            println!(
-                "  {} zone, batter {:.0} ft {:.0} in: published e95 {}; at 1.5 in: {}; at 3 in: {}",
-                r.id,
-                (h / 12.0).floor(),
-                h % 12.0,
-                if e95.is_finite() {
-                    format!("{:.3} in", e95 / INCH)
-                } else {
-                    "infinite".into()
-                },
-                verdicts[0]["verdict"].as_str().unwrap_or(""),
-                verdicts[1]["verdict"].as_str().unwrap_or("")
-            );
-            zone_rows.push(json!({"batter_height_in": h, "published_e95_in": e95.is_finite().then_some(e95 / INCH), "in_frame": in_frame, "verdicts": verdicts}));
-        }
-        let mut logo_rows = Vec::new();
-        if let Some(file) = &graphics_file {
-            for (g, name) in file.graphics().iter().zip(file.graphic_names()) {
-                let (
-                    Anchor::Field {
-                        origin,
-                        heading_rad,
-                        surface,
-                    },
-                    Shape::Area { vertices, .. },
-                ) = (&g.anchor, &g.shape)
-                else {
-                    continue;
-                };
-                let Some(pid) = surface.plane().copied() else {
-                    continue;
-                };
-                let (sh, ch) = heading_rad.sin_cos();
-                let uv: Vec<[f64; 2]> = vertices
-                    .iter()
-                    .map(|v| {
-                        [
-                            origin.x + ch * v.x - sh * v.y,
-                            origin.y + sh * v.x + ch * v.y,
-                        ]
-                    })
-                    .collect();
-                let samples = plane_area_samples(&uv);
-                let entry = r.plane_e95.iter().find(|e| e.plane == pid);
-                let map = entry.and_then(|e| e.gating_map());
-                let unverified = entry.is_some_and(|e| !e.verified);
-                let plane = sport.plane(&pid);
-                let in_frame = plane.is_some_and(|p| {
-                    samples.iter().any(|s| {
-                        cam.project(p.point(SurfacePoint::new(s[0], s[1])))
-                            .is_some_and(|q| in_raster(&cam, q))
-                    })
-                });
-                let e95 = plane_graphic_e95_m(map, &samples);
-                let limit = g.wrong_limit_m.map_or(sport_limit, |w| w.min(sport_limit));
-                let word = if !r.lens_certified {
-                    format!("unavailable: {}", r.lens_note)
-                } else if !in_frame {
-                    "not in frame".into()
-                } else if unverified {
-                    "never shown: its plane map is unverified (D-082 finding 4; fail-closed)".into()
-                } else {
-                    verdict(e95, limit).into()
-                };
-                println!(
-                    "  {} {name} on {pid}: published e95 {} at the sport's {:.1} in limit: {word}",
-                    r.id,
-                    if e95.is_finite() {
-                        format!("{:.3} in", e95 / INCH)
-                    } else {
-                        "infinite".into()
-                    },
-                    limit / INCH
-                );
-                logo_rows.push(json!({"graphic": name, "plane": pid.to_string(), "published_e95_in": e95.is_finite().then_some(e95 / INCH), "limit_in": limit / INCH, "verdict": word}));
-            }
-        }
-        availability.push(json!({"reference": r.id, "frame_width_at_plate_ft": width_ft, "lens_certified": r.lens_certified, "lens_note": r.lens_note, "zone": zone_rows, "logos": logo_rows}));
+        availability.push(reference_availability(
+            r,
+            &cam,
+            &sport,
+            zone_plane_id,
+            graphics_file.as_ref(),
+        ));
         report_refs.push(json!({"reference": r.id, "frame": r.frame, "frame_width_at_plate_ft": width_ft, "focal_px": r.focal_px, "focal_ratio_range": FOCAL_RATIO_RANGE, "classes": ref_classes.iter().map(|(k, t)| (k.clone(), t.json())).collect::<serde_json::Map<_, _>>()}));
     }
     let mut overall = Tally::default();

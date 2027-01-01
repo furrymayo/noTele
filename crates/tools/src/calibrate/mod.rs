@@ -6,6 +6,8 @@ mod evidence_tests;
 #[cfg(test)]
 mod file_tests;
 #[cfg(test)]
+mod reference_lens_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) mod acc;

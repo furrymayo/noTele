@@ -757,6 +757,45 @@ fn known_surface(s: &RefSolution, plane: &SurfacePlane) -> MapSurface {
         )
 }
 
+/// A reference's lens verdict (D-077): the render's certificates at the
+/// focal and both ends of the range, or the failing bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LensVerdict {
+    pub certified: bool,
+    pub note: String,
+}
+
+/// The render's own ground and plane lens certificates at focal ratios
+/// [`FOCAL_RATIO_RANGE`]`[0]`, 1 and [`FOCAL_RATIO_RANGE`]`[1]` of a
+/// reference's camera. An uncertified reference keeps its maps as
+/// diagnostics; every gating read of them is infinite (D-082 (j)).
+pub fn certify_reference_lens(cam: &CameraModel) -> LensVerdict {
+    let mut failures = Vec::new();
+    for ratio in [FOCAL_RATIO_RANGE[0], 1.0, FOCAL_RATIO_RANGE[1]] {
+        let mut c = cam.clone();
+        c.pose.ptz.focal_px *= ratio;
+        let cert = notele_render::draw::lens_certificate(&c);
+        if !cert.ground {
+            failures.push(format!(
+                "ground image certificate fails at focal ratio {ratio}"
+            ));
+        }
+        if !cert.plane {
+            failures.push(format!("plane certificate fails at focal ratio {ratio}"));
+        }
+    }
+    let certified = failures.is_empty();
+    let note = if certified {
+        format!(
+            "ground and plane lens certificates hold at focal ratios {}, 1 and {}",
+            FOCAL_RATIO_RANGE[0], FOCAL_RATIO_RANGE[1]
+        )
+    } else {
+        format!("LENS UNCERTIFIED: {}", failures.join("; "))
+    };
+    LensVerdict { certified, note }
+}
+
 fn polygon_contains(poly: &[[f64; 2]], u: f64, v: f64) -> bool {
     let verts: Vec<(f64, f64)> = poly.iter().map(|p| (p[0], p[1])).collect();
     super::observe::in_polygon(u, v, &verts)
@@ -1346,30 +1385,10 @@ fn finish(
     for (r, cl) in keep.iter().enumerate() {
         let cam = solution.camera(r);
         let fit = &solution.references[r];
-        // The render's own lens certificates at the focal and both ends.
-        let mut failures = Vec::new();
-        for ratio in [FOCAL_RATIO_RANGE[0], 1.0, FOCAL_RATIO_RANGE[1]] {
-            let mut c = cam.clone();
-            c.pose.ptz.focal_px *= ratio;
-            let cert = notele_render::draw::lens_certificate(&c);
-            if !cert.ground {
-                failures.push(format!(
-                    "ground image certificate fails at focal ratio {ratio}"
-                ));
-            }
-            if !cert.plane {
-                failures.push(format!("plane certificate fails at focal ratio {ratio}"));
-            }
-        }
-        let certified = failures.is_empty();
-        let lens_note = if certified {
-            format!(
-                "ground and plane lens certificates hold at focal ratios {}, 1 and {}",
-                FOCAL_RATIO_RANGE[0], FOCAL_RATIO_RANGE[1]
-            )
-        } else {
-            format!("LENS UNCERTIFIED: {}", failures.join("; "))
-        };
+        let LensVerdict {
+            certified,
+            note: lens_note,
+        } = certify_reference_lens(&cam);
         if !certified {
             println!(
                 "  reference ref-{}: {lens_note} (unavailable for every graphic; no uncertified inverse is used)",

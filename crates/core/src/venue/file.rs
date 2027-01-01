@@ -152,6 +152,63 @@ impl PlaneE95Entry {
     }
 }
 
+/// Gating reads of a reference's maps (card MB-04, D-082 (j)). The maps of a
+/// reference whose lens is uncertified (`lens_certified = false`) stay in the
+/// file as diagnostics (the truth-judging eval still reads the raw fields),
+/// and every gating lookup on them is `None` or infinite (fail-closed): the
+/// same posture as a `verified = false` plane map. Every gate, availability
+/// report or publisher reads the maps through these, never the raw fields.
+impl ReferenceEntry {
+    /// The floor map for gating: `None` when the lens is uncertified.
+    pub fn floor_gating_map(&self) -> Option<&FloorE95Map> {
+        self.lens_certified
+            .then_some(self.floor_e95.as_ref())
+            .flatten()
+    }
+
+    /// A plane's map for gating: `None` when the lens is uncertified, when
+    /// the reference has no map on that plane, or when the map is unverified.
+    pub fn plane_gating_map(&self, plane: &crate::field::PlaneId) -> Option<&FloorE95Map> {
+        if !self.lens_certified {
+            return None;
+        }
+        self.plane_e95
+            .iter()
+            .find(|e| e.plane == *plane)
+            .and_then(PlaneE95Entry::gating_map)
+    }
+
+    /// The floor e95 at a floor position for gating: infinite when there is
+    /// no gating map.
+    pub fn floor_at(&self, x_m: f64, y_m: f64) -> f64 {
+        self.floor_gating_map()
+            .map_or(f64::INFINITY, |m| m.at(x_m, y_m))
+    }
+
+    /// The e95 at a plane position for gating: infinite when there is no
+    /// gating map on that plane.
+    pub fn plane_at(&self, plane: &crate::field::PlaneId, u: f64, v: f64) -> f64 {
+        self.plane_gating_map(plane)
+            .map_or(f64::INFINITY, |m| m.at(u, v))
+    }
+
+    /// A floor graphic's published e95 for gating (SPEC §8.2): infinite when
+    /// there is no gating map.
+    pub fn floor_graphic_e95_m(&self, samples: &[[f64; 2]]) -> f64 {
+        crate::gate::fixed::graphic_e95_m(self.floor_gating_map(), samples)
+    }
+
+    /// A graphic's published e95 on a plane for gating (SPEC §8.2): infinite
+    /// when there is no gating map on that plane.
+    pub fn plane_graphic_e95_m(
+        &self,
+        plane: &crate::field::PlaneId,
+        samples_uv: &[[f64; 2]],
+    ) -> f64 {
+        crate::gate::fixed::graphic_e95_m(self.plane_gating_map(plane), samples_uv)
+    }
+}
+
 /// An image polygon of a reference where patches may not be chosen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchExclude {
@@ -2005,6 +2062,58 @@ width = "0.05 m"
             err.key, "reference[0].plane_e95.plate_front.verified",
             "{err}"
         );
+    }
+
+    /// D-082 (j): the reference's gating accessors follow the lens
+    /// certificate and the plane marker; the raw maps stay as diagnostics.
+    #[test]
+    fn an_uncertified_reference_fails_closed_on_every_gating_map() {
+        let zone = crate::field::PlaneId::new("plate_front").unwrap();
+        let pad = crate::field::PlaneId::new("backstop_pad").unwrap();
+        let mut r = reference_entry();
+        // In the file's order (by plane id).
+        r.plane_e95.insert(
+            0,
+            PlaneE95Entry {
+                plane: pad,
+                verified: false,
+                note: "D-082 finding 4: coverage not established".into(),
+                map: r.plane_e95[0].map.clone(),
+            },
+        );
+        // Certified: the floor and the verified plane gate; the unverified
+        // plane does not.
+        assert_eq!(r.floor_gating_map(), r.floor_e95.as_ref());
+        assert_eq!(r.floor_at(-1.0, -2.0), 0.001);
+        assert!((r.floor_graphic_e95_m(&[[-1.0, -2.0]]) - 1.5 * 0.001).abs() < 1e-15);
+        assert_eq!(r.plane_gating_map(&zone), Some(&r.plane_e95[1].map));
+        assert_eq!(r.plane_at(&zone, 0.0, 0.0), 0.002);
+        assert!((r.plane_graphic_e95_m(&zone, &[[0.0, 0.0]]) - 1.5 * 0.002).abs() < 1e-15);
+        assert!(r.plane_gating_map(&pad).is_none());
+        assert_eq!(r.plane_at(&pad, 0.0, 0.0), f64::INFINITY);
+        assert_eq!(r.plane_graphic_e95_m(&pad, &[[0.0, 0.0]]), f64::INFINITY);
+        // Uncertified: every gating read is None or infinite, the verified
+        // zone plane's included, while the raw maps are kept.
+        r.lens_certified = false;
+        r.lens_note = "LENS UNCERTIFIED: plane certificate fails at focal ratio 1.15".into();
+        assert!(r.floor_gating_map().is_none());
+        assert_eq!(r.floor_at(-1.0, -2.0), f64::INFINITY);
+        assert_eq!(r.floor_graphic_e95_m(&[[-1.0, -2.0]]), f64::INFINITY);
+        for plane in [zone, pad] {
+            assert!(r.plane_gating_map(&plane).is_none());
+            assert_eq!(r.plane_at(&plane, 0.0, 0.0), f64::INFINITY);
+            assert_eq!(r.plane_graphic_e95_m(&plane, &[[0.0, 0.0]]), f64::INFINITY);
+        }
+        assert!(r.floor_e95.is_some() && r.plane_e95[1].verified);
+        // And so after a round trip through the file.
+        let mut v = venue2();
+        v.references.push(r);
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("lens_certified = false"));
+        let back = VenueFile::parse(&text).unwrap();
+        assert_eq!(back, v);
+        assert!(back.references[0].floor_gating_map().is_none());
+        assert!(back.references[0].plane_gating_map(&zone).is_none());
     }
 
     #[test]
