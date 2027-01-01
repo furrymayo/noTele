@@ -351,9 +351,19 @@ pub fn run_clip(
         (None, None) => None,
     };
     let q = measure_quantities(&m);
-    let range = recovery::range_check(model, &q, scale.as_ref(), m.frames.len() as f64 * m.dt);
+    // A ballpark clip's truth carries compressed game time since the
+    // references (card MB-03a): the lighting series and the time axis use
+    // it; every other clip uses the clip time.
+    let game_time: Option<Vec<f64>> =
+        truth.and_then(|t| t.frames.iter().map(|f| f.since_refs_s).collect());
+    let span_s = game_time
+        .as_ref()
+        .map_or(m.frames.len() as f64 * m.dt, |g| {
+            g.iter().copied().fold(0.0, f64::max)
+        });
+    let range = recovery::range_check(model, &q, scale.as_ref(), span_s);
     let rec = truth.map(|t| recovery::recover(t, &m, &q, scale.as_ref(), threads));
-    let json = report_json(
+    let mut json = report_json(
         video,
         label,
         model,
@@ -363,6 +373,9 @@ pub fn run_clip(
         rec.as_ref(),
         scale.as_ref(),
     );
+    if let Some(g) = &game_time {
+        json["lighting_drift"] = lighting_json_game(&q, m.dt, g);
+    }
     let txt = clip_summary(&json);
     let _ = write!(log, "{txt}");
     Ok(ClipReport { json, txt })
@@ -1177,10 +1190,48 @@ fn lighting_json(q: &Quantities, dt: f64) -> Value {
     let ys: Vec<f64> = q.lighting.iter().map(|l| l.2).collect();
     json!({
         "definition": "for hold frames of each framing, the share of the reference's patches (inside the frame) whose NCC at their matched place against that framing's reference (its first hold's first stable frame) is below 0.5; a patch that does not match counts as below; matched places include each patch's own refinement, so shimmer and residual motion do not count as drift",
+        "time_source": "clip",
         "bin_s": bin,
         "series": bins.iter().map(|(b, (s, n))| json!({ "t_s": (*b as f64 + 0.5) * bin, "share_below_0_5": s / *n as f64, "frames": n })).collect::<Vec<_>>(),
         "mean_share": ys.iter().sum::<f64>() / ys.len() as f64,
         "slope_per_hour": quantities::slope(&xs, &ys),
+    })
+}
+
+/// [`lighting_json`] on a synthetic clip whose truth carries compressed
+/// game time since the references (card MB-03a): the series, the bins and
+/// the slope per hour use that time, and every hold frame is listed.
+fn lighting_json_game(q: &Quantities, dt: f64, game_s: &[f64]) -> Value {
+    if q.lighting.is_empty() {
+        return json!({ "series": [], "slope_per_hour": null, "reason": "no hold frames", "time_source": "truth (synthetic, compressed game time)" });
+    }
+    let at = |t: f64| {
+        let n = (t / dt).round().max(0.0) as usize;
+        (n, game_s.get(n).copied().unwrap_or(t))
+    };
+    let t_end = q.lighting.iter().map(|l| at(l.0).1).fold(0.0, f64::max);
+    let bin = (t_end / 20.0).max(1.0).max(dt);
+    let mut bins: std::collections::BTreeMap<usize, (f64, usize)> = Default::default();
+    for (t, _, s) in &q.lighting {
+        let e = bins
+            .entry((at(*t).1 / bin).floor() as usize)
+            .or_insert((0.0, 0));
+        e.0 += s;
+        e.1 += 1;
+    }
+    let xs: Vec<f64> = q.lighting.iter().map(|l| at(l.0).1 / 3600.0).collect();
+    let ys: Vec<f64> = q.lighting.iter().map(|l| l.2).collect();
+    json!({
+        "definition": "for hold frames of each framing, the share of the reference's patches (inside the frame) whose NCC at their matched place against that framing's reference (its first hold's first stable frame) is below 0.5; a patch that does not match counts as below; matched places include each patch's own refinement, so shimmer and residual motion do not count as drift",
+        "time_source": "truth (synthetic, compressed game time)",
+        "bin_s": bin,
+        "series": bins.iter().map(|(b, (s, n))| json!({ "t_s": (*b as f64 + 0.5) * bin, "share_below_0_5": s / *n as f64, "frames": n })).collect::<Vec<_>>(),
+        "mean_share": ys.iter().sum::<f64>() / ys.len() as f64,
+        "slope_per_hour": quantities::slope(&xs, &ys),
+        "frames": q.lighting.iter().map(|l| {
+            let (n, g) = at(l.0);
+            json!({ "frame": n, "framing_group": l.1, "time_since_references_s": g, "share_below_0_5": l.2 })
+        }).collect::<Vec<_>>(),
     })
 }
 

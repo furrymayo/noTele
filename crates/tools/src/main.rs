@@ -37,6 +37,7 @@ mod lint;
 mod logo;
 mod matte;
 mod plane;
+mod presets;
 mod record_ndi;
 mod render;
 mod report;

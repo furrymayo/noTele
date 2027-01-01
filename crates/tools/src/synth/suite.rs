@@ -84,6 +84,7 @@ pub const LOCKED_MOVED_PX: f64 = 0.75;
 
 pub const SUITE_USAGE: &str = "\
 synth suite SYN-P1|SYN-BB --out <dir> [--set full|ci] [--only <sub-suite>] [--threads <n>]
+synth suite SYN-BSB --out <dir> [--part venues,opcam,gateoff] [--plan-only] [--keep-media]
 synth verify <dir>/MANIFEST.json [--regenerate] [--clip <sub-suite/name>]... [--threads <n>]";
 
 /// Which suite: the turf suite of card M1-05 or the court suite of M2-14.

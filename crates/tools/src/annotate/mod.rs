@@ -58,10 +58,11 @@ const MIN_PLACED: usize = 10;
 pub const LONE_SAMPLE: &str = "a line needs at least two samples that agree (one alone cannot be told from a click on other paint)";
 
 /// Sport presets built into the binary, so `annotate` works from any
-/// directory without a config file. `basketball` has presets: the names
-/// `bb-ncaa`, `bb-nfhs` and `bb-nba` load it with that preset (docs/SPEC.md
-/// §9.2, card M2-11).
-const BUILTIN_SPORTS: [(&str, &str); 5] = [
+/// directory without a config file. `basketball` and `baseball` have
+/// presets: the prefixed names of [`crate::presets`] (`bb-ncaa`, `bb-nfhs`,
+/// `bb-nba`, docs/SPEC.md §9.2, card M2-11; `bsb-ncaa`, `bsb-nfhs`,
+/// `bsb-mlb`, card MB-03a) load it with that preset.
+const BUILTIN_SPORTS: [(&str, &str); 6] = [
     ("ncaa", include_str!("../../../../data/sports/ncaa.toml")),
     ("nfl", include_str!("../../../../data/sports/nfl.toml")),
     ("nfhs", include_str!("../../../../data/sports/nfhs.toml")),
@@ -70,15 +71,15 @@ const BUILTIN_SPORTS: [(&str, &str); 5] = [
         "basketball",
         include_str!("../../../../data/sports/basketball.toml"),
     ),
+    (
+        "baseball",
+        include_str!("../../../../data/sports/baseball.toml"),
+    ),
 ];
-
-/// The court names: `bb-<preset>` is the built-in `basketball` file loaded
-/// with `--preset <preset>`.
-const COURT_PREFIX: &str = "bb-";
 
 const USAGE: &str = "\
 usage:
-  notele-tools annotate <clip> [--sport <preset|bb-ncaa|bb-nfhs|bb-nba|file.toml>] [--param <name>=<value>]...
+  notele-tools annotate <clip> [--sport <preset|bb-ncaa|bb-nfhs|bb-nba|bsb-ncaa|bsb-nfhs|bsb-mlb|file.toml>] [--param <name>=<value>]...
                         [--split tuning|held-out] [--frames <list>]
                         [--out <file.json>] [--port <n>] [--no-browser]
   notele-tools annotate check <file.json> [--sport <preset|file.toml>] [--param <name>=<value>]...
@@ -107,7 +108,8 @@ check --require-split fails on a file without one. --param rides the sport
 loader's override path (as `synth --param`) and is recorded as a number.
 
 Sports: the football presets ncaa, nfl, nfhs (and toy), or a court by name
-(bb-ncaa, bb-nfhs, bb-nba: data/sports/basketball.toml with that preset).
+(bb-ncaa, bb-nfhs, bb-nba: data/sports/basketball.toml with that preset), or a
+ballpark by name (bsb-ncaa, bsb-nfhs, bsb-mlb: data/sports/baseball.toml).
 On a court the arcs (centre_circle, free_throw_circle, three_point_arc,
 restricted_area_arc) are traced with the Line tool and crossed with a stripe
 or another arc; where the two meet twice (a circle and a line) the field map
@@ -241,29 +243,22 @@ pub fn load_sport_with(
         BUILTIN_SPORTS.iter().find(|(n, _)| *n == name)
     {
         ((*n).to_owned(), (*t).to_owned(), None)
-    } else if let Some(court) = name
-        .strip_prefix(COURT_PREFIX)
-        .filter(|c| !c.is_empty())
-        .and_then(|c| {
-            BUILTIN_SPORTS
-                .iter()
-                .find(|(n, _)| *n == "basketball")
-                .map(|(_, t)| (c, *t))
-        })
-    {
-        options.preset = Some(court.0.to_owned());
-        (
-            "basketball".to_owned(),
-            court.1.to_owned(),
-            Some(name.to_owned()),
-        )
+    } else if let Some(prefixed) = crate::presets::resolve(name) {
+        let (file, preset) = prefixed.map_err(|e| format!("--sport {e}"))?;
+        let text = BUILTIN_SPORTS
+            .iter()
+            .find(|(n, _)| *n == file)
+            .map(|(_, t)| *t)
+            .ok_or_else(|| format!("--sport `{name}`: no built-in sport file {file}"))?;
+        options.preset = Some(preset.to_owned());
+        (file.to_owned(), text.to_owned(), Some(name.to_owned()))
     } else if Path::new(name).is_file() {
         let text = std::fs::read_to_string(name).map_err(|e| format!("{name}: {e}"))?;
         (name.to_owned(), text, None)
     } else {
         let names: Vec<&str> = BUILTIN_SPORTS.iter().map(|(n, _)| *n).collect();
         return Err(format!(
-            "--sport `{name}` is neither a built-in preset ({}), a court name (bb-ncaa, bb-nfhs, bb-nba) nor a file",
+            "--sport `{name}` is neither a built-in preset ({}), a court name (bb-ncaa, bb-nfhs, bb-nba), a baseball name (bsb-ncaa, bsb-nfhs, bsb-mlb) nor a file",
             names.join(", ")
         ));
     };

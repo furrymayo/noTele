@@ -605,6 +605,7 @@ Headings only.
 - After: MB-01. Lane: eng. Effort: about 2 to 3 eng-days. Caleb: — (revised Q22 answered 2026-12-30: 3 in, D-078).
 
 **MB-03a Ballpark generator: geometry, light and the operated camera** (tools)
+- **Built (card MB-03a, 2026-12-31; D-081).** `synth --preset bsb-ncaa|bsb-nfhs|bsb-mlb` (venues `v01`..`v08` and `stand-in`, `--camera cf|high-home`, `--light pregame|game|day|night|dusk`) and `synth suite SYN-BSB --part venues,opcam,gateoff` with pruned OPCAM media and `synth verify --regenerate`: the ground, the mound solid on the sport's faces with the venue's back slope, the pad, wall and stands, chalk with wear, sun shadows, towers, dusk and cloud steps on compressed game time, MB-06a's track placed per venue, four pre-game references with the true motion against each, the zone in the truth failing closed, the generated drift and its follow check. MB-03b's are not built: players, bat, ball, umpire, the net drawn (declared only), dirt behaviour and cast shadows of people. Measured values: docs/STATUS.md, "MB-03a".
 - Outcome: `notele-tools synth` renders a ballpark from a baseball preset and a synthetic venue.
   - **The park.** Dirt, grass with mowing stripes, the mound with its table, slopes and skirt, chalk lines with wear, and the pad.
   - **Cameras.** An **operated CF camera** driven by MB-06a's motion models (340 to 400 ft from the mound, 15 to 40 ft up, 0 to 20 ft off the axis, long lens) and a high-home camera.

@@ -547,6 +547,28 @@ pub struct MountDrift {
     pub pitch_rate_rad_s: f64,
 }
 
+/// A short jolt of the mount (card MB-03a, `SYN-BSB-GATEOFF` "bump"): from
+/// `t_s` on, pitch adds `amp * exp(-(t - t_s) / decay_s) * sin(2 pi hz (t -
+/// t_s))` and roll a third of it, while pan and tilt keep following the
+/// track as aimed from the nominal mount.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MountBump {
+    pub t_s: f64,
+    pub amp_rad: f64,
+    pub decay_s: f64,
+    pub hz: f64,
+}
+
+/// The head moved (card MB-03a, `SYN-BSB-GATEOFF` "moved camera
+/// position"): from `t_s` on, the rotation centre is translated by `d_m`
+/// (field metres) while pan, tilt and focal are unchanged, so the scene
+/// shows parallax no image warp can follow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MountMove {
+    pub t_s: f64,
+    pub d_m: [f64; 3],
+}
+
 /// A sinusoidal shake of the mount's attitude (card M2-14,
 /// `SYN-BB-GATEOFF` "shake"): from `t_s` on, pitch adds
 /// `amp * sin(2 pi hz (t - t_s))` and roll `amp * roll_share * cos(...)`.
@@ -629,6 +651,10 @@ pub struct ShotSpec {
     /// warps the full render. `None` on every other shot, so their bytes
     /// are unchanged.
     pub opcam: Option<Box<super::motion::track::Track>>,
+    /// The ballpark's mount events (card MB-03a); `None` on every other
+    /// shot, so their bytes are unchanged.
+    pub mount_bump: Option<MountBump>,
+    pub mount_move: Option<MountMove>,
 }
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
@@ -912,6 +938,8 @@ impl ShotSpec {
             light_flicker: None,
             sweep: None,
             opcam: None,
+            mount_bump: None,
+            mount_move: None,
         }
     }
 
@@ -1066,6 +1094,8 @@ impl ShotSpec {
             light_flicker: None,
             sweep: None,
             opcam: None,
+            mount_bump: None,
+            mount_move: None,
         }
     }
 
@@ -1091,6 +1121,20 @@ impl ShotSpec {
             let phase = std::f64::consts::TAU * s.hz * (t_s - s.t_s);
             m.attitude.pitch_rad += s.amp_rad * phase.sin();
             m.attitude.roll_rad += s.amp_rad * s.roll_share * phase.cos();
+        }
+        if let Some(b) = self.mount_bump
+            && t_s >= b.t_s
+        {
+            let dt = t_s - b.t_s;
+            let a = b.amp_rad * (-dt / b.decay_s).exp() * (std::f64::consts::TAU * b.hz * dt).sin();
+            m.attitude.pitch_rad += a;
+            m.attitude.roll_rad += a / 3.0;
+        }
+        if let Some(mv) = self.mount_move
+            && t_s >= mv.t_s
+        {
+            let c = m.rotation_centre;
+            m.rotation_centre = FieldPoint::new(c.x + mv.d_m[0], c.y + mv.d_m[1], c.z + mv.d_m[2]);
         }
         m
     }
@@ -1124,7 +1168,15 @@ impl ShotSpec {
     /// in.
     pub fn ptz_at(&self, t_s: f64) -> Ptz {
         if let Some(track) = &self.opcam {
-            return track.ptz(t_s);
+            // An extender on an operated camera (card MB-03a's GATEOFF
+            // case); no `synth motion` shot has one.
+            let mut p = track.ptz(t_s);
+            if let Some(e) = self.extender
+                && t_s >= e.t_s
+            {
+                p.focal_px *= e.factor;
+            }
+            return p;
         }
         let mut p = self.aimed_ptz_at(t_s);
         if let Some(e) = self.extender

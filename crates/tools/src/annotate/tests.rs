@@ -3402,3 +3402,30 @@ fn a8_a_video_file_needs_a_sport() {
     let (sport, r) = super::sport_for(Some("bb-nfhs"), &[], None).unwrap();
     assert_eq!((sport.id(), r.preset.as_str()), ("basketball", "bb-nfhs"));
 }
+
+/// Card MB-03a: annotate's `--sport` takes the baseball names of the shared
+/// prefix table (the built-in baseball file with that preset, recorded as
+/// given); a bare prefix or an unknown preset is refused with a message
+/// naming it, and the court names behave as before.
+#[test]
+fn baseball_names_load_through_the_prefix_table() {
+    for p in ["ncaa", "nfhs", "mlb"] {
+        let name = format!("bsb-{p}");
+        let (sport, recorded) = load_sport(&name).unwrap();
+        assert_eq!(sport.id(), "baseball", "{name}");
+        assert_eq!(recorded, name);
+        let (synth_name, r) = crate::synth::resolve_preset_with(&name, &[]).unwrap();
+        assert_eq!(synth_name, name);
+        let from_file = crate::synth::load_sport(&r).unwrap();
+        assert_eq!(
+            sport.field_model(SurfaceModel::Flat, 0).markings.len(),
+            from_file.field_model(SurfaceModel::Flat, 0).markings.len(),
+            "{name}: annotate and synth load the same preset"
+        );
+    }
+    let e = load_sport("bsb-").unwrap_err();
+    assert!(e.contains("'bsb-'") && e.contains("baseball.toml"), "{e}");
+    let e = load_sport("bsb-xyz").unwrap_err();
+    assert!(e.contains("baseball") && e.contains("xyz"), "{e}");
+    assert!(load_sport("bb-ncaa").is_ok_and(|(s, r)| s.id() == "basketball" && r == "bb-ncaa"));
+}

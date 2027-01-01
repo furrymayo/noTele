@@ -975,3 +975,30 @@ fn cli_parsing_and_preset_resolution() {
     assert!((d.half_width_m - 24.384).abs() < 1e-9, "{d:?}");
     assert!((d.half_length_m - (54.864 + 0.0508)).abs() < 1e-9, "{d:?}");
 }
+
+/// Card MB-03a: the baseball names resolve through the shared prefix table
+/// to `data/sports/baseball.toml` with their preset; a bare or unknown
+/// preset fails with a message naming it; only a court name defaults to
+/// hardwood.
+#[test]
+fn baseball_names_resolve_through_the_prefix_table() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    for p in ["ncaa", "nfhs", "mlb"] {
+        let name = format!("bsb-{p}");
+        let (shown, r) = super::resolve_preset(&name).unwrap();
+        assert_eq!(shown, name);
+        assert!(r.path.ends_with("data/sports/baseball.toml"), "{name}");
+        assert_eq!(r.options, LoadOptions::preset(p));
+        let sport = super::load_sport(&r).unwrap();
+        assert_eq!(sport.id(), "baseball");
+    }
+    let e = super::resolve_preset("bsb-").unwrap_err();
+    assert!(e.contains("'bsb-'") && e.contains("baseball.toml"), "{e}");
+    let (_, r) = super::resolve_preset("bsb-xyz").unwrap();
+    let e = super::load_sport(&r).unwrap_err();
+    assert!(e.contains("baseball.toml") && e.contains("xyz"), "{e}");
+    let a = super::parse(&s(&["--out", "x", "--preset", "bsb-ncaa"])).unwrap();
+    assert_eq!(a.options.floor, FloorKind::Turf);
+    let a = super::parse(&s(&["--out", "x", "--preset", "bb-nba"])).unwrap();
+    assert_eq!(a.options.floor, FloorKind::Hardwood);
+}
