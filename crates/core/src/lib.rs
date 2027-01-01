@@ -28,6 +28,7 @@
 //!   loader behind private types (T-CRATES checks this).
 
 pub mod camera;
+pub mod confidence;
 pub mod conformance;
 pub mod field;
 pub mod gate;

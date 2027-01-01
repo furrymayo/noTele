@@ -26,9 +26,10 @@ pub const REFERENCE_SIDELINE: &str = "reference-sideline-minus-y";
 /// sideline to choose.
 pub const SPORT_FRAME: &str = "sport-frame";
 /// The venue-file schemas this build reads; 1 is written whenever the
-/// content needs nothing of 2 (so a schema-1 file writes back byte for
-/// byte).
-pub const VENUE_SCHEMA_VERSIONS: [u64; 2] = [1, 2];
+/// content needs nothing of 2, and 2 whenever it needs nothing of 3 (so a
+/// schema-1 or schema-2 file writes back byte for byte). Schema 3 (card
+/// MB-04) adds `[[reference]]` and `[[prior]]`.
+pub const VENUE_SCHEMA_VERSIONS: [u64; 3] = [1, 2, 3];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileError {
@@ -70,6 +71,73 @@ pub struct VenueFile {
     pub planes: Vec<VenuePlane>,
     /// Schema 2: markings the rule books do not describe.
     pub venue_markings: Vec<VenueMarking>,
+    /// Schema 3: calibrated reference framings of a registered camera
+    /// (SPEC §9.2, §21.4; card MB-04). Written only by `calibrate venue`
+    /// from a calibration recording; read-only everywhere else.
+    pub references: Vec<ReferenceEntry>,
+    /// Schema 3: the optional priors a calibration used, with provenance.
+    pub priors: Vec<PriorEntry>,
+}
+
+/// A `[[reference]]` (schema 3, SPEC §9.2): one calibrated reference framing
+/// of a registered camera, where it came from, its pose and optics, the
+/// focal-ratio range it is validated for, the render's lens certificate at
+/// that range, its registration patches and its e95 maps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReferenceEntry {
+    pub id: String,
+    pub camera: String,
+    /// The calibration recording: its path relative to the annotation set
+    /// (a file name or a synthetic clip id), its bytes' SHA-256 and the frame.
+    pub recording: String,
+    pub recording_sha256: String,
+    pub frame: u64,
+    pub pan_rad: f64,
+    pub tilt_rad: f64,
+    pub focal_px: f64,
+    pub k1: f64,
+    pub k2: f64,
+    /// The camera's shared principal point (every reference carries it).
+    pub principal_point: [f64; 2],
+    /// `[lo, hi]` focal ratio against this reference it is validated for,
+    /// `lo < 1 < hi` (SPEC §21.4 default 0.85 to 1.15).
+    pub focal_ratio_range: [f64; 2],
+    /// Over (pan, tilt, ln focal): this reference's block of the joint
+    /// covariance (for reports; the maps carry the full joint covariance).
+    pub covariance: [[f64; 3]; 3],
+    pub residual_px_rms: f64,
+    /// The recording frames whose observations were accumulated onto it.
+    pub frames: Vec<String>,
+    /// The render's ground and plane lens certificates at the focal and at
+    /// both ends of the range all hold (D-077); otherwise the failing bound.
+    pub lens_certified: bool,
+    pub lens_note: String,
+    pub patches: Vec<StillnessPatch>,
+    pub patch_exclude: Vec<PatchExclude>,
+    pub floor_e95: Option<FloorE95Map>,
+    /// Per plane id, its e95 grid in the plane's `(u, v)` (`x0_m`, `y0_m`
+    /// are `u0`, `v0`).
+    pub plane_e95: Vec<(crate::field::PlaneId, FloorE95Map)>,
+}
+
+/// An image polygon of a reference where patches may not be chosen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchExclude {
+    pub vertices: Vec<[f64; 2]>,
+}
+
+/// A `[[prior]]` (schema 3): an optional prior a calibration used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriorEntry {
+    /// The prior's name as entered (`pad-distance`, `back-slope`, `pole`).
+    pub name: String,
+    /// The plane or segment it constrains.
+    pub target: String,
+    pub value: f64,
+    pub sigma: f64,
+    /// `m` or `rad`.
+    pub unit: String,
+    pub provenance: Provenance,
 }
 
 /// Where a venue plane's parameters come from (SPEC §9.2, schema 2).
@@ -431,6 +499,8 @@ mod tests {
         VenueFile {
             planes: Vec::new(),
             venue_markings: Vec::new(),
+            references: Vec::new(),
+            priors: Vec::new(),
             revision: 1,
             written_by: "test\n\"\\\t\u{0001} λ".into(),
             sport: SportEntry {
@@ -568,6 +638,12 @@ mod tests {
             text
         } else {
             format!("{text} {:?} {:?}", v.planes, v.venue_markings)
+        };
+        // Card MB-04: present only in a schema-3 file that has them.
+        let text = if v.references.is_empty() && v.priors.is_empty() {
+            text
+        } else {
+            format!("{text} {:?} {:?}", v.references, v.priors)
         };
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in text.bytes() {
@@ -792,8 +868,8 @@ mod tests {
             VenueFile::parse as fn(&str) -> Result<VenueFile, FileError>,
         )] {
             for (from, to, key) in [
-                // Venue schema 2 is read since card MB-01; 3 is not.
-                ("schema_version = 1", "schema_version = 3", "schema_version"),
+                // Venue schema 2 is read since card MB-01, 3 since MB-04; 4 is not.
+                ("schema_version = 1", "schema_version = 4", "schema_version"),
                 ("format = \"notele-venue\"", "format = \"other\"", "format"),
                 ("revision = 1", "revision = \"1\"", "revision"),
                 ("revision = 1\n", "", "revision"),
@@ -1312,9 +1388,13 @@ mod tests {
             e.message.contains("sport-frame needs schema_version 2"),
             "{e}"
         );
+        // Schema 3 is read since card MB-04 (its lists are required); 4 is not.
         let three = one.replace("schema_version = 1", "schema_version = 3");
         let e = VenueFile::parse(&three).unwrap_err();
-        assert_eq!(e.message, "unsupported 3; this build reads 1 and 2");
+        assert_eq!(e.key, "plane");
+        let four = one.replace("schema_version = 1", "schema_version = 4");
+        let e = VenueFile::parse(&four).unwrap_err();
+        assert_eq!(e.message, "unsupported 4; this build reads 1 and 2 and 3");
         let text = venue2().to_toml().unwrap();
         let e = VenueFile::parse(&text.replace(SPORT_FRAME, "sport-frames")).unwrap_err();
         assert_eq!(e.key, "reference_sideline");
@@ -1782,6 +1862,125 @@ width = "0.05 m"
             errs.iter()
                 .any(|m| m.contains("graphic 'wall_logo' leaves plane 'end_wall'")),
             "{errs:?}"
+        );
+    }
+
+    // ----- venue schema 3 (card MB-04) ------------------------------------
+
+    fn reference_entry() -> ReferenceEntry {
+        ReferenceEntry {
+            id: "ref-1".into(),
+            camera: "cf".into(),
+            recording: "venue/cf-pregame".into(),
+            recording_sha256: "ab".repeat(32),
+            frame: 60,
+            pan_rad: -1.5988,
+            tilt_rad: 0.0595,
+            focal_px: 28618.5,
+            k1: -0.0005,
+            k2: 0.0,
+            principal_point: [961.5, 538.25],
+            focal_ratio_range: [0.85, 1.15],
+            covariance: [[1e-10, 0.0, 0.0], [0.0, 2e-10, 0.0], [0.0, 0.0, 3e-6]],
+            residual_px_rms: 0.31,
+            frames: vec!["ann.json#52".into(), "ann.json#56".into()],
+            lens_certified: true,
+            lens_note: "ground and plane certificates hold at 0.85, 1 and 1.15".into(),
+            patches: vec![StillnessPatch {
+                u: 100.5,
+                v: 200.5,
+                size_px: 2,
+                texture: 3.0,
+                luma: "0000100203ff".into(),
+            }],
+            patch_exclude: vec![PatchExclude {
+                vertices: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 5.0]],
+            }],
+            floor_e95: Some(FloorE95Map {
+                x0_m: -1.0,
+                y0_m: -2.0,
+                step_m: 0.25,
+                nx: 2,
+                ny: 1,
+                e95_m: vec![0.001, f64::INFINITY],
+            }),
+            plane_e95: vec![(
+                crate::field::PlaneId::new("plate_front").unwrap(),
+                FloorE95Map {
+                    x0_m: 0.0,
+                    y0_m: 0.0,
+                    step_m: 0.2,
+                    nx: 1,
+                    ny: 2,
+                    e95_m: vec![0.002, 0.004],
+                },
+            )],
+        }
+    }
+
+    #[test]
+    fn schema3_references_and_priors_round_trip_and_schema2_stays_2() {
+        let base = venue2();
+        assert_eq!(base.schema_version(), 2);
+        let mut v = base.clone();
+        v.references.push(reference_entry());
+        v.priors.push(PriorEntry {
+            name: "pad-distance".into(),
+            target: "backstop_pad".into(),
+            value: 15.85,
+            sigma: 0.05,
+            unit: "m".into(),
+            provenance: Provenance::Entered,
+        });
+        assert_eq!(v.schema_version(), 3);
+        let text = v.to_toml().unwrap();
+        assert!(text.starts_with("format = \"notele-venue\"\nschema_version = 3\n"));
+        assert!(text.contains("[reference.plane_e95.plate_front]"));
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        // A schema-2 writer never mentions the new keys.
+        let old = base.to_toml().unwrap();
+        assert!(
+            !old.contains("\nreference = ")
+                && !old.contains("[[reference]]")
+                && !old.contains("\nprior = ")
+        );
+    }
+
+    #[test]
+    fn schema3_keys_are_refused_below_3_and_located_when_malformed() {
+        let mut v = venue2();
+        v.references.push(reference_entry());
+        let text = v.to_toml().unwrap();
+        let old = text.replacen("schema_version = 3", "schema_version = 2", 1);
+        let e = VenueFile::parse(&old).unwrap_err();
+        assert_eq!(e.key, "reference");
+        assert!(e.message.contains("schema_version 3"), "{e}");
+        let bad = text.replacen(
+            "focal_ratio_range = [0.85, 1.15]",
+            "focal_ratio_range = [1.05, 1.15]",
+            1,
+        );
+        let e = VenueFile::parse(&bad).unwrap_err();
+        assert_eq!(e.key, "reference[0].focal_ratio_range", "{e}");
+        let bad = text.replacen(
+            "frames = [\"ann.json#52\", \"ann.json#56\"]",
+            "frames = []",
+            1,
+        );
+        assert_eq!(
+            VenueFile::parse(&bad).unwrap_err().key,
+            "reference[0].frames"
+        );
+        let bad = text.replacen(
+            "[reference.plane_e95.plate_front]",
+            "[reference.plane_e95.Plate]",
+            1,
+        );
+        assert!(
+            VenueFile::parse(&bad)
+                .unwrap_err()
+                .key
+                .starts_with("reference[0].plane_e95")
         );
     }
 }

@@ -125,6 +125,8 @@ fn fixture() -> TestFiles {
     let v = VenueFile {
         planes: Vec::new(),
         venue_markings: Vec::new(),
+        references: Vec::new(),
+        priors: Vec::new(),
         revision: 4,
         written_by: "test".into(),
         sport: binding,

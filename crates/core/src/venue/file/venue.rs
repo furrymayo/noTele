@@ -5,6 +5,8 @@ use crate::geometry::SurfacePoint;
 
 /// Keys that exist only from venue schema 2 (card MB-01).
 const SCHEMA2_KEYS: [&str; 2] = ["plane", "venue_marking"];
+/// Keys that exist only from venue schema 3 (card MB-04).
+const SCHEMA3_KEYS: [&str; 2] = ["reference", "prior"];
 
 impl VenueFile {
     pub fn parse(text: &str) -> Result<Self, FileError> {
@@ -48,7 +50,26 @@ impl VenueFile {
             }
             (Vec::new(), Vec::new())
         };
+        let (references, priors) = if schema >= 3 {
+            (
+                t.get::<Vec<ReferenceEntry>>("reference")?,
+                t.get::<Vec<PriorEntry>>("prior")?,
+            )
+        } else {
+            if let Some(k) = SCHEMA3_KEYS.iter().find(|k| t.has(k)) {
+                return Err(FileError::new(
+                    *k,
+                    format!("needs schema_version 3 (this file is schema_version {schema})"),
+                ));
+            }
+            (Vec::new(), Vec::new())
+        };
         t.finish()?;
+        check_unique(
+            references.iter().map(|r| r.id.clone()),
+            "reference",
+            "reference id",
+        )?;
         check_unique(
             planes.iter().map(|p| p.plane.id.to_string()),
             "plane",
@@ -74,13 +95,17 @@ impl VenueFile {
             calibration,
             planes,
             venue_markings,
+            references,
+            priors,
         })
     }
 
     /// The schema this file is written with: 1 unless it has schema-2
     /// content (planes, venue markings or the `sport-frame` token).
     pub fn schema_version(&self) -> u64 {
-        if self.planes.is_empty()
+        if !self.references.is_empty() || !self.priors.is_empty() {
+            3
+        } else if self.planes.is_empty()
             && self.venue_markings.is_empty()
             && self.reference_sideline == REFERENCE_SIDELINE
         {
@@ -109,6 +134,10 @@ impl VenueFile {
         if schema >= 2 {
             w.empty("plane", self.planes.is_empty());
             w.empty("venue_marking", self.venue_markings.is_empty());
+        }
+        if schema >= 3 {
+            w.empty("reference", self.references.is_empty());
+            w.empty("prior", self.priors.is_empty());
         }
         w.table("sport");
         w.string("file", &self.sport.file);
@@ -205,6 +234,18 @@ impl VenueFile {
         }
         for m in &self.venue_markings {
             write_marking(&mut w, m);
+        }
+        for r in &self.references {
+            write_reference(&mut w, r);
+        }
+        for p in &self.priors {
+            w.entry("prior");
+            w.string("name", &p.name);
+            w.string("target", &p.target);
+            w.float("value", p.value);
+            w.float("sigma", p.sigma);
+            w.string("unit", &p.unit);
+            w.string("provenance", p.provenance.as_str());
         }
         // Refuse malformed in-memory entries too, including every non-finite
         // scalar/array element, before any bytes are returned to the caller.
@@ -565,41 +606,218 @@ fn write_pose(w: &mut Writer, p: &FixedPoseEntry) {
     }
     w.empty("patch", p.patches.is_empty());
     if let Some(m) = &p.floor_e95 {
-        w.table("fixed_pose.floor_e95");
-        w.float("x0_m", m.x0_m);
-        w.float("y0_m", m.y0_m);
-        w.float("step_m", m.step_m);
-        w.raw("nx", m.nx);
-        w.raw("ny", m.ny);
-        let um: Vec<u64> = m
-            .e95_m
-            .iter()
-            .map(|v| {
-                if v.is_finite() && *v >= 0.0 {
-                    // Round up (a value already whole in micrometres up to
-                    // float noise stays), never to the "not evidenced" 0.
-                    let x = v * 1e6;
-                    let r = x.round();
-                    let up = if (x - r).abs() <= 1e-6 * r.max(1.0) {
-                        r
-                    } else {
-                        x.ceil()
-                    };
-                    (up as u64).max(1)
-                } else {
-                    0
-                }
-            })
-            .collect();
-        w.array("e95_um", &um);
+        write_e95(w, "fixed_pose.floor_e95", m);
     }
     for patch in &p.patches {
-        w.entry("fixed_pose.patch");
-        w.float("u", patch.u);
-        w.float("v", patch.v);
-        w.raw("size_px", patch.size_px);
-        w.float("texture", patch.texture);
-        w.string("luma", &patch.luma);
+        write_patch(w, "fixed_pose.patch", patch);
+    }
+}
+
+fn write_patch(w: &mut Writer, key: &str, patch: &StillnessPatch) {
+    w.entry(key);
+    w.float("u", patch.u);
+    w.float("v", patch.v);
+    w.raw("size_px", patch.size_px);
+    w.float("texture", patch.texture);
+    w.string("luma", &patch.luma);
+}
+
+fn write_e95(w: &mut Writer, key: &str, m: &FloorE95Map) {
+    w.table(key);
+    w.float("x0_m", m.x0_m);
+    w.float("y0_m", m.y0_m);
+    w.float("step_m", m.step_m);
+    w.raw("nx", m.nx);
+    w.raw("ny", m.ny);
+    let um: Vec<u64> = m
+        .e95_m
+        .iter()
+        .map(|v| {
+            if v.is_finite() && *v >= 0.0 {
+                // Round up (a value already whole in micrometres up to
+                // float noise stays), never to the "not evidenced" 0.
+                let x = v * 1e6;
+                let r = x.round();
+                let up = if (x - r).abs() <= 1e-6 * r.max(1.0) {
+                    r
+                } else {
+                    x.ceil()
+                };
+                (up as u64).max(1)
+            } else {
+                0
+            }
+        })
+        .collect();
+    w.array("e95_um", &um);
+}
+
+fn write_reference(w: &mut Writer, r: &ReferenceEntry) {
+    w.entry("reference");
+    w.string("id", &r.id);
+    w.string("camera", &r.camera);
+    w.string("recording", &r.recording);
+    w.string("recording_sha256", &r.recording_sha256);
+    w.raw("frame", r.frame);
+    w.float("pan_rad", r.pan_rad);
+    w.float("tilt_rad", r.tilt_rad);
+    w.float("focal_px", r.focal_px);
+    w.float("k1", r.k1);
+    w.float("k2", r.k2);
+    w.array("principal_point", &r.principal_point);
+    w.array("focal_ratio_range", &r.focal_ratio_range);
+    w.array("covariance", &r.covariance);
+    w.float("residual_px_rms", r.residual_px_rms);
+    w.strings("frames", &r.frames);
+    w.raw("lens_certified", r.lens_certified);
+    w.string("lens_note", &r.lens_note);
+    w.empty("patch", r.patches.is_empty());
+    w.empty("patch_exclude", r.patch_exclude.is_empty());
+    if let Some(m) = &r.floor_e95 {
+        write_e95(w, "reference.floor_e95", m);
+    }
+    for (id, m) in &r.plane_e95 {
+        write_e95(w, &format!("reference.plane_e95.{id}"), m);
+    }
+    for p in &r.patches {
+        write_patch(w, "reference.patch", p);
+    }
+    for e in &r.patch_exclude {
+        w.entry("reference.patch_exclude");
+        w.array("vertices", &e.vertices);
+    }
+}
+
+impl Decode for ReferenceEntry {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let mut plane_e95 = Vec::new();
+        if let Some(mut grids) = t.optional::<Table>("plane_e95")? {
+            for id in grids.keys() {
+                let plane = PlaneId::new(&id).ok_or_else(|| {
+                    FileError::new(
+                        grids.key(&id),
+                        "expected a plane id ([a-z0-9_]+, at most 32 characters)",
+                    )
+                })?;
+                plane_e95.push((plane, parse_floor_e95(grids.get::<Table>(&id)?)?));
+            }
+            grids.finish()?;
+        }
+        let r = Self {
+            id: t.get("id")?,
+            camera: t.get("camera")?,
+            recording: t.get("recording")?,
+            recording_sha256: t.get("recording_sha256")?,
+            frame: t.get("frame")?,
+            pan_rad: t.get("pan_rad")?,
+            tilt_rad: t.get("tilt_rad")?,
+            focal_px: t.get("focal_px")?,
+            k1: t.get("k1")?,
+            k2: t.get("k2")?,
+            principal_point: t.get("principal_point")?,
+            focal_ratio_range: t.get("focal_ratio_range")?,
+            covariance: t.get("covariance")?,
+            residual_px_rms: t.get("residual_px_rms")?,
+            frames: t.get("frames")?,
+            lens_certified: t.get("lens_certified")?,
+            lens_note: t.get("lens_note")?,
+            patches: t.get("patch")?,
+            patch_exclude: t.get("patch_exclude")?,
+            floor_e95: t
+                .optional::<Table>("floor_e95")?
+                .map(parse_floor_e95)
+                .transpose()?,
+            plane_e95,
+        };
+        require(
+            !r.id.is_empty() && r.id.bytes().all(|b| b.is_ascii_graphic()),
+            &t.key("id"),
+            "expected a non-empty id without spaces",
+        )?;
+        relative(&r.recording, &t.key("recording"))?;
+        hash(&r.recording_sha256, &t.key("recording_sha256"))?;
+        require(
+            r.focal_px > 0.0,
+            &t.key("focal_px"),
+            "expected positive focal length",
+        )?;
+        require(
+            r.focal_ratio_range[0] > 0.0
+                && r.focal_ratio_range[0] < 1.0
+                && r.focal_ratio_range[1] > 1.0,
+            &t.key("focal_ratio_range"),
+            "expected 0 < lo < 1 < hi",
+        )?;
+        check_covariance(&r.covariance, &t.key("covariance"))?;
+        require(
+            r.residual_px_rms >= 0.0,
+            &t.key("residual_px_rms"),
+            "expected non-negative RMS",
+        )?;
+        require(
+            !r.frames.is_empty(),
+            &t.key("frames"),
+            "expected at least one accumulated frame",
+        )?;
+        require(
+            r.patches.len() <= 64,
+            &t.key("patch"),
+            "expected at most 64 registration patches",
+        )?;
+        check_unique(
+            r.plane_e95.iter().map(|(id, _)| id.to_string()),
+            &t.key("plane_e95"),
+            "plane id",
+        )?;
+        t.finish()?;
+        Ok(r)
+    }
+}
+
+impl Decode for PatchExclude {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let vertices: Vec<[f64; 2]> = t.get("vertices")?;
+        require(
+            (3..=MAX_VERTICES).contains(&vertices.len()),
+            &t.key("vertices"),
+            "expected 3 to 64 vertices",
+        )?;
+        t.finish()?;
+        Ok(Self { vertices })
+    }
+}
+
+impl Decode for PriorEntry {
+    fn decode(v: Value, key: &str) -> Result<Self, FileError> {
+        let mut t = Table::decode(v, key)?;
+        let p = Self {
+            name: t.get("name")?,
+            target: t.get("target")?,
+            value: t.get("value")?,
+            sigma: t.get("sigma")?,
+            unit: t.get("unit")?,
+            provenance: t.get("provenance")?,
+        };
+        require(
+            !p.name.is_empty() && !p.target.is_empty(),
+            key,
+            "expected a name and a target",
+        )?;
+        require(p.sigma > 0.0, &t.key("sigma"), "expected a positive sigma")?;
+        require(
+            matches!(p.unit.as_str(), "m" | "rad"),
+            &t.key("unit"),
+            "expected m or rad",
+        )?;
+        require(
+            p.provenance != Provenance::Image,
+            &t.key("provenance"),
+            "a prior is entered or measured, not image",
+        )?;
+        t.finish()?;
+        Ok(p)
     }
 }
 

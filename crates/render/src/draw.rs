@@ -411,6 +411,27 @@ pub(crate) fn ground_lens(cam: &CameraModel) -> Option<[f32; 3]> {
     (tol > 0.0).then_some([r_hi, slope_min, tol])
 }
 
+/// Which of the render's own lens certificates hold for a frame's camera
+/// (card MB-04, D-077): the ground image path's ([`ground_lens`]; an image
+/// item skips as `ImageSkip::LensUncertified` when it fails) and the plane
+/// path's ([`plane_lens`]; a plane item skips as
+/// `PlaneSkip::LensUncertified`). It exposes those existing results as they
+/// are, for calibration to refuse a reference visibly; it has no arithmetic
+/// or skip rule of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LensCertificate {
+    pub ground: bool,
+    pub plane: bool,
+}
+
+/// The render's lens certificates for `cam` ([`LensCertificate`]).
+pub fn lens_certificate(cam: &CameraModel) -> LensCertificate {
+    LensCertificate {
+        ground: ground_lens(cam).is_some(),
+        plane: plane_lens(cam).is_some(),
+    }
+}
+
 /// The largest `f32` at or below `x` (round toward negative infinity);
 /// `None` for a NaN, an infinity, or an `x` above `f32::MAX` or below
 /// `-f32::MAX` (refused, not saturated; review R5-N2).

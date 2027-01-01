@@ -99,6 +99,10 @@ impl Table {
             .map(|v| T::decode(v, &path))
             .transpose()
     }
+    /// The keys still in the table, in order.
+    pub fn keys(&self) -> Vec<String> {
+        self.values.keys().cloned().collect()
+    }
     pub fn has(&self, key: &str) -> bool {
         self.values.contains_key(key)
     }

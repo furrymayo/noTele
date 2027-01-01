@@ -13,6 +13,7 @@
 
 pub mod file;
 mod lm;
+pub mod reference;
 pub mod solve;
 
 #[cfg(test)]

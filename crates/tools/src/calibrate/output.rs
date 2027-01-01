@@ -294,6 +294,8 @@ pub fn save(
     let mut v = VenueFile {
         planes: Vec::new(),
         venue_markings: Vec::new(),
+        references: Vec::new(),
+        priors: Vec::new(),
         revision: revision(out, o.revision)?,
         written_by: "notele-tools calibrate venue (M2-03)".into(),
         sport: binding,
