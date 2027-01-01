@@ -212,6 +212,16 @@ pub struct Trace {
     pub samples: Vec<Placed>,
 }
 
+/// A labelled image polyline of one feature (card MB-04; docs/SPEC.md
+/// §21.4): a region's vertex or edge, a plane's foot, upright edge, top or
+/// hinge, or a standing pole. The label is `<kind>:<name>` from the fixed
+/// vocabulary of [`super::curves`]; samples are in the image frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Curve {
+    pub label: String,
+    pub samples: Vec<Placed>,
+}
+
 /// An occluder outline (docs/ACCEPTANCE.md T-MATTE): a closed polygon in
 /// image coordinates. A pixel belongs to the occluder when its centre is
 /// inside (even-odd rule).
@@ -231,6 +241,9 @@ pub struct FrameAnn {
     /// `occluders`, kept apart (M2-15 measures keying inside them; they
     /// do not change snapping).
     pub reflections: Vec<OccluderMask>,
+    /// Feature curves (card MB-04); written only when present, so a file
+    /// without them reads and writes exactly as before.
+    pub curves: Vec<Curve>,
     pub shot: Option<Shot>,
     pub note: String,
 }
@@ -241,6 +254,7 @@ impl FrameAnn {
             && self.traces.is_empty()
             && self.occluders.is_empty()
             && self.reflections.is_empty()
+            && self.curves.is_empty()
             && self.shot.is_none()
             && self.note.is_empty()
     }
@@ -337,6 +351,20 @@ pub fn to_json(a: &Annotations) -> Value {
             );
             m.insert("occluders".into(), json!(masks_json(&f.occluders)));
             m.insert("reflections".into(), json!(masks_json(&f.reflections)));
+            if !f.curves.is_empty() {
+                m.insert(
+                    "curves".into(),
+                    json!(
+                        f.curves
+                            .iter()
+                            .map(|c| json!({
+                                "label": c.label,
+                                "samples": c.samples.iter().map(placed_json).collect::<Vec<_>>(),
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
             if let Some(s) = f.shot {
                 m.insert("shot".into(), json!(s.as_str()));
             }
@@ -592,6 +620,24 @@ fn read_frame(v: &Value, at: &str, version: u64) -> Result<(u32, FrameAnn), Stri
         for (i, p) in o.array("reflections")?.iter().enumerate() {
             f.reflections
                 .push(read_occluder(p, &format!("{at}.reflections[{i}]"))?);
+        }
+        if let Some(curves) = o.maybe("curves") {
+            let list = curves
+                .as_array()
+                .ok_or_else(|| format!("{at}.curves: expected an array"))?;
+            for (i, c) in list.iter().enumerate() {
+                let cat = format!("{at}.curves[{i}]");
+                let mut co = Obj::new(c, cat.clone())?;
+                let label = co.str("label")?;
+                let mut samples = Vec::new();
+                for (k, s) in co.array("samples")?.iter().enumerate() {
+                    let mut so = Obj::new(s, format!("{cat}.samples[{k}]"))?;
+                    samples.push(read_placed(&mut so)?);
+                    so.finish()?;
+                }
+                co.finish()?;
+                f.curves.push(Curve { label, samples });
+            }
         }
         if let Some(s) = o.maybe_str("shot")? {
             f.shot = Some(

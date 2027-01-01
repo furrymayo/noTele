@@ -1,0 +1,151 @@
+# Calibration metadata for data/sports/baseball.toml (card MB-04, docs/DECISIONS.md D-082).
+#
+# What `calibrate venue` does with each marking of the sport when it calibrates
+# reference framings from a recording (docs/SPEC.md §21.4): a marking not
+# listed calibrates exactly as the sport file describes it; a listed one is
+# either excluded (with its reason) or calibrates with a 2D nuisance offset in
+# the field frame whose Gaussian prior is its sigma along x and along y. The
+# values are used as they are; they are not tuned (D-082). The sport file
+# itself is unchanged: its field digest binds the SYN-BSB clips (D-043).
+#
+# Other LOW CONFIDENCE items of the MB-02 review and whether they enter a
+# residual here: the NCAA mound centre (inferred) does not: the back slope
+# hangs from the level table's back edge, which the documented 60 ft 6 in and
+# the table's documented depth place, and its tilt is solved; the nominal back
+# slope (about 9 degrees, inferred) is only the tilt's starting value; the NFHS
+# base size does not: no base is in a CF pitch framing. So only the batter's
+# boxes carry a sigma.
+
+format = "notele-calibration-metadata"
+schema_version = 1
+sport = "baseball"
+
+# Batter's boxes: each box one nuisance offset (D-072 m). Along the plate's
+# axis (x) the box's position is inferred from the diagrams (RESEARCH §8.2,
+# baseball.toml batters_box_ahead_of_plate_corners), 1 to 3 in: its top,
+# 3 in. Across (y) the 6 in gap is documented and only which line edge it is
+# measured to is inferred: D-072 m's bottom, 1 in. They calibrate and never
+# verify (verify = false in the sport file).
+
+[[marking]]
+id = "batters_box_side#0.0"
+use = "calibrate"
+nuisance = "batters_box_0"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+[[marking]]
+id = "batters_box_side#0.1"
+use = "calibrate"
+nuisance = "batters_box_0"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+[[marking]]
+id = "batters_box_end#0.0"
+use = "calibrate"
+nuisance = "batters_box_0"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+[[marking]]
+id = "batters_box_end#0.1"
+use = "calibrate"
+nuisance = "batters_box_0"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+[[marking]]
+id = "batters_box_side#1.0"
+use = "calibrate"
+nuisance = "batters_box_1"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+[[marking]]
+id = "batters_box_side#1.1"
+use = "calibrate"
+nuisance = "batters_box_1"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+[[marking]]
+id = "batters_box_end#1.0"
+use = "calibrate"
+nuisance = "batters_box_1"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+[[marking]]
+id = "batters_box_end#1.1"
+use = "calibrate"
+nuisance = "batters_box_1"
+sigma_x = "3 in"
+sigma_y = "1 in"
+basis = "inferred"
+source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
+
+# The catcher's box neither calibrates nor verifies (RESEARCH 8.2; D-082):
+# NCAA does not dimension it, where NFHS and MLB size it where it starts is
+# inferred from a diagram, and the catcher stands in it on every pitch.
+
+[[marking]]
+id = "catchers_box#0"
+use = "exclude"
+reason = "never a calibration point (RESEARCH 8.2): not dimensioned by NCAA; its start inferred where sized; occupied on every pitch"
+
+[[marking]]
+id = "catchers_box#1"
+use = "exclude"
+reason = "never a calibration point (RESEARCH 8.2): not dimensioned by NCAA; its start inferred where sized; occupied on every pitch"
+
+[[marking]]
+id = "catchers_box#2"
+use = "exclude"
+reason = "never a calibration point (RESEARCH 8.2): not dimensioned by NCAA; its start inferred where sized; occupied on every pitch"
+
+# Planes solved from the image (docs/SPEC.md §21.4). The backstop pad is a
+# venue plane: a vertical face seen from +x whose foot is a ground line of
+# unknown distance behind the plate's back point (the frame's origin) and
+# unknown yaw; its top edge gives its extent only (the pad's height gates
+# nothing). It is dependent: solved on the calibrated cameras, so no zone
+# quantity depends on it (ACCEPTANCE §11.2a). The back slope overrides the
+# sport's plane by id: it hangs from the level table's back edge and its tilt
+# is solved, the sport's nominal tilt only the start.
+
+[[plane]]
+id = "backstop_pad"
+kind = "vertical"
+origin = [0.0, 0.0]
+facing = [1.0, 0.0]
+half_width = "40 ft"
+height_without_top = "3 ft"
+distance_start = "50 ft"
+dependent = true
+prior = "pad-distance"
+
+[[plane]]
+id = "mound_back"
+kind = "hinged"
+hinge = "mound_table"
+dependent = false
+prior = "back-slope"
+
+# A known-length pole stood on the plate (an optional prior): its foot is the
+# centroid of this polygon marking.
+[pole]
+foot = "home_plate"

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-pub const USAGE: &str = "calibrate venue --sport <file> --preset <ncaa|nfhs|nba> [--param k=v]... --annotations <DIR> --out <venue.toml> [--revision N] [--verify-contrast CODES] [--bias-floor-px PX]\ncalibrate compare --venue <venue.toml> --annotations <DIR>\neval acc-real --hand --venue <venue.toml> --annotations <DIR>";
+pub const USAGE: &str = "calibrate venue --sport <file> --preset <ncaa|nfhs|nba> [--param k=v]... --annotations <DIR> --out <venue.toml> [--revision N] [--verify-contrast CODES] [--bias-floor-px PX]\ncalibrate venue --sport <file> --preset <ncaa|nfhs|mlb> --recording <clip> --references auto|<frame,...> --annotations <DIR> --out <venue.toml> [--prior pad-distance=<len>±<len>] [--prior back-slope=<deg>±<deg>] [--prior pole=<len>±<len>:<annotation label>] [--calibration <file>] [--patch-exclude <file>] [--revision N] [--bias-floor-px PX]\ncalibrate compare --venue <venue.toml> --annotations <DIR>\neval acc-real --hand --venue <venue.toml> --annotations <DIR>";
 
 #[derive(Debug)]
 pub struct Options {
@@ -19,6 +19,13 @@ pub struct Options {
     /// `eval confcal --pose fixed`: judge each fixed pose's floor e95 map
     /// against its held-out floor-equivalent errors (D-054), not only print.
     pub judge_map: bool,
+    /// Card MB-04: calibrate reference framings from this recording (a
+    /// synthetic clip directory or an internal-format video file).
+    pub recording: Option<PathBuf>,
+    pub references: Option<String>,
+    pub priors: Vec<String>,
+    pub calibration: Option<PathBuf>,
+    pub patch_exclude: Option<PathBuf>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -38,12 +45,17 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         contrast: notele_core::venue::DEFAULT_VERIFY_CONTRAST_CODES,
         bias_floor_px: None,
         judge_map: false,
+        recording: None,
+        references: None,
+        priors: Vec::new(),
+        calibration: None,
+        patch_exclude: None,
     };
     let mut hand = false;
     let mut seen = std::collections::BTreeSet::new();
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
-        if flag != "--param" && !seen.insert(flag) {
+        if flag != "--param" && flag != "--prior" && !seen.insert(flag) {
             return Err(format!("duplicate {flag}"));
         }
         if flag == "--hand" && o.command == "acc-real" {
@@ -60,6 +72,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 "--revision",
                 "--verify-contrast",
                 "--bias-floor-px",
+                "--recording",
+                "--references",
+                "--prior",
+                "--calibration",
+                "--patch-exclude",
             ]
             .contains(&flag.as_str()),
             _ => ["--venue", "--annotations"].contains(&flag.as_str()),
@@ -73,11 +90,16 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         match flag.as_str() {
             "--sport" => o.sport = Some(value.clone()),
             "--preset" => {
-                if !["ncaa", "nfhs", "nba"].contains(&value.as_str()) {
-                    return Err("--preset must be ncaa, nfhs or nba".into());
+                if !["ncaa", "nfhs", "nba", "mlb"].contains(&value.as_str()) {
+                    return Err("--preset must be ncaa, nfhs, nba or (with --recording) mlb".into());
                 }
                 o.preset = Some(value.clone());
             }
+            "--recording" => o.recording = Some(PathBuf::from(value)),
+            "--references" => o.references = Some(value.clone()),
+            "--prior" => o.priors.push(value.clone()),
+            "--calibration" => o.calibration = Some(PathBuf::from(value)),
+            "--patch-exclude" => o.patch_exclude = Some(PathBuf::from(value)),
             "--param" => o.params.push(crate::synth::parse_param(value)?),
             "--annotations" => o.annotations = PathBuf::from(value),
             "--out" => o.out = Some(PathBuf::from(value)),
@@ -109,6 +131,27 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             _ => return Err(USAGE.into()),
         }
+    }
+    // Card MB-04: the baseball presets only with a recording; the court and
+    // turf path (no recording) keeps its presets and flags.
+    let baseball_only = [
+        "--references",
+        "--prior",
+        "--calibration",
+        "--patch-exclude",
+    ];
+    if o.recording.is_none() {
+        if o.preset.as_deref() == Some("mlb") {
+            return Err(
+                "--preset mlb needs --recording (the court and turf presets are ncaa, nfhs, nba)"
+                    .into(),
+            );
+        }
+        if let Some(f) = baseball_only.iter().find(|f| seen.contains(&f.to_string())) {
+            return Err(format!("{f} needs --recording"));
+        }
+    } else if o.preset.as_deref() == Some("nba") {
+        return Err("--recording takes a ballpark preset: ncaa, nfhs or mlb".into());
     }
     if o.annotations.as_os_str().is_empty()
         || (o.command == "venue" && (o.sport.is_none() || o.preset.is_none() || o.out.is_none()))

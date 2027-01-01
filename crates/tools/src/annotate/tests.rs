@@ -128,6 +128,7 @@ fn sample_annotations(idx: &FieldIndex) -> Annotations {
     frames.insert(
         12,
         FrameAnn {
+            curves: Vec::new(),
             spots: vec![
                 Spot {
                     feature: Feature::Crossing {
@@ -1231,7 +1232,7 @@ fn synthetic_frame_annotation_reproduces_ground_truth() {
         };
         let (t, c, luma, _) = rendered_frame(&sport, "ncaa", seed, &opts);
         let base = empty_annotations(&c, sport_ref(&sport, "ncaa", &[]).unwrap(), None);
-        let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 3.0, seed);
+        let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 3.0, seed, None);
         let refused = counts.snap_failures.len();
         println!(
             "seed {seed}: {} features, {refused} refused: {:?}",
@@ -2117,7 +2118,7 @@ fn court_frame_annotation_reproduces_ground_truth() {
             paint.boundary_rgb
         );
         let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
-        let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 5.0, seed);
+        let (a, counts) = simulate::simulate(&c, &t, &idx, base, &[0], &[luma], 5.0, seed, None);
         let refused = counts.snap_failures.len();
         println!(
             "seed {seed} (boundary {:?}, arcs {:?}): {} features, {refused} refused",
@@ -2582,7 +2583,7 @@ fn a2_a_sample_at_a_tangent_junction_is_not_misplaced() {
         notes: Vec::new(),
     };
     let base = empty_annotations(&c, sport_ref(&sport, "bb-ncaa", &[]).unwrap(), None);
-    let (a, counts) = simulate::simulate(&c, &t, &idx, base, &frames, &lumas, 3.0, 1);
+    let (a, counts) = simulate::simulate(&c, &t, &idx, base, &frames, &lumas, 3.0, 1, None);
     println!(
         "{} features, {} refused, {} frames annotated",
         counts.features,
@@ -2840,6 +2841,7 @@ fn fresh_court_seeds_snap_within_truth_or_refuse() {
                 std::slice::from_ref(&luma),
                 3.0,
                 draw,
+                None,
             );
             let (misses, errors) = t.compare(&a, &idx);
             assert!(errors.is_empty(), "{errors:?}");

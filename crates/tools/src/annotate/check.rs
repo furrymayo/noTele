@@ -151,9 +151,16 @@ pub struct FieldIndex {
     pub markings: Vec<MarkingInfo>,
     pub extent: (f64, f64, f64, f64),
     by_id: BTreeMap<String, usize>,
+    /// Polygon markings by id, on the ground (`None`) or on a plane (in its
+    /// `(u, v)`), for the feature curves `vertex:` and `edge:` (card MB-04).
+    /// Snapping and the ground index above never see plane markings.
+    pub polygons: BTreeMap<String, Polygon>,
 }
 
 pub use notele_core::field::digest::class_name;
+
+/// A polygon marking: its plane (`None` on the ground) and its vertices.
+pub type Polygon = (Option<notele_core::field::PlaneId>, Vec<(f64, f64)>);
 
 /// One place where the supporting curves of two centre lines meet.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -300,13 +307,40 @@ impl FieldIndex {
                 outline,
             });
         }
+        let mut polygons = BTreeMap::new();
+        for m in model.markings.iter().chain(&model.plane_markings) {
+            if let MarkingGeometry::Polygon { vertices } = &m.geometry {
+                polygons.insert(
+                    m.id.clone(),
+                    (
+                        m.surface.plane().copied(),
+                        vertices.iter().map(|p| (p.x, p.y)).collect(),
+                    ),
+                );
+            }
+        }
         let e = &model.extent;
         FieldIndex {
             sport_id: model.sport.clone(),
             markings,
             extent: (e.x_min_m, e.x_max_m, e.y_min_m, e.y_max_m),
             by_id,
+            polygons,
         }
+    }
+
+    /// The same index with each listed stripe's geometry replaced by its
+    /// realised one (card MB-04: a synthetic ballpark's truth records the
+    /// chalk as drawn, box lines off the book; annotation simulation aims
+    /// at what was rendered, the calibration solves against the book).
+    pub fn with_realised(&self, stripes: &BTreeMap<String, Stripe>) -> FieldIndex {
+        let mut out = self.clone();
+        for m in &mut out.markings {
+            if let (Some(_), Some(r)) = (m.stripe, stripes.get(&m.id)) {
+                m.stripe = Some(*r);
+            }
+        }
+        out
     }
 
     pub fn get(&self, id: &str) -> Option<&MarkingInfo> {
@@ -578,6 +612,19 @@ pub fn validate(a: &Annotations, idx: &FieldIndex) -> Vec<String> {
                 placed_problems(p, w, h, &format!("{at} sample {k}"), &mut out);
             }
         }
+        let mut labels = BTreeSet::new();
+        for (i, c) in f.curves.iter().enumerate() {
+            let at = format!("{at} curve {i} ({})", c.label);
+            if let Err(e) = super::curves::check(c, idx) {
+                out.push(format!("{at}: {e}"));
+            }
+            if !labels.insert(c.label.clone()) {
+                out.push(format!("{at}: annotated more than once on this frame"));
+            }
+            for (k, p) in c.samples.iter().enumerate() {
+                placed_problems(p, w, h, &format!("{at} sample {k}"), &mut out);
+            }
+        }
         let masks: [(&str, &[OccluderMask]); 2] =
             [("occluder", &f.occluders), ("reflection", &f.reflections)];
         for (what, list) in masks {
@@ -619,6 +666,21 @@ pub struct SynthTruth {
     cameras: Vec<Option<CameraModel>>,
     /// Per frame: marking id -> visible fraction (from `truth.jsonl`).
     visible: Vec<BTreeMap<String, f64>>,
+    /// A ballpark clip (card MB-03a; read since MB-04): its venue's
+    /// `venue.json` (the clip directory's parent) and per frame whether the
+    /// operated camera holds (`opcam.label == "hold"`).
+    pub ballpark: Option<BallparkTruth>,
+}
+
+/// The parts of a ballpark clip's truth annotation simulation and
+/// evaluation use (card MB-04): truth is allowed in evaluation and in
+/// synthetic evidence, never in calibration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BallparkTruth {
+    pub venue: Value,
+    pub hold: Vec<bool>,
+    /// Per frame, the game time since the references (s), when recorded.
+    pub time_since_references_s: Vec<Option<f64>>,
 }
 
 /// One feature's distance from the truth.
@@ -657,6 +719,7 @@ impl SynthTruth {
             surface,
             cameras,
             visible,
+            ballpark: None,
         }
     }
 
@@ -671,12 +734,19 @@ impl SynthTruth {
             .map_err(|e| format!("{}: {e}", clip_json.display()))?;
         let clip: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", clip_json.display()))?;
-        if clip["format"].as_str() != Some("notele-synth") {
-            return Ok(None);
-        }
+        let ballpark = match clip["format"].as_str() {
+            Some("notele-synth") => false,
+            Some("notele-synth-ballpark") => true,
+            _ => return Ok(None),
+        };
         let bad = |what: &str| format!("{}: unreadable {what}", clip_json.display());
         let optics = truth::optics_from_json(&clip["optics"]).ok_or_else(|| bad("optics"))?;
-        let surface = surface_from_json(&clip["surface"]).ok_or_else(|| bad("surface"))?;
+        // A ballpark's ground is flat (MB-03a: the mound is surface planes).
+        let surface = if ballpark && clip.get("surface").is_none() {
+            SurfaceModel::Flat
+        } else {
+            surface_from_json(&clip["surface"]).ok_or_else(|| bad("surface"))?
+        };
         let preset = clip["preset"]["name"]
             .as_str()
             .ok_or_else(|| bad("preset"))?
@@ -696,6 +766,8 @@ impl SynthTruth {
             .map_err(|e| format!("{}: {e}", truth_path.display()))?;
         let mut cameras = Vec::new();
         let mut visible = Vec::new();
+        let mut hold = Vec::new();
+        let mut since = Vec::new();
         for (n, line) in lines.lines().enumerate() {
             let v: Value = serde_json::from_str(line)
                 .map_err(|e| format!("{} line {}: {e}", truth_path.display(), n + 1))?;
@@ -716,16 +788,42 @@ impl SynthTruth {
             for m in v["markings"].as_array().into_iter().flatten() {
                 if let (Some(id), Some(f)) = (m["id"].as_str(), m["visible_fraction"].as_f64()) {
                     vis.insert(id.to_owned(), f);
+                } else if let (true, Some(id), Some(_)) =
+                    (ballpark, m["id"].as_str(), m["coverage_px"].as_f64())
+                {
+                    // MB-03a draws no occluder: a listed marking is in view
+                    // and unoccluded.
+                    vis.insert(id.to_owned(), 1.0);
                 }
             }
             visible.push(vis);
+            hold.push(v["opcam"]["label"].as_str() == Some("hold"));
+            since.push(v["light"]["time_since_references_s"].as_f64());
         }
+        let ballpark = if ballpark {
+            let path = dir
+                .parent()
+                .map(|p| p.join("venue.json"))
+                .ok_or_else(|| bad("venue directory"))?;
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let venue: Value =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(BallparkTruth {
+                venue,
+                hold,
+                time_since_references_s: since,
+            })
+        } else {
+            None
+        };
         Ok(Some(SynthTruth {
             preset,
             params,
             surface,
             cameras,
             visible,
+            ballpark,
         }))
     }
 

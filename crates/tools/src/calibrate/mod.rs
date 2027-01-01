@@ -14,9 +14,11 @@ mod compare;
 pub(crate) mod confcal;
 pub mod contrast;
 mod input;
+pub mod metadata;
 pub mod observe;
 mod output;
 pub mod patches;
+pub mod recording;
 
 pub fn main(args: &[String]) -> Result<bool, String> {
     let options = cli::parse(args)?;
@@ -56,6 +58,9 @@ fn refusal(result: Result<bool, String>) -> Result<bool, String> {
 }
 
 fn venue(options: &cli::Options) -> Result<bool, String> {
+    if options.recording.is_some() {
+        return recording::run(options);
+    }
     let mut binding = notele_core::venue::file::SportEntry {
         file: options.sport.clone().ok_or("missing sport")?,
         id: String::new(),
