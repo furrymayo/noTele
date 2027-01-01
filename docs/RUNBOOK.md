@@ -470,7 +470,7 @@ The milestone is approved (Caleb, 2026-12-30). Until the CF camera is deployed (
 
 ### Baseball deployment day: from the first CF clips to a calibrated venue (MB-06p; rehearsed on a synthetic stand-in before deployment)
 
-"Ready to go" at deployment (Caleb, Q24) means this checklist exists and has been rehearsed end to end on a synthetic stand-in venue, as the first-use runbook was rehearsed with the operator dry run (M6-06, D-058). Steps 1 to 3 are built and rehearsed (stage 1, below and docs/STATUS.md "MB-06p"); step 4 is built (MB-04, D-082) and not yet rehearsed; steps 5 and 6 are **not yet built** and are marked so where they stand: their commands land with MB-04r, MB-05 and MB-06, and stage 2 rehearses steps 4 to 6 then. Recording on deployment day never waits for them.
+"Ready to go" at deployment (Caleb, Q24) means this checklist exists and has been rehearsed end to end on a synthetic stand-in venue, as the first-use runbook was rehearsed with the operator dry run (M6-06, D-058). Steps 1 to 3 are built and rehearsed (stage 1, below and docs/STATUS.md "MB-06p"); step 4 is built (MB-04, D-082) and not yet rehearsed; step 5's registration is built for synthetic clips only (MB-04r, D-083), and steps 5 and 6 on real clips are **not yet built** and are marked so where they stand: their commands land with MB-04r, MB-05 and MB-06, and stage 2 rehearses steps 4 to 6 then. Recording on deployment day never waits for them.
 
 **The honest limit:** synthetic motion cannot prove how the real camera behaves, so the zone's go-live depends on step 2's measurement on deployment day.
 
@@ -536,7 +536,8 @@ mkdir -p "$NOTELE_DATA/incoming" "$NOTELE_DATA/real" "$D"
      $B eval confcal --pose registered --venue "$D/venue.toml" --annotations "$D/ann" --graphics data/graphics/bsb-test.toml --recording "$NOTELE_DATA/real/cam1-cfpitch-001.mov"
      ```
    - The venue file stays outside git.
-5. **Registration and the zone, offline, on the real clips.** **Not yet built** (MB-04r's registration report and MB-05's zone; stage 2 rehearses it):
+5. **Registration and the zone, offline, on the real clips.** The registration's synthetic part is built (MB-04r, D-083); **the real part is not yet built** and lands with MB-04r's real card (pending deployment clips), then MB-05's zone; stage 2 rehearses it:
+   - **Registration report (real part).** `eval reg` as built judges synthetic clips against their truth (`notele-tools eval reg --venue "$D/venue.toml" --graphics data/graphics/bsb-test.toml --out <dir> <clip dir>`, with `--compress h264:30` for the camera-file leg); on a real camera file it needs the truth-free mode (accepted share, refusals by reason, availability per framing) and T-REG's accuracy rows against the re-annotated `REAL-ANN-BSB` held-out frames, which the real card adds. Until then nothing here is run on real clips, and no real row is reported.
    - Run `composite` with the zone on the game segments, the T-REG report, and T-WRONG (zone) on a re-annotated sample.
    - The share of pitches with the box shown, per framing, is the go-live number for Caleb (MB-05's real rows, then MB-07).
 6. **Annotate for `REAL-ANN-BSB`** (MB-06) and fix the tuning and held-out split before anything is tuned on real frames. **Not yet built** for baseball (annotation with the baseball preset lands with MB-06; stage 2 rehearses it).

@@ -57,6 +57,13 @@ pub const MIN_QUADRANTS: usize = 3;
 /// so the rule is enforced by construction, and a frame left with fewer than
 /// [`MIN_INLIERS`] matches at or above it is refused as [`RegistrationRefusal::NccFloor`]).
 pub const MIN_INLIER_NCC: f64 = 0.5;
+/// Inliers fewer than this share of the usable patches and the frame is
+/// refused as [`RegistrationRefusal::TooFewInliers`] (D-083; a rule narrower
+/// than SPEC §21.4's, set on `SYN-BSB-OPCAM`: during a reframe the robust fit
+/// can keep a self-consistent wrong subset of exactly 16 of 34 patches and
+/// publish a pose 11 to 16 px off; a fit most of the reference's usable
+/// patches disagree with is not trusted).
+pub const MIN_INLIER_SHARE: f64 = 0.5;
 /// Inlier RMS residual above this (1080p-equivalent px, the 2D residual
 /// length) and the frame is refused.
 pub const MAX_RESIDUAL_PX: f64 = 0.5;
@@ -1139,7 +1146,8 @@ pub enum RegistrationRefusal {
     SearchRange,
     /// Fewer than [`MIN_INLIERS`] matches at or above [`MIN_INLIER_NCC`].
     NccFloor,
-    /// Fewer than [`MIN_INLIERS`] inliers of the robust fit.
+    /// Fewer than [`MIN_INLIERS`] inliers of the robust fit, or fewer than
+    /// [`MIN_INLIER_SHARE`] of the usable patches.
     TooFewInliers,
     /// Inliers in fewer than [`MIN_QUADRANTS`] image quadrants.
     TooFewQuadrants,
@@ -1237,7 +1245,7 @@ pub fn judge_with(
     let Some(fit) = fit else {
         return Some(RegistrationRefusal::TooFewInliers);
     };
-    if fit.inliers < MIN_INLIERS {
+    if fit.inliers < MIN_INLIERS || (fit.inliers as f64) < MIN_INLIER_SHARE * counts.usable as f64 {
         return Some(RegistrationRefusal::TooFewInliers);
     }
     if fit.quadrants < MIN_QUADRANTS {
@@ -1367,7 +1375,7 @@ pub fn judge_consensus(counts: &MatchCounts, c: &Consensus) -> Option<Registrati
     if counts.above_floor < MIN_INLIERS {
         return Some(RegistrationRefusal::NccFloor);
     }
-    if c.inliers < MIN_INLIERS {
+    if c.inliers < MIN_INLIERS || (c.inliers as f64) < MIN_INLIER_SHARE * counts.usable as f64 {
         return Some(RegistrationRefusal::TooFewInliers);
     }
     if c.quadrants < MIN_QUADRANTS {

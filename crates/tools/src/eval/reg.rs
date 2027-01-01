@@ -1171,9 +1171,16 @@ fn run_leg(
 }
 
 fn short(p: &str) -> String {
-    Path::new(p)
-        .parent()
-        .and_then(|d| d.file_name())
+    // <...>/<bias>/<injection>/venue.toml: "<bias>-<injection>", else the
+    // directory name.
+    let dir = Path::new(p).parent();
+    if let (Some(a), Some(b)) = (
+        dir.and_then(|d| d.parent()).and_then(|d| d.file_name()),
+        dir.and_then(|d| d.file_name()),
+    ) {
+        return format!("{}-{}", a.to_string_lossy(), b.to_string_lossy()).replace(' ', "_");
+    }
+    dir.and_then(|d| d.file_name())
         .map_or_else(|| "also".into(), |n| n.to_string_lossy().replace(' ', "_"))
 }
 
