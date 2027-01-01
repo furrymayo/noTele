@@ -488,6 +488,22 @@ fn frame_lists_parse_and_are_checked() {
 }
 
 #[test]
+fn a_contiguous_run_of_frames_is_one_select_term() {
+    let r = clip::select_runs(&[3, 4, 5, 6, 9, 11, 12]);
+    let terms: Vec<&str> = r.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        terms,
+        ["between(n\\,3\\,6)", "eq(n\\,9)", "between(n\\,11\\,12)"]
+    );
+    assert_eq!(r[0].1, vec![3, 4, 5, 6]);
+    assert_eq!(r[2].1, vec![11, 12]);
+    // A 1 200-frame hold is one term (FFmpeg refuses above about a hundred).
+    let hold: Vec<u32> = (100..1300).collect();
+    assert_eq!(clip::select_runs(&hold).len(), 1);
+    assert!(clip::select_runs(&[]).is_empty());
+}
+
+#[test]
 fn annotation_files_go_next_to_the_manifest() {
     let dir = temp_dir("root");
     let real = dir.join("real");

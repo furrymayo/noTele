@@ -1455,21 +1455,22 @@ fn hold_mean(
         .collect();
     let mut samples: Vec<Vec<Option<Vec<f64>>>> = vec![Vec::new(); picks.len()];
     let numbers: Vec<u32> = used.iter().map(|u| u.0).collect();
-    for (chunk, sims) in numbers.chunks(8).zip(used.chunks(8)) {
-        let planes = annotate::clip::decode(clip, chunk)?;
-        for (img, (_, sim)) in planes.iter().zip(sims) {
-            for (k, f) in fps.iter().enumerate() {
-                let r = hm::resample(&img.y, img.width, img.height, sim, *f);
-                if let Some((_, c)) = &r
-                    && *c > 0
-                {
-                    out.clamped_samples += c;
-                    out.clamped.insert(k);
-                }
-                samples[k].push(r.map(|x| x.0));
+    let sims: BTreeMap<u32, Similarity> = used.iter().copied().collect();
+    // One frame at a time, each contiguous hold one decode term.
+    annotate::clip::decode_each(clip, &numbers, |n, img| {
+        let sim = sims.get(&n).ok_or("hold mean: an unexpected frame")?;
+        for (k, f) in fps.iter().enumerate() {
+            let r = hm::resample(&img.y, img.width, img.height, sim, *f);
+            if let Some((_, c)) = &r
+                && *c > 0
+            {
+                out.clamped_samples += c;
+                out.clamped.insert(k);
             }
+            samples[k].push(r.map(|x| x.0));
         }
-    }
+        Ok(())
+    })?;
     let means = match hm::stored_patches(&samples, hm::HOLD_MEAN_MIN_FRAMES) {
         Ok(m) => m,
         Err((k, n)) => {

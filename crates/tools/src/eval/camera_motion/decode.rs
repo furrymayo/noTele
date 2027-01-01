@@ -120,7 +120,12 @@ pub fn decode(
         if sel.is_empty() {
             return Ok(0);
         }
-        let expr: Vec<String> = sel.iter().map(|n| format!("eq(n\\,{n})")).collect();
+        // A contiguous run is one term: FFmpeg's expression parser refuses
+        // somewhere above a hundred (annotate::clip's DECODE_CHUNK note).
+        let expr: Vec<String> = crate::annotate::clip::select_runs(sel)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
         cmd.args(["-vf", &format!("select='{}'", expr.join("+"))]);
         cmd.args(["-fps_mode", "passthrough"]);
     }
