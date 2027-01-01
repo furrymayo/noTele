@@ -239,7 +239,10 @@ fn the_clean_pass_reprojects_ground_and_plane_markings() {
     );
     assert_eq!(m.pad_frames, 1);
     if m.plane.error_px.count == 0 {
-        assert_eq!(m.pad_frames_without_plane_sample, 1);
+        assert_eq!(
+            m.pad_frames_without_plane_sample + m.pad_frames_plane_off_raster,
+            1
+        );
         assert!(!m.passes());
     }
 }

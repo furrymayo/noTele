@@ -42,9 +42,19 @@ pub struct Result2 {
     /// Measured plane samples per face id.
     pub plane_by_face: std::collections::BTreeMap<String, u64>,
     /// Frames whose clean pass shows the pad (at least 1 % of the window)
-    /// and that have no measured plane sample.
+    /// and that have no measured plane sample although a plane marking's
+    /// cross-section was on the raster (excluded for any reason but
+    /// `off_raster`). These fail the clip.
     pub pad_frames_without_plane_sample: u64,
+    /// Frames that show the pad with no plane marking's cross-section on
+    /// the raster at all (the pad leaving the frame on a tilt, its only
+    /// marking in view running off the edge): nothing can be measured
+    /// there. Reported with their frame numbers, not failed.
+    pub pad_frames_plane_off_raster: u64,
     pub pad_frames: u64,
+    /// Frame numbers behind the two counts above (filled by the clip loop).
+    pub frames_without_plane_sample: Vec<u32>,
+    pub frames_pad_plane_off_raster: Vec<u32>,
 }
 
 impl Result2 {
@@ -57,13 +67,41 @@ impl Result2 {
             *self.plane_by_face.entry(k.clone()).or_insert(0) += v;
         }
         self.pad_frames_without_plane_sample += o.pad_frames_without_plane_sample;
+        self.pad_frames_plane_off_raster += o.pad_frames_plane_off_raster;
         self.pad_frames += o.pad_frames;
+        self.frames_without_plane_sample
+            .extend_from_slice(&o.frames_without_plane_sample);
+        self.frames_pad_plane_off_raster
+            .extend_from_slice(&o.frames_pad_plane_off_raster);
     }
 
-    /// The judged result: ground and plane samples measured, both within
-    /// the limit, and no pad framing without a plane sample.
+    /// Records frame `n`'s number against whichever pad count it raised
+    /// (call on a single frame's result before merging it).
+    pub fn note_frame(&mut self, n: u32) {
+        if self.pad_frames_without_plane_sample > 0 {
+            self.frames_without_plane_sample.push(n);
+        }
+        if self.pad_frames_plane_off_raster > 0 {
+            self.frames_pad_plane_off_raster.push(n);
+        }
+    }
+
+    /// Whether the plane statistics are judged: a clip that shows the pad,
+    /// or one that measured any plane sample. A clip with no pad in view
+    /// and no measurable plane sample (high home, whose only plane marking
+    /// is the pitcher's plate, every window of it running off the table)
+    /// reports its plane markings as not measured instead of failing.
+    pub fn plane_judged(&self) -> bool {
+        self.pad_frames > 0 || self.plane.error_px.count > 0
+    }
+
+    /// The judged result: ground samples measured and within the limit;
+    /// plane samples measured and within the limit wherever they are judged
+    /// ([`Self::plane_judged`]); and no pad framing without a plane sample.
     pub fn passes(&self) -> bool {
-        self.ground.passes() && self.plane.passes() && self.pad_frames_without_plane_sample == 0
+        self.ground.passes()
+            && (!self.plane_judged() || self.plane.passes())
+            && self.pad_frames_without_plane_sample == 0
     }
 
     pub fn to_json(&self) -> Value {
@@ -94,9 +132,15 @@ impl Result2 {
             "pass": self.passes(),
             "ground": m(&self.ground, self.ground_other_surface),
             "plane": m(&self.plane, self.plane_other_surface),
+            "plane_judged": self.plane_judged(),
+            "plane_status": if self.plane_judged() { "judged" } else { "not measured (no pad in view, no measurable plane sample)" },
             "plane_samples_by_face": self.plane_by_face,
             "pad_frames": self.pad_frames,
             "pad_frames_without_plane_sample": self.pad_frames_without_plane_sample,
+            "frames_without_plane_sample": self.frames_without_plane_sample,
+            "pad_frames_plane_off_raster": self.pad_frames_plane_off_raster,
+            "frames_pad_plane_off_raster": self.frames_pad_plane_off_raster,
+            "pad_frame_rule": "a frame showing the pad (>= 1 % of the raster) with no measured plane sample fails when any plane marking's cross-section was on the raster (excluded for a reason other than off_raster); when none was, it is counted in pad_frames_plane_off_raster and reported, not failed",
             "definition": "clean pass (uniform base, white paint, one subframe, no texture, shadow, shimmer or noise); cross-sections about every 8 px along each stripe's projected centre line; error = |measured area-accounting centre - midpoint of the projected edges' crossings| x |n| (docs/PLAN.md M1-04 D7); other_surface = a window pixel not entirely on the marking's surface",
         })
     }
@@ -227,13 +271,33 @@ pub fn measure_frame(park: &Park, cam: &CameraModel, clean: &FrameOut, y_plane: 
             out.ground_other_surface += other;
         }
     }
-    if pad_px * 100 >= window.pixels() {
-        out.pad_frames = 1;
-        if out.plane.error_px.count == 0 {
+    judge_pad_frame(&mut out, pad_px * 100 >= window.pixels());
+    out
+}
+
+/// One frame's pad rule (D-081 g, refined): a frame showing the pad with
+/// no measured plane sample fails when a plane marking's cross-section
+/// reached the raster, and is counted as "pad markings off the raster"
+/// (reported, not failed) when none did.
+fn judge_pad_frame(out: &mut Result2, pad_shown: bool) {
+    if !pad_shown {
+        return;
+    }
+    out.pad_frames = 1;
+    if out.plane.error_px.count == 0 {
+        if plane_sections_on_raster(out) > 0 {
             out.pad_frames_without_plane_sample = 1;
+        } else {
+            out.pad_frames_plane_off_raster = 1;
         }
     }
-    out
+}
+
+/// Plane cross-sections of one frame's result that reached the raster:
+/// every plane section except those excluded as `off_raster`.
+fn plane_sections_on_raster(r: &Result2) -> u64 {
+    let m = &r.plane;
+    m.error_px.count + (m.excluded.total() - m.excluded.off_raster) + r.plane_other_surface
 }
 
 fn other_paint(touches: &[Touch], pixel: u32, own: usize) -> bool {
@@ -255,4 +319,155 @@ pub fn plate_scale(cam: &CameraModel, plate: [f64; 3]) -> Option<(f64, f64)> {
     ))?;
     let width_ft = 1920.0 * d / f1080 / 0.3048;
     Some((width_ft, 1920.0 / (width_ft * 12.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sampled(err: f64) -> Measurement {
+        let mut m = Measurement::default();
+        m.error_px.add(err);
+        m
+    }
+
+    /// The plane verdict: judged wherever the pad is in view or a plane
+    /// sample was measured; a clip with neither (high home) reports its
+    /// plane markings as not measured instead of failing; a pad framing with
+    /// no plane sample still fails.
+    #[test]
+    fn plane_markings_are_judged_only_where_they_can_be() {
+        let hh = Result2 {
+            ground: sampled(0.001),
+            ..Result2::default()
+        };
+        assert!(!hh.plane_judged() && hh.passes());
+        assert_eq!(hh.to_json()["plane_judged"], false);
+        let pad_unmeasured = Result2 {
+            ground: sampled(0.001),
+            pad_frames: 3,
+            pad_frames_without_plane_sample: 3,
+            ..Result2::default()
+        };
+        assert!(pad_unmeasured.plane_judged() && !pad_unmeasured.passes());
+        let plane_wrong = Result2 {
+            ground: sampled(0.001),
+            plane: sampled(0.2),
+            ..Result2::default()
+        };
+        assert!(plane_wrong.plane_judged() && !plane_wrong.passes());
+        let cf = Result2 {
+            ground: sampled(0.001),
+            plane: sampled(0.001),
+            pad_frames: 3,
+            ..Result2::default()
+        };
+        assert!(cf.passes());
+        let no_ground = Result2::default();
+        assert!(!no_ground.passes());
+    }
+
+    /// The per-frame pad rule: no plane sample with a plane cross-section on
+    /// the raster fails; every plane cross-section off the raster is
+    /// counted, listed and does not fail the frame by itself; a measured
+    /// plane sample raises neither; no pad in view raises nothing.
+    #[test]
+    fn a_pad_frame_fails_only_when_a_plane_marking_reached_the_raster() {
+        let base = || Result2 {
+            ground: sampled(0.001),
+            ..Result2::default()
+        };
+        // Only off-raster plane sections (the pad leaving the frame).
+        let mut off = base();
+        off.plane.excluded.off_raster = 40;
+        judge_pad_frame(&mut off, true);
+        assert_eq!(
+            (
+                off.pad_frames,
+                off.pad_frames_without_plane_sample,
+                off.pad_frames_plane_off_raster
+            ),
+            (1, 0, 1)
+        );
+        // No plane section at all: nothing on the raster either.
+        let mut none = base();
+        judge_pad_frame(&mut none, true);
+        assert_eq!(none.pad_frames_plane_off_raster, 1);
+        // Each on-raster exclusion reason makes it a failing frame.
+        let sets: [fn(&mut Exclusions); 6] = [
+            |e| e.near_end = 1,
+            |e| e.no_crossing = 1,
+            |e| e.thin = 1,
+            |e| e.zero_coverage = 1,
+            |e| e.off_radius = 1,
+            |e| e.second_marking = 1,
+        ];
+        for set in sets {
+            let mut r = base();
+            r.plane.excluded.off_raster = 40;
+            set(&mut r.plane.excluded);
+            judge_pad_frame(&mut r, true);
+            assert_eq!(
+                (
+                    r.pad_frames_without_plane_sample,
+                    r.pad_frames_plane_off_raster
+                ),
+                (1, 0)
+            );
+        }
+        let mut other = base();
+        other.plane_other_surface = 1;
+        judge_pad_frame(&mut other, true);
+        assert_eq!(other.pad_frames_without_plane_sample, 1);
+        // A measured plane sample: neither count.
+        let mut ok = base();
+        ok.plane = sampled(0.001);
+        ok.plane.excluded.near_end = 5;
+        judge_pad_frame(&mut ok, true);
+        assert_eq!(
+            (
+                ok.pad_frames,
+                ok.pad_frames_without_plane_sample,
+                ok.pad_frames_plane_off_raster
+            ),
+            (1, 0, 0)
+        );
+        // No pad in view.
+        let mut hidden = base();
+        hidden.plane.excluded.near_end = 5;
+        judge_pad_frame(&mut hidden, false);
+        assert_eq!(hidden.pad_frames, 0);
+        assert_eq!(hidden.pad_frames_without_plane_sample, 0);
+
+        // Frame numbers, merged over a clip: one passing pad frame, one
+        // off-raster pad frame and one failing frame.
+        let mut clip = Result2::default();
+        for (n, mut f) in [(7u32, ok), (8, off), (9, other)] {
+            f.note_frame(n);
+            clip.merge(&f);
+        }
+        assert_eq!(clip.frames_pad_plane_off_raster, vec![8]);
+        assert_eq!(clip.frames_without_plane_sample, vec![9]);
+        assert!(!clip.passes());
+        let j = clip.to_json();
+        assert_eq!(j["frames_pad_plane_off_raster"], json!([8]));
+        assert_eq!(j["pad_frames_plane_off_raster"], 1);
+        // Without the failing frame the clip passes: the off-raster frame
+        // alone does not fail it (pad frames present, plane samples measured).
+        let mut clip2 = Result2::default();
+        let mut a = base();
+        a.plane = sampled(0.001);
+        judge_pad_frame(&mut a, true);
+        let mut b = base();
+        b.plane.excluded.off_raster = 3;
+        judge_pad_frame(&mut b, true);
+        clip2.merge(&a);
+        clip2.merge(&b);
+        assert!(clip2.passes());
+        // A clip whose every pad frame is off the raster measured no plane
+        // sample: judged (pad in view) and failed.
+        let mut clip3 = Result2::default();
+        clip3.merge(&b);
+        assert!(clip3.plane_judged() && !clip3.passes());
+    }
 }

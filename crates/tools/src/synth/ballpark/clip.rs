@@ -948,7 +948,8 @@ pub fn render_clip(
         hashes.push(hash);
         colour::pack_v210(&planar, &mut v210);
         writer.write_frame(&v210).map_err(|e| io(e, "clip.mov"))?;
-        let (clean, m, clean_hash) = measure_clean(b, &scene, n, threads)?;
+        let (clean, mut m, clean_hash) = measure_clean(b, &scene, n, threads)?;
+        m.note_frame(n);
         reprojection.merge(&m);
         let t = frame_time_s(n);
         let cam = spec.camera_at(t).ok_or("frame camera unavailable")?;
@@ -1056,7 +1057,7 @@ pub fn render_clip(
     let rp = &result.reprojection;
     let _ = writeln!(
         log,
-        "synth ballpark: {}: {} frames {}x{}, reprojection ground n={} max={:.5} px, plane n={} max={:.5} px (pad frames {}, without a plane sample {}), T-FILEIO {}, {:.1} s ({:.2} fps), clip.mov {} bytes; {}",
+        "synth ballpark: {}: {} frames {}x{}, reprojection ground n={} max={:.5} px, plane n={} max={:.5} px (pad frames {}, without a plane sample {}, pad markings off the raster {}), T-FILEIO {}, {:.1} s ({:.2} fps), clip.mov {} bytes; {}",
         out.display(),
         frames,
         raster.width,
@@ -1067,6 +1068,7 @@ pub fn render_clip(
         rp.plane.error_px.max,
         rp.pad_frames,
         rp.pad_frames_without_plane_sample,
+        rp.pad_frames_plane_off_raster,
         if !result.fileio_run {
             "NOT RUN"
         } else if result.probe_problems.is_empty() && result.decode_problems.is_empty() {
