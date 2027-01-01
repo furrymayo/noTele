@@ -39,6 +39,13 @@ if [[ "${1:-}" == "--cell" ]]; then
   OUT=$2 V=$3 B=$4 I=$5
   if [[ "$V" == "stand-in" ]]; then CLIP=$SUITE/stand-in/cf-pregame; N=9; else CLIP=$SUITE/SYN-BSB-VENUES/$V/cf-pregame; N=${V#v}; N=$((10#$N)); fi
   if (( N % 2 == 1 )); then K1=-0.1; else K1=0.1; fi
+  # The venue's chalk width is a venue parameter (baseball.toml line_width:
+  # "a venue sets its own with --param line_width"); the clip does not
+  # record it, so it is read from the venue's truth and passed to both the
+  # annotation and the calibration (D-082; with the book's 2.5 in on 2 or
+  # 3 in chalk the centre lines are 0.25 in off, a model error of its own).
+  CHALK=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['venue']['chalk_in'])" "$(dirname "$CLIP")/venue.json")
+  PARAM=(--param "line_width=$CHALK in")
   DIR=$OUT/$V/b$B/$I
   rm -rf "$DIR"; mkdir -p "$DIR/ann"
   INJ=()
@@ -53,7 +60,7 @@ if [[ "${1:-}" == "--cell" ]]; then
   esac
   {
     "$BIN" annotate simulate "$CLIP" --frames-in-holds 4 --split tuning --shot locked \
-      --marking-bias "$B" --bias-seed "$N" ${INJ[@]+"${INJ[@]}"} --out "$DIR/ann/ann.json" >"$DIR/simulate.log" 2>&1 || true
+      --marking-bias "$B" --bias-seed "$N" "${PARAM[@]}" ${INJ[@]+"${INJ[@]}"} --out "$DIR/ann/ann.json" >"$DIR/simulate.log" 2>&1 || true
     [[ -f "$DIR/ann/ann.json" ]] || { echo "simulate wrote nothing"; exit 1; }
     CAL=()
     if [[ "$I" == "nopad" ]]; then
@@ -66,7 +73,7 @@ open(sys.argv[2], 'w').write(''.join(out))
 PY
       CAL=(--calibration "$DIR/nopad.toml")
     fi
-    "$BIN" calibrate venue --sport "$ROOT/data/sports/baseball.toml" --preset "$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['preset'].split('-')[1])" "$(dirname "$CLIP")/venue.json")" \
+    "$BIN" calibrate venue --sport "$ROOT/data/sports/baseball.toml" --preset "$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['preset'].split('-')[1])" "$(dirname "$CLIP")/venue.json")" "${PARAM[@]}" \
       --recording "$CLIP" --references auto --annotations "$DIR/ann" --out "$DIR/venue.toml" ${CAL[@]+"${CAL[@]}"} >"$DIR/calibrate.log" 2>&1
     "$BIN" eval confcal --pose registered --venue "$DIR/venue.toml" --annotations "$DIR/ann" \
       --graphics "$ROOT/data/graphics/bsb-test.toml" --recording "$CLIP" >"$DIR/confcal.log" 2>&1 || true

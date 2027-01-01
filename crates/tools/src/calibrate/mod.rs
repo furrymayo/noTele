@@ -19,7 +19,9 @@ pub mod metadata;
 pub mod observe;
 mod output;
 pub mod patches;
+pub mod plan_check;
 pub mod recording;
+pub mod ref_light;
 
 pub fn main(args: &[String]) -> Result<bool, String> {
     let options = cli::parse(args)?;

@@ -23,6 +23,9 @@ pub enum Use {
         /// `(group, sigma_x_m, sigma_y_m)`: markings of one group share one
         /// offset.
         nuisance: Option<(String, f64, f64)>,
+        /// A polygon marking's turn about its first vertex: the sigma of how
+        /// far its farthest vertex moves, metres (with a nuisance only).
+        turn_m: Option<f64>,
         basis: String,
         source: String,
     },
@@ -43,6 +46,9 @@ pub enum PlaneKind {
     },
     /// Hangs from the top (`v_max`) edge of this sport plane.
     Hinged { hinge: String },
+    /// A sport plane that moves with a marking's nuisance offset (the
+    /// plate's front plane with the plate).
+    Attached { nuisance: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -255,8 +261,16 @@ pub fn parse(text: &str) -> Result<Metadata, String> {
                     }
                     None => None,
                 };
+                let turn_m = match mo.opt("sigma_turn") {
+                    Some(_) if nuisance.is_none() => {
+                        return Err(format!("marking[{i}].sigma_turn: needs a nuisance group"));
+                    }
+                    Some(_) => Some(mo.len("sigma_turn")?),
+                    None => None,
+                };
                 Use::Calibrate {
                     nuisance,
+                    turn_m,
                     basis: mo.str("basis")?,
                     source: mo.str("source")?,
                 }
@@ -305,9 +319,12 @@ pub fn parse(text: &str) -> Result<Metadata, String> {
             "hinged" => PlaneKind::Hinged {
                 hinge: po.str("hinge")?,
             },
+            "attached" => PlaneKind::Attached {
+                nuisance: po.str("nuisance")?,
+            },
             other => {
                 return Err(format!(
-                    "plane[{i}].kind: `{other}` is not vertical or hinged"
+                    "plane[{i}].kind: `{other}` is not vertical, hinged or attached"
                 ));
             }
         };
@@ -320,6 +337,16 @@ pub fn parse(text: &str) -> Result<Metadata, String> {
             dependent,
             prior,
         });
+    }
+    for p in &planes {
+        if let PlaneKind::Attached { nuisance } = &p.kind
+            && !groups.contains_key(nuisance)
+        {
+            return Err(format!(
+                "plane {}: nuisance group {nuisance} is not any marking's",
+                p.id
+            ));
+        }
     }
     let pole_foot = match o.opt("pole") {
         Some(p) => {
@@ -404,7 +431,28 @@ mod tests {
         for k in 0..3 {
             assert!(m.excluded(&format!("catchers_box#{k}")));
         }
-        assert_eq!(m.markings.len(), 11);
+        match m.use_of("home_plate") {
+            Some(Use::Calibrate {
+                nuisance: Some((g, sx, sy)),
+                turn_m,
+                basis,
+                ..
+            }) => {
+                assert_eq!(g, "plate");
+                assert_eq!((*sx, *sy), (0.0254, 0.0254));
+                assert_eq!(*turn_m, Some(0.0254));
+                assert_eq!(basis, "choice");
+            }
+            other => panic!("home_plate: {other:?}"),
+        }
+        assert_eq!(m.markings.len(), 12);
+        let front = m.planes.iter().find(|p| p.id == "plate_front").unwrap();
+        assert_eq!(
+            front.kind,
+            PlaneKind::Attached {
+                nuisance: "plate".into()
+            }
+        );
         let pad = m.planes.iter().find(|p| p.id == "backstop_pad").unwrap();
         assert!(pad.dependent);
         assert_eq!(pad.prior.as_deref(), Some("pad-distance"));

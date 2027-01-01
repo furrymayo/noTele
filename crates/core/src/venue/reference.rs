@@ -119,6 +119,30 @@ pub struct NuisanceGroup {
     pub name: String,
     pub sigma_x_m: f64,
     pub sigma_y_m: f64,
+    /// A turn about a pivot (field `(x, y)`) as a third parameter with its
+    /// sigma in radians: the geometry is turned about the pivot, then
+    /// translated. `None`: a translation only.
+    pub turn: Option<([f64; 2], f64)>,
+}
+
+impl NuisanceGroup {
+    /// Parameters of the group: 2, or 3 with a turn.
+    pub fn parameters(&self) -> usize {
+        if self.turn.is_some() { 3 } else { 2 }
+    }
+}
+
+/// A point moved by a nuisance group's parameters `q` (dx, dy[, turn]).
+fn rigid(g: &NuisanceGroup, q: &[f64], p: [f64; 2]) -> [f64; 2] {
+    let p = match (g.turn, q.get(2)) {
+        (Some((c, _)), Some(a)) => {
+            let (s, co) = a.sin_cos();
+            let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+            [c[0] + co * dx - s * dy, c[1] + s * dx + co * dy]
+        }
+        _ => p,
+    };
+    [p[0] + q[0], p[1] + q[1]]
 }
 
 /// A Gaussian prior on one solved quantity: its mean and sigma in the
@@ -205,6 +229,10 @@ pub struct RefSettings {
     pub distortion_sigma: f64,
     /// A reference needs this many scalar rows from three labels.
     pub min_rows_per_reference: usize,
+    /// Planning only: use these `(within, between)` sigmas (pixels) instead
+    /// of estimating them from the residuals (generated, noise-free
+    /// observations have none). `None` for every calibration.
+    pub fixed_error_model: Option<[f64; 2]>,
 }
 
 impl RefSettings {
@@ -216,6 +244,7 @@ impl RefSettings {
         attitude_sigma_rad: 0.05,
         distortion_sigma: 0.5,
         min_rows_per_reference: 8,
+        fixed_error_model: None,
     };
 }
 
@@ -230,6 +259,9 @@ pub struct RefInput {
     pub solved_planes: Vec<SolvedPlaneSpec>,
     pub nuisances: Vec<NuisanceGroup>,
     pub segments: Vec<StandingSegment>,
+    /// Known planes that move with a nuisance offset (the plate's front
+    /// plane with the plate's set-up offset): `(plane, nuisance group)`.
+    pub attached: Vec<(usize, usize)>,
     pub settings: RefSettings,
 }
 
@@ -438,9 +470,9 @@ impl Layout {
         let nuisances = input
             .nuisances
             .iter()
-            .map(|_| {
+            .map(|g| {
                 let s = len;
-                len += 2;
+                len += g.parameters();
                 s
             })
             .collect();
@@ -551,8 +583,13 @@ fn camera_at(input: &RefInput, layout: &Layout, x: &[f64], r: usize) -> CameraMo
 // Residuals
 // ---------------------------------------------------------------------------
 
-fn shift_target(t: Target, d: [f64; 2]) -> Target {
-    let add = |p: [f64; 2]| [p[0] + d[0], p[1] + d[1]];
+fn shift_target(t: Target, g: &NuisanceGroup, q: &[f64]) -> Target {
+    let add = |p: [f64; 2]| rigid(g, q, p);
+    let turn = if g.turn.is_some() {
+        q.get(2).copied().unwrap_or(0.0)
+    } else {
+        0.0
+    };
     match t {
         Target::Point(p) => Target::Point(add(p)),
         Target::Curve(CentreCurve::Segment { a, b }) => Target::Curve(CentreCurve::Segment {
@@ -567,7 +604,7 @@ fn shift_target(t: Target, d: [f64; 2]) -> Target {
         }) => Target::Curve(CentreCurve::Arc {
             centre: add(centre),
             radius_m,
-            start_rad,
+            start_rad: start_rad + turn,
             sweep_rad,
         }),
     }
@@ -638,7 +675,8 @@ fn evaluate(
             let t = match obs.nuisance {
                 Some(g) => {
                     let s = *layout.nuisances.get(g)?;
-                    shift_target(t, [x[s], x[s + 1]])
+                    let group = input.nuisances.get(g)?;
+                    shift_target(t, group, x.get(s..s + group.parameters())?)
                 }
                 None => t,
             };
@@ -1110,6 +1148,11 @@ fn validate(input: &RefInput) -> Result<(), RefError> {
         s.attitude_sigma_rad,
         s.distortion_sigma,
     ];
+    if s.fixed_error_model
+        .is_some_and(|m| !m.iter().all(|v| v.is_finite() && *v >= 0.0))
+    {
+        return bad("fixed error model".into());
+    }
     if input.raster.width == 0
         || input.raster.height == 0
         || !positive.iter().all(|v| v.is_finite() && *v > 0.0)
@@ -1149,6 +1192,11 @@ fn validate(input: &RefInput) -> Result<(), RefError> {
         }
     }
     for g in &input.nuisances {
+        if g.turn.is_some_and(|(c, sg)| {
+            !(c[0].is_finite() && c[1].is_finite() && sg.is_finite() && sg > 0.0)
+        }) {
+            return bad(format!("nuisance {}: turn", g.name));
+        }
         if !(g.sigma_x_m.is_finite()
             && g.sigma_x_m > 0.0
             && g.sigma_y_m.is_finite()
@@ -1191,6 +1239,11 @@ fn validate(input: &RefInput) -> Result<(), RefError> {
         };
         if !ok {
             return bad(format!("solved plane {}: malformed", p.id));
+        }
+    }
+    for &(k, g) in &input.attached {
+        if k >= input.planes.len() || g >= input.nuisances.len() {
+            return bad("attached plane or nuisance index".into());
         }
     }
     for s in &input.segments {
@@ -1385,6 +1438,14 @@ fn priors(input: &RefInput, layout: &Layout) -> Vec<PriorRow> {
             sigma: g.sigma_y_m,
             group: format!("nuisance {}", g.name),
         });
+        if let Some((_, sigma)) = g.turn {
+            v.push(PriorRow {
+                parameter: i + 2,
+                mean: 0.0,
+                sigma,
+                group: format!("nuisance {}", g.name),
+            });
+        }
     }
     for (spec, slot) in input.solved_planes.iter().zip(&layout.planes) {
         let Some((s, _)) = slot else { continue };
@@ -2110,6 +2171,9 @@ fn parameter_names(input: &RefInput, layout: &Layout) -> Vec<String> {
     for (g, &i) in layout.nuisances.iter().enumerate() {
         n[i] = format!("{}:dx", input.nuisances[g].name);
         n[i + 1] = format!("{}:dy", input.nuisances[g].name);
+        if input.nuisances[g].turn.is_some() {
+            n[i + 2] = format!("{}:turn", input.nuisances[g].name);
+        }
     }
     for (k, slot) in layout.planes.iter().enumerate() {
         if let Some((s, u)) = slot {
@@ -2183,14 +2247,22 @@ fn covariance(
         }
     }
     let list: Vec<Vec<usize>> = clusters.values().map(|(v, _)| v.clone()).collect();
-    let model = moments_components(
-        &fit.residuals[..joint.observation_rows],
-        &list,
-        &fit.jacobian[..joint.observation_rows],
-        &inverse,
-        input.settings.bias_floor_px,
-    )
-    .map_err(|e| RefError::NoConvergence(e.to_string()))?;
+    let model = match input.settings.fixed_error_model {
+        Some([w, b]) => ErrorModel {
+            within_px: w,
+            between_px: b,
+            between_estimated_px: b,
+            clusters: list.len(),
+        },
+        None => moments_components(
+            &fit.residuals[..joint.observation_rows],
+            &list,
+            &fit.jacobian[..joint.observation_rows],
+            &inverse,
+            input.settings.bias_floor_px,
+        )
+        .map_err(|e| RefError::NoConvergence(e.to_string()))?,
+    };
     let p = inverse.len();
     let (w, b) = (model.within_px.powi(2), model.between_px.powi(2));
     let sandwich = |m: &dyn Fn(&mut Vec<Vec<f64>>)| {
@@ -2314,12 +2386,87 @@ fn covariance(
     Ok((total, model, budget))
 }
 
+/// `p` moved by nuisance group `g`'s parameters `q` (its base ends turned
+/// about the pivot and translated).
+pub fn moved(p: &SurfacePlane, g: &NuisanceGroup, q: &[f64]) -> SurfacePlane {
+    let a = rigid(g, q, [p.base_a.x, p.base_a.y]);
+    let b = rigid(g, q, [p.base_b.x, p.base_b.y]);
+    SurfacePlane {
+        base_a: SurfacePoint::new(a[0], a[1]),
+        base_b: SurfacePoint::new(b[0], b[1]),
+        ..p.clone()
+    }
+}
+
+impl RefSolution {
+    /// Each attached plane at the solution, translated by its nuisance's
+    /// estimate, with its D-074 6 x 6 covariance (both base ends move with
+    /// the one offset).
+    pub fn attached_planes(&self) -> Vec<(SurfacePlane, [[f64; 6]; 6])> {
+        self.input
+            .attached
+            .iter()
+            .filter_map(|&(k, gi)| {
+                let p = self.input.planes.get(k)?;
+                let g = self.input.nuisances.get(gi)?;
+                let i = *self.layout.nuisances.get(gi)?;
+                let n = g.parameters();
+                let q = self.x.get(i..i + n)?.to_vec();
+                let vec6 = |pl: &SurfacePlane| plane_vector(pl);
+                let mut jac = vec![[0.0; 6]; n];
+                for (a, row) in jac.iter_mut().enumerate() {
+                    let h = self.steps[i + a];
+                    let mut up = q.clone();
+                    up[a] += h;
+                    let mut dn = q.clone();
+                    dn[a] -= h;
+                    let (pu, pd) = (vec6(&moved(p, g, &up)), vec6(&moved(p, g, &dn)));
+                    for c in 0..6 {
+                        row[c] = (pu[c] - pd[c]) / (2.0 * h);
+                    }
+                }
+                let mut m = [[0.0; 6]; 6];
+                for (r, mr) in m.iter_mut().enumerate() {
+                    for (c, mc) in mr.iter_mut().enumerate() {
+                        let mut v = 0.0;
+                        for a in 0..n {
+                            for b in 0..n {
+                                v += jac[a][r] * self.covariance[i + a][i + b] * jac[b][c];
+                            }
+                        }
+                        *mc = v;
+                    }
+                }
+                for r in 0..6 {
+                    for c in 0..r {
+                        let v = 0.5 * (m[r][c] + m[c][r]);
+                        m[r][c] = v;
+                        m[c][r] = v;
+                    }
+                    if jac.iter().all(|row| row[r] == 0.0) {
+                        for c in 0..6 {
+                            m[r][c] = 0.0;
+                            m[c][r] = 0.0;
+                        }
+                    }
+                }
+                Some((moved(p, g, &q), m))
+            })
+            .collect()
+    }
+}
+
 /// What a map of one reference is taken on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MapSurface {
     Ground,
     /// A known plane (it does not move with the parameters).
     Known(SurfacePlane),
+    /// A known plane translated by nuisance group `nuisance`'s offset.
+    Attached {
+        plane: SurfacePlane,
+        nuisance: usize,
+    },
     /// Solved plane `k` ([`RefInput::solved_planes`]).
     Solved(usize),
 }
@@ -2340,6 +2487,11 @@ impl crate::confidence::World for ReferenceWorld<'_> {
         match &self.surface {
             MapSurface::Ground => Some(None),
             MapSurface::Known(p) => Some(Some(p.clone())),
+            MapSurface::Attached { plane, nuisance } => {
+                let i = *self.solution.layout.nuisances.get(*nuisance)?;
+                let g = self.solution.input.nuisances.get(*nuisance)?;
+                Some(Some(moved(plane, g, x.get(i..i + g.parameters())?)))
+            }
             MapSurface::Solved(k) => self.solution.plane_at(x, *k).map(Some),
         }
     }

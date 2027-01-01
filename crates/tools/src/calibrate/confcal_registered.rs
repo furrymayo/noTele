@@ -383,10 +383,15 @@ pub fn run(
                 };
                 let calibrated = sport.plane(id).cloned();
                 let Some(cal) = calibrated else { continue };
-                let tp = true_planes
-                    .iter()
-                    .find(|p| p.id == *id)
-                    .map_or_else(|| cal.clone(), |t| aligned(t, &cal));
+                // The zone's plane is the plate's: its truth is the true
+                // plane itself (the zone belongs over the real plate); a
+                // solved plane's truth is re-based at the calibrated base.
+                let is_zone = Some(*id) == zone_plane_id;
+                let tp = match true_planes.iter().find(|p| p.id == *id) {
+                    Some(t) if is_zone => t.clone(),
+                    Some(t) => aligned(t, &cal),
+                    None => nominal.plane(id).cloned().unwrap_or_else(|| cal.clone()),
+                };
                 let judged = match turned {
                     Some((pivot, a)) if turns(id.as_str()) => {
                         let diag = ref_classes
@@ -398,15 +403,29 @@ pub fn run(
                                 diag.add(e, v);
                             }
                         }
-                        turn(&cal, pivot, a)
+                        turn(&tp, pivot, a)
                     }
                     _ => tp,
                 };
-                let tally = ref_classes.entry(class).or_default();
+                let mut bands: BTreeMap<String, Tally> = BTreeMap::new();
+                let tally = ref_classes.entry(class.clone()).or_default();
                 for (uv, v) in nodes(m) {
                     if let Some(e) = node_error(&cam, &true_cam, Some(&cal), Some(&judged), uv) {
                         tally.add(e, v);
+                        // Heights above the foot, in 0.5 m bands (a
+                        // breakdown, not judged separately).
+                        let band = (uv[1] / 0.5).floor().max(0.0) * 0.5;
+                        bands
+                            .entry(format!(
+                                "{class}, {band:.1} to {:.1} m up (breakdown)",
+                                band + 0.5
+                            ))
+                            .or_default()
+                            .add(e, v);
                     }
+                }
+                for (k, b) in bands {
+                    ref_classes.entry(k).or_default().merge(&b);
                 }
             }
         }
@@ -540,7 +559,7 @@ pub fn run(
     }
     let mut overall = Tally::default();
     for (k, t) in &classes {
-        if !k.contains("diagnostic") {
+        if !k.contains("diagnostic") && !k.contains("breakdown") {
             overall.merge(t);
         }
     }

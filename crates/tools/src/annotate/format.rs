@@ -403,6 +403,38 @@ pub fn to_json(a: &Annotations) -> Value {
     Value::Object(top)
 }
 
+/// One frame's JSON as the file writes it (tests of the feature curves).
+#[cfg(test)]
+pub fn frame_json_for_test(n: u32, f: &FrameAnn) -> Value {
+    let a = Annotations {
+        schema_version: SCHEMA_VERSION,
+        clip: ClipRef {
+            path: "c".into(),
+            frames: 10,
+            width: 1920,
+            height: 1080,
+            rate_num: 60000,
+            rate_den: 1001,
+            sha256: String::new(),
+        },
+        sport: SportRef {
+            id: "s".into(),
+            preset: "p".into(),
+            params: BTreeMap::new(),
+            field_digest: String::new(),
+        },
+        split: None,
+        frames: BTreeMap::from([(n, f.clone())]),
+    };
+    to_json(&a)["frames"][0].clone()
+}
+
+/// Reads one frame's JSON back (tests of the feature curves).
+#[cfg(test)]
+pub fn frame_from_json_for_test(v: &Value) -> Result<(u32, FrameAnn), String> {
+    read_frame(v, "frames[0]", SCHEMA_VERSION)
+}
+
 /// The file text: pretty JSON with a trailing newline.
 pub fn to_text(a: &Annotations) -> String {
     let mut s = serde_json::to_string_pretty(&to_json(a)).unwrap_or_default();

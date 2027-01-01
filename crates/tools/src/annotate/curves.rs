@@ -190,4 +190,62 @@ mod tests {
         }
         assert_eq!(samples_needed(Kind::Pole), (2, 2));
     }
+
+    fn placed(u: f64, v: f64) -> crate::annotate::format::Placed {
+        crate::annotate::format::Placed {
+            u,
+            v,
+            click_u: u,
+            click_v: v,
+            snapped: false,
+        }
+    }
+
+    #[test]
+    fn curves_check_against_the_sport_and_round_trip_without_touching_old_files() {
+        use crate::annotate::format::{self, FrameAnn};
+        let (sport, _) = crate::annotate::load_sport_with("bsb-ncaa", &[]).unwrap();
+        let idx = crate::annotate::field_index(&sport);
+        let c = |label: &str, n: usize| Curve {
+            label: label.into(),
+            samples: (0..n).map(|i| placed(100.0 + i as f64, 200.0)).collect(),
+        };
+        assert!(check(&c("vertex:home_plate#4", 1), &idx).is_ok());
+        assert!(
+            check(&c("vertex:pitchers_plate#3", 1), &idx).is_ok(),
+            "a plane marking's vertex"
+        );
+        assert!(
+            check(&c("vertex:home_plate#5", 1), &idx)
+                .unwrap_err()
+                .contains("vertices")
+        );
+        assert!(
+            check(&c("edge:home_plate#2", 1), &idx)
+                .unwrap_err()
+                .contains("at least 2")
+        );
+        assert!(
+            check(&c("vertex:foul_line#0", 1), &idx)
+                .unwrap_err()
+                .contains("polygon")
+        );
+        assert!(check(&c("plane_foot:backstop_pad", 3), &idx).is_ok());
+        assert!(
+            check(&c("pole:one", 3), &idx)
+                .unwrap_err()
+                .contains("exactly 2")
+        );
+        // A frame without curves writes exactly as before (no key); with one,
+        // it reads back equal.
+        let mut fa = FrameAnn {
+            note: "n".into(),
+            ..FrameAnn::default()
+        };
+        let text = serde_json::to_string(&format::frame_json_for_test(3, &fa)).unwrap();
+        assert!(!text.contains("curves"));
+        fa.curves.push(c("edge:home_plate#2", 3));
+        let v = format::frame_json_for_test(3, &fa);
+        assert_eq!(format::frame_from_json_for_test(&v).unwrap(), (3, fa));
+    }
 }

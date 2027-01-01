@@ -386,11 +386,13 @@ pub(crate) fn scene(o: SceneOptions) -> (RefInput, Truth) {
                 name: "box0".into(),
                 sigma_x_m: o.box_sigma[0],
                 sigma_y_m: o.box_sigma[1],
+                turn: None,
             },
             NuisanceGroup {
                 name: "box1".into(),
                 sigma_x_m: o.box_sigma[0],
                 sigma_y_m: o.box_sigma[1],
+                turn: None,
             },
         ],
         segments: if o.segment {
@@ -406,6 +408,7 @@ pub(crate) fn scene(o: SceneOptions) -> (RefInput, Truth) {
         } else {
             Vec::new()
         },
+        attached: Vec::new(),
         settings: RefSettings::DEFAULT,
     };
     (

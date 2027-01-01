@@ -14,7 +14,7 @@
 # the table's documented depth place, and its tilt is solved; the nominal back
 # slope (about 9 degrees, inferred) is only the tilt's starting value; the NFHS
 # base size does not: no base is in a CF pitch framing. So only the batter's
-# boxes carry a sigma.
+# boxes carry a sigma (and the plate its set-up tolerance, below).
 
 format = "notele-calibration-metadata"
 schema_version = 1
@@ -99,6 +99,24 @@ sigma_y = "1 in"
 basis = "inferred"
 source = "D-072 (m); RESEARCH 8.2; baseball.toml batters_box_ahead_of_plate_corners"
 
+# Home plate: one nuisance offset for the plate as set: 1 in along each axis
+# and a turn about its back point that moves its front corners 1 in
+# (docs/SPEC.md §21.4 lists "a plate set up to 1 in off square" among the model
+# errors the zone's evidence must survive; a choice, flagged in D-082: without
+# it T-CONFCAL failed at zone height on v01 and v02 under that injection). The
+# plate's front plane, the zone's, moves with it (below), so the zone follows
+# the plate as set and its maps carry the offset's uncertainty.
+
+[[marking]]
+id = "home_plate"
+use = "calibrate"
+nuisance = "plate"
+sigma_x = "1 in"
+sigma_y = "1 in"
+sigma_turn = "1 in"
+basis = "choice"
+source = "SPEC 21.4 (a plate set up to 1 in off square); D-082"
+
 # The catcher's box neither calibrates nor verifies (RESEARCH 8.2; D-082):
 # NCAA does not dimension it, where NFHS and MLB size it where it starts is
 # inferred from a diagram, and the catcher stands in it on every pitch.
@@ -144,6 +162,13 @@ kind = "hinged"
 hinge = "mound_table"
 dependent = false
 prior = "back-slope"
+
+# The plate's front plane (the zone's) moves with the plate's offset.
+[[plane]]
+id = "plate_front"
+kind = "attached"
+nuisance = "plate"
+dependent = false
 
 # A known-length pole stood on the plate (an optional prior): its foot is the
 # centroid of this polygon marking.

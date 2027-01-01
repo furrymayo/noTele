@@ -354,6 +354,8 @@ struct Geometry<'a> {
     segments: Vec<StandingSegment>,
     pole_label: Option<String>,
     uprights: BTreeMap<String, (usize, usize)>,
+    /// `(known plane, nuisance group)` of each attached plane.
+    attached: Vec<(usize, usize)>,
 }
 
 fn marking_nuisance(g: &Geometry<'_>, marking: &str) -> Option<usize> {
@@ -441,13 +443,23 @@ fn items(
     for c in &fa.curves {
         let l = curves::parse(&c.label)?;
         let solved = |name: &str| g.solved.iter().position(|p| p.id.as_str() == name);
+        // A ground polygon marking's curves carry its nuisance offset (the
+        // plate as set); nothing else does.
+        let curve_nuisance = match l.kind {
+            Kind::Vertex | Kind::Edge
+                if curves::polygon_feature(&l, g.idx).is_some_and(|f| f.0.is_none()) =>
+            {
+                marking_nuisance(g, &l.name)
+            }
+            _ => None,
+        };
         let mut push =
             |px: &format::Placed, target: SpaceTarget, top_of: Option<usize>, label: String| {
                 out.push(Item {
                     px: ImagePoint::new(px.u, px.v),
                     target,
                     label,
-                    nuisance: None,
+                    nuisance: curve_nuisance,
                     top_of,
                 });
             };
@@ -714,10 +726,26 @@ fn build_input(
             solved_planes: solved,
             nuisances: g.nuisances.clone(),
             segments: g.segments.clone(),
+            attached: g.attached.clone(),
             settings,
         },
         mapped_all,
     )
+}
+
+/// A known plane's map surface: attached to its nuisance when it is.
+fn known_surface(s: &RefSolution, plane: &SurfacePlane) -> MapSurface {
+    s.input
+        .attached
+        .iter()
+        .find(|(k, _)| s.input.planes.get(*k).is_some_and(|p| p.id == plane.id))
+        .map_or_else(
+            || MapSurface::Known(plane.clone()),
+            |&(_, g)| MapSurface::Attached {
+                plane: plane.clone(),
+                nuisance: g,
+            },
+        )
 }
 
 fn polygon_contains(poly: &[[f64; 2]], u: f64, v: f64) -> bool {
@@ -882,13 +910,19 @@ pub fn run(o: &Options) -> Result<bool, String> {
     // The geometry: known planes, solved planes, nuisances, priors.
     let mut solved = Vec::new();
     let mut prior_entries = Vec::new();
+    let mut attached_names: Vec<(String, String)> = Vec::new();
     for p in &meta.planes {
         let id = PlaneId::new(&p.id).ok_or("bad plane id")?;
         let prior = p
             .prior
             .as_ref()
             .and_then(|name| priors.iter().find(|a| &a.name == name));
+        if let PlaneKind::Attached { nuisance } = &p.kind {
+            attached_names.push((p.id.clone(), nuisance.clone()));
+            continue;
+        }
         let kind = match &p.kind {
+            PlaneKind::Attached { .. } => continue,
             PlaneKind::Vertical {
                 origin,
                 facing,
@@ -961,17 +995,35 @@ pub fn run(o: &Options) -> Result<bool, String> {
         });
     }
     let mut nuisances: Vec<NuisanceGroup> = Vec::new();
-    for u in meta.markings.values() {
+    for (id, u) in &meta.markings {
         if let Use::Calibrate {
             nuisance: Some((name, sx, sy)),
+            turn_m,
             ..
         } = u
             && !nuisances.iter().any(|n| &n.name == name)
         {
+            // A turn about the polygon's first vertex, its sigma the angle
+            // that moves the farthest vertex by `turn_m`.
+            let turn = match turn_m {
+                Some(t) => {
+                    let (_, v) = idx.polygons.get(id).ok_or_else(|| {
+                        format!("metadata {id}: sigma_turn needs a polygon marking")
+                    })?;
+                    let o = v.first().copied().ok_or("empty polygon")?;
+                    let r = v
+                        .iter()
+                        .map(|p| (p.0 - o.0).hypot(p.1 - o.1))
+                        .fold(0.0, f64::max);
+                    (r > 0.0).then_some(([o.0, o.1], t / r))
+                }
+                None => None,
+            };
             nuisances.push(NuisanceGroup {
                 name: name.clone(),
                 sigma_x_m: *sx,
                 sigma_y_m: *sy,
+                turn,
             });
         }
     }
@@ -1023,7 +1075,23 @@ pub fn run(o: &Options) -> Result<bool, String> {
         segments,
         pole_label,
         uprights: BTreeMap::new(),
+        attached: Vec::new(),
     };
+    for (pid, group) in &attached_names {
+        let k = geo
+            .known
+            .iter()
+            .position(|p| p.id.as_str() == pid)
+            .ok_or_else(|| {
+                format!("metadata plane {pid}: attached, but not a plane of the sport")
+            })?;
+        let gi = geo
+            .nuisances
+            .iter()
+            .position(|n| &n.name == group)
+            .ok_or_else(|| format!("metadata plane {pid}: no nuisance group {group}"))?;
+        geo.attached.push((k, gi));
+    }
     // Accumulation: every annotated frame of a reference's holds,
     // registered directly to the reference frame.
     let mut skipped_obs = BTreeMap::new();
@@ -1318,7 +1386,7 @@ fn finish(
                 &ReferenceWorld {
                     solution: &solution,
                     reference: r,
-                    surface: MapSurface::Known(zp.clone()),
+                    surface: known_surface(&solution, zp),
                 },
                 &fit.footprints,
                 HeightRule::Footprint,
@@ -1567,6 +1635,24 @@ fn finish(
             })
         })
         .collect();
+    let mut planes = planes;
+    for ((plane, covariance), &(_, g)) in solution
+        .attached_planes()
+        .into_iter()
+        .zip(&solution.input.attached)
+    {
+        let (est, se) = solution.nuisances[g];
+        planes.push(VenuePlane {
+            evidence: format!(
+                "the sport's plane moved with the {} offset solved from the image jointly with the references: ({:.5}, {:.5}) m, se ({:.5}, {:.5}) m",
+                solution.input.nuisances[g].name, est[0], est[1], se[0], se[1]
+            ),
+            plane,
+            provenance: Provenance::Image,
+            covariance,
+            nets: Vec::new(),
+        });
+    }
     let mount = solution.camera(0).mount;
     let venue = VenueFile {
         revision: o.revision.unwrap_or(1),
@@ -1733,7 +1819,7 @@ fn error_budget(
             for (i, p) in uv.iter().filter(|p| (p[1] - top).abs() < 1e-9).enumerate() {
                 spots.push((
                     format!("zone top corner {i} (6 ft 8 in batter)"),
-                    MapSurface::Known(zp.clone()),
+                    known_surface(s, zp),
                     *p,
                 ));
             }
