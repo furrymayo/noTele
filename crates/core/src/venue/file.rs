@@ -2076,7 +2076,9 @@ width = "0.05 m"
         assert_eq!(err.key, "reference[0].patch_mean.frames");
         let bad = text.replace("patch_sigma_px = 0.0625", "patch_sigma_px = -0.0625");
         assert!(VenueFile::parse(&bad).is_err());
-        let bad = text.replace("-3.5e-11]", "3.5e-11]");
+        // Only the first off-diagonal entry flips sign.
+        let bad = text.replacen("-3.5e-11", "3.5e-11", 1);
+        assert_ne!(bad, text);
         assert!(
             VenueFile::parse(&bad).is_err(),
             "asymmetric covariance accepted"
