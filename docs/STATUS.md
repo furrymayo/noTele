@@ -2678,6 +2678,7 @@ Every per-feature cell is below the table by 1.5 to 3.5x (outside ±25 %); expla
 ### References under light and motion (a statement for MB-04r; `eval ref-light`, truth motion, the stand-in's stored patches)
 - OPCAM time since the references, levels 0 to 4: mean share of patches at NCC >= 0.5 0.886 (0 h), 0.885 (0.5 h), 0.829 (1.5 h), 0.810 (2.5 h), 0.839 (3.0 h); 100 % of frames keep >= 16 in >= 3 quadrants.
 - Dusk levels 0 and 4: 0.84 to 0.92 (0.910 with the towers on), 100 %. Cloud steps (level 4): 0.80 to 0.86, 100 %. Joint-worst: 0.789, least 0.523, 93 %.
+- MB-03a's named worst motion cases (review r4 F3, on the R3 stand-in calibration at 1.26 px, no injection; its 0 h baseline 0.886 reproduces the row above): `shake.frequency_hz` L0 0.888, least 0.559, 100 %; `shimmer.frequency_hz` L2 0.878, least 0.641, 100 %. The measure warps by true motion, so it covers patch appearance only; registering under shake and shimmer is MB-04r's to measure (D-082 (c): the 0.5 px rule drops 31 to 34 of about 40 annotated frames per venue under them).
 - Venue game clips at 1.5 h: high-sun venues 0.68 to 0.90, 99 to 100 %; **low-sun day-to-dusk venues v03 (sun 11 degrees up) 88.1 % and v07 (5 degrees) 61.9 %**.
 - **MB-04r: re-capture needed after the low sun moves shadows across the references** (D-082 (o)); under high sun, dusk's tower step and cloud steps the pre-game references hold. The regenerated OPCAM media (10 clips) were deleted after measuring.
 
