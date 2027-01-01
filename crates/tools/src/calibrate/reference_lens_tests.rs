@@ -84,7 +84,7 @@ fn map(x0_m: f64, y0_m: f64, step_m: f64, nx: u32, ny: u32, e95: f64) -> FloorE9
 /// finite floor map and a verified zone-plane map over every batter's zone.
 fn venue(
     cam: &CameraModel,
-    verdict: &super::recording::LensVerdict,
+    verdict: &super::recording::CertificateVerdict,
     binding: SportEntry,
     zone: PlaneId,
     zone_uv: [[f64; 2]; 2],

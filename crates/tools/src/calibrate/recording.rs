@@ -760,7 +760,7 @@ fn known_surface(s: &RefSolution, plane: &SurfacePlane) -> MapSurface {
 /// A reference's lens verdict (D-077): the render's certificates at the
 /// focal and both ends of the range, or the failing bounds.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LensVerdict {
+pub struct CertificateVerdict {
     pub certified: bool,
     pub note: String,
 }
@@ -769,7 +769,7 @@ pub struct LensVerdict {
 /// [`FOCAL_RATIO_RANGE`]`[0]`, 1 and [`FOCAL_RATIO_RANGE`]`[1]` of a
 /// reference's camera. An uncertified reference keeps its maps as
 /// diagnostics; every gating read of them is infinite (D-082 (j)).
-pub fn certify_reference_lens(cam: &CameraModel) -> LensVerdict {
+pub fn certify_reference_lens(cam: &CameraModel) -> CertificateVerdict {
     let mut failures = Vec::new();
     for ratio in [FOCAL_RATIO_RANGE[0], 1.0, FOCAL_RATIO_RANGE[1]] {
         let mut c = cam.clone();
@@ -793,7 +793,7 @@ pub fn certify_reference_lens(cam: &CameraModel) -> LensVerdict {
     } else {
         format!("LENS UNCERTIFIED: {}", failures.join("; "))
     };
-    LensVerdict { certified, note }
+    CertificateVerdict { certified, note }
 }
 
 fn polygon_contains(poly: &[[f64; 2]], u: f64, v: f64) -> bool {
@@ -1385,7 +1385,7 @@ fn finish(
     for (r, cl) in keep.iter().enumerate() {
         let cam = solution.camera(r);
         let fit = &solution.references[r];
-        let LensVerdict {
+        let CertificateVerdict {
             certified,
             note: lens_note,
         } = certify_reference_lens(&cam);
