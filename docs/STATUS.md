@@ -2517,3 +2517,190 @@ Developer evidence on the worker host (Apple M4 Max, 16 cores); every number is 
   - **GATEOFF:** every case writes its expected gate-off windows with the reason (whip after contact, cut to another camera, extender, zoom and framing beyond the references, bump, chalk worn at the at-bat, shimmer and shake beyond the sweep, hard shadow edge, towers on at dusk, moved camera); the gate itself is MB-04r's.
   - **`eval camera-motion` on the 97 ballpark OPCAM clips (MB-06a's report, not an MB-03a accept):** inside every range on 97 of 97; recovery OK on **93 of 97**. The four that miss, each on one or two rows, identical in both full runs: `shake.frequency_hz/L0` corrections.rate_px_s (holds 1 and 2 read 24.0 and 26.3 px/s for 20, bound 3; the 1 Hz hold fit of D-076 l and s (3)); `shimmer.frequency_hz/L2` shimmer.correlation_px (59.3 px for a true-field 89.8, bound 26.9); `lighting.dusk_min/L0` per-frame roll 1.04e-4 rad (bound 1e-4); `joint-worst` per-frame pan 0.212 px (bound 0.15) and roll 1.98e-4 rad. This is the report's accuracy on ballpark texture (dirt, chalk, the pad, lighting) rather than MB-06a's turf; it is input for MB-04r's registration and MB-06a's bounds and is not tuned here.
 - **Contact sheets (the PLAN Prove, c78fa8d):** `synth --preset bsb-{ncaa,nfhs,mlb} --camera cf|high-home --contact-sheet`, six sheets on the stand-in venue (2 x 3 tiles, frames 10 to 110), all PASS: CF ground max 0.00094 px, plane 0.00075 px; high home 0.00101 / 0.00048 px. The nfhs and mlb CF sheets are byte-identical: the two presets differ only in base size (15 and 18 in), and the CF pitch framing shows no base; their high-home sheets differ.
+
+## MB-04: calibration without a survey, reference framings from recordings (synthetic part; card MB-04, 2027-01-01; D-082)
+
+Developer evidence on the worker host (Apple M4 Max, 16 cores); **every number is synthetic**, and none is real footage. The real part (T-ACC-REAL and T-CONFCAL on `REAL-ANN-BSB`) is **pending deployment clips**.
+
+### What landed
+- `notele-core`: `venue::reference` (the joint reference solve: targets on known planes and fixed 3D lines, nuisance offsets with an optional turn, planes attached to a nuisance, solved vertical and hinged planes with a dependent-plane stage, optional priors, the sandwich covariance split by source), `confidence` (floor and plane e95 maps, the height rule, plane graphic e95, variance shares; D-054's node arithmetic shared with `venue::solve::floor`), venue schema 3 (`[[reference]]`, `[[prior]]`).
+- `notele-render`: `draw::lens_certificate` and `DrawCertificate` (the existing ground and plane lens certificates, exposed; nothing else changed).
+- `notele-tools`: `calibrate venue --recording`, `eval confcal --pose registered`, `eval zone-plan`, `eval ref-light`, `annotate` feature curves, `annotate simulate` on ballpark clips (`--frames-in-holds`, `--curve-error`, `--inject-k1|--inject-nodal|--inject-rotate`).
+- Data: `data/calibration/baseball.toml` (batter's boxes 3 in / 1 in, the catcher's box excluded, home plate 1 in / 1 in / 1 in turn with the zone's plane attached, the pad and the back slope), `data/graphics/bsb-test.toml`. Script: `scripts/bsb-confcal-matrix.sh`.
+
+### The Prove on the stand-in (release build)
+- `annotate simulate <stand-in>/cf-pregame --frames-in-holds 4 --split tuning --shot locked --out <scratch>/ann/pregame.json`: 44 frames, 1 232 positions (snapped where the court snap accepts them, else placed at truth + 0.3 px, counted); it exits 1 on its own 0.5 px truth check, which ballpark clips fail by design (drawn box offsets, shimmer).
+- `calibrate venue --sport data/sports/baseball.toml --preset ncaa --recording <stand-in>/cf-pregame --references auto --annotations <scratch>/ann --out <scratch>/stand-in.venue.toml`: **exit 0**, about 60 s; 4 holds, **4 references found** (frames 20, 86, 153, 219 = R-wide, L-wide, L-narrow, R-narrow of `venue.json`); focal 28 652 / 28 662 / 42 971 / 42 990 px; 7 frames accumulated, 32 dropped (registration residual above 0.5 px); error model within 0.313 px, between 0.100 px; every reference lens-certified; 28 to 44 patches in 4 quadrants each.
+- `eval confcal --pose registered --venue <that> --annotations <scratch>/ann --graphics data/graphics/bsb-test.toml --recording <stand-in>/cf-pregame`: **exit 0, PASS**: ground 11 474 nodes 100.0 % (worst 0.59x), zone height 315 nodes 100.0 % (0.60x), pad 2 198 nodes 100.0 % (0.26x), back slope 193 nodes 100.0 % (0.32x). Zone published e95 0.052 to 0.092 in on all four references for batters 5 ft to 6 ft 8 in: **shows at 1.5 in and at 3 in**; pad logo 0.835 in, shows; slope logo 0.56 to 0.58 in, shows (not evidenced on the narrow L framing). `--recording` is needed when the annotations are outside the clip's annotation root (as in scratch).
+
+### T-CONFCAL matrix (ACCEPTANCE §11.2a, §11.3)
+`JOBS=4 bash scripts/bsb-confcal-matrix.sh <scratch>/matrix` at ad5e8f6's code, every venue with its chalk width: about 100 min; each cell `coverage worst-ratio` per class (published = map x 1.5; `!` fails the class):
+
+```
+T-CONFCAL matrix (synthetic; published = map x 1.5; PASS: >= 95 % covered and none above 2x published, per class)
+venue     bias  inject | ground          | zone            | pad             | slope           | verdict
+v01       0.5   none   | 100.0% 0.34x    | 100.0% 0.42x    | 100.0% 0.38x    | 100.0% 0.60x    | PASS
+v01       0.5   k1     | 100.0% 0.34x    | 100.0% 0.42x    | 100.0% 0.38x    | 100.0% 0.60x    | PASS
+v01       0.5   nodal  | 100.0% 0.35x    | 100.0% 0.42x    | 100.0% 0.38x    | 100.0% 0.60x    | PASS
+v01       0.5   plate  | 100.0% 0.36x    | 100.0% 0.49x    | 100.0% 0.35x    | 100.0% 0.61x    | PASS
+v01       0.5   all    | 100.0% 0.37x    | 100.0% 0.49x    | 100.0% 0.35x    | 100.0% 0.61x    | PASS
+v01       1.26  none   | 100.0% 0.40x    | 100.0% 0.57x    | 100.0% 0.32x    | 100.0% 0.64x    | PASS
+v01       1.26  k1     | 100.0% 0.40x    | 100.0% 0.58x    | 100.0% 0.32x    | 100.0% 0.64x    | PASS
+v01       1.26  nodal  | 100.0% 0.40x    | 100.0% 0.57x    | 100.0% 0.32x    | 100.0% 0.64x    | PASS
+v01       1.26  plate  | 100.0% 0.49x    | 100.0% 0.49x    | 100.0% 0.32x    | 100.0% 0.64x    | PASS
+v01       1.26  all    | 100.0% 0.49x    | 100.0% 0.49x    | 100.0% 0.32x    | 100.0% 0.64x    | PASS
+v02       0.5   none   | 100.0% 0.65x    | 100.0% 0.86x    | 100.0% 0.85x    | 100.0% 0.96x    | PASS
+v02       0.5   k1     | 100.0% 0.65x    | 100.0% 0.86x    | 100.0% 0.85x    | 100.0% 0.96x    | PASS
+v02       0.5   nodal  | 100.0% 0.65x    | 100.0% 0.86x    | 100.0% 0.85x    | 100.0% 0.96x    | PASS
+v02       0.5   plate  | 100.0% 0.63x    | 100.0% 0.91x    | 100.0% 0.86x    | 100.0% 0.97x    | PASS
+v02       0.5   all    | 100.0% 0.64x    | 100.0% 0.91x    | 100.0% 0.86x    | 100.0% 0.96x    | PASS
+v02       1.26  none   | 100.0% 0.70x    | 100.0% 0.93x    |  57.0% 1.07x!   | 100.0% 0.94x    | FAIL
+v02       1.26  k1     | 100.0% 0.70x    | 100.0% 0.93x    |  56.8% 1.07x!   | 100.0% 0.94x    | FAIL
+v02       1.26  nodal  | 100.0% 0.70x    | 100.0% 0.93x    |  57.2% 1.07x!   | 100.0% 0.94x    | FAIL
+v02       1.26  plate  | 100.0% 0.68x    | 100.0% 0.97x    |  52.0% 1.08x!   | 100.0% 0.95x    | FAIL
+v02       1.26  all    | 100.0% 0.69x    | 100.0% 0.97x    |  51.5% 1.08x!   | 100.0% 0.95x    | FAIL
+v03       0.5   none   | 100.0% 0.77x    | 100.0% 0.40x    | 100.0% 0.80x    | 100.0% 0.36x    | PASS
+v03       0.5   k1     | 100.0% 0.77x    | 100.0% 0.41x    | 100.0% 0.80x    | 100.0% 0.36x    | PASS
+v03       0.5   nodal  | 100.0% 0.77x    | 100.0% 0.41x    | 100.0% 0.80x    | 100.0% 0.36x    | PASS
+v03       0.5   plate  | 100.0% 0.81x    | 100.0% 0.48x    | 100.0% 0.85x    | 100.0% 0.38x    | PASS
+v03       0.5   all    | 100.0% 0.81x    | 100.0% 0.50x    | 100.0% 0.84x    | 100.0% 0.38x    | PASS
+v03       1.26  none   | 100.0% 0.76x    | 100.0% 0.26x    | 100.0% 0.87x    | 100.0% 0.36x    | PASS
+v03       1.26  k1     | 100.0% 0.76x    | 100.0% 0.27x    | 100.0% 0.87x    | 100.0% 0.36x    | PASS
+v03       1.26  nodal  | 100.0% 0.76x    | 100.0% 0.27x    | 100.0% 0.87x    | 100.0% 0.36x    | PASS
+v03       1.26  plate  | 100.0% 0.81x    | 100.0% 0.54x    | 100.0% 0.94x    | 100.0% 0.38x    | PASS
+v03       1.26  all    | 100.0% 0.81x    | 100.0% 0.53x    | 100.0% 0.94x    | 100.0% 0.38x    | PASS
+v04       0.5   none   | 100.0% 0.95x    | 100.0% 0.81x    | 100.0% 0.36x    | 100.0% 0.29x    | PASS
+v04       0.5   k1     | 100.0% 0.95x    | 100.0% 0.80x    | 100.0% 0.35x    | 100.0% 0.30x    | PASS
+v04       0.5   nodal  | 100.0% 0.96x    | 100.0% 0.79x    | 100.0% 0.35x    | 100.0% 0.29x    | PASS
+v04       0.5   plate  | 100.0% 0.92x    | 100.0% 0.63x    | 100.0% 0.36x    | 100.0% 0.29x    | PASS
+v04       0.5   all    | 100.0% 0.93x    | 100.0% 0.62x    | 100.0% 0.36x    | 100.0% 0.30x    | PASS
+v04       1.26  none   |  92.7% 1.11x!   | 100.0% 0.76x    | 100.0% 0.28x    | 100.0% 0.20x    | FAIL
+v04       1.26  k1     |  92.7% 1.11x!   | 100.0% 0.75x    | 100.0% 0.28x    | 100.0% 0.20x    | FAIL
+v04       1.26  nodal  |  92.8% 1.11x!   | 100.0% 0.74x    | 100.0% 0.28x    | 100.0% 0.20x    | FAIL
+v04       1.26  plate  |  95.4% 1.10x    | 100.0% 0.53x    | 100.0% 0.27x    | 100.0% 0.20x    | PASS
+v04       1.26  all    |  95.8% 1.09x    | 100.0% 0.52x    | 100.0% 0.26x    | 100.0% 0.20x    | PASS
+v05       0.5   none   | 100.0% 0.87x    | 100.0% 0.51x    |  51.5% 1.14x!   | 100.0% 0.47x    | FAIL
+v05       0.5   k1     | 100.0% 0.87x    | 100.0% 0.51x    |  51.5% 1.14x!   | 100.0% 0.46x    | FAIL
+v05       0.5   nodal  | 100.0% 0.86x    | 100.0% 0.51x    |  51.7% 1.14x!   | 100.0% 0.47x    | FAIL
+v05       0.5   plate  | 100.0% 0.84x    | 100.0% 0.58x    |  39.9% 1.13x!   | 100.0% 0.50x    | FAIL
+v05       0.5   all    | 100.0% 0.83x    | 100.0% 0.57x    |  39.9% 1.14x!   | 100.0% 0.50x    | FAIL
+v05       1.26  none   | 100.0% 0.81x    | 100.0% 0.72x    |  46.8% 1.18x!   | 100.0% 0.39x    | FAIL
+v05       1.26  k1     | 100.0% 0.81x    | 100.0% 0.72x    |  46.8% 1.18x!   | 100.0% 0.39x    | FAIL
+v05       1.26  nodal  | 100.0% 0.81x    | 100.0% 0.71x    |  46.8% 1.18x!   | 100.0% 0.39x    | FAIL
+v05       1.26  plate  | 100.0% 0.80x    | 100.0% 0.77x    |  24.1% 1.24x!   | 100.0% 0.43x    | FAIL
+v05       1.26  all    | 100.0% 0.80x    | 100.0% 0.76x    |  24.0% 1.24x!   | 100.0% 0.43x    | FAIL
+v06       0.5   none   | 100.0% 0.92x    | 100.0% 0.87x    |  38.2% 1.39x!   | 100.0% 0.37x    | FAIL
+v06       0.5   k1     | 100.0% 0.92x    | 100.0% 0.87x    |  38.2% 1.38x!   | 100.0% 0.37x    | FAIL
+v06       0.5   nodal  | 100.0% 0.91x    | 100.0% 0.86x    |  38.2% 1.38x!   | 100.0% 0.37x    | FAIL
+v06       0.5   plate  |  99.5% 1.03x    | 100.0% 0.67x    |  16.1% 1.51x!   | 100.0% 0.44x    | FAIL
+v06       0.5   all    |  99.5% 1.02x    | 100.0% 0.66x    |  16.0% 1.51x!   | 100.0% 0.44x    | FAIL
+v06       1.26  none   | 100.0% 0.86x    | 100.0% 0.98x    |  34.3% 1.44x!   | 100.0% 0.35x    | FAIL
+v06       1.26  k1     | 100.0% 0.86x    | 100.0% 0.98x    |  34.3% 1.44x!   | 100.0% 0.35x    | FAIL
+v06       1.26  nodal  | 100.0% 0.86x    | 100.0% 0.98x    |  34.2% 1.44x!   | 100.0% 0.36x    | FAIL
+v06       1.26  plate  | 100.0% 0.94x    | 100.0% 0.70x    |  18.7% 1.55x!   | -               | FAIL
+v06       1.26  all    | 100.0% 0.94x    | 100.0% 0.70x    |  18.6% 1.55x!   | -               | FAIL
+v07       0.5   none   | 100.0% 0.84x    | 100.0% 0.61x    | 100.0% 0.95x    |  16.8% 1.18x!   | FAIL
+v07       0.5   k1     | 100.0% 0.84x    | 100.0% 0.62x    | 100.0% 0.95x    |  16.6% 1.18x!   | FAIL
+v07       0.5   nodal  | 100.0% 0.84x    | 100.0% 0.60x    | 100.0% 0.97x    |  17.1% 1.18x!   | FAIL
+v07       0.5   plate  | 100.0% 0.79x    | 100.0% 0.47x    | 100.0% 0.84x    |  20.1% 1.15x!   | FAIL
+v07       0.5   all    | 100.0% 0.80x    | 100.0% 0.48x    | 100.0% 0.85x    |  20.7% 1.15x!   | FAIL
+v07       1.26  none   | 100.0% 0.84x    | 100.0% 0.59x    |  91.3% 1.12x!   |  14.3% 1.22x!   | FAIL
+v07       1.26  k1     | 100.0% 0.84x    | 100.0% 0.59x    |  91.3% 1.12x!   |  14.0% 1.22x!   | FAIL
+v07       1.26  nodal  | 100.0% 0.84x    | 100.0% 0.59x    |  91.0% 1.13x!   |  14.0% 1.21x!   | FAIL
+v07       1.26  plate  | 100.0% 0.78x    | 100.0% 0.41x    |  98.1% 1.01x    |  18.4% 1.17x!   | FAIL
+v07       1.26  all    | 100.0% 0.78x    | 100.0% 0.41x    |  96.6% 1.02x    |  18.4% 1.17x!   | FAIL
+v08       0.5   none   | 100.0% 0.56x    | 100.0% 0.69x    | 100.0% 0.30x    | 100.0% 0.69x    | PASS
+v08       0.5   k1     | 100.0% 0.55x    | 100.0% 0.70x    | 100.0% 0.31x    | 100.0% 0.69x    | PASS
+v08       0.5   nodal  | 100.0% 0.56x    | 100.0% 0.70x    | 100.0% 0.30x    | 100.0% 0.69x    | PASS
+v08       0.5   plate  | 100.0% 0.57x    | 100.0% 0.56x    | 100.0% 0.23x    | 100.0% 0.67x    | PASS
+v08       0.5   all    | 100.0% 0.56x    | 100.0% 0.57x    | 100.0% 0.24x    | 100.0% 0.67x    | PASS
+v08       1.26  none   | 100.0% 0.63x    | 100.0% 0.75x    | 100.0% 0.37x    | 100.0% 0.73x    | PASS
+v08       1.26  k1     | 100.0% 0.63x    | 100.0% 0.75x    | 100.0% 0.37x    | 100.0% 0.73x    | PASS
+v08       1.26  nodal  | 100.0% 0.63x    | 100.0% 0.75x    | 100.0% 0.37x    | 100.0% 0.73x    | PASS
+v08       1.26  plate  | 100.0% 0.63x    | 100.0% 0.61x    | 100.0% 0.30x    | -               | PASS
+v08       1.26  all    | 100.0% 0.63x    | 100.0% 0.61x    | 100.0% 0.31x    | -               | PASS
+stand-in  0.5   none   | 100.0% 0.60x    | 100.0% 0.77x    | 100.0% 0.37x    | 100.0% 0.57x    | PASS
+stand-in  0.5   k1     | 100.0% 0.60x    | 100.0% 0.76x    | 100.0% 0.37x    | 100.0% 0.57x    | PASS
+stand-in  0.5   nodal  | 100.0% 0.60x    | 100.0% 0.77x    | 100.0% 0.36x    | 100.0% 0.57x    | PASS
+stand-in  0.5   plate  | 100.0% 0.60x    | 100.0% 0.79x    | 100.0% 0.35x    | 100.0% 0.56x    | PASS
+stand-in  0.5   all    | 100.0% 0.59x    | 100.0% 0.80x    | 100.0% 0.34x    | 100.0% 0.56x    | PASS
+stand-in  1.26  none   | 100.0% 0.43x    | 100.0% 0.64x    | 100.0% 0.46x    | -               | PASS
+stand-in  1.26  k1     | 100.0% 0.43x    | 100.0% 0.64x    | 100.0% 0.46x    | -               | PASS
+stand-in  1.26  nodal  | 100.0% 0.44x    | 100.0% 0.64x    | 100.0% 0.47x    | 100.0% 0.60x    | PASS
+stand-in  1.26  plate  | 100.0% 0.43x    | 100.0% 0.65x    | 100.0% 0.45x    | 100.0% 0.59x    | PASS
+stand-in  1.26  all    | 100.0% 0.42x    | 100.0% 0.66x    | 100.0% 0.44x    | -               | PASS
+cells: 90, failed: 38 [('v02', '1.26', 'none', 'fail'), ('v02', '1.26', 'k1', 'fail'), ('v02', '1.26', 'nodal', 'fail'), ('v02', '1.26', 'plate', 'fail'), ('v02', '1.26', 'all', 'fail'), ('v04', '1.26', 'none', 'fail'), ('v04', '1.26', 'k1', 'fail'), ('v04', '1.26', 'nodal', 'fail'), ('v05', '0.5', 'none', 'fail'), ('v05', '0.5', 'k1', 'fail'), ('v05', '0.5', 'nodal', 'fail'), ('v05', '0.5', 'plate', 'fail'), ('v05', '0.5', 'all', 'fail'), ('v05', '1.26', 'none', 'fail'), ('v05', '1.26', 'k1', 'fail'), ('v05', '1.26', 'nodal', 'fail'), ('v05', '1.26', 'plate', 'fail'), ('v05', '1.26', 'all', 'fail'), ('v06', '0.5', 'none', 'fail'), ('v06', '0.5', 'k1', 'fail'), ('v06', '0.5', 'nodal', 'fail'), ('v06', '0.5', 'plate', 'fail'), ('v06', '0.5', 'all', 'fail'), ('v06', '1.26', 'none', 'fail'), ('v06', '1.26', 'k1', 'fail'), ('v06', '1.26', 'nodal', 'fail'), ('v06', '1.26', 'plate', 'fail'), ('v06', '1.26', 'all', 'fail'), ('v07', '0.5', 'none', 'fail'), ('v07', '0.5', 'k1', 'fail'), ('v07', '0.5', 'nodal', 'fail'), ('v07', '0.5', 'plate', 'fail'), ('v07', '0.5', 'all', 'fail'), ('v07', '1.26', 'none', 'fail'), ('v07', '1.26', 'k1', 'fail'), ('v07', '1.26', 'nodal', 'fail'), ('v07', '1.26', 'plate', 'fail'), ('v07', '1.26', 'all', 'fail')]
+
+Pad independence (ACCEPTANCE 11.2a; bias 0.5, no injection): plate_front maps with and without the pad's plane and observations
+v01       references ['ref-152', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v02       references ['ref-152', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v03       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v04       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v05       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v06       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v07       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+v08       references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+stand-in  references ['ref-153', 'ref-20', 'ref-219', 'ref-86']; evidenced node set identical: True; 324 nodes, largest relative e95 change 0: PASS
+pad independence: PASS on every venue
+```
+
+**Accept classes:** zone height PASS in 90 of 90 cells; ground PASS in 87 of 90 (v04 at 1.26 px none/k1/nodal: 92.7 %, worst 1.11x). Pad and back-slope failures are outside the Accept and are findings for MB-08 and MB-09 (D-082). Two earlier runs were stopped and kept as evidence: without the chalk width (v01 zone 11.4 %, v02 ground 22.7 % at 0.5 px) and without the plate's set-up nuisance (v01 zone 27.0 %, v02 1.6 % under the plate injection, worst at the plane's foot).
+
+### References found (auto)
+All four on all nine venues: each reference frame's true motion to its `venue.json` reference within 2.3 px of aim at focal ratio 1.000.
+
+### Pad independence (§11.2a)
+PASS on all nine venues: identical evidenced `plate_front` node sets and values (largest relative change 0, 324 nodes per venue).
+
+### Planning check (SPEC §21.4's table), `eval zone-plan`, 6.8 s
+Zone top of a 6 ft 4 in batter before the 1.5 factor, range over six head positions with and without the pitcher's plate:
+
+| Width | Bias | Table | Bias per feature (D-049 c) | Bias per marking |
+|---|---|---|---|---|
+| 15 ft | 0.5 px | 0.28 to 0.30 in | 0.08 to 0.09 in | 0.11 to 0.12 in |
+| 15 ft | 1.26 px | 0.55 to 0.64 | 0.19 to 0.23 | 0.28 to 0.31 |
+| 20 ft | 0.5 px | 0.30 to 0.39 | 0.09 to 0.11 | 0.14 to 0.15 |
+| 20 ft | 1.26 px | 0.50 to 0.77 | 0.23 to 0.27 | 0.35 to 0.39 |
+| 30 ft | 0.5 px | 0.37 to 0.65 | 0.14 to 0.15 | 0.21 to 0.23 |
+| 30 ft | 1.26 px | 0.56 to 1.03 | 0.34 to 0.38 | 0.53 to 0.57 (within 25 %) |
+
+Every per-feature cell is below the table by 1.5 to 3.5x (outside ±25 %); explained in D-082 (m). The rendered venues' zone top at their reference widths: 0.5 px 0.11 to 0.16 in (28.8 ft), 0.087 to 0.133 in (19.2 ft); 1.26 px 0.25 to 0.38 in and 0.21 to 0.31 in.
+
+### Availability per framing width (no injection; published e95 of the zone for a 6 ft 8 in batter, the worst of §11.2a's heights)
+- **0.5 px:** 28.8 ft references 0.162 to 0.244 in, 19.2 ft 0.131 to 0.199 in: **the zone shows at 1.5 in and at 3 in on every reference of every venue**, for every batter height 5 ft to 6 ft 8 in.
+- **1.26 px:** 28.8 ft 0.379 to 0.576 in, 19.2 ft 0.310 to 0.467 in: **at 3 in it shows everywhere; at 1.5 in the 28.8 ft references of v01, v06 and the stand-in do not show** (0.50 to 0.58 in, above 0.5 in), the rest show.
+- Logos at the sport's 3 in: the pad logo shows on v01 and v07 at 0.5 px (0.44 to 0.54 in) and on v01's L-wide at 1.26 px, elsewhere it is above the show threshold (1.45 to 3.7 in) or out of frame; the slope logo never shows (1.56 to 7.1 in). No reference was lens-uncertified.
+
+### Error budget
+No flag: at the zone's top corners the marking bias is a median 79 % of the variance (up to 94 %), the plane-feature observations 12 % (up to 31 %), the per-sample noise 5 % (up to 23 %); every nuisance group at most 0.3 %; each prior under 1.5 %.
+
+### References under light and motion (a statement for MB-04r; `eval ref-light`, truth motion, the stand-in's stored patches)
+- OPCAM time since the references, levels 0 to 4: mean share of patches at NCC >= 0.5 0.886 (0 h), 0.885 (0.5 h), 0.829 (1.5 h), 0.810 (2.5 h), 0.839 (3.0 h); 100 % of frames keep >= 16 in >= 3 quadrants.
+- Dusk levels 0 and 4: 0.84 to 0.92 (0.910 with the towers on), 100 %. Cloud steps (level 4): 0.80 to 0.86, 100 %. Joint-worst: 0.789, least 0.523, 93 %.
+- Venue game clips at 1.5 h: high-sun venues 0.68 to 0.90, 99 to 100 %; **low-sun day-to-dusk venues v03 (sun 11 degrees up) 88.1 % and v07 (5 degrees) 61.9 %**.
+- **MB-04r: re-capture needed after the low sun moves shadows across the references** (D-082 (o)); under high sun, dusk's tower step and cloud steps the pre-game references hold. The regenerated OPCAM media (10 clips) were deleted after measuring.
+
+### Findings (D-082)
+1. MB-03a's `box_family` gives both batter's boxes the -y box's offsets (the realised stripes are right, `box_offsets_m` is not).
+2. The SYN-BSB clips do not record the chalk width the generator drew; calibrating with the book's 2.5 in on 2 or 3 in chalk fails T-CONFCAL; the RUNBOOK now says to measure it.
+3. At 1.26 px D-049's outlier rule sometimes rejects every back-slope observation (7 cells).
+4. Pad maps (v02, v05, v06, v07) and back-slope maps (v07) are not honest yet; cause not established.
+5. What the optional priors buy is small on a generated venue (pad distance se 0.0466 to 0.0455 m with a 0.05 m prior; tilt 0.094 to 0.093 degree with 0.5 degree; zone 0.1375 to 0.1367 in with a 1 cm pole).
+
+### Tests and gates
+- `cargo test -p notele-core venue::` 97 passed (31 s); `confidence::` 6 passed (4 s); `golden` 10 passed; `schema1_venue` 1 passed; full `cargo test -p notele-core` 368 passed, 2 ignored (29 s). New: `venue::reference::tests` (5: the joint solve recovers a generated venue with no prior, a dependent plane leaves the cameras and the zone map bit-identical, what each prior buys, nuisance offsets in the budget, a too-small reference refused by name), `confidence::tests` (6, including map honesty against generated truth: floor 3 396 of 3 396 nodes, zone plane 81 of 81), schema 3 (2).
+- `cargo test -p notele-render` 65 passed, 41 ignored (2 s).
+- `cargo test -p notele-tools -- calibrate:: annotate::` 104 passed, 1 ignored (137 s); full `cargo test -p notele-tools` 397 passed, 9 ignored (186 s; 390 at c78fa8d). New: metadata (2, pinning the shipped file), recording (3), curves (2); `plan_check` is `#[ignore]`d (run: `cargo test -p notele-tools --release -- --ignored plan_check`, or `eval zone-plan`, 7 s).
+- `lint-types` foreign_geometry_types 0, `lint-sport` 0, `lint-crates` 0, `lint-licences` 0 (on the committed tree); hygiene OK; clippy clean; ci-local: see the card's report.
+
+### Court and turf regression
+- `eval confcal --pose fixed` on `$NOTELE_DATA/synth/m3-07-fixed-venue/venue-b126-f005` with `ann-b126`: held-out PASS, maps PASS; map medians 1.464 / 2.714 in, true floor error max 1.020 / 2.274 in, 100 % / 100 % covered, worst 0.66 / 0.84: **the numbers STATUS "M3-07" records**.
+- The same venue recalibrated from `ann-b126` with this build (`calibrate venue --bias-floor-px 0.05`): **byte-identical** to the stored file except the `[sport] file` path string as typed.
+- `scripts/calib-synth-proof.sh <scratch> all` (about 53 min under load): both presets `calibrate compare` PASS (covariance honesty means 1.295 and 0.926, at most 6.0), all four refusals per preset as intended, failure flag 0.
+
+### NOT proven / not done
+- Nothing real: the deployment clips' rows (T-ACC-REAL, T-CONFCAL on `REAL-ANN-BSB`) are pending.
+- No rendered cross-check of a distortion or nodal offset (the generator can render a nodal offset, but the pre-game recipe has no single-clip path).
+- The pad and back-slope maps' honesty on v02, v05, v06, v07; v04's ground maps at 1.26 px.
+- The annotation page for feature curves (MB-06); `annotate simulate` places what the court snap refuses at truth plus 0.3 px, which a person's clicks may not match.
+- The planning table is not reproduced within ±25 %.
