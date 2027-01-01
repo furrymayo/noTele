@@ -456,6 +456,48 @@ fn parse_floor_e95(mut t: Table) -> Result<FloorE95Map, FileError> {
     })
 }
 
+/// A reference's hold mean (D-083 review round 2): at least one frame,
+/// a finite non-negative sigma and a finite symmetric covariance with a
+/// non-negative diagonal.
+fn parse_patch_mean(mut t: Table) -> Result<PatchMean, FileError> {
+    let m = PatchMean {
+        frames: t.get("frames")?,
+        dropped: t.get("dropped")?,
+        patch_sigma_px: t.get("patch_sigma_px")?,
+        motion_covariance: t.get("motion_covariance")?,
+        note: t.get("note")?,
+    };
+    require(
+        m.frames >= 1,
+        &t.key("frames"),
+        "expected at least one frame",
+    )?;
+    require(
+        m.patch_sigma_px.is_finite() && m.patch_sigma_px >= 0.0,
+        &t.key("patch_sigma_px"),
+        "expected a finite, non-negative sigma",
+    )?;
+    let c = &m.motion_covariance;
+    let key = t.key("motion_covariance");
+    for i in 0..4 {
+        require(
+            c[i][i].is_finite() && c[i][i] >= 0.0,
+            &key,
+            "covariance diagonal must be finite and non-negative",
+        )?;
+        for j in 0..i {
+            require(
+                c[i][j].is_finite()
+                    && (c[i][j] - c[j][i]).abs() <= 1e-12 * c[i][j].abs().max(c[j][i].abs()),
+                &key,
+                "covariance must be finite and symmetric within 1e-12 relative",
+            )?;
+        }
+    }
+    t.finish()?;
+    Ok(m)
+}
+
 fn check_covariance(m: &[[f64; 3]; 3], key: &str) -> Result<(), FileError> {
     let mut scale = [0.0; 3];
     for i in 0..3 {
@@ -681,6 +723,14 @@ fn write_reference(w: &mut Writer, r: &ReferenceEntry) {
         w.raw("verified", e.verified);
         w.string("note", &e.note);
     }
+    if let Some(m) = &r.patch_mean {
+        w.table("reference.patch_mean");
+        w.raw("frames", m.frames);
+        w.raw("dropped", m.dropped);
+        w.float("patch_sigma_px", m.patch_sigma_px);
+        w.array("motion_covariance", &m.motion_covariance);
+        w.string("note", &m.note);
+    }
     for p in &r.patches {
         write_patch(w, "reference.patch", p);
     }
@@ -739,6 +789,10 @@ impl Decode for ReferenceEntry {
                 .map(parse_floor_e95)
                 .transpose()?,
             plane_e95,
+            patch_mean: t
+                .optional::<Table>("patch_mean")?
+                .map(parse_patch_mean)
+                .transpose()?,
         };
         require(
             !r.id.is_empty() && r.id.bytes().all(|b| b.is_ascii_graphic()),

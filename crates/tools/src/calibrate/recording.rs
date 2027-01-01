@@ -29,9 +29,9 @@ use notele_core::confidence::{self, HeightRule};
 use notele_core::field::{PlaneId, SurfacePlane};
 use notele_core::geometry::{ImagePoint, SurfacePoint};
 use notele_core::venue::file::{
-    self as vfile, CalibrationSummary, CameraEntry, FloorE95Map, PatchExclude, PlanRole,
-    PlaneE95Entry, PriorEntry, Provenance, ReferenceEntry, SourceEntry, SportEntry, StillnessPatch,
-    VenueFile, VenuePlane,
+    self as vfile, CalibrationSummary, CameraEntry, FloorE95Map, PATCH_MEAN_NOTE, PatchExclude,
+    PatchMean, PlanRole, PlaneE95Entry, PriorEntry, Provenance, ReferenceEntry, SourceEntry,
+    SportEntry, StillnessPatch, VenueFile, VenuePlane,
 };
 use notele_core::venue::reference::{
     self as refsolve, MapSurface, NuisanceGroup, Prior, RefInput, RefSettings, RefSolution,
@@ -39,6 +39,7 @@ use notele_core::venue::reference::{
     SpaceTarget, StandingSegment,
 };
 use notele_core::venue::{CentreCurve, CrownFit, Target};
+use notele_render::stillness::PatchPick;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1309,6 +1310,244 @@ pub fn run(o: &Options) -> Result<bool, String> {
     )
 }
 
+/// What the hold mean gave one reference (D-083 review round 2).
+struct HoldMeanResult {
+    /// The venue record; `None` keeps the reference frame's own patches
+    /// (and so an infinite registered e95).
+    record: Option<PatchMean>,
+    /// Per patch, the stored luma (the hold mean, or the reference frame's).
+    luma: Vec<Vec<u16>>,
+    /// Why there is no record.
+    why_not: Option<String>,
+    /// Hold frames registered (the reference frame excluded), averaged (the
+    /// reference frame included) and dropped, with why.
+    registered: usize,
+    used: Vec<u32>,
+    dropped: Vec<(u32, String)>,
+    /// The accepted frames' registration residuals against the reference
+    /// frame (`register`'s, 1080p px).
+    residuals_px: Vec<f64>,
+    /// Per accepted frame, the RMS over the patches of their displacement
+    /// (across an edge for an edge patch) after the frame's registration,
+    /// its mean shift removed, against the raw reference patch and against
+    /// the mean (1080p px).
+    rms_raw_px: Vec<f64>,
+    rms_mean_px: Vec<f64>,
+    /// The motion covariance's diagonal as image displacement at the
+    /// raster's corner (1080p px).
+    corner_sigmas_px: [f64; 4],
+    /// Patches with samples beyond the raster read at its edge
+    /// (`hold_mean::EDGE_CLAMP_PX`), and how many samples over the hold.
+    clamped: BTreeSet<usize>,
+    clamped_samples: usize,
+}
+
+/// The hold mean of one reference's patches (module docs of
+/// [`super::hold_mean`]): every decoded frame of the reference's holds
+/// registered to the reference frame with the accumulation's call and seed;
+/// frames with a registration (at least 16 inliers) and a residual within
+/// the hold's robust outlier test are averaged with the reference frame;
+/// then what the mean leaves is measured. Offline, from the calibration
+/// recording only (SPEC §18's static side).
+fn hold_mean(
+    rec: &Recording,
+    clip: &annotate::clip::ClipSource,
+    cl: &Cluster,
+    picks: &[PatchPick],
+    cam: &CameraModel,
+    threads: usize,
+) -> Result<HoldMeanResult, String> {
+    use super::hold_mean as hm;
+    use crate::eval::camera_motion::register::MIN_INLIERS;
+    let raw: Vec<Vec<u16>> = picks.iter().map(|p| p.luma.clone()).collect();
+    let mut frames: Vec<u32> = cl
+        .holds
+        .iter()
+        .filter_map(|&h| rec.holds.get(h))
+        .flat_map(|h| (h.start..=h.end).map(|n| n as u32))
+        .collect();
+    frames.push(cl.frame);
+    frames.sort_unstable();
+    frames.dedup();
+    // Pass 1: each frame registered to the reference frame.
+    let mut regs: BTreeMap<u32, Result<(Similarity, f64, usize), String>> = BTreeMap::new();
+    decode::decode(&rec.video, &rec.info, Some(&frames), |n, img| {
+        let r = if n == cl.frame {
+            Ok((Similarity::IDENTITY, 0.0, cl.reference.patches.len()))
+        } else {
+            let pyr = Pyramid::new(img, LEVELS);
+            let (seed, unc) = match rec.relation(cl.frame as usize, n as usize) {
+                Some(s) => (s, 3.0 * rec.coarse_scale + 2.0),
+                None => (Similarity::IDENTITY, rec.info.width as f64 / 8.0),
+            };
+            register(
+                &cl.reference,
+                &pyr,
+                &seed,
+                SearchPlan::for_uncertainty(unc, LEVELS),
+                threads,
+            )
+            .map(|reg| (reg.sim, reg.residual_px, reg.inliers))
+            .map_err(|e| e.reason())
+        };
+        regs.insert(n, r);
+        Ok(())
+    })?;
+    let mut dropped: Vec<(u32, String)> = Vec::new();
+    let mut candidates: Vec<(u32, Similarity, f64)> = Vec::new();
+    for &n in &frames {
+        if n == cl.frame {
+            continue;
+        }
+        match regs.remove(&n) {
+            Some(Ok((sim, res, inl))) if inl >= MIN_INLIERS => candidates.push((n, sim, res)),
+            Some(Ok((_, _, inl))) => dropped.push((n, format!("{inl} inliers < {MIN_INLIERS}"))),
+            Some(Err(e)) => dropped.push((n, format!("registration refused: {e}"))),
+            None => dropped.push((n, "frame did not decode".into())),
+        }
+    }
+    let registered = candidates.len();
+    let keep = hm::keep_by_residual(&candidates.iter().map(|c| c.2).collect::<Vec<_>>());
+    let mut used: Vec<(u32, Similarity)> = vec![(cl.frame, Similarity::IDENTITY)];
+    let mut residuals_px = Vec::new();
+    for (c, k) in candidates.iter().zip(keep) {
+        if k {
+            used.push((c.0, c.1));
+            residuals_px.push(c.2);
+        } else {
+            dropped.push((
+                c.0,
+                format!(
+                    "registration residual {:.3} px above the hold's median + 3 x 1.4826 x MAD",
+                    c.2
+                ),
+            ));
+        }
+    }
+    used.sort_by_key(|u| u.0);
+    dropped.sort_by_key(|d| d.0);
+    let mut out = HoldMeanResult {
+        record: None,
+        luma: raw.clone(),
+        why_not: None,
+        registered,
+        used: used.iter().map(|u| u.0).collect(),
+        dropped,
+        residuals_px,
+        rms_raw_px: Vec::new(),
+        rms_mean_px: Vec::new(),
+        corner_sigmas_px: [f64::NAN; 4],
+        clamped: BTreeSet::new(),
+        clamped_samples: 0,
+    };
+    if used.len() < hm::HOLD_MEAN_MIN_FRAMES {
+        out.why_not = Some(format!(
+            "{} frames averaged < {}",
+            used.len(),
+            hm::HOLD_MEAN_MIN_FRAMES
+        ));
+        return Ok(out);
+    }
+    // Pass 2: every used frame's 10-bit luma resampled at each footprint.
+    let fps: Vec<hm::Footprint> = picks
+        .iter()
+        .map(|p| hm::Footprint::centred(p.u, p.v, p.size as usize))
+        .collect();
+    let mut samples: Vec<Vec<Option<Vec<f64>>>> = vec![Vec::new(); picks.len()];
+    let numbers: Vec<u32> = used.iter().map(|u| u.0).collect();
+    for (chunk, sims) in numbers.chunks(8).zip(used.chunks(8)) {
+        let planes = annotate::clip::decode(clip, chunk)?;
+        for (img, (_, sim)) in planes.iter().zip(sims) {
+            for (k, f) in fps.iter().enumerate() {
+                let r = hm::resample(&img.y, img.width, img.height, sim, *f);
+                if let Some((_, c)) = &r
+                    && *c > 0
+                {
+                    out.clamped_samples += c;
+                    out.clamped.insert(k);
+                }
+                samples[k].push(r.map(|x| x.0));
+            }
+        }
+    }
+    let means = match hm::stored_patches(&samples, hm::HOLD_MEAN_MIN_FRAMES) {
+        Ok(m) => m,
+        Err((k, n)) => {
+            out.why_not = Some(format!(
+                "patch {k} at ({:.0}, {:.0}): its footprint stays inside the raster on {n} frames < {}",
+                picks[k].u,
+                picks[k].v,
+                hm::HOLD_MEAN_MIN_FRAMES
+            ));
+            return Ok(out);
+        }
+    };
+    // What the mean leaves: each frame's patch against the mean (and, for
+    // the report, against the raw reference frame's patch).
+    let k = 1920.0 / rec.info.width as f64;
+    let mut series: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut across: Vec<Option<(f64, f64)>> = Vec::new();
+    let mut by_frame_mean: Vec<Vec<f64>> = vec![Vec::new(); used.len()];
+    let mut by_frame_raw: Vec<Vec<f64>> = vec![Vec::new(); used.len()];
+    for (p, s) in samples.iter().enumerate() {
+        let size = picks[p].size as usize;
+        let tm: Vec<f64> = means[p].iter().map(|v| f64::from(*v)).collect();
+        let tr: Vec<f64> = raw[p].iter().map(|v| f64::from(*v)).collect();
+        let a = hm::template_shape(&tm, size).and_then(|x| x.1);
+        let project = |d: (f64, f64)| match a {
+            Some(e) => d.0 * e.0 + d.1 * e.1,
+            None => d.0.hypot(d.1),
+        };
+        let mut ser = Vec::new();
+        for (f, fr) in s.iter().enumerate() {
+            let Some(fr) = fr else { continue };
+            if let Some(d) = hm::displacement(&tm, fr, size) {
+                ser.push(d);
+                by_frame_mean[f].push(project(d));
+            }
+            if let Some(d) = hm::displacement(&tr, fr, size) {
+                by_frame_raw[f].push(project(d));
+            }
+        }
+        series.push(ser);
+        across.push(a);
+    }
+    let rms_centred = |v: &[f64]| -> Option<f64> {
+        (v.len() >= 2).then(|| {
+            let m = v.iter().sum::<f64>() / v.len() as f64;
+            (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt() * k
+        })
+    };
+    out.rms_mean_px = by_frame_mean
+        .iter()
+        .filter_map(|v| rms_centred(v))
+        .collect();
+    out.rms_raw_px = by_frame_raw.iter().filter_map(|v| rms_centred(v)).collect();
+    let Some(sigma) = hm::patch_sigma_px(&series, &across, k) else {
+        out.why_not = Some("no patch displacement measured against the mean".into());
+        return Ok(out);
+    };
+    let motions: Vec<[f64; 4]> = used
+        .iter()
+        .filter(|u| u.0 != cl.frame)
+        .filter_map(|u| hm::motion_of(cam, &u.1).map(|m| m.params()))
+        .collect();
+    let Some(cov) = hm::sample_covariance(&motions) else {
+        out.why_not = Some("fewer than two registrations to take a covariance over".into());
+        return Ok(out);
+    };
+    out.corner_sigmas_px = hm::corner_sigmas_px(cam, &cov);
+    out.record = Some(PatchMean {
+        frames: u32::try_from(used.len()).map_err(|_| "too many frames")?,
+        dropped: u32::try_from(out.dropped.len()).map_err(|_| "too many frames")?,
+        patch_sigma_px: sigma,
+        motion_covariance: cov,
+        note: PATCH_MEAN_NOTE.into(),
+    });
+    out.luma = means;
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments, reason = "one calibration's results")]
 fn finish(
     o: &Options,
@@ -1375,10 +1614,11 @@ fn finish(
     let zone_plane = zone
         .as_ref()
         .and_then(|(pid, _, _)| sport.plane(pid).cloned());
-    let decoded = annotate::clip::decode(
-        &annotate::clip::open(&o.recording.clone().unwrap_or_default())?,
-        &keep.iter().map(|c| c.frame).collect::<Vec<_>>(),
-    )?;
+    let clip = annotate::clip::open(&o.recording.clone().unwrap_or_default())?;
+    let decoded = annotate::clip::decode(&clip, &keep.iter().map(|c| c.frame).collect::<Vec<_>>())?;
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(16);
     let exclusions = read_patch_exclude(o.patch_exclude.as_deref())?;
     let mut references = Vec::new();
     let mut report_refs = Vec::new();
@@ -1482,7 +1722,7 @@ fn finish(
                 })
         };
         let (w, h) = (f64::from(img.width), f64::from(img.height));
-        let mut patches = Vec::new();
+        let mut picks: Vec<PatchPick> = Vec::new();
         for q in 0..4 {
             let (qx, qy) = (q % 2, q / 2);
             let allowed = |u: f64, v: f64| {
@@ -1499,15 +1739,59 @@ fn finish(
                 PATCHES / 4,
                 PATCH_SIZE,
             ) {
-                patches.push(StillnessPatch {
-                    u: p.u,
-                    v: p.v,
-                    size_px: p.size,
-                    texture: p.texture,
-                    luma: p.luma.iter().map(|x| format!("{x:03x}")).collect(),
-                });
+                picks.push(p);
             }
         }
+        // The stored luma: each patch's mean over the reference's hold,
+        // registered to the reference frame (D-083 round 2; the locations
+        // are the reference frame's choice above).
+        let mean = hold_mean(rec, &clip, cl, &picks, &cam, threads)?;
+        let patches: Vec<StillnessPatch> = picks
+            .iter()
+            .zip(&mean.luma)
+            .map(|(p, luma)| StillnessPatch {
+                u: p.u,
+                v: p.v,
+                size_px: p.size,
+                texture: p.texture,
+                luma: luma.iter().map(|x| format!("{x:03x}")).collect(),
+            })
+            .collect();
+        let summary = |v: &[f64]| -> String {
+            if v.is_empty() {
+                return "none".into();
+            }
+            let mut s = v.to_vec();
+            s.sort_by(f64::total_cmp);
+            format!(
+                "median {:.3} max {:.3} px",
+                median(s.clone()),
+                s[s.len() - 1]
+            )
+        };
+        let mean_line = match &mean.record {
+            Some(m) => format!(
+                "hold mean over {} frames ({} registered, {} dropped; {} patch(es) with {} samples read at the raster edge): patch sigma {:.3} px, motion sigma at the corner {:.3} / {:.3} / {:.3} / {:.3} px (right, down, axis, ln focal); hold frames' patch displacement RMS against the raw reference frame {}, against the mean {}",
+                m.frames,
+                mean.registered,
+                m.dropped,
+                mean.clamped.len(),
+                mean.clamped_samples,
+                m.patch_sigma_px,
+                mean.corner_sigmas_px[0],
+                mean.corner_sigmas_px[1],
+                mean.corner_sigmas_px[2],
+                mean.corner_sigmas_px[3],
+                summary(&mean.rms_raw_px),
+                summary(&mean.rms_mean_px)
+            ),
+            None => format!(
+                "NO HOLD MEAN ({}): the reference frame's own patches are stored and its registered e95 is infinite (fail-closed)",
+                mean.why_not.as_deref().unwrap_or("?")
+            ),
+        };
+        println!("  reference ref-{}: {mean_line}", cl.frame);
+        notes.push(format!("reference ref-{}: {mean_line}", cl.frame));
         let quadrants = (0..4)
             .filter(|q| {
                 patches
@@ -1595,6 +1879,25 @@ fn finish(
             "dropped": dropped_here.iter().map(|(id, why)| json!({"frame": id, "reason": why})).collect::<Vec<_>>(),
             "patches": patches.len(),
             "patch_quadrants": quadrants,
+            "hold_mean": {
+                "record": mean.record.as_ref().map(|m| json!({
+                    "frames": m.frames,
+                    "dropped": m.dropped,
+                    "patch_sigma_px": m.patch_sigma_px,
+                    "motion_covariance": m.motion_covariance,
+                })),
+                "why_not": mean.why_not,
+                "patches_read_at_the_raster_edge": mean.clamped,
+                "samples_read_at_the_raster_edge": mean.clamped_samples,
+                "registered": mean.registered,
+                "used": mean.used,
+                "dropped": mean.dropped.iter().map(|(n, why)| json!({"frame": n, "reason": why})).collect::<Vec<_>>(),
+                "registration_residual_px": mean.residuals_px,
+                "motion_sigma_at_corner_px": mean.corner_sigmas_px.iter().map(|v| v.is_finite().then_some(*v)).collect::<Vec<_>>(),
+                "patch_displacement_rms_vs_raw_reference_px": mean.rms_raw_px,
+                "patch_displacement_rms_vs_mean_px": mean.rms_mean_px,
+                "definition": "per hold frame, the RMS over the patches of the displacement (across the edge for an edge patch, else its length) of the frame's patch after its registration to the reference frame, the frame's mean removed, against the raw reference frame's patch and against the stored mean; 1080p px",
+            },
             // Full precision, for ACCEPTANCE §11.2a's pad independence check.
             "plane_maps": plane_e95.iter().map(|e| (e.plane, &e.map, e.verified)).map(|(id, m, verified)| json!({
                 "plane": id.to_string(),
@@ -1639,6 +1942,7 @@ fn finish(
                 .collect(),
             floor_e95: floor,
             plane_e95,
+            patch_mean: mean.record,
         });
     }
     for (id, why) in dropped {

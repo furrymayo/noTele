@@ -224,6 +224,7 @@ fn venue(scene: &Scene, refs: &[(CameraModel, bool)]) -> VenueFile {
                 patch_exclude: Vec::new(),
                 floor_e95: None,
                 plane_e95: Vec::new(),
+                patch_mean: None,
             }
         })
         .collect();

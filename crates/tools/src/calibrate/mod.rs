@@ -16,6 +16,7 @@ mod compare;
 pub(crate) mod confcal;
 pub mod confcal_registered;
 pub mod contrast;
+pub mod hold_mean;
 pub(crate) mod input;
 pub mod metadata;
 pub mod observe;
