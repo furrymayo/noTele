@@ -51,8 +51,8 @@ fn grid(nx: u32, ny: u32) -> Vec<ImagePoint> {
     out
 }
 
-fn truth_motion() -> Motion {
-    Motion {
+fn truth_motion() -> ReferenceMotion {
+    ReferenceMotion {
         right_rad: 3.1e-3,
         down_rad: -8.2e-3,
         axis_rad: 4e-4,
@@ -62,7 +62,7 @@ fn truth_motion() -> Motion {
 
 fn matches(
     r: &CameraModel,
-    m: &Motion,
+    m: &ReferenceMotion,
     pts: &[ImagePoint],
     sigma: f64,
     rng: &mut SplitMix64,
@@ -80,7 +80,7 @@ fn matches(
 }
 
 /// Largest image distance between two motions' warps over the raster.
-fn image_gap(r: &CameraModel, a: &Motion, b: &Motion) -> f64 {
+fn image_gap(r: &CameraModel, a: &ReferenceMotion, b: &ReferenceMotion) -> f64 {
     grid(5, 4)
         .into_iter()
         .filter_map(|q| Some(warp(r, a, q)?.distance(warp(r, b, q)?)))
@@ -91,7 +91,7 @@ fn image_gap(r: &CameraModel, a: &Motion, b: &Motion) -> f64 {
 fn the_warp_inverts_and_is_the_identity_for_no_motion() {
     let r = reference();
     for q in grid(4, 3) {
-        let p = warp(&r, &Motion::IDENTITY, q).unwrap();
+        let p = warp(&r, &ReferenceMotion::IDENTITY, q).unwrap();
         assert!(p.distance(q) < 1e-9, "{p:?} {q:?}");
         let m = truth_motion();
         let back = unwarp(&r, &m, warp(&r, &m, q).unwrap()).unwrap();
@@ -116,7 +116,7 @@ fn the_fit_recovers_a_generated_motion_from_a_far_seed() {
     let t = truth_motion();
     let mut rng = SplitMix64::new(3);
     let c = matches(&r, &t, &grid(8, 6), 0.1, &mut rng);
-    let f = fit(&r, &c, Motion::IDENTITY, RASTER, 1.0).unwrap();
+    let f = fit(&r, &c, ReferenceMotion::IDENTITY, RASTER, 1.0).unwrap();
     assert_eq!(f.inliers, c.len());
     assert_eq!(f.quadrants, 4);
     let gap = image_gap(&r, &f.motion, &t);
@@ -128,7 +128,7 @@ fn the_fit_recovers_a_generated_motion_from_a_far_seed() {
     );
     // Noise-free: exact.
     let c = matches(&r, &t, &grid(8, 6), 0.0, &mut rng);
-    let f = fit(&r, &c, Motion::IDENTITY, RASTER, 1.0).unwrap();
+    let f = fit(&r, &c, ReferenceMotion::IDENTITY, RASTER, 1.0).unwrap();
     assert!(image_gap(&r, &f.motion, &t) < 1e-6);
     // The covariance's residual sigma is floored on a noise-free frame.
     assert!((f.sigma_px - SIGMA_FLOOR_PX).abs() < 1e-12);
@@ -151,7 +151,7 @@ fn the_fit_works_in_a_half_raster_with_1080p_thresholds() {
         .collect();
     let mut rng = SplitMix64::new(5);
     let c = matches(&r, &truth_motion(), &pts, 0.1, &mut rng);
-    let f = fit(&r, &c, Motion::IDENTITY, r.raster, 2.0).unwrap();
+    let f = fit(&r, &c, ReferenceMotion::IDENTITY, r.raster, 2.0).unwrap();
     assert_eq!(f.quadrants, 4);
     // 0.1 raster px of noise per axis: about 0.14 raster px of residual
     // length, 0.28 in 1080p-equivalent px.
@@ -251,14 +251,26 @@ fn each_refusal_reads_in_its_order() {
     // Counts before the fit, in order.
     let mut k = counts(n);
     k.usable = 15;
-    assert_eq!(judge(&k, Some(&f), range), Some(Refusal::PatchCount));
+    assert_eq!(
+        judge(&k, Some(&f), range),
+        Some(RegistrationRefusal::PatchCount)
+    );
     let mut k = counts(n);
     k.bracketed = 15;
-    assert_eq!(judge(&k, Some(&f), range), Some(Refusal::SearchRange));
+    assert_eq!(
+        judge(&k, Some(&f), range),
+        Some(RegistrationRefusal::SearchRange)
+    );
     let mut k = counts(n);
     k.above_floor = 15;
-    assert_eq!(judge(&k, Some(&f), range), Some(Refusal::NccFloor));
-    assert_eq!(judge(&counts(n), None, range), Some(Refusal::TooFewInliers));
+    assert_eq!(
+        judge(&k, Some(&f), range),
+        Some(RegistrationRefusal::NccFloor)
+    );
+    assert_eq!(
+        judge(&counts(n), None, range),
+        Some(RegistrationRefusal::TooFewInliers)
+    );
     // A match under the NCC floor never enters the fit.
     let mut low = good.clone();
     for m in low.iter_mut().skip(12) {
@@ -268,7 +280,7 @@ fn each_refusal_reads_in_its_order() {
     assert_eq!(f12.inliers, 12);
     assert_eq!(
         judge(&counts(n), Some(&f12), range),
-        Some(Refusal::TooFewInliers)
+        Some(RegistrationRefusal::TooFewInliers)
     );
     // Wrong matches drop out of the fit as outliers.
     let mut wrong = good.clone();
@@ -290,31 +302,37 @@ fn each_refusal_reads_in_its_order() {
     assert!(fl.inliers >= MIN_INLIERS && fl.quadrants == 2);
     assert_eq!(
         judge(&counts(left.len()), Some(&fl), range),
-        Some(Refusal::TooFewQuadrants)
+        Some(RegistrationRefusal::TooFewQuadrants)
     );
     // Residual: 0.6 px of noise per axis.
     let noisy = matches(&r, &t, &grid(8, 6), 0.6, &mut rng);
     let fr = fit(&r, &noisy, t, RASTER, 1.0).unwrap();
     assert!(fr.rms_px > MAX_RESIDUAL_PX, "{}", fr.rms_px);
-    assert_eq!(judge(&counts(n), Some(&fr), range), Some(Refusal::Residual));
+    assert_eq!(
+        judge(&counts(n), Some(&fr), range),
+        Some(RegistrationRefusal::Residual)
+    );
     // Focal ratio 1.083 outside a [0.9, 1.05] range.
     assert_eq!(
         judge(&counts(n), Some(&f), [0.9, 1.05]),
-        Some(Refusal::FocalRange)
+        Some(RegistrationRefusal::FocalRange)
     );
     // The model check without a result refuses (never a pass by default).
     let mut fm = f.clone();
     fm.model_check = None;
     assert_eq!(
         judge(&counts(n), Some(&fm), range),
-        Some(Refusal::ModelCheck)
+        Some(RegistrationRefusal::ModelCheck)
     );
-    assert_eq!(Refusal::WORDS.len(), 12);
+    assert_eq!(RegistrationRefusal::WORDS.len(), 12);
     assert_eq!(
-        Refusal::LensUncertified { reference: 2 }.word(),
-        Refusal::WORDS[0]
+        RegistrationRefusal::LensUncertified { reference: 2 }.word(),
+        RegistrationRefusal::WORDS[0]
     );
-    assert_eq!(Refusal::MountShift.word(), Refusal::WORDS[11]);
+    assert_eq!(
+        RegistrationRefusal::MountShift.word(),
+        RegistrationRefusal::WORDS[11]
+    );
 }
 
 /// Ground points the reference sees, around the plate.
@@ -356,7 +374,7 @@ fn the_model_check_fires_on_a_translated_camera_and_not_on_a_turned_one() {
             })
         })
         .collect();
-    let f = fit(&r, &c, Motion::IDENTITY, RASTER, 1.0).unwrap();
+    let f = fit(&r, &c, ReferenceMotion::IDENTITY, RASTER, 1.0).unwrap();
     let mc = f.model_check.unwrap();
     assert!(mc.ratio > MODEL_CHECK_MARGIN, "{mc:?}");
     assert!(
@@ -366,11 +384,11 @@ fn the_model_check_fires_on_a_translated_camera_and_not_on_a_turned_one() {
     );
     assert_eq!(
         judge(&counts(c.len()), Some(&f), DEFAULT_FOCAL_RATIO_RANGE),
-        Some(Refusal::ModelCheck)
+        Some(RegistrationRefusal::ModelCheck)
     );
     // Pure rotation and zoom with the same noise: the check passes.
     let turned = matches(&r, &truth_motion(), &grid(8, 6), 0.03, &mut rng);
-    let ft = fit(&r, &turned, Motion::IDENTITY, RASTER, 1.0).unwrap();
+    let ft = fit(&r, &turned, ReferenceMotion::IDENTITY, RASTER, 1.0).unwrap();
     let mt = ft.model_check.unwrap();
     assert!(mt.ratio < 1.2, "{mt:?}");
 }
@@ -379,9 +397,9 @@ fn the_model_check_fires_on_a_translated_camera_and_not_on_a_turned_one() {
 fn composition_is_the_reference_rotation_after_the_motion_exactly() {
     let r = reference();
     for m in [
-        Motion::IDENTITY,
+        ReferenceMotion::IDENTITY,
         truth_motion(),
-        Motion {
+        ReferenceMotion {
             axis_rad: -2e-3,
             ..truth_motion()
         },
@@ -405,10 +423,10 @@ fn composition_is_the_reference_rotation_after_the_motion_exactly() {
             assert!(a.distance(b) < 1e-6, "{a:?} {b:?}");
         }
         // Carried back by calibrated geometry.
-        let back = Motion::between(&r, &c).unwrap();
+        let back = ReferenceMotion::between(&r, &c).unwrap();
         assert!(image_gap(&r, &back, &m) < 1e-6);
     }
-    let i = compose(&r, &Motion::IDENTITY).unwrap();
+    let i = compose(&r, &ReferenceMotion::IDENTITY).unwrap();
     assert!((i.pose.ptz.pan_rad - r.pose.ptz.pan_rad).abs() < 1e-9);
     assert!((i.pose.ptz.tilt_rad - r.pose.ptz.tilt_rad).abs() < 1e-9);
     assert!((i.mount.attitude.roll_rad - r.mount.attitude.roll_rad).abs() < 1e-9);
@@ -449,7 +467,7 @@ fn the_propagated_e95_covers_sampled_motion_errors() {
         let p: [f64; 4] = std::array::from_fn(|i| {
             f.motion.params()[i] + (0..=i).map(|k| l[i][k] * z[k]).sum::<f64>()
         });
-        let drawn = compose(&r, &Motion::from_params(p)).unwrap();
+        let drawn = compose(&r, &ReferenceMotion::from_params(p)).unwrap();
         let q = drawn.project(x).unwrap();
         let ray = cam.pixel_ray(q).unwrap();
         let h = ray.at(-ray.origin.z / ray.direction.z);
@@ -464,11 +482,11 @@ fn the_propagated_e95_covers_sampled_motion_errors() {
             let (mut a, mut b) = (p, p);
             a[k] += 1e-7;
             b[k] -= 1e-7;
-            let qa = compose(&r, &Motion::from_params(a))
+            let qa = compose(&r, &ReferenceMotion::from_params(a))
                 .unwrap()
                 .project(x)
                 .unwrap();
-            let qb = compose(&r, &Motion::from_params(b))
+            let qb = compose(&r, &ReferenceMotion::from_params(b))
                 .unwrap()
                 .project(x)
                 .unwrap();
@@ -531,17 +549,17 @@ fn the_reference_is_chosen_by_geometry_inside_its_range() {
     // one (focal x 1.41) on a's aim.
     let b = compose(
         &a,
-        &Motion {
+        &ReferenceMotion {
             down_rad: 0.01,
-            ..Motion::IDENTITY
+            ..ReferenceMotion::IDENTITY
         },
     )
     .unwrap();
     let c = compose(
         &a,
-        &Motion {
+        &ReferenceMotion {
             ln_focal_ratio: 1.41f64.ln(),
-            ..Motion::IDENTITY
+            ..ReferenceMotion::IDENTITY
         },
     )
     .unwrap();
@@ -550,9 +568,9 @@ fn the_reference_is_chosen_by_geometry_inside_its_range() {
     // A frame near b.
     let f = compose(
         &a,
-        &Motion {
+        &ReferenceMotion {
             down_rad: 0.009,
-            ..Motion::IDENTITY
+            ..ReferenceMotion::IDENTITY
         },
     )
     .unwrap();
@@ -562,9 +580,9 @@ fn the_reference_is_chosen_by_geometry_inside_its_range() {
     // On a's aim at focal x 1.3: a's range ends at 1.15, c's contains it.
     let f = compose(
         &a,
-        &Motion {
+        &ReferenceMotion {
             ln_focal_ratio: 1.3f64.ln(),
-            ..Motion::IDENTITY
+            ..ReferenceMotion::IDENTITY
         },
     )
     .unwrap();
@@ -572,9 +590,9 @@ fn the_reference_is_chosen_by_geometry_inside_its_range() {
     // Between the ranges (x 1.18): a's ends at 1.15, c's starts at 1.2.
     let f = compose(
         &a,
-        &Motion {
+        &ReferenceMotion {
             ln_focal_ratio: 1.18f64.ln(),
-            ..Motion::IDENTITY
+            ..ReferenceMotion::IDENTITY
         },
     )
     .unwrap();
@@ -591,14 +609,14 @@ fn the_consensus_at_a_forced_motion_refuses_a_wrong_one() {
     let ok = consensus(&r, &c, &t, RASTER, 1.0);
     assert_eq!(judge_consensus(&k, &ok), None);
     // 1 px of pan error: every residual near 1 px.
-    let wrong = Motion {
+    let wrong = ReferenceMotion {
         down_rad: t.down_rad + 1.0 / 30_000.0,
         ..t
     };
     let bad = consensus(&r, &c, &wrong, RASTER, 1.0);
     assert_eq!(
         judge_consensus(&k, &bad),
-        Some(Refusal::Residual),
+        Some(RegistrationRefusal::Residual),
         "{bad:?}"
     );
 }

@@ -110,7 +110,7 @@ impl Scene {
     fn frame(
         &self,
         cam: &CameraModel,
-        m: &Motion,
+        m: &ReferenceMotion,
         raster: ImageSize,
         sigma: f64,
         rng: &mut SplitMix64,
@@ -186,7 +186,7 @@ fn venue(scene: &Scene, refs: &[(CameraModel, bool)]) -> VenueFile {
         .map(|(i, (cam, certified))| {
             // The reference's image is the base camera's scene seen through
             // the motion from the base camera (refs share one centre).
-            let m = Motion::between(&refs[0].0, cam).unwrap();
+            let m = ReferenceMotion::between(&refs[0].0, cam).unwrap();
             let img = scene.frame(&refs[0].0, &m, ImageSize::HD_1080, 0.0, &mut rng);
             let picks = choose_patches(&img, 1920, 1080, &|_, _| true, 64, 32);
             notele_core::venue::file::ReferenceEntry {
@@ -308,9 +308,9 @@ fn gap(published: &CameraModel, truth: &CameraModel, k: f64) -> f64 {
     worst
 }
 
-fn motion(px: f64, py: f64, roll: f64, ratio: f64) -> Motion {
+fn motion(px: f64, py: f64, roll: f64, ratio: f64) -> ReferenceMotion {
     let f = 28_600.0;
-    Motion {
+    ReferenceMotion {
         right_rad: -py / f,
         down_rad: px / f,
         axis_rad: roll,
@@ -382,7 +382,7 @@ fn an_uncertified_reference_is_refused_by_name_and_never_publishes() {
         let o = src.step(&luma, &view(&matte, HALF));
         assert_eq!(
             o.refusal,
-            Some(Refusal::LensUncertified { reference: 0 }),
+            Some(RegistrationRefusal::LensUncertified { reference: 0 }),
             "frame {n}"
         );
         assert!(o.camera.is_none());

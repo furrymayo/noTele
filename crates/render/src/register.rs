@@ -19,7 +19,7 @@
 //!    chosen by `pose::registered::choose_reference` (validated focal range,
 //!    nearest optical axis, then the smallest focal ratio). A reference with
 //!    `lens_certified = false` is never used to publish: the frame is
-//!    refused [`Refusal::LensUncertified`] naming it.
+//!    refused [`RegistrationRefusal::LensUncertified`] naming it.
 //! 2. **Coarse** (stage 1): the [`TRACK_PATCHES`] most textured patches
 //!    (spread over the quadrants) at the pyramid level where a patch is 16 px,
 //!    each warped by the seed's motion (its local affine map) and searched
@@ -40,10 +40,10 @@
 //!    at the level where a patch is 8 px, a joint NCC of
 //!    [`REACQUIRE_PATCHES`] patches over a ±[`REACQUIRE_RADIUS_PX`] shift
 //!    grid at [`REACQUIRE_RATIOS`], then stages 1 and 2. Every frame before an
-//!    accepted fit is refused [`Refusal::SearchLost`].
+//!    accepted fit is refused [`RegistrationRefusal::SearchLost`].
 //! 5. **Mount shift.** The model check failing on [`MOUNT_SHIFT_FRAMES`]
 //!    consecutive frames with otherwise good matches is reported as
-//!    [`Refusal::MountShift`] (the gate cuts `CameraMoved`).
+//!    [`RegistrationRefusal::MountShift`] (the gate cuts `CameraMoved`).
 //!
 //! Positions are raster pixels of the frame being registered; thresholds
 //! are 1080p-equivalent pixels. A venue's references are calibrated at
@@ -58,7 +58,7 @@ use std::sync::Arc;
 use notele_core::camera::CameraModel;
 use notele_core::geometry::{ImagePoint, ImageSize};
 use notele_core::pose::registered::{
-    self as reg, Correspondence, Fit, MatchCounts, Motion, Refusal,
+    self as reg, Correspondence, Fit, MatchCounts, ReferenceMotion, RegistrationRefusal,
 };
 use notele_core::venue::file::{ReferenceEntry, VenueFile};
 
@@ -552,7 +552,11 @@ pub fn zncc(centred: &[f64], energy: f64, samples: impl Iterator<Item = f64>) ->
 
 /// The warp's local affine map at a reference position: frame px per
 /// reference px (central differences of the core warp over 1 px).
-fn local_map(cam: &CameraModel, m: &Motion, c: ImagePoint) -> Option<(ImagePoint, [[f64; 2]; 2])> {
+fn local_map(
+    cam: &CameraModel,
+    m: &ReferenceMotion,
+    c: ImagePoint,
+) -> Option<(ImagePoint, [[f64; 2]; 2])> {
     let p = reg::warp(cam, m, c)?;
     let px = reg::warp(cam, m, ImagePoint::new(c.u + 0.5, c.v))?;
     let mx = reg::warp(cam, m, ImagePoint::new(c.u - 0.5, c.v))?;
@@ -712,7 +716,7 @@ pub struct Outcome {
     pub counts: MatchCounts,
     pub fit: Option<Fit>,
     /// `None`: the frame publishes its pose.
-    pub refusal: Option<Refusal>,
+    pub refusal: Option<RegistrationRefusal>,
     /// The composed camera when accepted (raster of the frame).
     pub camera: Option<CameraModel>,
     /// Stage-2 correspondences (raster px).
@@ -721,11 +725,11 @@ pub struct Outcome {
     pub reacquire: bool,
     /// The search seed this frame started from (reference and motion):
     /// only where it looked, never a reference.
-    pub seed: Option<(u16, Motion)>,
+    pub seed: Option<(u16, ReferenceMotion)>,
 }
 
 impl Outcome {
-    fn refused(reference: Option<u16>, refusal: Refusal) -> Outcome {
+    fn refused(reference: Option<u16>, refusal: RegistrationRefusal) -> Outcome {
         Outcome {
             reference,
             counts: MatchCounts::default(),
@@ -745,7 +749,7 @@ impl Outcome {
 #[derive(Clone, Debug)]
 pub struct Registrar {
     set: Arc<ReferenceSet>,
-    seed: Option<(u16, Motion)>,
+    seed: Option<(u16, ReferenceMotion)>,
     refused_run: u32,
     lost: bool,
     cursor: usize,
@@ -780,7 +784,7 @@ impl Registrar {
     pub fn step(&mut self, luma: &[u16], matte: &MatteView<'_>) -> Outcome {
         let raster = self.set.raster;
         let Some(mut pyr) = Pyramid::new(luma, raster.width, raster.height) else {
-            return Outcome::refused(None, Refusal::PatchCount);
+            return Outcome::refused(None, RegistrationRefusal::PatchCount);
         };
         let mut out = match self.seed {
             Some(seed) => {
@@ -788,7 +792,7 @@ impl Registrar {
                 o.seed = Some(seed);
                 o
             }
-            None => Outcome::refused(None, Refusal::SearchLost),
+            None => Outcome::refused(None, RegistrationRefusal::SearchLost),
         };
         if out.refusal.is_none() {
             self.accept(&out);
@@ -796,32 +800,34 @@ impl Registrar {
         }
         self.refused_run += 1;
         // Mount shift: the model check failing with otherwise good matches.
-        let good_matches_model_fails =
-            out.fit.as_ref().is_some_and(|f| {
-                f.inliers >= reg::MIN_INLIERS
-                    && f.quadrants >= reg::MIN_QUADRANTS
-                    && f.model_check
-                        .is_some_and(|m| m.ratio > reg::MODEL_CHECK_MARGIN)
-            }) && matches!(out.refusal, Some(Refusal::ModelCheck | Refusal::Residual));
+        let good_matches_model_fails = out.fit.as_ref().is_some_and(|f| {
+            f.inliers >= reg::MIN_INLIERS
+                && f.quadrants >= reg::MIN_QUADRANTS
+                && f.model_check
+                    .is_some_and(|m| m.ratio > reg::MODEL_CHECK_MARGIN)
+        }) && matches!(
+            out.refusal,
+            Some(RegistrationRefusal::ModelCheck | RegistrationRefusal::Residual)
+        );
         self.model_run = if good_matches_model_fails {
             self.model_run + 1
         } else {
             0
         };
         if self.model_run >= MOUNT_SHIFT_FRAMES {
-            out.refusal = Some(Refusal::MountShift);
+            out.refusal = Some(RegistrationRefusal::MountShift);
             return out;
         }
         let lost_reason = matches!(
             out.refusal,
             Some(
-                Refusal::NoReference
-                    | Refusal::SearchLost
-                    | Refusal::SearchRange
-                    | Refusal::NccFloor
-                    | Refusal::TooFewInliers
-                    | Refusal::TooFewQuadrants
-                    | Refusal::FocalRange
+                RegistrationRefusal::NoReference
+                    | RegistrationRefusal::SearchLost
+                    | RegistrationRefusal::SearchRange
+                    | RegistrationRefusal::NccFloor
+                    | RegistrationRefusal::TooFewInliers
+                    | RegistrationRefusal::TooFewQuadrants
+                    | RegistrationRefusal::FocalRange
             )
         );
         if lost_reason && (self.lost || self.refused_run >= LOST_AFTER) {
@@ -833,11 +839,11 @@ impl Registrar {
                 self.accept(&r);
                 return r;
             }
-            if matches!(r.refusal, Some(Refusal::LensUncertified { .. })) {
+            if matches!(r.refusal, Some(RegistrationRefusal::LensUncertified { .. })) {
                 return r;
             }
             out = Outcome {
-                refusal: Some(Refusal::SearchLost),
+                refusal: Some(RegistrationRefusal::SearchLost),
                 ..r
             };
         }
@@ -858,14 +864,14 @@ impl Registrar {
         &mut self,
         pyr: &mut Pyramid<'_>,
         matte: &MatteView<'_>,
-        seed: (u16, Motion),
+        seed: (u16, ReferenceMotion),
     ) -> Outcome {
         let set = Arc::clone(&self.set);
         let Some(from) = set.framings.get(usize::from(seed.0)) else {
-            return Outcome::refused(None, Refusal::SearchLost);
+            return Outcome::refused(None, RegistrationRefusal::SearchLost);
         };
         let Some(frame_cam) = reg::compose(&from.camera, &seed.1) else {
-            return Outcome::refused(None, Refusal::SearchLost);
+            return Outcome::refused(None, RegistrationRefusal::SearchLost);
         };
         let refs: Vec<(&CameraModel, [f64; 2])> = set
             .framings
@@ -873,7 +879,7 @@ impl Registrar {
             .map(|r| (&r.camera, r.focal_ratio_range))
             .collect();
         let Some((i, m)) = reg::choose_reference(&refs, &frame_cam) else {
-            return Outcome::refused(None, Refusal::NoReference);
+            return Outcome::refused(None, RegistrationRefusal::NoReference);
         };
         let r = &set.framings[i];
         if !r.lens_certified {
@@ -881,7 +887,7 @@ impl Registrar {
             // stays where it was.
             return Outcome::refused(
                 Some(r.index),
-                Refusal::LensUncertified { reference: r.index },
+                RegistrationRefusal::LensUncertified { reference: r.index },
             );
         }
         self.register(pyr, matte, r, m, false)
@@ -895,7 +901,7 @@ impl Registrar {
         pyr: &mut Pyramid<'_>,
         matte: &MatteView<'_>,
         r: &RefFraming,
-        m: Motion,
+        m: ReferenceMotion,
         wide: bool,
     ) -> Outcome {
         let mut start = m;
@@ -919,7 +925,7 @@ impl Registrar {
             _ => None,
         };
         let refusal = match (refusal, &camera) {
-            (None, None) => Some(Refusal::TooFewInliers),
+            (None, None) => Some(RegistrationRefusal::TooFewInliers),
             (x, _) => x,
         };
         Outcome {
@@ -950,9 +956,9 @@ impl Registrar {
         &self,
         pyr: &mut Pyramid<'_>,
         r: &RefFraming,
-        m: Motion,
+        m: ReferenceMotion,
         radius_px: f64,
-    ) -> Option<Motion> {
+    ) -> Option<ReferenceMotion> {
         let l = Self::level_for(r, 16);
         pyr.ensure(l);
         let img = pyr.level(l);
@@ -1000,7 +1006,7 @@ impl Registrar {
         pyr: &Pyramid<'_>,
         matte: &MatteView<'_>,
         r: &RefFraming,
-        m: &Motion,
+        m: &ReferenceMotion,
     ) -> Measured {
         let img = pyr.level(0);
         let mut counts = MatchCounts {
@@ -1034,7 +1040,7 @@ impl Registrar {
         matte: &MatteView<'_>,
         r: &RefFraming,
         patch: &RefPatch,
-        m: &Motion,
+        m: &ReferenceMotion,
     ) -> PatchMatch {
         let Some((p, a)) = local_map(&r.camera, m, ImagePoint::new(patch.u, patch.v)) else {
             return PatchMatch::NotUsable;
@@ -1100,14 +1106,14 @@ impl Registrar {
     fn reacquire(&mut self, pyr: &mut Pyramid<'_>, matte: &MatteView<'_>) -> Outcome {
         let order = self.search_order();
         if order.is_empty() {
-            return Outcome::refused(None, Refusal::NoReference);
+            return Outcome::refused(None, RegistrationRefusal::NoReference);
         }
         let k = order[self.cursor % order.len()];
         self.cursor = self.cursor.wrapping_add(1);
         let set = Arc::clone(&self.set);
         let r = &set.framings[k];
         let Some(m) = self.stage0(pyr, r) else {
-            return Outcome::refused(Some(r.index), Refusal::SearchLost);
+            return Outcome::refused(Some(r.index), RegistrationRefusal::SearchLost);
         };
         let o = self.register(pyr, matte, r, m, true);
         if o.refusal.is_none() && !r.lens_certified {
@@ -1118,7 +1124,7 @@ impl Registrar {
                 self.lost = false;
             }
             return Outcome {
-                refusal: Some(Refusal::LensUncertified { reference: r.index }),
+                refusal: Some(RegistrationRefusal::LensUncertified { reference: r.index }),
                 camera: None,
                 ..o
             };
@@ -1129,7 +1135,7 @@ impl Registrar {
     /// Stage 0: the joint NCC of the stage-0 patches over a shift grid and
     /// the focal ratios, at the level where a patch is about 8 px; the best
     /// as a motion (pan and tilt from the shift, the ratio's zoom).
-    fn stage0(&self, pyr: &mut Pyramid<'_>, r: &RefFraming) -> Option<Motion> {
+    fn stage0(&self, pyr: &mut Pyramid<'_>, r: &RefFraming) -> Option<ReferenceMotion> {
         let l = Self::level_for(r, 8);
         pyr.ensure(l);
         let (img, w, h) = pyr.level(l);
@@ -1141,9 +1147,9 @@ impl Registrar {
         // (level px), over the patches inside the raster (at least
         // MIN_INLIERS of them, else no score).
         let score = |ratio: f64, dx: i32, dy: i32| -> Option<f64> {
-            let zoom = Motion {
+            let zoom = ReferenceMotion {
                 ln_focal_ratio: ratio.ln(),
-                ..Motion::IDENTITY
+                ..ReferenceMotion::IDENTITY
             };
             let (mut sum, mut n, mut tried) = (0.0, 0usize, 0usize);
             for &pi in &r.reacquire_pick {
@@ -1214,7 +1220,7 @@ impl Registrar {
             }
         }
         let (v, ratio, dx, dy) = best?;
-        (v >= 0.3).then(|| Motion {
+        (v >= 0.3).then(|| ReferenceMotion {
             right_rad: -f64::from(dy) / f,
             down_rad: f64::from(dx) / f,
             axis_rad: 0.0,
@@ -1231,13 +1237,13 @@ impl Registrar {
         luma: &[u16],
         matte: &MatteView<'_>,
         i: u16,
-        m: &Motion,
-    ) -> Option<Refusal> {
+        m: &ReferenceMotion,
+    ) -> Option<RegistrationRefusal> {
         let raster = self.set.raster;
         let pyr = Pyramid::new(luma, raster.width, raster.height)?;
         let r = self.set.framings.get(usize::from(i))?;
         if !r.lens_certified {
-            return Some(Refusal::LensUncertified { reference: r.index });
+            return Some(RegistrationRefusal::LensUncertified { reference: r.index });
         }
         let meas = self.fine(&pyr, matte, r, m);
         let c = reg::consensus(&r.camera, &meas.matches, m, raster, self.set.px_scale);

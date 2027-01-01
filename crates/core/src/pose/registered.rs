@@ -7,7 +7,7 @@
 //! register`); this module turns those correspondences into the frame's
 //! camera:
 //!
-//! - **Motion model** ([`Motion`]): a rotation about the reference camera's
+//! - **Motion model** ([`ReferenceMotion`]): a rotation about the reference camera's
 //!   own axes (right, down, forward) and a focal ratio, applied in the
 //!   reference's **undistorted** coordinates with its own `k1`, `k2` and the
 //!   shared principal point: a reference pixel is undistorted, rotated and
@@ -25,7 +25,7 @@
 //!   same inliers with the same weights, in undistorted pixels; if it fits
 //!   much better the scene has broken the rotation model (a moved camera,
 //!   rolling shutter, shimmer beyond the model) and the frame is refused.
-//! - **Refusals** ([`judge`], [`Refusal`]): SPEC §21.4's rules with its
+//! - **Refusals** ([`judge`], [`RegistrationRefusal`]): SPEC §21.4's rules with its
 //!   values as named constants, one reason per frame in a fixed precedence.
 //! - **Composition** ([`compose`]): the reference camera with the motion
 //!   applied, as a core `CameraModel` whose rotation is exactly the reference
@@ -55,7 +55,7 @@ pub const MIN_QUADRANTS: usize = 3;
 /// A match below this NCC is never an inlier (SPEC §21.4 "an inlier's NCC
 /// below 0.5" refuses; in code a match under the floor never enters the fit,
 /// so the rule is enforced by construction, and a frame left with fewer than
-/// [`MIN_INLIERS`] matches at or above it is refused as [`Refusal::NccFloor`]).
+/// [`MIN_INLIERS`] matches at or above it is refused as [`RegistrationRefusal::NccFloor`]).
 pub const MIN_INLIER_NCC: f64 = 0.5;
 /// Inlier RMS residual above this (1080p-equivalent px, the 2D residual
 /// length) and the frame is refused.
@@ -92,17 +92,17 @@ pub const MAX_ITERATIONS: u32 = 40;
 /// vector about the reference camera's axes (right `+x`, down `+y`,
 /// forward `+z`, SPEC §4.3), radians, and the natural log of the focal ratio
 /// (frame focal over reference focal). A reference camera ray `x` is
-/// `Motion::rotation() * x` in the frame's camera.
+/// `ReferenceMotion::rotation() * x` in the frame's camera.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct Motion {
+pub struct ReferenceMotion {
     pub right_rad: f64,
     pub down_rad: f64,
     pub axis_rad: f64,
     pub ln_focal_ratio: f64,
 }
 
-impl Motion {
-    pub const IDENTITY: Motion = Motion {
+impl ReferenceMotion {
+    pub const IDENTITY: ReferenceMotion = ReferenceMotion {
         right_rad: 0.0,
         down_rad: 0.0,
         axis_rad: 0.0,
@@ -118,8 +118,8 @@ impl Motion {
         ]
     }
 
-    pub fn from_params(p: [f64; 4]) -> Motion {
-        Motion {
+    pub fn from_params(p: [f64; 4]) -> ReferenceMotion {
+        ReferenceMotion {
             right_rad: p[0],
             down_rad: p[1],
             axis_rad: p[2],
@@ -140,11 +140,11 @@ impl Motion {
     /// (both of one mount): `to`'s rotation times `from`'s transpose, and the
     /// focal ratio. Used to carry a motion measured against one reference to
     /// another by calibrated geometry alone (D-083).
-    pub fn between(from: &CameraModel, to: &CameraModel) -> Option<Motion> {
+    pub fn between(from: &CameraModel, to: &CameraModel) -> Option<ReferenceMotion> {
         let d = to.rotation().compose(&from.rotation().transpose());
         let w = rotation_log(&d)?;
         let ratio = to.pose.ptz.focal_px / from.pose.ptz.focal_px;
-        (ratio.is_finite() && ratio > 0.0).then(|| Motion {
+        (ratio.is_finite() && ratio > 0.0).then(|| ReferenceMotion {
             right_rad: w[0],
             down_rad: w[1],
             axis_rad: w[2],
@@ -225,7 +225,7 @@ fn ray_of(reference: &CameraModel, q: ImagePoint) -> Option<[f64; 3]> {
 /// Where the content at reference pixel `q` is in the frame under `m`
 /// (module docs). `None` when `q` cannot be undistorted or the ray leaves
 /// the lens's valid radius.
-pub fn warp(reference: &CameraModel, m: &Motion, q: ImagePoint) -> Option<ImagePoint> {
+pub fn warp(reference: &CameraModel, m: &ReferenceMotion, q: ImagePoint) -> Option<ImagePoint> {
     let ray = ray_of(reference, q)?;
     project_ray(
         reference,
@@ -237,7 +237,7 @@ pub fn warp(reference: &CameraModel, m: &Motion, q: ImagePoint) -> Option<ImageP
 
 /// The inverse of [`warp`]: the reference pixel whose content is at frame
 /// pixel `p` under `m`.
-pub fn unwarp(reference: &CameraModel, m: &Motion, p: ImagePoint) -> Option<ImagePoint> {
+pub fn unwarp(reference: &CameraModel, m: &ReferenceMotion, p: ImagePoint) -> Option<ImagePoint> {
     let mut frame = reference.clone();
     frame.pose.ptz.focal_px *= m.focal_ratio();
     let n = frame.undistort(p)?;
@@ -278,8 +278,8 @@ pub struct ModelCheck {
 /// A 4-parameter fit (module docs).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fit {
-    pub motion: Motion,
-    /// The covariance the gate uses (over [`Motion::params`]); see
+    pub motion: ReferenceMotion,
+    /// The covariance the gate uses (over [`ReferenceMotion::params`]); see
     /// [`COVARIANCE_IN_USE`].
     pub covariance: [[f64; 4]; 4],
     /// `s² (JᵀWJ)⁻¹`.
@@ -352,7 +352,7 @@ fn predict_all(
     rays: &[Option<[f64; 3]>],
     p: [f64; 4],
 ) -> Vec<Option<ImagePoint>> {
-    let m = Motion::from_params(p);
+    let m = ReferenceMotion::from_params(p);
     let rot = m.rotation();
     let f = reference.pose.ptz.focal_px * m.focal_ratio();
     rays.iter()
@@ -460,7 +460,7 @@ pub fn quadrant(raster: ImageSize, p: ImagePoint) -> usize {
 pub fn fit(
     reference: &CameraModel,
     matches: &[Correspondence],
-    seed: Motion,
+    seed: ReferenceMotion,
     raster: ImageSize,
     px_scale: f64,
 ) -> Option<Fit> {
@@ -630,7 +630,7 @@ pub fn fit(
         ),
         _ => covariance_plain,
     };
-    let motion = Motion::from_params(p);
+    let motion = ReferenceMotion::from_params(p);
     let model_check = model_check(reference, &rays, matches, &inlier, &w, &motion, px_scale);
     Some(Fit {
         motion,
@@ -753,7 +753,7 @@ fn model_check(
     matches: &[Correspondence],
     inlier: &[bool],
     w: &[f64],
-    motion: &Motion,
+    motion: &ReferenceMotion,
     px_scale: f64,
 ) -> Option<ModelCheck> {
     let f_ref = reference.pose.ptz.focal_px;
@@ -888,12 +888,12 @@ fn model_check(
 }
 
 /// Why a frame publishes no registered pose (SPEC §21.4; the gate cuts
-/// `CutReason::NotRegistered`, or `CameraMoved` for [`Refusal::MountShift`]).
+/// `CutReason::NotRegistered`, or `CameraMoved` for [`RegistrationRefusal::MountShift`]).
 /// Each refused frame counts under one reason; [`judge`] checks them in the
 /// order listed (the registration's own order: reference, matching, fit,
 /// model).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Refusal {
+pub enum RegistrationRefusal {
     /// The chosen reference's `lens_certified = false` (D-077, D-082 (j)):
     /// it never publishes a pose; the reference is named by its index in the
     /// venue's `[[reference]]` list.
@@ -929,7 +929,7 @@ pub enum Refusal {
     MountShift,
 }
 
-impl Refusal {
+impl RegistrationRefusal {
     /// Every reason, in [`judge`]'s order (reports).
     pub const WORDS: [&'static str; 12] = [
         "lens_uncertified",
@@ -949,18 +949,18 @@ impl Refusal {
     /// The reason's word (status text, reports).
     pub fn word(&self) -> &'static str {
         match self {
-            Refusal::LensUncertified { .. } => "lens_uncertified",
-            Refusal::NoReference => "no_reference",
-            Refusal::SearchLost => "search_lost",
-            Refusal::PatchCount => "patch_count",
-            Refusal::SearchRange => "search_range",
-            Refusal::NccFloor => "ncc_floor",
-            Refusal::TooFewInliers => "too_few_inliers",
-            Refusal::TooFewQuadrants => "too_few_quadrants",
-            Refusal::Residual => "residual",
-            Refusal::FocalRange => "focal_range",
-            Refusal::ModelCheck => "model_check",
-            Refusal::MountShift => "mount_shift",
+            RegistrationRefusal::LensUncertified { .. } => "lens_uncertified",
+            RegistrationRefusal::NoReference => "no_reference",
+            RegistrationRefusal::SearchLost => "search_lost",
+            RegistrationRefusal::PatchCount => "patch_count",
+            RegistrationRefusal::SearchRange => "search_range",
+            RegistrationRefusal::NccFloor => "ncc_floor",
+            RegistrationRefusal::TooFewInliers => "too_few_inliers",
+            RegistrationRefusal::TooFewQuadrants => "too_few_quadrants",
+            RegistrationRefusal::Residual => "residual",
+            RegistrationRefusal::FocalRange => "focal_range",
+            RegistrationRefusal::ModelCheck => "model_check",
+            RegistrationRefusal::MountShift => "mount_shift",
         }
     }
 }
@@ -979,44 +979,44 @@ pub struct MatchCounts {
 }
 
 /// The refusal rules of SPEC §21.4 on one frame (module docs), in
-/// [`Refusal`]'s order; `None`: the frame publishes its pose. `fit` is
+/// [`RegistrationRefusal`]'s order; `None`: the frame publishes its pose. `fit` is
 /// `None` when the fit could not be made.
 pub fn judge(
     counts: &MatchCounts,
     fit: Option<&Fit>,
     focal_ratio_range: [f64; 2],
-) -> Option<Refusal> {
+) -> Option<RegistrationRefusal> {
     if counts.usable < MIN_INLIERS {
-        return Some(Refusal::PatchCount);
+        return Some(RegistrationRefusal::PatchCount);
     }
     if counts.bracketed < MIN_INLIERS {
-        return Some(Refusal::SearchRange);
+        return Some(RegistrationRefusal::SearchRange);
     }
     if counts.above_floor < MIN_INLIERS {
-        return Some(Refusal::NccFloor);
+        return Some(RegistrationRefusal::NccFloor);
     }
     let Some(fit) = fit else {
-        return Some(Refusal::TooFewInliers);
+        return Some(RegistrationRefusal::TooFewInliers);
     };
     if fit.inliers < MIN_INLIERS {
-        return Some(Refusal::TooFewInliers);
+        return Some(RegistrationRefusal::TooFewInliers);
     }
     if fit.quadrants < MIN_QUADRANTS {
-        return Some(Refusal::TooFewQuadrants);
+        return Some(RegistrationRefusal::TooFewQuadrants);
     }
     // NaN is never good enough.
     if !fit.rms_px.is_finite() || above(fit.rms_px, MAX_RESIDUAL_PX) {
-        return Some(Refusal::Residual);
+        return Some(RegistrationRefusal::Residual);
     }
     let ratio = fit.motion.focal_ratio();
     if !(ratio >= focal_ratio_range[0] && ratio <= focal_ratio_range[1]) {
-        return Some(Refusal::FocalRange);
+        return Some(RegistrationRefusal::FocalRange);
     }
     if !fit
         .model_check
         .is_some_and(|m| m.ratio <= MODEL_CHECK_MARGIN)
     {
-        return Some(Refusal::ModelCheck);
+        return Some(RegistrationRefusal::ModelCheck);
     }
     None
 }
@@ -1032,11 +1032,11 @@ pub fn judge(
 pub fn choose_reference(
     references: &[(&CameraModel, [f64; 2])],
     frame: &CameraModel,
-) -> Option<(usize, Motion)> {
+) -> Option<(usize, ReferenceMotion)> {
     let axis = frame.optical_axis();
-    let mut best: Option<(usize, Motion, f64)> = None;
+    let mut best: Option<(usize, ReferenceMotion, f64)> = None;
     for (i, (cam, range)) in references.iter().enumerate() {
-        let Some(m) = Motion::between(cam, frame) else {
+        let Some(m) = ReferenceMotion::between(cam, frame) else {
             continue;
         };
         let ratio = m.focal_ratio();
@@ -1075,7 +1075,7 @@ pub struct Consensus {
 pub fn consensus(
     reference: &CameraModel,
     matches: &[Correspondence],
-    motion: &Motion,
+    motion: &ReferenceMotion,
     raster: ImageSize,
     px_scale: f64,
 ) -> Consensus {
@@ -1117,24 +1117,24 @@ pub fn consensus(
 /// The refusal rules on a [`Consensus`] (the count rules, inliers,
 /// quadrants and residual; there is no fit, so no model check or focal
 /// rule).
-pub fn judge_consensus(counts: &MatchCounts, c: &Consensus) -> Option<Refusal> {
+pub fn judge_consensus(counts: &MatchCounts, c: &Consensus) -> Option<RegistrationRefusal> {
     if counts.usable < MIN_INLIERS {
-        return Some(Refusal::PatchCount);
+        return Some(RegistrationRefusal::PatchCount);
     }
     if counts.bracketed < MIN_INLIERS {
-        return Some(Refusal::SearchRange);
+        return Some(RegistrationRefusal::SearchRange);
     }
     if counts.above_floor < MIN_INLIERS {
-        return Some(Refusal::NccFloor);
+        return Some(RegistrationRefusal::NccFloor);
     }
     if c.inliers < MIN_INLIERS {
-        return Some(Refusal::TooFewInliers);
+        return Some(RegistrationRefusal::TooFewInliers);
     }
     if c.quadrants < MIN_QUADRANTS {
-        return Some(Refusal::TooFewQuadrants);
+        return Some(RegistrationRefusal::TooFewQuadrants);
     }
     if !c.rms_px.is_finite() || above(c.rms_px, MAX_RESIDUAL_PX) {
-        return Some(Refusal::Residual);
+        return Some(RegistrationRefusal::Residual);
     }
     None
 }
@@ -1153,7 +1153,7 @@ pub fn judge_consensus(counts: &MatchCounts, c: &Consensus) -> Option<Refusal> {
 /// moving the centre along the new axis as well would count the nodal
 /// parallax twice (SPEC §21.4 bounds what the fit absorbs at 0.16 to 0.32
 /// px). `None` in a degenerate configuration.
-pub fn compose(reference: &CameraModel, m: &Motion) -> Option<CameraModel> {
+pub fn compose(reference: &CameraModel, m: &ReferenceMotion) -> Option<CameraModel> {
     let r = m.rotation().compose(&reference.rotation());
     let mut out = reference.clone();
     out.pose.ptz.focal_px = reference.pose.ptz.focal_px * m.focal_ratio();
@@ -1217,7 +1217,7 @@ pub fn compose(reference: &CameraModel, m: &Motion) -> Option<CameraModel> {
 /// when the sample does not project.
 pub fn registration_e95_m(
     composed: &CameraModel,
-    motion: &Motion,
+    motion: &ReferenceMotion,
     covariance: &[[f64; 4]; 4],
     place: &dyn Fn([f64; 2]) -> FieldPoint,
     at: [f64; 2],
@@ -1246,7 +1246,7 @@ fn left_jacobian(w: [f64; 3]) -> [[f64; 3]; 3] {
 
 fn registration_e95_inner(
     composed: &CameraModel,
-    motion: &Motion,
+    motion: &ReferenceMotion,
     covariance: &[[f64; 4]; 4],
     place: &dyn Fn([f64; 2]) -> FieldPoint,
     at: [f64; 2],

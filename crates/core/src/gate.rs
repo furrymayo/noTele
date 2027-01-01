@@ -10,7 +10,7 @@
 
 pub mod fixed;
 
-use crate::pose::registered::Refusal;
+use crate::pose::registered::RegistrationRefusal;
 use crate::time::FrameId;
 use crate::tracking::PoseSource;
 
@@ -150,7 +150,7 @@ pub enum CutReason {
     /// than [`STILL_CUT_PX`], or fewer than [`STILL_MIN_PATCHES`] usable
     /// patches for more than [`STILL_LOW_PATCH_FRAMES`] frames. Registered
     /// pose (SPEC §7.7): the registration saw the camera move on its mount
-    /// ([`Refusal::MountShift`]).
+    /// ([`RegistrationRefusal::MountShift`]).
     CameraMoved,
     /// Registered pose (SPEC §7.7, §21.4; card MB-04r): the frame's
     /// registration was refused, so there is no pose on it; the reason is
@@ -237,7 +237,7 @@ pub struct GateInput {
     /// A refusal cuts on the frame (`NotRegistered`, or `CameraMoved` for a
     /// mount shift), whatever the other fields say: there is no coasting on
     /// prediction across a refused frame.
-    pub not_registered: Option<Refusal>,
+    pub not_registered: Option<RegistrationRefusal>,
 }
 
 /// Which row of the SPEC §8.4 table decided a frame.
@@ -359,7 +359,9 @@ impl Gate {
             return GateDecision::Cut(CutReason::InputLost);
         }
         match input.not_registered {
-            Some(Refusal::MountShift) => return GateDecision::Cut(CutReason::CameraMoved),
+            Some(RegistrationRefusal::MountShift) => {
+                return GateDecision::Cut(CutReason::CameraMoved);
+            }
             Some(_) => return GateDecision::Cut(CutReason::NotRegistered),
             None => {}
         }
@@ -936,7 +938,7 @@ mod tests {
         // No coasting: the refused frame is cut at once, whatever the rest
         // of the input says.
         let mut refused = registered();
-        refused.not_registered = Some(Refusal::Residual);
+        refused.not_registered = Some(RegistrationRefusal::Residual);
         let out = g.step(&refused);
         assert_eq!(out.decision, GateDecision::Cut(CutReason::NotRegistered));
         assert_eq!(out.alpha, 0.0);
@@ -952,12 +954,12 @@ mod tests {
             g.step(&refused).decision,
             GateDecision::Cut(CutReason::NotRegistered)
         );
-        refused.not_registered = Some(Refusal::MountShift);
+        refused.not_registered = Some(RegistrationRefusal::MountShift);
         assert_eq!(
             g.step(&refused).decision,
             GateDecision::Cut(CutReason::CameraMoved)
         );
-        refused.not_registered = Some(Refusal::LensUncertified { reference: 1 });
+        refused.not_registered = Some(RegistrationRefusal::LensUncertified { reference: 1 });
         assert_eq!(
             g.step(&refused).decision,
             GateDecision::Cut(CutReason::NotRegistered)

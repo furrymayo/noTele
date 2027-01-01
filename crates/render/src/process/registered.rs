@@ -35,7 +35,7 @@ use notele_core::field::{FieldModel, SurfaceRef};
 use notele_core::gate::fixed::calibration_revision;
 use notele_core::gate::{Gate, GateInput, GateOutput, GateThresholds, GraphicConfidence};
 use notele_core::geometry::{FieldPoint, ImageSize, SurfacePoint};
-use notele_core::pose::registered::{self as reg, Refusal};
+use notele_core::pose::registered::{self as reg, RegistrationRefusal};
 use notele_core::scene::{Anchor, Graphic, Shape};
 use notele_core::sport::SportDefinition;
 use notele_core::time::FrameId;
@@ -275,7 +275,7 @@ pub struct RegisteredStep {
     pub output: GateOutput,
     pub e95_m: f64,
     pub confidence: GraphicConfidence,
-    pub refusal: Option<Refusal>,
+    pub refusal: Option<RegistrationRefusal>,
 }
 
 impl RegisteredGraphicGate {
