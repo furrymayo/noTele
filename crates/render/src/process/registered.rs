@@ -413,6 +413,8 @@ mod tests {
                 refusal,
                 camera: None,
                 matches: Vec::new(),
+                patch_gains: Vec::new(),
+                contrast: None,
                 reacquire: false,
                 seed: None,
             },

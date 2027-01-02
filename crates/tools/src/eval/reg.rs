@@ -479,6 +479,13 @@ struct Counts {
     times_reacquire_us: Vec<f64>,
     times_still_us: Vec<f64>,
     camera_moved_frames: u64,
+    /// The contrast rule (D-083 review round 3): frames refused
+    /// `contrast_drop` without a recent frame of the track (the first frame
+    /// of a track), the statistic on accepted frames and on the frames it
+    /// refused by measurement.
+    contrast_no_history: u64,
+    contrast_accepted: Vec<f64>,
+    contrast_refused: Vec<f64>,
     /// One line per frame (frames.jsonl).
     lines: Vec<String>,
 }
@@ -556,6 +563,15 @@ impl Counts {
             "reacquire_frames": self.reacquire_frames,
             "refusals": self.refusals,
             "camera_moved_frames": self.camera_moved_frames,
+            "contrast_rule": {
+                "rule": format!("refused contrast_drop when the median inlier LK gain over the same patches' gain on the track's last {} matched frames is below {} (D-083 review round 3, a refusal narrower than SPEC §21.4), or with no such frame (the first frame of a track)", reg::CONTRAST_HISTORY, reg::MIN_CONTRAST_RATIO),
+                "min_contrast_ratio": reg::MIN_CONTRAST_RATIO,
+                "refused_measured": self.contrast_refused.len(),
+                "refused_without_history": self.contrast_no_history,
+                "refused_measured_values": self.contrast_refused,
+                "accepted_min": self.contrast_accepted.iter().copied().fold(f64::INFINITY, f64::min),
+                "accepted": quantiles(self.contrast_accepted.clone()),
+            },
             "registration_error_px": {
                 "rms_over_accepted_frames": if self.err_n > 0 { (self.err_ss / self.err_n as f64).sqrt() } else { f64::NAN },
                 "pan_rms": if self.err_n > 0 { (self.pan_ss / self.err_n as f64).sqrt() } else { f64::NAN },
@@ -1270,8 +1286,19 @@ fn judge_frame(
         Some(r) => {
             *c.refusals.entry(r.word().to_owned()).or_default() += 1;
             c.camera_moved_frames += u64::from(r == RegistrationRefusal::MountShift);
+            if r == RegistrationRefusal::ContrastDrop {
+                match out.contrast {
+                    Some(x) => c.contrast_refused.push(x),
+                    None => c.contrast_no_history += 1,
+                }
+            }
         }
-        None => c.accepted += 1,
+        None => {
+            c.accepted += 1;
+            if let Some(x) = out.contrast {
+                c.contrast_accepted.push(x);
+            }
+        }
     }
     if let Some(tb) = t.time_h {
         let key = format!("{:.1} h", (tb * 2.0).floor() / 2.0);
@@ -1506,6 +1533,7 @@ fn judge_frame(
             "rms_px": out.fit.as_ref().map(|f| f.rms_px),
             "reference_term": used.is_some(),
             "model_ratio": out.fit.as_ref().and_then(|f| f.model_check.map(|m| m.ratio)),
+            "contrast": out.contrast,
             "registration_error_px": frame_err,
             "zone_true_error_in": accepted.then_some(worst_true_m / INCH),
             "width_ft": t.width_ft,

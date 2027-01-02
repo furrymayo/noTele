@@ -331,27 +331,35 @@ fn a_frame_registers_from_no_seed_and_a_flat_frame_is_refused() {
     let mut rng = SplitMix64::new(3);
     let truth = motion(60.0, -35.0, 2e-4, 1.03);
     let luma = scene.frame(&base, &truth, HALF, 2.0, &mut rng);
-    // The first frame has no seed: it searches the reference and registers.
+    // The first frame has no seed: it searches the reference and finds the
+    // camera, but a new track has no recent frame for the contrast rule to
+    // compare against, so it does not publish (D-083 round 3); its fit is
+    // the next frame's seed.
     let o = src.step(&luma, &view(&matte, HALF));
     assert!(o.reacquire);
     assert_eq!(
-        o.refusal,
-        None,
+        (o.refusal, o.contrast),
+        (Some(RegistrationRefusal::ContrastDrop), None),
         "{:?} {:?}",
         o.counts,
         o.fit.as_ref().map(|f| (f.inliers, f.rms_px))
     );
-    let cam = o.camera.unwrap();
-    let truth_cam = reg::compose(&set.framings()[0].camera, &truth).unwrap();
-    let g = gap(&cam, &truth_cam, 2.0);
-    assert!(g < 0.1, "published against truth: {g} px");
+    assert!(o.camera.is_none());
+    let fit = o.fit.unwrap();
+    assert!(fit.inliers >= reg::MIN_INLIERS && fit.rms_px <= reg::MAX_RESIDUAL_PX);
     assert_eq!(o.reference, Some(0));
-    // The next frame tracks from the seed.
+    // The next frame tracks from the seed and publishes.
     let t2 = motion(63.0, -33.0, 2e-4, 1.031);
     let luma = scene.frame(&base, &t2, HALF, 2.0, &mut rng);
     let o = src.step(&luma, &view(&matte, HALF));
     assert!(!o.reacquire);
     assert_eq!(o.refusal, None);
+    let contrast = o.contrast.unwrap();
+    assert!((contrast - 1.0).abs() < 0.05, "{contrast}");
+    let cam = o.camera.unwrap();
+    let truth_cam = reg::compose(&set.framings()[0].camera, &t2).unwrap();
+    let g = gap(&cam, &truth_cam, 2.0);
+    assert!(g < 0.1, "published against truth: {g} px");
     // A flat frame has nothing to match: refused, never a pose.
     let flat = vec![512u16; (HALF.width * HALF.height) as usize];
     let o = src.step(&flat, &view(&matte, HALF));
@@ -399,16 +407,208 @@ fn the_consensus_refuses_an_uncertified_reference_by_name_at_a_motion_that_passe
     let base = camera(-1.5894, 28_600.0);
     let v = venue(&scene, &[(base.clone(), true), (base.clone(), false)]);
     let set = Arc::new(ReferenceSet::from_venue(v, HALF, 7).unwrap());
-    let src = Registrar::new(Arc::clone(&set));
+    let mut src = Registrar::new(Arc::clone(&set));
     let matte = all_paintable(HALF);
     let mut rng = SplitMix64::new(12);
     let truth = motion(20.0, 10.0, 0.0, 1.0);
     let luma = scene.frame(&base, &truth, HALF, 2.0, &mut rng);
+    // Without a track the contrast rule cannot pass (fail-closed).
+    assert_eq!(
+        src.consensus(&luma, &view(&matte, HALF), 0, &truth),
+        Some(RegistrationRefusal::ContrastDrop)
+    );
+    // A track on reference 0 (its first frame starts the history).
+    for _ in 0..2 {
+        src.step(&luma, &view(&matte, HALF));
+    }
     assert_eq!(src.consensus(&luma, &view(&matte, HALF), 0, &truth), None);
     assert_eq!(
         src.consensus(&luma, &view(&matte, HALF), 1, &truth),
         Some(RegistrationRefusal::LensUncertified { reference: 1 })
     );
+}
+
+/// The pre-step framing's weight in a transition frame whose shutter
+/// straddles a step: `SYN-BSB-GATEOFF` `extender-step`'s frame 36, 14 of
+/// its 32 subframes before the step at 0.6 s (D-083 review round 3).
+const BLEND_PRE: f64 = 14.0 / 32.0;
+
+/// A transition frame: `BLEND_PRE` of the frame at `pre` and the rest of the
+/// frame at `post` (the renderer's shutter average of the two cameras).
+fn blend(
+    scene: &Scene,
+    base: &CameraModel,
+    pre: &ReferenceMotion,
+    post: &ReferenceMotion,
+    rng: &mut SplitMix64,
+) -> Vec<u16> {
+    let a = scene.frame(base, pre, HALF, 1.5, rng);
+    let b = scene.frame(base, post, HALF, 1.5, rng);
+    a.iter()
+        .zip(&b)
+        .map(|(x, y)| {
+            (BLEND_PRE * f64::from(*x) + (1.0 - BLEND_PRE) * f64::from(*y)).round() as u16
+        })
+        .collect()
+}
+
+/// A 2x extender step on a held framing: frames 0 to 2 at `m(n)`, frame 3
+/// the transition (the framing at `m(3)` blended with the same aim at twice
+/// the focal), frame 4 after the step.
+fn extender_frames(
+    scene: &Scene,
+    base: &CameraModel,
+    rng: &mut SplitMix64,
+) -> (Vec<Vec<u16>>, Vec<ReferenceMotion>) {
+    let m = |n: u32| {
+        motion(
+            40.0 + 1.5 * f64::from(n),
+            -20.0 + 0.5 * f64::from(n),
+            1e-4,
+            1.02,
+        )
+    };
+    let step = |n: u32| ReferenceMotion {
+        ln_focal_ratio: m(n).ln_focal_ratio + 2f64.ln(),
+        ..m(n)
+    };
+    let mut frames: Vec<Vec<u16>> = (0..3)
+        .map(|n| scene.frame(base, &m(n), HALF, 1.5, rng))
+        .collect();
+    frames.push(blend(scene, base, &m(3), &step(3), rng));
+    frames.push(scene.frame(base, &step(4), HALF, 1.5, rng));
+    (frames, vec![m(0), m(1), m(2), step(3), step(4)])
+}
+
+#[test]
+fn a_transition_frame_is_refused_and_never_a_seed() {
+    // The wrong lock of D-083 review round 3: on the transition frame of an
+    // extender step the tracker finds the pre-step framing as a ghost at
+    // 44 % contrast; every SPEC rule accepts it (the fit is at the seed,
+    // its residual small) while the frame's true camera has twice the
+    // focal. The contrast rule refuses it, and its fit is never the next
+    // frame's seed.
+    let scene = Scene::new(21);
+    let base = camera(-1.5894, 28_600.0);
+    let v = venue(&scene, &[(base.clone(), true)]);
+    let set = Arc::new(ReferenceSet::from_venue(v, HALF, 3).unwrap());
+    let mut src = Registrar::new(Arc::clone(&set));
+    let matte = all_paintable(HALF);
+    let mut rng = SplitMix64::new(31);
+    let (frames, truth) = extender_frames(&scene, &base, &mut rng);
+    let mut last_fit = None;
+    for (n, luma) in frames.iter().enumerate().take(3) {
+        let o = src.step(luma, &view(&matte, HALF));
+        if n > 0 {
+            assert_eq!(o.refusal, None, "frame {n} before the step");
+        }
+        last_fit = o.fit.map(|f| f.motion);
+    }
+    let o = src.step(&frames[3], &view(&matte, HALF));
+    let published = o.camera.as_ref().map(|c| {
+        let t = reg::compose(&set.framings()[0].camera, &truth[3]).unwrap();
+        gap(c, &t, 2.0)
+    });
+    assert!(
+        o.refusal.is_some() && o.camera.is_none(),
+        "the transition frame was published: refusal {:?}, inliers {:?}, rms {:?} px, fitted ln focal ratio {:?} against the seed's {:?} (truth {:.4}), published {:?} px from its true camera",
+        o.refusal,
+        o.fit.as_ref().map(|f| f.inliers),
+        o.fit.as_ref().map(|f| f.rms_px),
+        o.fit.as_ref().map(|f| f.motion.ln_focal_ratio),
+        o.seed.map(|s| s.1.ln_focal_ratio),
+        truth[3].ln_focal_ratio,
+        published,
+    );
+    assert_eq!(o.refusal.map(|r| r.word()), Some("contrast_drop"));
+    // The next frame still looks from the last frame before the step.
+    let o = src.step(&frames[4], &view(&matte, HALF));
+    assert_eq!(
+        o.seed.map(|s| s.1),
+        last_fit,
+        "the transition frame's fit became the seed"
+    );
+    assert!(o.camera.is_none(), "{:?}", o.refusal);
+}
+
+#[test]
+fn a_transition_frame_reads_its_blend_weight_and_fails_the_consensus() {
+    // The statistic on the transition frame is about the pre-step weight,
+    // 0.2 or more under the bound; the consensus at the ghost's motion (the
+    // forced-motion tool path) refuses it by the same rule.
+    let scene = Scene::new(21);
+    let base = camera(-1.5894, 28_600.0);
+    let v = venue(&scene, &[(base.clone(), true)]);
+    let set = Arc::new(ReferenceSet::from_venue(v, HALF, 3).unwrap());
+    let mut src = Registrar::new(Arc::clone(&set));
+    let matte = all_paintable(HALF);
+    let mut rng = SplitMix64::new(31);
+    let (frames, _) = extender_frames(&scene, &base, &mut rng);
+    let mut ghost = ReferenceMotion::IDENTITY;
+    for luma in frames.iter().take(3) {
+        let o = src.step(luma, &view(&matte, HALF));
+        ghost = o.fit.map_or(ghost, |f| f.motion);
+    }
+    let clean = src.consensus(&frames[2], &view(&matte, HALF), 0, &ghost);
+    assert_eq!(clean, None, "the last clean frame at its own fit");
+    let c = src.consensus(&frames[3], &view(&matte, HALF), 0, &ghost);
+    assert_eq!(
+        c,
+        Some(RegistrationRefusal::ContrastDrop),
+        "the consensus at the ghost's motion"
+    );
+    let o = src.step(&frames[3], &view(&matte, HALF));
+    let x = o.contrast.unwrap();
+    assert!(
+        x < reg::MIN_CONTRAST_RATIO - 0.2 && (x - BLEND_PRE).abs() < 0.1,
+        "statistic {x}"
+    );
+}
+
+#[test]
+fn a_transition_frame_met_by_a_reacquire_is_refused() {
+    // The camera comes back from a whip on a transition frame, 70 px from
+    // where it left (beyond the seed's search): the re-acquire finds the
+    // ghost, and a new track cannot pass on its first frame (no history),
+    // so the ghost never publishes.
+    let scene = Scene::new(21);
+    let base = camera(-1.5894, 28_600.0);
+    let v = venue(&scene, &[(base.clone(), true)]);
+    let set = Arc::new(ReferenceSet::from_venue(v, HALF, 3).unwrap());
+    let mut src = Registrar::new(Arc::clone(&set));
+    let matte = all_paintable(HALF);
+    let mut rng = SplitMix64::new(31);
+    let (frames, _) = extender_frames(&scene, &base, &mut rng);
+    for luma in frames.iter().take(3) {
+        src.step(luma, &view(&matte, HALF));
+    }
+    // Whipped off every reference for three frames: lost.
+    for n in 0..3 {
+        let m = motion(1500.0 + 100.0 * f64::from(n), 0.0, 0.0, 1.0);
+        let away = scene.frame(&base, &m, HALF, 1.5, &mut rng);
+        let o = src.step(&away, &view(&matte, HALF));
+        assert!(o.camera.is_none());
+    }
+    let pre = motion(113.0, -18.5, 1e-4, 1.02);
+    let post = ReferenceMotion {
+        ln_focal_ratio: pre.ln_focal_ratio + 2f64.ln(),
+        ..pre
+    };
+    let luma = blend(&scene, &base, &pre, &post, &mut rng);
+    let o = src.step(&luma, &view(&matte, HALF));
+    assert!(
+        o.reacquire && o.fit.is_some(),
+        "the re-acquire did not find the ghost: {:?}",
+        o.refusal
+    );
+    assert!(
+        o.refusal.is_some() && o.camera.is_none(),
+        "the re-acquire published the transition frame: refusal {:?}, fitted ln focal ratio {:?} (truth {:.4})",
+        o.refusal,
+        o.fit.as_ref().map(|f| f.motion.ln_focal_ratio),
+        post.ln_focal_ratio
+    );
+    assert_eq!(o.refusal.map(|r| r.word()), Some("contrast_drop"));
 }
 
 #[test]
@@ -523,10 +723,16 @@ fn register_at_1080p_matches_the_half_raster() {
     let matte = all_paintable(ImageSize::HD_1080);
     let mut rng = SplitMix64::new(5);
     let mut worst: f64 = 0.0;
-    for n in 0..4 {
+    for n in 0..5 {
         let m = motion(40.0 + f64::from(n), -25.0, 1e-4, 1.02);
         let luma = scene.frame(&base, &m, ImageSize::HD_1080, 2.0, &mut rng);
         let o = src.step(&luma, &view(&matte, ImageSize::HD_1080));
+        if n == 0 {
+            // The first frame of the track (D-083 round 3).
+            assert_eq!(o.refusal, Some(RegistrationRefusal::ContrastDrop));
+            assert_eq!(o.contrast, None);
+            continue;
+        }
         assert_eq!(o.refusal, None, "frame {n}");
         let truth = reg::compose(&set.framings()[0].camera, &m).unwrap();
         worst = worst.max(gap(o.camera.as_ref().unwrap(), &truth, 1.0));
@@ -579,11 +785,14 @@ fn register_consensus_refuses_a_forced_wrong_motion() {
     let base = camera(-1.5894, 28_600.0);
     let v = venue(&scene, &[(base.clone(), true)]);
     let set = Arc::new(ReferenceSet::from_venue(v, HALF, 7).unwrap());
-    let src = Registrar::new(Arc::clone(&set));
+    let mut src = Registrar::new(Arc::clone(&set));
     let matte = all_paintable(HALF);
     let mut rng = SplitMix64::new(8);
     let truth = motion(20.0, 10.0, 0.0, 1.0);
     let luma = scene.frame(&base, &truth, HALF, 2.0, &mut rng);
+    for _ in 0..2 {
+        src.step(&luma, &view(&matte, HALF));
+    }
     assert_eq!(src.consensus(&luma, &view(&matte, HALF), 0, &truth), None);
     for (dx, dy) in [(1.0, 0.0), (0.0, -1.0), (3.0, 3.0), (20.0, 0.0)] {
         let wrong = motion(20.0 + dx, 10.0 + dy, 0.0, 1.0);

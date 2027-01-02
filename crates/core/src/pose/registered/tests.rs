@@ -325,14 +325,18 @@ fn each_refusal_reads_in_its_order() {
         judge(&counts(n), Some(&fm), range),
         Some(RegistrationRefusal::ModelCheck)
     );
-    assert_eq!(RegistrationRefusal::WORDS.len(), 12);
+    assert_eq!(RegistrationRefusal::WORDS.len(), 13);
     assert_eq!(
         RegistrationRefusal::LensUncertified { reference: 2 }.word(),
         RegistrationRefusal::WORDS[0]
     );
     assert_eq!(
         RegistrationRefusal::MountShift.word(),
-        RegistrationRefusal::WORDS[11]
+        RegistrationRefusal::WORDS[12]
+    );
+    assert_eq!(
+        RegistrationRefusal::ContrastDrop.word(),
+        RegistrationRefusal::WORDS[8]
     );
 }
 

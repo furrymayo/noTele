@@ -30,24 +30,40 @@
 //!    integer NCC over ±[`FINE_RADIUS`] raster px (a peak on the window's
 //!    edge is not bracketed and never an inlier), then inverse-compositional
 //!    Lucas-Kanade with a gain and an offset to sub-pixel; the robust
-//!    4-parameter fit and SPEC §21.4's refusal rules
-//!    (`pose::registered::judge`).
-//! 4. **Seed.** The next frame looks from the last accepted frame's fit, or
+//!    4-parameter fit and SPEC §21.4's refusal rules with the contrast rule
+//!    of D-083 review round 3 (`pose::registered::judge_with_contrast`).
+//! 4. **Contrast** (D-083 review round 3, a refusal narrower than SPEC
+//!    §21.4). Each inlier's LK gain is compared with the same patch's gain
+//!    on the track's last [`reg::CONTRAST_HISTORY`] frames whose matching
+//!    found the camera on this reference; the median ratio below
+//!    [`reg::MIN_CONTRAST_RATIO`] refuses the frame as
+//!    [`RegistrationRefusal::ContrastDrop`]: a transition frame (an extender
+//!    step, an iris flash, a dissolve straddling the shutter) holds the
+//!    known framing only as a partial-contrast ghost that every other rule
+//!    accepts. Such a frame is never a seed and never enters the history. A
+//!    frame with no recent frame to compare against (the first of a track:
+//!    after a re-acquire or a change of reference) cannot pass either; its
+//!    fit is a seed and starts the history, so the next frame can. The
+//!    history is per-frame tracker state like the seed (the track's own
+//!    match statistics), never matched against and never a reference.
+//! 5. **Seed.** The next frame looks from the last accepted frame's fit, or
 //!    from a refused frame's fit when its matching found the camera (at
 //!    least 16 inliers in 3 quadrants, refused only for its residual, focal
-//!    range or model check): where to look, never published, never a
-//!    reference. A focal-range refusal so hands over to the reference whose
-//!    range holds the next frame.
-//! 5. **Loss and re-acquire.** After [`LOST_AFTER`] refused frames whose
+//!    range or model check, or for the contrast rule without a history):
+//!    where to look, never published, never a reference. A focal-range
+//!    refusal so hands over to the reference whose range holds the next
+//!    frame.
+//! 6. **Loss and re-acquire.** After [`LOST_AFTER`] refused frames whose
 //!    reason says the matching lost the camera (search range, NCC floor,
-//!    too few inliers or quadrants, no reference), the source is lost: each
+//!    too few inliers or quadrants, no reference, a measured contrast
+//!    drop), the source is lost and its contrast history cleared: each
 //!    frame first tries the seed, then searches one reference (in order of
 //!    geometric nearness to the seed) coarse to fine: stage 0 at the level
 //!    where a patch is 8 px, a joint NCC of [`REACQUIRE_PATCHES`] patches
 //!    over a ±[`REACQUIRE_RADIUS_PX`] shift grid at [`REACQUIRE_RATIOS`],
 //!    then stages 1 and 2. Every frame before an accepted fit is refused
 //!    ([`RegistrationRefusal::SearchLost`], or the found fit's own reason).
-//! 6. **Mount shift.** The model check failing on [`MOUNT_SHIFT_FRAMES`]
+//! 7. **Mount shift.** The model check failing on [`MOUNT_SHIFT_FRAMES`]
 //!    consecutive frames with otherwise good matches is reported as
 //!    [`RegistrationRefusal::MountShift`] (the gate cuts `CameraMoved`).
 //!
@@ -640,12 +656,13 @@ pub enum PatchMatch {
     /// Searched; the NCC peak on the window's edge (or the refinement
     /// travelled off it): not bracketed.
     NotBracketed,
-    /// Matched: its centre's position in the frame, its NCC and its
-    /// information shape in the frame.
+    /// Matched: its centre's position in the frame, its NCC, its
+    /// information shape in the frame and its LK gain.
     Found {
         frame_px: ImagePoint,
         ncc: f64,
         info: [f64; 3],
+        gain: f64,
     },
 }
 
@@ -722,16 +739,18 @@ fn parabola(s: &[[f64; 3]; 3]) -> (f64, f64) {
 }
 
 /// Inverse-compositional Lucas-Kanade with a gain and an offset from the
-/// template offset `d0`: returns the refined offset (template px) and the
-/// NCC there, or `None` when it leaves the raster or travels more than
-/// [`LK_MAX_TRAVEL`].
+/// template offset `d0`: returns the refined offset (template px), the NCC
+/// there and the gain there (the least-squares `a` of `frame ≈ a × patch +
+/// b` over the interior pixels: the contrast the frame holds of the patch,
+/// [`reg::contrast_ratio`]), or `None` when it leaves the raster or travels
+/// more than [`LK_MAX_TRAVEL`].
 fn refine(
     img: (&[u16], u32, u32),
     patch: &RefPatch,
     p: (f64, f64),
     a: [[f64; 2]; 2],
     d0: (f64, f64),
-) -> Option<((f64, f64), f64)> {
+) -> Option<((f64, f64), f64, f64)> {
     let mut d = d0;
     let sample = |d: (f64, f64)| -> Option<Vec<f64>> {
         patch
@@ -749,8 +768,8 @@ fn refine(
             })
             .collect()
     };
-    let mut values = sample(d)?;
-    for _ in 0..LK_ITERATIONS {
+    // The least-squares (gain, offset, shift x, shift y) of the values.
+    let solve = |values: &[f64]| -> [f64; 4] {
         let mut rhs = [0.0; 4];
         for (k, v) in values.iter().enumerate() {
             let row = [patch.lk_t[k], 1.0, -patch.lk_gx[k], -patch.lk_gy[k]];
@@ -758,8 +777,11 @@ fn refine(
                 *r += x * v;
             }
         }
-        let x: [f64; 4] =
-            std::array::from_fn(|i| (0..4).map(|j| patch.lk_inv[i][j] * rhs[j]).sum());
+        std::array::from_fn(|i| (0..4).map(|j| patch.lk_inv[i][j] * rhs[j]).sum())
+    };
+    let mut values = sample(d)?;
+    for _ in 0..LK_ITERATIONS {
+        let x = solve(&values);
         let gain = x[0];
         if !(gain.is_finite() && gain.abs() > 1e-6) {
             return None;
@@ -779,9 +801,11 @@ fn refine(
             break;
         }
     }
-    // NCC over the interior pixels refined (the rim carries no gradient).
+    // NCC and gain over the interior pixels refined (the rim carries no
+    // gradient).
     let ncc = zncc(&patch.lk_centred, patch.lk_energy, values.iter().copied())?;
-    Some((d, ncc))
+    let gain = solve(&values)[0];
+    gain.is_finite().then_some((d, ncc, gain))
 }
 
 /// What the source did on one frame.
@@ -798,6 +822,13 @@ pub struct Outcome {
     pub camera: Option<CameraModel>,
     /// Stage-2 correspondences (raster px).
     pub matches: Vec<Correspondence>,
+    /// Per stage-2 correspondence: the patch's index in the reference and
+    /// its LK gain.
+    pub patch_gains: Vec<(usize, f64)>,
+    /// The contrast the inliers kept against the track's recent frames
+    /// ([`reg::contrast_ratio`]); `None` without a fit or without a recent
+    /// frame of the track on this reference (the frame cannot pass).
+    pub contrast: Option<f64>,
     /// Whether this frame searched the references (a re-acquire frame).
     pub reacquire: bool,
     /// The search seed this frame started from (reference and motion):
@@ -814,6 +845,8 @@ impl Outcome {
             refusal: Some(refusal),
             camera: None,
             matches: Vec::new(),
+            patch_gains: Vec::new(),
+            contrast: None,
             reacquire: false,
             seed: None,
         }
@@ -839,7 +872,7 @@ impl Bounds {
 
 /// The registered pose source of one camera (module docs). It holds the
 /// reference set behind a shared, immutable `Arc` and, per frame, only the
-/// search seed and the loss state.
+/// search seed, the loss state and the contrast history.
 #[derive(Clone, Debug)]
 pub struct Registrar {
     set: Arc<ReferenceSet>,
@@ -849,12 +882,21 @@ pub struct Registrar {
     lost: bool,
     cursor: usize,
     model_run: u32,
+    /// The track's own recent match statistics (D-083 review round 3): the
+    /// reference and, for up to [`reg::CONTRAST_HISTORY`] of the last frames
+    /// whose matching found the camera on it, each patch's LK gain (inliers
+    /// only; indexed by patch). What [`reg::contrast_ratio`] compares a
+    /// frame against; never matched against and never a reference. Cleared
+    /// when the source loses the camera (a re-acquire starts a new track).
+    history: Option<(u16, Vec<Vec<Option<f64>>>)>,
 }
 
 /// The stage-2 measurement of one reference at one motion.
 struct Measured {
     counts: MatchCounts,
     matches: Vec<Correspondence>,
+    /// Per match: the patch's index and its LK gain.
+    patch_gains: Vec<(usize, f64)>,
 }
 
 impl Registrar {
@@ -874,6 +916,7 @@ impl Registrar {
             lost: true,
             cursor: 0,
             model_run: 0,
+            history: None,
         }
     }
 
@@ -927,6 +970,8 @@ impl Registrar {
             out.refusal = Some(RegistrationRefusal::MountShift);
             return out;
         }
+        // A contrast drop not matched (a measured drop, not a missing
+        // history) is a frame whose matching did not find the camera whole.
         let lost_reason = matches!(
             out.refusal,
             Some(
@@ -936,10 +981,14 @@ impl Registrar {
                     | RegistrationRefusal::NccFloor
                     | RegistrationRefusal::TooFewInliers
                     | RegistrationRefusal::TooFewQuadrants
+                    | RegistrationRefusal::ContrastDrop
             )
-        );
+        ) && !self.matched(&out);
         if lost_reason && (self.lost || self.refused_run >= LOST_AFTER) {
             self.lost = true;
+            // A re-acquire starts a new track: its own frame has no recent
+            // frame to compare against, so it cannot pass (fail-closed).
+            self.history = None;
             let mut r = self.reacquire(&mut pyr, matte);
             r.reacquire = true;
             r.seed = out.seed;
@@ -964,19 +1013,24 @@ impl Registrar {
 
     /// A refused outcome whose matching found the camera: at least
     /// `MIN_INLIERS` inliers in `MIN_QUADRANTS` quadrants, refused only for
-    /// its residual, focal range or model check.
+    /// its residual, focal range or model check, or for the contrast rule
+    /// with no recent frame to compare against (the first frame of a track).
+    /// A measured contrast drop is never matched: a transition frame's fit
+    /// is never the next frame's seed and never enters the history.
     fn matched(&self, o: &Outcome) -> bool {
-        matches!(
-            o.refusal,
+        let reason = match o.refusal {
             Some(
                 RegistrationRefusal::Residual
-                    | RegistrationRefusal::FocalRange
-                    | RegistrationRefusal::ModelCheck
-            )
-        ) && o
-            .fit
-            .as_ref()
-            .is_some_and(|f| f.inliers >= reg::MIN_INLIERS && f.quadrants >= reg::MIN_QUADRANTS)
+                | RegistrationRefusal::FocalRange
+                | RegistrationRefusal::ModelCheck,
+            ) => true,
+            Some(RegistrationRefusal::ContrastDrop) => o.contrast.is_none(),
+            _ => false,
+        };
+        reason
+            && o.fit
+                .as_ref()
+                .is_some_and(|f| f.inliers >= reg::MIN_INLIERS && f.quadrants >= reg::MIN_QUADRANTS)
     }
 
     /// Where the next frame looks from a refused but matched outcome (a
@@ -985,6 +1039,7 @@ impl Registrar {
         if let (Some(r), Some(f)) = (o.reference, &o.fit) {
             self.seed = Some((r, f.motion));
         }
+        self.remember(o);
         self.refused_run = 0;
         self.lost = false;
     }
@@ -993,9 +1048,59 @@ impl Registrar {
         if let (Some(r), Some(f)) = (o.reference, &o.fit) {
             self.seed = Some((r, f.motion));
         }
+        self.remember(o);
         self.refused_run = 0;
         self.model_run = 0;
         self.lost = false;
+    }
+
+    /// Adds a frame whose matching found the camera to the contrast history
+    /// (its inliers' gains; a new history on another reference).
+    fn remember(&mut self, o: &Outcome) {
+        let (Some(r), Some(f)) = (o.reference, &o.fit) else {
+            return;
+        };
+        let n = self
+            .set
+            .framings
+            .get(usize::from(r))
+            .map_or(0, |x| x.patches.len());
+        let mut gains = vec![None; n];
+        for (&(p, g), _) in o
+            .patch_gains
+            .iter()
+            .zip(&f.inlier)
+            .filter(|(_, inlier)| **inlier)
+        {
+            if let Some(x) = gains.get_mut(p) {
+                *x = Some(g);
+            }
+        }
+        match &mut self.history {
+            Some((i, h)) if *i == r => {
+                h.push(gains);
+                if h.len() > reg::CONTRAST_HISTORY {
+                    h.remove(0);
+                }
+            }
+            _ => self.history = Some((r, vec![gains])),
+        }
+    }
+
+    /// The contrast of matches against the history on reference `r`
+    /// (`keep`: which matches count).
+    fn contrast(&self, r: u16, patch_gains: &[(usize, f64)], keep: &[bool]) -> Option<f64> {
+        let (i, h) = self.history.as_ref()?;
+        if *i != r {
+            return None;
+        }
+        let current: Vec<(usize, f64)> = patch_gains
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(g, _)| *g)
+            .collect();
+        reg::contrast_ratio(&current, h)
     }
 
     /// Tracking from a seed: reference by geometry, then stages 1 and 2.
@@ -1059,11 +1164,15 @@ impl Registrar {
             self.set.px_scale,
             r.patch_mean.as_ref(),
         );
-        let refusal = reg::judge_with(
+        let contrast = fit
+            .as_ref()
+            .and_then(|f| self.contrast(r.index, &meas.patch_gains, &f.inlier));
+        let refusal = reg::judge_with_contrast(
             &meas.counts,
             fit.as_ref(),
             r.focal_ratio_range,
             self.bounds.max_residual_px,
+            contrast,
         );
         let camera = match (&refusal, &fit) {
             (None, Some(f)) => reg::compose(&r.camera, &f.motion),
@@ -1080,6 +1189,8 @@ impl Registrar {
             refusal,
             camera,
             matches: meas.matches,
+            patch_gains: meas.patch_gains,
+            contrast,
             reacquire: false,
             seed: None,
         }
@@ -1159,8 +1270,8 @@ impl Registrar {
             patches: r.patches.len(),
             ..MatchCounts::default()
         };
-        let mut matches = Vec::new();
-        for patch in &r.patches {
+        let (mut matches, mut patch_gains) = (Vec::new(), Vec::new());
+        for (k, patch) in r.patches.iter().enumerate() {
             match self.match_patch(img, matte, r, patch, m) {
                 PatchMatch::NotUsable => {}
                 PatchMatch::NotBracketed => counts.usable += 1,
@@ -1168,6 +1279,7 @@ impl Registrar {
                     frame_px,
                     ncc,
                     info,
+                    gain,
                 } => {
                     counts.usable += 1;
                     counts.bracketed += 1;
@@ -1178,10 +1290,15 @@ impl Registrar {
                         ncc,
                         info,
                     });
+                    patch_gains.push((k, gain));
                 }
             }
         }
-        Measured { counts, matches }
+        Measured {
+            counts,
+            matches,
+            patch_gains,
+        }
     }
 
     /// One patch at full resolution at motion `m` (stage 2).
@@ -1234,7 +1351,7 @@ impl Registrar {
                 (f64::from(dx), f64::from(dy))
             }
         };
-        let Some((d, ncc)) = refine(img, patch, (p.u, p.v), a, start) else {
+        let Some((d, ncc, gain)) = refine(img, patch, (p.u, p.v), a, start) else {
             return PatchMatch::NotBracketed;
         };
         // The information in frame px: A⁻ᵀ H A⁻¹ (d_frame = A d_template).
@@ -1265,6 +1382,7 @@ impl Registrar {
             ),
             ncc,
             info,
+            gain,
         }
     }
 
@@ -1302,7 +1420,10 @@ impl Registrar {
             return Outcome::refused(Some(r.index), RegistrationRefusal::SearchLost);
         };
         let o = self.register(pyr, matte, r, m, true);
-        if o.refusal.is_none() && !r.lens_certified {
+        // Would publish but for the missing history of a new track.
+        let found = o.refusal.is_none()
+            || (o.refusal == Some(RegistrationRefusal::ContrastDrop) && o.contrast.is_none());
+        if found && !r.lens_certified {
             // Found on an uncertified reference: never published; the seed
             // is kept as a search start so the refusal stays located.
             if let Some(f) = &o.fit {
@@ -1437,7 +1558,11 @@ impl Registrar {
     /// The patch consensus at a forced motion against reference `i`,
     /// without a refit (the verifier-change test of SPEC §21.4, D-083):
     /// stage 2 around the forced motion's predictions and the refusal rules
-    /// on the residuals against it. Changes no state.
+    /// on the residuals against it, then the contrast rule (D-083 review
+    /// round 3) on the matches at or above the NCC floor against the
+    /// track's history as it stands (after this frame's own step when
+    /// called after it; none on another reference: refused). Changes no
+    /// state.
     pub fn consensus(
         &self,
         luma: &[u16],
@@ -1453,7 +1578,13 @@ impl Registrar {
         }
         let meas = self.fine(&pyr, matte, r, m);
         let c = reg::consensus(&r.camera, &meas.matches, m, raster, self.set.px_scale);
-        reg::judge_consensus(&meas.counts, &c)
+        let above: Vec<bool> = meas
+            .matches
+            .iter()
+            .map(|x| x.ncc >= reg::MIN_INLIER_NCC)
+            .collect();
+        let contrast = self.contrast(i, &meas.patch_gains, &above);
+        reg::contrast_rule(reg::judge_consensus(&meas.counts, &c), contrast)
     }
 }
 

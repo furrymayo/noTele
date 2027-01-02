@@ -26,7 +26,9 @@
 //!   much better the scene has broken the rotation model (a moved camera,
 //!   rolling shutter, shimmer beyond the model) and the frame is refused.
 //! - **Refusals** ([`judge`], [`RegistrationRefusal`]): SPEC §21.4's rules with its
-//!   values as named constants, one reason per frame in a fixed precedence.
+//!   values as named constants, one reason per frame in a fixed precedence;
+//!   [`judge_with_contrast`] adds the contrast rule of D-083 review round 3
+//!   (a transition frame, [`contrast_ratio`]).
 //! - **Composition** ([`compose`]): the reference camera with the motion
 //!   applied, as a core `CameraModel` whose rotation is exactly the reference
 //!   rotation after the motion and whose projection centre is the calibrated
@@ -112,6 +114,29 @@ pub const CLUSTER_BLOCK_PX: f64 = 240.0;
 pub const CORRELATION_PX: f64 = 200.0;
 /// Gauss-Newton iterations of the 4-parameter fit at most.
 pub const MAX_ITERATIONS: u32 = 40;
+/// A frame whose inlier patches kept less than this share of their contrast
+/// against the track's own recent frames is refused as
+/// [`RegistrationRefusal::ContrastDrop`] ([`contrast_ratio`]; D-083 review
+/// round 3, a new refusal narrower than SPEC §21.4, for Rayleigh's
+/// decision). Why this value: a transition frame (an extender step, an iris
+/// flash, a dissolve) that straddles the shutter holds the framing the
+/// tracker knows at weight `w` and another image at `1 - w`; it is wrong to
+/// publish the known framing exactly when `w` is at most one half (the
+/// frame's mid-shutter camera is the other one), and the statistic reads
+/// about `w` there (0.43 to 0.45 on `SYN-BSB-GATEOFF` `extender-step`,
+/// `w` = 14/32 from its shutter). On good frames it reads about 1: on the
+/// round-3 diagnostic clips (seed 1: shimmer L0 and L4, shake L4,
+/// correction rate L4, cloud steps, dusk; `extender-step` at seeds 1, 5, 7)
+/// every accepted frame lay at or above 0.86, 1st percentile 0.90 to 0.96
+/// per clip. 0.7 sits in that gap: 0.2 above the worst dangerous blend's
+/// 0.5, 0.26 above the measured 0.44, and 0.16 below the good frames'
+/// lowest.
+pub const MIN_CONTRAST_RATIO: f64 = 0.7;
+/// The track's recent frames [`contrast_ratio`] compares against: each
+/// patch's LK gain on up to this many of the last frames whose matching
+/// found the camera on the same reference (their median). Per-frame
+/// tracker state, never a reference (D-083 round 3).
+pub const CONTRAST_HISTORY: usize = 3;
 /// Whether any graphic may gate on a registered e95; false until T-REG's
 /// accuracy row passes on the synthetic sweep (D-083). While false the
 /// registered graphic gate reads every registered e95 as infinite (a
@@ -1245,9 +1270,9 @@ fn model_check(
 
 /// Why a frame publishes no registered pose (SPEC §21.4; the gate cuts
 /// `CutReason::NotRegistered`, or `CameraMoved` for [`RegistrationRefusal::MountShift`]).
-/// Each refused frame counts under one reason; [`judge`] checks them in the
-/// order listed (the registration's own order: reference, matching, fit,
-/// model).
+/// Each refused frame counts under one reason; [`judge`] and
+/// [`judge_with_contrast`] check them in the order listed (the
+/// registration's own order: reference, matching, fit, model).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RegistrationRefusal {
     /// The chosen reference's `lens_certified = false` (D-077, D-082 (j)):
@@ -1273,6 +1298,16 @@ pub enum RegistrationRefusal {
     TooFewInliers,
     /// Inliers in fewer than [`MIN_QUADRANTS`] image quadrants.
     TooFewQuadrants,
+    /// The inlier patches lost their contrast together: the median of each
+    /// inlier's LK gain over its gain on the track's recent frames below
+    /// [`MIN_CONTRAST_RATIO`], or no recent frame of the track to compare
+    /// against (fail-closed: the first frame of a track, after a re-acquire
+    /// or a change of reference, cannot pass). A transition frame (an
+    /// extender step, an iris flash, a dissolve) holds the framing the
+    /// tracker knows only as a partial-contrast component, and every rule
+    /// above measures that component's self-consistency (D-083 review round
+    /// 3; a new refusal, narrower than SPEC §21.4, for Rayleigh's decision).
+    ContrastDrop,
     /// Inlier RMS residual above [`MAX_RESIDUAL_PX`].
     Residual,
     /// The focal ratio outside the reference's validated range.
@@ -1288,7 +1323,7 @@ pub enum RegistrationRefusal {
 
 impl RegistrationRefusal {
     /// Every reason, in [`judge`]'s order (reports).
-    pub const WORDS: [&'static str; 12] = [
+    pub const WORDS: [&'static str; 13] = [
         "lens_uncertified",
         "no_reference",
         "search_lost",
@@ -1297,6 +1332,7 @@ impl RegistrationRefusal {
         "ncc_floor",
         "too_few_inliers",
         "too_few_quadrants",
+        "contrast_drop",
         "residual",
         "focal_range",
         "model_check",
@@ -1314,6 +1350,7 @@ impl RegistrationRefusal {
             RegistrationRefusal::NccFloor => "ncc_floor",
             RegistrationRefusal::TooFewInliers => "too_few_inliers",
             RegistrationRefusal::TooFewQuadrants => "too_few_quadrants",
+            RegistrationRefusal::ContrastDrop => "contrast_drop",
             RegistrationRefusal::Residual => "residual",
             RegistrationRefusal::FocalRange => "focal_range",
             RegistrationRefusal::ModelCheck => "model_check",
@@ -1388,6 +1425,73 @@ pub fn judge_with(
         return Some(RegistrationRefusal::ModelCheck);
     }
     None
+}
+
+/// The contrast the frame's matched patches kept (D-083 review round 3):
+/// for each inlier, its LK gain (the least-squares `a` of `frame ≈ a ×
+/// patch + b` at the refined position) over the median of the same patch's
+/// gain on the track's recent frames (`history`, one slice per frame indexed
+/// by patch, `None` where the patch was not matched), and the median of
+/// those ratios. `current` is `(patch index, gain)` per inlier. ZNCC and
+/// the fit are blind to a uniform loss of contrast; a light change scales
+/// the gain too, but slowly against [`CONTRAST_HISTORY`] frames, whereas a
+/// transition frame drops every inlier's gain to the known framing's weight
+/// at once. `None` (cannot pass) when fewer than half of the inliers have a
+/// recent gain, or with no inlier.
+pub fn contrast_ratio(current: &[(usize, f64)], history: &[Vec<Option<f64>>]) -> Option<f64> {
+    let mut ratios = Vec::with_capacity(current.len());
+    for &(patch, gain) in current {
+        let past: Vec<f64> = history
+            .iter()
+            .filter_map(|h| h.get(patch).copied().flatten())
+            .collect();
+        let m = median(past);
+        if m.is_finite() && m > 0.0 && gain.is_finite() {
+            ratios.push(gain / m);
+        }
+    }
+    (!current.is_empty() && 2 * ratios.len() >= current.len()).then(|| median(ratios))
+}
+
+/// [`judge_with`] and then the contrast rule at its place in
+/// [`RegistrationRefusal`]'s order (after the quadrants, before the
+/// residual): a frame that [`judge_with`] would publish, or refuse only for
+/// its residual, focal range or model check, is refused as
+/// [`RegistrationRefusal::ContrastDrop`] unless `contrast` ([`contrast_ratio`])
+/// is at least [`MIN_CONTRAST_RATIO`] (`None` or NaN never passes). So a
+/// transition frame never counts as a frame whose matching found the camera
+/// (D-083 review round 3).
+pub fn judge_with_contrast(
+    counts: &MatchCounts,
+    fit: Option<&Fit>,
+    focal_ratio_range: [f64; 2],
+    max_residual_px: f64,
+    contrast: Option<f64>,
+) -> Option<RegistrationRefusal> {
+    contrast_rule(
+        judge_with(counts, fit, focal_ratio_range, max_residual_px),
+        contrast,
+    )
+}
+
+/// The contrast rule on a refusal of the SPEC rules (see
+/// [`judge_with_contrast`]); also applied to the consensus at a forced
+/// motion.
+pub fn contrast_rule(
+    refusal: Option<RegistrationRefusal>,
+    contrast: Option<f64>,
+) -> Option<RegistrationRefusal> {
+    match refusal {
+        None
+        | Some(
+            RegistrationRefusal::Residual
+            | RegistrationRefusal::FocalRange
+            | RegistrationRefusal::ModelCheck,
+        ) if !contrast.is_some_and(|c| c >= MIN_CONTRAST_RATIO) => {
+            Some(RegistrationRefusal::ContrastDrop)
+        }
+        other => other,
+    }
 }
 
 /// Reference choice by geometry (SPEC §21.4, D-083; never a shot

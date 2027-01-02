@@ -222,6 +222,20 @@ pub fn main(dir: &Path) -> Result<bool, String> {
                 u(&tot["rbe"][1]) + u(&rbe["published_frames_above_2_in_at_any_zone_sample"])
             ]);
             tot["twrong"] = json!(u(&tot["twrong"]) + tw);
+            let cr = &r["contrast_rule"];
+            tot["contrast_measured"] =
+                json!(u(&tot["contrast_measured"]) + u(&cr["refused_measured"]));
+            tot["contrast_no_history"] =
+                json!(u(&tot["contrast_no_history"]) + u(&cr["refused_without_history"]));
+            if cr["accepted_min"].is_number() {
+                tot["contrast_accepted_min"] = json!(
+                    f(&cr["accepted_min"]).min(
+                        tot["contrast_accepted_min"]
+                            .as_f64()
+                            .unwrap_or(f64::INFINITY)
+                    )
+                );
+            }
             if let (Some(axis), Some(level)) = (v["axis"].as_str(), v["level"].as_u64()) {
                 axes.entry(axis.to_owned()).or_default().push((
                     level,
@@ -261,7 +275,7 @@ pub fn main(dir: &Path) -> Result<bool, String> {
         let cov_ref = share("treg_ref_covered", "treg_ref_n");
         let _ = writeln!(
             text,
-            "\nTotals: {} frames, accepted {}; T-REG corners with the reference term {} covered {}, above 2x {}, worst {} ({} accepted frames on references not hold-averaged, not counted); without it (round 1's covariance) {} covered {}, above 2x {}, worst {}; refusal before error {}, {}; T-WRONG {} as shipped, {} with the registered e95 trusted (diagnostic).\n",
+            "\nTotals: {} frames, accepted {}; T-REG corners with the reference term {} covered {}, above 2x {}, worst {} ({} accepted frames on references not hold-averaged, not counted); without it (round 1's covariance) {} covered {}, above 2x {}, worst {}; refusal before error {}, {}; T-WRONG {} as shipped, {} with the registered e95 trusted (diagnostic); contrast rule (D-083 round 3): {} frames refused by a measured drop, {} without a history, lowest statistic on an accepted frame {}.\n",
             u(&tot["frames"]),
             pct(u(&tot["accepted"]) as f64 / u(&tot["frames"]).max(1) as f64),
             u(&tot["treg_ref_n"]),
@@ -277,6 +291,9 @@ pub fn main(dir: &Path) -> Result<bool, String> {
             u(&tot["rbe"][1]),
             u(&tot["twrong"]),
             u(&tot["twrong_trusted"]),
+            u(&tot["contrast_measured"]),
+            u(&tot["contrast_no_history"]),
+            num(f(&tot["contrast_accepted_min"]), 3),
         );
         // Breakdown points per axis.
         let mut bp = serde_json::Map::new();
