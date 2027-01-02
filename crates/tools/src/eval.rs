@@ -95,6 +95,7 @@ pub const MIN_ARC_SAMPLES: u64 = 1;
 pub const RESULTS: &str = "eval-synline.json";
 
 pub mod camera_motion;
+pub mod reg;
 
 pub const USAGE: &str = "\
 eval camera-motion <synth clip dir | synth motion MANIFEST dir | video file>
@@ -106,6 +107,8 @@ eval acc-real --hand --venue <venue.toml> --annotations <DIR>
 eval zone-plan [--sport <baseball.toml>]
 eval ref-light --venue <venue.toml> --pregame <pre-game clip dir> --clip <clip dir> [--step N] [--out <file.json>]
 eval confcal --pose registered --venue <venue.toml> --annotations <DIR> [--graphics <file>] [--recording <clip>]
+eval reg --venue <venue.toml> [--also-venue <venue.toml>] [--graphics <file>] [--compress none|h264:<Mb/s>[@<clip id part>,...]]...
+         [--regenerate] [--full-raster] [--inject <every n>] [--time] [--threads N] [--max-frames N] --out <dir> <suite | clip dir>...
 eval fileio [--out <dir>] [--keep]   (needs --features fileio)
 eval plane --sport <file> [--preset <name>] [--graphics <file>] [--reduced]";
 
@@ -125,6 +128,7 @@ pub fn main(args: &[String]) -> Result<bool, String> {
         Some("zone-plan") => crate::calibrate::plan_check::main(&args[1..]),
         // Card MB-04: reference patches under light and motion (truth motion).
         Some("ref-light") => crate::calibrate::ref_light::main(&args[1..]),
+        Some("reg") => reg::main(&args[1..]),
         Some(other) => Err(format!(
             "eval: unknown evaluation '{other}'\n{USAGE}\n{}",
             crate::matte::eval::USAGE

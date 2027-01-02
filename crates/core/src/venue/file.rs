@@ -118,7 +118,39 @@ pub struct ReferenceEntry {
     /// Per plane id, its e95 grid in the plane's `(u, v)` (`x0_m`, `y0_m`
     /// are `u0`, `v0`) and whether its honesty is established.
     pub plane_e95: Vec<PlaneE95Entry>,
+    /// Schema 3, optional (card MB-04r, D-083 review round 2): the patches
+    /// are the mean of the reference's hold registered to the reference
+    /// frame, and what that mean leaves. Absent in files written before it,
+    /// and for a reference whose hold gave too few frames: its patches are
+    /// the reference frame's own and its registered e95 is infinite
+    /// (`pose::registered`, fail-closed).
+    pub patch_mean: Option<PatchMean>,
 }
+
+/// How a reference's stored patches were averaged over its calibration
+/// hold (card MB-04r, D-083 review round 2). Written only by `calibrate
+/// venue` from the calibration recording (offline, SPEC §18's static side);
+/// the render reads it with the patches, read-only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchMean {
+    /// Frames of the hold averaged (the reference frame included).
+    pub frames: u32,
+    /// Frames of the hold registered but dropped as outliers, or refused.
+    pub dropped: u32,
+    /// The remaining displacement of a mean patch, per axis, 1080p px
+    /// (the batch-means variance of its mean over the hold, pooled over the
+    /// reference's patches).
+    pub patch_sigma_px: f64,
+    /// Over [`crate::pose::registered::ReferenceMotion::params`]: a
+    /// conservative bound on the common-mode error the averaging cannot
+    /// remove (the sample covariance of the hold's registrations to the
+    /// reference frame; it includes the hold's real shake).
+    pub motion_covariance: [[f64; 4]; 4],
+    pub note: String,
+}
+
+/// The note `calibrate venue` writes with a [`PatchMean`].
+pub const PATCH_MEAN_NOTE: &str = "hold mean registered to the reference frame (D-083 round 2)";
 
 /// A reference's e95 grid on one plane with its verification marker
 /// (card MB-04, D-082 (i)): the map of a plane solved from the image (the pad,
@@ -2006,7 +2038,51 @@ width = "0.05 m"
                     e95_m: vec![0.002, 0.004],
                 },
             }],
+            patch_mean: None,
         }
+    }
+
+    #[test]
+    fn a_reference_hold_mean_round_trips_and_an_older_file_without_it_loads_unchanged() {
+        let mut v = venue2();
+        v.references.push(reference_entry());
+        // Written before D-083 round 2: no `[reference.patch_mean]`.
+        let old = v.to_toml().unwrap();
+        assert!(!old.contains("patch_mean"));
+        let parsed = VenueFile::parse(&old).unwrap();
+        assert_eq!(parsed.references[0].patch_mean, None);
+        assert_eq!(parsed, v);
+        assert_eq!(parsed.to_toml().unwrap(), old);
+        // With the record it round-trips exactly.
+        let mut c = [[0.0; 4]; 4];
+        for (i, row) in c.iter_mut().enumerate() {
+            row[i] = 1e-10 * (i + 1) as f64;
+        }
+        c[0][1] = -3.5e-11;
+        c[1][0] = -3.5e-11;
+        v.references[0].patch_mean = Some(PatchMean {
+            frames: 41,
+            dropped: 2,
+            patch_sigma_px: 0.0625,
+            motion_covariance: c,
+            note: PATCH_MEAN_NOTE.into(),
+        });
+        let text = v.to_toml().unwrap();
+        assert!(text.contains("[reference.patch_mean]\nframes = 41\ndropped = 2\n"));
+        assert_eq!(VenueFile::parse(&text).unwrap(), v);
+        // A malformed record is refused by key.
+        let bad = text.replace("frames = 41", "frames = 0");
+        let err = VenueFile::parse(&bad).unwrap_err();
+        assert_eq!(err.key, "reference[0].patch_mean.frames");
+        let bad = text.replace("patch_sigma_px = 0.0625", "patch_sigma_px = -0.0625");
+        assert!(VenueFile::parse(&bad).is_err());
+        // Only the first off-diagonal entry flips sign.
+        let bad = text.replacen("-3.5e-11", "3.5e-11", 1);
+        assert_ne!(bad, text);
+        assert!(
+            VenueFile::parse(&bad).is_err(),
+            "asymmetric covariance accepted"
+        );
     }
 
     #[test]

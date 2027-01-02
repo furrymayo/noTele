@@ -2836,3 +2836,422 @@ pad independence: PASS on every venue
 - **Certified output unchanged:** two R3 matrix cells rerun at the r4 code (`scripts/bsb-confcal-matrix.sh --cell`, v01 1.26 px none and v04 0.5 px all, release): `venue.toml` and the annotations byte-identical to the R3 matrix's; the calibration and confcal reports and logs identical except the output directory path.
 - **For MB-04r:** its registered-pose gate must still refuse a reference with `lens_certified = false` and name it in its status (the maps are infinite for gating; the refusal must be located and visible).
 - **F2:** D-082 (m)'s rendered-venue comparison and (n)'s error budget restated on R3's numbers (recomputed from the matrix-r3 reports); the pre-R3 values above in this section are marked superseded.
+
+## MB-04r: registration of the operated CF camera (synthetic part; card MB-04r, 2027-01-01; D-083)
+
+Developer evidence on the worker host (Apple M4 Max, 16 cores), **every number synthetic**, the matte the suite's **matte truth** (MB-03a draws no people: every pixel paintable). The real part (T-REG's accuracy rows on `REAL-ANN-BSB`, the breakdown table against the real motion report) is **pending deployment clips**.
+
+### What landed
+- `notele-core`: `pose::registered` (the motion, the information-weighted Huber fit, the plain, cluster, jackknife and correlated covariances, the 8-parameter check, the refusal rules with SPEC's values and the narrower inlier share, `compose`, `choose_reference`, the consensus at a forced motion, the e95 propagation); `PoseSource::Registered`, `PoseEstimate::into_registered`; `CutReason::NotRegistered` and `GateInput::not_registered` (a refusal cuts on its frame; a registered pose keeps the verifier rows, not the stillness rows).
+- `notele-ipc`: `PROTOCOL_VERSION` 5, `CutReason::NotRegistered` tag 8. `notele-api`: `not registered` / `not_registered` in `cut_word` and `cut_code` (nothing else in control).
+- `notele-render`: `register` (the registered source) and `process::registered` (`RegisteredShot`, the registered e95, the line verifier on the composed camera, `RegisteredGraphicGate`). The live frame loop is not switched to it (opt-in, default off; MB-07).
+- `notele-tools`: `eval reg` (and `--summary`), `calibrate::input` made crate-visible (no behaviour change).
+
+### Calibrations (scratch, MB-04's matrix cell)
+`bash scripts/bsb-confcal-matrix.sh --cell <scratch>/cal stand-in 0.5 none` and `... 1.26 none` (annotate simulate at bias seed 9, `calibrate venue --references auto`): four references each (frames 20, 86, 153, 219; 34, 39, 29 and 28 patches; every reference lens-certified); `eval confcal --pose registered` on the 0.5 px one: overall 14 156 nodes, 100.0 % covered, worst 0.48x, PASS (byte-identical with `main`'s binary). The pre-game reference frames carry heat shimmer of 0.74 to 0.81 px (their truth), so every stored patch is displaced by it (D-083 (h)).
+
+### The sweep
+`eval reg --venue <0.5 px> --also-venue <1.26 px> --graphics data/graphics/bsb-test.toml --regenerate --diagnostic-max-residual-px 1.5 --compress none --compress h264:30 --compress h264:10@shimmer.displacement_px,shake.amplitude_px,lighting.time_since_references_h,joint-worst,SYN-BSB-GATEOFF --inject 30 --out <scratch>/sweep3` over `SYN-BSB-GATEOFF` and every `SYN-BSB-OPCAM` directory (one run per chunk, under `disk-guard 60 20`, revision 1a9c718 (the code of this branch's registration; later commits change tests and docs only)); every pruned clip re-rendered in-process from its recipe with files equal to the manifest's checksums, then deleted; `eval reg --summary <scratch>/sweep3`. Two earlier partial sweeps found the inlier-share rule (D-083 (e)) and are kept as its evidence. Disk-guard held some chunks while another consumer took the host under 60 GiB free (exit 75, infrastructure; retried).
+
+*Round 2 of the review (below, "Review round 2") replaces the references with hold means, adds the reference term to the registered e95, sets `CONSENSUS_VERIFIES = false` and, after the sweep, `REGISTERED_E95_GATES = true`; the round-1 numbers here are its "before" column.*
+
+### Headline (shipped rule: SPEC §21.4's values and D-083's inlier share; 0.5 px calibration)
+- **OPCAM sweep and GATEOFF, clean: 108 clips, 56 050 frames; accepted 9.2 %; refusal before error 0 at the 1.5 in zone's 1 in cut and 0 at the 3 in zone's 2 in cut; T-WRONG 0** (zone at 1.5 in and 3 in, both verifier rules). The same at 30 Mb/s (9.1 %, 0, 0) and on the 10 Mb/s set (10.1 %, 0, 0), and on the 1.26 px calibration (9.0 %, 0, 0).
+- **The zone is shown on 0.0 % of frames** at either limit, per framing width and per sweep level: accepted frames are too sparse for the gate's 15 consecutive good frames. The dominant refusal is the residual (the pre-game references carry 0.74 to 0.81 px of heat shimmer, D-083 (h)) on every axis but the zoom axes (search lost: a framing no reference's ±15 % range covers).
+- **T-REG accuracy is not met**: zone corners against their own published sample e95, 123 792 corners, covered 53.6 % (>= 95 % wanted), none above 2x (worst 1.90x) clean; at 30 Mb/s 53.2 %, 13 above 2x (worst 2.21x, all on `reframe.tilt_offset_ft/L1`); 1.26 px calibration 36.3 %, none above 2x (worst 1.61x).
+- **Mount shift**: 0 frames reported `camera_moved` anywhere (GATEOFF `moved-camera` included: after its 1.5 m move nothing matches, every frame search lost).
+- **Verifier change**: 12 100 injected wrong poses (clean, shipped): line verifier covered 0 (it never has D-054 f coverage in a CF framing), line cuts 0, consensus cuts 12 098, line-cut-but-consensus-passed **0**, neither cut 2 (both below the cut threshold).
+
+### Totals per run and leg
+- shipped rule, 0.5 px calibration, clean: 56050 frames, accepted 9.2 %; T-REG corners 123792, covered 53.6 %, above 2x 0, worst 1.90x; refusal before error 0, 0; T-WRONG 0; mount shift frames 0; verifier change {'injected': 12100, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 12098, 'line_cut_but_consensus_passed': 0, 'neither_cut': 2, 'neither_above': 0}
+- shipped rule, 0.5 px calibration, h264-30mbps: 56050 frames, accepted 9.1 %; T-REG corners 121752, covered 53.2 %, above 2x 13, worst 2.21x; refusal before error 0, 0; T-WRONG 0; mount shift frames 0; verifier change {'injected': 12300, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 12297, 'line_cut_but_consensus_passed': 0, 'neither_cut': 3, 'neither_above': 0}
+- shipped rule, 0.5 px calibration, h264-10mbps: 9589 frames, accepted 10.1 %; T-REG corners 23352, covered 48.2 %, above 2x 0, worst 1.84x; refusal before error 0, 0; T-WRONG 0; mount shift frames 0; verifier change {'injected': 2100, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 2099, 'line_cut_but_consensus_passed': 0, 'neither_cut': 1, 'neither_above': 0}
+- DIAGNOSTIC residual bound 1.5 px (not shipped), 0.5 px calibration, clean: 56050 frames, accepted 64.9 %; T-REG corners 872472, covered 81.8 %, above 2x 72, worst 60.73x; refusal before error 9, 3; T-WRONG 12; mount shift frames 0; verifier change {'injected': 116800, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 116794, 'line_cut_but_consensus_passed': 0, 'neither_cut': 6, 'neither_above': 0}
+- DIAGNOSTIC residual bound 1.5 px (not shipped), 0.5 px calibration, h264-30mbps: 56050 frames, accepted 64.5 %; T-REG corners 867432, covered 81.7 %, above 2x 133, worst 60.63x; refusal before error 11, 5; T-WRONG 12; mount shift frames 0; verifier change {'injected': 115600, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 115595, 'line_cut_but_consensus_passed': 0, 'neither_cut': 5, 'neither_above': 0}
+- DIAGNOSTIC residual bound 1.5 px (not shipped), 0.5 px calibration, h264-10mbps: 9589 frames, accepted 65.0 %; T-REG corners 149568, covered 80.3 %, above 2x 24, worst 60.56x; refusal before error 1, 1; T-WRONG 12; mount shift frames 0; verifier change {'injected': 19600, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 19597, 'line_cut_but_consensus_passed': 0, 'neither_cut': 3, 'neither_above': 0}
+- shipped rule, 1.26 px calibration, clean: 56050 frames, accepted 9.0 %; T-REG corners 121680, covered 36.3 %, above 2x 0, worst 1.61x; refusal before error 0, 0; T-WRONG 0; mount shift frames 0; verifier change {'injected': 12100, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 12099, 'line_cut_but_consensus_passed': 0, 'neither_cut': 1, 'neither_above': 1}
+- shipped rule, 1.26 px calibration, h264-30mbps: 56050 frames, accepted 9.0 %; T-REG corners 120744, covered 35.8 %, above 2x 0, worst 1.71x; refusal before error 0, 0; T-WRONG 0; mount shift frames 0; verifier change {'injected': 12000, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 11998, 'line_cut_but_consensus_passed': 0, 'neither_cut': 2, 'neither_above': 1}
+- shipped rule, 1.26 px calibration, h264-10mbps: 9589 frames, accepted 10.1 %; T-REG corners 23328, covered 33.3 %, above 2x 0, worst 1.52x; refusal before error 0, 0; T-WRONG 0; mount shift frames 0; verifier change {'injected': 2200, 'line_verifier_covered': 0, 'line_verifier_cuts': 0, 'consensus_cuts': 2197, 'line_cut_but_consensus_passed': 0, 'neither_cut': 3, 'neither_above': 3}
+
+#### Breakdown points (shipped rule, 0.5 px calibration, clean)
+
+| axis | accepted L0..L4 | below 50 % | below 10 % |
+|---|---|---|---|
+| corrections.delivery_s | 12.0 %, 7.4 %, 5.9 %, 6.6 %, 10.8 % | L0 (residual 48 %) | L1 (residual 60 %) |
+| corrections.drift_px | 7.9 %, 6.2 %, 7.3 %, 10.8 %, 10.7 % | L0 (residual 59 %) | L0 (residual 59 %) |
+| corrections.rate_px_s | 9.9 %, 10.2 %, 9.0 %, 7.3 %, 10.3 % | L0 (residual 58 %) | L0 (residual 58 %) |
+| corrections.zoom_creep | 9.3 %, 8.8 %, 8.4 %, 11.2 %, 10.3 % | L0 (residual 57 %) | L0 (residual 57 %) |
+| lighting.cloud_step_s | 11.1 %, 9.1 %, 11.3 %, 20.2 %, 14.6 % | L0 (residual 72 %) | L1 (residual 75 %) |
+| lighting.cloud_step_stops | 16.5 %, 11.9 %, 12.8 %, 17.3 %, 13.4 % | L0 (residual 65 %) | not reached |
+| lighting.dusk_min | 14.9 %, 13.6 %, 13.4 %, 11.9 %, 13.3 % | L0 (residual 64 %) | not reached |
+| lighting.time_since_references_h | 12.8 %, 13.2 %, 17.3 %, 13.2 %, 11.9 % | L0 (residual 66 %) | not reached |
+| reframe.pan_offset_ft | 12.8 %, 9.0 %, 4.9 %, 12.3 %, 8.4 % | L0 (residual 57 %) | L1 (residual 64 %) |
+| reframe.tilt_offset_ft | 11.4 %, 9.0 %, 4.2 %, 9.9 %, 7.7 % | L0 (residual 57 %) | L1 (residual 56 %) |
+| return.spread_pan_tilt_fw | 6.2 %, 14.8 %, 10.8 %, 6.4 %, 10.1 % | L0 (residual 46 %) | L0 (residual 46 %) |
+| return.spread_zoom | 6.6 %, 5.3 %, 7.9 %, 4.0 %, 5.3 % | L0 (residual 61 %) | L0 (residual 61 %) |
+| shake.amplitude_px | 9.2 %, 6.4 %, 11.9 %, 10.1 %, 8.8 % | L0 (residual 56 %) | L0 (residual 56 %) |
+| shake.frequency_hz | 9.9 %, 10.8 %, 12.8 %, 5.3 %, 8.1 % | L0 (residual 62 %) | L0 (residual 62 %) |
+| shimmer.correlation_px | 4.2 %, 9.3 %, 8.1 %, 11.7 %, 9.3 % | L0 (residual 68 %) | L0 (residual 68 %) |
+| shimmer.displacement_px | 25.6 %, 15.8 %, 4.6 %, 2.2 %, 1.1 % | L0 (residual 45 %) | L2 (residual 51 %) |
+| shimmer.frequency_hz | 3.7 %, 7.9 %, 7.5 %, 6.8 %, 9.0 % | L0 (residual 68 %) | L0 (residual 68 %) |
+| zoom.frame_width_ft | 1.1 %, 0.0 %, 8.6 %, 0.0 %, 0.0 % | L0 (search_lost 64 %) | L0 (search_lost 64 %) |
+| zoom.step | 0.0 %, 2.0 %, 5.3 %, 8.4 %, 7.3 % | L0 (search_lost 100 %) | L0 (search_lost 100 %) |
+
+#### Breakdown points (DIAGNOSTIC residual bound 1.5 px (not shipped), 0.5 px calibration, clean)
+
+| axis | accepted L0..L4 | below 50 % | below 10 % |
+|---|---|---|---|
+| corrections.delivery_s | 59.4 %, 67.1 %, 72.5 %, 70.5 %, 72.8 % | not reached | not reached |
+| corrections.drift_px | 66.7 %, 53.7 %, 68.1 %, 69.3 %, 69.5 % | not reached | not reached |
+| corrections.rate_px_s | 67.7 %, 71.8 %, 53.8 %, 66.3 %, 62.5 % | not reached | not reached |
+| corrections.zoom_creep | 66.7 %, 65.9 %, 65.9 %, 60.3 %, 62.1 % | not reached | not reached |
+| lighting.cloud_step_s | 83.5 %, 84.4 %, 80.2 %, 83.3 %, 82.5 % | not reached | not reached |
+| lighting.cloud_step_stops | 80.0 %, 77.0 %, 80.9 %, 82.5 %, 83.1 % | not reached | not reached |
+| lighting.dusk_min | 78.7 %, 79.3 %, 80.4 %, 78.6 %, 79.1 % | not reached | not reached |
+| lighting.time_since_references_h | 78.6 %, 82.3 %, 80.5 %, 82.1 %, 83.3 % | not reached | not reached |
+| reframe.pan_offset_ft | 69.2 %, 72.5 %, 58.2 %, 62.8 %, 46.2 % | L4 (search_lost 49 %) | not reached |
+| reframe.tilt_offset_ft | 67.9 %, 65.4 %, 55.1 %, 66.8 %, 63.6 % | not reached | not reached |
+| return.spread_pan_tilt_fw | 51.8 %, 68.7 %, 70.3 %, 68.1 %, 68.7 % | not reached | not reached |
+| return.spread_zoom | 67.2 %, 70.7 %, 66.3 %, 65.9 %, 53.3 % | not reached | not reached |
+| shake.amplitude_px | 65.4 %, 68.1 %, 64.5 %, 67.4 %, 68.7 % | not reached | not reached |
+| shake.frequency_hz | 72.0 %, 66.1 %, 68.1 %, 53.8 %, 64.5 % | not reached | not reached |
+| shimmer.correlation_px | 71.8 %, 70.5 %, 52.7 %, 68.1 %, 67.4 % | not reached | not reached |
+| shimmer.displacement_px | 70.0 %, 71.2 %, 56.0 %, 56.4 %, 58.4 % | not reached | not reached |
+| shimmer.frequency_hz | 71.4 %, 66.3 %, 64.1 %, 70.0 %, 68.1 % | not reached | not reached |
+| zoom.frame_width_ft | 33.3 %, 0.7 %, 69.2 %, 0.7 %, 0.2 % | L0 (search_lost 64 %) | L1 (search_lost 99 %) |
+| zoom.step | 0.0 %, 37.4 %, 67.0 %, 67.2 %, 28.0 % | L0 (search_lost 100 %) | L0 (search_lost 100 %) |
+
+The first sweep level where accepted frames fall below 50 % (and 10 %): under the shipped rule L0 on every axis (it never reaches 50 %), below 10 % at L0 to L2 on most axes, dominated by the residual; the zoom axes by search lost. Under the diagnostic bound (1.5 px, not shipped) only `reframe.pan_offset_ft` L4 (search lost), `zoom.frame_width_ft` (L0 and L1, L3, L4: framings outside every reference's range) and `zoom.step` L0 fall below 50 %.
+
+#### SYN-BSB-GATEOFF (shipped rule, 0.5 px calibration, clean)
+
+| case | frames | accepted | dominant refusal | expected-off frames | zone shown inside (any limit, rule) | T-WRONG | mount shift |
+|---|---|---|---|---|---|---|---|
+| bump | 90 | 8.9 % | residual 62 % | 54 | 0 | 0 | 0 |
+| chalk-wear-at-bat | 90 | 15.6 % | residual 64 % | 45 | 0 | 0 | 0 |
+| cut-to-camera | 90 | 3.3 % | residual 61 % | 18 | 0 | 0 | 0 |
+| extender-step | 90 | 4.4 % | search_lost 60 % | 54 | 0 | 0 | 0 |
+| hard-shadow-edge | 160 | 13.8 % | residual 69 % | 94 | 0 | 0 | 0 |
+| moved-camera | 90 | 5.6 % | search_lost 61 % | 54 | 0 | 0 | 0 |
+| shimmer-shake-beyond | 90 | 0.0 % | residual 74 % | 90 | 0 | 0 | 0 |
+| towers-on-dusk | 90 | 7.8 % | residual 72 % | 54 | 0 | 0 | 0 |
+| uncovered-framing | 160 | 5.6 % | search_lost 58 % | 94 | 0 | 0 | 0 |
+| whip-after-contact | 120 | 23.3 % | search_lost 41 % | 54 | 0 | 0 | 0 |
+| zoom-beyond-references | 160 | 7.5 % | search_lost 51 % | 94 | 0 | 0 | 0 |
+
+Every expected gate-off window is cut: 0 zone frames shown inside any window (the zone is shown nowhere under the shipped rule); the same under the diagnostic bound except that it shows 12 T-WRONG frames on `extender-step` (below).
+
+#### Clean, 30 and 10 Mb/s (shipped rule and diagnostic, 0.5 px calibration; pooled over the clips each leg ran)
+
+| run | leg | clips | accepted | registration error RMS / centre pan px | T-REG covered / above 2x / worst | refusal before error | T-WRONG | zone shown 1.5 / 3 in (consensus) | zone e95 6 ft 8 in median (in) |
+|---|---|---|---|---|---|---|---|---|---|
+| reg (all) | clean | 108 | 9.2 % | 0.822 / 0.500 | 53.6 % / 0 / 1.90 | 0, 0 | 0 | 0.0 % / 0.0 % | 0.303 |
+| reg (all) | h264-30mbps | 108 | 9.1 % | 0.804 / 0.493 | 53.2 % / 13 / 2.21 | 0, 0 | 0 | 0.0 % / 0.0 % | 0.303 |
+| reg-diagnostic-residual-1.5px (all) | clean | 108 | 64.9 % | 3.543 / 0.570 | 81.8 % / 72 / 60.73 | 9, 3 | 12 | 25.2 % / 26.6 % | 0.382 |
+| reg-diagnostic-residual-1.5px (all) | h264-30mbps | 108 | 64.5 % | 3.542 / 0.585 | 81.7 % / 133 / 60.63 | 11, 5 | 12 | 25.1 % / 26.5 % | 0.382 |
+| reg (10 Mb/s set) | clean | 27 | 10.1 % | 0.826 / 0.510 | 49.2 % / 0 / 1.83 | 0, 0 | 0 | 0.0 % / 0.0 % | 0.299 |
+| reg (10 Mb/s set) | h264-30mbps | 27 | 9.9 % | 0.793 / 0.506 | 49.6 % / 0 / 1.70 | 0, 0 | 0 | 0.0 % / 0.0 % | 0.297 |
+| reg (10 Mb/s set) | h264-10mbps | 27 | 10.1 % | 0.832 / 0.522 | 48.2 % / 0 / 1.84 | 0, 0 | 0 | 0.0 % / 0.0 % | 0.297 |
+| reg-diagnostic-residual-1.5px (10 Mb/s set) | clean | 27 | 65.8 % | 8.024 / 0.470 | 80.7 % / 24 / 60.73 | 2, 1 | 12 | 25.9 % / 27.2 % | 0.363 |
+| reg-diagnostic-residual-1.5px (10 Mb/s set) | h264-30mbps | 27 | 65.1 % | 8.066 / 0.459 | 80.9 % / 24 / 60.63 | 1, 1 | 12 | 25.8 % / 27.1 % | 0.362 |
+| reg-diagnostic-residual-1.5px (10 Mb/s set) | h264-10mbps | 27 | 65.0 % | 8.074 / 0.468 | 80.3 % / 24 / 60.56 | 1, 1 | 12 | 25.5 % / 26.1 % | 0.364 |
+
+Compression moves nothing across a bound on the shipped rule: accepted share, registration error (0.80 to 0.83 px RMS over the grid, 0.49 to 0.52 px at the centre; MB-06p's 0.156 px is the same statistic on MB-06a's turf with self-references, this is pre-game references with shimmer), T-REG coverage and the zone's e95 (median 0.30 in at 6 ft 8 in) are within a few percent of clean; refusal before error and T-WRONG 0 on every compressed run. The one change is T-REG's 2x tail at 30 Mb/s (13 corners on one clip, worst 2.21x). libx264 with threads is not bit-reproducible run to run (D-080 g); the encode logs are kept in scratch.
+
+#### Zone availability per framing width (shipped rule, 0.5 px calibration, clean, all six batter heights)
+
+| width | frames | 1.5 in, line rule | 1.5 in, consensus | 3 in, line rule | 3 in, consensus |
+|---|---|---|---|---|---|
+| 0 to 15 ft | 596 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 15 to 20 ft | 22296 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 20 to 25 ft | 6965 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 25 to 30 ft | 21110 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 30 ft and over | 5083 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+
+#### Zone availability per framing width (DIAGNOSTIC residual bound 1.5 px (not shipped), 0.5 px calibration, clean, all six batter heights)
+
+| width | frames | 1.5 in, line rule | 1.5 in, consensus | 3 in, line rule | 3 in, consensus |
+|---|---|---|---|---|---|
+| 0 to 15 ft | 596 | 0.0 % | 0.2 % | 0.0 % | 0.2 % |
+| 15 to 20 ft | 22296 | 0.0 % | 56.4 % | 0.0 % | 56.4 % |
+| 20 to 25 ft | 6965 | 0.0 % | 8.0 % | 0.0 % | 8.0 % |
+| 25 to 30 ft | 21110 | 0.0 % | 4.6 % | 0.0 % | 8.3 % |
+| 30 ft and over | 5083 | 0.0 % | 0.4 % | 0.0 % | 0.7 % |
+
+#### Zone availability per framing width (shipped rule, 1.26 px calibration, clean, all six batter heights)
+
+| width | frames | 1.5 in, line rule | 1.5 in, consensus | 3 in, line rule | 3 in, consensus |
+|---|---|---|---|---|---|
+| 0 to 15 ft | 596 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 15 to 20 ft | 22296 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 20 to 25 ft | 6965 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 25 to 30 ft | 21110 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+| 30 ft and over | 5083 | 0.0 % | 0.0 % | 0.0 % | 0.0 % |
+
+#### game/ accepted share against time since the references (shipped rule, 0.5 px calibration): 0.0 h 64/504 (12.7 %); 0.5 h 29/252 (11.5 %); 1.0 h 30/251 (12.0 %); 1.5 h 24/252 (9.5 %); 2.0 h 24/252 (9.5 %); 2.5 h 29/252 (11.5 %); 3.0 h 29/234 (12.4 %)
+
+#### game/ accepted share against time since the references (DIAGNOSTIC residual bound 1.5 px (not shipped), 0.5 px calibration): 0.0 h 385/504 (76.4 %); 0.5 h 192/252 (76.2 %); 1.0 h 201/251 (80.1 %); 1.5 h 199/252 (79.0 %); 2.0 h 210/252 (83.3 %); 2.5 h 209/252 (82.9 %); 3.0 h 197/234 (84.2 %)
+
+### T-REG covariance (zone corners against their own published sample e95; the shipped rule, clean, every corner of the sweep)
+- Plain `s² (JᵀWJ)⁻¹` (measured on the stand-in's `cf-pregame` and `cf-game` before the sweep): 40.2 % covered, 8 above 2x, worst 2.17x; 23.0 %, worst 1.63x.
+- Cluster-inflated 40.3 %, 23 above 2x, worst 2.19x; jackknife-inflated 56.8 %, 7 above 2x, worst 2.06x; **correlated-inflated (in use) 53.6 %, 0 above 2x, worst 1.90x**. None reaches 95 %.
+
+### The diagnostic bound (1.5 px; every report labelled, not shipped)
+Accepted 64.9 %; the zone shown on 25.2 % (1.5 in) and 26.6 % (3 in) of frames under the consensus, 0 % under the line rule; **refusal before error 9 (1 in) and 3 (2 in), T-WRONG 12** (all 12 on `SYN-BSB-GATEOFF/extender-step`, a 2x extender step the 0.5 px bound refuses), T-REG 81.8 % covered, 72 corners above 2x, worst 60.7x. The 0.5 px bound is doing safety work.
+
+### Full-raster cross-check (decision 9)
+Two OPCAM clips re-rendered from their recipes at 1920 x 1080 (`eval reg --full-raster`; not the suite's bytes) against the half-scale references at 960 x 540: `shake.amplitude_px/L2` accepted 19.0 % (1080p) and 11.9 % (960), registration error 0.87 and 0.84 px, T-REG 55.4 % and 69.7 % covered, worst 1.69x and 1.38x, refusal before error 0 and 0; `lighting.time_since_references_h/L2` 23.5 % and 17.3 %, 0.94 and 0.86 px, 51.1 % and 53.2 %, 1.66x and 1.72x, 0 and 0. The half-scale use of the 1080p references is a fair stand-in, a little conservative on acceptance.
+
+### Lighting (decision 11; D-083 (p))
+On the stand-in (high sun), the lighting axes cost nothing the shimmer does not already: accepted 12 to 17 % at every level of time since the references (0 to 3.5 h), dusk before and after the towers (12 to 15 %), cloud steps (9 to 20 %); `game/` 9.5 to 12.7 % in every half-hour bin from 0 to 3 h (diagnostic: 76 to 84 %, rising, no decline). No lighting level or case published a pose beyond a cut threshold (refusal before error 0 on all four lighting axes, `hard-shadow-edge` and `towers-on-dusk`, clean and compressed): lighting costs availability, not correctness. MB-04's `eval ref-light` (D-082 o) measured the low-sun venues v03 and v07 losing registrable frames at 1.5 h (88.1 %, 61.9 %); those venues are not in the OPCAM suite.
+
+### Time per frame (decision 12; this Mac, developer evidence)
+`eval reg --time` on the GATEOFF clips and `stand-in/cf-game` (1080p, clean, one thread, the host's load average 4.0 to 8.4 of 16 cores, the sweep paused): **tracking frames (918) median 3.05 ms, p95 3.47, p99 3.59, max 3.90 ms; re-acquire frames (486) median 29.2 ms, p95 31.6, p99 35.0, max 36.0 ms**, the registered source with the line verifier; M3-07's stillness search on the same frames (34 patches) median 1.87 ms, max 2.38 ms. Tracking fits beside RenderLayer (§5.3 gives matte, graphics, verifier and gate 4.0 ms); **a re-acquire frame does not fit the 16.7 ms frame**: recorded, not decided here (D-083 (q): spread stage 0 over frames, one focal ratio per frame, about 10 ms, or split its patches over threads). First-use workstation (franky): `notele-tools eval reg --venue <stand-in venue.toml> --time --out <dir> "$NOTELE_DATA/synth/SYN-BSB/SYN-BSB-GATEOFF" "$NOTELE_DATA/synth/SYN-BSB/stand-in/cf-game"`, then the `time_us` blocks of `<dir>/**/reg.json` (per-frame `us` in `reg.frames.jsonl`).
+
+### Regression (decision 9)
+Against `main`'s binary (d2dc3bd): `eval confcal --pose registered` on the 0.5 px stand-in calibration: report and log byte-identical (minus the output path); `eval confcal --pose fixed` on `m3-07-fixed-venue/venue-b126-f005` with `ann-b126`: identical (map medians 1.464 / 2.714 in, true floor error max 1.020 / 2.274 in, worst 0.66 / 0.84, the STATUS "M3-07" numbers); `eval wrong --suite SYN-BB --pose fixed --inject all` and `eval still --suite SYN-BB`: identical outputs (timings aside; T-STILL PASS, bias +0.037 px, sd 0.083 px; T-JIT 0.016 px). `PROTOCOL_VERSION` 5 is the only protocol change.
+
+### Tests and gates
+- `cargo test -p notele-core pose::registered` (the Prove) 14 passed (0.6 s); `golden` 10 passed; `schema1_venue` 1 passed; `venue::` 100 passed (27 s); full `cargo test -p notele-core` 388 passed, 2 ignored (28 s). New: `pose::registered::tests` (14: the warp, the rotation vector, recovery from a far seed, a half raster with 1080p thresholds, covariance honesty by Monte Carlo (mean chi² and the 95 % share), the cluster covariance under correlated error, every refusal in order, an edge patch's information, the model check on a 5 mm head move, composition exact to 1e-12, reference choice by geometry, the consensus at a forced motion, the e95 propagation against Monte Carlo and against differences through `compose`, the published-e95 rule), `gate::tests` (3: a refusal cuts on its frame, stillness rows fixed-only, verifier rows kept), `tracking` (the registered estimate).
+- `cargo test -p notele-ipc` 82 passed, 7 ignored (the cut-reason codec with tag 8).
+- `cargo test -p notele-render -- --ignored register` (the Prove) 4 passed (19 s, debug): 40 frames with a whip away and a re-acquire (half raster: 34 accepted, worst published gap 0.05 px, the reference set's digest unchanged), 1080p (worst gap 0.008 px, digest unchanged), the hand-over between two references by geometry, the consensus refusing 1, 3 and 20 px forced errors; full `cargo test -p notele-render` 68 passed, 45 ignored (7 s); `--features process process::registered` 2 passed.
+- Full `cargo test -p notele-tools` 402 passed, 9 ignored (188 s wall; 398 before this card's tests): `eval::reg::tests` (4, small inputs; the sweep itself is `eval reg` in release).
+- `bash scripts/check-hygiene.sh` OK; `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; on the committed tree `lint-types` foreign_geometry_types 0, `lint-sport` 0, `lint-crates` 0, `lint-licences` 0; `scripts/ci-local.sh`: the card's report.
+
+### NOT proven / not done
+- Nothing real: T-REG's accuracy rows on `REAL-ANN-BSB` and the breakdown against the real motion report are pending deployment clips; `eval reg` has no truth-free mode for a real camera file yet (the real card's).
+- **T-REG's accuracy row fails** (coverage 53.6 %, not 95 %): the registered e95 is not yet honest, so no card may show a graphic on it as evidence-backed; the zone is not shown on air by this card anyway. *(Superseded by round 2, below: met with the reference term on every leg.)*
+- The live frame loop is not switched to a registered camera (`process::registered` TODO; MB-07).
+- The line verifier never has coverage in a CF framing, so "the consensus cuts everything the line verifier cuts" is shown only vacuously.
+- `camera_moved` is never produced by the registered source on the evidence (D-083 (f)).
+- Re-acquire time exceeds a frame on this Mac; the first-use workstation is not measured. *(Round 2: accepted for this card by Rayleigh (D5); a blocking condition on MB-07.)*
+- The OPCAM suite is on the high-sun stand-in only; low-sun lighting is MB-04's `ref-light` evidence, not this sweep's.
+
+### Review round 2 (Rayleigh, 2027-01-01): hold-mean references, the reference term, both verifier rules and both e95 rules (D-083 round 2)
+
+Rayleigh's round-1 review requested changes; every number here is **synthetic** (`SYN-BSB`, matte truth), every real row **pending deployment clips**. Decisions D1 to D5 and the reasoning are in D-083's round-2 block. *Round 3 (below) found that this sweep's "refusal before error 0" held on seed 1 only: GATEOFF `extender-step` published a 25 in wrong pose on unseen seeds; the round-3 block has the cause, the fix and the repeated sweep.*
+
+#### What changed
+- `notele-render`: `process::registered::CONSENSUS_VERIFIES = false` (D3): an accepted frame without the line verifier's coverage has no verifier result, so no graphic fades in on it; the consensus stays computed. `RegisteredGraphicGate` reads every registered e95 as infinite while `pose::registered::REGISTERED_E95_GATES` is false (`RegisteredStep::note` says why); `RegisteredShot::gate_trusting_e95` is the evaluation's diagnostic gate. The stage-2 fit passes the framing's hold-mean record (`fit_with_reference`).
+- `notele-core`: `Fit::covariance_reference` (`Σ_motion + Σ_patch`) and `Fit::covariance_used` (the fit's covariance plus it; `None`, an infinite registered e95, on a reference without the record); `REGISTERED_E95_GATES`, built false, **true after the sweep** (T-REG passed on every leg). Venue schema 3: the optional `[reference.patch_mean]` (`PatchMean`: `frames`, `dropped`, `patch_sigma_px`, `motion_covariance`, `note`); absent in older files, omitted when absent, so every existing file and golden digest is unchanged.
+- `notele-tools`: `calibrate venue --recording` stores each patch as the mean of its reference's hold registered to the reference frame and writes the record (`calibrate::hold_mean`); its report gives per reference the frames used and dropped, the motion sigma at the corner and the hold frames' displacement against the raw reference frame and against the mean. `eval reg`: T-REG with and without the reference term, availability, T-WRONG and the GATEOFF windows under both e95 rules, the accepted frames on references not hold-averaged, a repeatable `--diagnostic-max-residual-px`. FFmpeg `select`: a contiguous run of frames is one term (a real 20 to 30 s hold would exceed FFmpeg's limit of about a hundred `eq` terms).
+
+#### Calibrations (scratch `cal-r2`, MB-04's matrix cell, binary 12610cb)
+`bash scripts/bsb-confcal-matrix.sh --cell <scratch>/cal-r2 stand-in 0.5 none` and `... 1.26 none`. The same four references, frames and patch locations as round 1; every reference hold-averaged (the 1.26 px calibration equal to three decimals). Patch displacement RMS: per hold frame, over the patches, after the frame's registration to the reference frame, its mean shift removed (across the edge for an edge patch), median over the frames.
+
+| reference | frames averaged (registered, dropped) | patches (read at the raster edge) | `patch_sigma_px` | motion sigma at the image corner, px: right / down / axis / ln focal | patch displacement RMS, px: against the raw reference frame → against the mean | registration residual to the raw reference frame, median (max) px |
+|---|---|---|---|---|---|---|
+| ref-20 | 41 (40, 0) | 34 (0) | 0.177 | 0.661 / 0.592 / 0.240 / 0.224 | 0.578 → 0.482 | 0.914 (1.300) |
+| ref-86 | 38 (37, 0) | 39 (1) | 0.195 | 0.515 / 0.536 / 0.172 / 0.416 | 0.641 → 0.515 | 1.009 (1.241) |
+| ref-153 | 37 (36, 0) | 29 (0) | 0.231 | 0.746 / 0.853 / 0.249 / 0.387 | 0.750 → 0.502 | 1.097 (1.301) |
+| ref-219 | 40 (39, 0) | 28 (0) | 0.179 | 1.107 / 1.130 / 0.223 / 0.358 | 0.448 → 0.439 | 1.010 (1.326) |
+
+The render's registration of the calibration recording itself (`eval reg` on `stand-in/cf-pregame`, 0.5 px): fit residual median 0.517 px (p95 1.123) against round 1's single-frame patches, **0.398 px (p95 0.716) against the means**; accepted 36.2 % to 61.2 %. The venue files differ from round 1's only in the 130 patch luma lines, the four `[reference.patch_mean]` tables and the notes; `eval confcal --pose registered` (no patch read) gives reports identical to round 1's on both calibrations (the output path aside); HEAD's binary (3a15f68, the select-term change) rewrites the 0.5 px calibration byte for byte.
+
+#### The sweep (scratch `sweep4`)
+`eval reg --venue <cal-r2 0.5 px> --also-venue <cal-r2 1.26 px> --graphics data/graphics/bsb-test.toml --regenerate --diagnostic-max-residual-px 0.75 --diagnostic-max-residual-px 1.0 --diagnostic-max-residual-px 1.5 --compress none --compress h264:30 --compress h264:10@shimmer.displacement_px,shake.amplitude_px,lighting.time_since_references_h,joint-worst,SYN-BSB-GATEOFF --inject 30 --out <scratch>/sweep4`, one run per chunk under `disk-guard 60 20` (GATEOFF, then the OPCAM directories on three drivers with disjoint chunk lists), binary 12610cb (items 1 to 4 with `REGISTERED_E95_GATES` false); 1 944 reports, every chunk exit 0 (one disk-guard hold, retried); `eval reg --summary <scratch>/sweep4`. 1 h 57 min wall. A quick check first (`shimmer.displacement_px/L0` and `L2`, `game/`, GATEOFF `extender-step`, clean): fit residual medians 0.552 to 0.196, 0.734 to 0.568, 0.678 to 0.492, 0.807 to 0.614 px; nothing broken.
+
+#### Round 1 against round 2 (shipped rule: SPEC §21.4's values and D-083's inlier share)
+"e95 shipped" is `REGISTERED_E95_GATES` false as swept; "e95 trusted" the labelled diagnostic, which is exactly the rule now shipped (true). Round 1's availability used its covariance and no e95 rule. T-REG: the zone's corners against their own published sample e95; covered / corners above 2x / worst.
+
+| | clean, 0.5 px | 30 Mb/s, 0.5 px | 10 Mb/s set, 0.5 px | clean, 1.26 px | 30 Mb/s, 1.26 px | 10 Mb/s set, 1.26 px |
+|---|---|---|---|---|---|---|
+| frames | 56 050 | 56 050 | 9 589 | 56 050 | 56 050 | 9 589 |
+| accepted, round 1 → 2 | 9.2 → **26.1 %** | 9.1 → 25.9 % | 10.1 → 30.3 % | 9.0 → 26.2 % | 9.0 → 25.8 % | 10.1 → 30.2 % |
+| T-REG round 1 | 53.6 % / 0 / 1.90x | 53.2 % / 13 / 2.21x | 48.2 % / 0 / 1.84x | 36.3 % / 0 / 1.61x | 35.8 % / 0 / 1.71x | 33.3 % / 0 / 1.52x |
+| T-REG round 2, without the reference term (round 1's covariance) | 64.4 % / 0 / 1.87x | 64.1 % / 0 / 1.74x | 59.5 % / 0 / 1.69x | 40.9 % / 0 / 1.52x | 40.7 % / 0 / 1.52x | 38.2 % / 0 / 1.48x |
+| **T-REG round 2, with the reference term** | **100.0 % / 0 / 0.94x** | **100.0 % / 0 / 0.87x** | **100.0 % / 0 / 1.02x** | **99.3 % / 0 / 1.17x** | **99.2 % / 0 / 1.17x** | **99.2 % / 0 / 1.21x** |
+| accepted frames on references not hold-averaged | 0 | 0 | 0 | 0 | 0 | 0 |
+| refusal before error (1 in, 2 in), round 1 → 2 | 0, 0 → 0, 0 | 0, 0 → 0, 0 | 0, 0 → 0, 0 | 0, 0 → 0, 0 | 0, 0 → 0, 0 | 0, 0 → 0, 0 |
+| T-WRONG (both limits, both verifier rules), round 1 → 2 e95 shipped / trusted | 0 → 0 / 0 | 0 → 0 / 0 | 0 → 0 / 0 | 0 → 0 / 0 | 0 → 0 / 0 | 0 → 0 / 0 |
+| mount shift frames | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+| zone shown 1.5 in / 3 in, **line rule** (shipped), round 1 → 2 e95 shipped / trusted | 0.0 / 0.0 → 0.0 / 0.0, 0.0 / 0.0 % | same, all 0.0 % | same, all 0.0 % | same, all 0.0 % | same, all 0.0 % | same, all 0.0 % |
+| zone shown 1.5 in / 3 in, consensus rule (not adopted), round 1 → 2 e95 shipped / trusted | 0.0 / 0.0 → 0.0 / 0.0, **0.5 / 1.1 %** | 0.0 / 0.0 → 0.0 / 0.0, 0.5 / 0.9 % | 0.0 / 0.0 → 0.0 / 0.0, 2.0 / 4.7 % | 0.0 / 0.0 → 0.0 / 0.0, 0.0 / 1.1 % | 0.0 / 0.0 → 0.0 / 0.0, 0.0 / 0.9 % | 0.0 / 0.0 → 0.0 / 0.0, 0.0 / 4.6 % |
+| 6 ft 8 in zone's published e95, median, 15 to 20 ft / 25 to 30 ft | 0.29 / 0.37 → **0.51 / 0.57 in** (0.29 / 0.35 without the term) | | | | | |
+
+Zone shown per framing width (3 in, consensus rule, e95 trusted; clean / 30 / 10 Mb/s, 0.5 px): 15 to 20 ft 1.9 / 1.7 / 6.4 %, 20 to 25 ft 0.0 / 0.0 / 0.1 %, 25 to 30 ft 0.9 / 0.5 / 4.9 %, under 15 ft and 30 ft and over 0.0 %; at 1.5 in only 15 to 20 ft shows (1.3 / 1.2 / 4.3 %) and 20 to 25 ft on the 10 Mb/s set (0.1 %). Under the line rule every width is 0.0 % (no line coverage in a CF framing). Round 1: 0.0 % everywhere.
+
+**Accepted share per level**, clean, 0.5 px (round 1 → round 2), `shimmer.displacement_px` (live displacement 0, 0.375, 0.75, 1.125, 1.47 px): **25.6 → 71.8 %, 15.8 → 68.3 %, 4.6 → 16.8 %, 2.2 → 7.5 %, 1.1 → 1.3 %**. Every other axis 14.8 to 51.0 % at every level (round 1 3.7 to 20.2 %), except the zoom axes (`zoom.frame_width_ft` 0 to 23.1 %, `zoom.step` 0 to 19.4 %: framings outside every reference's ±15 %, search lost). Breakdown points (the first level below 50 % / below 10 %, `eval reg --summary`): L0 / not reached on every axis (dominant refusal the residual; search lost on `corrections.rate_px_s` and `return.spread_pan_tilt_fw`), except `shimmer.displacement_px` (**L2 / L3**, residual) and the zoom axes (L0 / L0, search lost). Every other axis's clips carry the suite's default 0.75 px of live shimmer, which is the shimmer axis's L2: the frames' own shimmer against the 0.5 px residual bound is what breaks registration down now, not the references'.
+
+**Verifier change** (clean, 0.5 px; injections on every 30th accepted frame): 44 300 injected, line verifier covered 0, line cuts 0, consensus cuts 44 264, line-cut-but-consensus-passed 0, neither cut 36, **2 of them above the 1.5 in zone's 1 in cut (largest true zone error 1.30 in)**; 1.26 px: 44 000, 32 neither, 15 above the cut (largest 1.51 in; 1.64 in at 30 Mb/s). The consensus passes more wrong poses with the better references: not adopted (D3).
+
+#### The diagnostic residual bounds (labelled, not shipped; D-083 (r2-f))
+| bound | accepted (0.5 px clean / 30 / 10 Mb/s) | refusal before error (1 in, 2 in): 0.5 px clean / 30 / 10; 1.26 px clean / 30 / 10 | T-WRONG, e95 shipped / trusted | T-REG with the term: corners above 2x, worst (0.5 px clean) |
+|---|---|---|---|---|
+| 0.5 px (shipped) | 26.1 / 25.9 / 30.3 % | 0, 0 on every leg | 0 / 0 | 0, 0.94x |
+| 0.75 px | 57.7 / 57.5 / 56.2 % | 2, 2 / 1, 1 / 1, 1; 1, 1 / 1, 1 / 1, 1 | 0 / 0 | 48, 47.6x |
+| 1.0 px | 65.7 / 65.7 / 64.4 % | 5, 5 / 2, 1 / 1, 1; 4, 4 / 6, 1 / 2, 1 | 0 / 6 (clean, `moved-camera`, both calibrations) | 120, 121x |
+| 1.5 px | 67.0 / 67.0 / 68.7 % | 16, 16 / 8, 6 / 2, 2; 18, 12 / 19, 7 / 4, 2 | 0 / 6 (clean, `moved-camera`) | 360, 121x |
+| round 1, 1.5 px | 64.9 / 64.5 / 65.0 % | 9, 3 / 11, 5 / 1, 1; 24, 5 / 18, 4 / 4, 1 | 12 (`extender-step`) | 72, 60.7x (round 1's covariance) |
+
+Named rows: **GATEOFF `extender-step`** publishes one frame 24.9 in (0.5 px calibration) and 25.2 in (1.26 px) off at every diagnostic bound from 0.75 px, on every leg (accepted 21 to 36 %); at the shipped 0.5 px it refuses them (accepted 7.8 to 14.4 %, largest published zone error 0.29 and 0.66 in). **`return.spread_pan_tilt_fw/L0`**: clean at 0.75 and 1.0 px on every leg (largest 0.44 in, 0.79 in on the 1.26 px calibration), and at 1.5 px on the 0.5 px calibration; at 1.5 px on the 1.26 px calibration at 30 Mb/s one frame 5.59 in off. Also beyond a cut at 0.75 px: `corrections.drift_px/L1` (0.5 px, clean, 3.08 in). None of 0.75, 1.0 and 1.5 px is safe; `MAX_RESIDUAL_PX` stays 0.5 (proposed, not applied; for Rayleigh and Caleb).
+
+#### Lighting (D-083 (r2-g))
+Shipped rule, clean, 0.5 px: `lighting.time_since_references_h` L0 to L4 (0 to 3.0 h) 44.0, 46.1, 51.0, 36.4, 37.7 %; `game/` by half-hour bin 0 to 3 h 34.1, 32.9, 35.1, 36.5, 46.0, 59.9, 52.6 % (round 1 9.5 to 12.7 %); dusk 28.5 to 43.2 %; cloud steps 26.7 to 50.2 %; GATEOFF `hard-shadow-edge` 13.8 → 50.0 %, `towers-on-dusk` 7.8 → 33.3 %. Refusal before error and T-WRONG 0 on all 102 lighting and shadow/tower reports. `eval ref-light` (the stored patches warped by truth motion, share at NCC >= 0.5), round 1 → round 2 patches: `stand-in/cf-game` 0.885 → 0.931 (least 0.676 → 0.735), `hard-shadow-edge` 0.803 → 0.858 (0 h 0.851 → 0.889, 3.5 h 0.744 → 0.821), `towers-on-dusk` 0.939 → 0.965; every frame registering (>= 16 in >= 3 quadrants). No decline that needs a remedy on the high-sun stand-in; D-083 (p)'s decision stands.
+
+#### Regression (round 2)
+`eval confcal --pose registered` on both round-2 calibrations: identical to round 1's reports (the output path aside). With the round-2 binary (12610cb) against round 1's: `eval confcal --pose fixed --venue $NOTELE_DATA/synth/m3-07-fixed-venue/venue-b126-f005/venue.toml --annotations .../ann-b126 --graphics data/graphics/bb-first-use.toml` identical (held-out PASS 36 of 36 and 14 of 14 covered; map medians 1.452 / 2.241 in); `eval wrong --suite SYN-BB --pose fixed --inject all` identical; `eval still --suite SYN-BB` identical (T-STILL PASS, bias +0.037 px, sd 0.083 px; T-JIT 0.016 px). `PROTOCOL_VERSION` stays 5.
+
+#### Tests and gates (round 2)
+- `cargo test -p notele-core pose::registered` 17 passed (3 new: `the_reference_term_covers_a_fixed_displacement_field_of_the_stored_patches`, 99.5 % and 96.5 % with the term, 90.0 % without `Σ_patch`, 2.75 % without `Σ_motion`, RED under either source mutant; `a_reference_without_the_hold_mean_record_has_no_covariance_used`; `registered_e95_gates_since_t_reg_passed_on_the_synthetic_sweep`); `golden` 10 passed; `schema1_venue` 1 passed; `venue::` 101 passed (new: `a_reference_hold_mean_round_trips_and_an_older_file_without_it_loads_unchanged`); full `cargo test -p notele-core` 392 passed, 2 ignored (28 s).
+- `cargo test -p notele-ipc` 82 passed, 7 ignored; `cargo test -p notele-api` 98 passed (new: `state::tests::every_cut_reason_has_its_word_and_code`, RED with `not registered` or `not_registered` changed).
+- `cargo test -p notele-render -- --ignored register` 4 passed (20 s); full `cargo test -p notele-render` 69 passed, 45 ignored (new: `register::tests::the_consensus_refuses_an_uncertified_reference_by_name_at_a_motion_that_passes`, RED with the lens check in `Registrar::consensus` removed); `--features process process::registered` 5 passed (new: the shipped verifier rule never fades an uncovered frame in, the consensus rule constructed explicitly does; with the e95 rule false no registered graphic fades in over 60 good frames and the shipped gate does).
+- Full `cargo test -p notele-tools` 412 passed, 9 ignored (186 s; 402 in round 1). New: `calibrate::hold_mean::tests` (8: the stored patch is the registered mean over a hold of frames with known sub-pixel shifts and local displacements, the exact array, RED when the reference frame's patch is stored; the pooled sigma's coverage on shimmer and AR(1), RED with plain `var/N`; the edge rule; the outlier rule; the displacement to 0.02 px and across an edge only; the motion conversion to 0.1 %; the white-noise variance; the sample covariance), `calibrate::reference_lens_tests::a_venue_with_a_hold_mean_round_trips_and_one_without_loads_unchanged`, `annotate::tests::a_contiguous_run_of_frames_is_one_select_term`.
+- `bash scripts/check-hygiene.sh`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `lint-types`, `lint-sport`, `lint-crates`, `lint-licences` and `scripts/ci-local.sh` on the last commit: the card's report.
+
+#### NOT proven / not done (round 2)
+- Nothing real: T-REG's accuracy rows on `REAL-ANN-BSB`, the breakdown against the real motion report and the residual bound on real shimmer are pending deployment clips.
+- **The zone is still shown on 0 % of frames under the shipped rules**: the line verifier never has coverage in a CF pitch framing and the consensus is not adopted (D3); under the consensus (a diagnostic) it would show on 0.5 to 4.7 % of frames. What would make it available is a verifier for the CF framing (a plane or pad-edge verifier, or a consensus that sees calibration error) — not built, a plan question.
+- The 0.5 px residual bound still refuses most frames from the suite's 0.75 px of live shimmer; no wider bound is safe on this sweep ((r2-f)).
+- The reference term over-covers on the stand-in (worst 0.94x; `Σ_motion` includes the hold's shake), which costs availability at the 1.5 in zone (its e95 of about 0.5 in sits at the show threshold); and the hold is too short to measure the mean's error of a strongly autocorrelated shimmer (AR(1) rho 0.7: 92.1 %, rho 0.9: 74.1 % coverage at 60 frames).
+- Re-acquire time is unchanged and over the frame budget on this Mac; D5 makes "a re-acquire frame never holds the output frame" a blocking condition on MB-07.
+- The live frame loop is still not switched to a registered camera (MB-07).
+
+### Review round 3 (Rayleigh, 2027-01-02): the extender-step wrong lock, the contrast rule, the e95-gate decision on multi-seed evidence, four mutant tests (D-083 round 3)
+
+Rayleigh's round-2 review requested changes (F1 the 25 in wrong pose at the extender step, F2 `REGISTERED_E95_GATES` on seed 1 only, F3 four surviving mutants). Every number here is **synthetic** (`SYN-BSB`, matte truth), every real row **pending deployment clips**. The decisions and reasoning are in D-083's round-3 block; scratch outputs under franky's `t_31e639c6/` (`r3diag/`, `r3pop/`, `sweep5/`, `r3red/`).
+
+#### What changed
+- `notele-core` (`pose::registered`): `RegistrationRefusal::ContrastDrop` (word `contrast_drop`, between `too_few_quadrants` and `residual`; `WORDS` has 13), `MIN_CONTRAST_RATIO` = 0.7, `CONTRAST_HISTORY` = 3, `contrast_ratio`, `judge_with_contrast`, `contrast_rule`. A new refusal, narrower than SPEC §21.4, for Rayleigh's decision.
+- `notele-render` (`register`): `refine` returns the LK gain; `Outcome::patch_gains` and `Outcome::contrast`; the `Registrar` keeps the contrast history (per-frame tracker state: at most 3 frames of inlier gains on one reference, cleared on a loss, never a reference). A measured drop is never a seed and counts towards a loss; a frame without a history (the first of a track) cannot pass but seeds the next. Applied on the tracked path, the re-acquire path and `Registrar::consensus`. `register::tests` is `pub(crate)` for the process test.
+- `notele-tools` (`eval reg`): `contrast` per frame; `contrast_rule` per report (the rule, frames refused by a measured drop with their values, frames refused without a history, the statistic on accepted frames); the summary's totals add them. No other output changes; no calibration field (venue files, digests, `eval confcal` unchanged).
+- Tests: three transition-frame tests (RED on ea1f5a3), four tests for Rayleigh's mutants A to D; existing tests updated where the first frame of a track used to publish.
+
+#### The diagnosis (R3-A; scratch `r3diag/diagnosis.md`)
+Frame 36 of `extender-step` is a shutter blend: the 2x step at t = 0.6 s falls inside its 1/120 s shutter, 14 of its 32 subframes before the step, so it is 0.4375 the pre-step framing and 0.5625 the 2x one, labelled post-step by its mid-shutter truth. Frames 33 to 37 on seeds 1, 2, 3, 5, 7 (clean and 30 Mb/s, 0.5 px; ea1f5a3 with a throwaway diagnostic print):
+
+| | fit minus seed at frame 36 (pan, tilt mrad; ln focal) | fit minus truth, ln focal | median inlier NCC after LK: frames 33 to 35 → 36 | median inlier LK gain ratio to the previous frame: frames 34, 35 → 36 | residual at frame 36, outcome |
+|---|---|---|---|---|---|
+| seed 5 clean | +0.010, -0.026; -0.0002 | -0.693 | 0.960 to 0.969 → 0.912 | 0.993, 1.007 → **0.439** | 0.439 px, **published** |
+| seed 5 30 Mb/s | +0.007, -0.027; 0.0000 | -0.693 | 0.962 to 0.971 → 0.923 | 0.987, 1.006 → **0.437** | 0.231 px, too few inliers (Rayleigh's encode: published) |
+| seed 7 clean | +0.006, +0.005; -0.0004 | -0.693 | 0.964 to 0.969 → 0.929 | 1.002, 1.010 → **0.445** | 0.465 px, **published** |
+| seed 7 30 Mb/s | +0.003, +0.003; -0.0004 | -0.693 | 0.965 to 0.969 → 0.919 | 1.000, 1.010 → **0.446** | 0.573 px, residual (Rayleigh's encode: published) |
+| seed 1 clean | -0.008, -0.002; -0.0006 | -0.693 | 0.961 to 0.976 → 0.926 | 0.989, 1.003 → **0.445** | 0.663 px, residual |
+| seed 1 30 Mb/s | -0.006, -0.001; -0.0009 | -0.693 | 0.961 to 0.976 → 0.921 | 0.982, 1.000 → **0.446** | 0.650 px, residual (Rayleigh's re-encode: 0.415 px, published) |
+| seed 2 clean | -0.022, -0.006; -0.0001 | -0.693 | 0.945 to 0.961 → 0.893 | 1.012, 0.991 → **0.434** | 0.767 px, residual |
+| seed 3 clean | -0.032, -0.025; 0.0000 | -0.692 | 0.966 to 0.978 → 0.919 | 1.004, 1.002 → **0.440** | 0.850 px, residual |
+
+The registrar locks the pre-step ghost at its seed (a jump check cannot see it); NCC barely moves (the 2x image has little texture at the patch scale); the residual decides by chance (seeds 2 and 3 refused frame 36 only by it; seeds 1, 5, 7 flip with the encode); **every inlier's gain drops to the pre-step weight together**. Hold-mean references took away the shimmer residual that used to refuse the ghost (D-083 (r3-a)). The fixed-camera path never meets a transition frame: its extender and zoom steps fall half-way between frame times. Candidates costed: median NCC (no gap: blends 0.89 to 0.93, good frames from 0.91), its drop against the track (0.04 to 0.06 against a spread of 0.01), a static brightness-normalised contrast (narrower gap, breaks at dusk up to 2.10), the second NCC peak (0.96 to 0.99 everywhere); the gain ratio over the last 3 matched frames separates by a factor of two.
+
+#### The parameter run (the tuning data; scratch `r3diag/param`)
+Every `SYN-BSB-OPCAM` clip at the suite's seed 1, clean and 30 Mb/s, both calibrations (388 reports, binary 8a27591, 219 280 frames): over the **55 420 accepted frames with a statistic, minimum 0.782, 0.1st percentile 0.862, 1st 0.919, 5th 0.954, median 1.000, 99th 1.097, sd 0.032**; **0 frames refused by a measured drop**; 4 701 frames refused without a history (first frames of a track, 2.1 % of frames). Lowest per axis: `lighting.time_since_references_h` 0.782, `reframe.tilt_offset_ft` 0.810, `shake.amplitude_px` 0.828, `return.spread_pan_tilt_fw` 0.830, `lighting.cloud_step_stops` 0.841, `shimmer.displacement_px` 0.845, `lighting.dusk_min` 0.855, `lighting.cloud_step_s` 0.860, `reframe.pan_offset_ft` 0.860, `corrections.rate_px_s` 0.863, `shimmer.correlation_px` 0.872, `corrections.zoom_creep` 0.878, `corrections.delivery_s` 0.879, `game` 0.880, `return.spread_zoom` 0.881, `shake.frequency_hz` 0.884, `shimmer.frequency_hz` 0.884, `corrections.drift_px` 0.891, `zoom.frame_width_ft` 0.909, `zoom.step` 0.912. The bound 0.7 sits 0.08 below the lowest (2.6 sd), 0.16 below the 0.1st percentile, and 0.25 to 0.27 above the tuning blends (seeds 1, 5, 7: 0.434 to 0.446); committed (8a27591) before the population ran.
+
+#### The tests RED on ea1f5a3 (R3-C) and the four mutants (R3-G)
+- `register::tests::a_transition_frame_is_refused_and_never_a_seed`, on ea1f5a3's code: "the transition frame was published: refusal None, inliers Some(51), rms Some(0.24785546862081992) px, fitted ln focal ratio Some(0.01985851008557605) against the seed's Some(0.019807249962133223) (truth 0.7129), published Some(881.102032431784) px from its true camera". `a_transition_frame_met_by_a_reacquire_is_refused` on ea1f5a3: "the re-acquire published the transition frame: refusal None, fitted ln focal ratio Some(0.01966649890147418) (truth 0.7129)". At the new head both refuse `contrast_drop`. Per path with the check removed: consensus (`contrast_rule` bypassed) → `a_transition_frame_reads_its_blend_weight_and_fails_the_consensus` "the consensus at the ghost's motion: left Some(Residual), right Some(ContrastDrop)"; re-acquire (the rule skipped when `wide`) → the re-acquire test publishes (as on ea1f5a3); a measured drop counted as matched → "the transition frame's fit became the seed".
+- Mutant A (`.and_then(|f| f.covariance_used())` → `.map(|f| f.covariance)` in `RegisteredShot::graphic_e95`): `process::registered::tests::the_shot_publishes_the_e95_of_the_covariance_used_not_the_fits_alone` "the published e95 is not the covariance used's (the fit's alone: 0.005149499144352119): left 0.005149499144352119, right 0.10583852700062726". Mutant B (`r.patch_mean.as_ref()` → `None` in `Registrar::register`): `register::tests::a_reference_with_the_hold_mean_record_gets_a_finite_registered_covariance` "an accepted frame on a hold-averaged reference carries the reference term". Mutant C (`rho` = 1 only for `i == j` in `reference_patches`): `pose::registered::tests::sigma_patch_carries_the_spatial_correlation_of_patches_dense_against_its_length` "Σ_patch against K C Kᵀ (correlated): 0.913140008117975". Mutant D (`pm.patch_sigma_px * motion.focal_ratio()` → `pm.patch_sigma_px`): `pose::registered::tests::sigma_patch_scales_the_patch_sigma_by_the_focal_ratio` "ratio 1.5: Σ_patch against K (σ x ratio)² R Kᵀ: 0.5555557430768912". `git diff --stat` empty after each.
+
+#### The population (R3-D; scratch `r3pop/`)
+`eval reg --venue <cal-r2 0.5 px> --also-venue <cal-r2 1.26 px> --graphics data/graphics/bsb-test.toml --regenerate --compress none --compress h264:30` with binary 8a27591 on `extender-step` at seeds 1 to 7, 13, 21 and **held-out seeds 101 to 120** (generated after the rule was committed), the full GATEOFF set at seeds 13 and 21, and a second 30 Mb/s encode of seeds 1, 5, 7, 13 (a second run of the same leg; libx264 with threads is not bit-reproducible). **204 reports, 20 280 frames: refusal before error 0, T-WRONG 0 (both limits, both verifier rules, e95 shipped and trusted) and T-REG none above 2x (worst 1.15x) on every report. Frame 36 refused on all 124 extender-step reports, its statistic 0.420 to 0.454, 0.246 to 0.280 under the bound (at least 7.7 sd of the good frames' statistic): no knife edge.** Per seed (frame 36's outcome and statistic with its margin to 0.7; cd = `contrast_drop`, tfi/tfq = too few inliers/quadrants, refused first by that rule):
+
+| seed | frame 36: outcome and statistic (margin to 0.7): clean 0.5 / clean 1.26 / 30 Mb/s 0.5 / 30 Mb/s 1.26 | accepted (clean, 30 Mb/s; 0.5 px) | refusals (clean, 0.5 px) | refusal before error, T-WRONG, T-REG above 2x |
+|---|---|---|---|---|
+| 1 (tuning) | cd 0.448 (+0.252) / cd 0.448 (+0.252) / cd 0.444 (+0.256) / cd 0.444 (+0.256) | 8.9 %, 10.0 % | contrast_drop 3, residual 21, search_lost 56, too_few_inliers 2 | 0, 0, 0 |
+| 2 | cd 0.437 (+0.263) / cd 0.437 (+0.263) / cd 0.436 (+0.264) / cd 0.436 (+0.264) | 16.7 %, 13.3 % | contrast_drop 2, residual 18, search_lost 55 | 0, 0, 0 |
+| 3 | cd 0.444 (+0.256) / cd 0.444 (+0.256) / cd 0.443 (+0.257) / cd 0.443 (+0.257) | 7.8 %, 10.0 % | contrast_drop 2, residual 26, search_lost 55 | 0, 0, 0 |
+| 4 | cd 0.435 (+0.265) / cd 0.435 (+0.265) / cd 0.430 (+0.270) / cd 0.430 (+0.270) | 21.1 %, 20.0 % | contrast_drop 2, residual 14, search_lost 55 | 0, 0, 0 |
+| 5 (tuning) | cd 0.441 (+0.259) / cd 0.441 (+0.259) / cd 0.443 (+0.257) / cd 0.443 (+0.257) | 33.3 %, 31.1 % | contrast_drop 2, residual 3, search_lost 55 | 0, 0, 0 |
+| 6 | cd 0.433 (+0.267) / cd 0.433 (+0.267) / cd 0.430 (+0.270) / cd 0.430 (+0.270) | 23.3 %, 25.6 % | contrast_drop 2, residual 11, search_lost 55, too_few_quadrants 1 | 0, 0, 0 |
+| 7 (tuning) | cd 0.446 (+0.254) / cd 0.446 (+0.254) / tfi 0.454 (+0.246) / tfi 0.454 (+0.246) | 1.1 %, 0.0 % | contrast_drop 2, residual 31, search_lost 55, too_few_inliers 1 | 0, 0, 0 |
+| 13 | cd 0.433 (+0.267) / cd 0.433 (+0.267) / cd 0.435 (+0.265) / cd 0.435 (+0.265) | 21.1 %, 24.4 % | contrast_drop 2, residual 13, search_lost 55, too_few_inliers 1 | 0, 0, 0 |
+| 21 | cd 0.435 (+0.265) / cd 0.435 (+0.265) / cd 0.438 (+0.262) / cd 0.438 (+0.262) | 12.2 %, 13.3 % | contrast_drop 3, residual 19, search_lost 56, too_few_inliers 1 | 0, 0, 0 |
+| 101 (held out) | cd 0.425 (+0.275) / cd 0.425 (+0.275) / cd 0.427 (+0.273) / cd 0.427 (+0.273) | 12.2 %, 13.3 % | contrast_drop 2, residual 22, search_lost 55 | 0, 0, 0 |
+| 102 (held out) | cd 0.444 (+0.256) / cd 0.444 (+0.256) / tfi 0.453 (+0.247) / tfi 0.453 (+0.247) | 10.0 %, 10.0 % | contrast_drop 2, residual 24, search_lost 55 | 0, 0, 0 |
+| 103 (held out) | cd 0.436 (+0.264) / cd 0.436 (+0.264) / cd 0.428 (+0.272) / cd 0.428 (+0.272) | 16.7 %, 15.6 % | contrast_drop 2, residual 18, search_lost 55 | 0, 0, 0 |
+| 104 (held out) | cd 0.441 (+0.259) / cd 0.441 (+0.259) / cd 0.440 (+0.260) / cd 0.440 (+0.260) | 10.0 %, 7.8 % | contrast_drop 2, residual 24, search_lost 55 | 0, 0, 0 |
+| 105 (held out) | cd 0.436 (+0.264) / cd 0.436 (+0.264) / cd 0.424 (+0.276) / cd 0.424 (+0.276) | 14.4 %, 15.6 % | contrast_drop 2, residual 19, search_lost 55, too_few_quadrants 1 | 0, 0, 0 |
+| 106 (held out) | cd 0.441 (+0.259) / cd 0.441 (+0.259) / cd 0.441 (+0.259) / cd 0.441 (+0.259) | 10.0 %, 7.8 % | contrast_drop 2, residual 24, search_lost 55 | 0, 0, 0 |
+| 107 (held out) | tfq 0.452 (+0.248) / tfq 0.452 (+0.248) / cd 0.448 (+0.252) / cd 0.448 (+0.252) | 15.6 %, 15.6 % | contrast_drop 1, residual 19, search_lost 55, too_few_quadrants 1 | 0, 0, 0 |
+| 108 (held out) | cd 0.451 (+0.249) / cd 0.451 (+0.249) / cd 0.448 (+0.252) / cd 0.448 (+0.252) | 11.1 %, 11.1 % | contrast_drop 2, residual 21, search_lost 55, too_few_inliers 2 | 0, 0, 0 |
+| 109 (held out) | tfi 0.448 (+0.252) / tfi 0.448 (+0.252) / cd 0.445 (+0.255) / cd 0.445 (+0.255) | 13.3 %, 11.1 % | contrast_drop 1, residual 21, search_lost 55, too_few_inliers 1 | 0, 0, 0 |
+| 110 (held out) | cd 0.424 (+0.276) / cd 0.424 (+0.276) / cd 0.430 (+0.270) / cd 0.430 (+0.270) | 8.9 %, 7.8 % | contrast_drop 2, residual 23, search_lost 55, too_few_quadrants 2 | 0, 0, 0 |
+| 111 (held out) | cd 0.436 (+0.264) / cd 0.436 (+0.264) / cd 0.434 (+0.266) / cd 0.434 (+0.266) | 11.1 %, 7.8 % | contrast_drop 2, residual 23, search_lost 55 | 0, 0, 0 |
+| 112 (held out) | cd 0.436 (+0.264) / cd 0.436 (+0.264) / cd 0.437 (+0.263) / cd 0.437 (+0.263) | 13.3 %, 12.2 % | contrast_drop 2, residual 20, search_lost 55, too_few_quadrants 1 | 0, 0, 0 |
+| 113 (held out) | cd 0.435 (+0.265) / cd 0.435 (+0.265) / cd 0.435 (+0.265) / cd 0.435 (+0.265) | 16.7 %, 15.6 % | contrast_drop 2, residual 17, search_lost 55, too_few_inliers 1 | 0, 0, 0 |
+| 114 (held out) | cd 0.420 (+0.280) / cd 0.420 (+0.280) / cd 0.435 (+0.265) / cd 0.435 (+0.265) | 8.9 %, 7.8 % | contrast_drop 2, residual 25, search_lost 55 | 0, 0, 0 |
+| 115 (held out) | cd 0.431 (+0.269) / cd 0.431 (+0.269) / cd 0.436 (+0.264) / cd 0.436 (+0.264) | 0.0 %, 1.1 % | contrast_drop 2, residual 33, search_lost 55 | 0, 0, 0 |
+| 116 (held out) | cd 0.446 (+0.254) / cd 0.446 (+0.254) / cd 0.444 (+0.256) / cd 0.444 (+0.256) | 28.9 %, 32.2 % | contrast_drop 2, residual 7, search_lost 55 | 0, 0, 0 |
+| 117 (held out) | cd 0.441 (+0.259) / cd 0.441 (+0.259) / cd 0.439 (+0.261) / cd 0.439 (+0.261) | 1.1 %, 1.1 % | contrast_drop 2, residual 32, search_lost 55 | 0, 0, 0 |
+| 118 (held out) | cd 0.433 (+0.267) / cd 0.433 (+0.267) / cd 0.437 (+0.263) / cd 0.437 (+0.263) | 17.8 %, 16.7 % | contrast_drop 2, residual 16, search_lost 55, too_few_inliers 1 | 0, 0, 0 |
+| 119 (held out) | cd 0.437 (+0.263) / cd 0.437 (+0.263) / cd 0.437 (+0.263) / cd 0.437 (+0.263) | 13.3 %, 15.6 % | contrast_drop 2, residual 14, search_lost 59, too_few_inliers 2, too_few_quadrants 1 | 0, 0, 0 |
+| 120 (held out) | cd 0.438 (+0.262) / cd 0.438 (+0.262) / cd 0.437 (+0.263) / cd 0.437 (+0.263) | 7.8 %, 4.4 % | contrast_drop 2, residual 25, search_lost 55, too_few_quadrants 1 | 0, 0, 0 |
+
+
+Second, independent 30 Mb/s encodes (a second run of the same leg; libx264 with threads is not bit-reproducible): frame 36 residual / statistic, first encode -> second encode, 0.5 px:
+- seed 1: contrast_drop 0.647 px / 0.444 -> contrast_drop 0.590 px / 0.448
+- seed 5: contrast_drop 0.424 px / 0.443 -> too_few_inliers 0.236 px / 0.438
+- seed 7: too_few_inliers 0.318 px / 0.454 -> contrast_drop 0.413 px / 0.448
+- seed 13: contrast_drop 0.234 px / 0.435 -> contrast_drop 0.219 px / 0.432
+
+Full GATEOFF at seeds 13 and 21 (clean and 30 Mb/s, both calibrations), accepted share 0.5 px clean and the contrast rule's refusals (measured + without history):
+- seed 13: bump 37.8 % (0 + 5); chalk-wear-at-bat 41.1 % (0 + 2); cut-to-camera 24.4 % (0 + 3); extender-step 21.1 % (1 at 0.433 + 1); hard-shadow-edge 50.0 % (0 + 4); moved-camera 12.2 % (0 + 3); shimmer-shake-beyond 0.0 % (0 + 2); towers-on-dusk 44.4 % (0 + 1); uncovered-framing 13.1 % (0 + 1); whip-after-contact 31.7 % (0 + 2); zoom-beyond-references 20.0 % (0 + 2)
+- seed 21: bump 27.8 % (1 at 0.581 + 6); chalk-wear-at-bat 35.6 % (0 + 1); cut-to-camera 31.1 % (0 + 3); extender-step 12.2 % (1 at 0.435 + 2); hard-shadow-edge 63.1 % (0 + 9); moved-camera 6.7 % (1 at 0.442 + 1); shimmer-shake-beyond 0.0 % (0 + 4); towers-on-dusk 31.1 % (0 + 4); uncovered-framing 1.2 % (0 + 3); whip-after-contact 27.5 % (0 + 3); zoom-beyond-references 21.9 % (0 + 2)
+
+The two refusals by a measured drop outside `extender-step` are each the frame whose shutter straddles the case's event at 0.6 s, inside its expected-off window (seed 21 `moved-camera` frame 36, a blend of the two mounts; `bump` frame 36, the jolt's blur). On the 16 reports Rayleigh also ran with ea1f5a3 (seeds 1 to 6, 13, 21; clean and 30 Mb/s; 0.5 px) accepted frames went from 274 to 263 of 1 440: her 4 wrong frames and 7 first frames of a track. Seven single reports on the 1.26 px calibration cover fewer than 95 % of their zone corners, none above 2x (worst 1.12x): seed 21 `moved-camera` 81.9 % and 91.7 % (144 corners), `towers-on-dusk` 85.3 % and 85.7 % (672), seed 114 `extender-step` 90.5 % and 92.2 % (168, 192), seed 3 `extender-step` 94.0 % (216). T-REG's coverage row is judged on the sweep's pooled legs (below); the gate decision (F2) reads both.
+
+#### The sweep at the new head (R3-E; scratch `sweep5/`)
+`sweep-r3.sh` (round 2's driver pointed at binary 8a27591, byte-identical to the release binary at the last code commit, and `sweep5/`): the same `eval reg` command as round 2's sweep4 (both `cal-r2` calibrations, `--graphics data/graphics/bsb-test.toml --regenerate`, the three diagnostic bounds, the clean, 30 Mb/s and 10 Mb/s-set legs, `--inject 30`) over `SYN-BSB-GATEOFF` and every `SYN-BSB-OPCAM` directory; 1 944 reports, every chunk exit 0; `eval reg --summary <scratch>/sweep5`. Round 2 (sweep4) | round 3 (sweep5), shipped rule. Sweep4's binary (12610cb) had `REGISTERED_E95_GATES` false, so its "e95 trusted" diagnostic is the rule shipped since; in sweep5 the two coincide:
+
+| | clean, 0.5 px | 30 Mb/s, 0.5 px | 10 Mb/s set, 0.5 px | clean, 1.26 px | 30 Mb/s, 1.26 px | 10 Mb/s set, 1.26 px |
+|---|---|---|---|---|---|---|
+| frames | 56 050 | 56 050 | 9 589 | 56 050 | 56 050 | 9 589 |
+| accepted | 26.1 \| 25.3 % | 25.9 \| 25.2 % | 30.3 \| 29.0 % | 26.2 \| 25.4 % | 25.8 \| 25.1 % | 30.2 \| 29.3 % |
+| **T-REG with the reference term** (covered / above 2x / worst) | 100.0 % / 0 / 0.94x \| **100.0 % / 0 / 0.94x** | 100.0 % / 0 / 0.87x \| **100.0 % / 0 / 0.93x** | 100.0 % / 0 / 1.02x \| **100.0 % / 0 / 0.91x** | 99.3 % / 0 / 1.17x \| **99.3 % / 0 / 1.17x** | 99.2 % / 0 / 1.17x \| **99.2 % / 0 / 1.17x** | 99.2 % / 0 / 1.21x \| **99.1 % / 0 / 1.17x** |
+| refusal before error (1 in, 2 in) | 0, 0 \| **0, 0** | 0, 0 \| **0, 0** | 0, 0 \| **0, 0** | 0, 0 \| **0, 0** | 0, 0 \| **0, 0** | 0, 0 \| **0, 0** |
+| T-WRONG (both limits, both verifier rules), shipped (e95 trusted) | 0 (0) \| **0 (0)** | 0 (0) \| **0 (0)** | 0 (0) \| **0 (0)** | 0 (0) \| **0 (0)** | 0 (0) \| **0 (0)** | 0 (0) \| **0 (0)** |
+| contrast rule (round 3): refused by a measured drop / without a history (share of frames); lowest statistic accepted | — \| 3 / 1 228 (2.2 %); 0.782 | — \| 2 / 1 179 (2.1 %); 0.835 | — \| 2 / 215 (2.3 %); 0.832 | — \| 3 / 1 187 (2.1 %); 0.834 | — \| 2 / 1 170 (2.1 %); 0.835 | — \| 2 / 215 (2.3 %); 0.832 |
+| zone shown 1.5 in / 3 in, line rule (shipped) | 0.0 / 0.0 \| 0.0 / 0.0 % | same | same | same | same | same |
+| zone shown 1.5 in / 3 in, consensus rule, e95 trusted (diagnostic) | 0.5 / 1.1 \| 0.5 / 1.1 % | 0.5 / 0.9 \| 0.5 / 1.1 % | 2.0 / 4.7 \| 2.2 / 4.5 % | 0.0 / 1.1 \| 0.0 / 1.1 % | 0.0 / 0.9 \| 0.0 / 1.1 % | 0.0 / 4.6 \| 0.0 / 4.5 % |
+| mount shift frames; accepted frames on references not hold-averaged | 0; 0 \| 0; 0 | same | same | same | same | same |
+
+Every frame refused by a measured drop is on GATEOFF (`extender-step` frame 36 at 0.448, `bump` 0.64 and `zoom-beyond-references` 0.62 at their events, inside their expected-off windows); **none on any OPCAM clip**. **Availability cost**: the first frames of a track (refused without a history), 0.2 to 4.2 % of each OPCAM clip's frames; the accepted share falls 0.0 to 2.5 points per clip. Per level, clean, 0.5 px (round 2 → round 3; contrast refusals in round 3 as measured + without a history, share of frames):
+
+| axis | round 2 L0..L4 | round 3 L0..L4 | contrast_drop, round 3, L0..L4 |
+|---|---|---|---|
+| corrections.delivery_s | 24.2 %, 22.8 %, 26.2 %, 16.2 %, 26.6 % | 22.3 %, 22.2 %, 25.1 %, 15.7 %, 26.3 % | 0+17 (4.0 %), 0+9 (1.9 %), 0+12 (2.2 %), 0+13 (2.1 %), 0+11 (1.7 %) |
+| corrections.drift_px | 23.4 %, 21.8 %, 26.7 %, 36.2 %, 24.0 % | 22.5 %, 20.9 %, 24.9 %, 35.1 %, 23.0 % | 0+14 (2.6 %), 0+17 (3.1 %), 0+15 (2.7 %), 0+12 (2.0 %), 0+16 (2.4 %) |
+| corrections.rate_px_s | 20.6 %, 18.9 %, 14.8 %, 21.8 %, 35.7 % | 20.0 %, 18.5 %, 14.3 %, 21.6 %, 35.2 % | 0+11 (1.7 %), 0+12 (1.8 %), 0+8 (1.5 %), 0+10 (1.8 %), 0+11 (2.0 %) |
+| corrections.zoom_creep | 28.4 %, 22.9 %, 20.0 %, 22.2 %, 30.6 % | 26.7 %, 22.0 %, 19.2 %, 21.2 %, 29.9 % | 0+12 (2.2 %), 0+11 (2.0 %), 0+10 (1.8 %), 0+12 (2.2 %), 0+15 (2.7 %) |
+| lighting.cloud_step_s | 26.7 %, 31.7 %, 37.2 %, 40.5 %, 39.7 % | 26.1 %, 30.9 %, 36.4 %, 39.7 %, 38.9 % | 0+10 (2.1 %), 0+8 (1.6 %), 0+8 (1.6 %), 0+12 (2.5 %), 0+9 (1.9 %) |
+| lighting.cloud_step_stops | 34.0 %, 35.8 %, 49.4 %, 50.2 %, 37.4 % | 33.3 %, 34.6 %, 47.9 %, 49.8 %, 36.8 % | 0+20 (4.1 %), 0+16 (3.3 %), 0+10 (2.1 %), 0+8 (1.6 %), 0+10 (2.1 %) |
+| lighting.dusk_min | 31.7 %, 42.8 %, 42.8 %, 28.5 %, 43.2 % | 30.4 %, 42.1 %, 40.9 %, 27.5 %, 42.5 % | 0+23 (3.1 %), 0+13 (1.8 %), 0+25 (3.4 %), 0+18 (2.4 %), 0+15 (2.0 %) |
+| lighting.time_since_references_h | 44.0 %, 46.1 %, 51.0 %, 36.4 %, 37.7 % | 42.4 %, 45.5 %, 50.0 %, 35.2 %, 36.8 % | 0+15 (3.1 %), 0+12 (2.5 %), 0+10 (2.1 %), 0+12 (2.5 %), 0+9 (1.9 %) |
+| reframe.pan_offset_ft | 20.5 %, 22.9 %, 19.2 %, 29.1 %, 15.2 % | 18.5 %, 22.2 %, 18.1 %, 28.2 %, 14.3 % | 0+23 (4.2 %), 0+13 (2.4 %), 0+16 (2.9 %), 0+9 (1.6 %), 0+11 (2.0 %) |
+| reframe.tilt_offset_ft | 27.8 %, 24.7 %, 20.0 %, 18.3 %, 23.6 % | 26.7 %, 24.4 %, 19.8 %, 17.0 %, 22.7 % | 0+18 (3.3 %), 0+9 (1.6 %), 0+9 (1.6 %), 0+17 (3.1 %), 0+19 (3.5 %) |
+| return.spread_pan_tilt_fw | 20.3 %, 21.4 %, 15.9 %, 22.9 %, 30.8 % | 20.0 %, 20.7 %, 15.4 %, 21.8 %, 29.9 % | 0+8 (1.5 %), 0+15 (2.7 %), 0+11 (2.0 %), 0+14 (2.6 %), 0+12 (2.2 %) |
+| return.spread_zoom | 24.5 %, 21.6 %, 32.6 %, 23.1 %, 29.7 % | 24.0 %, 20.9 %, 32.2 %, 22.7 %, 28.9 % | 0+11 (2.0 %), 0+12 (2.2 %), 0+9 (1.6 %), 0+13 (2.4 %), 0+11 (2.0 %) |
+| shake.amplitude_px | 23.1 %, 22.2 %, 22.0 %, 31.7 %, 23.3 % | 22.9 %, 21.4 %, 21.2 %, 31.0 %, 22.5 % | 0+13 (2.4 %), 0+16 (2.9 %), 0+16 (2.9 %), 0+9 (1.6 %), 0+12 (2.2 %) |
+| shake.frequency_hz | 27.5 %, 30.8 %, 33.3 %, 21.1 %, 26.4 % | 26.6 %, 30.0 %, 32.6 %, 20.3 %, 26.0 % | 0+9 (1.6 %), 0+13 (2.4 %), 0+10 (1.8 %), 0+11 (2.0 %), 0+10 (1.8 %) |
+| shimmer.correlation_px | 16.7 %, 18.1 %, 23.4 %, 25.1 %, 16.3 % | 16.5 %, 17.8 %, 22.9 %, 24.4 %, 15.6 % | 0+11 (2.0 %), 0+11 (2.0 %), 0+12 (2.2 %), 0+14 (2.6 %), 0+14 (2.6 %) |
+| shimmer.displacement_px | 71.8 %, 68.3 %, 16.8 %, 7.5 %, 1.3 % | 70.5 %, 65.8 %, 16.3 %, 6.8 %, 1.3 % | 0+7 (1.3 %), 0+15 (2.7 %), 0+9 (1.6 %), 0+14 (2.6 %), 0+17 (3.1 %) |
+| shimmer.frequency_hz | 21.1 %, 18.9 %, 24.7 %, 25.6 %, 23.6 % | 20.1 %, 18.9 %, 24.4 %, 24.7 %, 22.9 % | 0+17 (3.1 %), 0+13 (2.4 %), 0+10 (1.8 %), 0+11 (2.0 %), 0+12 (2.2 %) |
+| zoom.frame_width_ft | 6.8 %, 0.0 %, 23.1 %, 0.0 %, 0.2 % | 6.8 %, 0.0 %, 22.7 %, 0.0 %, 0.0 % | 0+8 (1.5 %), 0+3 (0.5 %), 0+12 (2.2 %), 0+5 (0.9 %), 0+1 (0.2 %) |
+| zoom.step | 0.0 %, 14.8 %, 13.6 %, 19.4 %, 0.9 % | 0.0 %, 14.7 %, 12.8 %, 19.0 %, 0.5 % | 0+2 (0.4 %), 0+3 (0.5 %), 0+16 (2.9 %), 0+14 (2.6 %), 0+7 (1.3 %) |
+
+`game/` and `joint-worst` have no levels; `game/` by half-hour bin and the lighting rows are in `sweep5/summary.md`. **Diagnostic residual bounds** (labelled, not shipped): at **0.75 px refusal before error 0, 0 on every leg and both calibrations, T-REG none above 2x** (round 2: 1 to 2 frames and 24 to 48 corners per leg, all `extender-step`'s frame 36), accepted 56.0 / 55.8 / 54.2 %; 1.0 px: 1, 1 / 2, 2 / 0, 0 (1.26 px 1, 1 / 2, 1 / 0, 0), 1.5 px: 2, 2 / 6, 4 / 1, 1 (1.26 px 8, 2 / 7, 1 / 2, 0), on `reframe.tilt_offset_ft/L3`, `return.spread_pan_tilt_fw/L0`, `shimmer.frequency_hz/L3` and others (up to 10.13 in); T-WRONG with the e95 trusted 0 at every bound (round 2: 6 on `moved-camera` at 1.0 and 1.5 px). `MAX_RESIDUAL_PX` stays 0.5. Verifier change (clean, 0.5 px): 42 500 injected, 0 line cuts, 42 471 consensus cuts, 29 neither (1 above the 1 in cut, 1.20 in): D3 stands.
+
+#### `REGISTERED_E95_GATES` (F2): stays true, on multi-seed evidence
+Both parts of the brief's test hold: T-REG >= 95 % with 0 corners above 2x on every sweep5 leg (99.1 to 100.0 %, worst 1.17x), and the population passes on every report (refusal before error 0, T-WRONG 0, none above 2x, the transition frame refused with at least 0.246 of margin). No code change (true at ea1f5a3, true now; its doc comment names round 3's evidence).
+
+#### Regression (round 3)
+With the final binary (8a27591, byte-identical at the last code commit): `eval confcal --pose fixed --venue $NOTELE_DATA/synth/m3-07-fixed-venue/venue-b126-f005/venue.toml --annotations .../ann-b126` (with and without `--graphics data/graphics/bb-first-use.toml`), `eval wrong --suite SYN-BB --pose fixed --inject all` and `eval still --suite SYN-BB`: identical to round 2's logs (the `time` lines aside; T-STILL PASS, bias +0.037 px, sd 0.083 px; T-JIT 0.016 px). `eval confcal --pose registered` on copies of both `cal-r2` calibrations (`--graphics data/graphics/bsb-test.toml --recording <stand-in>/cf-pregame`): log and `venue.confcal.json` identical to round 2's apart from the report path. `PROTOCOL_VERSION` stays 5.
+
+#### Tests and gates (round 3)
+- `cargo test -p notele-core pose::registered` 19 passed (2 new: `sigma_patch_carries_the_spatial_correlation_of_patches_dense_against_its_length`, `sigma_patch_scales_the_patch_sigma_by_the_focal_ratio`; `each_refusal_reads_in_its_order` now checks 13 words); `golden` 10 passed; `schema1_venue` 1 passed; `venue::` 101 passed; full `cargo test -p notele-core` 394 passed, 2 ignored (32 s).
+- `cargo test -p notele-ipc` 82 passed, 7 ignored; `cargo test -p notele-api` 98 passed.
+- `cargo test -p notele-render -- --ignored register` 4 passed (25 s; the 1080p and consensus tests start a track first); full `cargo test -p notele-render` 73 passed, 45 ignored (new: `a_transition_frame_is_refused_and_never_a_seed`, `a_transition_frame_reads_its_blend_weight_and_fails_the_consensus`, `a_transition_frame_met_by_a_reacquire_is_refused`, `a_reference_with_the_hold_mean_record_gets_a_finite_registered_covariance`; `a_frame_registers_from_no_seed_and_a_flat_frame_is_refused` and the consensus lens test updated for the first frame of a track); `--features process process::registered` 6 passed (new: `the_shot_publishes_the_e95_of_the_covariance_used_not_the_fits_alone`).
+- Full `cargo test -p notele-tools` 412 passed, 9 ignored (196 s).
+- `bash scripts/check-hygiene.sh`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `lint-types`, `lint-sport`, `lint-crates`, `lint-licences` and `scripts/ci-local.sh` on the last commit: the card's report.
+
+#### Carried to MB-06 (Rayleigh's carry; no work here)
+- The hold-mean estimator's limit: on AR(1) displacement with rho >= 0.5 a 40 to 60 frame hold under-covers the mean's error (rho 0.5: 94.7 / 94.3 %, rho 0.7: 92.1 / 89.8 %, rho 0.9: 74.1 / 64.0 % at 60 / 41 frames); real shimmer's temporal spectrum decides whether it matters.
+- The real-hold calibration cost (a 20 to 30 s hold is 1 200 to 1 800 frames registered per reference) on the first-use workstation.
+- `Σ_motion` over-covering with hold shake (the stand-in's worst 0.94x at 0.5 px): whether real references over-cover as much, and what it costs the 1.5 in zone.
+- The contrast rule's statistic on real good frames and real transitions (above).
+
+#### NOT proven / not done (round 3)
+- Nothing real: the contrast rule's statistic on real footage (real transitions, iris and exposure moves, knee and gamma; whether real good frames stay above 0.78) is for MB-06, with the real rows **pending deployment clips**.
+- The rule is track-relative: it sees a drop against the last 3 matched frames, not a level. A partial-contrast state held longer than that (a slow dissolve, a long lens-cap pass) is not in the suite and not tested; a static level test would be a second rule (not decided, D-083 (r3-j)).
+- Its availability cost is the first frame of every track (2.1 to 2.3 % of the sweep's frames; accepted 0.7 to 1.3 points lower per leg). On this suite the zone is still shown on 0 % of frames under the shipped line rule.
+- The population covers `extender-step` at 29 seeds and the full GATEOFF at two unseen seeds, clean and 30 Mb/s; not the 10 Mb/s leg, and not other transition kinds than the suite's.
+- The consensus test (`Registrar::consensus`) without the rule still refuses the synthetic transition frame on its residual at the forced motion: its RED under the mutant is by the exact refusal, not by a publish.
+- Unchanged from round 2: the 0.5 px residual bound (0.75 px is now clean on the seed-1 sweep, not proposed), the re-acquire time over budget (MB-07's blocking condition), the live loop not switched (MB-07), the estimator and hold-shake limits (MB-06).

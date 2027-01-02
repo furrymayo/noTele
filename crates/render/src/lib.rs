@@ -48,6 +48,7 @@ pub mod image;
 pub mod keyer;
 #[cfg(feature = "process")]
 pub mod process;
+pub mod register;
 pub mod stillness;
 pub mod synline;
 pub mod testimage;

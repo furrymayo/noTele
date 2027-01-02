@@ -159,6 +159,7 @@ fn venue(
                 verified: true,
                 note: "attached to the plate; judged by the matrix".into(),
             }],
+            patch_mean: None,
         }],
         priors: Vec::new(),
     }
@@ -271,4 +272,48 @@ fn an_uncertified_reference_is_written_refused_and_never_gates() {
             assert_eq!(w, "shows", "{row}");
         }
     }
+}
+
+#[test]
+fn a_venue_with_a_hold_mean_round_trips_and_one_without_loads_unchanged() {
+    // D-083 round 2: `calibrate venue` writes `[reference.patch_mean]`;
+    // a schema-3 file from before it (none) loads to the same model and
+    // writes back byte for byte.
+    let repo = crate::workspace::root().unwrap();
+    let mut binding = SportEntry {
+        file: repo
+            .join("data/sports/baseball.toml")
+            .to_string_lossy()
+            .into_owned(),
+        id: String::new(),
+        preset: "ncaa".into(),
+        params: BTreeMap::new(),
+        field_digest: String::new(),
+    };
+    let (sport, identity) = input::sport(&binding).unwrap();
+    binding.id = identity.id;
+    binding.field_digest = identity.field_digest;
+    let zone = zone_outline(&sport, 72.0).unwrap().0;
+    let cam = uncertifiable_camera();
+    let verdict = certify_reference_lens(&cam);
+    let mut v = venue(&cam, &verdict, binding, zone, [[-0.3, 0.0], [0.3, 1.2]]);
+    let old = v.to_toml().unwrap();
+    assert!(!old.contains("patch_mean"));
+    let parsed = VenueFile::parse(&old).unwrap();
+    assert_eq!(parsed.references[0].patch_mean, None);
+    assert_eq!(parsed.to_toml().unwrap(), old);
+    let mut c = [[0.0; 4]; 4];
+    for (i, row) in c.iter_mut().enumerate() {
+        row[i] = 2.5e-11 * (i + 1) as f64;
+    }
+    v.references[0].patch_mean = Some(PatchMean {
+        frames: 39,
+        dropped: 2,
+        patch_sigma_px: 0.041,
+        motion_covariance: c,
+        note: PATCH_MEAN_NOTE.into(),
+    });
+    let text = v.to_toml().unwrap();
+    assert!(text.contains("[reference.patch_mean]"), "{text}");
+    assert_eq!(VenueFile::parse(&text).unwrap(), v);
 }

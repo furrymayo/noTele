@@ -35,6 +35,7 @@ pub mod images;
 pub mod link;
 pub mod pipeline;
 pub mod records;
+pub mod registered;
 pub mod show;
 
 #[cfg(test)]

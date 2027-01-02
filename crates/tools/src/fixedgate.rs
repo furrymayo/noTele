@@ -299,6 +299,7 @@ impl StillnessAlone {
                 },
                 identity_epoch: Self::REVISION,
                 stillness: Some(reading),
+                not_registered: None,
             })
             .decision
     }

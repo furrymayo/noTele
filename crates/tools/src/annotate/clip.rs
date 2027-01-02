@@ -302,6 +302,28 @@ pub fn select_filter(frames: &[u32]) -> String {
     format!("select={}", terms.join("+"))
 }
 
+/// `select` terms for sorted, unique frame numbers, each contiguous run one
+/// term (`eq(n,k)` alone, `between(n,a,b)` for a run), with the frames each
+/// covers: a long hold is one term, not one per frame.
+pub fn select_runs(frames: &[u32]) -> Vec<(String, Vec<u32>)> {
+    let mut out: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut i = 0;
+    while i < frames.len() {
+        let mut j = i;
+        while j + 1 < frames.len() && frames[j + 1] == frames[j] + 1 {
+            j += 1;
+        }
+        let term = if i == j {
+            format!("eq(n\\,{})", frames[i])
+        } else {
+            format!("between(n\\,{}\\,{})", frames[i], frames[j])
+        };
+        out.push((term, frames[i..=j].to_vec()));
+        i = j + 1;
+    }
+    out
+}
+
 /// Longest run of frame numbers given to one FFmpeg `select` expression:
 /// the expression parser refuses (`Cannot allocate memory`) somewhere
 /// above a hundred `eq(n,k)` terms, which every frame of a 120-frame clip
@@ -319,13 +341,60 @@ pub fn decode(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String> 
     Ok(out)
 }
 
+/// Decodes the given frames (sorted, unique) and calls `each(frame number,
+/// frame)` in order, one frame at a time (nothing kept), in passes of at
+/// most `DECODE_CHUNK` `select` terms, a contiguous run of frames one term
+/// ([`select_runs`]). Exactly one frame must arrive per number.
+pub fn decode_each(
+    clip: &ClipSource,
+    frames: &[u32],
+    mut each: impl FnMut(u32, Planar) -> Result<(), String>,
+) -> Result<(), String> {
+    let runs = select_runs(frames);
+    for chunk in runs.chunks(DECODE_CHUNK) {
+        let filter = format!(
+            "select={}",
+            chunk
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("+")
+        );
+        let numbers: Vec<u32> = chunk.iter().flat_map(|(_, f)| f.iter().copied()).collect();
+        let mut k = 0;
+        decode_pass_each(clip, &filter, &numbers, &mut |p| {
+            let n = numbers
+                .get(k)
+                .copied()
+                .ok_or("ffmpeg returned an extra frame")?;
+            k += 1;
+            each(n, p)
+        })?;
+    }
+    Ok(())
+}
+
 fn decode_pass(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String> {
+    let mut out = Vec::new();
+    decode_pass_each(clip, &select_filter(frames), frames, &mut |p| {
+        out.push(p);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn decode_pass_each(
+    clip: &ClipSource,
+    filter: &str,
+    frames: &[u32],
+    each: &mut dyn FnMut(Planar) -> Result<(), String>,
+) -> Result<(), String> {
     let frame_bytes = Planar::byte_len(clip.width, clip.height);
     let mut child = Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(&clip.video)
         .args(["-map", "0:v:0", "-vf"])
-        .arg(select_filter(frames))
+        .arg(filter)
         .args([
             "-fps_mode",
             "passthrough",
@@ -341,7 +410,7 @@ fn decode_pass(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String>
         .spawn()
         .map_err(|e| missing_tool("ffmpeg", &e))?;
     let mut stdout = child.stdout.take().ok_or("ffmpeg: no stdout")?;
-    let mut out = Vec::new();
+    let mut got = 0usize;
     let mut buf = vec![0u8; frame_bytes];
     loop {
         let mut filled = 0;
@@ -361,7 +430,8 @@ fn decode_pass(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String>
                 "ffmpeg returned a partial frame ({filled} of {frame_bytes} bytes)"
             ));
         }
-        out.push(planar_from_bytes(&buf, clip.width, clip.height)?);
+        each(planar_from_bytes(&buf, clip.width, clip.height)?)?;
+        got += 1;
     }
     let status = child
         .wait_with_output()
@@ -373,15 +443,15 @@ fn decode_pass(clip: &ClipSource, frames: &[u32]) -> Result<Vec<Planar>, String>
             String::from_utf8_lossy(&status.stderr).trim()
         ));
     }
-    if out.len() != frames.len() {
+    if got != frames.len() {
         return Err(format!(
             "ffmpeg returned {} frames for {} requested (frame numbers {:?})",
-            out.len(),
+            got,
             frames.len(),
             frames
         ));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `yuv422p10le` bytes to a `Planar` frame.
