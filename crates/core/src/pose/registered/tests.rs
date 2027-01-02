@@ -820,7 +820,8 @@ fn a_reference_without_the_hold_mean_record_has_no_covariance_used() {
 }
 
 #[test]
-fn registered_e95_does_not_gate_until_t_reg_passes() {
-    // D-083 round 2: built fail-closed; the sweep decides.
-    const { assert!(!REGISTERED_E95_GATES) };
+fn registered_e95_gates_since_t_reg_passed_on_the_synthetic_sweep() {
+    // D-083 round 2: built fail-closed (false), swept, set true on T-REG's
+    // pass (every leg, both calibrations).
+    const { assert!(REGISTERED_E95_GATES) };
 }

@@ -14,10 +14,11 @@
 //! with the registration covariance at every SPEC §8.2 sample,
 //! `pose::registered::graphic_e95_m`; the covariance used is the fit's plus
 //! the reference term, infinite without the reference's hold-mean record,
-//! D-083 round 2), the verifier result and the refusal. While
-//! `pose::registered::REGISTERED_E95_GATES` is false the gate reads every
-//! registered e95 as infinite, so no registered graphic fades in
-//! ([`RegisteredStep::note`] says why).
+//! D-083 round 2), the verifier result and the refusal. Were
+//! `pose::registered::REGISTERED_E95_GATES` false the gate would read every
+//! registered e95 as infinite, so no registered graphic would fade in
+//! ([`RegisteredStep::note`] says why); it is true since T-REG passed on
+//! the synthetic sweep (D-083 round 2).
 //!
 //! **Opt-in, and what is drawn.** Nothing on the live loop builds a
 //! `RegisteredShot` unless the render's configuration names a venue and a
@@ -452,24 +453,24 @@ mod tests {
     }
 
     #[test]
-    fn while_the_registered_e95_does_not_gate_no_registered_graphic_fades_in() {
-        // D-083 round 2: shipped fail-closed until T-REG passes.
-        const { assert!(!reg::REGISTERED_E95_GATES) };
+    fn with_the_e95_rule_false_no_registered_graphic_fades_in_and_trusted_it_does() {
+        // D-083 round 2: built fail-closed; true since T-REG passed.
+        const { assert!(reg::REGISTERED_E95_GATES) };
         let r = reading(None, Some(1.0));
-        let mut shipped = RegisteredGraphicGate {
+        let mut closed = RegisteredGraphicGate {
             gate: Gate::new(GateThresholds::for_limit(0.0762)),
             revision: 9,
-            e95_gates: reg::REGISTERED_E95_GATES,
+            e95_gates: false,
         };
-        let mut trusted = RegisteredGraphicGate {
-            e95_gates: true,
-            ..shipped.clone()
+        let mut shipped = RegisteredGraphicGate {
+            e95_gates: reg::REGISTERED_E95_GATES,
+            ..closed.clone()
         };
         let (mut a, mut b) = (None, None);
         // A good sequence: accepted, the line verifier passing, a tiny e95.
         for _ in 0..60 {
-            a = Some(shipped.step(&r, 0.001, Some(1.0), false, false));
-            b = Some(trusted.step(&r, 0.001, Some(1.0), false, false));
+            a = Some(closed.step(&r, 0.001, Some(1.0), false, false));
+            b = Some(shipped.step(&r, 0.001, Some(1.0), false, false));
         }
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_eq!(a.output.alpha, 0.0, "{a:?}");

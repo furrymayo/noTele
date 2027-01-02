@@ -115,8 +115,13 @@ pub const MAX_ITERATIONS: u32 = 40;
 /// Whether any graphic may gate on a registered e95; false until T-REG's
 /// accuracy row passes on the synthetic sweep (D-083). While false the
 /// registered graphic gate reads every registered e95 as infinite (a
-/// registered graphic never fades in) and says why.
-pub const REGISTERED_E95_GATES: bool = false;
+/// registered graphic never fades in) and says why. **True since D-083
+/// review round 2:** with the reference term the zone's corners were covered
+/// by their published sample e95 on every leg of the synthetic sweep (clean,
+/// 30 Mb/s and the 10 Mb/s set, 0.5 px and 1.26 px calibrations: 99.2 to
+/// 100.0 %, none above 2x, worst 1.21x; synthetic only, the real rows pending
+/// deployment clips).
+pub const REGISTERED_E95_GATES: bool = true;
 
 /// The motion of a frame against one reference (module docs): a rotation
 /// vector about the reference camera's axes (right `+x`, down `+y`,
