@@ -435,6 +435,12 @@ const BLEND_PRE: f64 = 14.0 / 32.0;
 
 /// A transition frame: `BLEND_PRE` of the frame at `pre` and the rest of the
 /// frame at `post` (the renderer's shutter average of the two cameras).
+/// The other image carries little texture at the patches' scale: on the
+/// suite's frame 36 the wrong lock's residual was 0.23 to 0.47 px, like a
+/// clean frame's; `post`'s texture at [`POST_CONTRAST`] of its contrast
+/// gives the same here (about 0.3 px), where at full contrast its 2x
+/// texture would push the residual to 1.3 px and the rule of SPEC §21.4
+/// alone would refuse.
 fn blend(
     scene: &Scene,
     base: &CameraModel,
@@ -444,13 +450,19 @@ fn blend(
 ) -> Vec<u16> {
     let a = scene.frame(base, pre, HALF, 1.5, rng);
     let b = scene.frame(base, post, HALF, 1.5, rng);
+    let mean = b.iter().map(|x| f64::from(*x)).sum::<f64>() / b.len() as f64;
     a.iter()
         .zip(&b)
         .map(|(x, y)| {
-            (BLEND_PRE * f64::from(*x) + (1.0 - BLEND_PRE) * f64::from(*y)).round() as u16
+            let y = mean + POST_CONTRAST * (f64::from(*y) - mean);
+            (BLEND_PRE * f64::from(*x) + (1.0 - BLEND_PRE) * y).round() as u16
         })
         .collect()
 }
+
+/// The texture contrast of a transition frame's other image (see
+/// [`blend`]).
+const POST_CONTRAST: f64 = 0.2;
 
 /// A 2x extender step on a held framing: frames 0 to 2 at `m(n)`, frame 3
 /// the transition (the framing at `m(3)` blended with the same aim at twice
