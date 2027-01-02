@@ -124,13 +124,14 @@ pub const MAX_ITERATIONS: u32 = 40;
 /// publish the known framing exactly when `w` is at most one half (the
 /// frame's mid-shutter camera is the other one), and the statistic reads
 /// about `w` there (0.43 to 0.45 on `SYN-BSB-GATEOFF` `extender-step`,
-/// `w` = 14/32 from its shutter). On good frames it reads about 1: on the
-/// round-3 diagnostic clips (seed 1: shimmer L0 and L4, shake L4,
-/// correction rate L4, cloud steps, dusk; `extender-step` at seeds 1, 5, 7)
-/// every accepted frame lay at or above 0.86, 1st percentile 0.90 to 0.96
-/// per clip. 0.7 sits in that gap: 0.2 above the worst dangerous blend's
-/// 0.5, 0.26 above the measured 0.44, and 0.16 below the good frames'
-/// lowest.
+/// `w` = 14/32 from its shutter). On good frames it reads about 1: over the
+/// 55 420 accepted frames of every `SYN-BSB-OPCAM` clip at seed 1 (clean
+/// and 30 Mb/s, both calibrations) its minimum is 0.782, its 0.1st
+/// percentile 0.862, its standard deviation 0.032, and no frame there was
+/// refused by it. 0.7 sits in that gap: 0.2 above the worst dangerous
+/// blend's 0.5, 0.25 above the measured 0.44, 0.08 below the good frames'
+/// lowest. On 29 seeds of `extender-step` (20 held out) the transition frame
+/// read 0.420 to 0.454 (D-083 round 3).
 pub const MIN_CONTRAST_RATIO: f64 = 0.7;
 /// The track's recent frames [`contrast_ratio`] compares against: each
 /// patch's LK gain on up to this many of the last frames whose matching
@@ -145,7 +146,11 @@ pub const CONTRAST_HISTORY: usize = 3;
 /// by their published sample e95 on every leg of the synthetic sweep (clean,
 /// 30 Mb/s and the 10 Mb/s set, 0.5 px and 1.26 px calibrations: 99.2 to
 /// 100.0 %, none above 2x, worst 1.21x; synthetic only, the real rows pending
-/// deployment clips).
+/// deployment clips). **Kept true in review round 3 on multi-seed evidence**
+/// (D-083 (r3-i)): with the contrast rule, T-REG passed every leg of the
+/// repeated sweep (99.1 to 100.0 %, none above 2x) and the extender-step
+/// population (29 seeds, 20 held out, and the full GATEOFF set at two unseen
+/// seeds) had no refusal before error, no T-WRONG and nothing above 2x.
 pub const REGISTERED_E95_GATES: bool = true;
 
 /// The motion of a frame against one reference (module docs): a rotation
