@@ -21,14 +21,14 @@ use notele_core::venue::file::{
 };
 use std::collections::BTreeMap;
 
-const HALF: ImageSize = ImageSize {
+pub(crate) const HALF: ImageSize = ImageSize {
     width: 960,
     height: 540,
 };
 
 /// The texture: smoothed noise on a grid over the reference's 1080p
 /// pixels, with a margin, sampled bilinearly.
-struct Scene {
+pub(crate) struct Scene {
     tex: Vec<f64>,
     tw: usize,
     th: usize,
@@ -36,7 +36,7 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(seed: u64) -> Scene {
+    pub(crate) fn new(seed: u64) -> Scene {
         let margin = 700.0;
         let (tw, th) = (1920 + 2 * 700, 1080 + 2 * 700);
         let mut rng = SplitMix64::new(seed);
@@ -107,7 +107,7 @@ impl Scene {
 
     /// A frame at `raster` of the reference camera `cam` (1080p) under
     /// motion `m`, with Gaussian noise `sigma` codes.
-    fn frame(
+    pub(crate) fn frame(
         &self,
         cam: &CameraModel,
         m: &ReferenceMotion,
@@ -149,7 +149,7 @@ fn gauss(rng: &mut SplitMix64) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
 }
 
-fn camera(pan: f64, focal: f64) -> CameraModel {
+pub(crate) fn camera(pan: f64, focal: f64) -> CameraModel {
     CameraModel {
         mount: CameraMount {
             camera: CameraId("cf".into()),
@@ -178,7 +178,7 @@ fn hex(luma: &[u16]) -> String {
 /// A schema-3 venue with one reference per camera in `cams`, each with its
 /// patches chosen on its own noise-free frame of `scene` (as
 /// `calibrate venue` chooses them) and the stated lens certificate.
-fn venue(scene: &Scene, refs: &[(CameraModel, bool)]) -> VenueFile {
+pub(crate) fn venue(scene: &Scene, refs: &[(CameraModel, bool)]) -> VenueFile {
     let mut rng = SplitMix64::new(1);
     let references = refs
         .iter()
@@ -275,11 +275,11 @@ fn venue(scene: &Scene, refs: &[(CameraModel, bool)]) -> VenueFile {
     }
 }
 
-fn all_paintable(r: ImageSize) -> Vec<u16> {
+pub(crate) fn all_paintable(r: ImageSize) -> Vec<u16> {
     vec![u16::MAX; (r.width * r.height) as usize]
 }
 
-fn view(m: &[u16], r: ImageSize) -> MatteView<'_> {
+pub(crate) fn view(m: &[u16], r: ImageSize) -> MatteView<'_> {
     MatteView {
         data: m,
         width: r.width,
@@ -309,7 +309,7 @@ fn gap(published: &CameraModel, truth: &CameraModel, k: f64) -> f64 {
     worst
 }
 
-fn motion(px: f64, py: f64, roll: f64, ratio: f64) -> ReferenceMotion {
+pub(crate) fn motion(px: f64, py: f64, roll: f64, ratio: f64) -> ReferenceMotion {
     let f = 28_600.0;
     ReferenceMotion {
         right_rad: -py / f,
@@ -621,6 +621,76 @@ fn a_transition_frame_met_by_a_reacquire_is_refused() {
         post.ln_focal_ratio
     );
     assert_eq!(o.refusal.map(|r| r.word()), Some("contrast_drop"));
+}
+
+/// The hold-mean record `calibrate venue` writes (D-083 round 2) with the
+/// stated sigma and a small common-mode covariance.
+pub(crate) fn hold_mean(patch_sigma_px: f64) -> PatchMean {
+    let mut motion_covariance = [[0.0; 4]; 4];
+    for (i, row) in motion_covariance.iter_mut().enumerate() {
+        row[i] = if i < 2 {
+            (0.1 / 28_600.0f64).powi(2)
+        } else {
+            1e-10
+        };
+    }
+    PatchMean {
+        frames: 41,
+        dropped: 0,
+        patch_sigma_px,
+        motion_covariance,
+        note: notele_core::venue::file::PATCH_MEAN_NOTE.into(),
+    }
+}
+
+/// The ground point on the optical axis of `cam` (the plate region for
+/// the test camera).
+pub(crate) fn ground_at_centre(cam: &CameraModel) -> [f64; 2] {
+    let c = ImagePoint::new(
+        f64::from(cam.raster.width) / 2.0,
+        f64::from(cam.raster.height) / 2.0,
+    );
+    let ray = cam.pixel_ray(c).unwrap();
+    let t = -ray.origin.z / ray.direction.z;
+    let p = ray.at(t);
+    [p.x, p.y]
+}
+
+#[test]
+fn a_reference_with_the_hold_mean_record_gets_a_finite_registered_covariance() {
+    // Rayleigh's round-2 mutant B (stage 2 passing no record): the real
+    // stage 2 must hand the framing's record to the fit, so an accepted
+    // frame on a hold-averaged reference carries the reference term and a
+    // finite registered e95.
+    let scene = Scene::new(27);
+    let base = camera(-1.5894, 28_600.0);
+    let mut v = venue(&scene, &[(base.clone(), true)]);
+    v.references[0].patch_mean = Some(hold_mean(0.2));
+    let set = Arc::new(ReferenceSet::from_venue(v, HALF, 5).unwrap());
+    assert!(set.framings()[0].patch_mean.is_some());
+    let mut src = Registrar::new(Arc::clone(&set));
+    let matte = all_paintable(HALF);
+    let mut rng = SplitMix64::new(9);
+    let mut last = None;
+    for n in 0..2 {
+        let m = motion(30.0 + f64::from(n), -12.0, 1e-4, 1.01);
+        let luma = scene.frame(&base, &m, HALF, 2.0, &mut rng);
+        last = Some(src.step(&luma, &view(&matte, HALF)));
+    }
+    let o = last.unwrap();
+    assert_eq!(o.refusal, None);
+    let f = o.fit.unwrap();
+    let reference = f
+        .covariance_reference
+        .expect("an accepted frame on a hold-averaged reference carries the reference term");
+    let used = f.covariance_used().unwrap();
+    assert!(used.iter().flatten().all(|x| x.is_finite()));
+    assert!(reference[0][0] > 0.0 && used[0][0] > f.covariance[0][0]);
+    let cam = o.camera.unwrap();
+    let at = ground_at_centre(&cam);
+    let place = |s: [f64; 2]| FieldPoint::new(s[0], s[1], 0.0);
+    let e = reg::registration_e95_m(&cam, &f.motion, &used, &place, at);
+    assert!(e.is_finite() && e > 0.0, "registered e95 {e}");
 }
 
 #[test]

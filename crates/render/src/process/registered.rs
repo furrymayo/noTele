@@ -502,6 +502,103 @@ mod tests {
     }
 
     #[test]
+    fn the_shot_publishes_the_e95_of_the_covariance_used_not_the_fits_alone() {
+        // Rayleigh's round-2 mutant A (`graphic_e95` reading the fit's
+        // covariance instead of `covariance_used()`: fail-open on the live
+        // gate). A hold-averaged reference with a large stored-patch sigma:
+        // the published e95 is the one of the covariance used, well above
+        // the fit's alone.
+        use crate::register::tests::{
+            HALF, Scene, all_paintable, camera, ground_at_centre, hold_mean, motion, venue, view,
+        };
+        use notele_core::field::SurfaceModel;
+        use notele_core::gate::fixed::FloorE95Map;
+        use notele_core::geometry::SurfacePoint;
+        use notele_core::scene::{Anchor, GraphicId, Plane, Rgb709, Shape, Style};
+        use notele_core::sport::LoadOptions;
+
+        let scene = Scene::new(29);
+        let base = camera(-1.5894, 28_600.0);
+        let at = ground_at_centre(&base);
+        let mut v = venue(&scene, &[(base.clone(), true)]);
+        v.references[0].patch_mean = Some(hold_mean(1.0));
+        // A small, flat floor map around the plate: the registration term
+        // dominates the published e95.
+        v.references[0].floor_e95 = Some(FloorE95Map {
+            x0_m: at[0] - 10.0,
+            y0_m: at[1] - 10.0,
+            step_m: 1.0,
+            nx: 21,
+            ny: 21,
+            e95_m: vec![0.002; 21 * 21],
+        });
+        let sport = SportDefinition::from_toml_str_with(
+            "baseball.toml",
+            include_str!("../../../../data/sports/baseball.toml"),
+            &LoadOptions::preset("ncaa"),
+        )
+        .unwrap();
+        let field = sport.field_model(SurfaceModel::Flat, 1);
+        let shot = RegisteredShot::from_parts(v, sport, field, HALF).unwrap();
+        let mut src = shot.source();
+        let matte = all_paintable(HALF);
+        let mut rng = notele_core::conformance::SplitMix64::new(11);
+        let mut reading = None;
+        for n in 0..2u32 {
+            let m = motion(25.0 + f64::from(n), -10.0, 1e-4, 1.01);
+            let luma = scene.frame(&base, &m, HALF, 2.0, &mut rng);
+            let frame = FrameId(u64::from(n));
+            reading = Some(shot.read(&mut src, frame, &luma, &view(&matte, HALF)));
+        }
+        let reading = reading.unwrap();
+        assert_eq!(reading.outcome.refusal, None);
+        let fit = reading.outcome.fit.clone().unwrap();
+        let graphic = Graphic {
+            wrong_limit_m: None,
+            id: GraphicId(1),
+            anchor: Anchor::Field {
+                surface: SurfaceRef::Ground,
+                origin: SurfacePoint::new(at[0], at[1]),
+                heading_rad: 0.0,
+            },
+            plane: Plane::UnderForeground,
+            shape: Shape::Area {
+                vertices: vec![
+                    SurfacePoint::new(-0.3, -0.3),
+                    SurfacePoint::new(0.3, -0.3),
+                    SurfacePoint::new(0.3, 0.3),
+                    SurfacePoint::new(-0.3, 0.3),
+                ],
+                image: None,
+            },
+            style: Style {
+                colour: Rgb709 {
+                    r: 1.0,
+                    g: 0.0,
+                    b: 0.0,
+                },
+                opacity: 1.0,
+                texture_through: 0.0,
+                edge_px: 1.0,
+            },
+            taken: true,
+            take_fade_frames: 0,
+        };
+        let published = shot.graphic_e95(&reading, &graphic);
+        let used = shot.graphic_e95_with(&reading, &graphic, &fit.covariance_used().unwrap());
+        let alone = shot.graphic_e95_with(&reading, &graphic, &fit.covariance);
+        assert!(used.is_finite() && alone.is_finite(), "{used} {alone}");
+        assert_eq!(
+            published, used,
+            "the published e95 is not the covariance used's (the fit's alone: {alone})"
+        );
+        assert!(
+            used > 2.0 * alone,
+            "the reference term barely moved the e95: used {used}, the fit's alone {alone}"
+        );
+    }
+
+    #[test]
     fn a_refused_frame_cuts_its_graphic_as_not_registered() {
         let mut g = RegisteredGraphicGate {
             gate: Gate::new(GateThresholds::for_limit(0.0762)),

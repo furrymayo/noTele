@@ -829,3 +829,156 @@ fn registered_e95_gates_since_t_reg_passed_on_the_synthetic_sweep() {
     // pass (every leg, both calibrations).
     const { assert!(REGISTERED_E95_GATES) };
 }
+
+// ----- Σ_patch against an independent computation (D-083 review round 3) ---
+
+/// Exact correspondences of `pts` (reference px) under `m`, isotropic.
+fn exact(r: &CameraModel, m: &ReferenceMotion, pts: &[ImagePoint]) -> Vec<Correspondence> {
+    pts.iter()
+        .filter_map(|q| {
+            Some(Correspondence {
+                reference_px: *q,
+                frame_px: warp(r, m, *q)?,
+                ncc: 0.95,
+                info: ISOTROPIC,
+            })
+        })
+        .collect()
+}
+
+/// The fit's sensitivity `K = ∂motion/∂(frame positions)` at `c` by
+/// central differences of refits (per match, per axis), computed without
+/// the fit's internals.
+fn sensitivity(r: &CameraModel, c: &[Correspondence], m: ReferenceMotion) -> Vec<[[f64; 4]; 2]> {
+    let h = 1e-3;
+    (0..c.len())
+        .map(|i| {
+            std::array::from_fn(|axis| {
+                let at = |d: f64| {
+                    let mut p = c.to_vec();
+                    if axis == 0 {
+                        p[i].frame_px.u += d;
+                    } else {
+                        p[i].frame_px.v += d;
+                    }
+                    fit(r, &p, m, RASTER, 1.0).unwrap().motion.params()
+                };
+                let (a, b) = (at(h), at(-h));
+                std::array::from_fn(|q| (a[q] - b[q]) / (2.0 * h))
+            })
+        })
+        .collect()
+}
+
+/// `K C Kᵀ` with `C` the 2 x 2 blocks `s² rho_ij I₂`: `rho` the stated
+/// correlation `exp(-d²/(2 L²))` at the matches' frame distance, or (not
+/// `correlated`) 1 on the diagonal only.
+fn sandwich(c: &[Correspondence], k: &[[[f64; 4]; 2]], s: f64, correlated: bool) -> [[f64; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    for i in 0..c.len() {
+        for j in 0..c.len() {
+            let d = c[i].frame_px.distance(c[j].frame_px);
+            let rho = if correlated {
+                (-(d * d) / (2.0 * CORRELATION_PX * CORRELATION_PX)).exp()
+            } else {
+                f64::from(u8::from(i == j))
+            };
+            for p in 0..4 {
+                for q in 0..4 {
+                    out[p][q] += s * s * rho * (k[i][0][p] * k[j][0][q] + k[i][1][p] * k[j][1][q]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The largest relative difference of two covariances, over the diagonal
+/// and the correlation of every pair.
+fn covariance_gap(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> f64 {
+    let mut worst: f64 = 0.0;
+    for i in 0..4 {
+        worst = worst.max((a[i][i] / b[i][i] - 1.0).abs());
+        for j in 0..i {
+            let ca = a[i][j] / (a[i][i] * a[j][j]).sqrt();
+            let cb = b[i][j] / (b[i][i] * b[j][j]).sqrt();
+            worst = worst.max((ca - cb).abs());
+        }
+    }
+    worst
+}
+
+fn hold(sigma_px: f64) -> PatchMean {
+    PatchMean {
+        frames: 41,
+        dropped: 0,
+        patch_sigma_px: sigma_px,
+        motion_covariance: [[0.0; 4]; 4],
+        note: String::new(),
+    }
+}
+
+#[test]
+fn sigma_patch_carries_the_spatial_correlation_of_patches_dense_against_its_length() {
+    // 35 patches over 600 x 400 px, neighbours 100 px apart against
+    // CORRELATION_PX = 200 px (correlation 0.88): the stored patches' errors
+    // move together. The fit's Σ_patch (no motion term) must equal `K C Kᵀ`
+    // from refits, and stand far above the uncorrelated value.
+    let r = reference();
+    let m = ReferenceMotion {
+        ln_focal_ratio: 0.0,
+        ..truth_motion()
+    };
+    let pts: Vec<ImagePoint> = (0..5)
+        .flat_map(|j| {
+            (0..7).map(move |i| {
+                ImagePoint::new(660.0 + 100.0 * f64::from(i), 340.0 + 100.0 * f64::from(j))
+            })
+        })
+        .collect();
+    let c = exact(&r, &m, &pts);
+    assert_eq!(c.len(), 35);
+    let f = fit_with_reference(&r, &c, m, RASTER, 1.0, Some(&hold(0.3))).unwrap();
+    let got = f.covariance_reference.unwrap();
+    let k = sensitivity(&r, &c, m);
+    let want = sandwich(&c, &k, 0.3, true);
+    let gap = covariance_gap(&got, &want);
+    assert!(
+        gap < 0.02,
+        "Σ_patch against K C Kᵀ (correlated): {gap}\n{got:?}\n{want:?}"
+    );
+    let lone = sandwich(&c, &k, 0.3, false);
+    for p in [0, 1] {
+        assert!(
+            got[p][p] > 5.0 * lone[p][p],
+            "Σ_patch[{p}][{p}] {} against the uncorrelated {}",
+            got[p][p],
+            lone[p][p]
+        );
+    }
+}
+
+#[test]
+fn sigma_patch_scales_the_patch_sigma_by_the_focal_ratio() {
+    // SPEC §7.7: the stored patches' remaining displacement is in reference
+    // px; in the frame it is that times the focal ratio. At ratios 1.5 and
+    // 0.7 the fit's Σ_patch equals `K C Kᵀ` with σ x ratio, which is ratio²
+    // times the value with σ unscaled.
+    let r = reference();
+    let pts = grid(8, 5);
+    for ratio in [1.5f64, 0.7] {
+        let m = ReferenceMotion {
+            ln_focal_ratio: ratio.ln(),
+            ..truth_motion()
+        };
+        let c = exact(&r, &m, &pts);
+        let f = fit_with_reference(&r, &c, m, RASTER, 1.0, Some(&hold(0.2))).unwrap();
+        let got = f.covariance_reference.unwrap();
+        let want = sandwich(&c, &sensitivity(&r, &c, m), 0.2 * ratio, true);
+        let gap = covariance_gap(&got, &want);
+        assert!(
+            gap < 0.02,
+            "ratio {ratio}: Σ_patch against K (σ x ratio)² R Kᵀ: {gap}"
+        );
+    }
+}
